@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:desktop_drop/desktop_drop.dart';
@@ -18,6 +19,8 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _batchMode = true;
   double _progress = 0.0;
   int _selectedTab = 0;
+  String? _outputFolder;
+  String? _lastOutputPath;
   String _statusMessage = 'شروع کرنے کے لیے ویڈیوز یہاں Drag & Drop کریں یا اوپر سے شامل کریں';
 
   // ٹولز کی سیٹنگز
@@ -58,6 +61,41 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<void> _pickOutputFolder() async {
+    final selectedDir = await FilePicker.platform.getDirectoryPath(
+      dialogTitle: 'Select Output Folder',
+    );
+    if (selectedDir != null) {
+      setState(() {
+        _outputFolder = selectedDir;
+        FFmpegService.customOutputDir = selectedDir;
+        _statusMessage = 'Output Folder سیٹ ہو گیا: $selectedDir';
+      });
+    }
+  }
+
+  void _clearOutputFolder() {
+    setState(() {
+      _outputFolder = null;
+      FFmpegService.customOutputDir = null;
+      _statusMessage = 'اب فائلیں اصل ویڈیو کے فولڈر میں سیو ہوں گی';
+    });
+  }
+
+  /// ایک کلک میں آؤٹ پٹ فولڈر کھولنے اور فائل ہائی لائٹ کرنے کا فنکشن
+  Future<void> _openOutputFolder() async {
+    final target = _lastOutputPath ?? _outputFolder;
+    if (target == null) return;
+
+    if (FileSystemEntity.isDirectorySync(target)) {
+      await Process.run('explorer', [target]);
+    } else if (FileSystemEntity.isFileSync(target)) {
+      await Process.run('explorer', ['/select,', target]);
+    } else {
+      await Process.run('explorer', [p.dirname(target)]);
+    }
+  }
+
   Future<void> _pickSingleFile(FileType type, List<String>? exts, void Function(String) onPicked) async {
     final result = await FilePicker.platform.pickFiles(
       type: exts != null ? FileType.custom : type,
@@ -93,6 +131,7 @@ class _HomeScreenState extends State<HomeScreen> {
         },
       );
       setState(() {
+        _lastOutputPath = outputs.last;
         _statusMessage = 'مکمل! ${outputs.length} فائل(ز) محفوظ ہو گئیں:\n${outputs.last}';
       });
     } catch (e) {
@@ -113,7 +152,10 @@ class _HomeScreenState extends State<HomeScreen> {
         _videoPaths,
         onProgress: (val) => setState(() => _progress = val),
       );
-      setState(() => _statusMessage = 'مرج مکمل! فائل محفوظ:\n$output');
+      setState(() {
+        _lastOutputPath = output;
+        _statusMessage = 'مرج مکمل! فائل محفوظ:\n$output';
+      });
     } catch (e) {
       setState(() => _statusMessage = 'خرابی: $e');
     } finally {
@@ -158,6 +200,53 @@ class _HomeScreenState extends State<HomeScreen> {
                 ],
               ),
               const Spacer(),
+              // Output Folder Selector
+              Tooltip(
+                message: _outputFolder ?? 'Default: Same folder as video',
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0B1120),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: _outputFolder != null
+                          ? const Color(0xFF06B6D4).withAlpha(150)
+                          : Colors.white.withAlpha(20),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      InkWell(
+                        onTap: _isProcessing ? null : _pickOutputFolder,
+                        child: Row(
+                          children: [
+                            const Icon(Icons.folder_open_rounded,
+                                size: 16, color: Color(0xFF06B6D4)),
+                            const SizedBox(width: 6),
+                            Text(
+                              _outputFolder == null
+                                  ? 'Output: Same Folder'
+                                  : 'Output: ${p.basename(_outputFolder!)}',
+                              style: const TextStyle(fontSize: 12, color: Colors.white70),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (_outputFolder != null) ...[
+                        const SizedBox(width: 6),
+                        InkWell(
+                          onTap: _isProcessing ? null : _clearOutputFolder,
+                          child: const Icon(Icons.close_rounded,
+                              size: 15, color: Colors.redAccent),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              // Batch Mode Pill
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                 decoration: BoxDecoration(
@@ -177,7 +266,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ],
                 ),
               ),
-              const SizedBox(width: 14),
+              const SizedBox(width: 12),
               ElevatedButton.icon(
                 onPressed: _isProcessing ? null : _pickVideos,
                 icon: const Icon(Icons.add_rounded, size: 18),
@@ -393,6 +482,20 @@ class _HomeScreenState extends State<HomeScreen> {
                           fontWeight: FontWeight.bold, fontSize: 12, color: Color(0xFF06B6D4)),
                     ),
                   ),
+                if (!_isProcessing && (_lastOutputPath != null || _outputFolder != null)) ...[
+                  const SizedBox(width: 12),
+                  OutlinedButton.icon(
+                    onPressed: _openOutputFolder,
+                    icon: const Icon(Icons.folder_open_rounded, size: 16),
+                    label: const Text('Open Output Folder'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFF06B6D4),
+                      side: BorderSide(color: const Color(0xFF06B6D4).withAlpha(120)),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                    ),
+                  ),
+                ],
               ],
             ),
           ],
