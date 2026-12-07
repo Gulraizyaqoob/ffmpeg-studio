@@ -74,6 +74,47 @@ class FFmpegService {
     return outputPath;
   }
 
+  /// 2B. ویڈیو کے بیچ میں سے غیر ضروری حصہ نکالیں (Remove Middle Section - Lossless)
+  static Future<String> removeSection(
+    String inputPath,
+    String cutStart,
+    String cutEnd, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final dir = p.dirname(inputPath);
+    final ext = p.extension(inputPath);
+    final ts = DateTime.now().millisecondsSinceEpoch;
+
+    final part1 = File(p.join(dir, 'temp_part1_$ts$ext'));
+    final part2 = File(p.join(dir, 'temp_part2_$ts$ext'));
+    final listFile = File(p.join(dir, 'temp_cut_list_$ts.txt'));
+    final outputPath = _generateOutputPath(inputPath, '_cut');
+
+    try {
+      onProgress?.call(0.2);
+      await _runCommand(['-y', '-i', inputPath, '-to', cutStart, '-c', 'copy', part1.path]);
+
+      onProgress?.call(0.5);
+      await _runCommand(['-y', '-ss', cutEnd, '-i', inputPath, '-c', 'copy', part2.path]);
+
+      onProgress?.call(0.8);
+      final content = [part1.path, part2.path]
+          .map((path) => "file '${path.replaceAll("'", "'\\''")}'")
+          .join('\n');
+      await listFile.writeAsString(content);
+
+      await _runCommand([
+        '-y', '-f', 'concat', '-safe', '0', '-i', listFile.path, '-c', 'copy',
+        outputPath,
+      ], onProgress: onProgress);
+    } finally {
+      if (await part1.exists()) await part1.delete();
+      if (await part2.exists()) await part2.delete();
+      if (await listFile.exists()) await listFile.delete();
+    }
+    return outputPath;
+  }
+
   /// 3. ویڈیو کو برابر حصوں میں تقسیم کریں (Split by Seconds)
   static Future<String> splitVideo(
     String inputPath,
@@ -265,12 +306,12 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 14. ویڈیو پر لوگو / واٹر مارک لگائیں (اپنی مرضی کے سائز کے ساتھ!)
+  /// 14. ویڈیو پر لوگو / واٹر مارک لگائیں (اپنی مرضی کے سائز کے ساتھ)
   static Future<String> addWatermark(
     String inputPath,
     String logoPath, {
     String position = 'bottom_right',
-    int logoWidth = 150, // لوگو کی چوڑائی پکسلز میں
+    int logoWidth = 150,
     void Function(double progress)? onProgress,
   }) async {
     final outputPath = _generateOutputPath(inputPath, '_watermarked');
@@ -284,7 +325,6 @@ class FFmpegService {
     };
     final overlayPos = overlayMap[position] ?? 'W-w-20:H-h-20';
 
-    // پہلے لوگو کا سائز سیٹ کرے گا پھر ویڈیو پر لگائے گا
     final filterComplex =
         '[1:v]scale=$logoWidth:-1[logo];[0:v][logo]overlay=$overlayPos';
 
