@@ -3,20 +3,31 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 class FFmpegService {
-  static String get ffmpegPath => 'ffmpeg';
+  static String? _cachedFfmpegPath;
 
-  /// 1. آڈیو ریموو کریں
-  static Future<String> removeAudio(
-    String inputPath, {
-    void Function(double progress)? onProgress,
-  }) async {
-    final outputPath = _generateOutputPath(inputPath, '_noaudio');
-    final args = ['-y', '-i', inputPath, '-c:v', 'copy', '-an', outputPath];
-    await _runCommand(args, onProgress: onProgress);
-    return outputPath;
+  /// سسٹم میں انسٹال FFmpeg یا ایپ کے اندر موجود ffmpeg.exe خودکار تلاش کرتا ہے
+  static String get ffmpegPath {
+    if (_cachedFfmpegPath != null) return _cachedFfmpegPath!;
+
+    try {
+      final result = Process.runSync('where', ['ffmpeg']);
+      if (result.exitCode == 0) {
+        _cachedFfmpegPath = 'ffmpeg';
+        return _cachedFfmpegPath!;
+      }
+    } catch (_) {}
+
+    final exeDir = p.dirname(Platform.resolvedExecutable);
+    final bundled = p.join(exeDir, 'ffmpeg.exe');
+    if (File(bundled).existsSync()) {
+      _cachedFfmpegPath = bundled;
+      return _cachedFfmpegPath!;
+    }
+
+    return 'ffmpeg';
   }
 
-  /// 2. ویڈیوز کو جوڑیں (Merge)
+  /// 1. ویڈیوز کو جوڑیں (Merge - Lossless)
   static Future<String> mergeVideos(
     List<String> inputPaths, {
     void Function(double progress)? onProgress,
@@ -35,11 +46,7 @@ class FFmpegService {
     );
 
     final args = [
-      '-y',
-      '-f', 'concat',
-      '-safe', '0',
-      '-i', listFile.path,
-      '-c', 'copy',
+      '-y', '-f', 'concat', '-safe', '0', '-i', listFile.path, '-c', 'copy',
       outputPath,
     ];
 
@@ -51,7 +58,7 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 3. ویڈیو ٹرم کریں (Cut)
+  /// 2. ویڈیو ٹرم کریں (Cut)
   static Future<String> trimVideo(
     String inputPath,
     String startTime,
@@ -60,58 +67,35 @@ class FFmpegService {
   }) async {
     final outputPath = _generateOutputPath(inputPath, '_trimmed');
     final args = [
-      '-y',
-      '-ss', startTime,
-      '-to', endTime,
-      '-i', inputPath,
-      '-c', 'copy',
+      '-y', '-ss', startTime, '-to', endTime, '-i', inputPath, '-c', 'copy',
       outputPath,
     ];
     await _runCommand(args, onProgress: onProgress);
     return outputPath;
   }
 
-  /// 4. اسمارٹ کمپریس (سائز کم کریں)
-  static Future<String> compressVideo(
-    String inputPath, {
-    int crf = 28,
-    void Function(double progress)? onProgress,
-  }) async {
-    final outputPath = _generateOutputPath(inputPath, '_compressed');
-    final args = [
-      '-y',
-      '-i', inputPath,
-      '-vcodec', 'libx264',
-      '-crf', crf.toString(),
-      '-preset', 'fast',
-      outputPath,
-    ];
-    await _runCommand(args, onProgress: onProgress);
-    return outputPath;
-  }
-
-  /// 5. ویڈیو سے صرف آڈیو نکالیں (MP3)
-  static Future<String> extractAudio(
-    String inputPath, {
+  /// 3. ویڈیو کو برابر حصوں میں تقسیم کریں (Split by Seconds)
+  static Future<String> splitVideo(
+    String inputPath,
+    int segmentSeconds, {
     void Function(double progress)? onProgress,
   }) async {
     final dir = p.dirname(inputPath);
     final name = p.basenameWithoutExtension(inputPath);
-    final outputPath = p.join(dir, '${name}_audio.mp3');
+    final ext = p.extension(inputPath);
+    final outputPattern = p.join(dir, '${name}_part_%03d$ext');
 
     final args = [
-      '-y',
-      '-i', inputPath,
-      '-vn',
-      '-c:a', 'libmp3lame',
-      '-q:a', '2',
-      outputPath,
+      '-y', '-i', inputPath, '-c', 'copy', '-map', '0',
+      '-segment_time', segmentSeconds.toString(),
+      '-f', 'segment', '-reset_timestamps', '1',
+      outputPattern,
     ];
     await _runCommand(args, onProgress: onProgress);
-    return outputPath;
+    return dir;
   }
 
-  /// 6. ویڈیو کی رفتار بدلیں (Speed)
+  /// 4. ویڈیو کی رفتار بدلیں (Speed)
   static Future<String> changeSpeed(
     String inputPath,
     double speed, {
@@ -121,8 +105,7 @@ class FFmpegService {
     final videoPts = (1 / speed).toStringAsFixed(4);
 
     final args = [
-      '-y',
-      '-i', inputPath,
+      '-y', '-i', inputPath,
       '-filter:v', 'setpts=$videoPts*PTS',
       '-filter:a', 'atempo=$speed',
       outputPath,
@@ -131,11 +114,163 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 7. ویڈیو پر لوگو / واٹر مارک لگائیں
+  /// 5. ریزولوشن تبدیل کریں (Resize: 1080p, 720p, 480p)
+  static Future<String> resizeVideo(
+    String inputPath,
+    int targetHeight, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final outputPath = _generateOutputPath(inputPath, '_${targetHeight}p');
+    final args = [
+      '-y', '-i', inputPath,
+      '-vf', 'scale=-2:$targetHeight',
+      '-c:a', 'copy',
+      outputPath,
+    ];
+    await _runCommand(args, onProgress: onProgress);
+    return outputPath;
+  }
+
+  /// 6. ویڈیو گھمائیں یا الٹائیں (Rotate / Flip)
+  static Future<String> rotateFlipVideo(
+    String inputPath,
+    String mode, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final filterMap = {
+      '90_cw': 'transpose=1',
+      '90_ccw': 'transpose=2',
+      '180': 'transpose=1,transpose=1',
+      'hflip': 'hflip',
+      'vflip': 'vflip',
+    };
+    final filter = filterMap[mode] ?? 'transpose=1';
+    final outputPath = _generateOutputPath(inputPath, '_$mode');
+
+    final args = [
+      '-y', '-i', inputPath, '-vf', filter, '-c:a', 'copy', outputPath,
+    ];
+    await _runCommand(args, onProgress: onProgress);
+    return outputPath;
+  }
+
+  /// 7. آڈیو ریموو کریں (Lossless)
+  static Future<String> removeAudio(
+    String inputPath, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final outputPath = _generateOutputPath(inputPath, '_noaudio');
+    final args = ['-y', '-i', inputPath, '-c:v', 'copy', '-an', outputPath];
+    await _runCommand(args, onProgress: onProgress);
+    return outputPath;
+  }
+
+  /// 8. ویڈیو سے صرف آڈیو نکالیں (MP3 یا WAV)
+  static Future<String> extractAudio(
+    String inputPath, {
+    String format = 'mp3',
+    void Function(double progress)? onProgress,
+  }) async {
+    final dir = p.dirname(inputPath);
+    final name = p.basenameWithoutExtension(inputPath);
+    final outputPath = p.join(dir, '${name}_audio.$format');
+
+    final args = format == 'wav'
+        ? ['-y', '-i', inputPath, '-vn', '-c:a', 'pcm_s16le', outputPath]
+        : ['-y', '-i', inputPath, '-vn', '-c:a', 'libmp3lame', '-q:a', '2', outputPath];
+
+    await _runCommand(args, onProgress: onProgress);
+    return outputPath;
+  }
+
+  /// 9. ویڈیو میں نئی آڈیو یا میوزک لگائیں (Replace Audio)
+  static Future<String> replaceAudio(
+    String inputPath,
+    String audioPath, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final outputPath = _generateOutputPath(inputPath, '_newaudio');
+    final args = [
+      '-y', '-i', inputPath, '-i', audioPath,
+      '-c:v', 'copy', '-map', '0:v:0', '-map', '1:a:0', '-shortest',
+      outputPath,
+    ];
+    await _runCommand(args, onProgress: onProgress);
+    return outputPath;
+  }
+
+  /// 10. والیوم کم یا زیادہ کریں (Volume Boost)
+  static Future<String> adjustVolume(
+    String inputPath,
+    double volumeMultiplier, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final outputPath = _generateOutputPath(inputPath, '_vol${volumeMultiplier}x');
+    final args = [
+      '-y', '-i', inputPath,
+      '-c:v', 'copy',
+      '-filter:a', 'volume=$volumeMultiplier',
+      outputPath,
+    ];
+    await _runCommand(args, onProgress: onProgress);
+    return outputPath;
+  }
+
+  /// 11. اسمارٹ کمپریس (سائز کم کریں)
+  static Future<String> compressVideo(
+    String inputPath, {
+    int crf = 28,
+    void Function(double progress)? onProgress,
+  }) async {
+    final outputPath = _generateOutputPath(inputPath, '_compressed');
+    final args = [
+      '-y', '-i', inputPath,
+      '-vcodec', 'libx264', '-crf', crf.toString(), '-preset', 'fast',
+      outputPath,
+    ];
+    await _runCommand(args, onProgress: onProgress);
+    return outputPath;
+  }
+
+  /// 12. فارمیٹ تبدیل کریں (MP4, MKV, MOV, AVI, WEBM)
+  static Future<String> convertFormat(
+    String inputPath,
+    String targetExt, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final dir = p.dirname(inputPath);
+    final name = p.basenameWithoutExtension(inputPath);
+    final outputPath = p.join(dir, '${name}_converted.$targetExt');
+
+    final args = ['-y', '-i', inputPath, outputPath];
+    await _runCommand(args, onProgress: onProgress);
+    return outputPath;
+  }
+
+  /// 13. ویڈیو سے GIF بنائیں
+  static Future<String> videoToGif(
+    String inputPath, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final dir = p.dirname(inputPath);
+    final name = p.basenameWithoutExtension(inputPath);
+    final outputPath = p.join(dir, '$name.gif');
+
+    final args = [
+      '-y', '-i', inputPath,
+      '-vf', 'fps=12,scale=480:-1:flags=lanczos',
+      outputPath,
+    ];
+    await _runCommand(args, onProgress: onProgress);
+    return outputPath;
+  }
+
+  /// 14. ویڈیو پر لوگو / واٹر مارک لگائیں (اپنی مرضی کے سائز کے ساتھ!)
   static Future<String> addWatermark(
     String inputPath,
     String logoPath, {
     String position = 'bottom_right',
+    int logoWidth = 150, // لوگو کی چوڑائی پکسلز میں
     void Function(double progress)? onProgress,
   }) async {
     final outputPath = _generateOutputPath(inputPath, '_watermarked');
@@ -145,14 +280,17 @@ class FFmpegService {
       'top_right': 'W-w-20:20',
       'bottom_left': '20:H-h-20',
       'bottom_right': 'W-w-20:H-h-20',
+      'center': '(W-w)/2:(H-h)/2',
     };
     final overlayPos = overlayMap[position] ?? 'W-w-20:H-h-20';
 
+    // پہلے لوگو کا سائز سیٹ کرے گا پھر ویڈیو پر لگائے گا
+    final filterComplex =
+        '[1:v]scale=$logoWidth:-1[logo];[0:v][logo]overlay=$overlayPos';
+
     final args = [
-      '-y',
-      '-i', inputPath,
-      '-i', logoPath,
-      '-filter_complex', 'overlay=$overlayPos',
+      '-y', '-i', inputPath, '-i', logoPath,
+      '-filter_complex', filterComplex,
       '-c:a', 'copy',
       outputPath,
     ];
@@ -160,7 +298,58 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 8. بیچ پروسیسنگ (ایک ساتھ سب ویڈیوز پر چلائیں)
+  /// 15. ویڈیو سے SRT کیپشنز نکالیں (Extract Subtitles)
+  static Future<String> extractSubtitles(
+    String inputPath, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final dir = p.dirname(inputPath);
+    final name = p.basenameWithoutExtension(inputPath);
+    final outputPath = p.join(dir, '$name.srt');
+
+    final args = ['-y', '-i', inputPath, '-map', '0:s:0', outputPath];
+    await _runCommand(args, onProgress: onProgress);
+    return outputPath;
+  }
+
+  /// 16. ویڈیو پر SRT سب ٹائٹلز چسپاں کریں (Burn Subtitles)
+  static Future<String> burnSubtitles(
+    String inputPath,
+    String srtPath, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final outputPath = _generateOutputPath(inputPath, '_subtitled');
+    final escapedSrt = srtPath.replaceAll('\\', '/').replaceAll(':', '\\:');
+
+    final args = [
+      '-y', '-i', inputPath,
+      '-vf', "subtitles='$escapedSrt'",
+      '-c:a', 'copy',
+      outputPath,
+    ];
+    await _runCommand(args, onProgress: onProgress);
+    return outputPath;
+  }
+
+  /// 17. ویڈیو سے تصویر / تھمب نیل نکالیں (Extract Frame)
+  static Future<String> extractFrame(
+    String inputPath,
+    String timestamp, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final dir = p.dirname(inputPath);
+    final name = p.basenameWithoutExtension(inputPath);
+    final outputPath = p.join(dir, '${name}_frame.jpg');
+
+    final args = [
+      '-y', '-ss', timestamp, '-i', inputPath, '-vframes', '1', '-q:v', '2',
+      outputPath,
+    ];
+    await _runCommand(args, onProgress: onProgress);
+    return outputPath;
+  }
+
+  /// بیچ پروسیسنگ (ایک ساتھ سب ویڈیوز پر چلائیں)
   static Future<List<String>> runBatch(
     List<String> inputPaths,
     Future<String> Function(String path) task, {
