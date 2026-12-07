@@ -21,11 +21,27 @@ jobs:
       - name: Generate Windows Files
         run: flutter create --platforms=windows .
 
+      - name: Apply Custom Windows App Icon
+        shell: pwsh
+        run: |
+          if (Test-Path "app_icon.png") {
+            python -m pip install --quiet pillow
+            python -c "from PIL import Image; img = Image.open('app_icon.png'); img.save('windows/runner/resources/app_icon.ico', sizes=[(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)])"
+          }
+
       - name: Get Dependencies
         run: flutter pub get
 
       - name: Build Windows Release
         run: flutter build windows --release
+
+      - name: Bundle FFmpeg.exe
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile "ffmpeg.zip"
+          Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg_temp" -Force
+          $ffmpegExe = Get-ChildItem -Path "ffmpeg_temp" -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1
+          Copy-Item -Path $ffmpegExe.FullName -Destination "build\windows\x64\runner\Release\ffmpeg.exe"
 
       - name: Package Windows Release
         shell: pwsh
