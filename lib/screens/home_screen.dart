@@ -17,13 +17,31 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _isDragging = false;
   bool _batchMode = true;
   double _progress = 0.0;
+  int _selectedTab = 0; // 0: Video, 1: Audio, 2: Convert, 3: Pro & Logo
   String _statusMessage = 'شروع کرنے کے لیے ویڈیوز یہاں Drag & Drop کریں یا اوپر سے شامل کریں';
 
+  // ٹولز کی سیٹنگز
   final _startController = TextEditingController(text: '00:00:00');
   final _endController = TextEditingController(text: '00:00:10');
+  final _splitController = TextEditingController(text: '60');
+  final _frameTimeController = TextEditingController(text: '00:00:05');
+
   double _selectedSpeed = 2.0;
+  int _selectedHeight = 720;
+  String _selectedRotate = '90_cw';
+  String _selectedAudioFormat = 'mp3';
+  double _selectedVolume = 2.0;
+  int _compressCrf = 28;
+  String _targetFormat = 'mp4';
+
+  // لوگو / واٹر مارک سیٹنگز
   String? _watermarkPath;
   String _watermarkPosition = 'bottom_right';
+  double _logoWidth = 150;
+
+  // آڈیو اور سب ٹائٹل فائلز
+  String? _replaceAudioPath;
+  String? _srtPath;
 
   Future<void> _pickVideos() async {
     final result = await FilePicker.platform.pickFiles(
@@ -38,15 +56,14 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> _pickWatermark() async {
+  Future<void> _pickSingleFile(FileType type, List<String>? exts, void Function(String) onPicked) async {
     final result = await FilePicker.platform.pickFiles(
-      type: FileType.image,
+      type: exts != null ? FileType.custom : type,
+      allowedExtensions: exts,
       allowMultiple: false,
     );
     if (result != null && result.files.single.path != null) {
-      setState(() {
-        _watermarkPath = result.files.single.path;
-      });
+      setState(() => onPicked(result.files.single.path!));
     }
   }
 
@@ -74,8 +91,7 @@ class _HomeScreenState extends State<HomeScreen> {
         },
       );
       setState(() {
-        _statusMessage =
-            'مکمل! ${outputs.length} فائل(ز) محفوظ ہو گئیں۔ آخری فائل:\n${outputs.last}';
+        _statusMessage = 'مکمل! ${outputs.length} فائل(ز) محفوظ ہو گئیں:\n${outputs.last}';
       });
     } catch (e) {
       setState(() => _statusMessage = 'خرابی: $e');
@@ -108,286 +124,222 @@ class _HomeScreenState extends State<HomeScreen> {
     final hasVideos = _videoPaths.isNotEmpty;
 
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('FFmpeg Studio'),
-        actions: [
-          ElevatedButton.icon(
-            onPressed: _isProcessing ? null : _pickVideos,
-            icon: const Icon(Icons.add),
-            label: const Text('Add Videos'),
+      appBar: PreferredSize(
+        preferredSize: const Size.fromHeight(64),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 20),
+          decoration: BoxDecoration(
+            color: const Color(0xFF151E32),
+            border: Border(bottom: BorderSide(color: Colors.white.withAlpha(18))),
           ),
-          const SizedBox(width: 12),
-          if (hasVideos)
-            TextButton(
-              onPressed: _isProcessing
-                  ? null
-                  : () => setState(() => _videoPaths.clear()),
-              child: const Text('Clear All'),
-            ),
-          const SizedBox(width: 16),
-        ],
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(
+                    colors: [Color(0xFF06B6D4), Color(0xFFA855F7)],
+                  ),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(Icons.bolt, color: Colors.white, size: 22),
+              ),
+              const SizedBox(width: 12),
+              const Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('FFmpeg Studio',
+                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, letterSpacing: 0.5)),
+                  Text('Pro Video & Audio Toolkit',
+                      style: TextStyle(fontSize: 11, color: Colors.white54)),
+                ],
+              ),
+              const Spacer(),
+              // Batch Mode Pill
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF0B1120),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: Colors.white.withAlpha(20)),
+                ),
+                child: Row(
+                  children: [
+                    const Text('Batch Mode', style: TextStyle(fontSize: 12, color: Colors.white70)),
+                    const SizedBox(width: 6),
+                    Switch(
+                      value: _batchMode,
+                      activeColor: const Color(0xFF06B6D4),
+                      onChanged: _isProcessing ? null : (v) => setState(() => _batchMode = v),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 14),
+              ElevatedButton.icon(
+                onPressed: _isProcessing ? null : _pickVideos,
+                icon: const Icon(Icons.add_rounded, size: 18),
+                label: const Text('Add Videos'),
+              ),
+              if (hasVideos) ...[
+                const SizedBox(width: 10),
+                OutlinedButton(
+                  onPressed: _isProcessing ? null : () => setState(() => _videoPaths.clear()),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.redAccent,
+                    side: BorderSide(color: Colors.redAccent.withAlpha(100)),
+                    padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 14),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  ),
+                  child: const Text('Clear'),
+                ),
+              ],
+            ],
+          ),
+        ),
       ),
       body: Row(
         children: [
-          // بائیں جانب: Drag & Drop اور ویڈیو لسٹ
+          // بائیں جانب: Drag & Drop ایریا اور ویڈیو لسٹ
           Expanded(
-            flex: 2,
-            child: DropTarget(
-              onDragEntered: (_) => setState(() => _isDragging = true),
-              onDragExited: (_) => setState(() => _isDragging = false),
-              onDragDone: (details) {
-                const validExts = {'.mp4', '.mov', '.mkv', '.avi', '.webm'};
-                final droppedVideos = details.files
-                    .map((f) => f.path)
-                    .where((path) => validExts.contains(p.extension(path).toLowerCase()))
-                    .toList();
-
-                setState(() {
-                  _isDragging = false;
-                  _videoPaths.addAll(droppedVideos);
-                  _statusMessage = '${_videoPaths.length} ویڈیوز تیار ہیں';
-                });
-              },
-              child: Container(
-                decoration: BoxDecoration(
-                  color: _isDragging ? Colors.blue.withAlpha(38) : Colors.transparent,
-                  border: _isDragging
-                      ? Border.all(color: Colors.blueAccent, width: 2)
-                      : null,
-                ),
-                child: !hasVideos
-                    ? const Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(Icons.video_call_outlined, size: 48, color: Colors.grey),
-                            SizedBox(height: 8),
-                            Text('ویڈیوز یہاں Drag & Drop کریں یا اوپر سے شامل کریں'),
-                          ],
+            flex: 5,
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: DropTarget(
+                onDragEntered: (_) => setState(() => _isDragging = true),
+                onDragExited: (_) => setState(() => _isDragging = false),
+                onDragDone: (details) {
+                  const validExts = {'.mp4', '.mov', '.mkv', '.avi', '.webm', '.flv', '.wmv'};
+                  final dropped = details.files
+                      .map((f) => f.path)
+                      .where((path) => validExts.contains(p.extension(path).toLowerCase()))
+                      .toList();
+                  setState(() {
+                    _isDragging = false;
+                    _videoPaths.addAll(dropped);
+                    _statusMessage = '${_videoPaths.length} ویڈیوز تیار ہیں';
+                  });
+                },
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 200),
+                  decoration: BoxDecoration(
+                    color: _isDragging
+                        ? const Color(0xFF06B6D4).withAlpha(30)
+                        : const Color(0xFF151E32),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color: _isDragging
+                          ? const Color(0xFF06B6D4)
+                          : Colors.white.withAlpha(18),
+                      width: _isDragging ? 2 : 1,
+                    ),
+                  ),
+                  child: !hasVideos
+                      ? Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.all(20),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF0B1120),
+                                  shape: BoxShape.circle,
+                                  border: Border.all(color: const Color(0xFF06B6D4).withAlpha(80)),
+                                ),
+                                child: const Icon(Icons.video_library_rounded,
+                                    size: 44, color: Color(0xFF06B6D4)),
+                              ),
+                              const SizedBox(height: 16),
+                              const Text('ویڈیوز یہاں Drag & Drop کریں',
+                                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                              const SizedBox(height: 6),
+                              const Text('MP4, MKV, MOV, AVI, WEBM سپورٹڈ ہیں',
+                                  style: TextStyle(fontSize: 12, color: Colors.white54)),
+                            ],
+                          ),
+                        )
+                      : ReorderableListView.builder(
+                          padding: const EdgeInsets.all(12),
+                          itemCount: _videoPaths.length,
+                          onReorder: (oldIndex, newIndex) {
+                            setState(() {
+                              if (newIndex > oldIndex) newIndex -= 1;
+                              final item = _videoPaths.removeAt(oldIndex);
+                              _videoPaths.insert(newIndex, item);
+                            });
+                          },
+                          itemBuilder: (context, index) {
+                            final path = _videoPaths[index];
+                            return Container(
+                              key: ValueKey(path + index.toString()),
+                              margin: const EdgeInsets.only(bottom: 8),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF0F172A),
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(color: Colors.white.withAlpha(15)),
+                              ),
+                              child: ListTile(
+                                leading: CircleAvatar(
+                                  backgroundColor: const Color(0xFF06B6D4).withAlpha(30),
+                                  child: Text('${index + 1}',
+                                      style: const TextStyle(
+                                          color: Color(0xFF06B6D4), fontWeight: FontWeight.bold)),
+                                ),
+                                title: Text(p.basename(path),
+                                    style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
+                                subtitle: Text(path,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 11, color: Colors.white54)),
+                                trailing: IconButton(
+                                  icon: const Icon(Icons.close_rounded, color: Colors.redAccent, size: 20),
+                                  onPressed: () => setState(() => _videoPaths.removeAt(index)),
+                                ),
+                              ),
+                            );
+                          },
                         ),
-                      )
-                    : ReorderableListView.builder(
-                        itemCount: _videoPaths.length,
-                        onReorder: (oldIndex, newIndex) {
-                          setState(() {
-                            if (newIndex > oldIndex) newIndex -= 1;
-                            final item = _videoPaths.removeAt(oldIndex);
-                            _videoPaths.insert(newIndex, item);
-                          });
-                        },
-                        itemBuilder: (context, index) {
-                          final path = _videoPaths[index];
-                          return ListTile(
-                            key: ValueKey(path + index.toString()),
-                            leading: const Icon(Icons.video_file),
-                            title: Text(p.basename(path)),
-                            subtitle: Text(path, maxLines: 1, overflow: TextOverflow.ellipsis),
-                            trailing: IconButton(
-                              icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
-                              onPressed: () => setState(() => _videoPaths.removeAt(index)),
-                            ),
-                          );
-                        },
-                      ),
+                ),
               ),
             ),
           ),
 
-          const VerticalDivider(width: 1),
-
-          // دائیں جانب: ایکشن بٹنز
+          // دائیں جانب: کیٹیگری ٹیبز اور ٹول کارڈز
           Expanded(
-            flex: 1,
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.all(16),
+            flex: 4,
+            child: Container(
+              margin: const EdgeInsets.fromLTRB(0, 16, 16, 16),
+              decoration: BoxDecoration(
+                color: const Color(0xFF151E32),
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: Colors.white.withAlpha(18)),
+              ),
               child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('Batch Mode (All Videos)',
-                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
-                    subtitle: Text(_batchMode ? 'تمام ویڈیوز پر لاگو ہوگا' : 'صرف پہلی ویڈیو پر'),
-                    value: _batchMode,
-                    onChanged: _isProcessing ? null : (v) => setState(() => _batchMode = v),
-                  ),
-                  const Divider(),
-
-                  ElevatedButton.icon(
-                    onPressed: (_isProcessing || _videoPaths.length < 2) ? null : _runMerge,
-                    icon: const Icon(Icons.merge_type),
-                    label: const Text('Merge All Videos'),
-                  ),
-                  const SizedBox(height: 10),
-                  ElevatedButton.icon(
-                    onPressed: (_isProcessing || !hasVideos)
-                        ? null
-                        : () => _runTool(
-                              (path, onProg) => FFmpegService.removeAudio(path, onProgress: onProg),
-                              'Removing Audio',
-                            ),
-                    icon: const Icon(Icons.volume_off),
-                    label: const Text('Remove Audio'),
-                  ),
-                  const SizedBox(height: 10),
-                  ElevatedButton.icon(
-                    onPressed: (_isProcessing || !hasVideos)
-                        ? null
-                        : () => _runTool(
-                              (path, onProg) => FFmpegService.extractAudio(path, onProgress: onProg),
-                              'Extracting MP3',
-                            ),
-                    icon: const Icon(Icons.audiotrack),
-                    label: const Text('Extract Audio (MP3)'),
-                  ),
-                  const SizedBox(height: 10),
-                  ElevatedButton.icon(
-                    onPressed: (_isProcessing || !hasVideos)
-                        ? null
-                        : () => _runTool(
-                              (path, onProg) => FFmpegService.compressVideo(path, onProgress: onProg),
-                              'Compressing',
-                            ),
-                    icon: const Icon(Icons.compress),
-                    label: const Text('Smart Compress'),
-                  ),
-
-                  const Divider(height: 28),
-
-                  const Text('Change Speed', style: TextStyle(fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: DropdownButtonFormField<double>(
-                          value: _selectedSpeed,
-                          decoration: const InputDecoration(
-                            border: OutlineInputBorder(),
-                            contentPadding: EdgeInsets.symmetric(horizontal: 10),
-                          ),
-                          items: const [
-                            DropdownMenuItem(value: 0.5, child: Text('0.5x (Slow)')),
-                            DropdownMenuItem(value: 1.25, child: Text('1.25x')),
-                            DropdownMenuItem(value: 1.5, child: Text('1.5x')),
-                            DropdownMenuItem(value: 2.0, child: Text('2.0x (Fast)')),
-                          ],
-                          onChanged: _isProcessing
-                              ? null
-                              : (v) => setState(() => _selectedSpeed = v ?? 2.0),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      ElevatedButton(
-                        onPressed: (_isProcessing || !hasVideos)
-                            ? null
-                            : () => _runTool(
-                                  (path, onProg) => FFmpegService.changeSpeed(
-                                    path,
-                                    _selectedSpeed,
-                                    onProgress: onProg,
-                                  ),
-                                  'Changing Speed',
-                                ),
-                        child: const Text('Apply'),
-                      ),
-                    ],
-                  ),
-
-                  const Divider(height: 28),
-
-                  const Text('Add Watermark / Logo', style: TextStyle(fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 8),
-                  OutlinedButton.icon(
-                    onPressed: _isProcessing ? null : _pickWatermark,
-                    icon: const Icon(Icons.image),
-                    label: Text(
-                      _watermarkPath == null
-                          ? 'Select Logo (PNG/JPG)'
-                          : p.basename(_watermarkPath!),
-                      overflow: TextOverflow.ellipsis,
+                  // 4 کیٹیگری ٹیبز
+                  Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Row(
+                      children: [
+                        _buildTabButton(0, Icons.movie_filter_rounded, 'Video'),
+                        const SizedBox(width: 6),
+                        _buildTabButton(1, Icons.audiotrack_rounded, 'Audio'),
+                        const SizedBox(width: 6),
+                        _buildTabButton(2, Icons.transform_rounded, 'Convert'),
+                        const SizedBox(width: 6),
+                        _buildTabButton(3, Icons.auto_awesome_rounded, 'Pro'),
+                      ],
                     ),
                   ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: DropdownButtonFormField<String>(
-                          value: _watermarkPosition,
-                          decoration: const InputDecoration(
-                            border: OutlineInputBorder(),
-                            contentPadding: EdgeInsets.symmetric(horizontal: 10),
-                          ),
-                          items: const [
-                            DropdownMenuItem(value: 'top_left', child: Text('Top Left')),
-                            DropdownMenuItem(value: 'top_right', child: Text('Top Right')),
-                            DropdownMenuItem(value: 'bottom_left', child: Text('Bottom Left')),
-                            DropdownMenuItem(value: 'bottom_right', child: Text('Bottom Right')),
-                          ],
-                          onChanged: _isProcessing
-                              ? null
-                              : (v) => setState(() => _watermarkPosition = v ?? 'bottom_right'),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      ElevatedButton(
-                        onPressed: (_isProcessing || !hasVideos || _watermarkPath == null)
-                            ? null
-                            : () => _runTool(
-                                  (path, onProg) => FFmpegService.addWatermark(
-                                    path,
-                                    _watermarkPath!,
-                                    position: _watermarkPosition,
-                                    onProgress: onProg,
-                                  ),
-                                  'Adding Watermark',
-                                ),
-                        child: const Text('Apply'),
-                      ),
-                    ],
-                  ),
+                  Divider(height: 1, color: Colors.white.withAlpha(18)),
 
-                  const Divider(height: 28),
-
-                  const Text('Trim Video', style: TextStyle(fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _startController,
-                          decoration: const InputDecoration(
-                            labelText: 'Start',
-                            border: OutlineInputBorder(),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: TextField(
-                          controller: _endController,
-                          decoration: const InputDecoration(
-                            labelText: 'End',
-                            border: OutlineInputBorder(),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  ElevatedButton.icon(
-                    onPressed: (_isProcessing || !hasVideos)
-                        ? null
-                        : () => _runTool(
-                              (path, onProg) => FFmpegService.trimVideo(
-                                path,
-                                _startController.text,
-                                _endController.text,
-                                onProgress: onProg,
-                              ),
-                              'Trimming',
-                            ),
-                    icon: const Icon(Icons.content_cut),
-                    label: const Text('Trim Video'),
+                  // ٹولز کا مواد
+                  Expanded(
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.all(16),
+                      child: _buildSelectedTabContent(hasVideos),
+                    ),
                   ),
                 ],
               ),
@@ -396,31 +348,638 @@ class _HomeScreenState extends State<HomeScreen> {
         ],
       ),
       bottomNavigationBar: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-        color: Colors.black26,
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+        decoration: BoxDecoration(
+          color: const Color(0xFF151E32),
+          border: Border(top: BorderSide(color: Colors.white.withAlpha(18))),
+        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             if (_isProcessing) ...[
-              LinearProgressIndicator(value: _progress > 0 ? _progress : null),
-              const SizedBox(height: 6),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(6),
+                child: LinearProgressIndicator(
+                  minHeight: 6,
+                  value: _progress > 0 ? _progress : null,
+                  backgroundColor: const Color(0xFF0B1120),
+                  color: const Color(0xFF06B6D4),
+                ),
+              ),
+              const SizedBox(height: 8),
             ],
             Row(
               children: [
+                Icon(
+                  _isProcessing ? Icons.sync : Icons.info_outline_rounded,
+                  size: 16,
+                  color: const Color(0xFF06B6D4),
+                ),
+                const SizedBox(width: 10),
                 Expanded(
-                  child: Text(_statusMessage, style: const TextStyle(fontSize: 13)),
+                  child: Text(_statusMessage,
+                      style: const TextStyle(fontSize: 12.5, color: Colors.white70)),
                 ),
                 if (_isProcessing && _progress > 0)
-                  Text(
-                    '${(_progress * 100).toStringAsFixed(0)}%',
-                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF06B6D4).withAlpha(35),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(
+                      '${(_progress * 100).toStringAsFixed(0)}%',
+                      style: const TextStyle(
+                          fontWeight: FontWeight.bold, fontSize: 12, color: Color(0xFF06B6D4)),
+                    ),
                   ),
               ],
             ),
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildTabButton(int index, IconData icon, String label) {
+    final isSelected = _selectedTab == index;
+    return Expanded(
+      child: InkWell(
+        onTap: () => setState(() => _selectedTab = index),
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          decoration: BoxDecoration(
+            gradient: isSelected
+                ? const LinearGradient(colors: [Color(0xFF06B6D4), Color(0xFFA855F7)])
+                : null,
+            color: isSelected ? null : const Color(0xFF0F172A),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Column(
+            children: [
+              Icon(icon, size: 18, color: isSelected ? Colors.white : Colors.white54),
+              const SizedBox(height: 4),
+              Text(label,
+                  style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
+                      color: isSelected ? Colors.white : Colors.white60)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildToolCard(String title, Widget child) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFF0F172A),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.white.withAlpha(15)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(title,
+              style: const TextStyle(
+                  fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF22D3EE))),
+          const SizedBox(height: 10),
+          child,
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSelectedTabContent(bool hasVideos) {
+    switch (_selectedTab) {
+      case 0:
+        return _buildVideoTab(hasVideos);
+      case 1:
+        return _buildAudioTab(hasVideos);
+      case 2:
+        return _buildConvertTab(hasVideos);
+      default:
+        return _buildProTab(hasVideos);
+    }
+  }
+
+  // ٹیب 1: ویڈیو ٹولز
+  Widget _buildVideoTab(bool hasVideos) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildToolCard(
+          'Merge Videos (Lossless)',
+          ElevatedButton.icon(
+            onPressed: (_isProcessing || _videoPaths.length < 2) ? null : _runMerge,
+            icon: const Icon(Icons.merge_type_rounded),
+            label: Text('Merge All (${_videoPaths.length} Videos)'),
+          ),
+        ),
+        _buildToolCard(
+          'Trim / Cut Video',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _startController,
+                      decoration: const InputDecoration(labelText: 'Start (00:00:00)'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: _endController,
+                      decoration: const InputDecoration(labelText: 'End (00:00:10)'),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              ElevatedButton.icon(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) => FFmpegService.trimVideo(
+                              path, _startController.text, _endController.text,
+                              onProgress: onProg),
+                          'Trimming',
+                        ),
+                icon: const Icon(Icons.content_cut_rounded),
+                label: const Text('Trim Video'),
+              ),
+            ],
+          ),
+        ),
+        _buildToolCard(
+          'Split Video (Equal Parts)',
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _splitController,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: 'Seconds per part'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ElevatedButton(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) => FFmpegService.splitVideo(
+                              path, int.tryParse(_splitController.text) ?? 60,
+                              onProgress: onProg),
+                          'Splitting',
+                        ),
+                child: const Text('Split'),
+              ),
+            ],
+          ),
+        ),
+        _buildToolCard(
+          'Change Speed',
+          Row(
+            children: [
+              Expanded(
+                child: DropdownButtonFormField<double>(
+                  value: _selectedSpeed,
+                  items: const [
+                    DropdownMenuItem(value: 0.5, child: Text('0.5x (Slow)')),
+                    DropdownMenuItem(value: 1.25, child: Text('1.25x')),
+                    DropdownMenuItem(value: 1.5, child: Text('1.5x')),
+                    DropdownMenuItem(value: 2.0, child: Text('2.0x (Fast)')),
+                  ],
+                  onChanged: _isProcessing ? null : (v) => setState(() => _selectedSpeed = v ?? 2.0),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ElevatedButton(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) =>
+                              FFmpegService.changeSpeed(path, _selectedSpeed, onProgress: onProg),
+                          'Changing Speed',
+                        ),
+                child: const Text('Apply'),
+              ),
+            ],
+          ),
+        ),
+        _buildToolCard(
+          'Resize Resolution',
+          Row(
+            children: [
+              Expanded(
+                child: DropdownButtonFormField<int>(
+                  value: _selectedHeight,
+                  items: const [
+                    DropdownMenuItem(value: 1080, child: Text('1080p (Full HD)')),
+                    DropdownMenuItem(value: 720, child: Text('720p (HD)')),
+                    DropdownMenuItem(value: 480, child: Text('480p (SD)')),
+                  ],
+                  onChanged: _isProcessing ? null : (v) => setState(() => _selectedHeight = v ?? 720),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ElevatedButton(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) =>
+                              FFmpegService.resizeVideo(path, _selectedHeight, onProgress: onProg),
+                          'Resizing',
+                        ),
+                child: const Text('Resize'),
+              ),
+            ],
+          ),
+        ),
+        _buildToolCard(
+          'Rotate / Flip Video',
+          Row(
+            children: [
+              Expanded(
+                child: DropdownButtonFormField<String>(
+                  value: _selectedRotate,
+                  items: const [
+                    DropdownMenuItem(value: '90_cw', child: Text('Rotate 90° Right')),
+                    DropdownMenuItem(value: '90_ccw', child: Text('Rotate 90° Left')),
+                    DropdownMenuItem(value: '180', child: Text('Rotate 180°')),
+                    DropdownMenuItem(value: 'hflip', child: Text('Mirror (Horizontal)')),
+                    DropdownMenuItem(value: 'vflip', child: Text('Flip (Vertical)')),
+                  ],
+                  onChanged: _isProcessing ? null : (v) => setState(() => _selectedRotate = v ?? '90_cw'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ElevatedButton(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) => FFmpegService.rotateFlipVideo(path, _selectedRotate,
+                              onProgress: onProg),
+                          'Rotating',
+                        ),
+                child: const Text('Apply'),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ٹیب 2: آڈیو ٹولز
+  Widget _buildAudioTab(bool hasVideos) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildToolCard(
+          'Remove Audio (Mute Video)',
+          ElevatedButton.icon(
+            onPressed: (_isProcessing || !hasVideos)
+                ? null
+                : () => _runTool(
+                      (path, onProg) => FFmpegService.removeAudio(path, onProgress: onProg),
+                      'Removing Audio',
+                    ),
+            icon: const Icon(Icons.volume_off_rounded),
+            label: const Text('Remove Audio (Lossless)'),
+          ),
+        ),
+        _buildToolCard(
+          'Extract Audio from Video',
+          Row(
+            children: [
+              Expanded(
+                child: DropdownButtonFormField<String>(
+                  value: _selectedAudioFormat,
+                  items: const [
+                    DropdownMenuItem(value: 'mp3', child: Text('MP3 (High Quality)')),
+                    DropdownMenuItem(value: 'wav', child: Text('WAV (Lossless)')),
+                  ],
+                  onChanged:
+                      _isProcessing ? null : (v) => setState(() => _selectedAudioFormat = v ?? 'mp3'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ElevatedButton(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) => FFmpegService.extractAudio(path,
+                              format: _selectedAudioFormat, onProgress: onProg),
+                          'Extracting Audio',
+                        ),
+                child: const Text('Extract'),
+              ),
+            ],
+          ),
+        ),
+        _buildToolCard(
+          'Replace / Add New Audio',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              OutlinedButton.icon(
+                onPressed: _isProcessing
+                    ? null
+                    : () => _pickSingleFile(FileType.audio, null, (p) => _replaceAudioPath = p),
+                icon: const Icon(Icons.music_note_rounded),
+                label: Text(
+                  _replaceAudioPath == null ? 'Select Audio File' : p.basename(_replaceAudioPath!),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(height: 8),
+              ElevatedButton(
+                onPressed: (_isProcessing || !hasVideos || _replaceAudioPath == null)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) => FFmpegService.replaceAudio(path, _replaceAudioPath!,
+                              onProgress: onProg),
+                          'Replacing Audio',
+                        ),
+                child: const Text('Replace Audio'),
+              ),
+            ],
+          ),
+        ),
+        _buildToolCard(
+          'Volume Boost / Adjust',
+          Row(
+            children: [
+              Expanded(
+                child: DropdownButtonFormField<double>(
+                  value: _selectedVolume,
+                  items: const [
+                    DropdownMenuItem(value: 0.5, child: Text('50% (Quieter)')),
+                    DropdownMenuItem(value: 1.5, child: Text('150% Boost')),
+                    DropdownMenuItem(value: 2.0, child: Text('200% Boost')),
+                    DropdownMenuItem(value: 3.0, child: Text('300% Max Boost')),
+                  ],
+                  onChanged: _isProcessing ? null : (v) => setState(() => _selectedVolume = v ?? 2.0),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ElevatedButton(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) =>
+                              FFmpegService.adjustVolume(path, _selectedVolume, onProgress: onProg),
+                          'Adjusting Volume',
+                        ),
+                child: const Text('Apply'),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ٹیب 3: کمپریشن اور کنورژن
+  Widget _buildConvertTab(bool hasVideos) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildToolCard(
+          'Smart Compress (H.264)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Compression Level (CRF):', style: TextStyle(fontSize: 12)),
+                  Text('$_compressCrf (${_compressCrf <= 23 ? "High Quality" : _compressCrf <= 28 ? "Balanced" : "Small Size"})',
+                      style: const TextStyle(
+                          fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF06B6D4))),
+                ],
+              ),
+              Slider(
+                value: _compressCrf.toDouble(),
+                min: 18,
+                max: 35,
+                divisions: 17,
+                activeColor: const Color(0xFF06B6D4),
+                onChanged: _isProcessing ? null : (v) => setState(() => _compressCrf = v.round()),
+              ),
+              ElevatedButton.icon(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) => FFmpegService.compressVideo(path,
+                              crf: _compressCrf, onProgress: onProg),
+                          'Compressing',
+                        ),
+                icon: const Icon(Icons.compress_rounded),
+                label: const Text('Compress Video'),
+              ),
+            ],
+          ),
+        ),
+        _buildToolCard(
+          'Convert Video Format',
+          Row(
+            children: [
+              Expanded(
+                child: DropdownButtonFormField<String>(
+                  value: _targetFormat,
+                  items: const [
+                    DropdownMenuItem(value: 'mp4', child: Text('MP4')),
+                    DropdownMenuItem(value: 'mkv', child: Text('MKV')),
+                    DropdownMenuItem(value: 'mov', child: Text('MOV')),
+                    DropdownMenuItem(value: 'avi', child: Text('AVI')),
+                    DropdownMenuItem(value: 'webm', child: Text('WEBM')),
+                  ],
+                  onChanged: _isProcessing ? null : (v) => setState(() => _targetFormat = v ?? 'mp4'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ElevatedButton(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) =>
+                              FFmpegService.convertFormat(path, _targetFormat, onProgress: onProg),
+                          'Converting',
+                        ),
+                child: const Text('Convert'),
+              ),
+            ],
+          ),
+        ),
+        _buildToolCard(
+          'Video to Animated GIF',
+          ElevatedButton.icon(
+            onPressed: (_isProcessing || !hasVideos)
+                ? null
+                : () => _runTool(
+                      (path, onProg) => FFmpegService.videoToGif(path, onProgress: onProg),
+                      'Creating GIF',
+                    ),
+            icon: const Icon(Icons.gif_box_rounded),
+            label: const Text('Convert to GIF'),
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ٹیب 4: پرو ٹولز (لوگو سائز، سب ٹائٹلز، فریم)
+  Widget _buildProTab(bool hasVideos) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildToolCard(
+          'Add Logo / Watermark (Custom Size)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              OutlinedButton.icon(
+                onPressed: _isProcessing
+                    ? null
+                    : () => _pickSingleFile(FileType.image, null, (p) => _watermarkPath = p),
+                icon: const Icon(Icons.image_rounded),
+                label: Text(
+                  _watermarkPath == null ? 'Select Logo (PNG/JPG)' : p.basename(_watermarkPath!),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Logo Size (Width):', style: TextStyle(fontSize: 12)),
+                  Text('${_logoWidth.round()} px',
+                      style: const TextStyle(
+                          fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF06B6D4))),
+                ],
+              ),
+              Slider(
+                value: _logoWidth,
+                min: 40,
+                max: 500,
+                divisions: 46,
+                activeColor: const Color(0xFFA855F7),
+                onChanged: _isProcessing ? null : (v) => setState(() => _logoWidth = v),
+              ),
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: _watermarkPosition,
+                      items: const [
+                        DropdownMenuItem(value: 'top_left', child: Text('Top Left')),
+                        DropdownMenuItem(value: 'top_right', child: Text('Top Right')),
+                        DropdownMenuItem(value: 'bottom_left', child: Text('Bottom Left')),
+                        DropdownMenuItem(value: 'bottom_right', child: Text('Bottom Right')),
+                        DropdownMenuItem(value: 'center', child: Text('Center')),
+                      ],
+                      onChanged: _isProcessing
+                          ? null
+                          : (v) => setState(() => _watermarkPosition = v ?? 'bottom_right'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  ElevatedButton(
+                    onPressed: (_isProcessing || !hasVideos || _watermarkPath == null)
+                        ? null
+                        : () => _runTool(
+                              (path, onProg) => FFmpegService.addWatermark(
+                                path,
+                                _watermarkPath!,
+                                position: _watermarkPosition,
+                                logoWidth: _logoWidth.round(),
+                                onProgress: onProg,
+                              ),
+                              'Adding Logo',
+                            ),
+                    child: const Text('Apply'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        _buildToolCard(
+          'Subtitles / Captions (SRT)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ElevatedButton.icon(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) => FFmpegService.extractSubtitles(path, onProgress: onProg),
+                          'Extracting SRT',
+                        ),
+                icon: const Icon(Icons.subtitles_rounded),
+                label: const Text('Extract SRT from Video'),
+              ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: _isProcessing
+                    ? null
+                    : () => _pickSingleFile(FileType.custom, ['srt'], (p) => _srtPath = p),
+                icon: const Icon(Icons.upload_file_rounded),
+                label: Text(
+                  _srtPath == null ? 'Select .SRT File to Burn' : p.basename(_srtPath!),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(height: 8),
+              ElevatedButton(
+                onPressed: (_isProcessing || !hasVideos || _srtPath == null)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) =>
+                              FFmpegService.burnSubtitles(path, _srtPath!, onProgress: onProg),
+                          'Burning Subtitles',
+                        ),
+                child: const Text('Burn Subtitles onto Video'),
+              ),
+            ],
+          ),
+        ),
+        _buildToolCard(
+          'Extract Thumbnail / Frame (JPG)',
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _frameTimeController,
+                  decoration: const InputDecoration(labelText: 'Time (00:00:05)'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ElevatedButton(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) => FFmpegService.extractFrame(
+                              path, _frameTimeController.text,
+                              onProgress: onProg),
+                          'Extracting Frame',
+                        ),
+                child: const Text('Save JPG'),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }
