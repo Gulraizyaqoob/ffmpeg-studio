@@ -5,6 +5,9 @@ import 'package:path/path.dart' as p;
 class FFmpegService {
   static String? _cachedFfmpegPath;
 
+  /// اگر یوزر نے اپنی مرضی کا Output Folder منتخب کیا ہو تو وہ یہاں سیو ہوگا
+  static String? customOutputDir;
+
   /// سسٹم میں انسٹال FFmpeg یا ایپ کے اندر موجود ffmpeg.exe خودکار تلاش کرتا ہے
   static String get ffmpegPath {
     if (_cachedFfmpegPath != null) return _cachedFfmpegPath!;
@@ -27,13 +30,18 @@ class FFmpegService {
     return 'ffmpeg';
   }
 
+  /// آؤٹ پٹ فولڈر طے کرنے کا ہیلپر
+  static String _getOutDir(String inputPath) {
+    return customOutputDir ?? p.dirname(inputPath);
+  }
+
   /// 1. ویڈیوز کو جوڑیں (Merge - Lossless)
   static Future<String> mergeVideos(
     List<String> inputPaths, {
     void Function(double progress)? onProgress,
   }) async {
-    final dir = p.dirname(inputPaths.first);
-    final listFile = File(p.join(dir, 'ffmpeg_merge_list.txt'));
+    final outDir = _getOutDir(inputPaths.first);
+    final listFile = File(p.join(p.dirname(inputPaths.first), 'ffmpeg_merge_list.txt'));
 
     final content = inputPaths
         .map((path) => "file '${path.replaceAll("'", "'\\''")}'")
@@ -41,7 +49,7 @@ class FFmpegService {
     await listFile.writeAsString(content);
 
     final outputPath = p.join(
-      dir,
+      outDir,
       'merged_${DateTime.now().millisecondsSinceEpoch}.mp4',
     );
 
@@ -81,13 +89,13 @@ class FFmpegService {
     String cutEnd, {
     void Function(double progress)? onProgress,
   }) async {
-    final dir = p.dirname(inputPath);
+    final tempDir = p.dirname(inputPath);
     final ext = p.extension(inputPath);
     final ts = DateTime.now().millisecondsSinceEpoch;
 
-    final part1 = File(p.join(dir, 'temp_part1_$ts$ext'));
-    final part2 = File(p.join(dir, 'temp_part2_$ts$ext'));
-    final listFile = File(p.join(dir, 'temp_cut_list_$ts.txt'));
+    final part1 = File(p.join(tempDir, 'temp_part1_$ts$ext'));
+    final part2 = File(p.join(tempDir, 'temp_part2_$ts$ext'));
+    final listFile = File(p.join(tempDir, 'temp_cut_list_$ts.txt'));
     final outputPath = _generateOutputPath(inputPath, '_cut');
 
     try {
@@ -121,7 +129,7 @@ class FFmpegService {
     int segmentSeconds, {
     void Function(double progress)? onProgress,
   }) async {
-    final dir = p.dirname(inputPath);
+    final dir = _getOutDir(inputPath);
     final name = p.basenameWithoutExtension(inputPath);
     final ext = p.extension(inputPath);
     final outputPattern = p.join(dir, '${name}_part_%03d$ext');
@@ -212,7 +220,7 @@ class FFmpegService {
     String format = 'mp3',
     void Function(double progress)? onProgress,
   }) async {
-    final dir = p.dirname(inputPath);
+    final dir = _getOutDir(inputPath);
     final name = p.basenameWithoutExtension(inputPath);
     final outputPath = p.join(dir, '${name}_audio.$format');
 
@@ -279,7 +287,7 @@ class FFmpegService {
     String targetExt, {
     void Function(double progress)? onProgress,
   }) async {
-    final dir = p.dirname(inputPath);
+    final dir = _getOutDir(inputPath);
     final name = p.basenameWithoutExtension(inputPath);
     final outputPath = p.join(dir, '${name}_converted.$targetExt');
 
@@ -293,7 +301,7 @@ class FFmpegService {
     String inputPath, {
     void Function(double progress)? onProgress,
   }) async {
-    final dir = p.dirname(inputPath);
+    final dir = _getOutDir(inputPath);
     final name = p.basenameWithoutExtension(inputPath);
     final outputPath = p.join(dir, '$name.gif');
 
@@ -343,7 +351,7 @@ class FFmpegService {
     String inputPath, {
     void Function(double progress)? onProgress,
   }) async {
-    final dir = p.dirname(inputPath);
+    final dir = _getOutDir(inputPath);
     final name = p.basenameWithoutExtension(inputPath);
     final outputPath = p.join(dir, '$name.srt');
 
@@ -377,7 +385,7 @@ class FFmpegService {
     String timestamp, {
     void Function(double progress)? onProgress,
   }) async {
-    final dir = p.dirname(inputPath);
+    final dir = _getOutDir(inputPath);
     final name = p.basenameWithoutExtension(inputPath);
     final outputPath = p.join(dir, '${name}_frame.jpg');
 
@@ -455,7 +463,7 @@ class FFmpegService {
   }
 
   static String _generateOutputPath(String inputPath, String suffix) {
-    final dir = p.dirname(inputPath);
+    final dir = _getOutDir(inputPath);
     final name = p.basenameWithoutExtension(inputPath);
     final ext = p.extension(inputPath);
     return p.join(dir, '$name$suffix$ext');
