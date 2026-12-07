@@ -17,12 +17,14 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _isDragging = false;
   bool _batchMode = true;
   double _progress = 0.0;
-  int _selectedTab = 0; // 0: Video, 1: Audio, 2: Convert, 3: Pro & Logo
+  int _selectedTab = 0;
   String _statusMessage = 'شروع کرنے کے لیے ویڈیوز یہاں Drag & Drop کریں یا اوپر سے شامل کریں';
 
   // ٹولز کی سیٹنگز
   final _startController = TextEditingController(text: '00:00:00');
   final _endController = TextEditingController(text: '00:00:10');
+  final _cutStartController = TextEditingController(text: '00:00:05');
+  final _cutEndController = TextEditingController(text: '00:00:10');
   final _splitController = TextEditingController(text: '60');
   final _frameTimeController = TextEditingController(text: '00:00:05');
 
@@ -156,7 +158,6 @@ class _HomeScreenState extends State<HomeScreen> {
                 ],
               ),
               const Spacer(),
-              // Batch Mode Pill
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                 decoration: BoxDecoration(
@@ -317,7 +318,6 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
               child: Column(
                 children: [
-                  // 4 کیٹیگری ٹیبز
                   Padding(
                     padding: const EdgeInsets.all(12),
                     child: Row(
@@ -334,7 +334,6 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                   Divider(height: 1, color: Colors.white.withAlpha(18)),
 
-                  // ٹولز کا مواد
                   Expanded(
                     child: SingleChildScrollView(
                       padding: const EdgeInsets.all(16),
@@ -515,6 +514,44 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                 icon: const Icon(Icons.content_cut_rounded),
                 label: const Text('Trim Video'),
+              ),
+            ],
+          ),
+        ),
+        _buildToolCard(
+          'Remove Middle Section (Cut Out)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _cutStartController,
+                      decoration: const InputDecoration(labelText: 'Remove From'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: _cutEndController,
+                      decoration: const InputDecoration(labelText: 'Remove To'),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              ElevatedButton.icon(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) => FFmpegService.removeSection(
+                              path, _cutStartController.text, _cutEndController.text,
+                              onProgress: onProg),
+                          'Removing Section',
+                        ),
+                icon: const Icon(Icons.auto_fix_high_rounded),
+                label: const Text('Remove Selected Part'),
               ),
             ],
           ),
