@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:media_kit/media_kit.dart';
 import 'screens/home_screen.dart';
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  MediaKit.ensureInitialized();
   runApp(const FFmpegStudioApp());
 }
 
@@ -18,8 +21,8 @@ class FFmpegStudioApp extends StatelessWidget {
         brightness: Brightness.dark,
         scaffoldBackgroundColor: const Color(0xFF0B1120),
         colorScheme: const ColorScheme.dark(
-          primary: Color(0xFF06B6D4), // Cyan Glow
-          secondary: Color(0xFFA855F7), // Purple Glow
+          primary: Color(0xFF06B6D4),
+          secondary: Color(0xFFA855F7),
           surface: Color(0xFF151E32),
         ),
         cardTheme: CardThemeData(
