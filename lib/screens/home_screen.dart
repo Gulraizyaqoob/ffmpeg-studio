@@ -2,6 +2,8 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:desktop_drop/desktop_drop.dart';
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path/path.dart' as p;
 import '../services/ffmpeg_service.dart';
 
@@ -21,9 +23,14 @@ class _HomeScreenState extends State<HomeScreen> {
   int _selectedTab = 0;
   String? _outputFolder;
   String? _lastOutputPath;
-  String _statusMessage = 'شروع کرنے کے لیے ویڈیوز یہاں Drag & Drop کریں یا اوپر سے شامل کریں';
+  String? _previewPath;
+  String _statusMessage = 'Ready. Drag & drop videos or click Add Videos to begin.';
 
-  // ٹولز کی سیٹنگز
+  // Built-in Video Player
+  late final Player _player = Player();
+  late final VideoController _videoController = VideoController(_player);
+
+  // Tool Settings
   final _startController = TextEditingController(text: '00:00:00');
   final _endController = TextEditingController(text: '00:00:10');
   final _cutStartController = TextEditingController(text: '00:00:05');
@@ -39,14 +46,32 @@ class _HomeScreenState extends State<HomeScreen> {
   int _compressCrf = 28;
   String _targetFormat = 'mp4';
 
-  // لوگو / واٹر مارک سیٹنگز
+  // Watermark Settings
   String? _watermarkPath;
   String _watermarkPosition = 'bottom_right';
   double _logoWidth = 150;
 
-  // آڈیو اور سب ٹائٹل فائلز
+  // Audio & Subtitle Files
   String? _replaceAudioPath;
   String? _srtPath;
+
+  @override
+  void dispose() {
+    _player.dispose();
+    _startController.dispose();
+    _endController.dispose();
+    _cutStartController.dispose();
+    _cutEndController.dispose();
+    _splitController.dispose();
+    _frameTimeController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadPreview(String path, {bool autoPlay = false}) async {
+    if (!File(path).existsSync()) return;
+    setState(() => _previewPath = path);
+    await _player.open(Media(path), play: autoPlay);
+  }
 
   Future<void> _pickVideos() async {
     final result = await FilePicker.platform.pickFiles(
@@ -54,10 +79,15 @@ class _HomeScreenState extends State<HomeScreen> {
       allowMultiple: true,
     );
     if (result != null) {
+      final newPaths = result.paths.whereType<String>().toList();
+      if (newPaths.isEmpty) return;
       setState(() {
-        _videoPaths.addAll(result.paths.whereType<String>());
-        _statusMessage = '${_videoPaths.length} ویڈیوز تیار ہیں';
+        _videoPaths.addAll(newPaths);
+        _statusMessage = '${_videoPaths.length} video(s) loaded. Click any video to preview.';
       });
+      if (_previewPath == null) {
+        await _loadPreview(newPaths.first, autoPlay: false);
+      }
     }
   }
 
@@ -69,7 +99,7 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         _outputFolder = selectedDir;
         FFmpegService.customOutputDir = selectedDir;
-        _statusMessage = 'Output Folder سیٹ ہو گیا: $selectedDir';
+        _statusMessage = 'Output folder set to: $selectedDir';
       });
     }
   }
@@ -78,11 +108,10 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       _outputFolder = null;
       FFmpegService.customOutputDir = null;
-      _statusMessage = 'اب فائلیں اصل ویڈیو کے فولڈر میں سیو ہوں گی';
+      _statusMessage = 'Output folder reset to original video folder.';
     });
   }
 
-  /// ایک کلک میں آؤٹ پٹ فولڈر کھولنے اور فائل ہائی لائٹ کرنے کا فنکشن
   Future<void> _openOutputFolder() async {
     final target = _lastOutputPath ?? _outputFolder;
     if (target == null) return;
@@ -116,7 +145,7 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       _isProcessing = true;
       _progress = 0.0;
-      _statusMessage = '$label شروع ہو رہا ہے...';
+      _statusMessage = '$label started...';
     });
 
     try {
@@ -132,10 +161,10 @@ class _HomeScreenState extends State<HomeScreen> {
       );
       setState(() {
         _lastOutputPath = outputs.last;
-        _statusMessage = 'مکمل! ${outputs.length} فائل(ز) محفوظ ہو گئیں:\n${outputs.last}';
+        _statusMessage = 'Done! Saved ${outputs.length} file(s). Last output: ${p.basename(outputs.last)}';
       });
     } catch (e) {
-      setState(() => _statusMessage = 'خرابی: $e');
+      setState(() => _statusMessage = 'Error: $e');
     } finally {
       setState(() => _isProcessing = false);
     }
@@ -145,7 +174,7 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       _isProcessing = true;
       _progress = 0.0;
-      _statusMessage = '${_videoPaths.length} ویڈیوز کو جوڑا جا رہا ہے...';
+      _statusMessage = 'Merging ${_videoPaths.length} videos...';
     });
     try {
       final output = await FFmpegService.mergeVideos(
@@ -154,13 +183,19 @@ class _HomeScreenState extends State<HomeScreen> {
       );
       setState(() {
         _lastOutputPath = output;
-        _statusMessage = 'مرج مکمل! فائل محفوظ:\n$output';
+        _statusMessage = 'Merge complete! Saved: ${p.basename(output)}';
       });
     } catch (e) {
-      setState(() => _statusMessage = 'خرابی: $e');
+      setState(() => _statusMessage = 'Error: $e');
     } finally {
       setState(() => _isProcessing = false);
     }
+  }
+
+  bool get _canPreviewLastOutput {
+    if (_lastOutputPath == null || !File(_lastOutputPath!).existsSync()) return false;
+    const playable = {'.mp4', '.mov', '.mkv', '.avi', '.webm', '.mp3', '.wav'};
+    return playable.contains(p.extension(_lastOutputPath!).toLowerCase());
   }
 
   @override
@@ -202,7 +237,7 @@ class _HomeScreenState extends State<HomeScreen> {
               const Spacer(),
               // Output Folder Selector
               Tooltip(
-                message: _outputFolder ?? 'Default: Same folder as video',
+                message: _outputFolder ?? 'Default: Same folder as input video',
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                   decoration: BoxDecoration(
@@ -246,7 +281,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
               const SizedBox(width: 12),
-              // Batch Mode Pill
+              // Batch Mode Toggle
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                 decoration: BoxDecoration(
@@ -275,7 +310,16 @@ class _HomeScreenState extends State<HomeScreen> {
               if (hasVideos) ...[
                 const SizedBox(width: 10),
                 OutlinedButton(
-                  onPressed: _isProcessing ? null : () => setState(() => _videoPaths.clear()),
+                  onPressed: _isProcessing
+                      ? null
+                      : () async {
+                          await _player.stop();
+                          setState(() {
+                            _videoPaths.clear();
+                            _previewPath = null;
+                            _statusMessage = 'All videos cleared.';
+                          });
+                        },
                   style: OutlinedButton.styleFrom(
                     foregroundColor: Colors.redAccent,
                     side: BorderSide(color: Colors.redAccent.withAlpha(100)),
@@ -291,7 +335,7 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       body: Row(
         children: [
-          // بائیں جانب: Drag & Drop ایریا اور ویڈیو لسٹ
+          // Left Panel: Built-in Video Preview Player + Added Videos List
           Expanded(
             flex: 5,
             child: Padding(
@@ -299,7 +343,7 @@ class _HomeScreenState extends State<HomeScreen> {
               child: DropTarget(
                 onDragEntered: (_) => setState(() => _isDragging = true),
                 onDragExited: (_) => setState(() => _isDragging = false),
-                onDragDone: (details) {
+                onDragDone: (details) async {
                   const validExts = {'.mp4', '.mov', '.mkv', '.avi', '.webm', '.flv', '.wmv'};
                   final dropped = details.files
                       .map((f) => f.path)
@@ -308,8 +352,11 @@ class _HomeScreenState extends State<HomeScreen> {
                   setState(() {
                     _isDragging = false;
                     _videoPaths.addAll(dropped);
-                    _statusMessage = '${_videoPaths.length} ویڈیوز تیار ہیں';
+                    _statusMessage = '${_videoPaths.length} video(s) ready.';
                   });
+                  if (_previewPath == null && dropped.isNotEmpty) {
+                    await _loadPreview(dropped.first, autoPlay: false);
+                  }
                 },
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 200),
@@ -325,7 +372,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       width: _isDragging ? 2 : 1,
                     ),
                   ),
-                  child: !hasVideos
+                  child: !hasVideos && _previewPath == null
                       ? Center(
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
@@ -341,61 +388,159 @@ class _HomeScreenState extends State<HomeScreen> {
                                     size: 44, color: Color(0xFF06B6D4)),
                               ),
                               const SizedBox(height: 16),
-                              const Text('ویڈیوز یہاں Drag & Drop کریں',
+                              const Text('Drag & Drop Videos Here',
                                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
                               const SizedBox(height: 6),
-                              const Text('MP4, MKV, MOV, AVI, WEBM سپورٹڈ ہیں',
+                              const Text('Supports MP4, MKV, MOV, AVI, WEBM',
                                   style: TextStyle(fontSize: 12, color: Colors.white54)),
                             ],
                           ),
                         )
-                      : ReorderableListView.builder(
-                          padding: const EdgeInsets.all(12),
-                          itemCount: _videoPaths.length,
-                          onReorder: (oldIndex, newIndex) {
-                            setState(() {
-                              if (newIndex > oldIndex) newIndex -= 1;
-                              final item = _videoPaths.removeAt(oldIndex);
-                              _videoPaths.insert(newIndex, item);
-                            });
-                          },
-                          itemBuilder: (context, index) {
-                            final path = _videoPaths[index];
-                            return Container(
-                              key: ValueKey(path + index.toString()),
-                              margin: const EdgeInsets.only(bottom: 8),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF0F172A),
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(color: Colors.white.withAlpha(15)),
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            // Video Preview Header Pill
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                              child: Row(
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF0B1120),
+                                      borderRadius: BorderRadius.circular(20),
+                                      border: Border.all(color: const Color(0xFF06B6D4).withAlpha(80)),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        const Icon(Icons.play_circle_outline_rounded,
+                                            size: 15, color: Color(0xFF06B6D4)),
+                                        const SizedBox(width: 6),
+                                        Text(
+                                          _previewPath == null
+                                              ? 'No Preview Loaded'
+                                              : 'Preview: ${p.basename(_previewPath!)}',
+                                          style: const TextStyle(
+                                              fontSize: 12, fontWeight: FontWeight.w500),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
                               ),
-                              child: ListTile(
-                                leading: CircleAvatar(
-                                  backgroundColor: const Color(0xFF06B6D4).withAlpha(30),
-                                  child: Text('${index + 1}',
-                                      style: const TextStyle(
-                                          color: Color(0xFF06B6D4), fontWeight: FontWeight.bold)),
+                            ),
+
+                            // Built-in Video Player Window
+                            Expanded(
+                              flex: 3,
+                              child: Container(
+                                margin: const EdgeInsets.symmetric(horizontal: 12),
+                                decoration: BoxDecoration(
+                                  color: Colors.black,
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: Colors.white.withAlpha(20)),
                                 ),
-                                title: Text(p.basename(path),
-                                    style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
-                                subtitle: Text(path,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(fontSize: 11, color: Colors.white54)),
-                                trailing: IconButton(
-                                  icon: const Icon(Icons.close_rounded, color: Colors.redAccent, size: 20),
-                                  onPressed: () => setState(() => _videoPaths.removeAt(index)),
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(12),
+                                  child: Video(controller: _videoController),
                                 ),
                               ),
-                            );
-                          },
+                            ),
+
+                            // Added Videos List Header
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Text(
+                                    'Added Videos (${_videoPaths.length})',
+                                    style: const TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.bold,
+                                        color: Colors.white70),
+                                  ),
+                                  const Text(
+                                    'Click to preview • Drag to reorder',
+                                    style: TextStyle(fontSize: 11, color: Colors.white38),
+                                  ),
+                                ],
+                              ),
+                            ),
+
+                            // Reorderable Video List
+                            Expanded(
+                              flex: 2,
+                              child: ReorderableListView.builder(
+                                padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                                itemCount: _videoPaths.length,
+                                onReorder: (oldIndex, newIndex) {
+                                  setState(() {
+                                    if (newIndex > oldIndex) newIndex -= 1;
+                                    final item = _videoPaths.removeAt(oldIndex);
+                                    _videoPaths.insert(newIndex, item);
+                                  });
+                                },
+                                itemBuilder: (context, index) {
+                                  final path = _videoPaths[index];
+                                  final isPreviewing = _previewPath == path;
+                                  return Container(
+                                    key: ValueKey(path + index.toString()),
+                                    margin: const EdgeInsets.only(bottom: 6),
+                                    decoration: BoxDecoration(
+                                      color: isPreviewing
+                                          ? const Color(0xFF06B6D4).withAlpha(25)
+                                          : const Color(0xFF0F172A),
+                                      borderRadius: BorderRadius.circular(10),
+                                      border: Border.all(
+                                        color: isPreviewing
+                                            ? const Color(0xFF06B6D4)
+                                            : Colors.white.withAlpha(15),
+                                      ),
+                                    ),
+                                    child: ListTile(
+                                      dense: true,
+                                      onTap: () => _loadPreview(path, autoPlay: true),
+                                      leading: CircleAvatar(
+                                        radius: 14,
+                                        backgroundColor: const Color(0xFF06B6D4).withAlpha(30),
+                                        child: isPreviewing
+                                            ? const Icon(Icons.play_arrow_rounded,
+                                                size: 16, color: Color(0xFF06B6D4))
+                                            : Text('${index + 1}',
+                                                style: const TextStyle(
+                                                    fontSize: 12,
+                                                    color: Color(0xFF06B6D4),
+                                                    fontWeight: FontWeight.bold)),
+                                      ),
+                                      title: Text(p.basename(path),
+                                          style: const TextStyle(
+                                              fontWeight: FontWeight.w600, fontSize: 13)),
+                                      subtitle: Text(path,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                              fontSize: 11, color: Colors.white54)),
+                                      trailing: IconButton(
+                                        icon: const Icon(Icons.close_rounded,
+                                            color: Colors.redAccent, size: 18),
+                                        onPressed: () =>
+                                            setState(() => _videoPaths.removeAt(index)),
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                            ),
+                          ],
                         ),
                 ),
               ),
             ),
           ),
 
-          // دائیں جانب: کیٹیگری ٹیبز اور ٹول کارڈز
+          // Right Panel: Category Tabs & Tool Cards
           Expanded(
             flex: 4,
             child: Container(
@@ -422,7 +567,6 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                   ),
                   Divider(height: 1, color: Colors.white.withAlpha(18)),
-
                   Expanded(
                     child: SingleChildScrollView(
                       padding: const EdgeInsets.all(16),
@@ -482,8 +626,22 @@ class _HomeScreenState extends State<HomeScreen> {
                           fontWeight: FontWeight.bold, fontSize: 12, color: Color(0xFF06B6D4)),
                     ),
                   ),
+                if (!_isProcessing && _canPreviewLastOutput) ...[
+                  const SizedBox(width: 10),
+                  OutlinedButton.icon(
+                    onPressed: () => _loadPreview(_lastOutputPath!, autoPlay: true),
+                    icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                    label: const Text('Preview Output'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFFA855F7),
+                      side: BorderSide(color: const Color(0xFFA855F7).withAlpha(140)),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                    ),
+                  ),
+                ],
                 if (!_isProcessing && (_lastOutputPath != null || _outputFolder != null)) ...[
-                  const SizedBox(width: 12),
+                  const SizedBox(width: 10),
                   OutlinedButton.icon(
                     onPressed: _openOutputFolder,
                     icon: const Icon(Icons.folder_open_rounded, size: 16),
@@ -570,7 +728,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  // ٹیب 1: ویڈیو ٹولز
+  // Tab 1: Video Tools
   Widget _buildVideoTab(bool hasVideos) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -779,7 +937,7 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  // ٹیب 2: آڈیو ٹولز
+  // Tab 2: Audio Tools
   Widget _buildAudioTab(bool hasVideos) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -889,7 +1047,7 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  // ٹیب 3: کمپریشن اور کنورژن
+  // Tab 3: Compress & Convert
   Widget _buildConvertTab(bool hasVideos) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -978,7 +1136,7 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  // ٹیب 4: پرو ٹولز (لوگو سائز، سب ٹائٹلز، فریم)
+  // Tab 4: Pro Tools
   Widget _buildProTab(bool hasVideos) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
