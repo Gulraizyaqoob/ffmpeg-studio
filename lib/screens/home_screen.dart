@@ -2535,4 +2535,161 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                   const SizedBox(width: 8),
                   ElevatedButton(
-                    on
+                    onPressed: (_isProcessing ||
+                            !hasVideos ||
+                            (!_isTextWatermark && _watermarkPath == null))
+                        ? null
+                        : () => _isTextWatermark
+                            ? _runTool(
+                                (path, onProg) => FFmpegService.addTextWatermark(
+                                  path,
+                                  _wmTextController.text,
+                                  fontPath: _activeFontPath,
+                                  fontSize: _wmTextSize.round(),
+                                  fontColor: _wmTextColor,
+                                  opacity: _wmOpacity,
+                                  position: _watermarkPosition,
+                                  onProgress: onProg,
+                                ),
+                                'Adding Text Watermark',
+                              )
+                            : _runTool(
+                                (path, onProg) => FFmpegService.addWatermark(
+                                  path,
+                                  _watermarkPath!,
+                                  position: _watermarkPosition,
+                                  logoWidth: _logoWidth.round(),
+                                  onProgress: onProg,
+                                ),
+                                'Adding Logo',
+                              ),
+                    child: const Text('Apply'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        _buildToolCard(
+          'Subtitles / Captions (SRT)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ElevatedButton.icon(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) => FFmpegService.extractSubtitles(path, onProgress: onProg),
+                          'Extracting SRT',
+                        ),
+                icon: const Icon(Icons.subtitles_rounded),
+                label: const Text('Extract SRT from Video'),
+              ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: _isProcessing
+                    ? null
+                    : () => _pickSingleFile(FileType.custom, ['srt'], (p) => _srtPath = p),
+                icon: const Icon(Icons.upload_file_rounded),
+                label: Text(
+                  _srtPath == null ? 'Select .SRT File to Burn' : p.basename(_srtPath!),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(height: 8),
+              ElevatedButton(
+                onPressed: (_isProcessing || !hasVideos || _srtPath == null)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) =>
+                              FFmpegService.burnSubtitles(path, _srtPath!, onProgress: onProg),
+                          'Burning Subtitles',
+                        ),
+                child: const Text('Burn Subtitles onto Video'),
+              ),
+            ],
+          ),
+        ),
+        _buildToolCard(
+          'Extract Thumbnail / Frame (JPG)',
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _frameTimeController,
+                  decoration: const InputDecoration(labelText: 'Time (00:00:05)'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ElevatedButton(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) => FFmpegService.extractFrame(
+                              path, _frameTimeController.text,
+                              onProgress: onProg),
+                          'Extracting Frame',
+                        ),
+                child: const Text('Save JPG'),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Custom Painter for the Timeline Time Ruler (00:00, 00:05, 00:10...)
+class _TimeRulerPainter extends CustomPainter {
+  final double pixelsPerSecond;
+  final double totalSeconds;
+
+  _TimeRulerPainter({
+    required this.pixelsPerSecond,
+    required this.totalSeconds,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final majorPaint = Paint()
+      ..color = Colors.white38
+      ..strokeWidth = 1.2;
+    final minorPaint = Paint()
+      ..color = Colors.white12
+      ..strokeWidth = 1.0;
+
+    final step = pixelsPerSecond >= 40 ? 1 : (pixelsPerSecond >= 20 ? 5 : 10);
+
+    for (int sec = 0; sec <= totalSeconds.ceil(); sec++) {
+      final x = sec * pixelsPerSecond;
+      if (x > size.width) break;
+
+      final isMajor = sec % step == 0;
+      canvas.drawLine(
+        Offset(x, isMajor ? size.height - 12 : size.height - 6),
+        Offset(x, size.height),
+        isMajor ? majorPaint : minorPaint,
+      );
+
+      if (isMajor) {
+        final mins = (sec ~/ 60).toString().padLeft(2, '0');
+        final secs = (sec % 60).toString().padLeft(2, '0');
+        final tp = TextPainter(
+          text: TextSpan(
+            text: '$mins:$secs',
+            style: const TextStyle(color: Colors.white54, fontSize: 10, fontFamily: 'Consolas'),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        tp.paint(canvas, Offset(x + 3, 4));
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _TimeRulerPainter oldDelegate) {
+    return oldDelegate.pixelsPerSecond != pixelsPerSecond ||
+        oldDelegate.totalSeconds != totalSeconds;
+  }
+}
