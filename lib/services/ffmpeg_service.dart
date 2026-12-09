@@ -2,13 +2,50 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
 
+/// ملٹی لیئر ٹائم لائن کے لیے لیئر ماڈل
+class TimelineLayer {
+  final String id;
+  final String type; // 'image', 'text', 'audio'
+  String name;
+  String content; // File path for image/audio, or text string for text
+  double startSec;
+  double endSec;
+  String position; // top_left, top_right, bottom_left, bottom_right, center, top, bottom
+  int size; // width px for image, font size for text
+  String color;
+  String fontPath;
+  bool isVisible;
+
+  TimelineLayer({
+    required this.id,
+    required this.type,
+    required this.name,
+    required this.content,
+    this.startSec = 0,
+    this.endSec = 10,
+    this.position = 'center',
+    this.size = 48,
+    this.color = 'white',
+    this.fontPath = r'C:\Windows\Fonts\arial.ttf',
+    this.isVisible = true,
+  });
+}
+
 class FFmpegService {
   static String? _cachedFfmpegPath;
-
-  /// اگر یوزر نے اپنی مرضی کا Output Folder منتخب کیا ہو تو وہ یہاں سیو ہوگا
   static String? customOutputDir;
 
-  /// سسٹم میں انسٹال FFmpeg یا ایپ کے اندر موجود ffmpeg.exe خودکار تلاش کرتا ہے
+  static const Map<String, String> windowsFonts = {
+    'Arial': r'C:\Windows\Fonts\arial.ttf',
+    'Arial Bold': r'C:\Windows\Fonts\arialbd.ttf',
+    'Impact': r'C:\Windows\Fonts\impact.ttf',
+    'Verdana': r'C:\Windows\Fonts\verdana.ttf',
+    'Georgia': r'C:\Windows\Fonts\georgia.ttf',
+    'Tahoma': r'C:\Windows\Fonts\tahoma.ttf',
+    'Times New Roman': r'C:\Windows\Fonts\times.ttf',
+    'Consolas': r'C:\Windows\Fonts\consola.ttf',
+  };
+
   static String get ffmpegPath {
     if (_cachedFfmpegPath != null) return _cachedFfmpegPath!;
 
@@ -30,12 +67,153 @@ class FFmpegService {
     return 'ffmpeg';
   }
 
-  /// آؤٹ پٹ فولڈر طے کرنے کا ہیلپر
   static String _getOutDir(String inputPath) {
     return customOutputDir ?? p.dirname(inputPath);
   }
 
-  /// 1. ویڈیوز کو جوڑیں (Merge - Lossless)
+  static String _escapeFontPath(String path) {
+    return path.replaceAll('\\', '/').replaceAll(':', '\\:');
+  }
+
+  static String _escapeText(String text) {
+    return text
+        .replaceAll('\\', '\\\\')
+        .replaceAll("'", "\\'")
+        .replaceAll(':', '\\:');
+  }
+
+  static Future<double> _getDurationSeconds(String inputPath) async {
+    final result = await Process.run(ffmpegPath, ['-i', inputPath]);
+    final stderrStr = result.stderr.toString();
+    final match = RegExp(r'Duration:\s(\d+):(\d+):(\d+\.\d+)').firstMatch(stderrStr);
+    if (match != null) {
+      return _toSeconds(match);
+    }
+    return 5.0;
+  }
+
+  /// Export Multi-Layer Timeline (Base Video + Unlimited Image, Text & Audio Layers)
+  static Future<String> exportTimeline(
+    String baseVideoPath,
+    List<TimelineLayer> layers, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final activeLayers = layers.where((l) => l.isVisible).toList();
+    if (activeLayers.isEmpty) {
+      throw Exception('No visible layers to export. Add or enable at least one layer.');
+    }
+
+    final outputPath = _generateOutputPath(baseVideoPath, '_timeline');
+    final args = <String>['-y', '-i', baseVideoPath];
+
+    final imageLayers = activeLayers.where((l) => l.type == 'image').toList();
+    final textLayers = activeLayers.where((l) => l.type == 'text').toList();
+    final audioLayers = activeLayers.where((l) => l.type == 'audio').toList();
+
+    // Add all image and audio inputs
+    final imageInputIndices = <int>[];
+    int nextInputIdx = 1;
+    for (final img in imageLayers) {
+      args.addAll(['-i', img.content]);
+      imageInputIndices.add(nextInputIdx++);
+    }
+
+    final audioInputIndices = <int>[];
+    for (final aud in audioLayers) {
+      args.addAll(['-i', aud.content]);
+      audioInputIndices.add(nextInputIdx++);
+    }
+
+    final filterParts = <String>[];
+    String currentV = '[0:v]';
+    int step = 0;
+
+    // 1. Stack Image Overlay Layers
+    final overlayPosMap = {
+      'top_left': '20:20',
+      'top_right': 'W-w-20:20',
+      'bottom_left': '20:H-h-20',
+      'bottom_right': 'W-w-20:H-h-20',
+      'center': '(W-w)/2:(H-h)/2',
+      'top': '(W-w)/2:20',
+      'bottom': '(W-w)/2:H-h-20',
+    };
+
+    for (int i = 0; i < imageLayers.length; i++) {
+      final layer = imageLayers[i];
+      final inp = imageInputIndices[i];
+      final scaledLabel = '[img$i]';
+      final nextV = '[v${++step}]';
+      final xy = overlayPosMap[layer.position] ?? '(W-w)/2:(H-h)/2';
+
+      filterParts.add('[$inp:v]scale=${layer.size}:-1$scaledLabel');
+      filterParts.add(
+        "$currentV${scaledLabel}overlay=$xy:enable='between(t,${layer.startSec},${layer.endSec})'$nextV",
+      );
+      currentV = nextV;
+    }
+
+    // 2. Stack Text Layers
+    final textPosMap = {
+      'top_left': 'x=30:y=30',
+      'top_right': 'x=w-text_w-30:y=30',
+      'bottom_left': 'x=30:y=h-text_h-30',
+      'bottom_right': 'x=w-text_w-30:y=h-text_h-30',
+      'top': 'x=(w-text_w)/2:y=40',
+      'center': 'x=(w-text_w)/2:y=(h-text_h)/2',
+      'bottom': 'x=(w-text_w)/2:y=h-text_h-40',
+    };
+
+    for (int i = 0; i < textLayers.length; i++) {
+      final layer = textLayers[i];
+      final nextV = '[v${++step}]';
+      final xy = textPosMap[layer.position] ?? 'x=(w-text_w)/2:y=(h-text_h)/2';
+      final fontEsc = _escapeFontPath(layer.fontPath);
+      final textEsc = _escapeText(layer.content);
+
+      filterParts.add(
+        "${currentV}drawtext=fontfile='$fontEsc':text='$textEsc':"
+        "fontcolor=${layer.color}:fontsize=${layer.size}:$xy:"
+        "box=1:boxcolor=black@0.45:boxborderw=8:"
+        "enable='between(t,${layer.startSec},${layer.endSec})'$nextV",
+      );
+      currentV = nextV;
+    }
+
+    // 3. Mix Audio Layers if any
+    String audioMap = '0:a?';
+    if (audioLayers.isNotEmpty) {
+      final mixInputs = <String>['[0:a]'];
+      for (int i = 0; i < audioLayers.length; i++) {
+        final delayMs = (audioLayers[i].startSec * 1000).round();
+        final delayedLabel = '[aud$i]';
+        filterParts.add('[${audioInputIndices[i]}:a]adelay=$delayMs|$delayMs$delayedLabel');
+        mixInputs.add(delayedLabel);
+      }
+      filterParts.add(
+        '${mixInputs.join('')}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=2[aout]',
+      );
+      audioMap = '[aout]';
+    }
+
+    if (filterParts.isNotEmpty) {
+      args.addAll(['-filter_complex', filterParts.join(';')]);
+      args.addAll(['-map', currentV, '-map', audioMap]);
+    }
+
+    args.addAll([
+      '-c:v', 'libx264',
+      '-preset', 'fast',
+      '-crf', '23',
+      if (audioLayers.isEmpty) ...['-c:a', 'copy'] else ...['-c:a', 'aac'],
+      outputPath,
+    ]);
+
+    await _runCommand(args, onProgress: onProgress);
+    return outputPath;
+  }
+
+  /// 1. Merge Videos (Lossless - Fast)
   static Future<String> mergeVideos(
     List<String> inputPaths, {
     void Function(double progress)? onProgress,
@@ -66,7 +244,69 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 2. ویڈیو ٹرم کریں (Cut)
+  /// 1B. Merge Videos WITH Transitions (Dissolve, Fade, Wipe, Slide)
+  static Future<String> mergeWithTransition(
+    List<String> inputPaths, {
+    String transition = 'dissolve',
+    double duration = 1.0,
+    void Function(double progress)? onProgress,
+  }) async {
+    if (inputPaths.length < 2) {
+      throw Exception('Please add at least 2 videos for transitions.');
+    }
+
+    final outDir = _getOutDir(inputPaths.first);
+    final outputPath = p.join(
+      outDir,
+      'transition_${transition}_${DateTime.now().millisecondsSinceEpoch}.mp4',
+    );
+
+    final durations = <double>[];
+    for (final path in inputPaths) {
+      durations.add(await _getDurationSeconds(path));
+    }
+
+    final args = <String>['-y'];
+    for (final path in inputPaths) {
+      args.addAll(['-i', path]);
+    }
+
+    final filterParts = <String>[];
+    for (int i = 0; i < inputPaths.length; i++) {
+      filterParts.add(
+        '[$i:v]fps=30,scale=1280:720:force_original_aspect_ratio=decrease,'
+        'pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v$i]',
+      );
+    }
+
+    double offset = (durations[0] - duration).clamp(0.1, double.infinity);
+    String prevLabel = '[v0]';
+    for (int i = 1; i < inputPaths.length; i++) {
+      final outLabel = i == inputPaths.length - 1 ? '[vout]' : '[vx$i]';
+      filterParts.add(
+        '$prevLabel[v$i]xfade=transition=$transition:duration=${duration.toStringAsFixed(2)}:offset=${offset.toStringAsFixed(2)}$outLabel',
+      );
+      prevLabel = outLabel;
+      if (i < inputPaths.length - 1) {
+        offset += (durations[i] - duration).clamp(0.1, double.infinity);
+      }
+    }
+
+    args.addAll([
+      '-filter_complex', filterParts.join(';'),
+      '-map', '[vout]',
+      '-c:v', 'libx264',
+      '-preset', 'fast',
+      '-crf', '23',
+      '-pix_fmt', 'yuv420p',
+      outputPath,
+    ]);
+
+    await _runCommand(args, onProgress: onProgress);
+    return outputPath;
+  }
+
+  /// 2. Trim / Cut Video (Lossless)
   static Future<String> trimVideo(
     String inputPath,
     String startTime,
@@ -82,7 +322,7 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 2B. ویڈیو کے بیچ میں سے غیر ضروری حصہ نکالیں (Remove Middle Section - Lossless)
+  /// 2B. Remove Middle Section (Lossless)
   static Future<String> removeSection(
     String inputPath,
     String cutStart,
@@ -123,7 +363,26 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 3. ویڈیو کو برابر حصوں میں تقسیم کریں (Split by Seconds)
+  /// 2C. Blade Tool: Split Video into 2 Clips at Exact Timestamp (Lossless)
+  static Future<List<String>> bladeSplitAt(
+    String inputPath,
+    String splitTime, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final part1Path = _generateOutputPath(inputPath, '_part1');
+    final part2Path = _generateOutputPath(inputPath, '_part2');
+
+    onProgress?.call(0.25);
+    await _runCommand(['-y', '-i', inputPath, '-to', splitTime, '-c', 'copy', part1Path]);
+
+    onProgress?.call(0.65);
+    await _runCommand(['-y', '-ss', splitTime, '-i', inputPath, '-c', 'copy', part2Path]);
+
+    onProgress?.call(1.0);
+    return [part1Path, part2Path];
+  }
+
+  /// 3. Split Video (Equal Parts)
   static Future<String> splitVideo(
     String inputPath,
     int segmentSeconds, {
@@ -144,7 +403,7 @@ class FFmpegService {
     return dir;
   }
 
-  /// 4. ویڈیو کی رفتار بدلیں (Speed)
+  /// 4. Change Speed
   static Future<String> changeSpeed(
     String inputPath,
     double speed, {
@@ -163,7 +422,7 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 5. ریزولوشن تبدیل کریں (Resize: 1080p, 720p, 480p)
+  /// 5. Resize Resolution
   static Future<String> resizeVideo(
     String inputPath,
     int targetHeight, {
@@ -180,7 +439,7 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 6. ویڈیو گھمائیں یا الٹائیں (Rotate / Flip)
+  /// 6. Rotate / Flip Video
   static Future<String> rotateFlipVideo(
     String inputPath,
     String mode, {
@@ -203,7 +462,7 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 7. آڈیو ریموو کریں (Lossless)
+  /// 7. Remove Audio (Lossless)
   static Future<String> removeAudio(
     String inputPath, {
     void Function(double progress)? onProgress,
@@ -214,7 +473,7 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 8. ویڈیو سے صرف آڈیو نکالیں (MP3 یا WAV)
+  /// 8. Extract Audio (MP3 or WAV)
   static Future<String> extractAudio(
     String inputPath, {
     String format = 'mp3',
@@ -232,7 +491,7 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 9. ویڈیو میں نئی آڈیو یا میوزک لگائیں (Replace Audio)
+  /// 9. Replace Audio
   static Future<String> replaceAudio(
     String inputPath,
     String audioPath, {
@@ -248,7 +507,7 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 10. والیوم کم یا زیادہ کریں (Volume Boost)
+  /// 10. Volume Boost / Adjust
   static Future<String> adjustVolume(
     String inputPath,
     double volumeMultiplier, {
@@ -265,7 +524,7 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 11. اسمارٹ کمپریس (سائز کم کریں)
+  /// 11. Smart Compress (H.264)
   static Future<String> compressVideo(
     String inputPath, {
     int crf = 28,
@@ -281,7 +540,7 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 12. فارمیٹ تبدیل کریں (MP4, MKV, MOV, AVI, WEBM)
+  /// 12. Convert Format
   static Future<String> convertFormat(
     String inputPath,
     String targetExt, {
@@ -296,7 +555,7 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 13. ویڈیو سے GIF بنائیں
+  /// 13. Video to Animated GIF
   static Future<String> videoToGif(
     String inputPath, {
     void Function(double progress)? onProgress,
@@ -314,7 +573,7 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 14. ویڈیو پر لوگو / واٹر مارک لگائیں (اپنی مرضی کے سائز کے ساتھ)
+  /// 14A. Add Image Logo Watermark (Custom Size)
   static Future<String> addWatermark(
     String inputPath,
     String logoPath, {
@@ -346,7 +605,45 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 15. ویڈیو سے SRT کیپشنز نکالیں (Extract Subtitles)
+  /// 14B. Add Text Watermark (Font, Size, Color, Opacity, Position)
+  static Future<String> addTextWatermark(
+    String inputPath,
+    String text, {
+    String fontPath = r'C:\Windows\Fonts\arial.ttf',
+    int fontSize = 36,
+    String fontColor = 'white',
+    double opacity = 0.6,
+    String position = 'bottom_right',
+    void Function(double progress)? onProgress,
+  }) async {
+    final outputPath = _generateOutputPath(inputPath, '_textwm');
+    final safeText = _escapeText(text);
+    final safeFont = _escapeFontPath(fontPath);
+
+    final posMap = {
+      'top_left': 'x=25:y=25',
+      'top_right': 'x=w-text_w-25:y=25',
+      'bottom_left': 'x=25:y=h-text_h-25',
+      'bottom_right': 'x=w-text_w-25:y=h-text_h-25',
+      'center': 'x=(w-text_w)/2:y=(h-text_h)/2',
+    };
+    final xy = posMap[position] ?? 'x=w-text_w-25:y=h-text_h-25';
+
+    final drawText =
+        "drawtext=fontfile='$safeFont':text='$safeText':"
+        "fontcolor=$fontColor@${opacity.toStringAsFixed(2)}:fontsize=$fontSize:$xy";
+
+    final args = [
+      '-y', '-i', inputPath,
+      '-vf', drawText,
+      '-c:a', 'copy',
+      outputPath,
+    ];
+    await _runCommand(args, onProgress: onProgress);
+    return outputPath;
+  }
+
+  /// 15. Extract Subtitles (SRT)
   static Future<String> extractSubtitles(
     String inputPath, {
     void Function(double progress)? onProgress,
@@ -360,7 +657,7 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 16. ویڈیو پر SRT سب ٹائٹلز چسپاں کریں (Burn Subtitles)
+  /// 16. Burn Subtitles (SRT)
   static Future<String> burnSubtitles(
     String inputPath,
     String srtPath, {
@@ -379,7 +676,7 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// 17. ویڈیو سے تصویر / تھمب نیل نکالیں (Extract Frame)
+  /// 17. Extract Thumbnail / Frame (JPG)
   static Future<String> extractFrame(
     String inputPath,
     String timestamp, {
@@ -397,7 +694,70 @@ class FFmpegService {
     return outputPath;
   }
 
-  /// بیچ پروسیسنگ (ایک ساتھ سب ویڈیوز پر چلائیں)
+  /// 18. Add Text Overlay (With Font Selector)
+  static Future<String> addTextOverlay(
+    String inputPath,
+    String text, {
+    String fontPath = r'C:\Windows\Fonts\arial.ttf',
+    int fontSize = 48,
+    String fontColor = 'white',
+    String position = 'bottom',
+    double startSec = 0,
+    double endSec = 10,
+    void Function(double progress)? onProgress,
+  }) async {
+    final outputPath = _generateOutputPath(inputPath, '_text');
+    final safeText = _escapeText(text);
+    final safeFont = _escapeFontPath(fontPath);
+
+    final posMap = {
+      'top': 'x=(w-text_w)/2:y=40',
+      'center': 'x=(w-text_w)/2:y=(h-text_h)/2',
+      'bottom': 'x=(w-text_w)/2:y=h-text_h-40',
+    };
+    final xy = posMap[position] ?? 'x=(w-text_w)/2:y=h-text_h-40';
+
+    final drawText =
+        "drawtext=fontfile='$safeFont':text='$safeText':"
+        "fontcolor=$fontColor:fontsize=$fontSize:$xy:"
+        "box=1:boxcolor=black@0.5:boxborderw=8:"
+        "enable='between(t,$startSec,$endSec)'";
+
+    final args = [
+      '-y', '-i', inputPath,
+      '-vf', drawText,
+      '-c:a', 'copy',
+      outputPath,
+    ];
+    await _runCommand(args, onProgress: onProgress);
+    return outputPath;
+  }
+
+  /// 19. Color Grading (Brightness, Contrast, Saturation)
+  static Future<String> adjustColors(
+    String inputPath, {
+    double brightness = 0.0,
+    double contrast = 1.0,
+    double saturation = 1.0,
+    void Function(double progress)? onProgress,
+  }) async {
+    final outputPath = _generateOutputPath(inputPath, '_colored');
+    final eqFilter =
+        'eq=brightness=${brightness.toStringAsFixed(2)}:'
+        'contrast=${contrast.toStringAsFixed(2)}:'
+        'saturation=${saturation.toStringAsFixed(2)}';
+
+    final args = [
+      '-y', '-i', inputPath,
+      '-vf', eqFilter,
+      '-c:a', 'copy',
+      outputPath,
+    ];
+    await _runCommand(args, onProgress: onProgress);
+    return outputPath;
+  }
+
+  /// Batch Processing
   static Future<List<String>> runBatch(
     List<String> inputPaths,
     Future<String> Function(String path) task, {
@@ -413,7 +773,6 @@ class FFmpegService {
     return outputs;
   }
 
-  /// FFmpeg چلانے اور لائیو فیصد نکالنے کا انجن
   static Future<void> _runCommand(
     List<String> args, {
     void Function(double progress)? onProgress,
