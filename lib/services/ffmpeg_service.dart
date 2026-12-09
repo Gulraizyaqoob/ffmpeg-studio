@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
 
-/// ملٹی لیئر ٹائم لائن کے لیے لیئر ماڈل
+/// ملٹی لیئر ٹائم لائن کے لیے لیئر ماڈل (X, Y فری ڈریگنگ کے ساتھ)
 class TimelineLayer {
   final String id;
   final String type; // 'image', 'text', 'audio'
@@ -10,7 +10,9 @@ class TimelineLayer {
   String content; // File path for image/audio, or text string for text
   double startSec;
   double endSec;
-  String position; // top_left, top_right, bottom_left, bottom_right, center, top, bottom
+  String position; // preset name
+  double xPos; // 0.0 (left) to 1.0 (right)
+  double yPos; // 0.0 (top) to 1.0 (bottom)
   int size; // width px for image, font size for text
   String color;
   String fontPath;
@@ -24,11 +26,33 @@ class TimelineLayer {
     this.startSec = 0,
     this.endSec = 10,
     this.position = 'center',
+    double? xPos,
+    double? yPos,
     this.size = 48,
     this.color = 'white',
     this.fontPath = r'C:\Windows\Fonts\arial.ttf',
     this.isVisible = true,
-  });
+  })  : xPos = xPos ?? presetToXY(position).$1,
+        yPos = yPos ?? presetToXY(position).$2;
+
+  static (double, double) presetToXY(String pos) {
+    switch (pos) {
+      case 'top_left':
+        return (0.04, 0.05);
+      case 'top':
+        return (0.5, 0.05);
+      case 'top_right':
+        return (0.96, 0.05);
+      case 'bottom_left':
+        return (0.04, 0.94);
+      case 'bottom':
+        return (0.5, 0.94);
+      case 'bottom_right':
+        return (0.96, 0.94);
+      default:
+        return (0.5, 0.5);
+    }
+  }
 }
 
 class FFmpegService {
@@ -92,7 +116,7 @@ class FFmpegService {
     return 5.0;
   }
 
-  /// Export Multi-Layer Timeline (Base Video + Unlimited Image, Text & Audio Layers)
+  /// Export Multi-Layer Timeline with Exact (X, Y) Coordinates
   static Future<String> exportTimeline(
     String baseVideoPath,
     List<TimelineLayer> layers, {
@@ -110,7 +134,6 @@ class FFmpegService {
     final textLayers = activeLayers.where((l) => l.type == 'text').toList();
     final audioLayers = activeLayers.where((l) => l.type == 'audio').toList();
 
-    // Add all image and audio inputs
     final imageInputIndices = <int>[];
     int nextInputIdx = 1;
     for (final img in imageLayers) {
@@ -128,54 +151,36 @@ class FFmpegService {
     String currentV = '[0:v]';
     int step = 0;
 
-    // 1. Stack Image Overlay Layers
-    final overlayPosMap = {
-      'top_left': '20:20',
-      'top_right': 'W-w-20:20',
-      'bottom_left': '20:H-h-20',
-      'bottom_right': 'W-w-20:H-h-20',
-      'center': '(W-w)/2:(H-h)/2',
-      'top': '(W-w)/2:20',
-      'bottom': '(W-w)/2:H-h-20',
-    };
-
+    // 1. Stack Image Overlay Layers at Exact (xPos, yPos)
     for (int i = 0; i < imageLayers.length; i++) {
       final layer = imageLayers[i];
       final inp = imageInputIndices[i];
       final scaledLabel = '[img$i]';
       final nextV = '[v${++step}]';
-      final xy = overlayPosMap[layer.position] ?? '(W-w)/2:(H-h)/2';
+      final xExpr = '(W-w)*${layer.xPos.toStringAsFixed(3)}';
+      final yExpr = '(H-h)*${layer.yPos.toStringAsFixed(3)}';
 
       filterParts.add('[$inp:v]scale=${layer.size}:-1$scaledLabel');
       filterParts.add(
-        "$currentV${scaledLabel}overlay=$xy:enable='between(t,${layer.startSec},${layer.endSec})'$nextV",
+        "$currentV${scaledLabel}overlay=x=$xExpr:y=$yExpr:enable='between(t,${layer.startSec.toStringAsFixed(2)},${layer.endSec.toStringAsFixed(2)})'$nextV",
       );
       currentV = nextV;
     }
 
-    // 2. Stack Text Layers
-    final textPosMap = {
-      'top_left': 'x=30:y=30',
-      'top_right': 'x=w-text_w-30:y=30',
-      'bottom_left': 'x=30:y=h-text_h-30',
-      'bottom_right': 'x=w-text_w-30:y=h-text_h-30',
-      'top': 'x=(w-text_w)/2:y=40',
-      'center': 'x=(w-text_w)/2:y=(h-text_h)/2',
-      'bottom': 'x=(w-text_w)/2:y=h-text_h-40',
-    };
-
+    // 2. Stack Text Layers at Exact (xPos, yPos)
     for (int i = 0; i < textLayers.length; i++) {
       final layer = textLayers[i];
       final nextV = '[v${++step}]';
-      final xy = textPosMap[layer.position] ?? 'x=(w-text_w)/2:y=(h-text_h)/2';
+      final xExpr = '(w-text_w)*${layer.xPos.toStringAsFixed(3)}';
+      final yExpr = '(h-text_h)*${layer.yPos.toStringAsFixed(3)}';
       final fontEsc = _escapeFontPath(layer.fontPath);
       final textEsc = _escapeText(layer.content);
 
       filterParts.add(
         "${currentV}drawtext=fontfile='$fontEsc':text='$textEsc':"
-        "fontcolor=${layer.color}:fontsize=${layer.size}:$xy:"
+        "fontcolor=${layer.color}:fontsize=${layer.size}:x=$xExpr:y=$yExpr:"
         "box=1:boxcolor=black@0.45:boxborderw=8:"
-        "enable='between(t,${layer.startSec},${layer.endSec})'$nextV",
+        "enable='between(t,${layer.startSec.toStringAsFixed(2)},${layer.endSec.toStringAsFixed(2)})'$nextV",
       );
       currentV = nextV;
     }
