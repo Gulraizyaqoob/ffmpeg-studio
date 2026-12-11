@@ -24,7 +24,7 @@ jobs:
       - name: Build Windows Release
         run: flutter build windows --release
 
-      - name: Bundle FFmpeg, yt-dlp, whisper.cpp & Offline AI Model
+      - name: Bundle FFmpeg, yt-dlp, whisper.cpp & Offline AI Models (Base + Small)
         shell: pwsh
         run: |
           $releaseDir = "build/windows/x64/runner/Release"
@@ -39,11 +39,12 @@ jobs:
           # 2. Bundle yt-dlp
           Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "$releaseDir/yt-dlp.exe"
 
-          # 3. Bundle whisper.cpp + DLLs + Offline Base Model
+          # 3. Bundle whisper.cpp + DLLs + Both Offline Models (Base & Small for Urdu/Hindi)
           Invoke-WebRequest -Uri "https://github.com/ggml-org/whisper.cpp/releases/latest/download/whisper-bin-x64.zip" -OutFile "whisper.zip"
           Expand-Archive -Path "whisper.zip" -DestinationPath "whisper_temp" -Force
           Get-ChildItem -Path "whisper_temp" -Include "whisper-cli.exe", "*.dll" -Recurse | Copy-Item -Destination $releaseDir -Force
           Invoke-WebRequest -Uri "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin" -OutFile "$releaseDir/models/ggml-base.bin"
+          Invoke-WebRequest -Uri "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin" -OutFile "$releaseDir/models/ggml-small.bin"
 
       - name: Compile Windows Setup Installer (.exe)
         shell: pwsh
