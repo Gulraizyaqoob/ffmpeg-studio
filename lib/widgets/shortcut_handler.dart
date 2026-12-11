@@ -14,6 +14,8 @@ class ShortcutHandler extends StatefulWidget {
   final VoidCallback? onZoomOut;
   final VoidCallback? onUndo;
   final VoidCallback? onRedo;
+  final VoidCallback? onToggleFullScreen;
+  final VoidCallback? onExitFullScreen;
 
   const ShortcutHandler({
     super.key,
@@ -29,6 +31,8 @@ class ShortcutHandler extends StatefulWidget {
     this.onZoomOut,
     this.onUndo,
     this.onRedo,
+    this.onToggleFullScreen,
+    this.onExitFullScreen,
   });
 
   @override
@@ -48,16 +52,34 @@ class _ShortcutHandlerState extends State<ShortcutHandler> {
     super.dispose();
   }
 
+  bool _isTypingInTextField() {
+    final primaryFocus = FocusManager.instance.primaryFocus;
+    if (primaryFocus == null || primaryFocus.context == null) return false;
+    if (primaryFocus.context!.widget is EditableText) return true;
+
+    bool editing = false;
+    primaryFocus.context!.visitAncestorElements((element) {
+      if (element.widget is EditableText) {
+        editing = true;
+        return false;
+      }
+      return true;
+    });
+    return editing;
+  }
+
   bool _handleKey(KeyEvent event) {
     if (event is! KeyDownEvent) return false;
-
-    final focusWidget = FocusManager.instance.primaryFocus?.context?.widget;
-    if (focusWidget is EditableText) return false;
+    if (_isTypingInTextField()) return false;
 
     final isCtrl = HardwareKeyboard.instance.isControlPressed;
     final isShift = HardwareKeyboard.instance.isShiftPressed;
     final key = event.logicalKey;
 
+    if (key == LogicalKeyboardKey.escape) {
+      widget.onExitFullScreen?.call();
+      return true;
+    }
     if (isCtrl && key == LogicalKeyboardKey.keyZ) {
       if (isShift) {
         widget.onRedo?.call();
@@ -78,7 +100,8 @@ class _ShortcutHandlerState extends State<ShortcutHandler> {
       widget.onBladeSplit();
       return true;
     }
-    if (key == LogicalKeyboardKey.delete) {
+    if (key == LogicalKeyboardKey.delete ||
+        key == LogicalKeyboardKey.backspace) {
       widget.onDeleteSelected();
       return true;
     }
@@ -90,8 +113,12 @@ class _ShortcutHandlerState extends State<ShortcutHandler> {
       widget.onSeekForward();
       return true;
     }
-    if (key == LogicalKeyboardKey.keyM) {
+    if (!isCtrl && key == LogicalKeyboardKey.keyM) {
       widget.onToggleMute();
+      return true;
+    }
+    if (!isCtrl && key == LogicalKeyboardKey.keyF) {
+      widget.onToggleFullScreen?.call();
       return true;
     }
     if (isCtrl && key == LogicalKeyboardKey.keyE) {
