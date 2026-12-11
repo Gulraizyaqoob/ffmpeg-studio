@@ -17,6 +17,10 @@ class TimelinePanel extends StatelessWidget {
   final double pixelsPerSecond;
   final String selectedTransition;
 
+  final bool canUndo;
+  final bool canRedo;
+  final bool autoDucking;
+
   final VoidCallback onPlayPause;
   final VoidCallback onBladeSplit;
   final void Function(String type) onAddLayer;
@@ -34,6 +38,12 @@ class TimelinePanel extends StatelessWidget {
   final void Function(int idx) onDeleteLayer;
   final VoidCallback onLayerChanged;
 
+  final VoidCallback onUndo;
+  final VoidCallback onRedo;
+  final VoidCallback onSaveProject;
+  final VoidCallback onLoadProject;
+  final void Function(bool val) onToggleAutoDucking;
+
   const TimelinePanel({
     super.key,
     required this.clips,
@@ -49,6 +59,9 @@ class TimelinePanel extends StatelessWidget {
     required this.isProcessing,
     required this.pixelsPerSecond,
     required this.selectedTransition,
+    required this.canUndo,
+    required this.canRedo,
+    required this.autoDucking,
     required this.onPlayPause,
     required this.onBladeSplit,
     required this.onAddLayer,
@@ -65,6 +78,11 @@ class TimelinePanel extends StatelessWidget {
     required this.onToggleVisibility,
     required this.onDeleteLayer,
     required this.onLayerChanged,
+    required this.onUndo,
+    required this.onRedo,
+    required this.onSaveProject,
+    required this.onLoadProject,
+    required this.onToggleAutoDucking,
   });
 
   String _formatDuration(Duration d) {
@@ -73,6 +91,13 @@ class TimelinePanel extends StatelessWidget {
     final secs = two(d.inSeconds.remainder(60));
     return d.inHours > 0 ? '${two(d.inHours)}:$mins:$secs' : '$mins:$secs';
   }
+
+  Widget _divider() => Container(
+        width: 1,
+        height: 20,
+        margin: const EdgeInsets.symmetric(horizontal: 8),
+        color: Colors.white.withAlpha(22),
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -83,7 +108,7 @@ class TimelinePanel extends StatelessWidget {
     final timelineWidth = (totalSec * pixelsPerSecond).clamp(900.0, 25000.0);
     final playheadX = (currentSec * pixelsPerSecond).clamp(0.0, timelineWidth);
 
-    // Separate visual overlays (above V1) from audio layers (at the bottom below A1)
+    // Visual overlays above V1; extra audio layers at the very bottom below A1
     final visualEntries = layers
         .asMap()
         .entries
@@ -108,9 +133,10 @@ class TimelinePanel extends StatelessWidget {
       ),
       child: Column(
         children: [
-          // Top Toolbar
+          // Top Timeline Toolbar
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
             decoration: BoxDecoration(
               color: const Color(0xFF0F172A),
               borderRadius:
@@ -118,156 +144,254 @@ class TimelinePanel extends StatelessWidget {
               border: Border(
                   bottom: BorderSide(color: Colors.white.withAlpha(18))),
             ),
-            child: Row(
-              children: [
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  tooltip: 'Play / Pause (Space)',
-                  icon: Icon(
-                    isPlaying
-                        ? Icons.pause_rounded
-                        : Icons.play_arrow_rounded,
-                    color: const Color(0xFF06B6D4),
-                    size: 20,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: 'Play / Pause (Space)',
+                    icon: Icon(
+                      isPlaying
+                          ? Icons.pause_rounded
+                          : Icons.play_arrow_rounded,
+                      color: const Color(0xFF06B6D4),
+                      size: 20,
+                    ),
+                    onPressed: hasVideos ? onPlayPause : null,
                   ),
-                  onPressed: hasVideos ? onPlayPause : null,
-                ),
-                const SizedBox(width: 6),
-                InkWell(
-                  onTap: (isProcessing || !hasVideos) ? null : onBladeSplit,
-                  borderRadius: BorderRadius.circular(8),
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-                    decoration: BoxDecoration(
-                      gradient: const LinearGradient(
-                        colors: [Color(0xFF06B6D4), Color(0xFFA855F7)],
-                      ),
-                      borderRadius: BorderRadius.circular(8),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: 'Undo (Ctrl + Z)',
+                    icon: Icon(
+                      Icons.undo_rounded,
+                      size: 18,
+                      color: canUndo ? Colors.white : Colors.white24,
                     ),
-                    child: const Row(
-                      children: [
-                        Icon(Icons.content_cut_rounded,
-                            size: 14, color: Colors.white),
-                        SizedBox(width: 5),
-                        Text('Blade / Split',
-                            style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.white)),
-                      ],
-                    ),
+                    onPressed: (!isProcessing && canUndo) ? onUndo : null,
                   ),
-                ),
-                const SizedBox(width: 8),
-                PopupMenuButton<String>(
-                  enabled: !isProcessing,
-                  onSelected: onAddLayer,
-                  color: const Color(0xFF151E32),
-                  itemBuilder: (_) => const [
-                    PopupMenuItem(
-                        value: 'text',
-                        child: Row(children: [
-                          Icon(Icons.title_rounded,
-                              size: 16, color: Color(0xFFA855F7)),
-                          SizedBox(width: 8),
-                          Text('Add Text Track (V2+)'),
-                        ])),
-                    PopupMenuItem(
-                        value: 'image',
-                        child: Row(children: [
-                          Icon(Icons.image_rounded,
-                              size: 16, color: Color(0xFF06B6D4)),
-                          SizedBox(width: 8),
-                          Text('Add Image / Logo Track (V2+)'),
-                        ])),
-                    PopupMenuItem(
-                        value: 'audio',
-                        child: Row(children: [
-                          Icon(Icons.audiotrack_rounded,
-                              size: 16, color: Colors.greenAccent),
-                          SizedBox(width: 8),
-                          Text('Add Audio Track (Bottom A2+)'),
-                        ])),
-                  ],
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF151E32),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                          color: const Color(0xFF06B6D4).withAlpha(110)),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: 'Redo (Ctrl + Y)',
+                    icon: Icon(
+                      Icons.redo_rounded,
+                      size: 18,
+                      color: canRedo ? Colors.white : Colors.white24,
                     ),
-                    child: const Row(
-                      children: [
-                        Icon(Icons.layers_rounded,
-                            size: 14, color: Color(0xFF06B6D4)),
-                        SizedBox(width: 5),
-                        Text('+ Add Layer',
-                            style:
-                                TextStyle(fontSize: 11.5, color: Colors.white)),
-                      ],
-                    ),
+                    onPressed: (!isProcessing && canRedo) ? onRedo : null,
                   ),
-                ),
-                const Spacer(),
-                const Text(
-                    'V1 Video • A1 Linked Audio • Drag edges to resize',
-                    style: TextStyle(fontSize: 11, color: Colors.white54)),
-                const Spacer(),
-                // Working Zoom Out (-) Button
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  tooltip: 'Zoom Out Timeline (Ctrl -)',
-                  icon: const Icon(Icons.zoom_out_rounded,
-                      size: 18, color: Color(0xFF06B6D4)),
-                  onPressed: onZoomOut,
-                ),
-                SizedBox(
-                  width: 95,
-                  child: SliderTheme(
-                    data: SliderTheme.of(context).copyWith(
-                      trackHeight: 3,
-                      thumbShape:
-                          const RoundSliderThumbShape(enabledThumbRadius: 5),
-                    ),
-                    child: Slider(
-                      value: pixelsPerSecond.clamp(8.0, 120.0),
-                      min: 8.0,
-                      max: 120.0,
-                      activeColor: const Color(0xFF06B6D4),
-                      inactiveColor: Colors.white12,
-                      onChanged: onZoomChanged,
-                    ),
-                  ),
-                ),
-                // Working Zoom In (+) Button
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  tooltip: 'Zoom In Timeline (Ctrl +)',
-                  icon: const Icon(Icons.zoom_in_rounded,
-                      size: 18, color: Color(0xFF06B6D4)),
-                  onPressed: onZoomIn,
-                ),
-                Text('$zoomPct%',
-                    style: const TextStyle(
-                        fontSize: 10.5,
-                        fontFamily: 'Consolas',
-                        color: Colors.white70)),
-                const SizedBox(width: 10),
-                if (layers.isNotEmpty)
-                  ElevatedButton.icon(
-                    onPressed:
-                        (isProcessing || !hasVideos) ? null : onExportTimeline,
-                    icon: const Icon(Icons.movie_creation_rounded, size: 14),
-                    label: Text('Export (${layers.length + 1} Layers)'),
-                    style: ElevatedButton.styleFrom(
+                  _divider(),
+                  InkWell(
+                    onTap: (isProcessing || !hasVideos) ? null : onBladeSplit,
+                    borderRadius: BorderRadius.circular(8),
+                    child: Container(
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 10, vertical: 7),
+                          horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        gradient: const LinearGradient(
+                          colors: [Color(0xFF06B6D4), Color(0xFFA855F7)],
+                        ),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: const Row(
+                        children: [
+                          Icon(Icons.content_cut_rounded,
+                              size: 14, color: Colors.white),
+                          SizedBox(width: 5),
+                          Text('Blade / Split',
+                              style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.bold,
+                                  color: Colors.white)),
+                        ],
+                      ),
                     ),
                   ),
-              ],
+                  const SizedBox(width: 8),
+                  PopupMenuButton<String>(
+                    enabled: !isProcessing,
+                    onSelected: onAddLayer,
+                    color: const Color(0xFF151E32),
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(
+                          value: 'text',
+                          child: Row(children: [
+                            Icon(Icons.title_rounded,
+                                size: 16, color: Color(0xFFA855F7)),
+                            SizedBox(width: 8),
+                            Text('Add Text Track (V2+)'),
+                          ])),
+                      PopupMenuItem(
+                          value: 'image',
+                          child: Row(children: [
+                            Icon(Icons.image_rounded,
+                                size: 16, color: Color(0xFF06B6D4)),
+                            SizedBox(width: 8),
+                            Text('Add Image / Logo Track (V2+)'),
+                          ])),
+                      PopupMenuItem(
+                          value: 'audio',
+                          child: Row(children: [
+                            Icon(Icons.audiotrack_rounded,
+                                size: 16, color: Colors.greenAccent),
+                            SizedBox(width: 8),
+                            Text('Add Audio Track (Bottom A2+)'),
+                          ])),
+                    ],
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF151E32),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                            color: const Color(0xFF06B6D4).withAlpha(110)),
+                      ),
+                      child: const Row(
+                        children: [
+                          Icon(Icons.layers_rounded,
+                              size: 14, color: Color(0xFF06B6D4)),
+                          SizedBox(width: 5),
+                          Text('+ Add Layer',
+                              style: TextStyle(
+                                  fontSize: 11.5, color: Colors.white)),
+                        ],
+                      ),
+                    ),
+                  ),
+                  _divider(),
+                  // Save & Load .ffproj Project Buttons
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 6),
+                      minimumSize: Size.zero,
+                    ),
+                    onPressed:
+                        (isProcessing || !hasVideos) ? null : onSaveProject,
+                    icon: const Icon(Icons.save_rounded,
+                        size: 14, color: Color(0xFF22D3EE)),
+                    label: const Text('Save Project',
+                        style: TextStyle(fontSize: 11)),
+                  ),
+                  const SizedBox(width: 6),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 6),
+                      minimumSize: Size.zero,
+                    ),
+                    onPressed: isProcessing ? null : onLoadProject,
+                    icon: const Icon(Icons.folder_open_rounded,
+                        size: 14, color: Color(0xFFA855F7)),
+                    label: const Text('Load Project',
+                        style: TextStyle(fontSize: 11)),
+                  ),
+                  _divider(),
+                  // Auto-Ducking Toggle for Background Music
+                  Tooltip(
+                    message:
+                        'Auto-lower background music (A2+) when voiceover (A1) speaks',
+                    child: InkWell(
+                      onTap: isProcessing
+                          ? null
+                          : () => onToggleAutoDucking(!autoDucking),
+                      borderRadius: BorderRadius.circular(8),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: autoDucking
+                              ? Colors.greenAccent.withAlpha(35)
+                              : const Color(0xFF151E32),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: autoDucking
+                                ? Colors.greenAccent
+                                : Colors.white.withAlpha(30),
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.record_voice_over_rounded,
+                              size: 13,
+                              color: autoDucking
+                                  ? Colors.greenAccent
+                                  : Colors.white54,
+                            ),
+                            const SizedBox(width: 5),
+                            Text(
+                              autoDucking ? 'Auto-Duck: ON' : 'Auto-Duck: OFF',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: autoDucking
+                                    ? FontWeight.bold
+                                    : FontWeight.normal,
+                                color: autoDucking
+                                    ? Colors.greenAccent
+                                    : Colors.white60,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  _divider(),
+                  // Timeline Zoom Out (-), Slider, Zoom In (+)
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: 'Zoom Out Timeline (Ctrl -)',
+                    icon: const Icon(Icons.zoom_out_rounded,
+                        size: 18, color: Color(0xFF06B6D4)),
+                    onPressed: onZoomOut,
+                  ),
+                  SizedBox(
+                    width: 85,
+                    child: SliderTheme(
+                      data: SliderTheme.of(context).copyWith(
+                        trackHeight: 3,
+                        thumbShape:
+                            const RoundSliderThumbShape(enabledThumbRadius: 5),
+                      ),
+                      child: Slider(
+                        value: pixelsPerSecond.clamp(8.0, 120.0),
+                        min: 8.0,
+                        max: 120.0,
+                        activeColor: const Color(0xFF06B6D4),
+                        inactiveColor: Colors.white12,
+                        onChanged: onZoomChanged,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: 'Zoom In Timeline (Ctrl +)',
+                    icon: const Icon(Icons.zoom_in_rounded,
+                        size: 18, color: Color(0xFF06B6D4)),
+                    onPressed: onZoomIn,
+                  ),
+                  Text('$zoomPct%',
+                      style: const TextStyle(
+                          fontSize: 10.5,
+                          fontFamily: 'Consolas',
+                          color: Colors.white70)),
+                  if (layers.isNotEmpty) ...[
+                    const SizedBox(width: 10),
+                    ElevatedButton.icon(
+                      onPressed:
+                          (isProcessing || !hasVideos) ? null : onExportTimeline,
+                      icon: const Icon(Icons.movie_creation_rounded, size: 14),
+                      label: Text('Export (${layers.length + 1} Layers)'),
+                      style: ElevatedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 7),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
             ),
           ),
 
@@ -282,7 +406,6 @@ class TimelinePanel extends StatelessWidget {
                     width: trackHeaderWidth,
                     child: Column(
                       children: [
-                        // Timecode box
                         Container(
                           height: 28,
                           alignment: Alignment.centerLeft,
@@ -424,8 +547,8 @@ class TimelinePanel extends StatelessWidget {
                           final idx = item.value.key;
                           final layer = item.value.value;
                           final isSelected = layer.id == selectedLayerId;
-                          return _buildOverlayHeader(
-                              'A$aNum', idx, layer, isSelected, Colors.greenAccent);
+                          return _buildOverlayHeader('A$aNum', idx, layer,
+                              isSelected, Colors.greenAccent);
                         }),
                       ],
                     ),
@@ -473,7 +596,7 @@ class TimelinePanel extends StatelessWidget {
                                     _buildOverlayLane(
                                         entry.value, timelineWidth, trackHeight)),
 
-                                // 2. Main Video Lane (V1 - Selectable, Draggable, Resizable)
+                                // 2. Main Video Lane (V1)
                                 Container(
                                   height: trackHeight,
                                   width: timelineWidth,
@@ -501,7 +624,7 @@ class TimelinePanel extends StatelessWidget {
                                   ),
                                 ),
 
-                                // 3. Linked Main Audio Lane (A1 - Link/Unlink & Independent Delete)
+                                // 3. Linked Main Audio Lane (A1)
                                 Container(
                                   height: trackHeight,
                                   width: timelineWidth,
@@ -619,8 +742,7 @@ class TimelinePanel extends StatelessWidget {
               ),
               borderRadius: BorderRadius.circular(6),
               border: Border.all(
-                color:
-                    isSelected ? Colors.white : const Color(0xFF06B6D4),
+                color: isSelected ? Colors.white : const Color(0xFF06B6D4),
                 width: isSelected ? 2 : 1,
               ),
             ),
@@ -712,6 +834,7 @@ class TimelinePanel extends StatelessWidget {
     final leftPx = (clip.startSec * pixelsPerSecond).clamp(0.0, timelineWidth);
     final widthPx =
         (clip.durationSec * pixelsPerSecond).clamp(48.0, timelineWidth);
+    final hasFade = clip.fadeInSec > 0.05 || clip.fadeOutSec > 0.05;
 
     return Positioned(
       left: leftPx,
@@ -763,14 +886,13 @@ class TimelinePanel extends StatelessWidget {
               const SizedBox(width: 4),
               Expanded(
                 child: Text(
-                  '${clip.name} Audio',
+                  '${clip.name} Audio${hasFade ? " [Fade]" : ""}',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 10.5,
                     fontWeight: FontWeight.w500,
-                    color:
-                        clip.isAudioMuted ? Colors.white38 : Colors.white,
+                    color: clip.isAudioMuted ? Colors.white38 : Colors.white,
                   ),
                 ),
               ),
@@ -881,8 +1003,7 @@ class TimelinePanel extends StatelessWidget {
       width: timelineWidth,
       decoration: BoxDecoration(
         color: const Color(0xFF0B1120).withAlpha(160),
-        border:
-            Border(bottom: BorderSide(color: Colors.white.withAlpha(12))),
+        border: Border(bottom: BorderSide(color: Colors.white.withAlpha(12))),
       ),
       child: Stack(
         children: [
