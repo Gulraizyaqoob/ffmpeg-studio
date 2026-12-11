@@ -38,6 +38,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
 
   // whisper.cpp
   String _whisperLang = 'auto';
+  String _whisperModel = 'small';
   bool _burnCaptions = true;
 
   // Motion Graphics / Remotion
@@ -118,11 +119,12 @@ class _AiToolsTabState extends State<AiToolsTab> {
 
   Future<void> _handleWhisper() async {
     if (widget.activeVideoPath == null) return;
-    widget.onStatusUpdate(true, 'Running offline whisper.cpp...', 0.05);
+    widget.onStatusUpdate(true, 'Running offline whisper.cpp ($_whisperModel)...', 0.05);
     try {
       final out = await AiToolsService.generateAutoCaptions(
         widget.activeVideoPath!,
         language: _whisperLang,
+        modelSize: _whisperModel,
         burnIntoVideo: _burnCaptions,
         onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
       );
@@ -173,6 +175,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
   @override
   Widget build(BuildContext context) {
     final busy = widget.isProcessing;
+    final modelReady = AiToolsService.isModelReady(_whisperModel);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -257,7 +260,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
           ),
         ),
 
-        // 3. whisper.cpp Auto Captions
+        // 3. whisper.cpp Auto Captions (Base + Small Models)
         _card(
           'whisper.cpp Auto-Captions (Offline AI)',
           Column(
@@ -268,12 +271,32 @@ class _AiToolsTabState extends State<AiToolsTab> {
                 decoration: const InputDecoration(labelText: 'Spoken Language'),
                 items: const [
                   DropdownMenuItem(value: 'auto', child: Text('Auto Detect')),
+                  DropdownMenuItem(value: 'ur', child: Text('Urdu (اردو)')),
+                  DropdownMenuItem(value: 'hi', child: Text('Hindi (हिन्दी)')),
                   DropdownMenuItem(value: 'en', child: Text('English')),
-                  DropdownMenuItem(value: 'ur', child: Text('Urdu')),
-                  DropdownMenuItem(value: 'hi', child: Text('Hindi')),
                   DropdownMenuItem(value: 'it', child: Text('Italian')),
                 ],
-                onChanged: busy ? null : (v) => setState(() => _whisperLang = v ?? 'auto'),
+                onChanged: busy
+                    ? null
+                    : (v) {
+                        setState(() {
+                          _whisperLang = v ?? 'auto';
+                          if (_whisperLang == 'ur' || _whisperLang == 'hi') {
+                            _whisperModel = 'small';
+                          }
+                        });
+                      },
+              ),
+              const SizedBox(height: 8),
+              DropdownButtonFormField<String>(
+                value: _whisperModel,
+                decoration: const InputDecoration(labelText: 'Offline AI Model'),
+                items: const [
+                  DropdownMenuItem(
+                      value: 'small', child: Text('Small (~488 MB - Best for Urdu/Hindi)')),
+                  DropdownMenuItem(value: 'base', child: Text('Base (~148 MB - Fastest)')),
+                ],
+                onChanged: busy ? null : (v) => setState(() => _whisperModel = v ?? 'small'),
               ),
               const SizedBox(height: 4),
               SwitchListTile(
@@ -288,9 +311,9 @@ class _AiToolsTabState extends State<AiToolsTab> {
               ElevatedButton.icon(
                 onPressed: (busy || !widget.hasVideos) ? null : _handleWhisper,
                 icon: const Icon(Icons.closed_caption_rounded, size: 16),
-                label: Text(AiToolsService.isWhisperModelReady
-                    ? 'Generate Auto-Captions (Offline Ready)'
-                    : 'Download AI Model & Generate'),
+                label: Text(modelReady
+                    ? 'Generate Captions (Offline Ready)'
+                    : 'Download Model & Generate'),
               ),
             ],
           ),
