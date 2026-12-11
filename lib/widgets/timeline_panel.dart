@@ -24,6 +24,7 @@ class TimelinePanel extends StatelessWidget {
   final VoidCallback onPlayPause;
   final VoidCallback onBladeSplit;
   final void Function(String type) onAddLayer;
+  final void Function(String shapeType) onAddShape;
   final VoidCallback onExportTimeline;
   final void Function(double val) onZoomChanged;
   final VoidCallback onZoomIn;
@@ -65,6 +66,7 @@ class TimelinePanel extends StatelessWidget {
     required this.onPlayPause,
     required this.onBladeSplit,
     required this.onAddLayer,
+    required this.onAddShape,
     required this.onExportTimeline,
     required this.onZoomChanged,
     required this.onZoomIn,
@@ -101,14 +103,14 @@ class TimelinePanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    const double trackHeaderWidth = 175.0;
+    const double trackHeaderWidth = 185.0;
     const double trackHeight = 44.0;
     final hasVideos = clips.isNotEmpty;
     final currentSec = currentPos.inMilliseconds / 1000.0;
     final timelineWidth = (totalSec * pixelsPerSecond).clamp(900.0, 25000.0);
     final playheadX = (currentSec * pixelsPerSecond).clamp(0.0, timelineWidth);
 
-    // Visual overlays above V1; extra audio layers at the very bottom below A1
+    // Visual overlays (text, image, shape) above V1; extra audio layers at bottom below A1
     final visualEntries = layers
         .asMap()
         .entries
@@ -259,6 +261,73 @@ class TimelinePanel extends StatelessWidget {
                       ),
                     ),
                   ),
+                  const SizedBox(width: 8),
+                  // NEW SHAPES TOOL (Replaces Auto-Duck in Toolbar)
+                  PopupMenuButton<String>(
+                    enabled: !isProcessing,
+                    tooltip: 'Add Shape Overlay (Rectangle, Circle, Rounded, Line)',
+                    onSelected: onAddShape,
+                    color: const Color(0xFF151E32),
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(
+                          value: 'rectangle',
+                          child: Row(children: [
+                            Icon(Icons.crop_square_rounded,
+                                size: 16, color: Colors.amberAccent),
+                            SizedBox(width: 8),
+                            Text('Rectangle Box'),
+                          ])),
+                      PopupMenuItem(
+                          value: 'circle',
+                          child: Row(children: [
+                            Icon(Icons.circle_outlined,
+                                size: 16, color: Colors.amberAccent),
+                            SizedBox(width: 8),
+                            Text('Circle / Badge'),
+                          ])),
+                      PopupMenuItem(
+                          value: 'rounded_box',
+                          child: Row(children: [
+                            Icon(Icons.rounded_corner_rounded,
+                                size: 16, color: Colors.amberAccent),
+                            SizedBox(width: 8),
+                            Text('Rounded Callout Box'),
+                          ])),
+                      PopupMenuItem(
+                          value: 'line',
+                          child: Row(children: [
+                            Icon(Icons.horizontal_rule_rounded,
+                                size: 16, color: Colors.amberAccent),
+                            SizedBox(width: 8),
+                            Text('Accent Divider Line'),
+                          ])),
+                    ],
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF151E32),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                            color: Colors.amberAccent.withAlpha(130)),
+                      ),
+                      child: const Row(
+                        children: [
+                          Icon(Icons.category_rounded,
+                              size: 14, color: Colors.amberAccent),
+                          SizedBox(width: 5),
+                          Text('+ Add Shape',
+                              style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.amberAccent)),
+                          SizedBox(width: 2),
+                          Icon(Icons.arrow_drop_down_rounded,
+                              size: 16, color: Colors.amberAccent),
+                        ],
+                      ),
+                    ),
+                  ),
                   _divider(),
                   // Save & Load .ffproj Project Buttons
                   OutlinedButton.icon(
@@ -286,57 +355,6 @@ class TimelinePanel extends StatelessWidget {
                         size: 14, color: Color(0xFFA855F7)),
                     label: const Text('Load Project',
                         style: TextStyle(fontSize: 11)),
-                  ),
-                  _divider(),
-                  // Auto-Ducking Toggle for Background Music
-                  Tooltip(
-                    message:
-                        'Auto-lower background music (A2+) when voiceover (A1) speaks',
-                    child: InkWell(
-                      onTap: isProcessing
-                          ? null
-                          : () => onToggleAutoDucking(!autoDucking),
-                      borderRadius: BorderRadius.circular(8),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 5),
-                        decoration: BoxDecoration(
-                          color: autoDucking
-                              ? Colors.greenAccent.withAlpha(35)
-                              : const Color(0xFF151E32),
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(
-                            color: autoDucking
-                                ? Colors.greenAccent
-                                : Colors.white.withAlpha(30),
-                          ),
-                        ),
-                        child: Row(
-                          children: [
-                            Icon(
-                              Icons.record_voice_over_rounded,
-                              size: 13,
-                              color: autoDucking
-                                  ? Colors.greenAccent
-                                  : Colors.white54,
-                            ),
-                            const SizedBox(width: 5),
-                            Text(
-                              autoDucking ? 'Auto-Duck: ON' : 'Auto-Duck: OFF',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: autoDucking
-                                    ? FontWeight.bold
-                                    : FontWeight.normal,
-                                color: autoDucking
-                                    ? Colors.greenAccent
-                                    : Colors.white60,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
                   ),
                   _divider(),
                   // Timeline Zoom Out (-), Slider, Zoom In (+)
@@ -401,7 +419,7 @@ class TimelinePanel extends StatelessWidget {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // LEFT TRACK HEADERS (Premiere Pro Order: V2+ -> V1 -> A1 -> A2+)
+                  // LEFT TRACK HEADERS (V2+ -> V1 -> A1 [with Auto-Duck] -> A2+)
                   SizedBox(
                     width: trackHeaderWidth,
                     child: Column(
@@ -437,7 +455,9 @@ class TimelinePanel extends StatelessWidget {
                           final isSelected = layer.id == selectedLayerId;
                           final color = layer.type == 'text'
                               ? const Color(0xFFA855F7)
-                              : const Color(0xFF06B6D4);
+                              : layer.type == 'shape'
+                                  ? Colors.amberAccent
+                                  : const Color(0xFF06B6D4);
                           return _buildOverlayHeader(
                               'V$vNum', idx, layer, isSelected, color);
                         }),
@@ -491,7 +511,7 @@ class TimelinePanel extends StatelessWidget {
                             ],
                           ),
                         ),
-                        // 3. Linked Main Audio Track (A1)
+                        // 3. Linked Main Audio Track (A1) + Repositioned Auto-Duck Control
                         Container(
                           height: trackHeight,
                           padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -507,9 +527,9 @@ class TimelinePanel extends StatelessWidget {
                                   color: Colors.white.withAlpha(14)),
                             ),
                           ),
-                          child: const Row(
+                          child: Row(
                             children: [
-                              SizedBox(
+                              const SizedBox(
                                 width: 24,
                                 child: Center(
                                   child: Text('A1',
@@ -519,25 +539,72 @@ class TimelinePanel extends StatelessWidget {
                                           color: Colors.greenAccent)),
                                 ),
                               ),
-                              SizedBox(width: 4),
-                              Expanded(
+                              const SizedBox(width: 4),
+                              const Expanded(
                                 child: Column(
                                   mainAxisAlignment: MainAxisAlignment.center,
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    Text('AUDIO (LINKED)',
+                                    Text('AUDIO',
                                         style: TextStyle(
                                             fontSize: 10,
                                             fontWeight: FontWeight.bold)),
-                                    Text('Video Audio',
+                                    Text('Linked A1',
                                         style: TextStyle(
-                                            fontSize: 9.5,
+                                            fontSize: 9,
                                             color: Colors.white54)),
                                   ],
                                 ),
                               ),
-                              Icon(Icons.graphic_eq_rounded,
-                                  size: 15, color: Colors.greenAccent),
+                              // Repositioned Auto-Duck Toggle right inside A1 Track Header
+                              Tooltip(
+                                message:
+                                    'Auto-Ducking: Lower background music (A2+) when A1 voice speaks',
+                                child: InkWell(
+                                  onTap: isProcessing
+                                      ? null
+                                      : () => onToggleAutoDucking(!autoDucking),
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 6, vertical: 3),
+                                    decoration: BoxDecoration(
+                                      color: autoDucking
+                                          ? Colors.greenAccent.withAlpha(35)
+                                          : Colors.white.withAlpha(10),
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: Border.all(
+                                        color: autoDucking
+                                            ? Colors.greenAccent
+                                            : Colors.white24,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          Icons.record_voice_over_rounded,
+                                          size: 11,
+                                          color: autoDucking
+                                              ? Colors.greenAccent
+                                              : Colors.white54,
+                                        ),
+                                        const SizedBox(width: 3),
+                                        Text(
+                                          autoDucking ? 'Duck ON' : 'Duck',
+                                          style: TextStyle(
+                                            fontSize: 9.5,
+                                            fontWeight: FontWeight.bold,
+                                            color: autoDucking
+                                                ? Colors.greenAccent
+                                                : Colors.white54,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
                             ],
                           ),
                         ),
@@ -748,7 +815,6 @@ class TimelinePanel extends StatelessWidget {
             ),
             child: Row(
               children: [
-                // Left Trim / Resize Handle
                 MouseRegion(
                   cursor: SystemMouseCursors.resizeLeftRight,
                   child: GestureDetector(
@@ -798,7 +864,6 @@ class TimelinePanel extends StatelessWidget {
                         size: 13, color: Colors.redAccent),
                   ),
                 ),
-                // Right Trim / Resize Handle
                 MouseRegion(
                   cursor: SystemMouseCursors.resizeLeftRight,
                   child: GestureDetector(
@@ -994,9 +1059,11 @@ class TimelinePanel extends StatelessWidget {
         ((layer.endSec - layer.startSec).clamp(0.5, 9999.0)) * pixelsPerSecond;
     final baseColor = layer.type == 'text'
         ? const Color(0xFFA855F7)
-        : layer.type == 'image'
-            ? const Color(0xFF06B6D4)
-            : Colors.greenAccent;
+        : layer.type == 'shape'
+            ? Colors.amberAccent
+            : layer.type == 'image'
+                ? const Color(0xFF06B6D4)
+                : Colors.greenAccent;
 
     return Container(
       height: trackHeight,
