@@ -12,6 +12,8 @@ class ShortcutHandler extends StatefulWidget {
   final VoidCallback onExportTimeline;
   final VoidCallback? onZoomIn;
   final VoidCallback? onZoomOut;
+  final VoidCallback? onUndo;
+  final VoidCallback? onRedo;
 
   const ShortcutHandler({
     super.key,
@@ -25,6 +27,8 @@ class ShortcutHandler extends StatefulWidget {
     required this.onExportTimeline,
     this.onZoomIn,
     this.onZoomOut,
+    this.onUndo,
+    this.onRedo,
   });
 
   @override
@@ -51,8 +55,21 @@ class _ShortcutHandlerState extends State<ShortcutHandler> {
     if (focusWidget is EditableText) return false;
 
     final isCtrl = HardwareKeyboard.instance.isControlPressed;
+    final isShift = HardwareKeyboard.instance.isShiftPressed;
     final key = event.logicalKey;
 
+    if (isCtrl && key == LogicalKeyboardKey.keyZ) {
+      if (isShift) {
+        widget.onRedo?.call();
+      } else {
+        widget.onUndo?.call();
+      }
+      return true;
+    }
+    if (isCtrl && key == LogicalKeyboardKey.keyY) {
+      widget.onRedo?.call();
+      return true;
+    }
     if (key == LogicalKeyboardKey.space) {
       widget.onPlayPause();
       return true;
