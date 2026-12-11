@@ -361,10 +361,10 @@ class PropertiesPanel extends StatelessWidget {
             ),
           ),
 
-          // Audio Track Controls
+          // Audio Track Controls (Volume + Fade In / Fade Out)
           if (clip.hasAudio)
             _card(
-              'Audio Track (A1) Controls',
+              'Audio Track (A1) & Fade Controls',
               Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -382,6 +382,32 @@ class PropertiesPanel extends StatelessWidget {
                       clip.isAudioMuted = v <= 0.01;
                       onChanged();
                     },
+                  ),
+                  _sliderRow(
+                    'Audio Fade In:',
+                    '${clip.fadeInSec.toStringAsFixed(1)} s',
+                    clip.fadeInSec,
+                    0.0,
+                    5.0,
+                    const Color(0xFF06B6D4),
+                    (v) {
+                      clip.fadeInSec = v;
+                      onChanged();
+                    },
+                    divisions: 50,
+                  ),
+                  _sliderRow(
+                    'Audio Fade Out:',
+                    '${clip.fadeOutSec.toStringAsFixed(1)} s',
+                    clip.fadeOutSec,
+                    0.0,
+                    5.0,
+                    const Color(0xFFA855F7),
+                    (v) {
+                      clip.fadeOutSec = v;
+                      onChanged();
+                    },
+                    divisions: 50,
                   ),
                   Row(
                     children: [
@@ -442,7 +468,7 @@ class PropertiesPanel extends StatelessWidget {
                 style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
             const SizedBox(height: 6),
             const Text(
-              'Click any video clip (V1), linked audio (A1), or overlay layer on the timeline to edit Position, Scale, Rotation, Opacity, Trim, or Delete.',
+              'Click any video clip (V1), linked audio (A1), or overlay layer on the timeline to edit Position, Scale, Rotation, Opacity, Audio Fade, or Delete.',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 11.5, color: Colors.white54),
             ),
@@ -530,6 +556,34 @@ class PropertiesPanel extends StatelessWidget {
               onChanged();
             },
           ),
+          if (l.type == 'audio') ...[
+            _sliderRow(
+              'Audio Fade In:',
+              '${style.fadeInSec.toStringAsFixed(1)} s',
+              style.fadeInSec,
+              0.0,
+              5.0,
+              Colors.greenAccent,
+              (v) {
+                style.fadeInSec = v;
+                onChanged();
+              },
+              divisions: 50,
+            ),
+            _sliderRow(
+              'Audio Fade Out:',
+              '${style.fadeOutSec.toStringAsFixed(1)} s',
+              style.fadeOutSec,
+              0.0,
+              5.0,
+              const Color(0xFF06B6D4),
+              (v) {
+                style.fadeOutSec = v;
+                onChanged();
+              },
+              divisions: 50,
+            ),
+          ],
           if (l.type == 'text') ...[
             TextField(
               controller: textController,
