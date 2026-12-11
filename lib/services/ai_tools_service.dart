@@ -31,7 +31,8 @@ class AiToolsService {
 
     final whereRes = await Process.run('where', ['ffmpeg']);
     if (whereRes.exitCode == 0) {
-      final firstLine = whereRes.stdout.toString().split(RegExp(r'[\r\n]+')).first.trim();
+      final firstLine =
+          whereRes.stdout.toString().split(RegExp(r'[\r\n]+')).first.trim();
       if (firstLine.isNotEmpty && File(firstLine).existsSync()) {
         return firstLine;
       }
@@ -43,22 +44,50 @@ class AiToolsService {
     final fileName = 'ggml-$modelSize.bin';
     final bundled = p.join(_exeDir, 'models', fileName);
     if (File(bundled).existsSync()) return bundled;
-    final localAppData = Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path;
+    final localAppData =
+        Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path;
     return p.join(localAppData, 'FFmpegStudio', 'models', fileName);
   }
 
-  static bool isModelReady(String modelSize) => File(getModelPath(modelSize)).existsSync();
+  static bool isModelReady(String modelSize) =>
+      File(getModelPath(modelSize)).existsSync();
 
   static String get rnnoiseModelPath {
     final bundled = p.join(_exeDir, 'models', 'bd.rnnn');
     if (File(bundled).existsSync()) return bundled;
-    final localAppData = Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path;
+    final localAppData =
+        Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path;
     return p.join(localAppData, 'FFmpegStudio', 'models', 'bd.rnnn');
   }
 
   static bool get isRnnoiseReady => File(rnnoiseModelPath).existsSync();
 
-  /// 0. Offline AI Voice Noise Removal (FFmpeg arnndn Neural Filter + RNNoise)
+  static Future<double> _probeDuration(String inputPath) async {
+    try {
+      final probe =
+          await Process.run(FFmpegService.ffmpegPath, ['-i', inputPath]);
+      final durMatch = RegExp(r'Duration:\s(\d+):(\d+):(\d+\.\d+)')
+          .firstMatch(probe.stderr.toString());
+      if (durMatch != null) {
+        return (double.parse(durMatch.group(1)!) * 3600) +
+            (double.parse(durMatch.group(2)!) * 60) +
+            double.parse(durMatch.group(3)!);
+      }
+    } catch (_) {}
+    return 0.0;
+  }
+
+  static Future<bool> _probeHasAudio(String inputPath) async {
+    try {
+      final probe =
+          await Process.run(FFmpegService.ffmpegPath, ['-i', inputPath]);
+      return probe.stderr.toString().contains('Audio:');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 0A. Offline AI Voice Noise Removal (FFmpeg arnndn Neural Filter + RNNoise)
   static Future<String> removeVoiceNoise(
     String inputPath, {
     double strength = 0.85,
@@ -66,16 +95,7 @@ class AiToolsService {
     void Function(String status, double progress)? onProgress,
   }) async {
     onProgress?.call('Initializing AI Voice Noise Removal...', 0.1);
-
-    final probe = await Process.run(FFmpegService.ffmpegPath, ['-i', inputPath]);
-    final durMatch =
-        RegExp(r'Duration:\s(\d+):(\d+):(\d+\.\d+)').firstMatch(probe.stderr.toString());
-    double totalDur = 0;
-    if (durMatch != null) {
-      totalDur = (double.parse(durMatch.group(1)!) * 3600) +
-          (double.parse(durMatch.group(2)!) * 60) +
-          double.parse(durMatch.group(3)!);
-    }
+    final totalDur = await _probeDuration(inputPath);
 
     final modelPath = rnnoiseModelPath;
     final hasNeuralModel = File(modelPath).existsSync();
@@ -145,6 +165,253 @@ class AiToolsService {
     return outputPath;
   }
 
+  /// 0B. One-Click Studio Voice Enhancer (EQ + Compressor + -14 LUFS Loudness)
+  static Future<String> enhanceStudioVoice(
+    String inputPath, {
+    bool warmBass = true,
+    bool crispTreble = true,
+    double targetLufs = -14.0,
+    void Function(String status, double progress)? onProgress,
+  }) async {
+    onProgress?.call('Enhancing voice with Studio EQ & Loudness...', 0.15);
+    final totalDur = await _probeDuration(inputPath);
+
+    final afFilters = <String>['highpass=f=75'];
+    if (warmBass) {
+      afFilters.add('equalizer=f=140:t=q:w=1.2:g=3.5');
+    }
+    if (crispTreble) {
+      afFilters.add('equalizer=f=4500:t=q:w=1.5:g=3.0');
+    }
+    afFilters.add('acompressor=threshold=-20dB:ratio=3:attack=10:release=150');
+    afFilters.add(
+        'loudnorm=I=${targetLufs.toStringAsFixed(1)}:TP=-1.5:LRA=11');
+
+    final outDir = FFmpegService.customOutputDir ?? p.dirname(inputPath);
+    final name = p.basenameWithoutExtension(inputPath);
+    final ext = p.extension(inputPath).toLowerCase();
+    const audioExts = {'.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'};
+    final isAudioOnly = audioExts.contains(ext);
+    final outputPath = p.join(outDir, '${name}_studio_voice$ext');
+
+    final args = <String>[
+      '-y',
+      '-i',
+      inputPath,
+      if (!isAudioOnly) ...['-c:v', 'copy'],
+      '-af',
+      afFilters.join(','),
+      if (!isAudioOnly) ...['-c:a', 'aac', '-b:a', '256k'],
+      outputPath,
+    ];
+
+    final process = await Process.start(FFmpegService.ffmpegPath, args);
+    final timeReg = RegExp(r'time=(\d+):(\d+):(\d+\.\d+)');
+    final errBuf = StringBuffer();
+
+    await for (final line in process.stderr
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .transform(const LineSplitter())) {
+      errBuf.writeln(line);
+      if (totalDur > 0) {
+        final tm = timeReg.firstMatch(line);
+        if (tm != null) {
+          final cur = (double.parse(tm.group(1)!) * 3600) +
+              (double.parse(tm.group(2)!) * 60) +
+              double.parse(tm.group(3)!);
+          final pct = (0.2 + (cur / totalDur) * 0.75).clamp(0.2, 0.95);
+          onProgress?.call('Mastering Studio Voice (-14 LUFS)...', pct);
+        }
+      }
+    }
+
+    final code = await process.exitCode;
+    if (code != 0) {
+      throw Exception('Studio Voice Enhancer Error:\n$errBuf');
+    }
+
+    onProgress?.call('Studio voice mastered!', 1.0);
+    return outputPath;
+  }
+
+  /// 0C. Ken Burns Effect (Convert Static Image into Smooth Zoom/Pan Video)
+  static Future<String> createKenBurnsVideo(
+    String imagePath, {
+    double durationSec = 6.0,
+    String motion = 'zoom_in', // 'zoom_in', 'zoom_out', 'pan_left', 'pan_right'
+    int width = 1920,
+    int height = 1080,
+    void Function(String status, double progress)? onProgress,
+  }) async {
+    onProgress?.call('Rendering Ken Burns cinematic motion...', 0.15);
+
+    final outDir = FFmpegService.customOutputDir ?? p.dirname(imagePath);
+    final name = p.basenameWithoutExtension(imagePath);
+    final outputPath = p.join(outDir, '${name}_kenburns.mp4');
+    final totalFrames = (durationSec * 30).round().clamp(30, 9000);
+
+    String zoomExpr;
+    switch (motion) {
+      case 'zoom_out':
+        zoomExpr =
+            "zoompan=z='if(lte(zoom,1.0),1.25,max(1.001,zoom-0.0012))':"
+            "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            "d=$totalFrames:s=${width}x${height}:fps=30";
+        break;
+      case 'pan_left':
+        zoomExpr =
+            "zoompan=z='1.18':x='(iw-iw/zoom)*(1-on/$totalFrames)':"
+            "y='(ih-ih/zoom)/2':d=$totalFrames:s=${width}x${height}:fps=30";
+        break;
+      case 'pan_right':
+        zoomExpr =
+            "zoompan=z='1.18':x='(iw-iw/zoom)*(on/$totalFrames)':"
+            "y='(ih-ih/zoom)/2':d=$totalFrames:s=${width}x${height}:fps=30";
+        break;
+      default: // zoom_in
+        zoomExpr =
+            "zoompan=z='min(zoom+0.0012,1.25)':"
+            "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            "d=$totalFrames:s=${width}x${height}:fps=30";
+        break;
+    }
+
+    final vf =
+        "scale=2560:1440:force_original_aspect_ratio=increase,crop=2560:1440,$zoomExpr,format=yuv420p";
+
+    final args = <String>[
+      '-y',
+      '-loop',
+      '1',
+      '-i',
+      imagePath,
+      '-f',
+      'lavfi',
+      '-i',
+      'anullsrc=channel_layout=stereo:sample_rate=44100',
+      '-vf',
+      vf,
+      '-t',
+      durationSec.toStringAsFixed(2),
+      '-c:v',
+      'libx264',
+      '-preset',
+      'fast',
+      '-crf',
+      '20',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '128k',
+      '-shortest',
+      outputPath,
+    ];
+
+    final res = await Process.run(FFmpegService.ffmpegPath, args);
+    if (res.exitCode != 0) {
+      throw Exception('Ken Burns Render Error:\n${res.stderr}');
+    }
+
+    onProgress?.call('Ken Burns clip created!', 1.0);
+    return outputPath;
+  }
+
+  /// 0D. Green Screen / Chroma Key Overlay
+  static Future<String> applyChromaKeyOverlay(
+    String baseVideoPath,
+    String greenScreenPath, {
+    String keyColor = '0x00FF00',
+    double similarity = 0.25,
+    double blend = 0.10,
+    double startSec = 0.0,
+    void Function(String status, double progress)? onProgress,
+  }) async {
+    onProgress?.call('Keying out green screen background...', 0.15);
+    final totalDur = await _probeDuration(baseVideoPath);
+    final baseHasAudio = await _probeHasAudio(baseVideoPath);
+    final gsHasAudio = await _probeHasAudio(greenScreenPath);
+
+    final outDir = FFmpegService.customOutputDir ?? p.dirname(baseVideoPath);
+    final name = p.basenameWithoutExtension(baseVideoPath);
+    final outputPath = p.join(outDir, '${name}_chromakey.mp4');
+
+    final simStr = similarity.clamp(0.01, 0.8).toStringAsFixed(2);
+    final blendStr = blend.clamp(0.0, 0.5).toStringAsFixed(2);
+    final startStr = startSec.clamp(0.0, 9999.0).toStringAsFixed(2);
+
+    final filters = <String>[
+      '[1:v]chromakey=$keyColor:$simStr:$blendStr,setpts=PTS-STARTPTS+$startStr/TB[fg]',
+      '[0:v][fg]overlay=0:0:eof_action=pass[v_out]',
+    ];
+
+    final args = <String>[
+      '-y',
+      '-i',
+      baseVideoPath,
+      '-i',
+      greenScreenPath,
+    ];
+
+    if (baseHasAudio && gsHasAudio) {
+      final delayMs = (startSec * 1000).round();
+      filters.add('[1:a]adelay=$delayMs|$delayMs[gs_a]');
+      filters.add('[0:a][gs_a]amix=inputs=2:duration=first:normalize=0[a_out]');
+      args.addAll([
+        '-filter_complex',
+        filters.join(';'),
+        '-map',
+        '[v_out]',
+        '-map',
+        '[a_out]',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+      ]);
+    } else {
+      args.addAll([
+        '-filter_complex',
+        filters.join(';'),
+        '-map',
+        '[v_out]',
+        '-map',
+        '0:a?',
+        '-c:a',
+        'copy',
+      ]);
+    }
+
+    args.addAll(['-c:v', 'libx264', '-preset', 'fast', '-crf', '20', outputPath]);
+
+    final process = await Process.start(FFmpegService.ffmpegPath, args);
+    final timeReg = RegExp(r'time=(\d+):(\d+):(\d+\.\d+)');
+    final errBuf = StringBuffer();
+
+    await for (final line in process.stderr
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .transform(const LineSplitter())) {
+      errBuf.writeln(line);
+      if (totalDur > 0) {
+        final tm = timeReg.firstMatch(line);
+        if (tm != null) {
+          final cur = (double.parse(tm.group(1)!) * 3600) +
+              (double.parse(tm.group(2)!) * 60) +
+              double.parse(tm.group(3)!);
+          final pct = (0.2 + (cur / totalDur) * 0.75).clamp(0.2, 0.95);
+          onProgress?.call('Compositing Chroma Key overlay...', pct);
+        }
+      }
+    }
+
+    final code = await process.exitCode;
+    if (code != 0) {
+      throw Exception('Chroma Key Error:\n$errBuf');
+    }
+
+    onProgress?.call('Chroma Key applied!', 1.0);
+    return outputPath;
+  }
+
   /// 1. Auto Silence Remover (Jump-Cut Silent Pauses Automatically)
   static Future<String> removeSilenceFromVideo(
     String inputPath, {
@@ -155,15 +422,7 @@ class AiToolsService {
   }) async {
     onProgress?.call('Analyzing audio levels for silent pauses...', 0.1);
 
-    final probe = await Process.run(FFmpegService.ffmpegPath, ['-i', inputPath]);
-    final durMatch =
-        RegExp(r'Duration:\s(\d+):(\d+):(\d+\.\d+)').firstMatch(probe.stderr.toString());
-    double totalDur = 0;
-    if (durMatch != null) {
-      totalDur = (double.parse(durMatch.group(1)!) * 3600) +
-          (double.parse(durMatch.group(2)!) * 60) +
-          double.parse(durMatch.group(3)!);
-    }
+    final totalDur = await _probeDuration(inputPath);
     if (totalDur <= 0) {
       throw Exception('Could not read video duration.');
     }
@@ -220,7 +479,8 @@ class AiToolsService {
     }
 
     if (speechClips.isEmpty) {
-      throw Exception('Entire video was below ${thresholdDb.round()} dB. Lower the threshold (e.g. -40 dB).');
+      throw Exception(
+          'Entire video was below ${thresholdDb.round()} dB. Lower the threshold (e.g. -40 dB).');
     }
 
     final outDir = FFmpegService.customOutputDir ?? p.dirname(inputPath);
@@ -232,9 +492,11 @@ class AiToolsService {
       final partFiles = <String>[];
       for (int i = 0; i < speechClips.length; i++) {
         final (cStart, cEnd) = speechClips[i];
-        final partPath = p.join(tempDir.path, 'part_${i.toString().padLeft(4, '0')}.mp4');
+        final partPath =
+            p.join(tempDir.path, 'part_${i.toString().padLeft(4, '0')}.mp4');
         final pct = 0.2 + (0.65 * (i / speechClips.length));
-        onProgress?.call('Cutting pause ${i + 1}/${speechClips.length}...', pct);
+        onProgress?.call(
+            'Cutting pause ${i + 1}/${speechClips.length}...', pct);
 
         final cutRes = await Process.run(FFmpegService.ffmpegPath, [
           '-y',
@@ -265,8 +527,9 @@ class AiToolsService {
 
       onProgress?.call('Joining ${partFiles.length} clean clips...', 0.9);
       final listFile = File(p.join(tempDir.path, 'concat.txt'));
-      final listContent =
-          partFiles.map((f) => "file '${f.replaceAll("'", "'\\''")}'").join('\n');
+      final listContent = partFiles
+          .map((f) => "file '${f.replaceAll("'", "'\\''")}'")
+          .join('\n');
       await listFile.writeAsString(listContent);
 
       final mergeRes = await Process.run(FFmpegService.ffmpegPath, [
@@ -302,11 +565,14 @@ class AiToolsService {
   }) async {
     final ffmpegExe = await _resolveFfmpegExe();
     if (ffmpegExe == null) {
-      throw Exception('ffmpeg.exe not found! yt-dlp needs FFmpeg to merge video and audio.');
+      throw Exception(
+          'ffmpeg.exe not found! yt-dlp needs FFmpeg to merge video and audio.');
     }
 
     final outDir = FFmpegService.customOutputDir ??
-        p.join(Platform.environment['USERPROFILE'] ?? Directory.systemTemp.path, 'Downloads');
+        p.join(
+            Platform.environment['USERPROFILE'] ?? Directory.systemTemp.path,
+            'Downloads');
     await Directory(outDir).create(recursive: true);
     final template = p.join(outDir, '%(title).60s_%(id)s.%(ext)s');
 
@@ -341,7 +607,8 @@ class AiToolsService {
 
     final process = await Process.start(ytDlpPath, args);
     final pctRegex = RegExp(r'(\d+(?:\.\d+)?)%');
-    final destRegex = RegExp(r'(?:Destination:|Merging formats into)\s+"?([^"\r\n]+)"?');
+    final destRegex =
+        RegExp(r'(?:Destination:|Merging formats into)\s+"?([^"\r\n]+)"?');
     String? downloadedFile;
     final errBuf = StringBuffer();
 
@@ -364,7 +631,9 @@ class AiToolsService {
       final m = pctRegex.firstMatch(line);
       if (m != null) {
         final pct = (double.tryParse(m.group(1)!) ?? 0) / 100.0;
-        onProgress?.call('Downloading video + audio... ${(pct * 100).toStringAsFixed(0)}%', pct.clamp(0.0, 1.0));
+        onProgress?.call(
+            'Downloading video + audio... ${(pct * 100).toStringAsFixed(0)}%',
+            pct.clamp(0.0, 1.0));
       }
     }).asFuture();
 
@@ -381,7 +650,15 @@ class AiToolsService {
     }
 
     if (downloadedFile == null || !File(downloadedFile!).existsSync()) {
-      const mediaExts = {'.mp4', '.mp3', '.mkv', '.webm', '.mov', '.m4a', '.wav'};
+      const mediaExts = {
+        '.mp4',
+        '.mp3',
+        '.mkv',
+        '.webm',
+        '.mov',
+        '.m4a',
+        '.wav'
+      };
       final unmergedReg = RegExp(r'\.f\d+\.');
       File? newestFile;
       DateTime newestTime = startTime;
@@ -402,7 +679,8 @@ class AiToolsService {
     }
 
     if (downloadedFile == null || !File(downloadedFile!).existsSync()) {
-      throw Exception('Download finished, but output file path could not be detected in $outDir.');
+      throw Exception(
+          'Download finished, but output file path could not be detected in $outDir.');
     }
     onProgress?.call('Download complete (Video + Audio)!', 1.0);
     return downloadedFile!;
@@ -416,7 +694,8 @@ class AiToolsService {
     final modelFile = File(getModelPath(modelSize));
     await modelFile.parent.create(recursive: true);
 
-    final url = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-$modelSize.bin';
+    final url =
+        'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-$modelSize.bin';
     final client = HttpClient();
     try {
       onProgress?.call('Downloading Whisper $modelSize model...', 0.02);
@@ -445,12 +724,15 @@ class AiToolsService {
     }
   }
 
-  /// 3B. Auto-Generate SRT Captions using whisper.cpp (Base or Small)
+  /// 3B. Auto-Generate SRT Captions using whisper.cpp (Standard or Styled Pop-Up)
   static Future<String> generateAutoCaptions(
     String videoPath, {
     String language = 'auto',
     String modelSize = 'small',
     bool burnIntoVideo = false,
+    bool styledPopUp = false,
+    String primaryColor = '&H0000FFFF',
+    int fontSize = 24,
     void Function(String status, double progress)? onProgress,
   }) async {
     if (!isModelReady(modelSize)) {
@@ -459,7 +741,8 @@ class AiToolsService {
 
     final outDir = FFmpegService.customOutputDir ?? p.dirname(videoPath);
     final baseName = p.basenameWithoutExtension(videoPath);
-    final tempWav = File(p.join(Directory.systemTemp.path, '${baseName}_whisper_16k.wav'));
+    final tempWav = File(
+        p.join(Directory.systemTemp.path, '${baseName}_whisper_16k.wav'));
     final srtOutPrefix = p.join(outDir, '${baseName}_auto');
     final srtFilePath = '$srtOutPrefix.srt';
 
@@ -481,7 +764,8 @@ class AiToolsService {
         throw Exception('Audio extraction failed:\n${wavRes.stderr}');
       }
 
-      onProgress?.call('Step 2/2: Generating subtitles ($modelSize model)...', 0.55);
+      onProgress?.call(
+          'Step 2/2: Generating subtitles ($modelSize model)...', 0.55);
       final wArgs = [
         '-m',
         getModelPath(modelSize),
@@ -507,7 +791,11 @@ class AiToolsService {
         return await FFmpegService.burnSubtitles(
           videoPath,
           srtFilePath,
-          onProgress: (v) => onProgress?.call('Burning subtitles...', 0.8 + v * 0.2),
+          styledPopUp: styledPopUp,
+          primaryColor: primaryColor,
+          fontSize: fontSize,
+          onProgress: (v) =>
+              onProgress?.call('Burning subtitles...', 0.8 + v * 0.2),
         );
       }
 
@@ -608,7 +896,8 @@ class AiToolsService {
       runInShell: true,
     );
     if (res.exitCode != 0) {
-      throw Exception('Remotion CLI Error (ensure Node.js & project deps are installed):\n${res.stderr}');
+      throw Exception(
+          'Remotion CLI Error (ensure Node.js & project deps are installed):\n${res.stderr}');
     }
     return outputPath;
   }
