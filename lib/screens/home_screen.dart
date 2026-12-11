@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import '../services/ffmpeg_service.dart';
 import '../widgets/properties_panel.dart';
 import '../widgets/timeline_panel.dart';
+import '../widgets/ai_tools_tab.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -26,7 +27,7 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _isDragging = false;
   bool _batchMode = true;
   double _progress = 0.0;
-  int _selectedTab = 0; // 0: Props, 1: Edit, 2: Video, 3: Audio, 4: Convert, 5: Pro
+  int _selectedTab = 0; // 0: Props, 1: Edit, 2: Video, 3: Audio, 4: Convert, 5: Pro, 6: AI
   String? _outputFolder;
   String? _lastOutputPath;
   String? _previewPath;
@@ -531,7 +532,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 children: [
                   Text('FFmpeg Studio',
                       style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold, letterSpacing: 0.5)),
-                  Text('Multi-Layer Video & Audio Editor',
+                  Text('Multi-Layer Video & AI Editor',
                       style: TextStyle(fontSize: 11, color: Colors.white54)),
                 ],
               ),
@@ -692,7 +693,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                   const Text('Drag & Drop Videos Here',
                                       style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
                                   const SizedBox(height: 4),
-                                  const Text('Supports MP4, MKV, MOV, AVI, WEBM',
+                                  const Text('Or use the AI tab to download with yt-dlp',
                                       style: TextStyle(fontSize: 12, color: Colors.white54)),
                                 ],
                               ),
@@ -930,20 +931,22 @@ class _HomeScreenState extends State<HomeScreen> {
                       child: Column(
                         children: [
                           Padding(
-                            padding: const EdgeInsets.all(8),
+                            padding: const EdgeInsets.all(6),
                             child: Row(
                               children: [
                                 _buildTabButton(0, Icons.tune_rounded, 'Props'),
-                                const SizedBox(width: 3),
+                                const SizedBox(width: 2),
                                 _buildTabButton(1, Icons.auto_fix_high_rounded, 'Edit'),
-                                const SizedBox(width: 3),
+                                const SizedBox(width: 2),
                                 _buildTabButton(2, Icons.movie_filter_rounded, 'Video'),
-                                const SizedBox(width: 3),
+                                const SizedBox(width: 2),
                                 _buildTabButton(3, Icons.audiotrack_rounded, 'Audio'),
-                                const SizedBox(width: 3),
+                                const SizedBox(width: 2),
                                 _buildTabButton(4, Icons.transform_rounded, 'Convert'),
-                                const SizedBox(width: 3),
+                                const SizedBox(width: 2),
                                 _buildTabButton(5, Icons.auto_awesome_rounded, 'Pro'),
+                                const SizedBox(width: 2),
+                                _buildTabButton(6, Icons.smart_toy_rounded, 'AI'),
                               ],
                             ),
                           ),
@@ -1083,23 +1086,23 @@ class _HomeScreenState extends State<HomeScreen> {
     return Expanded(
       child: InkWell(
         onTap: () => setState(() => _selectedTab = index),
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(9),
         child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 8),
+          padding: const EdgeInsets.symmetric(vertical: 7),
           decoration: BoxDecoration(
             gradient: isSelected
                 ? const LinearGradient(colors: [Color(0xFF06B6D4), Color(0xFFA855F7)])
                 : null,
             color: isSelected ? null : const Color(0xFF0F172A),
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(9),
           ),
           child: Column(
             children: [
-              Icon(icon, size: 15, color: isSelected ? Colors.white : Colors.white54),
-              const SizedBox(height: 3),
+              Icon(icon, size: 14, color: isSelected ? Colors.white : Colors.white54),
+              const SizedBox(height: 2),
               Text(label,
                   style: TextStyle(
-                      fontSize: 9.5,
+                      fontSize: 9,
                       fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
                       color: isSelected ? Colors.white : Colors.white60)),
             ],
@@ -1184,8 +1187,25 @@ class _HomeScreenState extends State<HomeScreen> {
         return _buildAudioTab(hasVideos);
       case 4:
         return _buildConvertTab(hasVideos);
-      default:
+      case 5:
         return _buildProTab(hasVideos);
+      default:
+        return AiToolsTab(
+          hasVideos: hasVideos,
+          isProcessing: _isProcessing,
+          activeVideoPath: _previewPath ?? (_videoPaths.isNotEmpty ? _videoPaths.first : null),
+          activeFontPath: _activeFontPath,
+          onStatusUpdate: (busy, status, prog) => setState(() {
+            _isProcessing = busy;
+            _statusMessage = status;
+            _progress = prog;
+          }),
+          onVideoReady: (path) async {
+            setState(() => _videoPaths.add(path));
+            await _loadPreview(path, autoPlay: false);
+          },
+          onOutputReady: (path) => setState(() => _lastOutputPath = path),
+        );
     }
   }
 
