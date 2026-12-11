@@ -1,10 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:core';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:path/path.dart' as p;
 import '../services/ffmpeg_service.dart';
+
+typedef JsonMap = Map<String, dynamic>;
 
 class VideoClipItem {
   final String id;
@@ -73,7 +74,7 @@ class VideoClipItem {
         fadeOutSec: fadeOutSec,
       );
 
-  Map<String, dynamic> toJson() => {
+  JsonMap toJson() => {
         'id': id,
         'path': path,
         'name': name,
@@ -95,7 +96,7 @@ class VideoClipItem {
         'fadeOutSec': fadeOutSec,
       };
 
-  factory VideoClipItem.fromJson(Map<String, dynamic> j) => VideoClipItem(
+  factory VideoClipItem.fromJson(JsonMap j) => VideoClipItem(
         id: j['id'] ?? DateTime.now().microsecondsSinceEpoch.toString(),
         path: j['path'] ?? '',
         name: j['name'] ?? 'Clip',
@@ -138,14 +139,14 @@ class LayerStyle {
         fadeOutSec: fadeOutSec,
       );
 
-  Map<String, dynamic> toJson() => {
+  JsonMap toJson() => {
         'rotation': rotation,
         'opacity': opacity,
         'fadeInSec': fadeInSec,
         'fadeOutSec': fadeOutSec,
       };
 
-  factory LayerStyle.fromJson(Map<String, dynamic> j) => LayerStyle(
+  factory LayerStyle.fromJson(JsonMap j) => LayerStyle(
         rotation: (j['rotation'] ?? 0.0).toDouble(),
         opacity: (j['opacity'] ?? 1.0).toDouble(),
         fadeInSec: (j['fadeInSec'] ?? 0.0).toDouble(),
@@ -156,7 +157,7 @@ class LayerStyle {
 /// Snapshot for Undo / Redo History
 class ProjectSnapshot {
   final List<VideoClipItem> clips;
-  final List> layersData;
+  final List<JsonMap> layersData;
   final Map<String, LayerStyle> layerStyles;
   final double brightness;
   final double contrast;
@@ -174,7 +175,7 @@ class ProjectSnapshot {
 
 /// Save & Load .ffproj Project Files
 class ProjectFileService {
-  static Map<String, dynamic> layerToJson(TimelineLayer l) => {
+  static JsonMap layerToJson(TimelineLayer l) => {
         'id': l.id,
         'type': l.type,
         'name': l.name,
@@ -190,7 +191,7 @@ class ProjectFileService {
         'isVisible': l.isVisible,
       };
 
-  static TimelineLayer layerFromJson(Map<String, dynamic> j) {
+  static TimelineLayer layerFromJson(JsonMap j) {
     final l = TimelineLayer(
       id: j['id'] ?? DateTime.now().microsecondsSinceEpoch.toString(),
       type: j['type'] ?? 'text',
@@ -234,26 +235,26 @@ class ProjectFileService {
         .writeAsString(const JsonEncoder.withIndent('  ').convert(data));
   }
 
-  static Future> loadProject(String filePath) async {
+  static Future<JsonMap> loadProject(String filePath) async {
     final raw = await File(filePath).readAsString();
-    final decoded = jsonDecode(raw) as Map<String, dynamic>;
+    final decoded = jsonDecode(raw) as JsonMap;
 
     final clipsList = (decoded['clips'] as List<dynamic>? ?? [])
-        .map((e) => VideoClipItem.fromJson(Map<String, dynamic>.from(e)))
+        .map((e) => VideoClipItem.fromJson(JsonMap.from(e)))
         .where((c) => File(c.path).existsSync())
         .toList();
 
     final layersList = (decoded['layers'] as List<dynamic>? ?? [])
-        .map((e) => layerFromJson(Map<String, dynamic>.from(e)))
+        .map((e) => layerFromJson(JsonMap.from(e)))
         .toList();
 
     final stylesMap = <String, LayerStyle>{};
-    final rawStyles = decoded['layerStyles'] as Map<String, dynamic>? ?? {};
+    final rawStyles = decoded['layerStyles'] as JsonMap? ?? {};
     rawStyles.forEach((key, val) {
-      stylesMap[key] = LayerStyle.fromJson(Map<String, dynamic>.from(val));
+      stylesMap[key] = LayerStyle.fromJson(JsonMap.from(val));
     });
 
-    final colorMap = decoded['color'] as Map<String, dynamic>? ?? {};
+    final colorMap = decoded['color'] as JsonMap? ?? {};
 
     return {
       'clips': clipsList,
