@@ -20,14 +20,15 @@ class AiToolsService {
     return 'whisper-cli';
   }
 
-  static String get whisperModelPath {
-    final bundled = p.join(_exeDir, 'models', 'ggml-base.bin');
+  static String getModelPath(String modelSize) {
+    final fileName = 'ggml-$modelSize.bin';
+    final bundled = p.join(_exeDir, 'models', fileName);
     if (File(bundled).existsSync()) return bundled;
     final localAppData = Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path;
-    return p.join(localAppData, 'FFmpegStudio', 'models', 'ggml-base.bin');
+    return p.join(localAppData, 'FFmpegStudio', 'models', fileName);
   }
 
-  static bool get isWhisperModelReady => File(whisperModelPath).existsSync();
+  static bool isModelReady(String modelSize) => File(getModelPath(modelSize)).existsSync();
 
   /// 1. Auto Silence Remover (Jump-Cut Silent Pauses Automatically)
   static Future<String> removeSilenceFromVideo(
@@ -39,7 +40,6 @@ class AiToolsService {
   }) async {
     onProgress?.call('Analyzing audio levels for silent pauses...', 0.1);
 
-    // Get total video duration
     final probe = await Process.run(FFmpegService.ffmpegPath, ['-i', inputPath]);
     final durMatch =
         RegExp(r'Duration:\s(\d+):(\d+):(\d+\.\d+)').firstMatch(probe.stderr.toString());
@@ -53,7 +53,6 @@ class AiToolsService {
       throw Exception('Could not read video duration.');
     }
 
-    // Detect silent intervals via FFmpeg silencedetect
     final detectRes = await Process.run(FFmpegService.ffmpegPath, [
       '-i',
       inputPath,
@@ -90,7 +89,6 @@ class AiToolsService {
       throw Exception('No silent pauses found at ${thresholdDb.round()} dB.');
     }
 
-    // Invert silent intervals into audible speech clips
     final speechClips = <(double, double)>[];
     double cursor = 0.0;
     for (final (sStart, sEnd) in silences) {
@@ -251,17 +249,18 @@ class AiToolsService {
     return downloadedFile!;
   }
 
-  /// 3A. Download Whisper GGML Base Model fallback if not bundled
-  static Future<void> downloadWhisperModel({
+  /// 3A. Download Whisper GGML Model fallback if not bundled
+  static Future<void> downloadWhisperModel(
+    String modelSize, {
     void Function(String status, double progress)? onProgress,
   }) async {
-    final modelFile = File(whisperModelPath);
+    final modelFile = File(getModelPath(modelSize));
     await modelFile.parent.create(recursive: true);
 
-    const url = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin';
+    final url = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-$modelSize.bin';
     final client = HttpClient();
     try {
-      onProgress?.call('Downloading Whisper AI model (~148 MB)...', 0.02);
+      onProgress?.call('Downloading Whisper $modelSize model...', 0.02);
       final req = await client.getUrl(Uri.parse(url));
       final res = await req.close();
       if (res.statusCode != 200) {
@@ -276,7 +275,7 @@ class AiToolsService {
         if (total > 0) {
           final pVal = (received / total).clamp(0.0, 1.0);
           onProgress?.call(
-            'Downloading Whisper model: ${(received / 1048576).toStringAsFixed(1)} MB / ${(total / 1048576).toStringAsFixed(1)} MB',
+            'Downloading $modelSize model: ${(received / 1048576).toStringAsFixed(1)} MB / ${(total / 1048576).toStringAsFixed(1)} MB',
             pVal,
           );
         }
@@ -287,15 +286,16 @@ class AiToolsService {
     }
   }
 
-  /// 3B. Auto-Generate SRT Captions using whisper.cpp
+  /// 3B. Auto-Generate SRT Captions using whisper.cpp (Base or Small)
   static Future<String> generateAutoCaptions(
     String videoPath, {
     String language = 'auto',
+    String modelSize = 'small',
     bool burnIntoVideo = false,
     void Function(String status, double progress)? onProgress,
   }) async {
-    if (!isWhisperModelReady) {
-      await downloadWhisperModel(onProgress: onProgress);
+    if (!isModelReady(modelSize)) {
+      await downloadWhisperModel(modelSize, onProgress: onProgress);
     }
 
     final outDir = FFmpegService.customOutputDir ?? p.dirname(videoPath);
@@ -322,10 +322,10 @@ class AiToolsService {
         throw Exception('Audio extraction failed:\n${wavRes.stderr}');
       }
 
-      onProgress?.call('Step 2/2: Generating AI subtitles with whisper.cpp...', 0.55);
+      onProgress?.call('Step 2/2: Generating subtitles ($modelSize model)...', 0.55);
       final wArgs = [
         '-m',
-        whisperModelPath,
+        getModelPath(modelSize),
         '-f',
         tempWav.path,
         '-l',
