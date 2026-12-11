@@ -1,4 +1,4 @@
-name: Build Windows App
+name: Build Windows FFmpeg Studio
 
 on:
   push:
@@ -6,49 +6,42 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-windows:
+  build:
     runs-on: windows-latest
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
-          cache: true
 
-      - name: Generate Windows Files
-        run: flutter create --platforms=windows .
-
-      - name: Apply Custom Windows App Icon
-        shell: pwsh
-        run: |
-          if (Test-Path "app_icon.png") {
-            python -m pip install --quiet pillow
-            python -c "from PIL import Image; img = Image.open('app_icon.png'); img.save('windows/runner/resources/app_icon.ico', sizes=[(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)])"
-          }
-
-      - name: Get Dependencies
+      - name: Install dependencies
         run: flutter pub get
 
       - name: Build Windows Release
         run: flutter build windows --release
 
-      - name: Bundle FFmpeg.exe
+      - name: Bundle FFmpeg, yt-dlp, and whisper.cpp
         shell: pwsh
         run: |
+          $releaseDir = "build/windows/x64/runner/Release"
+
+          # 1. Bundle FFmpeg
           Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile "ffmpeg.zip"
           Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg_temp" -Force
           $ffmpegExe = Get-ChildItem -Path "ffmpeg_temp" -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1
-          Copy-Item -Path $ffmpegExe.FullName -Destination "build\windows\x64\runner\Release\ffmpeg.exe"
+          Copy-Item -Path $ffmpegExe.FullName -Destination "$releaseDir/ffmpeg.exe"
 
-      - name: Package Windows Release
-        shell: pwsh
-        run: Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "FFmpegStudio-Windows.zip"
+          # 2. Bundle yt-dlp
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "$releaseDir/yt-dlp.exe"
 
-      - name: Upload Windows App
+          # 3. Bundle whisper.cpp (x64 binaries + DLLs)
+          Invoke-WebRequest -Uri "https://github.com/ggml-org/whisper.cpp/releases/latest/download/whisper-bin-x64.zip" -OutFile "whisper.zip"
+          Expand-Archive -Path "whisper.zip" -DestinationPath "whisper_temp" -Force
+          Get-ChildItem -Path "whisper_temp" -Include "whisper-cli.exe", "*.dll" -Recurse | Copy-Item -Destination $releaseDir -Force
+
+      - name: Upload Windows Artifact
         uses: actions/upload-artifact@v4
         with:
           name: FFmpegStudio-Windows
-          path: FFmpegStudio-Windows.zip
+          path: build/windows/x64/runner/Release/
