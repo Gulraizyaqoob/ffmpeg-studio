@@ -68,7 +68,7 @@ jobs:
       - name: Build Windows Release
         run: flutter build windows --release
 
-      - name: Bundle FFmpeg, yt-dlp, whisper.cpp & Offline AI Models (Base + Small)
+      - name: Bundle FFmpeg, yt-dlp, whisper.cpp & Offline AI Models
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -113,6 +113,13 @@ jobs:
           # 4. Download Offline Whisper Models (Base + Small for Urdu/Hindi)
           Invoke-WebRequest -Uri "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin" -OutFile "$releaseDir/models/ggml-base.bin" -UseBasicParsing
           Invoke-WebRequest -Uri "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin" -OutFile "$releaseDir/models/ggml-small.bin" -UseBasicParsing
+
+          # 5. Download Offline RNNoise Neural Model (bd.rnnn) for AI Voice Noise Removal
+          try {
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/GregorR/rnnoise-models/master/beguiling-drafter-2018-08-30/bd.rnnn" -OutFile "$releaseDir/models/bd.rnnn" -UseBasicParsing
+          } catch {
+            Write-Host "RNNoise model download skipped; app will use built-in fallback."
+          }
 
       - name: Compile Windows Setup Installer (.exe)
         shell: pwsh
