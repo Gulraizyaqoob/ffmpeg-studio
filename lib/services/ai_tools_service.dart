@@ -20,6 +20,25 @@ class AiToolsService {
     return 'whisper-cli';
   }
 
+  static Future<String?> _resolveFfmpegExe() async {
+    final bundled = p.join(_exeDir, 'ffmpeg.exe');
+    if (File(bundled).existsSync()) return bundled;
+
+    final servicePath = FFmpegService.ffmpegPath;
+    if (servicePath != 'ffmpeg' && File(servicePath).existsSync()) {
+      return servicePath;
+    }
+
+    final whereRes = await Process.run('where', ['ffmpeg']);
+    if (whereRes.exitCode == 0) {
+      final firstLine = whereRes.stdout.toString().split(RegExp(r'[\r\n]+')).first.trim();
+      if (firstLine.isNotEmpty && File(firstLine).existsSync()) {
+        return firstLine;
+      }
+    }
+    return null;
+  }
+
   static String getModelPath(String modelSize) {
     final fileName = 'ggml-$modelSize.bin';
     final bundled = p.join(_exeDir, 'models', fileName);
@@ -29,6 +48,102 @@ class AiToolsService {
   }
 
   static bool isModelReady(String modelSize) => File(getModelPath(modelSize)).existsSync();
+
+  static String get rnnoiseModelPath {
+    final bundled = p.join(_exeDir, 'models', 'bd.rnnn');
+    if (File(bundled).existsSync()) return bundled;
+    final localAppData = Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path;
+    return p.join(localAppData, 'FFmpegStudio', 'models', 'bd.rnnn');
+  }
+
+  static bool get isRnnoiseReady => File(rnnoiseModelPath).existsSync();
+
+  /// 0. Offline AI Voice Noise Removal (FFmpeg arnndn Neural Filter + RNNoise)
+  static Future<String> removeVoiceNoise(
+    String inputPath, {
+    double strength = 0.85,
+    bool cutLowRumble = true,
+    void Function(String status, double progress)? onProgress,
+  }) async {
+    onProgress?.call('Initializing AI Voice Noise Removal...', 0.1);
+
+    final probe = await Process.run(FFmpegService.ffmpegPath, ['-i', inputPath]);
+    final durMatch =
+        RegExp(r'Duration:\s(\d+):(\d+):(\d+\.\d+)').firstMatch(probe.stderr.toString());
+    double totalDur = 0;
+    if (durMatch != null) {
+      totalDur = (double.parse(durMatch.group(1)!) * 3600) +
+          (double.parse(durMatch.group(2)!) * 60) +
+          double.parse(durMatch.group(3)!);
+    }
+
+    final modelPath = rnnoiseModelPath;
+    final hasNeuralModel = File(modelPath).existsSync();
+    final mixVal = strength.clamp(0.1, 1.0).toStringAsFixed(2);
+
+    final afFilters = <String>[];
+    if (cutLowRumble) {
+      afFilters.add('highpass=f=80');
+    }
+    if (hasNeuralModel) {
+      final safeModel = modelPath.replaceAll('\\', '/').replaceAll(':', '\\:');
+      afFilters.add("arnndn=m='$safeModel':mix=$mixVal");
+    } else {
+      final nrDb = (12 + (strength * 24)).round();
+      afFilters.add('afftdn=nr=$nrDb:nf=-25');
+    }
+
+    final outDir = FFmpegService.customOutputDir ?? p.dirname(inputPath);
+    final name = p.basenameWithoutExtension(inputPath);
+    final ext = p.extension(inputPath).toLowerCase();
+    const audioExts = {'.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'};
+    final isAudioOnly = audioExts.contains(ext);
+    final outputPath = p.join(outDir, '${name}_clean$ext');
+
+    final args = <String>[
+      '-y',
+      '-i',
+      inputPath,
+      if (!isAudioOnly) ...['-c:v', 'copy'],
+      '-af',
+      afFilters.join(','),
+      if (!isAudioOnly) ...['-c:a', 'aac', '-b:a', '192k'],
+      outputPath,
+    ];
+
+    final process = await Process.start(FFmpegService.ffmpegPath, args);
+    final timeReg = RegExp(r'time=(\d+):(\d+):(\d+\.\d+)');
+    final errBuf = StringBuffer();
+
+    await for (final line in process.stderr
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .transform(const LineSplitter())) {
+      errBuf.writeln(line);
+      if (totalDur > 0) {
+        final tm = timeReg.firstMatch(line);
+        if (tm != null) {
+          final cur = (double.parse(tm.group(1)!) * 3600) +
+              (double.parse(tm.group(2)!) * 60) +
+              double.parse(tm.group(3)!);
+          final pct = (0.15 + (cur / totalDur) * 0.8).clamp(0.15, 0.95);
+          onProgress?.call(
+            hasNeuralModel
+                ? 'Cleaning voice with AI Neural model...'
+                : 'Cleaning background noise...',
+            pct,
+          );
+        }
+      }
+    }
+
+    final code = await process.exitCode;
+    if (code != 0) {
+      throw Exception('AI Noise Removal Error:\n$errBuf');
+    }
+
+    onProgress?.call('Voice noise removed successfully!', 1.0);
+    return outputPath;
+  }
 
   /// 1. Auto Silence Remover (Jump-Cut Silent Pauses Automatically)
   static Future<String> removeSilenceFromVideo(
@@ -179,30 +294,43 @@ class AiToolsService {
     }
   }
 
-  /// 2. Download Video or Audio using yt-dlp
+  /// 2. Download Video WITH Audio (or Audio Only) using yt-dlp + FFmpeg
   static Future<String> downloadWithYtDlp(
     String url, {
     bool audioOnly = false,
     void Function(String status, double progress)? onProgress,
   }) async {
+    final ffmpegExe = await _resolveFfmpegExe();
+    if (ffmpegExe == null) {
+      throw Exception('ffmpeg.exe not found! yt-dlp needs FFmpeg to merge video and audio.');
+    }
+
     final outDir = FFmpegService.customOutputDir ??
         p.join(Platform.environment['USERPROFILE'] ?? Directory.systemTemp.path, 'Downloads');
+    await Directory(outDir).create(recursive: true);
     final template = p.join(outDir, '%(title).60s_%(id)s.%(ext)s');
+
+    final startTime = DateTime.now().subtract(const Duration(seconds: 2));
 
     final args = <String>[
       '--no-playlist',
       '--newline',
+      '--encoding',
+      'utf-8',
+      '--force-overwrites',
       '--ffmpeg-location',
-      p.dirname(FFmpegService.ffmpegPath == 'ffmpeg' ? _exeDir : FFmpegService.ffmpegPath),
+      ffmpegExe,
       if (audioOnly) ...[
         '-x',
         '--audio-format',
         'mp3',
       ] else ...[
         '-f',
-        'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+        'bv*[vcodec^=avc1]+ba[acodec^=mp4a]/bv*+ba/b',
         '--merge-output-format',
         'mp4',
+        '--postprocessor-args',
+        'Merger+ffmpeg:-c:v copy -c:a aac -b:a 192k',
       ],
       '-o',
       template,
@@ -213,26 +341,35 @@ class AiToolsService {
 
     final process = await Process.start(ytDlpPath, args);
     final pctRegex = RegExp(r'(\d+(?:\.\d+)?)%');
+    final destRegex = RegExp(r'(?:Destination:|Merging formats into)\s+"?([^"\r\n]+)"?');
     String? downloadedFile;
     final errBuf = StringBuffer();
 
     final stdoutDone = process.stdout
-        .transform(utf8.decoder)
+        .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
         .listen((line) {
       final trimmed = line.trim();
       if (trimmed.isNotEmpty && File(trimmed).existsSync()) {
         downloadedFile = trimmed;
+      } else {
+        final dm = destRegex.firstMatch(trimmed);
+        if (dm != null) {
+          final candidate = dm.group(1)!.trim();
+          if (File(candidate).existsSync()) {
+            downloadedFile = candidate;
+          }
+        }
       }
       final m = pctRegex.firstMatch(line);
       if (m != null) {
         final pct = (double.tryParse(m.group(1)!) ?? 0) / 100.0;
-        onProgress?.call('Downloading... ${(pct * 100).toStringAsFixed(0)}%', pct.clamp(0.0, 1.0));
+        onProgress?.call('Downloading video + audio... ${(pct * 100).toStringAsFixed(0)}%', pct.clamp(0.0, 1.0));
       }
     }).asFuture();
 
     final stderrDone = process.stderr
-        .transform(utf8.decoder)
+        .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
         .listen((line) => errBuf.writeln(line))
         .asFuture();
@@ -242,10 +379,32 @@ class AiToolsService {
     if (code != 0) {
       throw Exception('yt-dlp Error:\n$errBuf');
     }
-    if (downloadedFile == null) {
-      throw Exception('Download finished, but output file path could not be detected.');
+
+    if (downloadedFile == null || !File(downloadedFile!).existsSync()) {
+      const mediaExts = {'.mp4', '.mp3', '.mkv', '.webm', '.mov', '.m4a', '.wav'};
+      final unmergedReg = RegExp(r'\.f\d+\.');
+      File? newestFile;
+      DateTime newestTime = startTime;
+      for (final entity in Directory(outDir).listSync()) {
+        if (entity is File &&
+            !unmergedReg.hasMatch(p.basename(entity.path)) &&
+            mediaExts.contains(p.extension(entity.path).toLowerCase())) {
+          final modified = entity.statSync().modified;
+          if (modified.isAfter(newestTime)) {
+            newestTime = modified;
+            newestFile = entity;
+          }
+        }
+      }
+      if (newestFile != null) {
+        downloadedFile = newestFile.path;
+      }
     }
-    onProgress?.call('Download complete!', 1.0);
+
+    if (downloadedFile == null || !File(downloadedFile!).existsSync()) {
+      throw Exception('Download finished, but output file path could not be detected in $outDir.');
+    }
+    onProgress?.call('Download complete (Video + Audio)!', 1.0);
     return downloadedFile!;
   }
 
