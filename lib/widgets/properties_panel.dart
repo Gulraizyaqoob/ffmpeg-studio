@@ -1,28 +1,48 @@
 import 'package:flutter/material.dart';
+import '../models/editor_models.dart';
 import '../services/ffmpeg_service.dart';
 
 class PropertiesPanel extends StatelessWidget {
-  final TimelineLayer? layer;
+  final VideoClipItem? selectedClip;
+  final String selectedClipTarget; // 'video' or 'audio'
+  final TimelineLayer? selectedLayer;
+  final LayerStyle? selectedLayerStyle;
   final double totalSec;
+  final bool isProcessing;
   final TextEditingController textController;
+
   final VoidCallback onChanged;
-  final VoidCallback onDelete;
+  final VoidCallback onDeleteClip;
+  final VoidCallback onDeleteClipAudio;
+  final VoidCallback onToggleClipLink;
+  final VoidCallback onSplitClip;
+  final VoidCallback onApplyClipEdits;
+  final VoidCallback onDeleteLayer;
   final void Function(String type) onAddLayer;
 
   const PropertiesPanel({
     super.key,
-    required this.layer,
+    required this.selectedClip,
+    required this.selectedClipTarget,
+    required this.selectedLayer,
+    required this.selectedLayerStyle,
     required this.totalSec,
+    required this.isProcessing,
     required this.textController,
     required this.onChanged,
-    required this.onDelete,
+    required this.onDeleteClip,
+    required this.onDeleteClipAudio,
+    required this.onToggleClipLink,
+    required this.onSplitClip,
+    required this.onApplyClipEdits,
+    required this.onDeleteLayer,
     required this.onAddLayer,
   });
 
   Widget _card(String title, Widget child) {
     return Container(
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.all(12),
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(11),
       decoration: BoxDecoration(
         color: const Color(0xFF0F172A),
         borderRadius: BorderRadius.circular(12),
@@ -33,49 +53,423 @@ class PropertiesPanel extends StatelessWidget {
         children: [
           Text(title,
               style: const TextStyle(
-                  fontSize: 12.5, fontWeight: FontWeight.bold, color: Color(0xFF22D3EE))),
-          const SizedBox(height: 10),
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF22D3EE))),
+          const SizedBox(height: 8),
           child,
         ],
       ),
     );
   }
 
+  Widget _sliderRow(
+    String label,
+    String valueText,
+    double value,
+    double min,
+    double max,
+    Color color,
+    void Function(double) onSlide, {
+    int? divisions,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(label, style: const TextStyle(fontSize: 11.5)),
+            Text(valueText,
+                style: TextStyle(
+                    fontSize: 11.5, fontWeight: FontWeight.bold, color: color)),
+          ],
+        ),
+        SliderTheme(
+          data: const SliderThemeData(
+            trackHeight: 3,
+            thumbShape: RoundSliderThumbShape(enabledThumbRadius: 6),
+          ),
+          child: Slider(
+            value: value.clamp(min, max),
+            min: min,
+            max: max,
+            divisions: divisions,
+            activeColor: color,
+            inactiveColor: Colors.white12,
+            onChanged: onSlide,
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final l = layer;
+    // 1. Selected Main Video Clip (V1) or Linked Audio Clip (A1)
+    final clip = selectedClip;
+    if (clip != null) {
+      final isAudioFocus = selectedClipTarget == 'audio';
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _card(
+            isAudioFocus
+                ? 'Selected Audio Track (A1)'
+                : 'Selected Video Clip (V1)',
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      isAudioFocus
+                          ? Icons.audiotrack_rounded
+                          : Icons.movie_rounded,
+                      size: 16,
+                      color: isAudioFocus
+                          ? Colors.greenAccent
+                          : const Color(0xFF06B6D4),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(clip.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 12.5, fontWeight: FontWeight.bold)),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    if (clip.hasAudio)
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: clip.isAudioLinked
+                              ? const Color(0xFF06B6D4)
+                              : Colors.amberAccent,
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 6),
+                        ),
+                        onPressed: onToggleClipLink,
+                        icon: Icon(
+                            clip.isAudioLinked
+                                ? Icons.link_rounded
+                                : Icons.link_off_rounded,
+                            size: 14),
+                        label: Text(
+                            clip.isAudioLinked
+                                ? 'Linked (V1+A1)'
+                                : 'Unlinked',
+                            style: const TextStyle(fontSize: 11)),
+                      ),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 6),
+                      ),
+                      onPressed: isProcessing ? null : onSplitClip,
+                      icon: const Icon(Icons.content_cut_rounded, size: 14),
+                      label:
+                          const Text('Split', style: TextStyle(fontSize: 11)),
+                    ),
+                    if (clip.hasAudio && (!clip.isAudioLinked || isAudioFocus))
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.orangeAccent,
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 6),
+                        ),
+                        onPressed: onDeleteClipAudio,
+                        icon: const Icon(Icons.volume_off_rounded, size: 14),
+                        label: const Text('Delete Audio (A1)',
+                            style: TextStyle(fontSize: 11)),
+                      ),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.redAccent,
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 6),
+                      ),
+                      onPressed: onDeleteClip,
+                      icon:
+                          const Icon(Icons.delete_outline_rounded, size: 14),
+                      label: const Text('Delete Clip',
+                          style: TextStyle(fontSize: 11)),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+
+          // Motion / Transform (Premiere Pro style)
+          if (!isAudioFocus)
+            _card(
+              'Motion & Transform (Premiere Pro)',
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _sliderRow(
+                    'Position X (Horizontal):',
+                    '${(clip.xPos * 100).round()}%',
+                    clip.xPos,
+                    0.0,
+                    1.0,
+                    const Color(0xFF06B6D4),
+                    (v) {
+                      clip.xPos = v;
+                      onChanged();
+                    },
+                  ),
+                  _sliderRow(
+                    'Position Y (Vertical):',
+                    '${(clip.yPos * 100).round()}%',
+                    clip.yPos,
+                    0.0,
+                    1.0,
+                    const Color(0xFF06B6D4),
+                    (v) {
+                      clip.yPos = v;
+                      onChanged();
+                    },
+                  ),
+                  _sliderRow(
+                    'Scale (Zoom):',
+                    '${(clip.scale * 100).round()}%',
+                    clip.scale,
+                    0.2,
+                    2.5,
+                    const Color(0xFFA855F7),
+                    (v) {
+                      clip.scale = v;
+                      onChanged();
+                    },
+                  ),
+                  _sliderRow(
+                    'Rotation:',
+                    '${clip.rotation.round()}°',
+                    clip.rotation,
+                    -180.0,
+                    180.0,
+                    const Color(0xFF22D3EE),
+                    (v) {
+                      clip.rotation = v;
+                      onChanged();
+                    },
+                  ),
+                  Row(
+                    children: [
+                      for (final deg in [-90.0, 90.0, 180.0])
+                        Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: OutlinedButton(
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 4),
+                              minimumSize: Size.zero,
+                            ),
+                            onPressed: () {
+                              clip.rotation =
+                                  ((clip.rotation + deg + 180) % 360) - 180;
+                              onChanged();
+                            },
+                            child: Text(
+                                '${deg > 0 ? "+" : ""}${deg.round()}°',
+                                style: const TextStyle(fontSize: 10.5)),
+                          ),
+                        ),
+                      const Spacer(),
+                      TextButton(
+                        onPressed: () {
+                          clip.xPos = 0.5;
+                          clip.yPos = 0.5;
+                          clip.scale = 1.0;
+                          clip.rotation = 0.0;
+                          clip.opacity = 1.0;
+                          onChanged();
+                        },
+                        child: const Text('Reset All',
+                            style: TextStyle(fontSize: 11)),
+                      ),
+                    ],
+                  ),
+                  _sliderRow(
+                    'Opacity:',
+                    '${(clip.opacity * 100).round()}%',
+                    clip.opacity,
+                    0.0,
+                    1.0,
+                    const Color(0xFFA855F7),
+                    (v) {
+                      clip.opacity = v;
+                      onChanged();
+                    },
+                  ),
+                ],
+              ),
+            ),
+
+          // Timing & Speed
+          _card(
+            'Timing, Trim & Speed',
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _sliderRow(
+                  'Timeline Position (Start):',
+                  '${clip.startSec.toStringAsFixed(1)} s',
+                  clip.startSec,
+                  0.0,
+                  totalSec,
+                  const Color(0xFF06B6D4),
+                  (v) {
+                    clip.startSec = v;
+                    onChanged();
+                  },
+                ),
+                _sliderRow(
+                  'Clip Duration (Resize):',
+                  '${clip.durationSec.toStringAsFixed(1)} s',
+                  clip.durationSec,
+                  0.5,
+                  clip.sourceDurationSec.clamp(1.0, 3600.0),
+                  const Color(0xFFA855F7),
+                  (v) {
+                    clip.durationSec = v;
+                    onChanged();
+                  },
+                ),
+                _sliderRow(
+                  'Playback Speed:',
+                  '${clip.speed.toStringAsFixed(2)}x',
+                  clip.speed,
+                  0.5,
+                  2.5,
+                  const Color(0xFF22D3EE),
+                  (v) {
+                    clip.speed = v;
+                    onChanged();
+                  },
+                  divisions: 8,
+                ),
+              ],
+            ),
+          ),
+
+          // Audio Track Controls
+          if (clip.hasAudio)
+            _card(
+              'Audio Track (A1) Controls',
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _sliderRow(
+                    'Audio Volume:',
+                    clip.isAudioMuted
+                        ? 'Muted'
+                        : '${(clip.volume * 100).round()}%',
+                    clip.volume,
+                    0.0,
+                    3.0,
+                    Colors.greenAccent,
+                    (v) {
+                      clip.volume = v;
+                      clip.isAudioMuted = v <= 0.01;
+                      onChanged();
+                    },
+                  ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () {
+                            clip.isAudioMuted = !clip.isAudioMuted;
+                            onChanged();
+                          },
+                          icon: Icon(
+                              clip.isAudioMuted
+                                  ? Icons.volume_up_rounded
+                                  : Icons.volume_off_rounded,
+                              size: 14),
+                          label: Text(clip.isAudioMuted ? 'Unmute' : 'Mute',
+                              style: const TextStyle(fontSize: 11)),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.redAccent),
+                          onPressed: onDeleteClipAudio,
+                          icon: const Icon(Icons.delete_outline_rounded,
+                              size: 14),
+                          label: const Text('Remove Audio',
+                              style: TextStyle(fontSize: 11)),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+
+          ElevatedButton.icon(
+            onPressed: isProcessing ? null : onApplyClipEdits,
+            icon: const Icon(Icons.check_circle_outline_rounded, size: 16),
+            label: const Text('Render & Apply Clip Edits'),
+          ),
+        ],
+      );
+    }
+
+    // 2. Selected Overlay Layer (V2+ Text/Image or A2+ Audio)
+    final l = selectedLayer;
     if (l == null) {
       return _card(
-        'Layer Properties Inspector',
+        'Properties Inspector (Premiere Pro)',
         Column(
           children: [
-            const SizedBox(height: 16),
-            Icon(Icons.open_with_rounded, size: 40, color: Colors.white.withAlpha(60)),
-            const SizedBox(height: 12),
-            const Text('No Layer Selected',
+            const SizedBox(height: 14),
+            Icon(Icons.tune_rounded,
+                size: 38, color: Colors.white.withAlpha(60)),
+            const SizedBox(height: 10),
+            const Text('Nothing Selected',
                 style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
             const SizedBox(height: 6),
             const Text(
-              'Click any layer on the timeline or inside the video preview to edit its properties and drag it freely (X, Y).',
+              'Click any video clip (V1), linked audio (A1), or overlay layer on the timeline to edit Position, Scale, Rotation, Opacity, Trim, or Delete.',
               textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 12, color: Colors.white54),
+              style: TextStyle(fontSize: 11.5, color: Colors.white54),
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: 14),
             Row(
               children: [
                 Expanded(
                   child: OutlinedButton.icon(
                     onPressed: () => onAddLayer('image'),
-                    icon: const Icon(Icons.image_rounded, size: 15),
-                    label: const Text('+ Logo/Image'),
+                    icon: const Icon(Icons.image_rounded, size: 14),
+                    label: const Text('+ Image'),
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
                 Expanded(
                   child: OutlinedButton.icon(
                     onPressed: () => onAddLayer('text'),
-                    icon: const Icon(Icons.title_rounded, size: 15),
+                    icon: const Icon(Icons.title_rounded, size: 14),
                     label: const Text('+ Text'),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: () => onAddLayer('audio'),
+                    icon: const Icon(Icons.audiotrack_rounded, size: 14),
+                    label: const Text('+ Audio'),
                   ),
                 ),
               ],
@@ -85,6 +479,7 @@ class PropertiesPanel extends StatelessWidget {
       );
     }
 
+    final style = selectedLayerStyle ?? LayerStyle();
     final duration = (l.endSec - l.startSec).clamp(0.5, 9999.0);
 
     return _card(
@@ -98,58 +493,44 @@ class PropertiesPanel extends StatelessWidget {
                 child: Text(l.name,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
+                    style: const TextStyle(
+                        fontSize: 13, fontWeight: FontWeight.bold)),
               ),
               IconButton(
                 tooltip: 'Delete Layer',
                 icon: const Icon(Icons.delete_outline_rounded,
                     color: Colors.redAccent, size: 18),
-                onPressed: onDelete,
+                onPressed: onDeleteLayer,
               ),
             ],
           ),
-          const Divider(height: 14),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text('Start Time:', style: TextStyle(fontSize: 12)),
-              Text('${l.startSec.toStringAsFixed(1)} s',
-                  style: const TextStyle(
-                      fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF06B6D4))),
-            ],
-          ),
-          Slider(
-            value: l.startSec.clamp(0.0, totalSec),
-            min: 0.0,
-            max: totalSec,
-            activeColor: const Color(0xFF06B6D4),
-            onChanged: (v) {
+          const Divider(height: 12),
+          _sliderRow(
+            'Start Time:',
+            '${l.startSec.toStringAsFixed(1)} s',
+            l.startSec,
+            0.0,
+            totalSec,
+            const Color(0xFF06B6D4),
+            (v) {
               l.startSec = v;
               l.endSec = v + duration;
               onChanged();
             },
           ),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text('Duration:', style: TextStyle(fontSize: 12)),
-              Text('${duration.toStringAsFixed(1)} s',
-                  style: const TextStyle(
-                      fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFFA855F7))),
-            ],
-          ),
-          Slider(
-            value: duration.clamp(0.5, totalSec),
-            min: 0.5,
-            max: totalSec.clamp(5.0, 300.0),
-            activeColor: const Color(0xFFA855F7),
-            onChanged: (v) {
+          _sliderRow(
+            'Duration (Resize):',
+            '${duration.toStringAsFixed(1)} s',
+            duration,
+            0.5,
+            totalSec.clamp(5.0, 300.0),
+            const Color(0xFFA855F7),
+            (v) {
               l.endSec = l.startSec + v;
               onChanged();
             },
           ),
           if (l.type == 'text') ...[
-            const SizedBox(height: 6),
             TextField(
               controller: textController,
               decoration: const InputDecoration(labelText: 'Edit Text (Live)'),
@@ -175,50 +556,71 @@ class PropertiesPanel extends StatelessWidget {
                 onChanged();
               },
             ),
+            const SizedBox(height: 8),
           ],
           if (l.type != 'audio') ...[
-            const SizedBox(height: 10),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text('X Position (Horizontal):', style: TextStyle(fontSize: 12)),
-                Text('${(l.xPos * 100).round()}%',
-                    style: const TextStyle(
-                        fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF06B6D4))),
-              ],
-            ),
-            Slider(
-              value: l.xPos,
-              min: 0.0,
-              max: 1.0,
-              activeColor: const Color(0xFF06B6D4),
-              onChanged: (v) {
+            _sliderRow(
+              'Position X:',
+              '${(l.xPos * 100).round()}%',
+              l.xPos,
+              0.0,
+              1.0,
+              const Color(0xFF06B6D4),
+              (v) {
                 l.xPos = v;
                 l.position = 'custom';
                 onChanged();
               },
             ),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text('Y Position (Vertical):', style: TextStyle(fontSize: 12)),
-                Text('${(l.yPos * 100).round()}%',
-                    style: const TextStyle(
-                        fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFFA855F7))),
-              ],
-            ),
-            Slider(
-              value: l.yPos,
-              min: 0.0,
-              max: 1.0,
-              activeColor: const Color(0xFFA855F7),
-              onChanged: (v) {
+            _sliderRow(
+              'Position Y:',
+              '${(l.yPos * 100).round()}%',
+              l.yPos,
+              0.0,
+              1.0,
+              const Color(0xFFA855F7),
+              (v) {
                 l.yPos = v;
                 l.position = 'custom';
                 onChanged();
               },
             ),
-            const SizedBox(height: 6),
+            _sliderRow(
+              l.type == 'image' ? 'Scale / Width:' : 'Font Size:',
+              '${l.size} px',
+              l.size.toDouble(),
+              l.type == 'image' ? 40.0 : 16.0,
+              l.type == 'image' ? 600.0 : 120.0,
+              const Color(0xFF06B6D4),
+              (v) {
+                l.size = v.round();
+                onChanged();
+              },
+            ),
+            _sliderRow(
+              'Rotation:',
+              '${style.rotation.round()}°',
+              style.rotation,
+              -180.0,
+              180.0,
+              const Color(0xFF22D3EE),
+              (v) {
+                style.rotation = v;
+                onChanged();
+              },
+            ),
+            _sliderRow(
+              'Opacity:',
+              '${(style.opacity * 100).round()}%',
+              style.opacity,
+              0.0,
+              1.0,
+              const Color(0xFFA855F7),
+              (v) {
+                style.opacity = v;
+                onChanged();
+              },
+            ),
             Wrap(
               spacing: 6,
               runSpacing: 6,
@@ -233,7 +635,8 @@ class PropertiesPanel extends StatelessWidget {
                 ])
                   OutlinedButton(
                     style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 4),
                       minimumSize: Size.zero,
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
@@ -244,32 +647,10 @@ class PropertiesPanel extends StatelessWidget {
                       l.yPos = xy.$2;
                       onChanged();
                     },
-                    child: Text(preset.$1, style: const TextStyle(fontSize: 10.5)),
+                    child:
+                        Text(preset.$1, style: const TextStyle(fontSize: 10.5)),
                   ),
               ],
-            ),
-            const SizedBox(height: 10),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(l.type == 'image' ? 'Image Width:' : 'Font Size:',
-                    style: const TextStyle(fontSize: 12)),
-                Text('${l.size} px',
-                    style: const TextStyle(
-                        fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF06B6D4))),
-              ],
-            ),
-            Slider(
-              value: l.size.toDouble().clamp(
-                  l.type == 'image' ? 40.0 : 16.0,
-                  l.type == 'image' ? 600.0 : 120.0),
-              min: l.type == 'image' ? 40.0 : 16.0,
-              max: l.type == 'image' ? 600.0 : 120.0,
-              activeColor: const Color(0xFF06B6D4),
-              onChanged: (v) {
-                l.size = v.round();
-                onChanged();
-              },
             ),
           ],
         ],
