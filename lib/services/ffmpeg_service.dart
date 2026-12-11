@@ -5,9 +5,9 @@ import 'package:path/path.dart' as p;
 
 class TimelineLayer {
   final String id;
-  String type; // 'text', 'image', 'audio'
+  String type; // 'text', 'image', 'shape', 'audio'
   String name;
-  String content; // text string or file path
+  String content; // text string, file path, or shape key ('rectangle', 'circle', 'rounded_box', 'line')
   double startSec;
   double endSec;
   String position;
@@ -17,6 +17,14 @@ class TimelineLayer {
   String color;
   String fontPath;
   bool isVisible;
+
+  // Extended Typography & Shape Properties
+  String align; // 'left', 'center', 'right'
+  String textCase; // 'normal', 'upper', 'lower', 'title'
+  double letterSpacing;
+  double lineSpacing;
+  double bgOpacity;
+  bool isBold;
 
   TimelineLayer({
     required this.id,
@@ -32,8 +40,42 @@ class TimelineLayer {
     this.color = 'white',
     this.fontPath = r'C:\Windows\Fonts\arial.ttf',
     this.isVisible = true,
+    this.align = 'center',
+    this.textCase = 'normal',
+    this.letterSpacing = 0.0,
+    this.lineSpacing = 1.2,
+    this.bgOpacity = 0.55,
+    this.isBold = true,
   })  : xPos = xPos ?? presetToXY(position).$1,
         yPos = yPos ?? presetToXY(position).$2;
+
+  String get formattedText {
+    String out = content;
+    switch (textCase) {
+      case 'upper':
+        out = out.toUpperCase();
+        break;
+      case 'lower':
+        out = out.toLowerCase();
+        break;
+      case 'title':
+        out = out
+            .split(' ')
+            .map((w) => w.isEmpty
+                ? w
+                : '${w[0].toUpperCase()}${w.substring(1).toLowerCase()}')
+            .join(' ');
+        break;
+    }
+    if (letterSpacing >= 1.5 && out.isNotEmpty) {
+      final pad = ' ' * (letterSpacing / 2.5).round().clamp(1, 4);
+      out = out
+          .split('\n')
+          .map((line) => line.split('').join(pad))
+          .join('\n');
+    }
+    return out;
+  }
 
   static (double, double) presetToXY(String preset) {
     switch (preset) {
@@ -106,7 +148,8 @@ class FFmpegService {
           for (int i = 0; i < numTables; i++) {
             final recOffset = 12 + i * 16;
             if (recOffset + 16 > bytes.length) break;
-            final tag = String.fromCharCodes(bytes.sublist(recOffset, recOffset + 4));
+            final tag =
+                String.fromCharCodes(bytes.sublist(recOffset, recOffset + 4));
             if (tag == 'name') {
               final tableOffset = bd.getUint32(recOffset + 8, Endian.big);
               if (tableOffset + 6 > bytes.length) break;
@@ -121,9 +164,10 @@ class FFmpegService {
                 final nameId = bd.getUint16(nr + 6, Endian.big);
                 final length = bd.getUint16(nr + 8, Endian.big);
                 final strOffset = bd.getUint16(nr + 10, Endian.big);
-                if (nameId == 1 && strStorageOffset + strOffset + length <= bytes.length) {
-                  final raw = bytes.sublist(
-                      strStorageOffset + strOffset, strStorageOffset + strOffset + length);
+                if (nameId == 1 &&
+                    strStorageOffset + strOffset + length <= bytes.length) {
+                  final raw = bytes.sublist(strStorageOffset + strOffset,
+                      strStorageOffset + strOffset + length);
                   if (platformId == 3 || platformId == 0) {
                     final codeUnits = <int>[];
                     for (int k = 0; k + 1 < raw.length; k += 2) {
@@ -132,7 +176,8 @@ class FFmpegService {
                     final decoded = String.fromCharCodes(codeUnits).trim();
                     if (decoded.isNotEmpty) return decoded;
                   } else if (platformId == 1 && macFallback == null) {
-                    final decoded = latin1.decode(raw, allowInvalid: true).trim();
+                    final decoded =
+                        latin1.decode(raw, allowInvalid: true).trim();
                     if (decoded.isNotEmpty) macFallback = decoded;
                   }
                 }
@@ -194,7 +239,9 @@ class FFmpegService {
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())) {
       errBuf.writeln(line);
-      if (totalDurationSec != null && totalDurationSec > 0 && onProgress != null) {
+      if (totalDurationSec != null &&
+          totalDurationSec > 0 &&
+          onProgress != null) {
         final tm = timeReg.firstMatch(line);
         if (tm != null) {
           final cur = (double.parse(tm.group(1)!) * 3600) +
@@ -368,7 +415,7 @@ class FFmpegService {
     return out;
   }
 
-  /// Multi-Layer Timeline Export + Optional Auto Audio Ducking
+  /// Multi-Layer Timeline Export (Images, Shapes, Styled Text, Audio + Auto-Ducking)
   static Future<String> exportTimeline(
     String baseVideo,
     List<TimelineLayer> layers, {
@@ -381,6 +428,7 @@ class FFmpegService {
 
     final visibleLayers = layers.where((l) => l.isVisible).toList();
     final imageLayers = visibleLayers.where((l) => l.type == 'image').toList();
+    final shapeLayers = visibleLayers.where((l) => l.type == 'shape').toList();
     final textLayers = visibleLayers.where((l) => l.type == 'text').toList();
     final audioLayers = visibleLayers.where((l) => l.type == 'audio').toList();
 
@@ -398,6 +446,7 @@ class FFmpegService {
         String vLabel = '0:v';
         int inputIdx = 1;
 
+        // 1. Image / Logo Overlays
         for (int i = 0; i < imageLayers.length; i++) {
           final img = imageLayers[i];
           final scaledTag = 'img_s$i';
@@ -413,25 +462,100 @@ class FFmpegService {
           inputIdx++;
         }
 
+        // 2. Shape Overlays (Rectangle, Circle, Rounded Box, Line)
+        for (int i = 0; i < shapeLayers.length; i++) {
+          final shp = shapeLayers[i];
+          final nextV = 'v_shp$i';
+          final kind = shp.content.toLowerCase();
+          final s = shp.size.clamp(30, 800);
+          final alpha = shp.bgOpacity.clamp(0.15, 1.0);
+          final alpha255 = (alpha * 255).round();
+
+          if (kind.contains('circle')) {
+            final srcTag = 'shp_c$i';
+            filters.add(
+              "color=c=${shp.color}:s=${s}x$s:d=0.04,format=rgba,"
+              "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':"
+              "a='if(lte((X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2),(W/2)*(W/2)),$alpha255,0)',"
+              "loop=loop=-1:size=1:start=0[$srcTag]",
+            );
+            filters.add(
+              "[$vLabel][$srcTag]overlay="
+              "x='(W-w)*${shp.xPos.toStringAsFixed(3)}':"
+              "y='(H-h)*${shp.yPos.toStringAsFixed(3)}':"
+              "shortest=1:enable='between(t,${shp.startSec},${shp.endSec})'[$nextV]",
+            );
+          } else if (kind.contains('round')) {
+            final srcTag = 'shp_r$i';
+            final w = (s * 1.6).round();
+            final h = s;
+            filters.add(
+              "color=c=${shp.color}:s=${w}x$h:d=0.04,format=rgba,"
+              "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':"
+              "a='if(lte(pow(max(0,max(24-X,X-(W-24))),2)+pow(max(0,max(24-Y,Y-(H-24))),2),576),$alpha255,0)',"
+              "loop=loop=-1:size=1:start=0[$srcTag]",
+            );
+            filters.add(
+              "[$vLabel][$srcTag]overlay="
+              "x='(W-w)*${shp.xPos.toStringAsFixed(3)}':"
+              "y='(H-h)*${shp.yPos.toStringAsFixed(3)}':"
+              "shortest=1:enable='between(t,${shp.startSec},${shp.endSec})'[$nextV]",
+            );
+          } else if (kind.contains('line')) {
+            final w = (s * 2.2).round();
+            filters.add(
+              "[$vLabel]drawbox="
+              "x='(iw-$w)*${shp.xPos.toStringAsFixed(3)}':"
+              "y='(ih-8)*${shp.yPos.toStringAsFixed(3)}':"
+              "w=$w:h=8:color=${shp.color}@${alpha.toStringAsFixed(2)}:t=fill:"
+              "enable='between(t,${shp.startSec},${shp.endSec})'[$nextV]",
+            );
+          } else {
+            // Default: Rectangle
+            final w = (s * 1.5).round();
+            final h = s;
+            filters.add(
+              "[$vLabel]drawbox="
+              "x='(iw-$w)*${shp.xPos.toStringAsFixed(3)}':"
+              "y='(ih-$h)*${shp.yPos.toStringAsFixed(3)}':"
+              "w=$w:h=$h:color=${shp.color}@${alpha.toStringAsFixed(2)}:t=fill:"
+              "enable='between(t,${shp.startSec},${shp.endSec})'[$nextV]",
+            );
+          }
+          vLabel = nextV;
+        }
+
+        // 3. Styled Text Overlays
         for (int i = 0; i < textLayers.length; i++) {
           final txt = textLayers[i];
           final nextV = 'v_txt$i';
-          final safeFont = txt.fontPath.replaceAll('\\', '/').replaceAll(':', '\\:');
-          final safeText = txt.content
+          final safeFont =
+              txt.fontPath.replaceAll('\\', '/').replaceAll(':', '\\:');
+          final safeText = txt.formattedText
               .replaceAll('\\', '\\\\')
               .replaceAll("'", "\\'")
               .replaceAll(':', '\\:');
+          final lineGap = ((txt.lineSpacing - 1.0) * 24).round().clamp(0, 60);
+          final boxPart = txt.bgOpacity > 0.03
+              ? "box=1:boxcolor=black@${txt.bgOpacity.toStringAsFixed(2)}:boxborderw=10:"
+              : "box=0:";
+          final xExpr = txt.align == 'left'
+              ? 'w*0.08'
+              : txt.align == 'right'
+                  ? 'w*0.92-text_w'
+                  : '(w-text_w)*${txt.xPos.toStringAsFixed(3)}';
+
           filters.add(
             "[$vLabel]drawtext=fontfile='$safeFont':text='$safeText':"
-            "fontcolor=${txt.color}:fontsize=${txt.size}:"
-            "x='(w-text_w)*${txt.xPos.toStringAsFixed(3)}':"
-            "y='(h-text_h)*${txt.yPos.toStringAsFixed(3)}':"
-            "box=1:boxcolor=black@0.45:boxborderw=8:"
+            "fontcolor=${txt.color}:fontsize=${txt.size}:line_spacing=$lineGap:"
+            "x='$xExpr':y='(h-text_h)*${txt.yPos.toStringAsFixed(3)}':"
+            "$boxPart"
             "enable='between(t,${txt.startSec},${txt.endSec})'[$nextV]",
           );
           vLabel = nextV;
         }
 
+        // 4. Audio Mixing + Optional Auto-Ducking
         String? aLabel;
         if (audioLayers.isEmpty) {
           if (hasBaseAudio) aLabel = '0:a';
@@ -1085,7 +1209,6 @@ class FFmpegService {
     final dur = await _probeDuration(inputPath);
     final out = _outPath(inputPath, '_subtitled');
 
-    // Copy SRT to pure-ASCII temp file so libass never fails on Unicode/Urdu filenames
     final tempDir = await Directory.systemTemp.createTemp('ff_burn_');
     final tempSrt = File(p.join(tempDir.path, 'subs.srt'));
     await File(srtPath).copy(tempSrt.path);
@@ -1133,7 +1256,8 @@ class FFmpegService {
         'MarginV=32',
       ];
 
-      final vf = "subtitles='$safeSrt'$fontsDirParam:force_style='${styleParts.join(',')}'";
+      final vf =
+          "subtitles='$safeSrt'$fontsDirParam:force_style='${styleParts.join(',')}'";
 
       await _runWithGpuFallback(
         (activeGpu) => [
