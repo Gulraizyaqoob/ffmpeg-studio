@@ -11,6 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install unzip (Fix for Windows Runner)
+        run: choco install unzip -y
+
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
