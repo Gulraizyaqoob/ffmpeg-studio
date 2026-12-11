@@ -28,6 +28,10 @@ class AiToolsTab extends StatefulWidget {
 }
 
 class _AiToolsTabState extends State<AiToolsTab> {
+  // Auto Silence Remover
+  double _silenceThresholdDb = -30.0;
+  double _minSilenceSec = 0.5;
+
   // yt-dlp
   final _urlCtrl = TextEditingController();
   bool _audioOnly = false;
@@ -77,6 +81,24 @@ class _AiToolsTabState extends State<AiToolsTab> {
     );
   }
 
+  Future<void> _handleRemoveSilence() async {
+    if (widget.activeVideoPath == null) return;
+    widget.onStatusUpdate(true, 'Scanning video for silent pauses...', 0.05);
+    try {
+      final out = await AiToolsService.removeSilenceFromVideo(
+        widget.activeVideoPath!,
+        thresholdDb: _silenceThresholdDb,
+        minSilenceSec: _minSilenceSec,
+        onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
+      );
+      widget.onOutputReady(out);
+      widget.onVideoReady(out);
+      widget.onStatusUpdate(false, 'Silence removed & loaded: ${p.basename(out)}', 1.0);
+    } catch (e) {
+      widget.onStatusUpdate(false, 'Error: $e', 0.0);
+    }
+  }
+
   Future<void> _handleDownload() async {
     if (_urlCtrl.text.trim().isEmpty) return;
     widget.onStatusUpdate(true, 'Starting yt-dlp download...', 0.05);
@@ -96,7 +118,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
 
   Future<void> _handleWhisper() async {
     if (widget.activeVideoPath == null) return;
-    widget.onStatusUpdate(true, 'Preparing whisper.cpp...', 0.05);
+    widget.onStatusUpdate(true, 'Running offline whisper.cpp...', 0.05);
     try {
       final out = await AiToolsService.generateAutoCaptions(
         widget.activeVideoPath!,
@@ -155,7 +177,56 @@ class _AiToolsTabState extends State<AiToolsTab> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // 1. yt-dlp Video Downloader
+        // 1. Auto Silence Remover (Jump-Cut Pauses)
+        _card(
+          'Auto Silence Remover (Jump-Cut Pauses)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Silence Threshold:', style: TextStyle(fontSize: 12)),
+                  Text('${_silenceThresholdDb.round()} dB',
+                      style: const TextStyle(
+                          fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF06B6D4))),
+                ],
+              ),
+              Slider(
+                value: _silenceThresholdDb,
+                min: -50.0,
+                max: -15.0,
+                divisions: 35,
+                activeColor: const Color(0xFF06B6D4),
+                onChanged: busy ? null : (v) => setState(() => _silenceThresholdDb = v),
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Min Pause Length:', style: TextStyle(fontSize: 12)),
+                  Text('${_minSilenceSec.toStringAsFixed(1)} sec',
+                      style: const TextStyle(
+                          fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFFA855F7))),
+                ],
+              ),
+              Slider(
+                value: _minSilenceSec,
+                min: 0.2,
+                max: 2.0,
+                divisions: 18,
+                activeColor: const Color(0xFFA855F7),
+                onChanged: busy ? null : (v) => setState(() => _minSilenceSec = v),
+              ),
+              ElevatedButton.icon(
+                onPressed: (busy || !widget.hasVideos) ? null : _handleRemoveSilence,
+                icon: const Icon(Icons.content_cut_rounded, size: 16),
+                label: const Text('Auto-Cut Silent Pauses'),
+              ),
+            ],
+          ),
+        ),
+
+        // 2. yt-dlp Video Downloader
         _card(
           'yt-dlp Downloader (YouTube / Reels / TikTok)',
           Column(
@@ -186,7 +257,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
           ),
         ),
 
-        // 2. whisper.cpp Auto Captions
+        // 3. whisper.cpp Auto Captions
         _card(
           'whisper.cpp Auto-Captions (Offline AI)',
           Column(
@@ -218,14 +289,14 @@ class _AiToolsTabState extends State<AiToolsTab> {
                 onPressed: (busy || !widget.hasVideos) ? null : _handleWhisper,
                 icon: const Icon(Icons.closed_caption_rounded, size: 16),
                 label: Text(AiToolsService.isWhisperModelReady
-                    ? 'Generate Auto-Captions'
+                    ? 'Generate Auto-Captions (Offline Ready)'
                     : 'Download AI Model & Generate'),
               ),
             ],
           ),
         ),
 
-        // 3. Built-in Motion Graphics + Remotion CLI Bridge
+        // 4. Built-in Motion Graphics + Remotion CLI Bridge
         _card(
           'Motion Graphics & Remotion Studio',
           Column(
