@@ -33,21 +33,25 @@ jobs:
           $releaseDir = "build/windows/x64/runner/Release"
           New-Item -ItemType Directory -Force -Path "$releaseDir/models" | Out-Null
 
-          # 1. Bundle FFmpeg
-          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile "ffmpeg.zip"
+          # 1. Bundle FFmpeg (GitHub BtbN mirror with gyan.dev fallback)
+          try {
+            Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile "ffmpeg.zip" -UseBasicParsing
+          } catch {
+            Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile "ffmpeg.zip" -UseBasicParsing
+          }
           Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg_temp" -Force
           $ffmpegExe = Get-ChildItem -Path "ffmpeg_temp" -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1
           Copy-Item -Path $ffmpegExe.FullName -Destination "$releaseDir/ffmpeg.exe"
 
           # 2. Bundle yt-dlp
-          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "$releaseDir/yt-dlp.exe"
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "$releaseDir/yt-dlp.exe" -UseBasicParsing
 
           # 3. Bundle whisper.cpp + DLLs + Both Offline Models (Base & Small for Urdu/Hindi)
-          Invoke-WebRequest -Uri "https://github.com/ggml-org/whisper.cpp/releases/latest/download/whisper-bin-x64.zip" -OutFile "whisper.zip"
+          Invoke-WebRequest -Uri "https://github.com/ggml-org/whisper.cpp/releases/latest/download/whisper-bin-x64.zip" -OutFile "whisper.zip" -UseBasicParsing
           Expand-Archive -Path "whisper.zip" -DestinationPath "whisper_temp" -Force
           Get-ChildItem -Path "whisper_temp" -Include "whisper-cli.exe", "*.dll" -Recurse | Copy-Item -Destination $releaseDir -Force
-          Invoke-WebRequest -Uri "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin" -OutFile "$releaseDir/models/ggml-base.bin"
-          Invoke-WebRequest -Uri "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin" -OutFile "$releaseDir/models/ggml-small.bin"
+          Invoke-WebRequest -Uri "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin" -OutFile "$releaseDir/models/ggml-base.bin" -UseBasicParsing
+          Invoke-WebRequest -Uri "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin" -OutFile "$releaseDir/models/ggml-small.bin" -UseBasicParsing
 
       - name: Compile Windows Setup Installer (.exe)
         shell: pwsh
