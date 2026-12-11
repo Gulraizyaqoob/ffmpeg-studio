@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path/path.dart' as p;
+import '../models/editor_models.dart';
 import '../services/ffmpeg_service.dart';
 import '../widgets/properties_panel.dart';
 import '../widgets/timeline_panel.dart';
@@ -20,8 +22,12 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  final List<String> _videoPaths = [];
+  final List<VideoClipItem> _clips = [];
+  String? _selectedClipId;
+  String _selectedClipTarget = 'video'; // 'video' or 'audio'
+
   final List<TimelineLayer> _layers = [];
+  final Map<String, LayerStyle> _layerStyles = {};
   String? _selectedLayerId;
 
   bool _isProcessing = false;
@@ -32,7 +38,7 @@ class _HomeScreenState extends State<HomeScreen> {
   String? _outputFolder;
   String? _lastOutputPath;
   String? _previewPath;
-  String _statusMessage = 'Ready. Drag & drop videos or click Add Videos to begin.';
+  String _statusMessage = 'Ready. Drag & drop videos or download via AI tab.';
 
   late final Player _player = Player();
   late final VideoController _videoController = VideoController(_player);
@@ -91,6 +97,26 @@ class _HomeScreenState extends State<HomeScreen> {
   String? _replaceAudioPath;
   String? _srtPath;
 
+  List<String> get _videoPaths => _clips.map((c) => c.path).toList();
+
+  VideoClipItem? get _selectedClip {
+    if (_selectedClipId == null) return null;
+    for (final c in _clips) {
+      if (c.id == _selectedClipId) return c;
+    }
+    return null;
+  }
+
+  VideoClipItem? get _activePreviewClip {
+    if (_selectedClip != null) return _selectedClip;
+    if (_previewPath != null) {
+      for (final c in _clips) {
+        if (c.path == _previewPath) return c;
+      }
+    }
+    return _clips.isNotEmpty ? _clips.first : null;
+  }
+
   TimelineLayer? get _selectedLayer {
     if (_selectedLayerId == null) return null;
     for (final l in _layers) {
@@ -100,12 +126,17 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   String get _activeFontPath =>
-      _customFontPath ?? FFmpegService.windowsFonts[_selectedFontName] ?? r'C:\Windows\Fonts\arial.ttf';
+      _customFontPath ??
+      FFmpegService.windowsFonts[_selectedFontName] ??
+      r'C:\Windows\Fonts\arial.ttf';
 
   double get _currentSec => _currentPos.inMilliseconds / 1000.0;
   double get _totalSec {
     double maxSec = _totalDur.inMilliseconds / 1000.0;
-    if (maxSec < 10.0) maxSec = 10.0;
+    if (maxSec < 15.0) maxSec = 15.0;
+    for (final c in _clips) {
+      if (c.endSec > maxSec) maxSec = c.endSec + 5;
+    }
     for (final l in _layers) {
       if (l.endSec > maxSec) maxSec = l.endSec + 5;
     }
@@ -146,13 +177,116 @@ class _HomeScreenState extends State<HomeScreen> {
     super.dispose();
   }
 
+  Future<void> _addMediaToTimeline(String path, {bool autoPlay = false}) async {
+    if (!File(path).existsSync()) return;
+    final ext = p.extension(path).toLowerCase();
+    const audioExts = {'.mp3', '.wav', '.m4a', '.aac', '.ogg'};
+
+    if (audioExts.contains(ext)) {
+      final dur = await ClipService.probeDurationSec(path);
+      final newLayer = TimelineLayer(
+        id: DateTime.now().microsecondsSinceEpoch.toString(),
+        type: 'audio',
+        name: p.basename(path),
+        content: path,
+        startSec: 0.0,
+        endSec: dur,
+      );
+      setState(() {
+        _layers.add(newLayer);
+        _selectedLayerId = newLayer.id;
+        _selectedClipId = null;
+        _selectedTab = 0;
+        _statusMessage = 'Added Audio to bottom track: ${p.basename(path)}';
+      });
+      return;
+    }
+
+    final durSec = await ClipService.probeDurationSec(path);
+    double startAt = 0.0;
+    for (final c in _clips) {
+      if (c.endSec > startAt) startAt = c.endSec;
+    }
+
+    final newClip = VideoClipItem(
+      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      path: path,
+      name: p.basename(path),
+      startSec: startAt,
+      durationSec: durSec,
+      sourceDurationSec: durSec,
+      hasAudio: true,
+      isAudioLinked: true,
+    );
+
+    setState(() {
+      _clips.add(newClip);
+      _selectedClipId = newClip.id;
+      _selectedClipTarget = 'video';
+      _selectedLayerId = null;
+      _selectedTab = 0;
+      _statusMessage = 'Loaded on V1 + A1: ${newClip.name}';
+    });
+
+    await _loadPreview(path, autoPlay: autoPlay);
+  }
+
+  void _selectClip(VideoClipItem clip, String target) async {
+    setState(() {
+      _selectedClipId = clip.id;
+      _selectedClipTarget = target;
+      _selectedLayerId = null;
+      _selectedTab = 0;
+      _statusMessage = target == 'audio'
+          ? 'Selected Audio Track (A1) for ${clip.name}'
+          : 'Selected Video Clip (V1): ${clip.name}';
+    });
+    if (_previewPath != clip.path) {
+      await _loadPreview(clip.path, autoPlay: false);
+    }
+    _player.setVolume(
+        (!clip.hasAudio || clip.isAudioMuted) ? 0.0 : _volume * clip.volume);
+    _player.setRate(clip.speed);
+  }
+
   void _selectLayer(TimelineLayer layer) {
     setState(() {
       _selectedLayerId = layer.id;
+      _selectedClipId = null;
       _selectedTab = 0;
+      _layerStyles.putIfAbsent(layer.id, () => LayerStyle());
       if (layer.type == 'text') _propTextController.text = layer.content;
-      _statusMessage = 'Selected ${layer.type.toUpperCase()}: ${layer.name} (Drag inside preview to move X/Y)';
+      _statusMessage = 'Selected ${layer.type.toUpperCase()}: ${layer.name}';
     });
+  }
+
+  void _deleteSelected() {
+    if (_selectedLayerId != null) {
+      setState(() {
+        _layers.removeWhere((l) => l.id == _selectedLayerId);
+        _layerStyles.remove(_selectedLayerId);
+        _selectedLayerId = null;
+        _statusMessage = 'Overlay layer deleted.';
+      });
+      return;
+    }
+    final clip = _selectedClip;
+    if (clip != null) {
+      if (_selectedClipTarget == 'audio') {
+        setState(() {
+          clip.hasAudio = false;
+          _selectedClipTarget = 'video';
+          _statusMessage = 'Audio track (A1) deleted for ${clip.name}.';
+        });
+        _player.setVolume(0.0);
+      } else {
+        setState(() {
+          _clips.removeWhere((c) => c.id == clip.id);
+          _selectedClipId = _clips.isNotEmpty ? _clips.last.id : null;
+          _statusMessage = 'Video clip deleted from timeline.';
+        });
+      }
+    }
   }
 
   void _toggleMute() {
@@ -181,7 +315,9 @@ class _HomeScreenState extends State<HomeScreen> {
 
   List<double> _buildColorMatrix() {
     final s = _saturation, c = _contrast, b = _brightness * 255.0;
-    final sr = (1.0 - s) * 0.2126, sg = (1.0 - s) * 0.7152, sb = (1.0 - s) * 0.0722;
+    final sr = (1.0 - s) * 0.2126,
+        sg = (1.0 - s) * 0.7152,
+        sb = (1.0 - s) * 0.0722;
     final t = 128.0 * (1.0 - c) + b;
     return [
       (sr + s) * c, sg * c, sb * c, 0, t,
@@ -193,11 +329,16 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Color _colorFromName(String name) {
     switch (name) {
-      case 'yellow': return Colors.yellow;
-      case 'cyan': return const Color(0xFF06B6D4);
-      case 'red': return Colors.redAccent;
-      case 'black': return Colors.black;
-      default: return Colors.white;
+      case 'yellow':
+        return Colors.yellow;
+      case 'cyan':
+        return const Color(0xFF06B6D4);
+      case 'red':
+        return Colors.redAccent;
+      case 'black':
+        return Colors.black;
+      default:
+        return Colors.white;
     }
   }
 
@@ -208,25 +349,25 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _seekToSeconds(double sec) async {
-    final clamped = sec.clamp(0.0, _totalDur.inMilliseconds / 1000.0);
+    final maxD = (_totalDur.inMilliseconds / 1000.0).clamp(0.1, 99999.0);
+    final clamped = sec.clamp(0.0, maxD);
     await _player.seek(Duration(milliseconds: (clamped * 1000).round()));
   }
 
   Future<void> _pickVideos() async {
-    final result = await FilePicker.platform.pickFiles(type: FileType.video, allowMultiple: true);
+    final result = await FilePicker.platform
+        .pickFiles(type: FileType.video, allowMultiple: true);
     if (result != null) {
       final newPaths = result.paths.whereType<String>().toList();
-      if (newPaths.isEmpty) return;
-      setState(() {
-        _videoPaths.addAll(newPaths);
-        _statusMessage = '${_videoPaths.length} video(s) loaded.';
-      });
-      if (_previewPath == null) await _loadPreview(newPaths.first, autoPlay: false);
+      for (final path in newPaths) {
+        await _addMediaToTimeline(path, autoPlay: false);
+      }
     }
   }
 
   Future<void> _pickOutputFolder() async {
-    final dir = await FilePicker.platform.getDirectoryPath(dialogTitle: 'Select Output Folder');
+    final dir = await FilePicker.platform
+        .getDirectoryPath(dialogTitle: 'Select Output Folder');
     if (dir != null) {
       setState(() {
         _outputFolder = dir;
@@ -256,7 +397,8 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> _pickSingleFile(FileType type, List<String>? exts, void Function(String) onPicked) async {
+  Future<void> _pickSingleFile(FileType type, List<String>? exts,
+      void Function(String) onPicked) async {
     final result = await FilePicker.platform.pickFiles(
       type: exts != null ? FileType.custom : type,
       allowedExtensions: exts,
@@ -267,9 +409,11 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _runBladeSplit() async {
-    if (_previewPath == null || _isProcessing) return;
+    final targetClip = _activePreviewClip;
+    if (targetClip == null || _isProcessing) return;
     if (_currentPos.inMilliseconds <= 100) {
-      setState(() => _statusMessage = 'Drag the Cyan Playhead forward before clicking Blade / Split.');
+      setState(() => _statusMessage =
+          'Move the Cyan Playhead forward before clicking Blade / Split.');
       return;
     }
     final splitTime = _formatFfmpegDuration(_currentPos);
@@ -280,21 +424,83 @@ class _HomeScreenState extends State<HomeScreen> {
     });
     try {
       final parts = await FFmpegService.bladeSplitAt(
-        _previewPath!,
+        targetClip.path,
         splitTime,
         onProgress: (val) => setState(() => _progress = val),
       );
+      final dur1 = await ClipService.probeDurationSec(parts[0]);
+      final dur2 = await ClipService.probeDurationSec(parts[1]);
+
       setState(() {
-        final idx = _videoPaths.indexOf(_previewPath!);
+        final idx = _clips.indexOf(targetClip);
+        final c1 = VideoClipItem(
+          id: '${DateTime.now().microsecondsSinceEpoch}_1',
+          path: parts[0],
+          name: p.basename(parts[0]),
+          startSec: targetClip.startSec,
+          durationSec: dur1,
+          sourceDurationSec: dur1,
+          hasAudio: targetClip.hasAudio,
+          isAudioLinked: targetClip.isAudioLinked,
+        );
+        final c2 = VideoClipItem(
+          id: '${DateTime.now().microsecondsSinceEpoch}_2',
+          path: parts[1],
+          name: p.basename(parts[1]),
+          startSec: targetClip.startSec + dur1,
+          durationSec: dur2,
+          sourceDurationSec: dur2,
+          hasAudio: targetClip.hasAudio,
+          isAudioLinked: targetClip.isAudioLinked,
+        );
         if (idx != -1) {
-          _videoPaths.removeAt(idx);
-          _videoPaths.insertAll(idx, parts);
+          _clips.removeAt(idx);
+          _clips.insertAll(idx, [c1, c2]);
         } else {
-          _videoPaths.addAll(parts);
+          _clips.addAll([c1, c2]);
         }
+        _selectedClipId = c1.id;
         _lastOutputPath = parts.first;
-        _statusMessage = 'Split complete at $splitTime! Added 2 clips to timeline.';
+        _statusMessage =
+            'Split complete at $splitTime! Created 2 editable clips on V1.';
       });
+    } catch (e) {
+      setState(() => _statusMessage = 'Error: $e');
+    } finally {
+      setState(() => _isProcessing = false);
+    }
+  }
+
+  Future<void> _applySelectedClipEdits() async {
+    final clip = _selectedClip;
+    if (clip == null || _isProcessing) return;
+    setState(() {
+      _isProcessing = true;
+      _progress = 0.2;
+      _statusMessage = 'Rendering clip edits (Transform / Speed / Audio)...';
+    });
+    try {
+      final out = await ClipService.renderClipEdits(
+        clip,
+        onProgress: (v) => setState(() => _progress = v),
+      );
+      final newDur = await ClipService.probeDurationSec(out);
+      setState(() {
+        clip.path = out;
+        clip.name = p.basename(out);
+        clip.trimStartSec = 0.0;
+        clip.durationSec = newDur;
+        clip.sourceDurationSec = newDur;
+        clip.scale = 1.0;
+        clip.rotation = 0.0;
+        clip.opacity = 1.0;
+        clip.xPos = 0.5;
+        clip.yPos = 0.5;
+        clip.speed = 1.0;
+        _lastOutputPath = out;
+        _statusMessage = 'Clip edits applied & saved: ${p.basename(out)}';
+      });
+      await _loadPreview(out, autoPlay: true);
     } catch (e) {
       setState(() => _statusMessage = 'Error: $e');
     } finally {
@@ -304,7 +510,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _showAddLayerDialog(String type) async {
     final startCtrl = TextEditingController(text: _currentSec.toStringAsFixed(0));
-    final endCtrl = TextEditingController(text: (_currentSec + 5).toStringAsFixed(0));
+    final endCtrl =
+        TextEditingController(text: (_currentSec + 5).toStringAsFixed(0));
     final textCtrl = TextEditingController(text: _textController.text);
     String? pickedFile;
     String pos = 'center';
@@ -318,6 +525,8 @@ class _HomeScreenState extends State<HomeScreen> {
       final res = await FilePicker.platform.pickFiles(type: FileType.audio);
       if (res == null || res.files.single.path == null) return;
       pickedFile = res.files.single.path!;
+      final dur = await ClipService.probeDurationSec(pickedFile);
+      endCtrl.text = (_currentSec + dur).toStringAsFixed(1);
     }
 
     if (!mounted) return;
@@ -326,18 +535,24 @@ class _HomeScreenState extends State<HomeScreen> {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
           backgroundColor: const Color(0xFF151E32),
-          title: Text('Add ${type.toUpperCase()} Layer (L${_layers.length + 2})'),
+          title: Text(type == 'audio'
+              ? 'Add Audio Layer (Bottom Track)'
+              : 'Add ${type.toUpperCase()} Layer (Top Track)'),
           content: SizedBox(
             width: 360,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 if (type == 'text') ...[
-                  TextField(controller: textCtrl, decoration: const InputDecoration(labelText: 'Layer Text')),
+                  TextField(
+                      controller: textCtrl,
+                      decoration:
+                          const InputDecoration(labelText: 'Layer Text')),
                   const SizedBox(height: 10),
                 ] else ...[
                   Text('File: ${p.basename(pickedFile!)}',
-                      style: const TextStyle(fontSize: 12, color: Color(0xFF06B6D4))),
+                      style: const TextStyle(
+                          fontSize: 12, color: Color(0xFF06B6D4))),
                   const SizedBox(height: 10),
                 ],
                 Row(
@@ -346,7 +561,8 @@ class _HomeScreenState extends State<HomeScreen> {
                       child: TextField(
                         controller: startCtrl,
                         keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(labelText: 'Start (sec)'),
+                        decoration:
+                            const InputDecoration(labelText: 'Start (sec)'),
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -354,7 +570,8 @@ class _HomeScreenState extends State<HomeScreen> {
                       child: TextField(
                         controller: endCtrl,
                         keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(labelText: 'End (sec)'),
+                        decoration:
+                            const InputDecoration(labelText: 'End (sec)'),
                       ),
                     ),
                   ],
@@ -363,17 +580,24 @@ class _HomeScreenState extends State<HomeScreen> {
                   const SizedBox(height: 10),
                   DropdownButtonFormField<String>(
                     value: pos,
-                    decoration: const InputDecoration(labelText: 'Initial Position (Draggable)'),
+                    decoration: const InputDecoration(
+                        labelText: 'Initial Position (Draggable)'),
                     items: const [
-                      DropdownMenuItem(value: 'top_left', child: Text('Top Left')),
+                      DropdownMenuItem(
+                          value: 'top_left', child: Text('Top Left')),
                       DropdownMenuItem(value: 'top', child: Text('Top Center')),
-                      DropdownMenuItem(value: 'top_right', child: Text('Top Right')),
+                      DropdownMenuItem(
+                          value: 'top_right', child: Text('Top Right')),
                       DropdownMenuItem(value: 'center', child: Text('Center')),
-                      DropdownMenuItem(value: 'bottom_left', child: Text('Bottom Left')),
-                      DropdownMenuItem(value: 'bottom', child: Text('Bottom Center')),
-                      DropdownMenuItem(value: 'bottom_right', child: Text('Bottom Right')),
+                      DropdownMenuItem(
+                          value: 'bottom_left', child: Text('Bottom Left')),
+                      DropdownMenuItem(
+                          value: 'bottom', child: Text('Bottom Center')),
+                      DropdownMenuItem(
+                          value: 'bottom_right', child: Text('Bottom Right')),
                     ],
-                    onChanged: (v) => setDialogState(() => pos = v ?? 'center'),
+                    onChanged: (v) =>
+                        setDialogState(() => pos = v ?? 'center'),
                   ),
                   const SizedBox(height: 10),
                   Row(
@@ -395,13 +619,17 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel')),
             ElevatedButton(
               onPressed: () {
                 final newLayer = TimelineLayer(
-                  id: DateTime.now().millisecondsSinceEpoch.toString(),
+                  id: DateTime.now().microsecondsSinceEpoch.toString(),
                   type: type,
-                  name: type == 'text' ? textCtrl.text : p.basename(pickedFile!),
+                  name: type == 'text'
+                      ? textCtrl.text
+                      : p.basename(pickedFile!),
                   content: type == 'text' ? textCtrl.text : pickedFile!,
                   startSec: double.tryParse(startCtrl.text) ?? 0,
                   endSec: double.tryParse(endCtrl.text) ?? 5,
@@ -424,12 +652,13 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _exportTimeline() async {
     if (_isProcessing || _layers.isEmpty) return;
-    final baseVideo = _previewPath ?? (_videoPaths.isNotEmpty ? _videoPaths.first : null);
+    final baseVideo = _activePreviewClip?.path;
     if (baseVideo == null) return;
     setState(() {
       _isProcessing = true;
       _progress = 0.0;
-      _statusMessage = 'Rendering multi-layer timeline (${_layers.length + 1} layers)...';
+      _statusMessage =
+          'Rendering multi-layer timeline (${_layers.length + 1} layers)...';
     });
     try {
       final out = await FFmpegService.exportTimeline(
@@ -449,10 +678,12 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _runTool(
-    Future<String> Function(String path, void Function(double) onProg) singleTask,
+    Future<String> Function(String path, void Function(double) onProg)
+        singleTask,
     String label,
   ) async {
-    final targets = _batchMode ? _videoPaths : [_previewPath ?? _videoPaths.first];
+    final targets =
+        _batchMode ? _videoPaths : [_activePreviewClip!.path];
     setState(() {
       _isProcessing = true;
       _progress = 0.0;
@@ -471,7 +702,8 @@ class _HomeScreenState extends State<HomeScreen> {
       );
       setState(() {
         _lastOutputPath = outputs.last;
-        _statusMessage = 'Done! Saved ${outputs.length} file(s). Last output: ${p.basename(outputs.last)}';
+        _statusMessage =
+            'Done! Saved ${outputs.length} file(s). Last output: ${p.basename(outputs.last)}';
       });
     } catch (e) {
       setState(() => _statusMessage = 'Error: $e');
@@ -485,8 +717,8 @@ class _HomeScreenState extends State<HomeScreen> {
       _isProcessing = true;
       _progress = 0.0;
       _statusMessage = withTransition
-          ? 'Applying $_selectedTransition transition to ${_videoPaths.length} videos...'
-          : 'Merging ${_videoPaths.length} videos...';
+          ? 'Applying $_selectedTransition transition to ${_clips.length} videos...'
+          : 'Merging ${_clips.length} videos...';
     });
     try {
       final output = withTransition
@@ -512,33 +744,32 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   bool get _canPreviewLastOutput {
-    if (_lastOutputPath == null || !File(_lastOutputPath!).existsSync()) return false;
+    if (_lastOutputPath == null || !File(_lastOutputPath!).existsSync()) {
+      return false;
+    }
     const playable = {'.mp4', '.mov', '.mkv', '.avi', '.webm', '.mp3', '.wav'};
     return playable.contains(p.extension(_lastOutputPath!).toLowerCase());
   }
 
   @override
   Widget build(BuildContext context) {
-    final hasVideos = _videoPaths.isNotEmpty;
+    final hasVideos = _clips.isNotEmpty;
+    final activeClip = _activePreviewClip;
 
     return ShortcutHandler(
       onPlayPause: () {
         if (_previewPath != null) _player.playOrPause();
       },
       onBladeSplit: _runBladeSplit,
-      onDeleteLayer: () {
-        if (_selectedLayerId != null) {
-          setState(() {
-            _layers.removeWhere((l) => l.id == _selectedLayerId);
-            _selectedLayerId = null;
-            _statusMessage = 'Selected layer deleted.';
-          });
-        }
-      },
+      onDeleteSelected: _deleteSelected,
       onSeekBackward: () => _seekToSeconds(_currentSec - 5.0),
       onSeekForward: () => _seekToSeconds(_currentSec + 5.0),
       onToggleMute: _toggleMute,
       onExportTimeline: _exportTimeline,
+      onZoomIn: () => setState(
+          () => _pixelsPerSecond = (_pixelsPerSecond + 8.0).clamp(8.0, 120.0)),
+      onZoomOut: () => setState(
+          () => _pixelsPerSecond = (_pixelsPerSecond - 8.0).clamp(8.0, 120.0)),
       child: Scaffold(
         appBar: PreferredSize(
           preferredSize: const Size.fromHeight(60),
@@ -546,14 +777,16 @@ class _HomeScreenState extends State<HomeScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 20),
             decoration: BoxDecoration(
               color: const Color(0xFF151E32),
-              border: Border(bottom: BorderSide(color: Colors.white.withAlpha(18))),
+              border: Border(
+                  bottom: BorderSide(color: Colors.white.withAlpha(18))),
             ),
             child: Row(
               children: [
                 Container(
                   padding: const EdgeInsets.all(7),
                   decoration: BoxDecoration(
-                    gradient: const LinearGradient(colors: [Color(0xFF06B6D4), Color(0xFFA855F7)]),
+                    gradient: const LinearGradient(
+                        colors: [Color(0xFF06B6D4), Color(0xFFA855F7)]),
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: const Icon(Icons.bolt, color: Colors.white, size: 20),
@@ -564,16 +797,21 @@ class _HomeScreenState extends State<HomeScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text('FFmpeg Studio',
-                        style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold, letterSpacing: 0.5)),
+                        style: TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.bold,
+                            letterSpacing: 0.5)),
                     Text('Multi-Layer Video & AI Editor',
                         style: TextStyle(fontSize: 11, color: Colors.white54)),
                   ],
                 ),
                 const Spacer(),
                 Tooltip(
-                  message: _outputFolder ?? 'Default: Same folder as input video',
+                  message:
+                      _outputFolder ?? 'Default: Same folder as input video',
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                     decoration: BoxDecoration(
                       color: const Color(0xFF0B1120),
                       borderRadius: BorderRadius.circular(10),
@@ -590,13 +828,15 @@ class _HomeScreenState extends State<HomeScreen> {
                           onTap: _isProcessing ? null : _pickOutputFolder,
                           child: Row(
                             children: [
-                              const Icon(Icons.folder_open_rounded, size: 15, color: Color(0xFF06B6D4)),
+                              const Icon(Icons.folder_open_rounded,
+                                  size: 15, color: Color(0xFF06B6D4)),
                               const SizedBox(width: 6),
                               Text(
                                 _outputFolder == null
                                     ? 'Output: Same Folder'
                                     : 'Output: ${p.basename(_outputFolder!)}',
-                                style: const TextStyle(fontSize: 12, color: Colors.white70),
+                                style: const TextStyle(
+                                    fontSize: 12, color: Colors.white70),
                               ),
                             ],
                           ),
@@ -605,7 +845,8 @@ class _HomeScreenState extends State<HomeScreen> {
                           const SizedBox(width: 6),
                           InkWell(
                             onTap: _isProcessing ? null : _clearOutputFolder,
-                            child: const Icon(Icons.close_rounded, size: 14, color: Colors.redAccent),
+                            child: const Icon(Icons.close_rounded,
+                                size: 14, color: Colors.redAccent),
                           ),
                         ],
                       ],
@@ -614,7 +855,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 const SizedBox(width: 10),
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
                   decoration: BoxDecoration(
                     color: const Color(0xFF0B1120),
                     borderRadius: BorderRadius.circular(20),
@@ -622,12 +864,16 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                   child: Row(
                     children: [
-                      const Text('Batch Mode', style: TextStyle(fontSize: 12, color: Colors.white70)),
+                      const Text('Batch Mode',
+                          style:
+                              TextStyle(fontSize: 12, color: Colors.white70)),
                       const SizedBox(width: 4),
                       Switch(
                         value: _batchMode,
                         activeColor: const Color(0xFF06B6D4),
-                        onChanged: _isProcessing ? null : (v) => setState(() => _batchMode = v),
+                        onChanged: _isProcessing
+                            ? null
+                            : (v) => setState(() => _batchMode = v),
                       ),
                     ],
                   ),
@@ -646,8 +892,10 @@ class _HomeScreenState extends State<HomeScreen> {
                         : () async {
                             await _player.stop();
                             setState(() {
-                              _videoPaths.clear();
+                              _clips.clear();
+                              _selectedClipId = null;
                               _layers.clear();
+                              _layerStyles.clear();
                               _selectedLayerId = null;
                               _previewPath = null;
                               _currentPos = Duration.zero;
@@ -657,8 +905,10 @@ class _HomeScreenState extends State<HomeScreen> {
                     style: OutlinedButton.styleFrom(
                       foregroundColor: Colors.redAccent,
                       side: BorderSide(color: Colors.redAccent.withAlpha(100)),
-                      padding: const EdgeInsets.symmetric(vertical: 13, horizontal: 14),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      padding: const EdgeInsets.symmetric(
+                          vertical: 13, horizontal: 14),
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10)),
                     ),
                     child: const Text('Clear'),
                   ),
@@ -671,18 +921,23 @@ class _HomeScreenState extends State<HomeScreen> {
           onDragEntered: (_) => setState(() => _isDragging = true),
           onDragExited: (_) => setState(() => _isDragging = false),
           onDragDone: (details) async {
-            const validExts = {'.mp4', '.mov', '.mkv', '.avi', '.webm', '.flv', '.wmv'};
+            const validExts = {
+              '.mp4',
+              '.mov',
+              '.mkv',
+              '.avi',
+              '.webm',
+              '.flv',
+              '.wmv'
+            };
             final dropped = details.files
                 .map((f) => f.path)
-                .where((path) => validExts.contains(p.extension(path).toLowerCase()))
+                .where(
+                    (path) => validExts.contains(p.extension(path).toLowerCase()))
                 .toList();
-            setState(() {
-              _isDragging = false;
-              _videoPaths.addAll(dropped);
-              _statusMessage = '${_videoPaths.length} video(s) ready.';
-            });
-            if (_previewPath == null && dropped.isNotEmpty) {
-              await _loadPreview(dropped.first, autoPlay: false);
+            setState(() => _isDragging = false);
+            for (final path in dropped) {
+              await _addMediaToTimeline(path, autoPlay: false);
             }
           },
           child: Column(
@@ -691,6 +946,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 flex: 6,
                 child: Row(
                   children: [
+                    // Video Preview Canvas
                     Expanded(
                       flex: 6,
                       child: Container(
@@ -717,64 +973,89 @@ class _HomeScreenState extends State<HomeScreen> {
                                       decoration: BoxDecoration(
                                         color: const Color(0xFF0B1120),
                                         shape: BoxShape.circle,
-                                        border: Border.all(color: const Color(0xFF06B6D4).withAlpha(80)),
+                                        border: Border.all(
+                                            color: const Color(0xFF06B6D4)
+                                                .withAlpha(80)),
                                       ),
-                                      child: const Icon(Icons.video_library_rounded,
-                                          size: 40, color: Color(0xFF06B6D4)),
+                                      child: const Icon(
+                                          Icons.video_library_rounded,
+                                          size: 40,
+                                          color: Color(0xFF06B6D4)),
                                     ),
                                     const SizedBox(height: 14),
                                     const Text('Drag & Drop Videos Here',
-                                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                                        style: TextStyle(
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.bold)),
                                     const SizedBox(height: 4),
-                                    const Text('Shortcuts: Space (Play/Pause) • Ctrl+B (Split) • ←/→ (Seek)',
-                                        style: TextStyle(fontSize: 11.5, color: Colors.white54)),
+                                    const Text(
+                                        'Shortcuts: Space (Play/Pause) • Ctrl+B (Split) • Delete • Ctrl +/- (Zoom)',
+                                        style: TextStyle(
+                                            fontSize: 11.5,
+                                            color: Colors.white54)),
                                   ],
                                 ),
                               )
                             : Column(
                                 children: [
                                   Padding(
-                                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+                                    padding: const EdgeInsets.fromLTRB(
+                                        12, 8, 12, 6),
                                     child: Row(
                                       children: [
                                         Container(
-                                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 10, vertical: 4),
                                           decoration: BoxDecoration(
                                             color: const Color(0xFF0B1120),
-                                            borderRadius: BorderRadius.circular(16),
-                                            border: Border.all(color: const Color(0xFF06B6D4).withAlpha(80)),
+                                            borderRadius:
+                                                BorderRadius.circular(16),
+                                            border: Border.all(
+                                                color: const Color(0xFF06B6D4)
+                                                    .withAlpha(80)),
                                           ),
                                           child: Row(
                                             mainAxisSize: MainAxisSize.min,
                                             children: [
-                                              const Icon(Icons.play_circle_outline_rounded,
-                                                  size: 14, color: Color(0xFF06B6D4)),
+                                              const Icon(
+                                                  Icons
+                                                      .play_circle_outline_rounded,
+                                                  size: 14,
+                                                  color: Color(0xFF06B6D4)),
                                               const SizedBox(width: 6),
                                               Text(
                                                 _previewPath == null
                                                     ? 'No Preview'
                                                     : 'Preview: ${p.basename(_previewPath!)}',
-                                                style: const TextStyle(fontSize: 11.5),
+                                                style: const TextStyle(
+                                                    fontSize: 11.5),
                                               ),
                                             ],
                                           ),
                                         ),
                                         const Spacer(),
                                         Container(
-                                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 8, vertical: 3),
                                           decoration: BoxDecoration(
-                                            color: const Color(0xFFA855F7).withAlpha(35),
-                                            borderRadius: BorderRadius.circular(12),
+                                            color: const Color(0xFFA855F7)
+                                                .withAlpha(35),
+                                            borderRadius:
+                                                BorderRadius.circular(12),
                                           ),
                                           child: const Row(
                                             children: [
-                                              Icon(Icons.open_with_rounded, size: 12, color: Color(0xFFA855F7)),
+                                              Icon(Icons.open_with_rounded,
+                                                  size: 12,
+                                                  color: Color(0xFFA855F7)),
                                               SizedBox(width: 4),
-                                              Text('DRAG OVERLAYS FREE (X, Y)',
+                                              Text('LIVE TRANSFORM PREVIEW',
                                                   style: TextStyle(
                                                       fontSize: 10,
-                                                      fontWeight: FontWeight.bold,
-                                                      color: Color(0xFFA855F7))),
+                                                      fontWeight:
+                                                          FontWeight.bold,
+                                                      color:
+                                                          Color(0xFFA855F7))),
                                             ],
                                           ),
                                         ),
@@ -783,90 +1064,192 @@ class _HomeScreenState extends State<HomeScreen> {
                                   ),
                                   Expanded(
                                     child: Container(
-                                      margin: const EdgeInsets.symmetric(horizontal: 12),
+                                      margin: const EdgeInsets.symmetric(
+                                          horizontal: 12),
                                       decoration: BoxDecoration(
                                         color: Colors.black,
                                         borderRadius: BorderRadius.circular(10),
-                                        border: Border.all(color: Colors.white.withAlpha(20)),
+                                        border: Border.all(
+                                            color: Colors.white.withAlpha(20)),
                                       ),
                                       child: ClipRRect(
                                         borderRadius: BorderRadius.circular(10),
                                         child: LayoutBuilder(
                                           builder: (context, constraints) {
-                                            final canvasW = constraints.maxWidth.clamp(1.0, 9999.0);
-                                            final canvasH = constraints.maxHeight.clamp(1.0, 9999.0);
+                                            final canvasW = constraints.maxWidth
+                                                .clamp(1.0, 9999.0);
+                                            final canvasH = constraints
+                                                .maxHeight
+                                                .clamp(1.0, 9999.0);
+
+                                            final clipScale =
+                                                activeClip?.scale ?? 1.0;
+                                            final clipRotRad =
+                                                ((activeClip?.rotation ?? 0.0) *
+                                                    math.pi /
+                                                    180.0);
+                                            final clipOpacity =
+                                                (activeClip?.opacity ?? 1.0)
+                                                    .clamp(0.0, 1.0);
+                                            final dx =
+                                                ((activeClip?.xPos ?? 0.5) -
+                                                        0.5) *
+                                                    canvasW;
+                                            final dy =
+                                                ((activeClip?.yPos ?? 0.5) -
+                                                        0.5) *
+                                                    canvasH;
+
                                             return Stack(
                                               fit: StackFit.expand,
                                               children: [
-                                                ColorFiltered(
-                                                  colorFilter: ColorFilter.matrix(_buildColorMatrix()),
-                                                  child: Video(
-                                                    controller: _videoController,
-                                                    controls: (state) => const SizedBox.shrink(),
+                                                Opacity(
+                                                  opacity: clipOpacity,
+                                                  child: Transform.translate(
+                                                    offset: Offset(dx, dy),
+                                                    child: Transform.rotate(
+                                                      angle: clipRotRad,
+                                                      child: Transform.scale(
+                                                        scale: clipScale,
+                                                        child: ColorFiltered(
+                                                          colorFilter:
+                                                              ColorFilter.matrix(
+                                                                  _buildColorMatrix()),
+                                                          child: Video(
+                                                            controller:
+                                                                _videoController,
+                                                            controls: (state) =>
+                                                                const SizedBox
+                                                                    .shrink(),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ),
                                                   ),
                                                 ),
                                                 ..._layers
                                                     .where((l) =>
                                                         l.isVisible &&
                                                         l.type != 'audio' &&
-                                                        _currentSec >= l.startSec &&
-                                                        _currentSec <= l.endSec)
+                                                        _currentSec >=
+                                                            l.startSec &&
+                                                        _currentSec <=
+                                                            l.endSec)
                                                     .map((layer) {
-                                                  final isSel = layer.id == _selectedLayerId;
+                                                  final isSel = layer.id ==
+                                                      _selectedLayerId;
+                                                  final lStyle =
+                                                      _layerStyles[layer.id] ??
+                                                          LayerStyle();
                                                   return Align(
                                                     alignment: Alignment(
-                                                        layer.xPos * 2 - 1, layer.yPos * 2 - 1),
-                                                    child: MouseRegion(
-                                                      cursor: SystemMouseCursors.move,
-                                                      child: GestureDetector(
-                                                        onTap: () => _selectLayer(layer),
-                                                        onPanStart: (_) => _selectLayer(layer),
-                                                        onPanUpdate: (details) {
-                                                          setState(() {
-                                                            layer.xPos = (layer.xPos +
-                                                                    details.delta.dx / canvasW)
-                                                                .clamp(0.0, 1.0);
-                                                            layer.yPos = (layer.yPos +
-                                                                    details.delta.dy / canvasH)
-                                                                .clamp(0.0, 1.0);
-                                                            layer.position = 'custom';
-                                                          });
-                                                        },
-                                                        child: Container(
-                                                          decoration: BoxDecoration(
-                                                            border: Border.all(
-                                                              color: isSel
-                                                                  ? const Color(0xFF06B6D4)
-                                                                  : Colors.white.withAlpha(50),
-                                                              width: isSel ? 2 : 1,
-                                                            ),
-                                                            borderRadius: BorderRadius.circular(6),
-                                                          ),
-                                                          child: layer.type == 'image'
-                                                              ? Image.file(
-                                                                  File(layer.content),
-                                                                  width: (layer.size * 0.55)
-                                                                      .clamp(30.0, 260.0),
-                                                                  fit: BoxFit.contain,
-                                                                )
-                                                              : Container(
-                                                                  padding: const EdgeInsets.symmetric(
-                                                                      horizontal: 10, vertical: 5),
-                                                                  decoration: BoxDecoration(
-                                                                    color: Colors.black.withAlpha(130),
-                                                                    borderRadius:
-                                                                        BorderRadius.circular(5),
-                                                                  ),
-                                                                  child: Text(
-                                                                    layer.content,
-                                                                    style: TextStyle(
-                                                                      color: _colorFromName(layer.color),
-                                                                      fontSize: (layer.size * 0.45)
-                                                                          .clamp(12.0, 48.0),
-                                                                      fontWeight: FontWeight.bold,
-                                                                    ),
-                                                                  ),
+                                                        layer.xPos * 2 - 1,
+                                                        layer.yPos * 2 - 1),
+                                                    child: Opacity(
+                                                      opacity: lStyle.opacity
+                                                          .clamp(0.0, 1.0),
+                                                      child: Transform.rotate(
+                                                        angle: lStyle.rotation *
+                                                            math.pi /
+                                                            180.0,
+                                                        child: MouseRegion(
+                                                          cursor:
+                                                              SystemMouseCursors
+                                                                  .move,
+                                                          child:
+                                                              GestureDetector(
+                                                            onTap: () =>
+                                                                _selectLayer(
+                                                                    layer),
+                                                            onPanStart: (_) =>
+                                                                _selectLayer(
+                                                                    layer),
+                                                            onPanUpdate:
+                                                                (details) {
+                                                              setState(() {
+                                                                layer.xPos = (layer
+                                                                            .xPos +
+                                                                        details.delta.dx /
+                                                                            canvasW)
+                                                                    .clamp(0.0,
+                                                                        1.0);
+                                                                layer.yPos = (layer
+                                                                            .yPos +
+                                                                        details.delta.dy /
+                                                                            canvasH)
+                                                                    .clamp(0.0,
+                                                                        1.0);
+                                                                layer.position =
+                                                                    'custom';
+                                                              });
+                                                            },
+                                                            child: Container(
+                                                              decoration:
+                                                                  BoxDecoration(
+                                                                border:
+                                                                    Border.all(
+                                                                  color: isSel
+                                                                      ? const Color(
+                                                                          0xFF06B6D4)
+                                                                      : Colors
+                                                                          .white
+                                                                          .withAlpha(
+                                                                              50),
+                                                                  width: isSel
+                                                                      ? 2
+                                                                      : 1,
                                                                 ),
+                                                                borderRadius:
+                                                                    BorderRadius
+                                                                        .circular(
+                                                                            6),
+                                                              ),
+                                                              child: layer
+                                                                          .type ==
+                                                                      'image'
+                                                                  ? Image.file(
+                                                                      File(layer
+                                                                          .content),
+                                                                      width: (layer.size *
+                                                                              0.55)
+                                                                          .clamp(
+                                                                              30.0,
+                                                                              260.0),
+                                                                      fit: BoxFit
+                                                                          .contain,
+                                                                    )
+                                                                  : Container(
+                                                                      padding: const EdgeInsets
+                                                                          .symmetric(
+                                                                          horizontal:
+                                                                              10,
+                                                                          vertical:
+                                                                              5),
+                                                                      decoration:
+                                                                          BoxDecoration(
+                                                                        color: Colors
+                                                                            .black
+                                                                            .withAlpha(130),
+                                                                        borderRadius:
+                                                                            BorderRadius.circular(5),
+                                                                      ),
+                                                                      child:
+                                                                          Text(
+                                                                        layer
+                                                                            .content,
+                                                                        style:
+                                                                            TextStyle(
+                                                                          color:
+                                                                              _colorFromName(layer.color),
+                                                                          fontSize: (layer.size * 0.45)
+                                                                              .clamp(12.0, 48.0),
+                                                                          fontWeight:
+                                                                              FontWeight.bold,
+                                                                        ),
+                                                                      ),
+                                                                    ),
+                                                            ),
+                                                          ),
                                                         ),
                                                       ),
                                                     ),
@@ -880,7 +1263,8 @@ class _HomeScreenState extends State<HomeScreen> {
                                     ),
                                   ),
                                   Padding(
-                                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+                                    padding:
+                                        const EdgeInsets.fromLTRB(12, 4, 12, 8),
                                     child: Row(
                                       children: [
                                         IconButton(
@@ -888,12 +1272,15 @@ class _HomeScreenState extends State<HomeScreen> {
                                           tooltip: 'Play / Pause (Space)',
                                           icon: Icon(
                                             _isPlaying
-                                                ? Icons.pause_circle_filled_rounded
-                                                : Icons.play_circle_filled_rounded,
+                                                ? Icons
+                                                    .pause_circle_filled_rounded
+                                                : Icons
+                                                    .play_circle_filled_rounded,
                                             color: const Color(0xFF06B6D4),
                                             size: 28,
                                           ),
-                                          onPressed: () => _player.playOrPause(),
+                                          onPressed: () =>
+                                              _player.playOrPause(),
                                         ),
                                         Text(
                                           '${_formatDuration(_currentPos)} / ${_formatDuration(_totalDur)}',
@@ -904,22 +1291,29 @@ class _HomeScreenState extends State<HomeScreen> {
                                         ),
                                         Expanded(
                                           child: SliderTheme(
-                                            data: SliderTheme.of(context).copyWith(
+                                            data: SliderTheme.of(context)
+                                                .copyWith(
                                               trackHeight: 4,
-                                              thumbShape: const RoundSliderThumbShape(
-                                                  enabledThumbRadius: 6),
+                                              thumbShape:
+                                                  const RoundSliderThumbShape(
+                                                      enabledThumbRadius: 6),
                                             ),
                                             child: Slider(
                                               value: _currentSec.clamp(
                                                   0.0,
-                                                  (_totalDur.inMilliseconds / 1000.0)
-                                                      .clamp(0.1, double.infinity)),
+                                                  (_totalDur.inMilliseconds /
+                                                          1000.0)
+                                                      .clamp(0.1,
+                                                          double.infinity)),
                                               min: 0.0,
-                                              max: (_totalDur.inMilliseconds / 1000.0)
+                                              max: (_totalDur.inMilliseconds /
+                                                      1000.0)
                                                   .clamp(0.1, double.infinity),
-                                              activeColor: const Color(0xFF06B6D4),
+                                              activeColor:
+                                                  const Color(0xFF06B6D4),
                                               inactiveColor: Colors.white12,
-                                              onChanged: (v) => _seekToSeconds(v),
+                                              onChanged: (v) =>
+                                                  _seekToSeconds(v),
                                             ),
                                           ),
                                         ),
@@ -938,16 +1332,19 @@ class _HomeScreenState extends State<HomeScreen> {
                                         SizedBox(
                                           width: 75,
                                           child: SliderTheme(
-                                            data: SliderTheme.of(context).copyWith(
+                                            data: SliderTheme.of(context)
+                                                .copyWith(
                                               trackHeight: 3,
-                                              thumbShape: const RoundSliderThumbShape(
-                                                  enabledThumbRadius: 5),
+                                              thumbShape:
+                                                  const RoundSliderThumbShape(
+                                                      enabledThumbRadius: 5),
                                             ),
                                             child: Slider(
                                               value: _volume,
                                               min: 0,
                                               max: 100,
-                                              activeColor: const Color(0xFFA855F7),
+                                              activeColor:
+                                                  const Color(0xFFA855F7),
                                               inactiveColor: Colors.white12,
                                               onChanged: (v) {
                                                 setState(() => _volume = v);
@@ -963,6 +1360,8 @@ class _HomeScreenState extends State<HomeScreen> {
                               ),
                       ),
                     ),
+
+                    // Right Inspector & Tools Panel
                     Expanded(
                       flex: 4,
                       child: Container(
@@ -970,7 +1369,8 @@ class _HomeScreenState extends State<HomeScreen> {
                         decoration: BoxDecoration(
                           color: const Color(0xFF151E32),
                           borderRadius: BorderRadius.circular(14),
-                          border: Border.all(color: Colors.white.withAlpha(18)),
+                          border:
+                              Border.all(color: Colors.white.withAlpha(18)),
                         ),
                         child: Column(
                           children: [
@@ -980,21 +1380,28 @@ class _HomeScreenState extends State<HomeScreen> {
                                 children: [
                                   _buildTabButton(0, Icons.tune_rounded, 'Props'),
                                   const SizedBox(width: 2),
-                                  _buildTabButton(1, Icons.auto_fix_high_rounded, 'Edit'),
+                                  _buildTabButton(
+                                      1, Icons.auto_fix_high_rounded, 'Edit'),
                                   const SizedBox(width: 2),
-                                  _buildTabButton(2, Icons.movie_filter_rounded, 'Video'),
+                                  _buildTabButton(
+                                      2, Icons.movie_filter_rounded, 'Video'),
                                   const SizedBox(width: 2),
-                                  _buildTabButton(3, Icons.audiotrack_rounded, 'Audio'),
+                                  _buildTabButton(
+                                      3, Icons.audiotrack_rounded, 'Audio'),
                                   const SizedBox(width: 2),
-                                  _buildTabButton(4, Icons.transform_rounded, 'Convert'),
+                                  _buildTabButton(
+                                      4, Icons.transform_rounded, 'Convert'),
                                   const SizedBox(width: 2),
-                                  _buildTabButton(5, Icons.auto_awesome_rounded, 'Pro'),
+                                  _buildTabButton(
+                                      5, Icons.auto_awesome_rounded, 'Pro'),
                                   const SizedBox(width: 2),
-                                  _buildTabButton(6, Icons.smart_toy_rounded, 'AI'),
+                                  _buildTabButton(
+                                      6, Icons.smart_toy_rounded, 'AI'),
                                 ],
                               ),
                             ),
-                            Divider(height: 1, color: Colors.white.withAlpha(18)),
+                            Divider(
+                                height: 1, color: Colors.white.withAlpha(18)),
                             Expanded(
                               child: SingleChildScrollView(
                                 padding: const EdgeInsets.all(14),
@@ -1008,10 +1415,14 @@ class _HomeScreenState extends State<HomeScreen> {
                   ],
                 ),
               ),
+
+              // Bottom Premiere Pro Multi-Track Timeline
               Expanded(
                 flex: 4,
                 child: TimelinePanel(
-                  videoPaths: _videoPaths,
+                  clips: _clips,
+                  selectedClipId: _selectedClipId,
+                  selectedClipTarget: _selectedClipTarget,
                   layers: _layers,
                   selectedLayerId: _selectedLayerId,
                   previewPath: _previewPath,
@@ -1027,17 +1438,42 @@ class _HomeScreenState extends State<HomeScreen> {
                   onAddLayer: _showAddLayerDialog,
                   onExportTimeline: _exportTimeline,
                   onZoomChanged: (v) => setState(() => _pixelsPerSecond = v),
+                  onZoomIn: () => setState(() => _pixelsPerSecond =
+                      (_pixelsPerSecond + 8.0).clamp(8.0, 120.0)),
+                  onZoomOut: () => setState(() => _pixelsPerSecond =
+                      (_pixelsPerSecond - 8.0).clamp(8.0, 120.0)),
                   onSeek: _seekToSeconds,
+                  onSelectClip: _selectClip,
+                  onToggleClipLink: (clip) => setState(() {
+                    clip.isAudioLinked = !clip.isAudioLinked;
+                    _statusMessage = clip.isAudioLinked
+                        ? 'Linked V1 Video & A1 Audio'
+                        : 'Unlinked A1 Audio (You can now select & delete A1 separately)';
+                  }),
+                  onDeleteClip: (clip) => setState(() {
+                    _clips.removeWhere((c) => c.id == clip.id);
+                    if (_selectedClipId == clip.id) _selectedClipId = null;
+                    _statusMessage = 'Deleted clip: ${clip.name}';
+                  }),
+                  onDeleteClipAudio: (clip) {
+                    setState(() {
+                      clip.hasAudio = false;
+                      _selectedClipTarget = 'video';
+                      _statusMessage =
+                          'Removed A1 Audio track from ${clip.name}';
+                    });
+                    _player.setVolume(0.0);
+                  },
                   onSelectLayer: _selectLayer,
-                  onToggleVisibility: (idx) =>
-                      setState(() => _layers[idx].isVisible = !_layers[idx].isVisible),
+                  onToggleVisibility: (idx) => setState(
+                      () => _layers[idx].isVisible = !_layers[idx].isVisible),
                   onDeleteLayer: (idx) => setState(() {
-                    if (_selectedLayerId == _layers[idx].id) _selectedLayerId = null;
+                    final id = _layers[idx].id;
+                    if (_selectedLayerId == id) _selectedLayerId = null;
+                    _layerStyles.remove(id);
                     _layers.removeAt(idx);
                   }),
                   onLayerChanged: () => setState(() {}),
-                  onSelectVideo: (path) => _loadPreview(path, autoPlay: true),
-                  onRemoveVideo: (idx) => setState(() => _videoPaths.removeAt(idx)),
                 ),
               ),
             ],
@@ -1074,11 +1510,13 @@ class _HomeScreenState extends State<HomeScreen> {
                     child: Text(_statusMessage,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 12, color: Colors.white70)),
+                        style: const TextStyle(
+                            fontSize: 12, color: Colors.white70)),
                   ),
                   if (_isProcessing && _progress > 0)
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 3),
                       decoration: BoxDecoration(
                         color: const Color(0xFF06B6D4).withAlpha(35),
                         borderRadius: BorderRadius.circular(12),
@@ -1086,24 +1524,31 @@ class _HomeScreenState extends State<HomeScreen> {
                       child: Text(
                         '${(_progress * 100).toStringAsFixed(0)}%',
                         style: const TextStyle(
-                            fontWeight: FontWeight.bold, fontSize: 12, color: Color(0xFF06B6D4)),
+                            fontWeight: FontWeight.bold,
+                            fontSize: 12,
+                            color: Color(0xFF06B6D4)),
                       ),
                     ),
                   if (!_isProcessing && _canPreviewLastOutput) ...[
                     const SizedBox(width: 10),
                     OutlinedButton.icon(
-                      onPressed: () => _loadPreview(_lastOutputPath!, autoPlay: true),
+                      onPressed: () =>
+                          _addMediaToTimeline(_lastOutputPath!, autoPlay: true),
                       icon: const Icon(Icons.play_arrow_rounded, size: 15),
-                      label: const Text('Preview Output'),
+                      label: const Text('Load Output to Timeline'),
                       style: OutlinedButton.styleFrom(
                         foregroundColor: const Color(0xFFA855F7),
-                        side: BorderSide(color: const Color(0xFFA855F7).withAlpha(140)),
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                        side: BorderSide(
+                            color: const Color(0xFFA855F7).withAlpha(140)),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 6),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8)),
                       ),
                     ),
                   ],
-                  if (!_isProcessing && (_lastOutputPath != null || _outputFolder != null)) ...[
+                  if (!_isProcessing &&
+                      (_lastOutputPath != null || _outputFolder != null)) ...[
                     const SizedBox(width: 10),
                     OutlinedButton.icon(
                       onPressed: _openOutputFolder,
@@ -1111,9 +1556,12 @@ class _HomeScreenState extends State<HomeScreen> {
                       label: const Text('Open Output Folder'),
                       style: OutlinedButton.styleFrom(
                         foregroundColor: const Color(0xFF06B6D4),
-                        side: BorderSide(color: const Color(0xFF06B6D4).withAlpha(120)),
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                        side: BorderSide(
+                            color: const Color(0xFF06B6D4).withAlpha(120)),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 6),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8)),
                       ),
                     ),
                   ],
@@ -1136,19 +1584,22 @@ class _HomeScreenState extends State<HomeScreen> {
           padding: const EdgeInsets.symmetric(vertical: 7),
           decoration: BoxDecoration(
             gradient: isSelected
-                ? const LinearGradient(colors: [Color(0xFF06B6D4), Color(0xFFA855F7)])
+                ? const LinearGradient(
+                    colors: [Color(0xFF06B6D4), Color(0xFFA855F7)])
                 : null,
             color: isSelected ? null : const Color(0xFF0F172A),
             borderRadius: BorderRadius.circular(9),
           ),
           child: Column(
             children: [
-              Icon(icon, size: 14, color: isSelected ? Colors.white : Colors.white54),
+              Icon(icon,
+                  size: 14, color: isSelected ? Colors.white : Colors.white54),
               const SizedBox(height: 2),
               Text(label,
                   style: TextStyle(
                       fontSize: 9,
-                      fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
+                      fontWeight:
+                          isSelected ? FontWeight.bold : FontWeight.normal,
                       color: isSelected ? Colors.white : Colors.white60)),
             ],
           ),
@@ -1171,7 +1622,9 @@ class _HomeScreenState extends State<HomeScreen> {
         children: [
           Text(title,
               style: const TextStyle(
-                  fontSize: 12.5, fontWeight: FontWeight.bold, color: Color(0xFF22D3EE))),
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF22D3EE))),
           const SizedBox(height: 10),
           child,
         ],
@@ -1201,10 +1654,13 @@ class _HomeScreenState extends State<HomeScreen> {
         OutlinedButton.icon(
           onPressed: _isProcessing
               ? null
-              : () => _pickSingleFile(FileType.custom, ['ttf', 'otf'], (p) => _customFontPath = p),
+              : () => _pickSingleFile(
+                  FileType.custom, ['ttf', 'otf'], (p) => _customFontPath = p),
           icon: const Icon(Icons.font_download_rounded, size: 15),
           label: Text(_customFontPath == null ? 'Custom' : 'Loaded'),
-          style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 15, horizontal: 10)),
+          style: OutlinedButton.styleFrom(
+              padding:
+                  const EdgeInsets.symmetric(vertical: 15, horizontal: 10)),
         ),
       ],
     );
@@ -1214,14 +1670,45 @@ class _HomeScreenState extends State<HomeScreen> {
     switch (_selectedTab) {
       case 0:
         return PropertiesPanel(
-          layer: _selectedLayer,
+          selectedClip: _selectedClip,
+          selectedClipTarget: _selectedClipTarget,
+          selectedLayer: _selectedLayer,
+          selectedLayerStyle: _selectedLayerId != null
+              ? _layerStyles[_selectedLayerId!]
+              : null,
           totalSec: _totalSec,
+          isProcessing: _isProcessing,
           textController: _propTextController,
-          onChanged: () => setState(() {}),
-          onDelete: () => setState(() {
-            _layers.removeWhere((l) => l.id == _selectedLayerId);
-            _selectedLayerId = null;
-          }),
+          onChanged: () {
+            setState(() {});
+            final c = _selectedClip;
+            if (c != null) {
+              _player.setVolume(
+                  (!c.hasAudio || c.isAudioMuted) ? 0.0 : _volume * c.volume);
+              _player.setRate(c.speed);
+            }
+          },
+          onDeleteClip: _deleteSelected,
+          onDeleteClipAudio: () {
+            final c = _selectedClip;
+            if (c != null) {
+              setState(() {
+                c.hasAudio = false;
+                _selectedClipTarget = 'video';
+                _statusMessage = 'Audio track (A1) deleted.';
+              });
+              _player.setVolume(0.0);
+            }
+          },
+          onToggleClipLink: () {
+            final c = _selectedClip;
+            if (c != null) {
+              setState(() => c.isAudioLinked = !c.isAudioLinked);
+            }
+          },
+          onSplitClip: _runBladeSplit,
+          onApplyClipEdits: _applySelectedClipEdits,
+          onDeleteLayer: _deleteSelected,
           onAddLayer: _showAddLayerDialog,
         );
       case 1:
@@ -1238,17 +1725,15 @@ class _HomeScreenState extends State<HomeScreen> {
         return AiToolsTab(
           hasVideos: hasVideos,
           isProcessing: _isProcessing,
-          activeVideoPath: _previewPath ?? (_videoPaths.isNotEmpty ? _videoPaths.first : null),
+          activeVideoPath: _activePreviewClip?.path,
           activeFontPath: _activeFontPath,
           onStatusUpdate: (busy, status, prog) => setState(() {
             _isProcessing = busy;
             _statusMessage = status;
             _progress = prog;
           }),
-          onVideoReady: (path) async {
-            setState(() => _videoPaths.add(path));
-            await _loadPreview(path, autoPlay: false);
-          },
+          onVideoReady: (path) async =>
+              await _addMediaToTimeline(path, autoPlay: true),
           onOutputReady: (path) => setState(() => _lastOutputPath = path),
         );
     }
@@ -1265,18 +1750,27 @@ class _HomeScreenState extends State<HomeScreen> {
             children: [
               DropdownButtonFormField<String>(
                 value: _selectedTransition,
-                decoration: const InputDecoration(labelText: 'Transition Style'),
+                decoration:
+                    const InputDecoration(labelText: 'Transition Style'),
                 items: const [
                   DropdownMenuItem(value: 'dissolve', child: Text('Dissolve')),
                   DropdownMenuItem(value: 'fade', child: Text('Fade')),
                   DropdownMenuItem(value: 'wipeleft', child: Text('Wipe Left')),
-                  DropdownMenuItem(value: 'wiperight', child: Text('Wipe Right')),
-                  DropdownMenuItem(value: 'slideleft', child: Text('Slide Left')),
-                  DropdownMenuItem(value: 'slideright', child: Text('Slide Right')),
-                  DropdownMenuItem(value: 'smoothleft', child: Text('Smooth Left')),
-                  DropdownMenuItem(value: 'circleopen', child: Text('Circle Open')),
+                  DropdownMenuItem(
+                      value: 'wiperight', child: Text('Wipe Right')),
+                  DropdownMenuItem(
+                      value: 'slideleft', child: Text('Slide Left')),
+                  DropdownMenuItem(
+                      value: 'slideright', child: Text('Slide Right')),
+                  DropdownMenuItem(
+                      value: 'smoothleft', child: Text('Smooth Left')),
+                  DropdownMenuItem(
+                      value: 'circleopen', child: Text('Circle Open')),
                 ],
-                onChanged: _isProcessing ? null : (v) => setState(() => _selectedTransition = v ?? 'dissolve'),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) =>
+                        setState(() => _selectedTransition = v ?? 'dissolve'),
               ),
               const SizedBox(height: 8),
               Row(
@@ -1284,7 +1778,10 @@ class _HomeScreenState extends State<HomeScreen> {
                 children: [
                   const Text('Duration:', style: TextStyle(fontSize: 12)),
                   Text('${_transitionDuration.toStringAsFixed(1)} sec',
-                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF06B6D4))),
+                      style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF06B6D4))),
                 ],
               ),
               Slider(
@@ -1293,14 +1790,16 @@ class _HomeScreenState extends State<HomeScreen> {
                 max: 3.0,
                 divisions: 5,
                 activeColor: const Color(0xFF06B6D4),
-                onChanged: _isProcessing ? null : (v) => setState(() => _transitionDuration = v),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _transitionDuration = v),
               ),
               ElevatedButton.icon(
-                onPressed: (_isProcessing || _videoPaths.length < 2)
+                onPressed: (_isProcessing || _clips.length < 2)
                     ? null
                     : () => _runMerge(withTransition: true),
                 icon: const Icon(Icons.auto_awesome_motion_rounded),
-                label: Text('Merge ${_videoPaths.length} Clips with Transition'),
+                label: Text('Merge ${_clips.length} Clips with Transition'),
               ),
             ],
           ),
@@ -1310,7 +1809,10 @@ class _HomeScreenState extends State<HomeScreen> {
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              TextField(controller: _textController, decoration: const InputDecoration(labelText: 'Text Content')),
+              TextField(
+                  controller: _textController,
+                  decoration:
+                      const InputDecoration(labelText: 'Text Content')),
               const SizedBox(height: 8),
               _buildFontSelector(),
               const SizedBox(height: 8),
@@ -1322,10 +1824,15 @@ class _HomeScreenState extends State<HomeScreen> {
                       decoration: const InputDecoration(labelText: 'Position'),
                       items: const [
                         DropdownMenuItem(value: 'top', child: Text('Top')),
-                        DropdownMenuItem(value: 'center', child: Text('Center')),
-                        DropdownMenuItem(value: 'bottom', child: Text('Bottom')),
+                        DropdownMenuItem(
+                            value: 'center', child: Text('Center')),
+                        DropdownMenuItem(
+                            value: 'bottom', child: Text('Bottom')),
                       ],
-                      onChanged: _isProcessing ? null : (v) => setState(() => _textPosition = v ?? 'bottom'),
+                      onChanged: _isProcessing
+                          ? null
+                          : (v) =>
+                              setState(() => _textPosition = v ?? 'bottom'),
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -1335,12 +1842,15 @@ class _HomeScreenState extends State<HomeScreen> {
                       decoration: const InputDecoration(labelText: 'Color'),
                       items: const [
                         DropdownMenuItem(value: 'white', child: Text('White')),
-                        DropdownMenuItem(value: 'yellow', child: Text('Yellow')),
+                        DropdownMenuItem(
+                            value: 'yellow', child: Text('Yellow')),
                         DropdownMenuItem(value: 'cyan', child: Text('Cyan')),
                         DropdownMenuItem(value: 'red', child: Text('Red')),
                         DropdownMenuItem(value: 'black', child: Text('Black')),
                       ],
-                      onChanged: _isProcessing ? null : (v) => setState(() => _textColor = v ?? 'white'),
+                      onChanged: _isProcessing
+                          ? null
+                          : (v) => setState(() => _textColor = v ?? 'white'),
                     ),
                   ),
                 ],
@@ -1352,7 +1862,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     child: TextField(
                       controller: _textStartController,
                       keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(labelText: 'Start (sec)'),
+                      decoration:
+                          const InputDecoration(labelText: 'Start (sec)'),
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -1360,7 +1871,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     child: TextField(
                       controller: _textEndController,
                       keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(labelText: 'End (sec)'),
+                      decoration:
+                          const InputDecoration(labelText: 'End (sec)'),
                     ),
                   ),
                 ],
@@ -1371,7 +1883,10 @@ class _HomeScreenState extends State<HomeScreen> {
                 children: [
                   const Text('Font Size:', style: TextStyle(fontSize: 12)),
                   Text('${_textSize.round()} px',
-                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF06B6D4))),
+                      style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF06B6D4))),
                 ],
               ),
               Slider(
@@ -1379,7 +1894,9 @@ class _HomeScreenState extends State<HomeScreen> {
                 min: 20,
                 max: 120,
                 activeColor: const Color(0xFFA855F7),
-                onChanged: _isProcessing ? null : (v) => setState(() => _textSize = v),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _textSize = v),
               ),
               Row(
                 children: [
@@ -1389,12 +1906,18 @@ class _HomeScreenState extends State<HomeScreen> {
                           ? null
                           : () {
                               final newLayer = TimelineLayer(
-                                id: DateTime.now().millisecondsSinceEpoch.toString(),
+                                id: DateTime.now()
+                                    .microsecondsSinceEpoch
+                                    .toString(),
                                 type: 'text',
                                 name: _textController.text,
                                 content: _textController.text,
-                                startSec: double.tryParse(_textStartController.text) ?? 0,
-                                endSec: double.tryParse(_textEndController.text) ?? 10,
+                                startSec:
+                                    double.tryParse(_textStartController.text) ??
+                                        0,
+                                endSec:
+                                    double.tryParse(_textEndController.text) ??
+                                        10,
                                 position: _textPosition,
                                 size: _textSize.round(),
                                 color: _textColor,
@@ -1420,8 +1943,12 @@ class _HomeScreenState extends State<HomeScreen> {
                                   fontSize: _textSize.round(),
                                   fontColor: _textColor,
                                   position: _textPosition,
-                                  startSec: double.tryParse(_textStartController.text) ?? 0,
-                                  endSec: double.tryParse(_textEndController.text) ?? 10,
+                                  startSec: double.tryParse(
+                                          _textStartController.text) ??
+                                      0,
+                                  endSec: double.tryParse(
+                                          _textEndController.text) ??
+                                      10,
                                   onProgress: onProg,
                                 ),
                                 'Adding Text',
@@ -1442,36 +1969,45 @@ class _HomeScreenState extends State<HomeScreen> {
             children: [
               Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
                 const Text('Brightness:', style: TextStyle(fontSize: 12)),
-                Text(_brightness.toStringAsFixed(2), style: const TextStyle(fontSize: 12)),
+                Text(_brightness.toStringAsFixed(2),
+                    style: const TextStyle(fontSize: 12)),
               ]),
               Slider(
                 value: _brightness,
                 min: -0.5,
                 max: 0.5,
                 activeColor: const Color(0xFF06B6D4),
-                onChanged: _isProcessing ? null : (v) => setState(() => _brightness = v),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _brightness = v),
               ),
               Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
                 const Text('Contrast:', style: TextStyle(fontSize: 12)),
-                Text(_contrast.toStringAsFixed(2), style: const TextStyle(fontSize: 12)),
+                Text(_contrast.toStringAsFixed(2),
+                    style: const TextStyle(fontSize: 12)),
               ]),
               Slider(
                 value: _contrast,
                 min: 0.5,
                 max: 2.0,
                 activeColor: const Color(0xFF06B6D4),
-                onChanged: _isProcessing ? null : (v) => setState(() => _contrast = v),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _contrast = v),
               ),
               Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
                 const Text('Saturation:', style: TextStyle(fontSize: 12)),
-                Text(_saturation.toStringAsFixed(2), style: const TextStyle(fontSize: 12)),
+                Text(_saturation.toStringAsFixed(2),
+                    style: const TextStyle(fontSize: 12)),
               ]),
               Slider(
                 value: _saturation,
                 min: 0.0,
                 max: 2.5,
                 activeColor: const Color(0xFF06B6D4),
-                onChanged: _isProcessing ? null : (v) => setState(() => _saturation = v),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _saturation = v),
               ),
               Row(
                 children: [
@@ -1520,9 +2056,10 @@ class _HomeScreenState extends State<HomeScreen> {
         _buildToolCard(
           'Merge Videos (Lossless)',
           ElevatedButton.icon(
-            onPressed: (_isProcessing || _videoPaths.length < 2) ? null : () => _runMerge(),
+            onPressed:
+                (_isProcessing || _clips.length < 2) ? null : () => _runMerge(),
             icon: const Icon(Icons.merge_type_rounded),
-            label: Text('Merge All (${_videoPaths.length} Videos)'),
+            label: Text('Merge All (${_clips.length} Videos)'),
           ),
         ),
         _buildToolCard(
@@ -1531,9 +2068,17 @@ class _HomeScreenState extends State<HomeScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Row(children: [
-                Expanded(child: TextField(controller: _startController, decoration: const InputDecoration(labelText: 'Start (00:00:00)'))),
+                Expanded(
+                    child: TextField(
+                        controller: _startController,
+                        decoration: const InputDecoration(
+                            labelText: 'Start (00:00:00)'))),
                 const SizedBox(width: 8),
-                Expanded(child: TextField(controller: _endController, decoration: const InputDecoration(labelText: 'End (00:00:10)'))),
+                Expanded(
+                    child: TextField(
+                        controller: _endController,
+                        decoration: const InputDecoration(
+                            labelText: 'End (00:00:10)'))),
               ]),
               const SizedBox(height: 10),
               ElevatedButton.icon(
@@ -1541,7 +2086,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     ? null
                     : () => _runTool(
                           (path, onProg) => FFmpegService.trimVideo(
-                              path, _startController.text, _endController.text, onProgress: onProg),
+                              path, _startController.text, _endController.text,
+                              onProgress: onProg),
                           'Trimming',
                         ),
                 icon: const Icon(Icons.content_cut_rounded),
@@ -1556,17 +2102,26 @@ class _HomeScreenState extends State<HomeScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Row(children: [
-                Expanded(child: TextField(controller: _cutStartController, decoration: const InputDecoration(labelText: 'Remove From'))),
+                Expanded(
+                    child: TextField(
+                        controller: _cutStartController,
+                        decoration:
+                            const InputDecoration(labelText: 'Remove From'))),
                 const SizedBox(width: 8),
-                Expanded(child: TextField(controller: _cutEndController, decoration: const InputDecoration(labelText: 'Remove To'))),
+                Expanded(
+                    child: TextField(
+                        controller: _cutEndController,
+                        decoration:
+                            const InputDecoration(labelText: 'Remove To'))),
               ]),
               const SizedBox(height: 10),
               ElevatedButton.icon(
                 onPressed: (_isProcessing || !hasVideos)
                     ? null
                     : () => _runTool(
-                          (path, onProg) => FFmpegService.removeSection(
-                              path, _cutStartController.text, _cutEndController.text, onProgress: onProg),
+                          (path, onProg) => FFmpegService.removeSection(path,
+                              _cutStartController.text, _cutEndController.text,
+                              onProgress: onProg),
                           'Removing Section',
                         ),
                 icon: const Icon(Icons.auto_fix_high_rounded),
@@ -1582,7 +2137,8 @@ class _HomeScreenState extends State<HomeScreen> {
               child: TextField(
                 controller: _splitController,
                 keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'Seconds per part'),
+                decoration:
+                    const InputDecoration(labelText: 'Seconds per part'),
               ),
             ),
             const SizedBox(width: 8),
@@ -1591,7 +2147,8 @@ class _HomeScreenState extends State<HomeScreen> {
                   ? null
                   : () => _runTool(
                         (path, onProg) => FFmpegService.splitVideo(
-                            path, int.tryParse(_splitController.text) ?? 60, onProgress: onProg),
+                            path, int.tryParse(_splitController.text) ?? 60,
+                            onProgress: onProg),
                         'Splitting',
                       ),
               child: const Text('Split'),
@@ -1610,7 +2167,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   DropdownMenuItem(value: 1.5, child: Text('1.5x')),
                   DropdownMenuItem(value: 2.0, child: Text('2.0x (Fast)')),
                 ],
-                onChanged: _isProcessing ? null : (v) => setState(() => _selectedSpeed = v ?? 2.0),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _selectedSpeed = v ?? 2.0),
               ),
             ),
             const SizedBox(width: 8),
@@ -1618,7 +2177,9 @@ class _HomeScreenState extends State<HomeScreen> {
               onPressed: (_isProcessing || !hasVideos)
                   ? null
                   : () => _runTool(
-                        (path, onProg) => FFmpegService.changeSpeed(path, _selectedSpeed, onProgress: onProg),
+                        (path, onProg) => FFmpegService.changeSpeed(
+                            path, _selectedSpeed,
+                            onProgress: onProg),
                         'Changing Speed',
                       ),
               child: const Text('Apply'),
@@ -1636,7 +2197,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   DropdownMenuItem(value: 720, child: Text('720p (HD)')),
                   DropdownMenuItem(value: 480, child: Text('480p (SD)')),
                 ],
-                onChanged: _isProcessing ? null : (v) => setState(() => _selectedHeight = v ?? 720),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _selectedHeight = v ?? 720),
               ),
             ),
             const SizedBox(width: 8),
@@ -1644,7 +2207,9 @@ class _HomeScreenState extends State<HomeScreen> {
               onPressed: (_isProcessing || !hasVideos)
                   ? null
                   : () => _runTool(
-                        (path, onProg) => FFmpegService.resizeVideo(path, _selectedHeight, onProgress: onProg),
+                        (path, onProg) => FFmpegService.resizeVideo(
+                            path, _selectedHeight,
+                            onProgress: onProg),
                         'Resizing',
                       ),
               child: const Text('Resize'),
@@ -1658,13 +2223,19 @@ class _HomeScreenState extends State<HomeScreen> {
               child: DropdownButtonFormField<String>(
                 value: _selectedRotate,
                 items: const [
-                  DropdownMenuItem(value: '90_cw', child: Text('Rotate 90° Right')),
-                  DropdownMenuItem(value: '90_ccw', child: Text('Rotate 90° Left')),
+                  DropdownMenuItem(
+                      value: '90_cw', child: Text('Rotate 90° Right')),
+                  DropdownMenuItem(
+                      value: '90_ccw', child: Text('Rotate 90° Left')),
                   DropdownMenuItem(value: '180', child: Text('Rotate 180°')),
-                  DropdownMenuItem(value: 'hflip', child: Text('Mirror (Horizontal)')),
-                  DropdownMenuItem(value: 'vflip', child: Text('Flip (Vertical)')),
+                  DropdownMenuItem(
+                      value: 'hflip', child: Text('Mirror (Horizontal)')),
+                  DropdownMenuItem(
+                      value: 'vflip', child: Text('Flip (Vertical)')),
                 ],
-                onChanged: _isProcessing ? null : (v) => setState(() => _selectedRotate = v ?? '90_cw'),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _selectedRotate = v ?? '90_cw'),
               ),
             ),
             const SizedBox(width: 8),
@@ -1672,7 +2243,9 @@ class _HomeScreenState extends State<HomeScreen> {
               onPressed: (_isProcessing || !hasVideos)
                   ? null
                   : () => _runTool(
-                        (path, onProg) => FFmpegService.rotateFlipVideo(path, _selectedRotate, onProgress: onProg),
+                        (path, onProg) => FFmpegService.rotateFlipVideo(
+                            path, _selectedRotate,
+                            onProgress: onProg),
                         'Rotating',
                       ),
               child: const Text('Apply'),
@@ -1693,7 +2266,8 @@ class _HomeScreenState extends State<HomeScreen> {
             onPressed: (_isProcessing || !hasVideos)
                 ? null
                 : () => _runTool(
-                      (path, onProg) => FFmpegService.removeAudio(path, onProgress: onProg),
+                      (path, onProg) =>
+                          FFmpegService.removeAudio(path, onProgress: onProg),
                       'Removing Audio',
                     ),
             icon: const Icon(Icons.volume_off_rounded),
@@ -1707,10 +2281,14 @@ class _HomeScreenState extends State<HomeScreen> {
               child: DropdownButtonFormField<String>(
                 value: _selectedAudioFormat,
                 items: const [
-                  DropdownMenuItem(value: 'mp3', child: Text('MP3 (High Quality)')),
+                  DropdownMenuItem(
+                      value: 'mp3', child: Text('MP3 (High Quality)')),
                   DropdownMenuItem(value: 'wav', child: Text('WAV (Lossless)')),
                 ],
-                onChanged: _isProcessing ? null : (v) => setState(() => _selectedAudioFormat = v ?? 'mp3'),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) =>
+                        setState(() => _selectedAudioFormat = v ?? 'mp3'),
               ),
             ),
             const SizedBox(width: 8),
@@ -1734,21 +2312,27 @@ class _HomeScreenState extends State<HomeScreen> {
               OutlinedButton.icon(
                 onPressed: _isProcessing
                     ? null
-                    : () => _pickSingleFile(FileType.audio, null, (p) => _replaceAudioPath = p),
+                    : () => _pickSingleFile(
+                        FileType.audio, null, (p) => _replaceAudioPath = p),
                 icon: const Icon(Icons.music_note_rounded),
                 label: Text(
-                  _replaceAudioPath == null ? 'Select Audio File' : p.basename(_replaceAudioPath!),
+                  _replaceAudioPath == null
+                      ? 'Select Audio File'
+                      : p.basename(_replaceAudioPath!),
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
               const SizedBox(height: 8),
               ElevatedButton(
-                onPressed: (_isProcessing || !hasVideos || _replaceAudioPath == null)
-                    ? null
-                    : () => _runTool(
-                          (path, onProg) => FFmpegService.replaceAudio(path, _replaceAudioPath!, onProgress: onProg),
-                          'Replacing Audio',
-                        ),
+                onPressed:
+                    (_isProcessing || !hasVideos || _replaceAudioPath == null)
+                        ? null
+                        : () => _runTool(
+                              (path, onProg) => FFmpegService.replaceAudio(
+                                  path, _replaceAudioPath!,
+                                  onProgress: onProg),
+                              'Replacing Audio',
+                            ),
                 child: const Text('Replace Audio'),
               ),
             ],
@@ -1766,7 +2350,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   DropdownMenuItem(value: 2.0, child: Text('200% Boost')),
                   DropdownMenuItem(value: 3.0, child: Text('300% Max Boost')),
                 ],
-                onChanged: _isProcessing ? null : (v) => setState(() => _selectedVolume = v ?? 2.0),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _selectedVolume = v ?? 2.0),
               ),
             ),
             const SizedBox(width: 8),
@@ -1774,7 +2360,9 @@ class _HomeScreenState extends State<HomeScreen> {
               onPressed: (_isProcessing || !hasVideos)
                   ? null
                   : () => _runTool(
-                        (path, onProg) => FFmpegService.adjustVolume(path, _selectedVolume, onProgress: onProg),
+                        (path, onProg) => FFmpegService.adjustVolume(
+                            path, _selectedVolume,
+                            onProgress: onProg),
                         'Adjusting Volume',
                       ),
               child: const Text('Apply'),
@@ -1795,10 +2383,14 @@ class _HomeScreenState extends State<HomeScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                const Text('Compression Level (CRF):', style: TextStyle(fontSize: 12)),
+                const Text('Compression Level (CRF):',
+                    style: TextStyle(fontSize: 12)),
                 Text(
                   '$_compressCrf (${_compressCrf <= 23 ? "High Quality" : _compressCrf <= 28 ? "Balanced" : "Small Size"})',
-                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF06B6D4)),
+                  style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFF06B6D4)),
                 ),
               ]),
               Slider(
@@ -1807,13 +2399,16 @@ class _HomeScreenState extends State<HomeScreen> {
                 max: 35,
                 divisions: 17,
                 activeColor: const Color(0xFF06B6D4),
-                onChanged: _isProcessing ? null : (v) => setState(() => _compressCrf = v.round()),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _compressCrf = v.round()),
               ),
               ElevatedButton.icon(
                 onPressed: (_isProcessing || !hasVideos)
                     ? null
                     : () => _runTool(
-                          (path, onProg) => FFmpegService.compressVideo(path, crf: _compressCrf, onProgress: onProg),
+                          (path, onProg) => FFmpegService.compressVideo(path,
+                              crf: _compressCrf, onProgress: onProg),
                           'Compressing',
                         ),
                 icon: const Icon(Icons.compress_rounded),
@@ -1835,7 +2430,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   DropdownMenuItem(value: 'avi', child: Text('AVI')),
                   DropdownMenuItem(value: 'webm', child: Text('WEBM')),
                 ],
-                onChanged: _isProcessing ? null : (v) => setState(() => _targetFormat = v ?? 'mp4'),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _targetFormat = v ?? 'mp4'),
               ),
             ),
             const SizedBox(width: 8),
@@ -1843,7 +2440,9 @@ class _HomeScreenState extends State<HomeScreen> {
               onPressed: (_isProcessing || !hasVideos)
                   ? null
                   : () => _runTool(
-                        (path, onProg) => FFmpegService.convertFormat(path, _targetFormat, onProgress: onProg),
+                        (path, onProg) => FFmpegService.convertFormat(
+                            path, _targetFormat,
+                            onProgress: onProg),
                         'Converting',
                       ),
               child: const Text('Convert'),
@@ -1856,7 +2455,8 @@ class _HomeScreenState extends State<HomeScreen> {
             onPressed: (_isProcessing || !hasVideos)
                 ? null
                 : () => _runTool(
-                      (path, onProg) => FFmpegService.videoToGif(path, onProgress: onProg),
+                      (path, onProg) =>
+                          FFmpegService.videoToGif(path, onProgress: onProg),
                       'Creating GIF',
                     ),
             icon: const Icon(Icons.gif_box_rounded),
@@ -1882,7 +2482,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     label: const Center(child: Text('Image Logo')),
                     selected: !_isTextWatermark,
                     selectedColor: const Color(0xFF06B6D4),
-                    onSelected: (_) => setState(() => _isTextWatermark = false),
+                    onSelected: (_) =>
+                        setState(() => _isTextWatermark = false),
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -1900,29 +2501,43 @@ class _HomeScreenState extends State<HomeScreen> {
                 OutlinedButton.icon(
                   onPressed: _isProcessing
                       ? null
-                      : () => _pickSingleFile(FileType.image, null, (p) => _watermarkPath = p),
+                      : () => _pickSingleFile(
+                          FileType.image, null, (p) => _watermarkPath = p),
                   icon: const Icon(Icons.image_rounded),
                   label: Text(
-                    _watermarkPath == null ? 'Select Logo (PNG/JPG)' : p.basename(_watermarkPath!),
+                    _watermarkPath == null
+                        ? 'Select Logo (PNG/JPG)'
+                        : p.basename(_watermarkPath!),
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
                 const SizedBox(height: 8),
-                Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                  const Text('Logo Size (Width):', style: TextStyle(fontSize: 12)),
-                  Text('${_logoWidth.round()} px',
-                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF06B6D4))),
-                ]),
+                Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('Logo Size (Width):',
+                          style: TextStyle(fontSize: 12)),
+                      Text('${_logoWidth.round()} px',
+                          style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFF06B6D4))),
+                    ]),
                 Slider(
                   value: _logoWidth,
                   min: 40,
                   max: 500,
                   divisions: 46,
                   activeColor: const Color(0xFFA855F7),
-                  onChanged: _isProcessing ? null : (v) => setState(() => _logoWidth = v),
+                  onChanged: _isProcessing
+                      ? null
+                      : (v) => setState(() => _logoWidth = v),
                 ),
               ] else ...[
-                TextField(controller: _wmTextController, decoration: const InputDecoration(labelText: 'Watermark Text')),
+                TextField(
+                    controller: _wmTextController,
+                    decoration:
+                        const InputDecoration(labelText: 'Watermark Text')),
                 const SizedBox(height: 8),
                 _buildFontSelector(),
                 const SizedBox(height: 8),
@@ -1935,30 +2550,42 @@ class _HomeScreenState extends State<HomeScreen> {
                     DropdownMenuItem(value: 'cyan', child: Text('Cyan')),
                     DropdownMenuItem(value: 'black', child: Text('Black')),
                   ],
-                  onChanged: _isProcessing ? null : (v) => setState(() => _wmTextColor = v ?? 'white'),
+                  onChanged: _isProcessing
+                      ? null
+                      : (v) => setState(() => _wmTextColor = v ?? 'white'),
                 ),
                 const SizedBox(height: 6),
-                Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                  const Text('Font Size:', style: TextStyle(fontSize: 12)),
-                  Text('${_wmTextSize.round()} px', style: const TextStyle(fontSize: 12)),
-                ]),
+                Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('Font Size:', style: TextStyle(fontSize: 12)),
+                      Text('${_wmTextSize.round()} px',
+                          style: const TextStyle(fontSize: 12)),
+                    ]),
                 Slider(
                   value: _wmTextSize,
                   min: 18,
                   max: 100,
                   activeColor: const Color(0xFFA855F7),
-                  onChanged: _isProcessing ? null : (v) => setState(() => _wmTextSize = v),
+                  onChanged: _isProcessing
+                      ? null
+                      : (v) => setState(() => _wmTextSize = v),
                 ),
-                Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                  const Text('Opacity:', style: TextStyle(fontSize: 12)),
-                  Text('${(_wmOpacity * 100).round()}%', style: const TextStyle(fontSize: 12)),
-                ]),
+                Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('Opacity:', style: TextStyle(fontSize: 12)),
+                      Text('${(_wmOpacity * 100).round()}%',
+                          style: const TextStyle(fontSize: 12)),
+                    ]),
                 Slider(
                   value: _wmOpacity,
                   min: 0.1,
                   max: 1.0,
                   activeColor: const Color(0xFF06B6D4),
-                  onChanged: _isProcessing ? null : (v) => setState(() => _wmOpacity = v),
+                  onChanged: _isProcessing
+                      ? null
+                      : (v) => setState(() => _wmOpacity = v),
                 ),
               ],
               Row(children: [
@@ -1966,18 +2593,27 @@ class _HomeScreenState extends State<HomeScreen> {
                   child: DropdownButtonFormField<String>(
                     value: _watermarkPosition,
                     items: const [
-                      DropdownMenuItem(value: 'top_left', child: Text('Top Left')),
-                      DropdownMenuItem(value: 'top_right', child: Text('Top Right')),
-                      DropdownMenuItem(value: 'bottom_left', child: Text('Bottom Left')),
-                      DropdownMenuItem(value: 'bottom_right', child: Text('Bottom Right')),
+                      DropdownMenuItem(
+                          value: 'top_left', child: Text('Top Left')),
+                      DropdownMenuItem(
+                          value: 'top_right', child: Text('Top Right')),
+                      DropdownMenuItem(
+                          value: 'bottom_left', child: Text('Bottom Left')),
+                      DropdownMenuItem(
+                          value: 'bottom_right', child: Text('Bottom Right')),
                       DropdownMenuItem(value: 'center', child: Text('Center')),
                     ],
-                    onChanged: _isProcessing ? null : (v) => setState(() => _watermarkPosition = v ?? 'bottom_right'),
+                    onChanged: _isProcessing
+                        ? null
+                        : (v) => setState(
+                            () => _watermarkPosition = v ?? 'bottom_right'),
                   ),
                 ),
                 const SizedBox(width: 8),
                 ElevatedButton(
-                  onPressed: (_isProcessing || !hasVideos || (!_isTextWatermark && _watermarkPath == null))
+                  onPressed: (_isProcessing ||
+                          !hasVideos ||
+                          (!_isTextWatermark && _watermarkPath == null))
                       ? null
                       : () => _isTextWatermark
                           ? _runTool(
@@ -2018,7 +2654,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 onPressed: (_isProcessing || !hasVideos)
                     ? null
                     : () => _runTool(
-                          (path, onProg) => FFmpegService.extractSubtitles(path, onProgress: onProg),
+                          (path, onProg) => FFmpegService.extractSubtitles(path,
+                              onProgress: onProg),
                           'Extracting SRT',
                         ),
                 icon: const Icon(Icons.subtitles_rounded),
@@ -2028,10 +2665,13 @@ class _HomeScreenState extends State<HomeScreen> {
               OutlinedButton.icon(
                 onPressed: _isProcessing
                     ? null
-                    : () => _pickSingleFile(FileType.custom, ['srt'], (p) => _srtPath = p),
+                    : () => _pickSingleFile(
+                        FileType.custom, ['srt'], (p) => _srtPath = p),
                 icon: const Icon(Icons.upload_file_rounded),
                 label: Text(
-                  _srtPath == null ? 'Select .SRT File to Burn' : p.basename(_srtPath!),
+                  _srtPath == null
+                      ? 'Select .SRT File to Burn'
+                      : p.basename(_srtPath!),
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
@@ -2040,7 +2680,9 @@ class _HomeScreenState extends State<HomeScreen> {
                 onPressed: (_isProcessing || !hasVideos || _srtPath == null)
                     ? null
                     : () => _runTool(
-                          (path, onProg) => FFmpegService.burnSubtitles(path, _srtPath!, onProgress: onProg),
+                          (path, onProg) => FFmpegService.burnSubtitles(
+                              path, _srtPath!,
+                              onProgress: onProg),
                           'Burning Subtitles',
                         ),
                 child: const Text('Burn Subtitles onto Video'),
@@ -2051,13 +2693,19 @@ class _HomeScreenState extends State<HomeScreen> {
         _buildToolCard(
           'Extract Thumbnail / Frame (JPG)',
           Row(children: [
-            Expanded(child: TextField(controller: _frameTimeController, decoration: const InputDecoration(labelText: 'Time (00:00:05)'))),
+            Expanded(
+                child: TextField(
+                    controller: _frameTimeController,
+                    decoration:
+                        const InputDecoration(labelText: 'Time (00:00:05)'))),
             const SizedBox(width: 8),
             ElevatedButton(
               onPressed: (_isProcessing || !hasVideos)
                   ? null
                   : () => _runTool(
-                        (path, onProg) => FFmpegService.extractFrame(path, _frameTimeController.text, onProgress: onProg),
+                        (path, onProg) => FFmpegService.extractFrame(
+                            path, _frameTimeController.text,
+                            onProgress: onProg),
                         'Extracting Frame',
                       ),
               child: const Text('Save JPG'),
