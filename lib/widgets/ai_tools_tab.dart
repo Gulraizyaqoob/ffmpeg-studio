@@ -28,6 +28,10 @@ class AiToolsTab extends StatefulWidget {
 }
 
 class _AiToolsTabState extends State<AiToolsTab> {
+  // AI Voice Noise Removal
+  double _noiseStrength = 0.85;
+  bool _cutLowRumble = true;
+
   // Auto Silence Remover
   double _silenceThresholdDb = -30.0;
   double _minSilenceSec = 0.5;
@@ -74,12 +78,33 @@ class _AiToolsTabState extends State<AiToolsTab> {
         children: [
           Text(title,
               style: const TextStyle(
-                  fontSize: 12.5, fontWeight: FontWeight.bold, color: Color(0xFF22D3EE))),
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF22D3EE))),
           const SizedBox(height: 10),
           child,
         ],
       ),
     );
+  }
+
+  Future<void> _handleNoiseRemoval() async {
+    if (widget.activeVideoPath == null) return;
+    widget.onStatusUpdate(true, 'Cleaning background voice noise...', 0.05);
+    try {
+      final out = await AiToolsService.removeVoiceNoise(
+        widget.activeVideoPath!,
+        strength: _noiseStrength,
+        cutLowRumble: _cutLowRumble,
+        onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
+      );
+      widget.onOutputReady(out);
+      widget.onVideoReady(out);
+      widget.onStatusUpdate(
+          false, 'Clean voice saved & loaded: ${p.basename(out)}', 1.0);
+    } catch (e) {
+      widget.onStatusUpdate(false, 'Error: $e', 0.0);
+    }
   }
 
   Future<void> _handleRemoveSilence() async {
@@ -94,7 +119,8 @@ class _AiToolsTabState extends State<AiToolsTab> {
       );
       widget.onOutputReady(out);
       widget.onVideoReady(out);
-      widget.onStatusUpdate(false, 'Silence removed & loaded: ${p.basename(out)}', 1.0);
+      widget.onStatusUpdate(
+          false, 'Silence removed & loaded: ${p.basename(out)}', 1.0);
     } catch (e) {
       widget.onStatusUpdate(false, 'Error: $e', 0.0);
     }
@@ -110,8 +136,9 @@ class _AiToolsTabState extends State<AiToolsTab> {
         onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
       );
       widget.onOutputReady(path);
-      if (!_audioOnly) widget.onVideoReady(path);
-      widget.onStatusUpdate(false, 'Downloaded & loaded: ${p.basename(path)}', 1.0);
+      widget.onVideoReady(path);
+      widget.onStatusUpdate(
+          false, 'Downloaded & loaded: ${p.basename(path)}', 1.0);
     } catch (e) {
       widget.onStatusUpdate(false, 'Error: $e', 0.0);
     }
@@ -119,7 +146,8 @@ class _AiToolsTabState extends State<AiToolsTab> {
 
   Future<void> _handleWhisper() async {
     if (widget.activeVideoPath == null) return;
-    widget.onStatusUpdate(true, 'Running offline whisper.cpp ($_whisperModel)...', 0.05);
+    widget.onStatusUpdate(
+        true, 'Running offline whisper.cpp ($_whisperModel)...', 0.05);
     try {
       final out = await AiToolsService.generateAutoCaptions(
         widget.activeVideoPath!,
@@ -129,7 +157,8 @@ class _AiToolsTabState extends State<AiToolsTab> {
         onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
       );
       widget.onOutputReady(out);
-      widget.onStatusUpdate(false, 'Whisper done! Saved: ${p.basename(out)}', 1.0);
+      widget.onStatusUpdate(
+          false, 'Whisper done! Saved: ${p.basename(out)}', 1.0);
     } catch (e) {
       widget.onStatusUpdate(false, 'Error: $e', 0.0);
     }
@@ -137,7 +166,8 @@ class _AiToolsTabState extends State<AiToolsTab> {
 
   Future<void> _handleMotionGraphic() async {
     if (widget.activeVideoPath == null) return;
-    widget.onStatusUpdate(true, 'Rendering motion graphic ($_motionTemplate)...', 0.2);
+    widget.onStatusUpdate(
+        true, 'Rendering motion graphic ($_motionTemplate)...', 0.2);
     try {
       final out = await AiToolsService.applyMotionGraphic(
         widget.activeVideoPath!,
@@ -146,17 +176,21 @@ class _AiToolsTabState extends State<AiToolsTab> {
         fontPath: widget.activeFontPath,
         startSec: double.tryParse(_motionStartCtrl.text) ?? 1.0,
         endSec: double.tryParse(_motionEndCtrl.text) ?? 6.0,
-        onProgress: (prog) => widget.onStatusUpdate(true, 'Rendering motion graphic...', prog),
+        onProgress: (prog) =>
+            widget.onStatusUpdate(true, 'Rendering motion graphic...', prog),
       );
       widget.onOutputReady(out);
-      widget.onStatusUpdate(false, 'Motion graphic saved: ${p.basename(out)}', 1.0);
+      widget.onStatusUpdate(
+          false, 'Motion graphic saved: ${p.basename(out)}', 1.0);
     } catch (e) {
       widget.onStatusUpdate(false, 'Error: $e', 0.0);
     }
   }
 
   Future<void> _handleRemotionCli() async {
-    if (_remotionProjectDir == null || _remotionCompCtrl.text.trim().isEmpty) return;
+    if (_remotionProjectDir == null || _remotionCompCtrl.text.trim().isEmpty) {
+      return;
+    }
     widget.onStatusUpdate(true, 'Rendering Remotion composition...', 0.1);
     try {
       final out = await AiToolsService.renderRemotionProject(
@@ -166,7 +200,8 @@ class _AiToolsTabState extends State<AiToolsTab> {
       );
       widget.onOutputReady(out);
       widget.onVideoReady(out);
-      widget.onStatusUpdate(false, 'Remotion render added to timeline: ${p.basename(out)}', 1.0);
+      widget.onStatusUpdate(
+          false, 'Remotion render added to timeline: ${p.basename(out)}', 1.0);
     } catch (e) {
       widget.onStatusUpdate(false, 'Error: $e', 0.0);
     }
@@ -180,6 +215,55 @@ class _AiToolsTabState extends State<AiToolsTab> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        // 0. AI Voice Noise Removal (Offline Neural RNNoise)
+        _card(
+          'AI Voice Noise Removal (Offline Neural)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Noise Reduction Strength:',
+                      style: TextStyle(fontSize: 12)),
+                  Text('${(_noiseStrength * 100).round()}%',
+                      style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF06B6D4))),
+                ],
+              ),
+              Slider(
+                value: _noiseStrength,
+                min: 0.2,
+                max: 1.0,
+                divisions: 16,
+                activeColor: const Color(0xFF06B6D4),
+                onChanged:
+                    busy ? null : (v) => setState(() => _noiseStrength = v),
+              ),
+              SwitchListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Cut Low Fan / AC Hum (80Hz Filter)',
+                    style: TextStyle(fontSize: 12)),
+                value: _cutLowRumble,
+                activeColor: const Color(0xFFA855F7),
+                onChanged:
+                    busy ? null : (v) => setState(() => _cutLowRumble = v),
+              ),
+              ElevatedButton.icon(
+                onPressed:
+                    (busy || !widget.hasVideos) ? null : _handleNoiseRemoval,
+                icon: const Icon(Icons.graphic_eq_rounded, size: 16),
+                label: Text(AiToolsService.isRnnoiseReady
+                    ? 'Remove Background Noise (AI Ready)'
+                    : 'Remove Background Noise'),
+              ),
+            ],
+          ),
+        ),
+
         // 1. Auto Silence Remover (Jump-Cut Pauses)
         _card(
           'Auto Silence Remover (Jump-Cut Pauses)',
@@ -189,10 +273,13 @@ class _AiToolsTabState extends State<AiToolsTab> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  const Text('Silence Threshold:', style: TextStyle(fontSize: 12)),
+                  const Text('Silence Threshold:',
+                      style: TextStyle(fontSize: 12)),
                   Text('${_silenceThresholdDb.round()} dB',
                       style: const TextStyle(
-                          fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF06B6D4))),
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF06B6D4))),
                 ],
               ),
               Slider(
@@ -201,15 +288,20 @@ class _AiToolsTabState extends State<AiToolsTab> {
                 max: -15.0,
                 divisions: 35,
                 activeColor: const Color(0xFF06B6D4),
-                onChanged: busy ? null : (v) => setState(() => _silenceThresholdDb = v),
+                onChanged: busy
+                    ? null
+                    : (v) => setState(() => _silenceThresholdDb = v),
               ),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  const Text('Min Pause Length:', style: TextStyle(fontSize: 12)),
+                  const Text('Min Pause Length:',
+                      style: TextStyle(fontSize: 12)),
                   Text('${_minSilenceSec.toStringAsFixed(1)} sec',
                       style: const TextStyle(
-                          fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFFA855F7))),
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFFA855F7))),
                 ],
               ),
               Slider(
@@ -218,10 +310,12 @@ class _AiToolsTabState extends State<AiToolsTab> {
                 max: 2.0,
                 divisions: 18,
                 activeColor: const Color(0xFFA855F7),
-                onChanged: busy ? null : (v) => setState(() => _minSilenceSec = v),
+                onChanged:
+                    busy ? null : (v) => setState(() => _minSilenceSec = v),
               ),
               ElevatedButton.icon(
-                onPressed: (busy || !widget.hasVideos) ? null : _handleRemoveSilence,
+                onPressed:
+                    (busy || !widget.hasVideos) ? null : _handleRemoveSilence,
                 icon: const Icon(Icons.content_cut_rounded, size: 16),
                 label: const Text('Auto-Cut Silent Pauses'),
               ),
@@ -246,7 +340,8 @@ class _AiToolsTabState extends State<AiToolsTab> {
               SwitchListTile(
                 dense: true,
                 contentPadding: EdgeInsets.zero,
-                title: const Text('Audio Only (MP3)', style: TextStyle(fontSize: 12)),
+                title: const Text('Audio Only (MP3)',
+                    style: TextStyle(fontSize: 12)),
                 value: _audioOnly,
                 activeColor: const Color(0xFF06B6D4),
                 onChanged: busy ? null : (v) => setState(() => _audioOnly = v),
@@ -290,13 +385,18 @@ class _AiToolsTabState extends State<AiToolsTab> {
               const SizedBox(height: 8),
               DropdownButtonFormField<String>(
                 value: _whisperModel,
-                decoration: const InputDecoration(labelText: 'Offline AI Model'),
+                decoration:
+                    const InputDecoration(labelText: 'Offline AI Model'),
                 items: const [
                   DropdownMenuItem(
-                      value: 'small', child: Text('Small (~488 MB - Best for Urdu/Hindi)')),
-                  DropdownMenuItem(value: 'base', child: Text('Base (~148 MB - Fastest)')),
+                      value: 'small',
+                      child: Text('Small (~488 MB - Best for Urdu/Hindi)')),
+                  DropdownMenuItem(
+                      value: 'base', child: Text('Base (~148 MB - Fastest)')),
                 ],
-                onChanged: busy ? null : (v) => setState(() => _whisperModel = v ?? 'small'),
+                onChanged: busy
+                    ? null
+                    : (v) => setState(() => _whisperModel = v ?? 'small'),
               ),
               const SizedBox(height: 4),
               SwitchListTile(
@@ -306,7 +406,8 @@ class _AiToolsTabState extends State<AiToolsTab> {
                     style: TextStyle(fontSize: 12)),
                 value: _burnCaptions,
                 activeColor: const Color(0xFFA855F7),
-                onChanged: busy ? null : (v) => setState(() => _burnCaptions = v),
+                onChanged:
+                    busy ? null : (v) => setState(() => _burnCaptions = v),
               ),
               ElevatedButton.icon(
                 onPressed: (busy || !widget.hasVideos) ? null : _handleWhisper,
@@ -327,14 +428,24 @@ class _AiToolsTabState extends State<AiToolsTab> {
             children: [
               DropdownButtonFormField<String>(
                 value: _motionTemplate,
-                decoration: const InputDecoration(labelText: 'Built-in Motion Template'),
+                decoration:
+                    const InputDecoration(labelText: 'Built-in Motion Template'),
                 items: const [
-                  DropdownMenuItem(value: 'slide_title', child: Text('Animated Slide-In Title')),
-                  DropdownMenuItem(value: 'fade_title', child: Text('Smooth Fade Title')),
-                  DropdownMenuItem(value: 'lower_third', child: Text('News / Creator Lower Third')),
-                  DropdownMenuItem(value: 'progress_bar', child: Text('Reels Progress Bar')),
+                  DropdownMenuItem(
+                      value: 'slide_title',
+                      child: Text('Animated Slide-In Title')),
+                  DropdownMenuItem(
+                      value: 'fade_title', child: Text('Smooth Fade Title')),
+                  DropdownMenuItem(
+                      value: 'lower_third',
+                      child: Text('News / Creator Lower Third')),
+                  DropdownMenuItem(
+                      value: 'progress_bar', child: Text('Reels Progress Bar')),
                 ],
-                onChanged: busy ? null : (v) => setState(() => _motionTemplate = v ?? 'slide_title'),
+                onChanged: busy
+                    ? null
+                    : (v) =>
+                        setState(() => _motionTemplate = v ?? 'slide_title'),
               ),
               const SizedBox(height: 8),
               if (_motionTemplate != 'progress_bar') ...[
@@ -350,7 +461,8 @@ class _AiToolsTabState extends State<AiToolsTab> {
                     child: TextField(
                       controller: _motionStartCtrl,
                       keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(labelText: 'Start (sec)'),
+                      decoration:
+                          const InputDecoration(labelText: 'Start (sec)'),
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -365,7 +477,8 @@ class _AiToolsTabState extends State<AiToolsTab> {
               ),
               const SizedBox(height: 8),
               ElevatedButton.icon(
-                onPressed: (busy || !widget.hasVideos) ? null : _handleMotionGraphic,
+                onPressed:
+                    (busy || !widget.hasVideos) ? null : _handleMotionGraphic,
                 icon: const Icon(Icons.animation_rounded, size: 16),
                 label: const Text('Render Motion Graphic'),
               ),
@@ -377,9 +490,11 @@ class _AiToolsTabState extends State<AiToolsTab> {
                 onPressed: busy
                     ? null
                     : () async {
-                        final dir = await FilePicker.platform
-                            .getDirectoryPath(dialogTitle: 'Select Remotion Project Folder');
-                        if (dir != null) setState(() => _remotionProjectDir = dir);
+                        final dir = await FilePicker.platform.getDirectoryPath(
+                            dialogTitle: 'Select Remotion Project Folder');
+                        if (dir != null) {
+                          setState(() => _remotionProjectDir = dir);
+                        }
                       },
                 icon: const Icon(Icons.folder_rounded, size: 15),
                 label: Text(
@@ -395,12 +510,15 @@ class _AiToolsTabState extends State<AiToolsTab> {
                   Expanded(
                     child: TextField(
                       controller: _remotionCompCtrl,
-                      decoration: const InputDecoration(labelText: 'Composition ID'),
+                      decoration:
+                          const InputDecoration(labelText: 'Composition ID'),
                     ),
                   ),
                   const SizedBox(width: 8),
                   ElevatedButton(
-                    onPressed: (busy || _remotionProjectDir == null) ? null : _handleRemotionCli,
+                    onPressed: (busy || _remotionProjectDir == null)
+                        ? null
+                        : _handleRemotionCli,
                     child: const Text('Render'),
                   ),
                 ],
