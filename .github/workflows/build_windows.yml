@@ -1,4 +1,4 @@
-name: Build Windows FFmpeg Studio
+name: Build Windows FFmpeg Studio Installer
 
 on:
   push:
@@ -11,8 +11,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install unzip (Fix for Windows Runner)
-        run: choco install unzip -y
+      - name: Install unzip and Inno Setup
+        run: choco install unzip innosetup -y
 
       - uses: subosito/flutter-action@v2
         with:
@@ -24,10 +24,11 @@ jobs:
       - name: Build Windows Release
         run: flutter build windows --release
 
-      - name: Bundle FFmpeg, yt-dlp, and whisper.cpp
+      - name: Bundle FFmpeg, yt-dlp, whisper.cpp & Offline AI Model
         shell: pwsh
         run: |
           $releaseDir = "build/windows/x64/runner/Release"
+          New-Item -ItemType Directory -Force -Path "$releaseDir/models" | Out-Null
 
           # 1. Bundle FFmpeg
           Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile "ffmpeg.zip"
@@ -38,13 +39,19 @@ jobs:
           # 2. Bundle yt-dlp
           Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "$releaseDir/yt-dlp.exe"
 
-          # 3. Bundle whisper.cpp (x64 binaries + DLLs)
+          # 3. Bundle whisper.cpp + DLLs + Offline Base Model
           Invoke-WebRequest -Uri "https://github.com/ggml-org/whisper.cpp/releases/latest/download/whisper-bin-x64.zip" -OutFile "whisper.zip"
           Expand-Archive -Path "whisper.zip" -DestinationPath "whisper_temp" -Force
           Get-ChildItem -Path "whisper_temp" -Include "whisper-cli.exe", "*.dll" -Recurse | Copy-Item -Destination $releaseDir -Force
+          Invoke-WebRequest -Uri "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin" -OutFile "$releaseDir/models/ggml-base.bin"
 
-      - name: Upload Windows Artifact
+      - name: Compile Windows Setup Installer (.exe)
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer/setup.iss
+
+      - name: Upload Windows Setup Installer
         uses: actions/upload-artifact@v4
         with:
-          name: FFmpegStudio-Windows
-          path: build/windows/x64/runner/Release/
+          name: FFmpegStudio-Windows-Installer
+          path: installer_output/FFmpegStudio-Setup.exe
