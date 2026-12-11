@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:core';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:path/path.dart' as p;
@@ -228,7 +230,8 @@ class ProjectFileService {
         'saturation': saturation,
       },
     };
-    await File(filePath).writeAsString(const JsonEncoder.withIndent('  ').convert(data));
+    await File(filePath)
+        .writeAsString(const JsonEncoder.withIndent('  ').convert(data));
   }
 
   static Future> loadProject(String filePath) async {
