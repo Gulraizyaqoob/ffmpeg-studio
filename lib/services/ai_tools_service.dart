@@ -20,18 +20,175 @@ class AiToolsService {
     return 'whisper-cli';
   }
 
-  static String get whisperModelPath => p.join(_exeDir, 'models', 'ggml-base.bin');
+  static String get whisperModelPath {
+    final bundled = p.join(_exeDir, 'models', 'ggml-base.bin');
+    if (File(bundled).existsSync()) return bundled;
+    final localAppData = Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path;
+    return p.join(localAppData, 'FFmpegStudio', 'models', 'ggml-base.bin');
+  }
 
   static bool get isWhisperModelReady => File(whisperModelPath).existsSync();
 
-  /// 1. Download Video or Audio using yt-dlp
+  /// 1. Auto Silence Remover (Jump-Cut Silent Pauses Automatically)
+  static Future<String> removeSilenceFromVideo(
+    String inputPath, {
+    double thresholdDb = -30.0,
+    double minSilenceSec = 0.5,
+    double paddingSec = 0.12,
+    void Function(String status, double progress)? onProgress,
+  }) async {
+    onProgress?.call('Analyzing audio levels for silent pauses...', 0.1);
+
+    // Get total video duration
+    final probe = await Process.run(FFmpegService.ffmpegPath, ['-i', inputPath]);
+    final durMatch =
+        RegExp(r'Duration:\s(\d+):(\d+):(\d+\.\d+)').firstMatch(probe.stderr.toString());
+    double totalDur = 0;
+    if (durMatch != null) {
+      totalDur = (double.parse(durMatch.group(1)!) * 3600) +
+          (double.parse(durMatch.group(2)!) * 60) +
+          double.parse(durMatch.group(3)!);
+    }
+    if (totalDur <= 0) {
+      throw Exception('Could not read video duration.');
+    }
+
+    // Detect silent intervals via FFmpeg silencedetect
+    final detectRes = await Process.run(FFmpegService.ffmpegPath, [
+      '-i',
+      inputPath,
+      '-af',
+      'silencedetect=noise=${thresholdDb.toStringAsFixed(0)}dB:d=${minSilenceSec.toStringAsFixed(2)}',
+      '-f',
+      'null',
+      '-',
+    ]);
+
+    final stderrLines = detectRes.stderr.toString().split('\n');
+    final startReg = RegExp(r'silence_start:\s*([0-9.]+)');
+    final endReg = RegExp(r'silence_end:\s*([0-9.]+)');
+
+    final silences = <(double, double)>[];
+    double? pendingStart;
+    for (final line in stderrLines) {
+      final sm = startReg.firstMatch(line);
+      if (sm != null) {
+        pendingStart = double.tryParse(sm.group(1)!);
+      }
+      final em = endReg.firstMatch(line);
+      if (em != null && pendingStart != null) {
+        final sEnd = double.tryParse(em.group(1)!) ?? pendingStart;
+        silences.add((pendingStart, sEnd));
+        pendingStart = null;
+      }
+    }
+    if (pendingStart != null) {
+      silences.add((pendingStart, totalDur));
+    }
+
+    if (silences.isEmpty) {
+      throw Exception('No silent pauses found at ${thresholdDb.round()} dB.');
+    }
+
+    // Invert silent intervals into audible speech clips
+    final speechClips = <(double, double)>[];
+    double cursor = 0.0;
+    for (final (sStart, sEnd) in silences) {
+      final keepStart = (cursor - paddingSec).clamp(0.0, totalDur);
+      final keepEnd = (sStart + paddingSec).clamp(0.0, totalDur);
+      if (keepEnd - keepStart >= 0.15) {
+        speechClips.add((keepStart, keepEnd));
+      }
+      cursor = sEnd;
+    }
+    if (totalDur - cursor >= 0.15) {
+      final keepStart = (cursor - paddingSec).clamp(0.0, totalDur);
+      speechClips.add((keepStart, totalDur));
+    }
+
+    if (speechClips.isEmpty) {
+      throw Exception('Entire video was below ${thresholdDb.round()} dB. Lower the threshold (e.g. -40 dB).');
+    }
+
+    final outDir = FFmpegService.customOutputDir ?? p.dirname(inputPath);
+    final name = p.basenameWithoutExtension(inputPath);
+    final outputPath = p.join(outDir, '${name}_nosilence.mp4');
+
+    final tempDir = await Directory.systemTemp.createTemp('ffmpeg_nosilence_');
+    try {
+      final partFiles = <String>[];
+      for (int i = 0; i < speechClips.length; i++) {
+        final (cStart, cEnd) = speechClips[i];
+        final partPath = p.join(tempDir.path, 'part_${i.toString().padLeft(4, '0')}.mp4');
+        final pct = 0.2 + (0.65 * (i / speechClips.length));
+        onProgress?.call('Cutting pause ${i + 1}/${speechClips.length}...', pct);
+
+        final cutRes = await Process.run(FFmpegService.ffmpegPath, [
+          '-y',
+          '-ss',
+          cStart.toStringAsFixed(3),
+          '-to',
+          cEnd.toStringAsFixed(3),
+          '-i',
+          inputPath,
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-crf',
+          '20',
+          '-c:a',
+          'aac',
+          partPath,
+        ]);
+        if (cutRes.exitCode == 0 && File(partPath).existsSync()) {
+          partFiles.add(partPath);
+        }
+      }
+
+      if (partFiles.isEmpty) {
+        throw Exception('Failed to extract speech segments.');
+      }
+
+      onProgress?.call('Joining ${partFiles.length} clean clips...', 0.9);
+      final listFile = File(p.join(tempDir.path, 'concat.txt'));
+      final listContent =
+          partFiles.map((f) => "file '${f.replaceAll("'", "'\\''")}'").join('\n');
+      await listFile.writeAsString(listContent);
+
+      final mergeRes = await Process.run(FFmpegService.ffmpegPath, [
+        '-y',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        listFile.path,
+        '-c',
+        'copy',
+        outputPath,
+      ]);
+      if (mergeRes.exitCode != 0) {
+        throw Exception('Concat error:\n${mergeRes.stderr}');
+      }
+
+      onProgress?.call('Removed ${silences.length} silent pauses!', 1.0);
+      return outputPath;
+    } finally {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    }
+  }
+
+  /// 2. Download Video or Audio using yt-dlp
   static Future<String> downloadWithYtDlp(
     String url, {
     bool audioOnly = false,
     void Function(String status, double progress)? onProgress,
   }) async {
     final outDir = FFmpegService.customOutputDir ??
-        p.join(Platform.environment['USERPROFILE'] ?? _exeDir, 'Downloads');
+        p.join(Platform.environment['USERPROFILE'] ?? Directory.systemTemp.path, 'Downloads');
     final template = p.join(outDir, '%(title).60s_%(id)s.%(ext)s');
 
     final args = <String>[
@@ -94,7 +251,7 @@ class AiToolsService {
     return downloadedFile!;
   }
 
-  /// 2A. Download Whisper GGML Base Model (~148 MB) automatically on first use
+  /// 3A. Download Whisper GGML Base Model fallback if not bundled
   static Future<void> downloadWhisperModel({
     void Function(String status, double progress)? onProgress,
   }) async {
@@ -104,7 +261,7 @@ class AiToolsService {
     const url = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin';
     final client = HttpClient();
     try {
-      onProgress?.call('Connecting to download Whisper AI model (~148 MB)...', 0.02);
+      onProgress?.call('Downloading Whisper AI model (~148 MB)...', 0.02);
       final req = await client.getUrl(Uri.parse(url));
       final res = await req.close();
       if (res.statusCode != 200) {
@@ -130,7 +287,7 @@ class AiToolsService {
     }
   }
 
-  /// 2B. Auto-Generate SRT Captions using whisper.cpp (+ optional burn onto video)
+  /// 3B. Auto-Generate SRT Captions using whisper.cpp
   static Future<String> generateAutoCaptions(
     String videoPath, {
     String language = 'auto',
@@ -143,7 +300,7 @@ class AiToolsService {
 
     final outDir = FFmpegService.customOutputDir ?? p.dirname(videoPath);
     final baseName = p.basenameWithoutExtension(videoPath);
-    final tempWav = File(p.join(outDir, '${baseName}_whisper_16k.wav'));
+    final tempWav = File(p.join(Directory.systemTemp.path, '${baseName}_whisper_16k.wav'));
     final srtOutPrefix = p.join(outDir, '${baseName}_auto');
     final srtFilePath = '$srtOutPrefix.srt';
 
@@ -202,10 +359,10 @@ class AiToolsService {
     }
   }
 
-  /// 3A. Built-in Motion Graphics Templates (Remotion-Style, 100% Offline via FFmpeg)
+  /// 4A. Built-in Motion Graphics Templates (100% Offline via FFmpeg)
   static Future<String> applyMotionGraphic(
     String inputPath, {
-    required String template, // 'slide_title', 'fade_title', 'lower_third', 'progress_bar'
+    required String template,
     required String text,
     String fontPath = r'C:\Windows\Fonts\arialbd.ttf',
     String color = 'white',
@@ -243,7 +400,7 @@ class AiToolsService {
             "drawtext=fontfile='$safeFont':text='$safeText':fontcolor=white:fontsize=34:"
             "x=65:y=h-108:enable='between(t,$startSec,$endSec)'";
         break;
-      default: // progress_bar
+      default:
         final dur = (endSec - startSec).clamp(1.0, 9999.0);
         vf = "drawbox=x=0:y=ih-12:w='iw*min(1,t/$dur)':h=12:color=0x06B6D4@0.95:t=fill";
         break;
@@ -272,7 +429,7 @@ class AiToolsService {
     return outputPath;
   }
 
-  /// 3B. External Remotion CLI Renderer (Requires Node.js + a Remotion Project Folder)
+  /// 4B. External Remotion CLI Renderer
   static Future<String> renderRemotionProject(
     String projectDir,
     String compositionId, {
