@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:path/path.dart' as p;
+import '../models/editor_models.dart';
 import '../services/ffmpeg_service.dart';
 
 class TimelinePanel extends StatelessWidget {
-  final List<String> videoPaths;
+  final List<VideoClipItem> clips;
+  final String? selectedClipId;
+  final String selectedClipTarget; // 'video' or 'audio'
   final List<TimelineLayer> layers;
   final String? selectedLayerId;
   final String? previewPath;
@@ -20,17 +22,23 @@ class TimelinePanel extends StatelessWidget {
   final void Function(String type) onAddLayer;
   final VoidCallback onExportTimeline;
   final void Function(double val) onZoomChanged;
+  final VoidCallback onZoomIn;
+  final VoidCallback onZoomOut;
   final void Function(double sec) onSeek;
+  final void Function(VideoClipItem clip, String target) onSelectClip;
+  final void Function(VideoClipItem clip) onToggleClipLink;
+  final void Function(VideoClipItem clip) onDeleteClip;
+  final void Function(VideoClipItem clip) onDeleteClipAudio;
   final void Function(TimelineLayer layer) onSelectLayer;
   final void Function(int idx) onToggleVisibility;
   final void Function(int idx) onDeleteLayer;
   final VoidCallback onLayerChanged;
-  final void Function(String path) onSelectVideo;
-  final void Function(int idx) onRemoveVideo;
 
   const TimelinePanel({
     super.key,
-    required this.videoPaths,
+    required this.clips,
+    required this.selectedClipId,
+    required this.selectedClipTarget,
     required this.layers,
     required this.selectedLayerId,
     required this.previewPath,
@@ -46,13 +54,17 @@ class TimelinePanel extends StatelessWidget {
     required this.onAddLayer,
     required this.onExportTimeline,
     required this.onZoomChanged,
+    required this.onZoomIn,
+    required this.onZoomOut,
     required this.onSeek,
+    required this.onSelectClip,
+    required this.onToggleClipLink,
+    required this.onDeleteClip,
+    required this.onDeleteClipAudio,
     required this.onSelectLayer,
     required this.onToggleVisibility,
     required this.onDeleteLayer,
     required this.onLayerChanged,
-    required this.onSelectVideo,
-    required this.onRemoveVideo,
   });
 
   String _formatDuration(Duration d) {
@@ -65,12 +77,27 @@ class TimelinePanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     const double trackHeaderWidth = 175.0;
-    const double trackHeight = 46.0;
-    final hasVideos = videoPaths.isNotEmpty;
+    const double trackHeight = 44.0;
+    final hasVideos = clips.isNotEmpty;
     final currentSec = currentPos.inMilliseconds / 1000.0;
-    final timelineWidth = (totalSec * pixelsPerSecond).clamp(900.0, 20000.0);
+    final timelineWidth = (totalSec * pixelsPerSecond).clamp(900.0, 25000.0);
     final playheadX = (currentSec * pixelsPerSecond).clamp(0.0, timelineWidth);
-    final reversedLayers = layers.asMap().entries.toList().reversed.toList();
+
+    // Separate visual overlays (above V1) from audio layers (at the bottom below A1)
+    final visualEntries = layers
+        .asMap()
+        .entries
+        .where((e) => e.value.type != 'audio')
+        .toList()
+        .reversed
+        .toList();
+    final audioEntries = layers
+        .asMap()
+        .entries
+        .where((e) => e.value.type == 'audio')
+        .toList();
+
+    final zoomPct = ((pixelsPerSecond / 24.0) * 100).round();
 
     return Container(
       margin: const EdgeInsets.fromLTRB(14, 4, 14, 10),
@@ -83,19 +110,23 @@ class TimelinePanel extends StatelessWidget {
         children: [
           // Top Toolbar
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
             decoration: BoxDecoration(
               color: const Color(0xFF0F172A),
-              borderRadius: const BorderRadius.vertical(top: Radius.circular(14)),
-              border: Border(bottom: BorderSide(color: Colors.white.withAlpha(18))),
+              borderRadius:
+                  const BorderRadius.vertical(top: Radius.circular(14)),
+              border: Border(
+                  bottom: BorderSide(color: Colors.white.withAlpha(18))),
             ),
             child: Row(
               children: [
                 IconButton(
                   visualDensity: VisualDensity.compact,
-                  tooltip: 'Play / Pause',
+                  tooltip: 'Play / Pause (Space)',
                   icon: Icon(
-                    isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                    isPlaying
+                        ? Icons.pause_rounded
+                        : Icons.play_arrow_rounded,
                     color: const Color(0xFF06B6D4),
                     size: 20,
                   ),
@@ -103,10 +134,11 @@ class TimelinePanel extends StatelessWidget {
                 ),
                 const SizedBox(width: 6),
                 InkWell(
-                  onTap: (isProcessing || previewPath == null) ? null : onBladeSplit,
+                  onTap: (isProcessing || !hasVideos) ? null : onBladeSplit,
                   borderRadius: BorderRadius.circular(8),
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
                     decoration: BoxDecoration(
                       gradient: const LinearGradient(
                         colors: [Color(0xFF06B6D4), Color(0xFFA855F7)],
@@ -115,11 +147,14 @@ class TimelinePanel extends StatelessWidget {
                     ),
                     child: const Row(
                       children: [
-                        Icon(Icons.content_cut_rounded, size: 14, color: Colors.white),
-                        SizedBox(width: 6),
+                        Icon(Icons.content_cut_rounded,
+                            size: 14, color: Colors.white),
+                        SizedBox(width: 5),
                         Text('Blade / Split',
                             style: TextStyle(
-                                fontSize: 12, fontWeight: FontWeight.bold, color: Colors.white)),
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.white)),
                       ],
                     ),
                   ),
@@ -133,72 +168,103 @@ class TimelinePanel extends StatelessWidget {
                     PopupMenuItem(
                         value: 'text',
                         child: Row(children: [
-                          Icon(Icons.title_rounded, size: 16, color: Color(0xFFA855F7)),
+                          Icon(Icons.title_rounded,
+                              size: 16, color: Color(0xFFA855F7)),
                           SizedBox(width: 8),
-                          Text('Add Text Layer'),
+                          Text('Add Text Track (V2+)'),
                         ])),
                     PopupMenuItem(
                         value: 'image',
                         child: Row(children: [
-                          Icon(Icons.image_rounded, size: 16, color: Color(0xFF06B6D4)),
+                          Icon(Icons.image_rounded,
+                              size: 16, color: Color(0xFF06B6D4)),
                           SizedBox(width: 8),
-                          Text('Add Image / Logo Layer'),
+                          Text('Add Image / Logo Track (V2+)'),
                         ])),
                     PopupMenuItem(
                         value: 'audio',
                         child: Row(children: [
-                          Icon(Icons.audiotrack_rounded, size: 16, color: Colors.greenAccent),
+                          Icon(Icons.audiotrack_rounded,
+                              size: 16, color: Colors.greenAccent),
                           SizedBox(width: 8),
-                          Text('Add Audio Layer'),
+                          Text('Add Audio Track (Bottom A2+)'),
                         ])),
                   ],
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                     decoration: BoxDecoration(
                       color: const Color(0xFF151E32),
                       borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: const Color(0xFF06B6D4).withAlpha(110)),
+                      border: Border.all(
+                          color: const Color(0xFF06B6D4).withAlpha(110)),
                     ),
                     child: const Row(
                       children: [
-                        Icon(Icons.layers_rounded, size: 14, color: Color(0xFF06B6D4)),
+                        Icon(Icons.layers_rounded,
+                            size: 14, color: Color(0xFF06B6D4)),
                         SizedBox(width: 5),
-                        Text('+ Add Layer', style: TextStyle(fontSize: 12, color: Colors.white)),
+                        Text('+ Add Layer',
+                            style:
+                                TextStyle(fontSize: 11.5, color: Colors.white)),
                       ],
                     ),
                   ),
                 ),
                 const Spacer(),
-                const Text('Multi-Layer Timeline (Drag clips to move • Drag overlays on video)',
-                    style: TextStyle(fontSize: 11.5, color: Colors.white54)),
+                const Text(
+                    'V1 Video • A1 Linked Audio • Drag edges to resize',
+                    style: TextStyle(fontSize: 11, color: Colors.white54)),
                 const Spacer(),
-                const Icon(Icons.zoom_out_rounded, size: 16, color: Colors.white54),
+                // Working Zoom Out (-) Button
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Zoom Out Timeline (Ctrl -)',
+                  icon: const Icon(Icons.zoom_out_rounded,
+                      size: 18, color: Color(0xFF06B6D4)),
+                  onPressed: onZoomOut,
+                ),
                 SizedBox(
-                  width: 90,
+                  width: 95,
                   child: SliderTheme(
                     data: SliderTheme.of(context).copyWith(
                       trackHeight: 3,
-                      thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5),
+                      thumbShape:
+                          const RoundSliderThumbShape(enabledThumbRadius: 5),
                     ),
                     child: Slider(
-                      value: pixelsPerSecond,
-                      min: 10.0,
-                      max: 80.0,
+                      value: pixelsPerSecond.clamp(8.0, 120.0),
+                      min: 8.0,
+                      max: 120.0,
                       activeColor: const Color(0xFF06B6D4),
                       inactiveColor: Colors.white12,
                       onChanged: onZoomChanged,
                     ),
                   ),
                 ),
-                const Icon(Icons.zoom_in_rounded, size: 16, color: Colors.white54),
-                const SizedBox(width: 12),
+                // Working Zoom In (+) Button
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Zoom In Timeline (Ctrl +)',
+                  icon: const Icon(Icons.zoom_in_rounded,
+                      size: 18, color: Color(0xFF06B6D4)),
+                  onPressed: onZoomIn,
+                ),
+                Text('$zoomPct%',
+                    style: const TextStyle(
+                        fontSize: 10.5,
+                        fontFamily: 'Consolas',
+                        color: Colors.white70)),
+                const SizedBox(width: 10),
                 if (layers.isNotEmpty)
                   ElevatedButton.icon(
-                    onPressed: (isProcessing || !hasVideos) ? null : onExportTimeline,
+                    onPressed:
+                        (isProcessing || !hasVideos) ? null : onExportTimeline,
                     icon: const Icon(Icons.movie_creation_rounded, size: 14),
                     label: Text('Export (${layers.length + 1} Layers)'),
                     style: ElevatedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 7),
                     ),
                   ),
               ],
@@ -211,10 +277,12 @@ class TimelinePanel extends StatelessWidget {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  // LEFT TRACK HEADERS (Premiere Pro Order: V2+ -> V1 -> A1 -> A2+)
                   SizedBox(
                     width: trackHeaderWidth,
                     child: Column(
                       children: [
+                        // Timecode box
                         Container(
                           height: 28,
                           alignment: Alignment.centerLeft,
@@ -222,8 +290,10 @@ class TimelinePanel extends StatelessWidget {
                           decoration: BoxDecoration(
                             color: const Color(0xFF0B1120),
                             border: Border(
-                              right: BorderSide(color: Colors.white.withAlpha(18)),
-                              bottom: BorderSide(color: Colors.white.withAlpha(18)),
+                              right: BorderSide(
+                                  color: Colors.white.withAlpha(18)),
+                              bottom: BorderSide(
+                                  color: Colors.white.withAlpha(18)),
                             ),
                           ),
                           child: Text(
@@ -236,96 +306,32 @@ class TimelinePanel extends StatelessWidget {
                             ),
                           ),
                         ),
-                        ...reversedLayers.map((entry) {
-                          final idx = entry.key;
-                          final layer = entry.value;
+                        // 1. Visual Overlay Tracks (V2, V3...)
+                        ...visualEntries.asMap().entries.map((item) {
+                          final vNum = visualEntries.length - item.key + 1;
+                          final idx = item.value.key;
+                          final layer = item.value.value;
                           final isSelected = layer.id == selectedLayerId;
                           final color = layer.type == 'text'
                               ? const Color(0xFFA855F7)
-                              : layer.type == 'image'
-                                  ? const Color(0xFF06B6D4)
-                                  : Colors.greenAccent;
-                          return InkWell(
-                            onTap: () => onSelectLayer(layer),
-                            child: Container(
-                              height: trackHeight,
-                              padding: const EdgeInsets.symmetric(horizontal: 8),
-                              decoration: BoxDecoration(
-                                color: isSelected
-                                    ? color.withAlpha(35)
-                                    : const Color(0xFF0F172A),
-                                border: Border(
-                                  right: BorderSide(color: Colors.white.withAlpha(18)),
-                                  bottom: BorderSide(color: Colors.white.withAlpha(12)),
-                                ),
-                              ),
-                              child: Row(
-                                children: [
-                                  SizedBox(
-                                    width: 24,
-                                    child: Center(
-                                      child: Text('L${idx + 2}',
-                                          style: TextStyle(
-                                              fontSize: 11,
-                                              fontWeight: FontWeight.bold,
-                                              color: color)),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 4),
-                                  Expanded(
-                                    child: Column(
-                                      mainAxisAlignment: MainAxisAlignment.center,
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      children: [
-                                        Text(layer.type.toUpperCase(),
-                                            style: TextStyle(
-                                                fontSize: 10.5,
-                                                fontWeight: FontWeight.bold,
-                                                color: layer.isVisible
-                                                    ? Colors.white
-                                                    : Colors.white38)),
-                                        Text(layer.name,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(
-                                                fontSize: 9.5, color: Colors.white54)),
-                                      ],
-                                    ),
-                                  ),
-                                  InkWell(
-                                    onTap: () => onToggleVisibility(idx),
-                                    child: Padding(
-                                      padding: const EdgeInsets.all(4),
-                                      child: Icon(
-                                        layer.isVisible
-                                            ? Icons.visibility_rounded
-                                            : Icons.visibility_off_rounded,
-                                        size: 14,
-                                        color: layer.isVisible ? Colors.white70 : Colors.white24,
-                                      ),
-                                    ),
-                                  ),
-                                  InkWell(
-                                    onTap: () => onDeleteLayer(idx),
-                                    child: const Padding(
-                                      padding: EdgeInsets.all(4),
-                                      child: Icon(Icons.delete_outline_rounded,
-                                          size: 14, color: Colors.redAccent),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          );
+                              : const Color(0xFF06B6D4);
+                          return _buildOverlayHeader(
+                              'V$vNum', idx, layer, isSelected, color);
                         }),
+                        // 2. Main Video Track (V1)
                         Container(
                           height: trackHeight,
                           padding: const EdgeInsets.symmetric(horizontal: 8),
                           decoration: BoxDecoration(
-                            color: const Color(0xFF0F172A),
+                            color: selectedClipId != null &&
+                                    selectedClipTarget == 'video'
+                                ? const Color(0xFF06B6D4).withAlpha(35)
+                                : const Color(0xFF0F172A),
                             border: Border(
-                              right: BorderSide(color: Colors.white.withAlpha(18)),
-                              bottom: BorderSide(color: Colors.white.withAlpha(12)),
+                              right: BorderSide(
+                                  color: Colors.white.withAlpha(18)),
+                              bottom: BorderSide(
+                                  color: Colors.white.withAlpha(14)),
                             ),
                           ),
                           child: Row(
@@ -333,7 +339,7 @@ class TimelinePanel extends StatelessWidget {
                               const SizedBox(
                                 width: 24,
                                 child: Center(
-                                  child: Text('L1',
+                                  child: Text('V1',
                                       style: TextStyle(
                                           fontSize: 11,
                                           fontWeight: FontWeight.bold,
@@ -348,10 +354,12 @@ class TimelinePanel extends StatelessWidget {
                                   children: [
                                     const Text('VIDEO',
                                         style: TextStyle(
-                                            fontSize: 10.5, fontWeight: FontWeight.bold)),
-                                    Text('${videoPaths.length} clip(s)',
+                                            fontSize: 10.5,
+                                            fontWeight: FontWeight.bold)),
+                                    Text('${clips.length} clip(s)',
                                         style: const TextStyle(
-                                            fontSize: 9.5, color: Colors.white54)),
+                                            fontSize: 9.5,
+                                            color: Colors.white54)),
                                   ],
                                 ),
                               ),
@@ -360,10 +368,70 @@ class TimelinePanel extends StatelessWidget {
                             ],
                           ),
                         ),
+                        // 3. Linked Main Audio Track (A1)
+                        Container(
+                          height: trackHeight,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          decoration: BoxDecoration(
+                            color: selectedClipId != null &&
+                                    selectedClipTarget == 'audio'
+                                ? Colors.greenAccent.withAlpha(35)
+                                : const Color(0xFF0F172A),
+                            border: Border(
+                              right: BorderSide(
+                                  color: Colors.white.withAlpha(18)),
+                              bottom: BorderSide(
+                                  color: Colors.white.withAlpha(14)),
+                            ),
+                          ),
+                          child: const Row(
+                            children: [
+                              SizedBox(
+                                width: 24,
+                                child: Center(
+                                  child: Text('A1',
+                                      style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.bold,
+                                          color: Colors.greenAccent)),
+                                ),
+                              ),
+                              SizedBox(width: 4),
+                              Expanded(
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text('AUDIO (LINKED)',
+                                        style: TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: FontWeight.bold)),
+                                    Text('Video Audio',
+                                        style: TextStyle(
+                                            fontSize: 9.5,
+                                            color: Colors.white54)),
+                                  ],
+                                ),
+                              ),
+                              Icon(Icons.graphic_eq_rounded,
+                                  size: 15, color: Colors.greenAccent),
+                            ],
+                          ),
+                        ),
+                        // 4. Extra Audio Tracks at the VERY BOTTOM (A2, A3...)
+                        ...audioEntries.asMap().entries.map((item) {
+                          final aNum = item.key + 2;
+                          final idx = item.value.key;
+                          final layer = item.value.value;
+                          final isSelected = layer.id == selectedLayerId;
+                          return _buildOverlayHeader(
+                              'A$aNum', idx, layer, isSelected, Colors.greenAccent);
+                        }),
                       ],
                     ),
                   ),
 
+                  // RIGHT TIMELINE CANVAS
                   Expanded(
                     child: SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
@@ -374,18 +442,22 @@ class TimelinePanel extends StatelessWidget {
                             Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
+                                // Time Ruler
                                 GestureDetector(
                                   behavior: HitTestBehavior.opaque,
-                                  onTapDown: (d) => onSeek(d.localPosition.dx / pixelsPerSecond),
-                                  onHorizontalDragUpdate: (d) =>
-                                      onSeek(d.localPosition.dx / pixelsPerSecond),
+                                  onTapDown: (d) => onSeek(
+                                      d.localPosition.dx / pixelsPerSecond),
+                                  onHorizontalDragUpdate: (d) => onSeek(
+                                      d.localPosition.dx / pixelsPerSecond),
                                   child: Container(
                                     height: 28,
                                     width: timelineWidth,
                                     decoration: BoxDecoration(
                                       color: const Color(0xFF0B1120),
                                       border: Border(
-                                          bottom: BorderSide(color: Colors.white.withAlpha(18))),
+                                          bottom: BorderSide(
+                                              color:
+                                                  Colors.white.withAlpha(18))),
                                     ),
                                     child: CustomPaint(
                                       painter: _TimeRulerPainter(
@@ -395,209 +467,77 @@ class TimelinePanel extends StatelessWidget {
                                     ),
                                   ),
                                 ),
-                                ...reversedLayers.map((entry) {
-                                  final layer = entry.value;
-                                  final isSelected = layer.id == selectedLayerId;
-                                  final leftPx = layer.startSec * pixelsPerSecond;
-                                  final widthPx =
-                                      ((layer.endSec - layer.startSec).clamp(0.5, 9999.0)) *
-                                          pixelsPerSecond;
-                                  final baseColor = layer.type == 'text'
-                                      ? const Color(0xFFA855F7)
-                                      : layer.type == 'image'
-                                          ? const Color(0xFF06B6D4)
-                                          : Colors.greenAccent;
 
-                                  return Container(
-                                    height: trackHeight,
-                                    width: timelineWidth,
-                                    decoration: BoxDecoration(
-                                      color: const Color(0xFF0B1120).withAlpha(160),
-                                      border: Border(
-                                          bottom: BorderSide(color: Colors.white.withAlpha(12))),
-                                    ),
-                                    child: Stack(
-                                      children: [
-                                        Positioned.fill(
-                                          child: GestureDetector(
-                                            behavior: HitTestBehavior.translucent,
-                                            onTapDown: (d) =>
-                                                onSeek(d.localPosition.dx / pixelsPerSecond),
-                                          ),
-                                        ),
-                                        Positioned(
-                                          left: leftPx,
-                                          top: 5,
-                                          bottom: 5,
-                                          width: widthPx.clamp(55.0, timelineWidth),
-                                          child: MouseRegion(
-                                            cursor: SystemMouseCursors.grab,
-                                            child: GestureDetector(
-                                              onTap: () => onSelectLayer(layer),
-                                              onHorizontalDragUpdate: (details) {
-                                                final deltaSec =
-                                                    details.delta.dx / pixelsPerSecond;
-                                                final duration = layer.endSec - layer.startSec;
-                                                final newStart =
-                                                    (layer.startSec + deltaSec).clamp(0.0, 9999.0);
-                                                layer.startSec = newStart;
-                                                layer.endSec = newStart + duration;
-                                                onLayerChanged();
-                                              },
-                                              child: Container(
-                                                decoration: BoxDecoration(
-                                                  color: layer.isVisible
-                                                      ? baseColor.withAlpha(isSelected ? 120 : 65)
-                                                      : Colors.white10,
-                                                  borderRadius: BorderRadius.circular(6),
-                                                  border: Border.all(
-                                                    color: isSelected
-                                                        ? Colors.white
-                                                        : (layer.isVisible
-                                                            ? baseColor
-                                                            : Colors.white24),
-                                                    width: isSelected ? 2 : 1,
-                                                  ),
-                                                ),
-                                                child: Row(
-                                                  children: [
-                                                    const SizedBox(width: 6),
-                                                    Icon(Icons.drag_indicator_rounded,
-                                                        size: 13,
-                                                        color: Colors.white.withAlpha(160)),
-                                                    const SizedBox(width: 4),
-                                                    Expanded(
-                                                      child: Text(
-                                                        '${layer.name} (${layer.startSec.toStringAsFixed(1)}s-${layer.endSec.toStringAsFixed(1)}s)',
-                                                        maxLines: 1,
-                                                        overflow: TextOverflow.ellipsis,
-                                                        style: TextStyle(
-                                                          fontSize: 11,
-                                                          fontWeight: FontWeight.w600,
-                                                          color: layer.isVisible
-                                                              ? Colors.white
-                                                              : Colors.white38,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                    MouseRegion(
-                                                      cursor: SystemMouseCursors.resizeLeftRight,
-                                                      child: GestureDetector(
-                                                        behavior: HitTestBehavior.opaque,
-                                                        onHorizontalDragUpdate: (details) {
-                                                          final deltaSec =
-                                                              details.delta.dx / pixelsPerSecond;
-                                                          layer.endSec =
-                                                              (layer.endSec + deltaSec).clamp(
-                                                                  layer.startSec + 0.5, 9999.0);
-                                                          onLayerChanged();
-                                                        },
-                                                        child: Container(
-                                                          width: 10,
-                                                          height: double.infinity,
-                                                          decoration: BoxDecoration(
-                                                            color: Colors.white.withAlpha(140),
-                                                            borderRadius:
-                                                                const BorderRadius.horizontal(
-                                                                    right: Radius.circular(5)),
-                                                          ),
-                                                        ),
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  );
-                                }),
+                                // 1. Visual Overlay Lanes (V2+)
+                                ...visualEntries.map((entry) =>
+                                    _buildOverlayLane(
+                                        entry.value, timelineWidth, trackHeight)),
+
+                                // 2. Main Video Lane (V1 - Selectable, Draggable, Resizable)
                                 Container(
                                   height: trackHeight,
                                   width: timelineWidth,
-                                  padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 2),
                                   decoration: BoxDecoration(
-                                    color: const Color(0xFF0B1120).withAlpha(160),
+                                    color:
+                                        const Color(0xFF0B1120).withAlpha(170),
                                     border: Border(
-                                        bottom: BorderSide(color: Colors.white.withAlpha(12))),
+                                        bottom: BorderSide(
+                                            color: Colors.white.withAlpha(14))),
                                   ),
-                                  child: Row(
+                                  child: Stack(
                                     children: [
-                                      for (int i = 0; i < videoPaths.length; i++) ...[
-                                        if (i > 0)
-                                          Container(
-                                            margin: const EdgeInsets.symmetric(horizontal: 3),
-                                            padding: const EdgeInsets.symmetric(
-                                                horizontal: 5, vertical: 3),
-                                            decoration: BoxDecoration(
-                                              color: const Color(0xFFA855F7).withAlpha(60),
-                                              borderRadius: BorderRadius.circular(4),
-                                            ),
-                                            child: Text(selectedTransition,
-                                                style: const TextStyle(
-                                                    fontSize: 9, color: Colors.white)),
-                                          ),
-                                        InkWell(
-                                          onTap: () => onSelectVideo(videoPaths[i]),
-                                          borderRadius: BorderRadius.circular(6),
-                                          child: Container(
-                                            width: (videoPaths.length == 1
-                                                    ? (totalDur.inMilliseconds / 1000.0) *
-                                                        pixelsPerSecond
-                                                    : 210.0)
-                                                .clamp(150.0, timelineWidth - 20),
-                                            padding: const EdgeInsets.symmetric(horizontal: 8),
-                                            decoration: BoxDecoration(
-                                              gradient: LinearGradient(
-                                                colors: previewPath == videoPaths[i]
-                                                    ? [
-                                                        const Color(0xFF06B6D4).withAlpha(110),
-                                                        const Color(0xFF06B6D4).withAlpha(45),
-                                                      ]
-                                                    : [
-                                                        const Color(0xFF1E293B),
-                                                        const Color(0xFF0F172A),
-                                                      ],
-                                              ),
-                                              borderRadius: BorderRadius.circular(6),
-                                              border: Border.all(
-                                                color: previewPath == videoPaths[i]
-                                                    ? const Color(0xFF06B6D4)
-                                                    : Colors.white24,
-                                              ),
-                                            ),
-                                            child: Row(
-                                              children: [
-                                                const Icon(Icons.play_arrow_rounded,
-                                                    size: 16, color: Color(0xFF06B6D4)),
-                                                const SizedBox(width: 4),
-                                                Expanded(
-                                                  child: Text(
-                                                    p.basename(videoPaths[i]),
-                                                    maxLines: 1,
-                                                    overflow: TextOverflow.ellipsis,
-                                                    style: const TextStyle(
-                                                        fontSize: 11.5,
-                                                        fontWeight: FontWeight.w500),
-                                                  ),
-                                                ),
-                                                InkWell(
-                                                  onTap: () => onRemoveVideo(i),
-                                                  child: const Icon(Icons.close_rounded,
-                                                      size: 14, color: Colors.redAccent),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
+                                      Positioned.fill(
+                                        child: GestureDetector(
+                                          behavior: HitTestBehavior.translucent,
+                                          onTapDown: (d) => onSeek(
+                                              d.localPosition.dx /
+                                                  pixelsPerSecond),
                                         ),
-                                      ],
+                                      ),
+                                      for (final clip in clips)
+                                        _buildVideoClipBlock(
+                                            clip, timelineWidth),
                                     ],
                                   ),
                                 ),
+
+                                // 3. Linked Main Audio Lane (A1 - Link/Unlink & Independent Delete)
+                                Container(
+                                  height: trackHeight,
+                                  width: timelineWidth,
+                                  decoration: BoxDecoration(
+                                    color:
+                                        const Color(0xFF0B1120).withAlpha(170),
+                                    border: Border(
+                                        bottom: BorderSide(
+                                            color: Colors.white.withAlpha(14))),
+                                  ),
+                                  child: Stack(
+                                    children: [
+                                      Positioned.fill(
+                                        child: GestureDetector(
+                                          behavior: HitTestBehavior.translucent,
+                                          onTapDown: (d) => onSeek(
+                                              d.localPosition.dx /
+                                                  pixelsPerSecond),
+                                        ),
+                                      ),
+                                      for (final clip in clips)
+                                        if (clip.hasAudio)
+                                          _buildAudioClipBlock(
+                                              clip, timelineWidth),
+                                    ],
+                                  ),
+                                ),
+
+                                // 4. Extra Audio Lanes at the Bottom (A2+)
+                                ...audioEntries.map((entry) =>
+                                    _buildOverlayLane(
+                                        entry.value, timelineWidth, trackHeight)),
                               ],
                             ),
+
+                            // Cyan Playhead Line
                             Positioned(
                               left: playheadX,
                               top: 0,
@@ -608,17 +548,22 @@ class TimelinePanel extends StatelessWidget {
                                     Container(
                                       width: 12,
                                       height: 12,
-                                      transform: Matrix4.translationValues(-5, 0, 0),
+                                      transform:
+                                          Matrix4.translationValues(-5, 0, 0),
                                       decoration: const BoxDecoration(
                                         color: Color(0xFF06B6D4),
                                         shape: BoxShape.circle,
                                         boxShadow: [
-                                          BoxShadow(color: Color(0xFF06B6D4), blurRadius: 6),
+                                          BoxShadow(
+                                              color: Color(0xFF06B6D4),
+                                              blurRadius: 6),
                                         ],
                                       ),
                                     ),
                                     Expanded(
-                                      child: Container(width: 2, color: const Color(0xFF06B6D4)),
+                                      child: Container(
+                                          width: 2,
+                                          color: const Color(0xFF06B6D4)),
                                     ),
                                   ],
                                 ),
@@ -637,13 +582,406 @@ class TimelinePanel extends StatelessWidget {
       ),
     );
   }
+
+  Widget _buildVideoClipBlock(VideoClipItem clip, double timelineWidth) {
+    final isSelected =
+        clip.id == selectedClipId && selectedClipTarget == 'video';
+    final leftPx = (clip.startSec * pixelsPerSecond).clamp(0.0, timelineWidth);
+    final widthPx =
+        (clip.durationSec * pixelsPerSecond).clamp(48.0, timelineWidth);
+
+    return Positioned(
+      left: leftPx,
+      top: 4,
+      bottom: 4,
+      width: widthPx,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.grab,
+        child: GestureDetector(
+          onTap: () => onSelectClip(clip, 'video'),
+          onHorizontalDragUpdate: (d) {
+            final deltaSec = d.delta.dx / pixelsPerSecond;
+            clip.startSec = (clip.startSec + deltaSec).clamp(0.0, 9999.0);
+            onLayerChanged();
+          },
+          child: Container(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                colors: isSelected
+                    ? [
+                        const Color(0xFF06B6D4).withAlpha(150),
+                        const Color(0xFF0284C7).withAlpha(110),
+                      ]
+                    : [
+                        const Color(0xFF1E293B),
+                        const Color(0xFF0F172A),
+                      ],
+              ),
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(
+                color:
+                    isSelected ? Colors.white : const Color(0xFF06B6D4),
+                width: isSelected ? 2 : 1,
+              ),
+            ),
+            child: Row(
+              children: [
+                // Left Trim / Resize Handle
+                MouseRegion(
+                  cursor: SystemMouseCursors.resizeLeftRight,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onHorizontalDragUpdate: (d) {
+                      final deltaSec = d.delta.dx / pixelsPerSecond;
+                      if (clip.durationSec - deltaSec >= 0.5 &&
+                          clip.startSec + deltaSec >= 0.0) {
+                        clip.startSec += deltaSec;
+                        clip.trimStartSec =
+                            (clip.trimStartSec + deltaSec).clamp(0.0, 9999.0);
+                        clip.durationSec -= deltaSec;
+                        onLayerChanged();
+                      }
+                    },
+                    child: Container(
+                      width: 8,
+                      height: double.infinity,
+                      decoration: BoxDecoration(
+                        color: Colors.white.withAlpha(isSelected ? 190 : 90),
+                        borderRadius: const BorderRadius.horizontal(
+                            left: Radius.circular(5)),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 5),
+                const Icon(Icons.videocam_rounded,
+                    size: 13, color: Color(0xFF22D3EE)),
+                const SizedBox(width: 4),
+                Expanded(
+                  child: Text(
+                    '${clip.name} (${clip.durationSec.toStringAsFixed(1)}s)',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white),
+                  ),
+                ),
+                InkWell(
+                  onTap: () => onDeleteClip(clip),
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 3),
+                    child: Icon(Icons.close_rounded,
+                        size: 13, color: Colors.redAccent),
+                  ),
+                ),
+                // Right Trim / Resize Handle
+                MouseRegion(
+                  cursor: SystemMouseCursors.resizeLeftRight,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onHorizontalDragUpdate: (d) {
+                      final deltaSec = d.delta.dx / pixelsPerSecond;
+                      clip.durationSec = (clip.durationSec + deltaSec)
+                          .clamp(0.5, clip.sourceDurationSec);
+                      onLayerChanged();
+                    },
+                    child: Container(
+                      width: 8,
+                      height: double.infinity,
+                      decoration: BoxDecoration(
+                        color: Colors.white.withAlpha(isSelected ? 190 : 90),
+                        borderRadius: const BorderRadius.horizontal(
+                            right: Radius.circular(5)),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAudioClipBlock(VideoClipItem clip, double timelineWidth) {
+    final isSelected =
+        clip.id == selectedClipId && selectedClipTarget == 'audio';
+    final leftPx = (clip.startSec * pixelsPerSecond).clamp(0.0, timelineWidth);
+    final widthPx =
+        (clip.durationSec * pixelsPerSecond).clamp(48.0, timelineWidth);
+
+    return Positioned(
+      left: leftPx,
+      top: 4,
+      bottom: 4,
+      width: widthPx,
+      child: GestureDetector(
+        onTap: () => onSelectClip(clip, 'audio'),
+        onHorizontalDragUpdate: (d) {
+          final deltaSec = d.delta.dx / pixelsPerSecond;
+          clip.startSec = (clip.startSec + deltaSec).clamp(0.0, 9999.0);
+          onLayerChanged();
+        },
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6),
+          decoration: BoxDecoration(
+            color: clip.isAudioMuted
+                ? Colors.white10
+                : Colors.greenAccent.withAlpha(isSelected ? 105 : 48),
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(
+              color: isSelected
+                  ? Colors.white
+                  : (clip.isAudioLinked
+                      ? Colors.greenAccent
+                      : Colors.amberAccent),
+              width: isSelected ? 2 : 1,
+            ),
+          ),
+          child: Row(
+            children: [
+              InkWell(
+                onTap: () => onToggleClipLink(clip),
+                child: Tooltip(
+                  message: clip.isAudioLinked
+                      ? 'Linked to Video (Click to Unlink)'
+                      : 'Unlinked (Click to Link)',
+                  child: Icon(
+                    clip.isAudioLinked
+                        ? Icons.link_rounded
+                        : Icons.link_off_rounded,
+                    size: 14,
+                    color: clip.isAudioLinked
+                        ? const Color(0xFF22D3EE)
+                        : Colors.amberAccent,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 4),
+              Expanded(
+                child: Text(
+                  '${clip.name} Audio',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w500,
+                    color:
+                        clip.isAudioMuted ? Colors.white38 : Colors.white,
+                  ),
+                ),
+              ),
+              if (!clip.isAudioLinked || isSelected)
+                InkWell(
+                  onTap: () => onDeleteClipAudio(clip),
+                  child: const Tooltip(
+                    message: 'Delete Audio Track Only',
+                    child: Icon(Icons.delete_outline_rounded,
+                        size: 13, color: Colors.redAccent),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildOverlayHeader(
+      String tag, int idx, TimelineLayer layer, bool isSelected, Color color) {
+    return InkWell(
+      onTap: () => onSelectLayer(layer),
+      child: Container(
+        height: 44.0,
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        decoration: BoxDecoration(
+          color: isSelected ? color.withAlpha(35) : const Color(0xFF0F172A),
+          border: Border(
+            right: BorderSide(color: Colors.white.withAlpha(18)),
+            bottom: BorderSide(color: Colors.white.withAlpha(12)),
+          ),
+        ),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 24,
+              child: Center(
+                child: Text(tag,
+                    style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                        color: color)),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Expanded(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(layer.type.toUpperCase(),
+                      style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.bold,
+                          color: layer.isVisible
+                              ? Colors.white
+                              : Colors.white38)),
+                  Text(layer.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 9.5, color: Colors.white54)),
+                ],
+              ),
+            ),
+            InkWell(
+              onTap: () => onToggleVisibility(idx),
+              child: Padding(
+                padding: const EdgeInsets.all(4),
+                child: Icon(
+                  layer.isVisible
+                      ? Icons.visibility_rounded
+                      : Icons.visibility_off_rounded,
+                  size: 14,
+                  color: layer.isVisible ? Colors.white70 : Colors.white24,
+                ),
+              ),
+            ),
+            InkWell(
+              onTap: () => onDeleteLayer(idx),
+              child: const Padding(
+                padding: EdgeInsets.all(4),
+                child: Icon(Icons.delete_outline_rounded,
+                    size: 14, color: Colors.redAccent),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildOverlayLane(
+      TimelineLayer layer, double timelineWidth, double trackHeight) {
+    final isSelected = layer.id == selectedLayerId;
+    final leftPx = layer.startSec * pixelsPerSecond;
+    final widthPx =
+        ((layer.endSec - layer.startSec).clamp(0.5, 9999.0)) * pixelsPerSecond;
+    final baseColor = layer.type == 'text'
+        ? const Color(0xFFA855F7)
+        : layer.type == 'image'
+            ? const Color(0xFF06B6D4)
+            : Colors.greenAccent;
+
+    return Container(
+      height: trackHeight,
+      width: timelineWidth,
+      decoration: BoxDecoration(
+        color: const Color(0xFF0B1120).withAlpha(160),
+        border:
+            Border(bottom: BorderSide(color: Colors.white.withAlpha(12))),
+      ),
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTapDown: (d) => onSeek(d.localPosition.dx / pixelsPerSecond),
+            ),
+          ),
+          Positioned(
+            left: leftPx,
+            top: 5,
+            bottom: 5,
+            width: widthPx.clamp(55.0, timelineWidth),
+            child: MouseRegion(
+              cursor: SystemMouseCursors.grab,
+              child: GestureDetector(
+                onTap: () => onSelectLayer(layer),
+                onHorizontalDragUpdate: (details) {
+                  final deltaSec = details.delta.dx / pixelsPerSecond;
+                  final duration = layer.endSec - layer.startSec;
+                  final newStart =
+                      (layer.startSec + deltaSec).clamp(0.0, 9999.0);
+                  layer.startSec = newStart;
+                  layer.endSec = newStart + duration;
+                  onLayerChanged();
+                },
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: layer.isVisible
+                        ? baseColor.withAlpha(isSelected ? 120 : 65)
+                        : Colors.white10,
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(
+                      color: isSelected
+                          ? Colors.white
+                          : (layer.isVisible ? baseColor : Colors.white24),
+                      width: isSelected ? 2 : 1,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      const SizedBox(width: 6),
+                      Icon(Icons.drag_indicator_rounded,
+                          size: 13, color: Colors.white.withAlpha(160)),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Text(
+                          '${layer.name} (${layer.startSec.toStringAsFixed(1)}s-${layer.endSec.toStringAsFixed(1)}s)',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: layer.isVisible
+                                ? Colors.white
+                                : Colors.white38,
+                          ),
+                        ),
+                      ),
+                      MouseRegion(
+                        cursor: SystemMouseCursors.resizeLeftRight,
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onHorizontalDragUpdate: (details) {
+                            final deltaSec = details.delta.dx / pixelsPerSecond;
+                            layer.endSec = (layer.endSec + deltaSec)
+                                .clamp(layer.startSec + 0.5, 9999.0);
+                            onLayerChanged();
+                          },
+                          child: Container(
+                            width: 10,
+                            height: double.infinity,
+                            decoration: BoxDecoration(
+                              color: Colors.white.withAlpha(140),
+                              borderRadius: const BorderRadius.horizontal(
+                                  right: Radius.circular(5)),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _TimeRulerPainter extends CustomPainter {
   final double pixelsPerSecond;
   final double totalSeconds;
 
-  _TimeRulerPainter({required this.pixelsPerSecond, required this.totalSeconds});
+  _TimeRulerPainter(
+      {required this.pixelsPerSecond, required this.totalSeconds});
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -673,7 +1011,8 @@ class _TimeRulerPainter extends CustomPainter {
         final tp = TextPainter(
           text: TextSpan(
             text: '$mins:$secs',
-            style: const TextStyle(color: Colors.white54, fontSize: 10, fontFamily: 'Consolas'),
+            style: const TextStyle(
+                color: Colors.white54, fontSize: 10, fontFamily: 'Consolas'),
           ),
           textDirection: TextDirection.ltr,
         )..layout();
