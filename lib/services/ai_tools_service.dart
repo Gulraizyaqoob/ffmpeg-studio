@@ -3,7 +3,35 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'ffmpeg_service.dart';
 
+class SrtCue {
+  final int index;
+  final String timecode;
+  String text;
+
+  SrtCue({
+    required this.index,
+    required this.timecode,
+    required this.text,
+  });
+}
+
 class AiToolsService {
+  static const Map<String, String> supportedLanguages = {
+    'auto': 'Auto Detect',
+    'ur': 'Urdu (اردو)',
+    'hi': 'Hindi (हिन्दी)',
+    'en': 'English',
+    'ar': 'Arabic (العربية)',
+    'es': 'Spanish (Español)',
+    'it': 'Italian (Italiano)',
+    'tr': 'Turkish (Türkçe)',
+    'pl': 'Polish (Polski)',
+    'fr': 'French (Français)',
+    'de': 'German (Deutsch)',
+    'pt': 'Portuguese (Português)',
+    'ru': 'Russian (Русский)',
+  };
+
   static String get _exeDir => p.dirname(Platform.resolvedExecutable);
 
   static String get ytDlpPath {
@@ -17,6 +45,17 @@ class AiToolsService {
     if (File(cli).existsSync()) return cli;
     final mainExe = p.join(_exeDir, 'main.exe');
     if (File(mainExe).existsSync()) return mainExe;
+    final dir = Directory(_exeDir);
+    if (dir.existsSync()) {
+      for (final entity in dir.listSync(recursive: true)) {
+        if (entity is File) {
+          final name = p.basename(entity.path).toLowerCase();
+          if (name == 'whisper-cli.exe' || name == 'main.exe') {
+            return entity.path;
+          }
+        }
+      }
+    }
     return 'whisper-cli';
   }
 
@@ -61,6 +100,78 @@ class AiToolsService {
   }
 
   static bool get isRnnoiseReady => File(rnnoiseModelPath).existsSync();
+
+  static String _sanitizeFileName(String raw) {
+    final cleaned = raw
+        .replaceAll(RegExp(r'[^\w\s-]'), '_')
+        .replaceAll(RegExp(r'\s+'), '_')
+        .replaceAll(RegExp(r'_+'), '_')
+        .trim();
+    return cleaned.isEmpty ? 'output' : cleaned;
+  }
+
+  /// Parse .SRT text into editable cues
+  static List<SrtCue> parseSrtContent(String raw) {
+    final normalized = raw.replaceAll('\r\n', '\n').trim();
+    if (normalized.isEmpty) return [];
+
+    final blocks = normalized.split(RegExp(r'\n\s*\n'));
+    final cues = <SrtCue>[];
+    int fallbackIdx = 1;
+
+    for (final block in blocks) {
+      final lines = block
+          .split('\n')
+          .map((l) => l.trimRight())
+          .where((l) => l.isNotEmpty)
+          .toList();
+      if (lines.isEmpty) continue;
+
+      int tcLineIdx = lines.indexWhere((l) => l.contains('-->'));
+      if (tcLineIdx == -1) continue;
+
+      final parsedIdx = tcLineIdx > 0
+          ? (int.tryParse(lines[0].trim()) ?? fallbackIdx)
+          : fallbackIdx;
+      final timecode = lines[tcLineIdx].trim();
+      final textLines = lines.sublist(tcLineIdx + 1);
+      cues.add(SrtCue(
+        index: parsedIdx,
+        timecode: timecode,
+        text: textLines.join('\n'),
+      ));
+      fallbackIdx++;
+    }
+    return cues;
+  }
+
+  /// Convert edited cues back into clean .SRT string
+  static String serializeSrtCues(List<SrtCue> cues) {
+    final buf = StringBuffer();
+    int counter = 1;
+    for (final cue in cues) {
+      final cleanText = cue.text.trim();
+      if (cleanText.isEmpty) continue;
+      buf.writeln(counter);
+      buf.writeln(cue.timecode);
+      buf.writeln(cleanText);
+      buf.writeln();
+      counter++;
+    }
+    return buf.toString();
+  }
+
+  static Future<List<SrtCue>> loadSrtFile(String srtPath) async {
+    final file = File(srtPath);
+    if (!await file.exists()) return [];
+    final raw = await file.readAsString(encoding: utf8);
+    return parseSrtContent(raw);
+  }
+
+  static Future<void> saveSrtCues(String srtPath, List<SrtCue> cues) async {
+    final content = serializeSrtCues(cues);
+    await File(srtPath).writeAsString(content, encoding: utf8);
+  }
 
   static Future<double> _probeDuration(String inputPath) async {
     try {
@@ -238,7 +349,7 @@ class AiToolsService {
   static Future<String> createKenBurnsVideo(
     String imagePath, {
     double durationSec = 6.0,
-    String motion = 'zoom_in', // 'zoom_in', 'zoom_out', 'pan_left', 'pan_right'
+    String motion = 'zoom_in',
     int width = 1920,
     int height = 1080,
     void Function(String status, double progress)? onProgress,
@@ -268,7 +379,7 @@ class AiToolsService {
             "zoompan=z='1.18':x='(iw-iw/zoom)*(on/$totalFrames)':"
             "y='(ih-ih/zoom)/2':d=$totalFrames:s=${width}x${height}:fps=30";
         break;
-      default: // zoom_in
+      default:
         zoomExpr =
             "zoompan=z='min(zoom+0.0012,1.25)':"
             "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
@@ -581,8 +692,7 @@ class AiToolsService {
     final args = <String>[
       '--no-playlist',
       '--newline',
-      '--encoding',
-      'utf-8',
+      '--restrict-filenames',
       '--force-overwrites',
       '--ffmpeg-location',
       ffmpegExe,
@@ -686,7 +796,7 @@ class AiToolsService {
     return downloadedFile!;
   }
 
-  /// 3A. Download Whisper GGML Model fallback if not bundled
+  /// 3A. Download Whisper GGML Model (Base, Small, or Medium ~1.5 GB)
   static Future<void> downloadWhisperModel(
     String modelSize, {
     void Function(String status, double progress)? onProgress,
@@ -724,27 +834,38 @@ class AiToolsService {
     }
   }
 
-  /// 3B. Auto-Generate SRT Captions using whisper.cpp (Standard or Styled Pop-Up)
+  /// 3B. Auto-Generate SRT Captions using whisper.cpp (Any Filename Supported)
   static Future<String> generateAutoCaptions(
     String videoPath, {
     String language = 'auto',
     String modelSize = 'small',
     bool burnIntoVideo = false,
-    bool styledPopUp = false,
+    bool styledPopUp = true,
     String primaryColor = '&H0000FFFF',
     int fontSize = 24,
+    String? customFontPath,
+    double bgOpacity = 0.65,
     void Function(String status, double progress)? onProgress,
   }) async {
     if (!isModelReady(modelSize)) {
       await downloadWhisperModel(modelSize, onProgress: onProgress);
     }
 
+    final resolvedWhisper = whisperPath;
+    if (resolvedWhisper != 'whisper-cli' && !File(resolvedWhisper).existsSync()) {
+      throw Exception('whisper-cli.exe not found at $resolvedWhisper');
+    }
+
     final outDir = FFmpegService.customOutputDir ?? p.dirname(videoPath);
-    final baseName = p.basenameWithoutExtension(videoPath);
-    final tempWav = File(
-        p.join(Directory.systemTemp.path, '${baseName}_whisper_16k.wav'));
-    final srtOutPrefix = p.join(outDir, '${baseName}_auto');
-    final srtFilePath = '$srtOutPrefix.srt';
+    final safeBaseName =
+        _sanitizeFileName(p.basenameWithoutExtension(videoPath));
+    final finalSrtPath = p.join(outDir, '${safeBaseName}_auto.srt');
+
+    // Pure ASCII temp workspace so whisper-cli.exe works with ANY video filename
+    final tempDir = await Directory.systemTemp.createTemp('ff_whisper_');
+    final tempWavPath = p.join(tempDir.path, 'input_16k.wav');
+    final tempOutPrefix = p.join(tempDir.path, 'captions');
+    final tempSrtPath = '$tempOutPrefix.srt';
 
     try {
       onProgress?.call('Step 1/2: Extracting 16kHz audio for Whisper...', 0.2);
@@ -758,9 +879,9 @@ class AiToolsService {
         '1',
         '-c:a',
         'pcm_s16le',
-        tempWav.path,
+        tempWavPath,
       ]);
-      if (wavRes.exitCode != 0) {
+      if (wavRes.exitCode != 0 || !File(tempWavPath).existsSync()) {
         throw Exception('Audio extraction failed:\n${wavRes.stderr}');
       }
 
@@ -770,40 +891,86 @@ class AiToolsService {
         '-m',
         getModelPath(modelSize),
         '-f',
-        tempWav.path,
+        tempWavPath,
         '-l',
         language,
         '-osrt',
         '-of',
-        srtOutPrefix,
+        tempOutPrefix,
       ];
-      final wRes = await Process.run(whisperPath, wArgs);
+      final workDir = File(resolvedWhisper).existsSync()
+          ? p.dirname(resolvedWhisper)
+          : _exeDir;
+      final wRes = await Process.run(
+        resolvedWhisper,
+        wArgs,
+        workingDirectory: workDir,
+      );
       if (wRes.exitCode != 0) {
-        throw Exception('whisper.cpp failed:\n${wRes.stderr}');
+        if (wRes.exitCode == -1073741515) {
+          throw Exception(
+              'Missing Windows Visual C++ Runtime (vcruntime140.dll). Install Microsoft VC++ Redistributable x64.');
+        }
+        final details = '${wRes.stderr}\n${wRes.stdout}'.trim();
+        throw Exception(
+            'whisper.cpp failed (code ${wRes.exitCode}): ${details.isEmpty ? "Check whisper-cli.exe DLLs" : details}');
       }
 
-      if (!File(srtFilePath).existsSync()) {
+      if (!File(tempSrtPath).existsSync()) {
         throw Exception('Whisper finished, but SRT file was not created.');
       }
+
+      await File(tempSrtPath).copy(finalSrtPath);
 
       if (burnIntoVideo) {
         onProgress?.call('Burning generated subtitles onto video...', 0.8);
         return await FFmpegService.burnSubtitles(
           videoPath,
-          srtFilePath,
+          finalSrtPath,
           styledPopUp: styledPopUp,
           primaryColor: primaryColor,
           fontSize: fontSize,
+          customFontPath: customFontPath,
+          bgOpacity: bgOpacity,
           onProgress: (v) =>
               onProgress?.call('Burning subtitles...', 0.8 + v * 0.2),
         );
       }
 
-      onProgress?.call('Auto-captions saved: ${p.basename(srtFilePath)}', 1.0);
-      return srtFilePath;
+      onProgress?.call('Auto-captions ready: ${p.basename(finalSrtPath)}', 1.0);
+      return finalSrtPath;
     } finally {
-      if (await tempWav.exists()) await tempWav.delete();
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
     }
+  }
+
+  /// 3C. Burn Edited SRT File onto Video with Custom Font (Nastaleeq) & Opacity
+  static Future<String> burnEditedSrt(
+    String videoPath,
+    String srtPath, {
+    bool styledPopUp = true,
+    String primaryColor = '&H0000FFFF',
+    int fontSize = 24,
+    String? customFontPath,
+    double bgOpacity = 0.65,
+    void Function(String status, double progress)? onProgress,
+  }) async {
+    onProgress?.call('Burning edited captions onto video...', 0.15);
+    final out = await FFmpegService.burnSubtitles(
+      videoPath,
+      srtPath,
+      styledPopUp: styledPopUp,
+      primaryColor: primaryColor,
+      fontSize: fontSize,
+      customFontPath: customFontPath,
+      bgOpacity: bgOpacity,
+      onProgress: (v) =>
+          onProgress?.call('Burning edited captions...', 0.15 + v * 0.85),
+    );
+    onProgress?.call('Captions burned: ${p.basename(out)}', 1.0);
+    return out;
   }
 
   /// 4A. Built-in Motion Graphics Templates (100% Offline via FFmpeg)
