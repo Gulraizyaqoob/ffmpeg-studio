@@ -5,22 +5,26 @@ class ShortcutHandler extends StatefulWidget {
   final Widget child;
   final VoidCallback onPlayPause;
   final VoidCallback onBladeSplit;
-  final VoidCallback onDeleteLayer;
+  final VoidCallback onDeleteSelected;
   final VoidCallback onSeekBackward;
   final VoidCallback onSeekForward;
   final VoidCallback onToggleMute;
   final VoidCallback onExportTimeline;
+  final VoidCallback? onZoomIn;
+  final VoidCallback? onZoomOut;
 
   const ShortcutHandler({
     super.key,
     required this.child,
     required this.onPlayPause,
     required this.onBladeSplit,
-    required this.onDeleteLayer,
+    required this.onDeleteSelected,
     required this.onSeekBackward,
     required this.onSeekForward,
     required this.onToggleMute,
     required this.onExportTimeline,
+    this.onZoomIn,
+    this.onZoomOut,
   });
 
   @override
@@ -43,7 +47,6 @@ class _ShortcutHandlerState extends State<ShortcutHandler> {
   bool _handleKey(KeyEvent event) {
     if (event is! KeyDownEvent) return false;
 
-    // TextField mein type karte waqt shortcuts trigger na hon
     final focusWidget = FocusManager.instance.primaryFocus?.context?.widget;
     if (focusWidget is EditableText) return false;
 
@@ -59,7 +62,7 @@ class _ShortcutHandlerState extends State<ShortcutHandler> {
       return true;
     }
     if (key == LogicalKeyboardKey.delete) {
-      widget.onDeleteLayer();
+      widget.onDeleteSelected();
       return true;
     }
     if (key == LogicalKeyboardKey.arrowLeft) {
@@ -76,6 +79,19 @@ class _ShortcutHandlerState extends State<ShortcutHandler> {
     }
     if (isCtrl && key == LogicalKeyboardKey.keyE) {
       widget.onExportTimeline();
+      return true;
+    }
+    if (isCtrl &&
+        (key == LogicalKeyboardKey.equal ||
+            key == LogicalKeyboardKey.add ||
+            key == LogicalKeyboardKey.numpadAdd)) {
+      widget.onZoomIn?.call();
+      return true;
+    }
+    if (isCtrl &&
+        (key == LogicalKeyboardKey.minus ||
+            key == LogicalKeyboardKey.numpadSubtract)) {
+      widget.onZoomOut?.call();
       return true;
     }
 
