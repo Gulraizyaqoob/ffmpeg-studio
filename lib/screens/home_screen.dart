@@ -30,9 +30,16 @@ class _HomeScreenState extends State<HomeScreen> {
   final Map<String, LayerStyle> _layerStyles = {};
   String? _selectedLayerId;
 
+  // Undo / Redo History Stacks
+  final List<ProjectSnapshot> _undoStack = [];
+  final List<ProjectSnapshot> _redoStack = [];
+
   bool _isProcessing = false;
   bool _isDragging = false;
   bool _batchMode = true;
+  bool _autoDucking = true;
+  String _gpuMode = 'cpu'; // 'cpu', 'nvenc', 'qsv'
+
   double _progress = 0.0;
   int _selectedTab = 0; // 0: Props, 1: Edit, 2: Video, 3: Audio, 4: Convert, 5: Pro, 6: AI
   String? _outputFolder;
@@ -73,6 +80,7 @@ class _HomeScreenState extends State<HomeScreen> {
   String _selectedFontName = 'Arial';
   String? _customFontPath;
 
+  String _selectedColorPreset = 'Default (Reset)';
   double _brightness = 0.0;
   double _contrast = 1.0;
   double _saturation = 1.0;
@@ -84,6 +92,7 @@ class _HomeScreenState extends State<HomeScreen> {
   double _selectedVolume = 2.0;
   int _compressCrf = 28;
   String _targetFormat = 'mp4';
+  String _selectedExportPreset = 'youtube_1080p';
 
   bool _isTextWatermark = false;
   String? _watermarkPath;
@@ -96,6 +105,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   String? _replaceAudioPath;
   String? _srtPath;
+  bool _styledPopUpSrt = true;
 
   List<String> get _videoPaths => _clips.map((c) => c.path).toList();
 
@@ -177,11 +187,140 @@ class _HomeScreenState extends State<HomeScreen> {
     super.dispose();
   }
 
+  ProjectSnapshot _captureSnapshot() {
+    return ProjectSnapshot(
+      clips: _clips.map((c) => c.copy()).toList(),
+      layersData: _layers.map(ProjectFileService.layerToJson).toList(),
+      layerStyles: _layerStyles.map((k, v) => MapEntry(k, v.copy())),
+      brightness: _brightness,
+      contrast: _contrast,
+      saturation: _saturation,
+    );
+  }
+
+  void _pushHistory() {
+    _undoStack.add(_captureSnapshot());
+    if (_undoStack.length > 30) {
+      _undoStack.removeAt(0);
+    }
+    _redoStack.clear();
+  }
+
+  void _restoreSnapshot(ProjectSnapshot snap) {
+    setState(() {
+      _clips
+        ..clear()
+        ..addAll(snap.clips.map((c) => c.copy()));
+      _layers
+        ..clear()
+        ..addAll(snap.layersData.map(ProjectFileService.layerFromJson));
+      _layerStyles
+        ..clear()
+        ..addAll(snap.layerStyles.map((k, v) => MapEntry(k, v.copy())));
+      _brightness = snap.brightness;
+      _contrast = snap.contrast;
+      _saturation = snap.saturation;
+      if (_selectedClipId != null &&
+          !_clips.any((c) => c.id == _selectedClipId)) {
+        _selectedClipId = _clips.isNotEmpty ? _clips.last.id : null;
+      }
+      if (_selectedLayerId != null &&
+          !_layers.any((l) => l.id == _selectedLayerId)) {
+        _selectedLayerId = null;
+      }
+    });
+  }
+
+  void _undo() {
+    if (_undoStack.isEmpty || _isProcessing) return;
+    _redoStack.add(_captureSnapshot());
+    final prev = _undoStack.removeLast();
+    _restoreSnapshot(prev);
+    setState(() => _statusMessage = 'Undo applied.');
+  }
+
+  void _redo() {
+    if (_redoStack.isEmpty || _isProcessing) return;
+    _undoStack.add(_captureSnapshot());
+    final next = _redoStack.removeLast();
+    _restoreSnapshot(next);
+    setState(() => _statusMessage = 'Redo applied.');
+  }
+
+  Future<void> _saveProject() async {
+    final chosen = await FilePicker.platform.saveFile(
+      dialogTitle: 'Save FFmpeg Studio Project',
+      fileName: 'project.ffproj',
+      type: FileType.custom,
+      allowedExtensions: ['ffproj'],
+    );
+    if (chosen == null) return;
+    final savePath = chosen.toLowerCase().endsWith('.ffproj')
+        ? chosen
+        : '$chosen.ffproj';
+
+    await ProjectFileService.saveProject(
+      filePath: savePath,
+      clips: _clips,
+      layers: _layers,
+      layerStyles: _layerStyles,
+      brightness: _brightness,
+      contrast: _contrast,
+      saturation: _saturation,
+    );
+    setState(() {
+      _lastOutputPath = savePath;
+      _statusMessage = 'Project saved: ${p.basename(savePath)}';
+    });
+  }
+
+  Future<void> _loadProject() async {
+    final res = await FilePicker.platform.pickFiles(
+      dialogTitle: 'Open FFmpeg Studio Project',
+      type: FileType.custom,
+      allowedExtensions: ['ffproj'],
+    );
+    if (res == null || res.files.single.path == null) return;
+    final projPath = res.files.single.path!;
+
+    try {
+      final loaded = await ProjectFileService.loadProject(projPath);
+      final loadedClips = loaded['clips'] as List<VideoClipItem>;
+      final loadedLayers = loaded['layers'] as List<TimelineLayer>;
+      final loadedStyles = loaded['layerStyles'] as Map<String, LayerStyle>;
+
+      _pushHistory();
+      setState(() {
+        _clips
+          ..clear()
+          ..addAll(loadedClips);
+        _layers
+          ..clear()
+          ..addAll(loadedLayers);
+        _layerStyles
+          ..clear()
+          ..addAll(loadedStyles);
+        _brightness = loaded['brightness'] as double;
+        _contrast = loaded['contrast'] as double;
+        _saturation = loaded['saturation'] as double;
+        _selectedClipId = _clips.isNotEmpty ? _clips.first.id : null;
+        _selectedLayerId = null;
+        _statusMessage = 'Project loaded: ${p.basename(projPath)}';
+      });
+      if (_clips.isNotEmpty) {
+        await _loadPreview(_clips.first.path, autoPlay: false);
+      }
+    } catch (e) {
+      setState(() => _statusMessage = 'Error loading project: $e');
+    }
+  }
+
   Future<void> _addMediaToTimeline(String path, {bool autoPlay = false}) async {
     if (!File(path).existsSync()) return;
     final ext = p.extension(path).toLowerCase();
     const audioExts = {'.mp3', '.wav', '.m4a', '.aac', '.ogg'};
 
+    _pushHistory();
     if (audioExts.contains(ext)) {
       final dur = await ClipService.probeDurationSec(path);
       final newLayer = TimelineLayer(
@@ -194,6 +333,7 @@ class _HomeScreenState extends State<HomeScreen> {
       );
       setState(() {
         _layers.add(newLayer);
+        _layerStyles.putIfAbsent(newLayer.id, () => LayerStyle());
         _selectedLayerId = newLayer.id;
         _selectedClipId = null;
         _selectedTab = 0;
@@ -262,6 +402,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _deleteSelected() {
     if (_selectedLayerId != null) {
+      _pushHistory();
       setState(() {
         _layers.removeWhere((l) => l.id == _selectedLayerId);
         _layerStyles.remove(_selectedLayerId);
@@ -272,6 +413,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
     final clip = _selectedClip;
     if (clip != null) {
+      _pushHistory();
       if (_selectedClipTarget == 'audio') {
         setState(() {
           clip.hasAudio = false;
@@ -416,6 +558,7 @@ class _HomeScreenState extends State<HomeScreen> {
           'Move the Cyan Playhead forward before clicking Blade / Split.');
       return;
     }
+    _pushHistory();
     final splitTime = _formatFfmpegDuration(_currentPos);
     setState(() {
       _isProcessing = true;
@@ -474,14 +617,16 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _applySelectedClipEdits() async {
     final clip = _selectedClip;
     if (clip == null || _isProcessing) return;
+    _pushHistory();
     setState(() {
       _isProcessing = true;
       _progress = 0.2;
-      _statusMessage = 'Rendering clip edits (Transform / Speed / Audio)...';
+      _statusMessage = 'Rendering clip edits ($_gpuMode)...';
     });
     try {
       final out = await ClipService.renderClipEdits(
         clip,
+        gpuMode: _gpuMode,
         onProgress: (v) => setState(() => _progress = v),
       );
       final newDur = await ClipService.probeDurationSec(out);
@@ -497,6 +642,8 @@ class _HomeScreenState extends State<HomeScreen> {
         clip.xPos = 0.5;
         clip.yPos = 0.5;
         clip.speed = 1.0;
+        clip.fadeInSec = 0.0;
+        clip.fadeOutSec = 0.0;
         _lastOutputPath = out;
         _statusMessage = 'Clip edits applied & saved: ${p.basename(out)}';
       });
@@ -624,6 +771,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 child: const Text('Cancel')),
             ElevatedButton(
               onPressed: () {
+                _pushHistory();
                 final newLayer = TimelineLayer(
                   id: DateTime.now().microsecondsSinceEpoch.toString(),
                   type: type,
@@ -658,12 +806,13 @@ class _HomeScreenState extends State<HomeScreen> {
       _isProcessing = true;
       _progress = 0.0;
       _statusMessage =
-          'Rendering multi-layer timeline (${_layers.length + 1} layers)...';
+          'Rendering multi-layer timeline (${_layers.length + 1} layers, Auto-Duck: ${_autoDucking ? "ON" : "OFF"})...';
     });
     try {
       final out = await FFmpegService.exportTimeline(
         baseVideo,
         _layers,
+        autoDucking: _autoDucking,
         onProgress: (val) => setState(() => _progress = val),
       );
       setState(() {
@@ -682,8 +831,7 @@ class _HomeScreenState extends State<HomeScreen> {
         singleTask,
     String label,
   ) async {
-    final targets =
-        _batchMode ? _videoPaths : [_activePreviewClip!.path];
+    final targets = _batchMode ? _videoPaths : [_activePreviewClip!.path];
     setState(() {
       _isProcessing = true;
       _progress = 0.0;
@@ -770,6 +918,8 @@ class _HomeScreenState extends State<HomeScreen> {
           () => _pixelsPerSecond = (_pixelsPerSecond + 8.0).clamp(8.0, 120.0)),
       onZoomOut: () => setState(
           () => _pixelsPerSecond = (_pixelsPerSecond - 8.0).clamp(8.0, 120.0)),
+      onUndo: _undo,
+      onRedo: _redo,
       child: Scaffold(
         appBar: PreferredSize(
           preferredSize: const Size.fromHeight(60),
@@ -806,6 +956,49 @@ class _HomeScreenState extends State<HomeScreen> {
                   ],
                 ),
                 const Spacer(),
+                // Hardware Acceleration (GPU) Selector
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0B1120),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: _gpuMode != 'cpu'
+                          ? Colors.greenAccent.withAlpha(140)
+                          : Colors.white.withAlpha(20),
+                    ),
+                  ),
+                  child: DropdownButtonHideUnderline(
+                    child: DropdownButton<String>(
+                      value: _gpuMode,
+                      dropdownColor: const Color(0xFF151E32),
+                      style:
+                          const TextStyle(fontSize: 12, color: Colors.white70),
+                      icon: const Icon(Icons.memory_rounded,
+                          size: 15, color: Colors.greenAccent),
+                      items: const [
+                        DropdownMenuItem(
+                            value: 'cpu', child: Text('Render: CPU (x264)')),
+                        DropdownMenuItem(
+                            value: 'nvenc',
+                            child: Text('GPU: NVIDIA NVENC')),
+                        DropdownMenuItem(
+                            value: 'qsv', child: Text('GPU: Intel QSV')),
+                      ],
+                      onChanged: _isProcessing
+                          ? null
+                          : (v) {
+                              setState(() {
+                                _gpuMode = v ?? 'cpu';
+                                FFmpegService.gpuMode = _gpuMode;
+                                _statusMessage =
+                                    'Hardware Encoder set to: ${_gpuMode.toUpperCase()}';
+                              });
+                            },
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
                 Tooltip(
                   message:
                       _outputFolder ?? 'Default: Same folder as input video',
@@ -890,6 +1083,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     onPressed: _isProcessing
                         ? null
                         : () async {
+                            _pushHistory();
                             await _player.stop();
                             setState(() {
                               _clips.clear();
@@ -928,7 +1122,10 @@ class _HomeScreenState extends State<HomeScreen> {
               '.avi',
               '.webm',
               '.flv',
-              '.wmv'
+              '.wmv',
+              '.mp3',
+              '.wav',
+              '.m4a'
             };
             final dropped = details.files
                 .map((f) => f.path)
@@ -983,13 +1180,13 @@ class _HomeScreenState extends State<HomeScreen> {
                                           color: Color(0xFF06B6D4)),
                                     ),
                                     const SizedBox(height: 14),
-                                    const Text('Drag & Drop Videos Here',
+                                    const Text('Drag & Drop Videos or Audio Here',
                                         style: TextStyle(
                                             fontSize: 16,
                                             fontWeight: FontWeight.bold)),
                                     const SizedBox(height: 4),
                                     const Text(
-                                        'Shortcuts: Space (Play/Pause) • Ctrl+B (Split) • Delete • Ctrl +/- (Zoom)',
+                                        'Shortcuts: Space (Play) • Ctrl+B (Split) • Ctrl+Z/Y (Undo/Redo) • Ctrl +/- (Zoom)',
                                         style: TextStyle(
                                             fontSize: 11.5,
                                             color: Colors.white54)),
@@ -1433,6 +1630,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   isProcessing: _isProcessing,
                   pixelsPerSecond: _pixelsPerSecond,
                   selectedTransition: _selectedTransition,
+                  canUndo: _undoStack.isNotEmpty,
+                  canRedo: _redoStack.isNotEmpty,
+                  autoDucking: _autoDucking,
                   onPlayPause: () => _player.playOrPause(),
                   onBladeSplit: _runBladeSplit,
                   onAddLayer: _showAddLayerDialog,
@@ -1444,18 +1644,25 @@ class _HomeScreenState extends State<HomeScreen> {
                       (_pixelsPerSecond - 8.0).clamp(8.0, 120.0)),
                   onSeek: _seekToSeconds,
                   onSelectClip: _selectClip,
-                  onToggleClipLink: (clip) => setState(() {
-                    clip.isAudioLinked = !clip.isAudioLinked;
-                    _statusMessage = clip.isAudioLinked
-                        ? 'Linked V1 Video & A1 Audio'
-                        : 'Unlinked A1 Audio (You can now select & delete A1 separately)';
-                  }),
-                  onDeleteClip: (clip) => setState(() {
-                    _clips.removeWhere((c) => c.id == clip.id);
-                    if (_selectedClipId == clip.id) _selectedClipId = null;
-                    _statusMessage = 'Deleted clip: ${clip.name}';
-                  }),
+                  onToggleClipLink: (clip) {
+                    _pushHistory();
+                    setState(() {
+                      clip.isAudioLinked = !clip.isAudioLinked;
+                      _statusMessage = clip.isAudioLinked
+                          ? 'Linked V1 Video & A1 Audio'
+                          : 'Unlinked A1 Audio (You can now select & delete A1 separately)';
+                    });
+                  },
+                  onDeleteClip: (clip) {
+                    _pushHistory();
+                    setState(() {
+                      _clips.removeWhere((c) => c.id == clip.id);
+                      if (_selectedClipId == clip.id) _selectedClipId = null;
+                      _statusMessage = 'Deleted clip: ${clip.name}';
+                    });
+                  },
                   onDeleteClipAudio: (clip) {
+                    _pushHistory();
                     setState(() {
                       clip.hasAudio = false;
                       _selectedClipTarget = 'video';
@@ -1465,15 +1672,31 @@ class _HomeScreenState extends State<HomeScreen> {
                     _player.setVolume(0.0);
                   },
                   onSelectLayer: _selectLayer,
-                  onToggleVisibility: (idx) => setState(
-                      () => _layers[idx].isVisible = !_layers[idx].isVisible),
-                  onDeleteLayer: (idx) => setState(() {
-                    final id = _layers[idx].id;
-                    if (_selectedLayerId == id) _selectedLayerId = null;
-                    _layerStyles.remove(id);
-                    _layers.removeAt(idx);
-                  }),
+                  onToggleVisibility: (idx) {
+                    _pushHistory();
+                    setState(
+                        () => _layers[idx].isVisible = !_layers[idx].isVisible);
+                  },
+                  onDeleteLayer: (idx) {
+                    _pushHistory();
+                    setState(() {
+                      final id = _layers[idx].id;
+                      if (_selectedLayerId == id) _selectedLayerId = null;
+                      _layerStyles.remove(id);
+                      _layers.removeAt(idx);
+                    });
+                  },
                   onLayerChanged: () => setState(() {}),
+                  onUndo: _undo,
+                  onRedo: _redo,
+                  onSaveProject: _saveProject,
+                  onLoadProject: _loadProject,
+                  onToggleAutoDucking: (v) => setState(() {
+                    _autoDucking = v;
+                    _statusMessage = v
+                        ? 'Auto-Ducking ON: Music lowers automatically during voice.'
+                        : 'Auto-Ducking OFF';
+                  }),
                 ),
               ),
             ],
@@ -1692,6 +1915,7 @@ class _HomeScreenState extends State<HomeScreen> {
           onDeleteClipAudio: () {
             final c = _selectedClip;
             if (c != null) {
+              _pushHistory();
               setState(() {
                 c.hasAudio = false;
                 _selectedClipTarget = 'video';
@@ -1703,6 +1927,7 @@ class _HomeScreenState extends State<HomeScreen> {
           onToggleClipLink: () {
             final c = _selectedClip;
             if (c != null) {
+              _pushHistory();
               setState(() => c.isAudioLinked = !c.isAudioLinked);
             }
           },
@@ -1905,6 +2130,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       onPressed: _isProcessing
                           ? null
                           : () {
+                              _pushHistory();
                               final newLayer = TimelineLayer(
                                 id: DateTime.now()
                                     .microsecondsSinceEpoch
@@ -1963,10 +2189,32 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
         _buildToolCard(
-          'Color Grading (Live Preview)',
+          'Color Grading & 1-Click Presets',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              DropdownButtonFormField<String>(
+                value: _selectedColorPreset,
+                decoration:
+                    const InputDecoration(labelText: '1-Click Color Preset'),
+                items: FFmpegService.colorPresets.keys
+                    .map((k) => DropdownMenuItem(value: k, child: Text(k)))
+                    .toList(),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) {
+                        final key = v ?? 'Default (Reset)';
+                        final preset = FFmpegService.colorPresets[key]!;
+                        _pushHistory();
+                        setState(() {
+                          _selectedColorPreset = key;
+                          _brightness = preset.brightness;
+                          _contrast = preset.contrast;
+                          _saturation = preset.saturation;
+                        });
+                      },
+              ),
+              const SizedBox(height: 8),
               Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
                 const Text('Brightness:', style: TextStyle(fontSize: 12)),
                 Text(_brightness.toStringAsFixed(2),
@@ -2014,11 +2262,15 @@ class _HomeScreenState extends State<HomeScreen> {
                   OutlinedButton(
                     onPressed: _isProcessing
                         ? null
-                        : () => setState(() {
+                        : () {
+                            _pushHistory();
+                            setState(() {
+                              _selectedColorPreset = 'Default (Reset)';
                               _brightness = 0.0;
                               _contrast = 1.0;
                               _saturation = 1.0;
-                            }),
+                            });
+                          },
                     child: const Text('Reset'),
                   ),
                   const SizedBox(width: 8),
@@ -2378,7 +2630,53 @@ class _HomeScreenState extends State<HomeScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _buildToolCard(
-          'Smart Compress (H.264)',
+          'Quick Export Presets (YouTube & Reels 9:16)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              DropdownButtonFormField<String>(
+                value: _selectedExportPreset,
+                decoration:
+                    const InputDecoration(labelText: 'Select Export Preset'),
+                items: const [
+                  DropdownMenuItem(
+                      value: 'youtube_1080p',
+                      child: Text('YouTube 1080p High (16:9)')),
+                  DropdownMenuItem(
+                      value: 'reels_9_16',
+                      child: Text('Reels / Shorts 9:16 (Blur BG)')),
+                  DropdownMenuItem(
+                      value: 'balanced_1080p',
+                      child: Text('Balanced Quality (Fast)')),
+                  DropdownMenuItem(
+                      value: 'small_size',
+                      child: Text('WhatsApp / Small File (720p)')),
+                ],
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(
+                        () => _selectedExportPreset = v ?? 'youtube_1080p'),
+              ),
+              const SizedBox(height: 10),
+              ElevatedButton.icon(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) => FFmpegService.exportWithPreset(
+                            path,
+                            preset: _selectedExportPreset,
+                            onProgress: onProg,
+                          ),
+                          'Exporting Preset',
+                        ),
+                icon: const Icon(Icons.rocket_launch_rounded, size: 16),
+                label: const Text('Export with Preset'),
+              ),
+            ],
+          ),
+        ),
+        _buildToolCard(
+          'Smart Compress (H.264 / GPU)',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -2675,13 +2973,24 @@ class _HomeScreenState extends State<HomeScreen> {
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
-              const SizedBox(height: 8),
+              SwitchListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Styled Pop-Up Box & Bold Outline',
+                    style: TextStyle(fontSize: 12)),
+                value: _styledPopUpSrt,
+                activeColor: const Color(0xFF06B6D4),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _styledPopUpSrt = v),
+              ),
               ElevatedButton(
                 onPressed: (_isProcessing || !hasVideos || _srtPath == null)
                     ? null
                     : () => _runTool(
                           (path, onProg) => FFmpegService.burnSubtitles(
                               path, _srtPath!,
+                              styledPopUp: _styledPopUpSrt,
                               onProgress: onProg),
                           'Burning Subtitles',
                         ),
