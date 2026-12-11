@@ -28,24 +28,44 @@ class AiToolsTab extends StatefulWidget {
 }
 
 class _AiToolsTabState extends State<AiToolsTab> {
-  // AI Voice Noise Removal
+  // 0A. AI Voice Noise Removal
   double _noiseStrength = 0.85;
   bool _cutLowRumble = true;
 
-  // Auto Silence Remover
+  // 0B. Studio Voice Enhancer
+  bool _warmBass = true;
+  bool _crispTreble = true;
+  double _targetLufs = -14.0;
+
+  // 0C. Ken Burns Image Animator
+  String? _kenBurnsImagePath;
+  String _kenBurnsMotion = 'zoom_in';
+  double _kenBurnsDuration = 6.0;
+
+  // 0D. Green Screen / Chroma Key
+  String? _greenScreenPath;
+  String _chromaKeyColor = '0x00FF00';
+  double _chromaSimilarity = 0.25;
+  double _chromaBlend = 0.10;
+  final _chromaStartCtrl = TextEditingController(text: '0');
+
+  // 1. Auto Silence Remover
   double _silenceThresholdDb = -30.0;
   double _minSilenceSec = 0.5;
 
-  // yt-dlp
+  // 2. yt-dlp
   final _urlCtrl = TextEditingController();
   bool _audioOnly = false;
 
-  // whisper.cpp
+  // 3. whisper.cpp + Styled Pop-Up Captions
   String _whisperLang = 'auto';
   String _whisperModel = 'small';
   bool _burnCaptions = true;
+  bool _styledPopUpCaptions = true;
+  String _captionColorAss = '&H0000FFFF'; // Yellow
+  double _captionFontSize = 24.0;
 
-  // Motion Graphics / Remotion
+  // 4. Motion Graphics / Remotion
   String _motionTemplate = 'slide_title';
   final _motionTextCtrl = TextEditingController(text: 'Subscribe Now!');
   final _motionStartCtrl = TextEditingController(text: '1');
@@ -56,6 +76,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
 
   @override
   void dispose() {
+    _chromaStartCtrl.dispose();
     _urlCtrl.dispose();
     _motionTextCtrl.dispose();
     _motionStartCtrl.dispose();
@@ -102,6 +123,67 @@ class _AiToolsTabState extends State<AiToolsTab> {
       widget.onVideoReady(out);
       widget.onStatusUpdate(
           false, 'Clean voice saved & loaded: ${p.basename(out)}', 1.0);
+    } catch (e) {
+      widget.onStatusUpdate(false, 'Error: $e', 0.0);
+    }
+  }
+
+  Future<void> _handleStudioVoice() async {
+    if (widget.activeVideoPath == null) return;
+    widget.onStatusUpdate(true, 'Mastering Studio Voice (-14 LUFS)...', 0.1);
+    try {
+      final out = await AiToolsService.enhanceStudioVoice(
+        widget.activeVideoPath!,
+        warmBass: _warmBass,
+        crispTreble: _crispTreble,
+        targetLufs: _targetLufs,
+        onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
+      );
+      widget.onOutputReady(out);
+      widget.onVideoReady(out);
+      widget.onStatusUpdate(
+          false, 'Studio voice mastered & loaded: ${p.basename(out)}', 1.0);
+    } catch (e) {
+      widget.onStatusUpdate(false, 'Error: $e', 0.0);
+    }
+  }
+
+  Future<void> _handleKenBurns() async {
+    if (_kenBurnsImagePath == null) return;
+    widget.onStatusUpdate(true, 'Creating Ken Burns 1080p clip...', 0.15);
+    try {
+      final out = await AiToolsService.createKenBurnsVideo(
+        _kenBurnsImagePath!,
+        durationSec: _kenBurnsDuration,
+        motion: _kenBurnsMotion,
+        onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
+      );
+      widget.onOutputReady(out);
+      widget.onVideoReady(out);
+      widget.onStatusUpdate(
+          false, 'Ken Burns clip added to timeline: ${p.basename(out)}', 1.0);
+    } catch (e) {
+      widget.onStatusUpdate(false, 'Error: $e', 0.0);
+    }
+  }
+
+  Future<void> _handleChromaKey() async {
+    if (widget.activeVideoPath == null || _greenScreenPath == null) return;
+    widget.onStatusUpdate(true, 'Removing green screen background...', 0.1);
+    try {
+      final out = await AiToolsService.applyChromaKeyOverlay(
+        widget.activeVideoPath!,
+        _greenScreenPath!,
+        keyColor: _chromaKeyColor,
+        similarity: _chromaSimilarity,
+        blend: _chromaBlend,
+        startSec: double.tryParse(_chromaStartCtrl.text) ?? 0.0,
+        onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
+      );
+      widget.onOutputReady(out);
+      widget.onVideoReady(out);
+      widget.onStatusUpdate(
+          false, 'Chroma Key applied & loaded: ${p.basename(out)}', 1.0);
     } catch (e) {
       widget.onStatusUpdate(false, 'Error: $e', 0.0);
     }
@@ -154,9 +236,15 @@ class _AiToolsTabState extends State<AiToolsTab> {
         language: _whisperLang,
         modelSize: _whisperModel,
         burnIntoVideo: _burnCaptions,
+        styledPopUp: _styledPopUpCaptions,
+        primaryColor: _captionColorAss,
+        fontSize: _captionFontSize.round(),
         onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
       );
       widget.onOutputReady(out);
+      if (_burnCaptions) {
+        widget.onVideoReady(out);
+      }
       widget.onStatusUpdate(
           false, 'Whisper done! Saved: ${p.basename(out)}', 1.0);
     } catch (e) {
@@ -180,6 +268,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
             widget.onStatusUpdate(true, 'Rendering motion graphic...', prog),
       );
       widget.onOutputReady(out);
+      widget.onVideoReady(out);
       widget.onStatusUpdate(
           false, 'Motion graphic saved: ${p.basename(out)}', 1.0);
     } catch (e) {
@@ -215,7 +304,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // 0. AI Voice Noise Removal (Offline Neural RNNoise)
+        // 0A. AI Voice Noise Removal (Offline Neural RNNoise)
         _card(
           'AI Voice Noise Removal (Offline Neural)',
           Column(
@@ -259,6 +348,243 @@ class _AiToolsTabState extends State<AiToolsTab> {
                 label: Text(AiToolsService.isRnnoiseReady
                     ? 'Remove Background Noise (AI Ready)'
                     : 'Remove Background Noise'),
+              ),
+            ],
+          ),
+        ),
+
+        // 0B. Studio Voice Enhancer (EQ + Compressor + -14 LUFS)
+        _card(
+          'Studio Voice Enhancer (Broadcast Master)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SwitchListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Rich Warm Bass Boost (140Hz)',
+                    style: TextStyle(fontSize: 12)),
+                value: _warmBass,
+                activeColor: const Color(0xFF06B6D4),
+                onChanged: busy ? null : (v) => setState(() => _warmBass = v),
+              ),
+              SwitchListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Crisp Vocal Clarity (4.5kHz)',
+                    style: TextStyle(fontSize: 12)),
+                value: _crispTreble,
+                activeColor: const Color(0xFFA855F7),
+                onChanged:
+                    busy ? null : (v) => setState(() => _crispTreble = v),
+              ),
+              DropdownButtonFormField<double>(
+                value: _targetLufs,
+                decoration:
+                    const InputDecoration(labelText: 'Loudness Normalization'),
+                items: const [
+                  DropdownMenuItem(
+                      value: -14.0,
+                      child: Text('-14 LUFS (YouTube / Reels Standard)')),
+                  DropdownMenuItem(
+                      value: -16.0, child: Text('-16 LUFS (Podcast / Soft)')),
+                  DropdownMenuItem(
+                      value: -12.0, child: Text('-12 LUFS (Extra Punchy)')),
+                ],
+                onChanged: busy
+                    ? null
+                    : (v) => setState(() => _targetLufs = v ?? -14.0),
+              ),
+              const SizedBox(height: 8),
+              ElevatedButton.icon(
+                onPressed:
+                    (busy || !widget.hasVideos) ? null : _handleStudioVoice,
+                icon: const Icon(Icons.mic_rounded, size: 16),
+                label: const Text('Enhance Studio Voice'),
+              ),
+            ],
+          ),
+        ),
+
+        // 0C. Ken Burns Image Animator (Photo to 1080p Clip)
+        _card(
+          'Ken Burns Photo Animator (Image to Video)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              OutlinedButton.icon(
+                onPressed: busy
+                    ? null
+                    : () async {
+                        final res = await FilePicker.platform
+                            .pickFiles(type: FileType.image);
+                        if (res != null && res.files.single.path != null) {
+                          setState(() =>
+                              _kenBurnsImagePath = res.files.single.path!);
+                        }
+                      },
+                icon: const Icon(Icons.image_rounded, size: 15),
+                label: Text(
+                  _kenBurnsImagePath == null
+                      ? 'Select Photo (JPG / PNG)'
+                      : p.basename(_kenBurnsImagePath!),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(height: 8),
+              DropdownButtonFormField<String>(
+                value: _kenBurnsMotion,
+                decoration: const InputDecoration(labelText: 'Camera Motion'),
+                items: const [
+                  DropdownMenuItem(
+                      value: 'zoom_in', child: Text('Smooth Zoom In')),
+                  DropdownMenuItem(
+                      value: 'zoom_out', child: Text('Smooth Zoom Out')),
+                  DropdownMenuItem(
+                      value: 'pan_right', child: Text('Cinematic Pan Right')),
+                  DropdownMenuItem(
+                      value: 'pan_left', child: Text('Cinematic Pan Left')),
+                ],
+                onChanged: busy
+                    ? null
+                    : (v) => setState(() => _kenBurnsMotion = v ?? 'zoom_in'),
+              ),
+              const SizedBox(height: 6),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Clip Duration:', style: TextStyle(fontSize: 12)),
+                  Text('${_kenBurnsDuration.toStringAsFixed(1)} sec',
+                      style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF06B6D4))),
+                ],
+              ),
+              Slider(
+                value: _kenBurnsDuration,
+                min: 3.0,
+                max: 15.0,
+                divisions: 24,
+                activeColor: const Color(0xFF06B6D4),
+                onChanged:
+                    busy ? null : (v) => setState(() => _kenBurnsDuration = v),
+              ),
+              ElevatedButton.icon(
+                onPressed: (busy || _kenBurnsImagePath == null)
+                    ? null
+                    : _handleKenBurns,
+                icon: const Icon(Icons.movie_filter_rounded, size: 16),
+                label: const Text('Animate Photo to Timeline'),
+              ),
+            ],
+          ),
+        ),
+
+        // 0D. Green Screen / Chroma Key
+        _card(
+          'Green Screen / Chroma Key Overlay',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              OutlinedButton.icon(
+                onPressed: busy
+                    ? null
+                    : () async {
+                        final res = await FilePicker.platform
+                            .pickFiles(type: FileType.media);
+                        if (res != null && res.files.single.path != null) {
+                          setState(
+                              () => _greenScreenPath = res.files.single.path!);
+                        }
+                      },
+                icon: const Icon(Icons.layers_clear_rounded, size: 15),
+                label: Text(
+                  _greenScreenPath == null
+                      ? 'Select Green Screen Video/Image'
+                      : p.basename(_greenScreenPath!),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: _chromaKeyColor,
+                      decoration: const InputDecoration(labelText: 'Key Color'),
+                      items: const [
+                        DropdownMenuItem(
+                            value: '0x00FF00', child: Text('Green Screen')),
+                        DropdownMenuItem(
+                            value: '0x0000FF', child: Text('Blue Screen')),
+                      ],
+                      onChanged: busy
+                          ? null
+                          : (v) => setState(
+                              () => _chromaKeyColor = v ?? '0x00FF00'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: _chromaStartCtrl,
+                      keyboardType: TextInputType.number,
+                      decoration:
+                          const InputDecoration(labelText: 'Start (sec)'),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Color Tolerance (Similarity):',
+                      style: TextStyle(fontSize: 12)),
+                  Text(_chromaSimilarity.toStringAsFixed(2),
+                      style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.greenAccent)),
+                ],
+              ),
+              Slider(
+                value: _chromaSimilarity,
+                min: 0.05,
+                max: 0.60,
+                activeColor: Colors.greenAccent,
+                onChanged:
+                    busy ? null : (v) => setState(() => _chromaSimilarity = v),
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Edge Softness (Blend):',
+                      style: TextStyle(fontSize: 12)),
+                  Text(_chromaBlend.toStringAsFixed(2),
+                      style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF06B6D4))),
+                ],
+              ),
+              Slider(
+                value: _chromaBlend,
+                min: 0.0,
+                max: 0.30,
+                activeColor: const Color(0xFF06B6D4),
+                onChanged:
+                    busy ? null : (v) => setState(() => _chromaBlend = v),
+              ),
+              ElevatedButton.icon(
+                onPressed: (busy ||
+                        !widget.hasVideos ||
+                        _greenScreenPath == null)
+                    ? null
+                    : _handleChromaKey,
+                icon: const Icon(Icons.auto_fix_high_rounded, size: 16),
+                label: const Text('Apply Chroma Key'),
               ),
             ],
           ),
@@ -355,7 +681,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
           ),
         ),
 
-        // 3. whisper.cpp Auto Captions (Base + Small Models)
+        // 3. whisper.cpp Auto Captions (Standard & Styled Pop-Up)
         _card(
           'whisper.cpp Auto-Captions (Offline AI)',
           Column(
@@ -409,6 +735,63 @@ class _AiToolsTabState extends State<AiToolsTab> {
                 onChanged:
                     busy ? null : (v) => setState(() => _burnCaptions = v),
               ),
+              if (_burnCaptions) ...[
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Styled Pop-Up Box & Bold Outline',
+                      style: TextStyle(fontSize: 12)),
+                  value: _styledPopUpCaptions,
+                  activeColor: const Color(0xFF06B6D4),
+                  onChanged: busy
+                      ? null
+                      : (v) => setState(() => _styledPopUpCaptions = v),
+                ),
+                Row(
+                  children: [
+                    Expanded(
+                      child: DropdownButtonFormField<String>(
+                        value: _captionColorAss,
+                        decoration:
+                            const InputDecoration(labelText: 'Caption Color'),
+                        items: const [
+                          DropdownMenuItem(
+                              value: '&H0000FFFF', child: Text('Yellow')),
+                          DropdownMenuItem(
+                              value: '&H00FFFF00', child: Text('Cyan')),
+                          DropdownMenuItem(
+                              value: '&H00FFFFFF', child: Text('White')),
+                        ],
+                        onChanged: busy
+                            ? null
+                            : (v) => setState(
+                                () => _captionColorAss = v ?? '&H0000FFFF'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('Size: ${_captionFontSize.round()}',
+                              style: const TextStyle(fontSize: 11)),
+                          Slider(
+                            value: _captionFontSize,
+                            min: 18,
+                            max: 36,
+                            divisions: 18,
+                            activeColor: const Color(0xFF06B6D4),
+                            onChanged: busy
+                                ? null
+                                : (v) =>
+                                    setState(() => _captionFontSize = v),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ],
               ElevatedButton.icon(
                 onPressed: (busy || !widget.hasVideos) ? null : _handleWhisper,
                 icon: const Icon(Icons.closed_caption_rounded, size: 16),
