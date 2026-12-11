@@ -9,6 +9,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
 import '../services/ffmpeg_service.dart';
+import '../services/ai_tools_service.dart';
 import '../widgets/properties_panel.dart';
 import '../widgets/timeline_panel.dart';
 import '../widgets/ai_tools_tab.dart';
@@ -38,10 +39,12 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _isDragging = false;
   bool _batchMode = true;
   bool _autoDucking = true;
+  bool _isFullScreen = false;
   String _gpuMode = 'cpu'; // 'cpu', 'nvenc', 'qsv'
 
   double _progress = 0.0;
-  int _selectedTab = 0; // 0: Props, 1: Edit, 2: Video, 3: Audio, 4: Convert, 5: Pro, 6: AI
+  // Tabs: 0: Props, 1: Text, 2: Edit, 3: Video, 4: Audio, 5: Convert, 6: Pro, 7: AI
+  int _selectedTab = 0;
   String? _outputFolder;
   String? _lastOutputPath;
   String? _previewPath;
@@ -71,6 +74,7 @@ class _HomeScreenState extends State<HomeScreen> {
   String _selectedTransition = 'dissolve';
   double _transitionDuration = 1.0;
 
+  // Text Tab & Typography State
   final _textController = TextEditingController(text: 'FFmpeg Studio');
   final _textStartController = TextEditingController(text: '0');
   final _textEndController = TextEditingController(text: '10');
@@ -79,6 +83,25 @@ class _HomeScreenState extends State<HomeScreen> {
   double _textSize = 48;
   String _selectedFontName = 'Arial';
   String? _customFontPath;
+  String _textAlign = 'center'; // 'left', 'center', 'right'
+  String _textCase = 'normal'; // 'normal', 'upper', 'lower', 'title'
+  double _letterSpacing = 0.0;
+  double _lineSpacing = 1.2;
+  double _textBgOpacity = 0.55;
+  bool _textIsBold = true;
+
+  // Captions & In-App SRT Editor inside Text Tab
+  String _whisperLang = 'auto';
+  String _whisperModel = 'medium';
+  bool _burnImmediately = false;
+  bool _styledPopUpCaptions = true;
+  String _captionColorAss = '&H0000FFFF'; // Yellow
+  double _captionFontSize = 24.0;
+  double _captionBgOpacity = 0.65;
+  String _selectedCaptionFontPreset = 'Tahoma (Urdu/Arabic)';
+  String? _customCaptionFontPath;
+  String? _activeSrtPath;
+  List<SrtCue> _srtCues = [];
 
   String _selectedColorPreset = 'Default (Reset)';
   double _brightness = 0.0;
@@ -139,6 +162,10 @@ class _HomeScreenState extends State<HomeScreen> {
       _customFontPath ??
       FFmpegService.windowsFonts[_selectedFontName] ??
       r'C:\Windows\Fonts\arial.ttf';
+
+  String? get _effectiveCaptionFontPath =>
+      _customCaptionFontPath ??
+      FFmpegService.windowsFonts[_selectedCaptionFontPreset];
 
   double get _currentSec => _currentPos.inMilliseconds / 1000.0;
   double get _totalSec {
@@ -371,6 +398,86 @@ class _HomeScreenState extends State<HomeScreen> {
     await _loadPreview(path, autoPlay: autoPlay);
   }
 
+  void _addShapeLayer(String shapeType) {
+    _pushHistory();
+    final labels = {
+      'rectangle': 'Rectangle Box',
+      'circle': 'Circle Shape',
+      'rounded_box': 'Rounded Box',
+      'line': 'Accent Line',
+    };
+    final newLayer = TimelineLayer(
+      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      type: 'shape',
+      name: labels[shapeType] ?? 'Shape',
+      content: shapeType,
+      startSec: _currentSec,
+      endSec: _currentSec + 5.0,
+      position: 'center',
+      size: 160,
+      color: 'cyan',
+      bgOpacity: 0.75,
+    );
+    setState(() {
+      _layers.add(newLayer);
+      _layerStyles[newLayer.id] = LayerStyle();
+      _selectedLayerId = newLayer.id;
+      _selectedClipId = null;
+      _selectedTab = 0;
+      _statusMessage =
+          'Added ${newLayer.name} to timeline (Drag on video to position).';
+    });
+  }
+
+  void _addPresetTextLayer(String presetKind) {
+    _pushHistory();
+    String defaultTxt = _textController.text.trim();
+    double sizeVal = _textSize;
+    String posVal = _textPosition;
+
+    if (presetKind == 'title') {
+      defaultTxt = defaultTxt.isEmpty ? 'Main Heading Title' : defaultTxt;
+      sizeVal = 64;
+      posVal = 'center';
+    } else if (presetKind == 'subtitle') {
+      defaultTxt = defaultTxt.isEmpty ? 'Subtitle Caption Text' : defaultTxt;
+      sizeVal = 42;
+      posVal = 'bottom';
+    } else if (presetKind == 'body') {
+      defaultTxt = defaultTxt.isEmpty ? 'Body description text' : defaultTxt;
+      sizeVal = 30;
+      posVal = 'bottom_left';
+    }
+
+    _textController.text = defaultTxt;
+    final newLayer = TimelineLayer(
+      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      type: 'text',
+      name: defaultTxt,
+      content: defaultTxt,
+      startSec: _currentSec,
+      endSec: _currentSec + 5.0,
+      position: posVal,
+      size: sizeVal.round(),
+      color: _textColor,
+      fontPath: _activeFontPath,
+      align: _textAlign,
+      textCase: _textCase,
+      letterSpacing: _letterSpacing,
+      lineSpacing: _lineSpacing,
+      bgOpacity: _textBgOpacity,
+      isBold: _textIsBold,
+    );
+    setState(() {
+      _layers.add(newLayer);
+      _layerStyles[newLayer.id] = LayerStyle();
+      _selectedLayerId = newLayer.id;
+      _selectedClipId = null;
+      _propTextController.text = defaultTxt;
+      _statusMessage = 'Added text layer: $defaultTxt';
+    });
+  }
+
   void _selectClip(VideoClipItem clip, String target) async {
     setState(() {
       _selectedClipId = clip.id;
@@ -378,8 +485,8 @@ class _HomeScreenState extends State<HomeScreen> {
       _selectedLayerId = null;
       _selectedTab = 0;
       _statusMessage = target == 'audio'
-          ? 'Selected Audio Track (A1) for ${clip.name}'
-          : 'Selected Video Clip (V1): ${clip.name}';
+          ? 'Selected Audio Track (A1) for ${clip.name} — Press Backspace to delete'
+          : 'Selected Video Clip (V1): ${clip.name} — Press Backspace to delete';
     });
     if (_previewPath != clip.path) {
       await _loadPreview(clip.path, autoPlay: false);
@@ -393,10 +500,24 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       _selectedLayerId = layer.id;
       _selectedClipId = null;
-      _selectedTab = 0;
       _layerStyles.putIfAbsent(layer.id, () => LayerStyle());
-      if (layer.type == 'text') _propTextController.text = layer.content;
-      _statusMessage = 'Selected ${layer.type.toUpperCase()}: ${layer.name}';
+      if (layer.type == 'text') {
+        _propTextController.text = layer.content;
+        _textController.text = layer.content;
+        _textSize = layer.size.toDouble();
+        _textColor = layer.color;
+        _textAlign = layer.align;
+        _textCase = layer.textCase;
+        _letterSpacing = layer.letterSpacing;
+        _lineSpacing = layer.lineSpacing;
+        _textBgOpacity = layer.bgOpacity;
+        _textIsBold = layer.isBold;
+        _selectedTab = 1; // Open Text Tab directly
+      } else {
+        _selectedTab = 0;
+      }
+      _statusMessage =
+          'Selected ${layer.type.toUpperCase()}: ${layer.name} — Press Backspace to delete';
     });
   }
 
@@ -425,6 +546,10 @@ class _HomeScreenState extends State<HomeScreen> {
         setState(() {
           _clips.removeWhere((c) => c.id == clip.id);
           _selectedClipId = _clips.isNotEmpty ? _clips.last.id : null;
+          if (_clips.isEmpty) {
+            _previewPath = null;
+            _player.stop();
+          }
           _statusMessage = 'Video clip deleted from timeline.';
         });
       }
@@ -477,6 +602,10 @@ class _HomeScreenState extends State<HomeScreen> {
         return const Color(0xFF06B6D4);
       case 'red':
         return Colors.redAccent;
+      case 'green':
+        return Colors.greenAccent;
+      case 'purple':
+        return const Color(0xFFA855F7);
       case 'black':
         return Colors.black;
       default:
@@ -785,6 +914,12 @@ class _HomeScreenState extends State<HomeScreen> {
                   size: size.round(),
                   color: _textColor,
                   fontPath: _activeFontPath,
+                  align: _textAlign,
+                  textCase: _textCase,
+                  letterSpacing: _letterSpacing,
+                  lineSpacing: _lineSpacing,
+                  bgOpacity: _textBgOpacity,
+                  isBold: _textIsBold,
                 );
                 setState(() => _layers.add(newLayer));
                 _selectLayer(newLayer);
@@ -891,12 +1026,200 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  // Whisper & SRT Editor handlers inside Text Tab
+  Future<void> _handleDownloadWhisperModelOnly() async {
+    setState(() {
+      _isProcessing = true;
+      _progress = 0.02;
+      _statusMessage = 'Downloading Whisper $_whisperModel model...';
+    });
+    try {
+      await AiToolsService.downloadWhisperModel(
+        _whisperModel,
+        onProgress: (msg, prog) => setState(() {
+          _statusMessage = msg;
+          _progress = prog;
+        }),
+      );
+      setState(() {
+        _statusMessage = 'Whisper $_whisperModel model ready offline!';
+      });
+    } catch (e) {
+      setState(() => _statusMessage = 'Error: $e');
+    } finally {
+      setState(() => _isProcessing = false);
+    }
+  }
+
+  Future<void> _handleGenerateCaptions() async {
+    final activeVid = _activePreviewClip?.path;
+    if (activeVid == null) return;
+    setState(() {
+      _isProcessing = true;
+      _progress = 0.05;
+      _statusMessage = 'Running offline whisper.cpp ($_whisperModel)...';
+    });
+    try {
+      final srtPath = await AiToolsService.generateAutoCaptions(
+        activeVid,
+        language: _whisperLang,
+        modelSize: _whisperModel,
+        burnIntoVideo: false,
+        onProgress: (msg, prog) => setState(() {
+          _statusMessage = msg;
+          _progress = prog;
+        }),
+      );
+      final loadedCues = await AiToolsService.loadSrtFile(srtPath);
+      setState(() {
+        _activeSrtPath = srtPath;
+        _srtCues = loadedCues;
+        _lastOutputPath = srtPath;
+      });
+
+      if (_burnImmediately) {
+        final burnedOut = await AiToolsService.burnEditedSrt(
+          activeVid,
+          srtPath,
+          styledPopUp: _styledPopUpCaptions,
+          primaryColor: _captionColorAss,
+          fontSize: _captionFontSize.round(),
+          customFontPath: _effectiveCaptionFontPath,
+          bgOpacity: _captionBgOpacity,
+          onProgress: (msg, prog) => setState(() {
+            _statusMessage = msg;
+            _progress = prog;
+          }),
+        );
+        setState(() {
+          _lastOutputPath = burnedOut;
+          _statusMessage =
+              'Captions loaded in editor & burned: ${p.basename(burnedOut)}';
+        });
+        await _addMediaToTimeline(burnedOut, autoPlay: true);
+      } else {
+        setState(() {
+          _statusMessage =
+              'Generated ${loadedCues.length} caption lines — edit in Text Tab & click Burn!';
+        });
+      }
+    } catch (e) {
+      setState(() => _statusMessage = 'Error: $e');
+    } finally {
+      setState(() => _isProcessing = false);
+    }
+  }
+
+  Future<void> _handleOpenExistingSrt() async {
+    final res = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['srt'],
+    );
+    if (res == null || res.files.single.path == null) return;
+    final path = res.files.single.path!;
+    final cues = await AiToolsService.loadSrtFile(path);
+    setState(() {
+      _activeSrtPath = path;
+      _srtCues = cues;
+      _statusMessage = 'Loaded ${cues.length} lines from ${p.basename(path)}';
+    });
+  }
+
+  Future<void> _handleSaveSrtOnly() async {
+    if (_activeSrtPath == null || _srtCues.isEmpty) return;
+    await AiToolsService.saveSrtCues(_activeSrtPath!, _srtCues);
+    setState(() {
+      _lastOutputPath = _activeSrtPath;
+      _statusMessage = 'Saved edited SRT: ${p.basename(_activeSrtPath!)}';
+    });
+  }
+
+  Future<void> _handleBurnEditedSrt() async {
+    final activeVid = _activePreviewClip?.path;
+    if (activeVid == null || _activeSrtPath == null || _srtCues.isEmpty) return;
+    setState(() {
+      _isProcessing = true;
+      _progress = 0.1;
+      _statusMessage = 'Saving & burning edited captions...';
+    });
+    try {
+      await AiToolsService.saveSrtCues(_activeSrtPath!, _srtCues);
+      final out = await AiToolsService.burnEditedSrt(
+        activeVid,
+        _activeSrtPath!,
+        styledPopUp: _styledPopUpCaptions,
+        primaryColor: _captionColorAss,
+        fontSize: _captionFontSize.round(),
+        customFontPath: _effectiveCaptionFontPath,
+        bgOpacity: _captionBgOpacity,
+        onProgress: (msg, prog) => setState(() {
+          _statusMessage = msg;
+          _progress = prog;
+        }),
+      );
+      setState(() {
+        _lastOutputPath = out;
+        _statusMessage = 'Burned edited captions: ${p.basename(out)}';
+      });
+      await _addMediaToTimeline(out, autoPlay: true);
+    } catch (e) {
+      setState(() => _statusMessage = 'Error: $e');
+    } finally {
+      setState(() => _isProcessing = false);
+    }
+  }
+
   bool get _canPreviewLastOutput {
     if (_lastOutputPath == null || !File(_lastOutputPath!).existsSync()) {
       return false;
     }
     const playable = {'.mp4', '.mov', '.mkv', '.avi', '.webm', '.mp3', '.wav'};
     return playable.contains(p.extension(_lastOutputPath!).toLowerCase());
+  }
+
+  Widget _buildShapePreviewWidget(TimelineLayer layer) {
+    final s = (layer.size * 0.55).clamp(24.0, 220.0);
+    final col = _colorFromName(layer.color).withOpacity(layer.bgOpacity.clamp(0.15, 1.0));
+    final kind = layer.content.toLowerCase();
+
+    if (kind.contains('circle')) {
+      return Container(
+        width: s,
+        height: s,
+        decoration: BoxDecoration(
+          color: col,
+          shape: BoxShape.circle,
+          border: Border.all(color: Colors.white54, width: 1.5),
+        ),
+      );
+    } else if (kind.contains('round')) {
+      return Container(
+        width: s * 1.5,
+        height: s * 0.85,
+        decoration: BoxDecoration(
+          color: col,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: Colors.white54, width: 1.5),
+        ),
+      );
+    } else if (kind.contains('line')) {
+      return Container(
+        width: s * 2.0,
+        height: 6,
+        decoration: BoxDecoration(
+          color: col,
+          borderRadius: BorderRadius.circular(3),
+        ),
+      );
+    }
+    return Container(
+      width: s * 1.4,
+      height: s * 0.85,
+      decoration: BoxDecoration(
+        color: col,
+        border: Border.all(color: Colors.white54, width: 1.5),
+      ),
+    );
   }
 
   @override
@@ -920,197 +1243,212 @@ class _HomeScreenState extends State<HomeScreen> {
           () => _pixelsPerSecond = (_pixelsPerSecond - 8.0).clamp(8.0, 120.0)),
       onUndo: _undo,
       onRedo: _redo,
+      onToggleFullScreen: () =>
+          setState(() => _isFullScreen = !_isFullScreen),
+      onExitFullScreen: () {
+        if (_isFullScreen) setState(() => _isFullScreen = false);
+      },
       child: Scaffold(
-        appBar: PreferredSize(
-          preferredSize: const Size.fromHeight(60),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 20),
-            decoration: BoxDecoration(
-              color: const Color(0xFF151E32),
-              border: Border(
-                  bottom: BorderSide(color: Colors.white.withAlpha(18))),
-            ),
-            child: Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(7),
+        appBar: _isFullScreen
+            ? null
+            : PreferredSize(
+                preferredSize: const Size.fromHeight(60),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 20),
                   decoration: BoxDecoration(
-                    gradient: const LinearGradient(
-                        colors: [Color(0xFF06B6D4), Color(0xFFA855F7)]),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: const Icon(Icons.bolt, color: Colors.white, size: 20),
-                ),
-                const SizedBox(width: 12),
-                const Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text('FFmpeg Studio',
-                        style: TextStyle(
-                            fontSize: 17,
-                            fontWeight: FontWeight.bold,
-                            letterSpacing: 0.5)),
-                    Text('Multi-Layer Video & AI Editor',
-                        style: TextStyle(fontSize: 11, color: Colors.white54)),
-                  ],
-                ),
-                const Spacer(),
-                // Hardware Acceleration (GPU) Selector
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF0B1120),
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(
-                      color: _gpuMode != 'cpu'
-                          ? Colors.greenAccent.withAlpha(140)
-                          : Colors.white.withAlpha(20),
-                    ),
-                  ),
-                  child: DropdownButtonHideUnderline(
-                    child: DropdownButton<String>(
-                      value: _gpuMode,
-                      dropdownColor: const Color(0xFF151E32),
-                      style:
-                          const TextStyle(fontSize: 12, color: Colors.white70),
-                      icon: const Icon(Icons.memory_rounded,
-                          size: 15, color: Colors.greenAccent),
-                      items: const [
-                        DropdownMenuItem(
-                            value: 'cpu', child: Text('Render: CPU (x264)')),
-                        DropdownMenuItem(
-                            value: 'nvenc',
-                            child: Text('GPU: NVIDIA NVENC')),
-                        DropdownMenuItem(
-                            value: 'qsv', child: Text('GPU: Intel QSV')),
-                      ],
-                      onChanged: _isProcessing
-                          ? null
-                          : (v) {
-                              setState(() {
-                                _gpuMode = v ?? 'cpu';
-                                FFmpegService.gpuMode = _gpuMode;
-                                _statusMessage =
-                                    'Hardware Encoder set to: ${_gpuMode.toUpperCase()}';
-                              });
-                            },
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Tooltip(
-                  message:
-                      _outputFolder ?? 'Default: Same folder as input video',
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF0B1120),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: _outputFolder != null
-                            ? const Color(0xFF06B6D4).withAlpha(150)
-                            : Colors.white.withAlpha(20),
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        InkWell(
-                          onTap: _isProcessing ? null : _pickOutputFolder,
-                          child: Row(
-                            children: [
-                              const Icon(Icons.folder_open_rounded,
-                                  size: 15, color: Color(0xFF06B6D4)),
-                              const SizedBox(width: 6),
-                              Text(
-                                _outputFolder == null
-                                    ? 'Output: Same Folder'
-                                    : 'Output: ${p.basename(_outputFolder!)}',
-                                style: const TextStyle(
-                                    fontSize: 12, color: Colors.white70),
-                              ),
-                            ],
-                          ),
-                        ),
-                        if (_outputFolder != null) ...[
-                          const SizedBox(width: 6),
-                          InkWell(
-                            onTap: _isProcessing ? null : _clearOutputFolder,
-                            child: const Icon(Icons.close_rounded,
-                                size: 14, color: Colors.redAccent),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF0B1120),
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: Colors.white.withAlpha(20)),
+                    color: const Color(0xFF151E32),
+                    border: Border(
+                        bottom: BorderSide(color: Colors.white.withAlpha(18))),
                   ),
                   child: Row(
                     children: [
-                      const Text('Batch Mode',
-                          style:
-                              TextStyle(fontSize: 12, color: Colors.white70)),
-                      const SizedBox(width: 4),
-                      Switch(
-                        value: _batchMode,
-                        activeColor: const Color(0xFF06B6D4),
-                        onChanged: _isProcessing
-                            ? null
-                            : (v) => setState(() => _batchMode = v),
+                      Container(
+                        padding: const EdgeInsets.all(7),
+                        decoration: BoxDecoration(
+                          gradient: const LinearGradient(
+                              colors: [Color(0xFF06B6D4), Color(0xFFA855F7)]),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: const Icon(Icons.bolt,
+                            color: Colors.white, size: 20),
                       ),
+                      const SizedBox(width: 12),
+                      const Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('FFmpeg Studio',
+                              style: TextStyle(
+                                  fontSize: 17,
+                                  fontWeight: FontWeight.bold,
+                                  letterSpacing: 0.5)),
+                          Text('Multi-Layer Video & AI Editor',
+                              style: TextStyle(
+                                  fontSize: 11, color: Colors.white54)),
+                        ],
+                      ),
+                      const Spacer(),
+                      // Hardware Acceleration (GPU) Selector
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF0B1120),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: _gpuMode != 'cpu'
+                                ? Colors.greenAccent.withAlpha(140)
+                                : Colors.white.withAlpha(20),
+                          ),
+                        ),
+                        child: DropdownButtonHideUnderline(
+                          child: DropdownButton<String>(
+                            value: _gpuMode,
+                            dropdownColor: const Color(0xFF151E32),
+                            style: const TextStyle(
+                                fontSize: 12, color: Colors.white70),
+                            icon: const Icon(Icons.memory_rounded,
+                                size: 15, color: Colors.greenAccent),
+                            items: const [
+                              DropdownMenuItem(
+                                  value: 'cpu',
+                                  child: Text('Render: CPU (x264)')),
+                              DropdownMenuItem(
+                                  value: 'nvenc',
+                                  child: Text('GPU: NVIDIA NVENC')),
+                              DropdownMenuItem(
+                                  value: 'qsv', child: Text('GPU: Intel QSV')),
+                            ],
+                            onChanged: _isProcessing
+                                ? null
+                                : (v) {
+                                    setState(() {
+                                      _gpuMode = v ?? 'cpu';
+                                      FFmpegService.gpuMode = _gpuMode;
+                                      _statusMessage =
+                                          'Hardware Encoder set to: ${_gpuMode.toUpperCase()}';
+                                    });
+                                  },
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Tooltip(
+                        message: _outputFolder ??
+                            'Default: Same folder as input video',
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF0B1120),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: _outputFolder != null
+                                  ? const Color(0xFF06B6D4).withAlpha(150)
+                                  : Colors.white.withAlpha(20),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              InkWell(
+                                onTap:
+                                    _isProcessing ? null : _pickOutputFolder,
+                                child: Row(
+                                  children: [
+                                    const Icon(Icons.folder_open_rounded,
+                                        size: 15, color: Color(0xFF06B6D4)),
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      _outputFolder == null
+                                          ? 'Output: Same Folder'
+                                          : 'Output: ${p.basename(_outputFolder!)}',
+                                      style: const TextStyle(
+                                          fontSize: 12, color: Colors.white70),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              if (_outputFolder != null) ...[
+                                const SizedBox(width: 6),
+                                InkWell(
+                                  onTap: _isProcessing
+                                      ? null
+                                      : _clearOutputFolder,
+                                  child: const Icon(Icons.close_rounded,
+                                      size: 14, color: Colors.redAccent),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF0B1120),
+                          borderRadius: BorderRadius.circular(20),
+                          border:
+                              Border.all(color: Colors.white.withAlpha(20)),
+                        ),
+                        child: Row(
+                          children: [
+                            const Text('Batch Mode',
+                                style: TextStyle(
+                                    fontSize: 12, color: Colors.white70)),
+                            const SizedBox(width: 4),
+                            Switch(
+                              value: _batchMode,
+                              activeColor: const Color(0xFF06B6D4),
+                              onChanged: _isProcessing
+                                  ? null
+                                  : (v) => setState(() => _batchMode = v),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      ElevatedButton.icon(
+                        onPressed: _isProcessing ? null : _pickVideos,
+                        icon: const Icon(Icons.add_rounded, size: 18),
+                        label: const Text('Add Videos'),
+                      ),
+                      if (hasVideos) ...[
+                        const SizedBox(width: 8),
+                        OutlinedButton(
+                          onPressed: _isProcessing
+                              ? null
+                              : () async {
+                                  _pushHistory();
+                                  await _player.stop();
+                                  setState(() {
+                                    _clips.clear();
+                                    _selectedClipId = null;
+                                    _layers.clear();
+                                    _layerStyles.clear();
+                                    _selectedLayerId = null;
+                                    _previewPath = null;
+                                    _currentPos = Duration.zero;
+                                    _statusMessage = 'Workspace cleared.';
+                                  });
+                                },
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: Colors.redAccent,
+                            side: BorderSide(
+                                color: Colors.redAccent.withAlpha(100)),
+                            padding: const EdgeInsets.symmetric(
+                                vertical: 13, horizontal: 14),
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(10)),
+                          ),
+                          child: const Text('Clear'),
+                        ),
+                      ],
                     ],
                   ),
                 ),
-                const SizedBox(width: 10),
-                ElevatedButton.icon(
-                  onPressed: _isProcessing ? null : _pickVideos,
-                  icon: const Icon(Icons.add_rounded, size: 18),
-                  label: const Text('Add Videos'),
-                ),
-                if (hasVideos) ...[
-                  const SizedBox(width: 8),
-                  OutlinedButton(
-                    onPressed: _isProcessing
-                        ? null
-                        : () async {
-                            _pushHistory();
-                            await _player.stop();
-                            setState(() {
-                              _clips.clear();
-                              _selectedClipId = null;
-                              _layers.clear();
-                              _layerStyles.clear();
-                              _selectedLayerId = null;
-                              _previewPath = null;
-                              _currentPos = Duration.zero;
-                              _statusMessage = 'Workspace cleared.';
-                            });
-                          },
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: Colors.redAccent,
-                      side: BorderSide(color: Colors.redAccent.withAlpha(100)),
-                      padding: const EdgeInsets.symmetric(
-                          vertical: 13, horizontal: 14),
-                      shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10)),
-                    ),
-                    child: const Text('Clear'),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
+              ),
         body: DropTarget(
           onDragEntered: (_) => setState(() => _isDragging = true),
           onDragExited: (_) => setState(() => _isDragging = false),
@@ -1143,11 +1481,13 @@ class _HomeScreenState extends State<HomeScreen> {
                 flex: 6,
                 child: Row(
                   children: [
-                    // Video Preview Canvas
+                    // Video Preview Canvas (Expands to Full Window when _isFullScreen is true)
                     Expanded(
                       flex: 6,
                       child: Container(
-                        margin: const EdgeInsets.fromLTRB(14, 12, 8, 8),
+                        margin: _isFullScreen
+                            ? const EdgeInsets.all(6)
+                            : const EdgeInsets.fromLTRB(14, 12, 8, 8),
                         decoration: BoxDecoration(
                           color: _isDragging
                               ? const Color(0xFF06B6D4).withAlpha(30)
@@ -1180,13 +1520,14 @@ class _HomeScreenState extends State<HomeScreen> {
                                           color: Color(0xFF06B6D4)),
                                     ),
                                     const SizedBox(height: 14),
-                                    const Text('Drag & Drop Videos or Audio Here',
+                                    const Text(
+                                        'Drag & Drop Videos or Audio Here',
                                         style: TextStyle(
                                             fontSize: 16,
                                             fontWeight: FontWeight.bold)),
                                     const SizedBox(height: 4),
                                     const Text(
-                                        'Shortcuts: Space (Play) • Ctrl+B (Split) • Ctrl+Z/Y (Undo/Redo) • Ctrl +/- (Zoom)',
+                                        'Shortcuts: Space (Play) • Backspace (Delete) • F (Fullscreen) • Ctrl+Z/Y (Undo/Redo)',
                                         style: TextStyle(
                                             fontSize: 11.5,
                                             color: Colors.white54)),
@@ -1231,31 +1572,52 @@ class _HomeScreenState extends State<HomeScreen> {
                                           ),
                                         ),
                                         const Spacer(),
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                              horizontal: 8, vertical: 3),
-                                          decoration: BoxDecoration(
-                                            color: const Color(0xFFA855F7)
-                                                .withAlpha(35),
-                                            borderRadius:
-                                                BorderRadius.circular(12),
+                                        if (_isFullScreen)
+                                          OutlinedButton.icon(
+                                            style: OutlinedButton.styleFrom(
+                                              foregroundColor:
+                                                  Colors.amberAccent,
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                      horizontal: 10,
+                                                      vertical: 4),
+                                              minimumSize: Size.zero,
+                                            ),
+                                            onPressed: () => setState(
+                                                () => _isFullScreen = false),
+                                            icon: const Icon(
+                                                Icons.fullscreen_exit_rounded,
+                                                size: 15),
+                                            label: const Text(
+                                                'Exit Fullscreen [Esc]',
+                                                style: TextStyle(fontSize: 11)),
+                                          )
+                                        else
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(
+                                                horizontal: 8, vertical: 3),
+                                            decoration: BoxDecoration(
+                                              color: const Color(0xFFA855F7)
+                                                  .withAlpha(35),
+                                              borderRadius:
+                                                  BorderRadius.circular(12),
+                                            ),
+                                            child: const Row(
+                                              children: [
+                                                Icon(Icons.open_with_rounded,
+                                                    size: 12,
+                                                    color: Color(0xFFA855F7)),
+                                                SizedBox(width: 4),
+                                                Text('LIVE TRANSFORM PREVIEW',
+                                                    style: TextStyle(
+                                                        fontSize: 10,
+                                                        fontWeight:
+                                                            FontWeight.bold,
+                                                        color:
+                                                            Color(0xFFA855F7))),
+                                              ],
+                                            ),
                                           ),
-                                          child: const Row(
-                                            children: [
-                                              Icon(Icons.open_with_rounded,
-                                                  size: 12,
-                                                  color: Color(0xFFA855F7)),
-                                              SizedBox(width: 4),
-                                              Text('LIVE TRANSFORM PREVIEW',
-                                                  style: TextStyle(
-                                                      fontSize: 10,
-                                                      fontWeight:
-                                                          FontWeight.bold,
-                                                      color:
-                                                          Color(0xFFA855F7))),
-                                            ],
-                                          ),
-                                        ),
                                       ],
                                     ),
                                   ),
@@ -1391,7 +1753,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                                                       : Colors
                                                                           .white
                                                                           .withAlpha(
-                                                                              50),
+                                                                              40),
                                                                   width: isSel
                                                                       ? 2
                                                                       : 1,
@@ -1415,36 +1777,43 @@ class _HomeScreenState extends State<HomeScreen> {
                                                                       fit: BoxFit
                                                                           .contain,
                                                                     )
-                                                                  : Container(
-                                                                      padding: const EdgeInsets
-                                                                          .symmetric(
-                                                                          horizontal:
-                                                                              10,
-                                                                          vertical:
-                                                                              5),
-                                                                      decoration:
-                                                                          BoxDecoration(
-                                                                        color: Colors
-                                                                            .black
-                                                                            .withAlpha(130),
-                                                                        borderRadius:
-                                                                            BorderRadius.circular(5),
-                                                                      ),
-                                                                      child:
-                                                                          Text(
-                                                                        layer
-                                                                            .content,
-                                                                        style:
-                                                                            TextStyle(
-                                                                          color:
-                                                                              _colorFromName(layer.color),
-                                                                          fontSize: (layer.size * 0.45)
-                                                                              .clamp(12.0, 48.0),
-                                                                          fontWeight:
-                                                                              FontWeight.bold,
+                                                                  : layer.type ==
+                                                                          'shape'
+                                                                      ? _buildShapePreviewWidget(
+                                                                          layer)
+                                                                      : Container(
+                                                                          padding: const EdgeInsets
+                                                                              .symmetric(
+                                                                              horizontal:
+                                                                                  10,
+                                                                              vertical:
+                                                                                  5),
+                                                                          decoration:
+                                                                              BoxDecoration(
+                                                                            color: Colors
+                                                                                .black
+                                                                                .withOpacity(layer.bgOpacity.clamp(0.0, 1.0)),
+                                                                            borderRadius:
+                                                                                BorderRadius.circular(5),
+                                                                          ),
+                                                                          child:
+                                                                              Text(
+                                                                            layer
+                                                                                .formattedText,
+                                                                            textAlign: layer.align == 'left'
+                                                                                ? TextAlign.left
+                                                                                : layer.align == 'right'
+                                                                                    ? TextAlign.right
+                                                                                    : TextAlign.center,
+                                                                            style:
+                                                                                TextStyle(
+                                                                              color: _colorFromName(layer.color),
+                                                                              fontSize: (layer.size * 0.45).clamp(12.0, 48.0),
+                                                                              fontWeight: layer.isBold ? FontWeight.bold : FontWeight.normal,
+                                                                              height: layer.lineSpacing,
+                                                                            ),
+                                                                          ),
                                                                         ),
-                                                                      ),
-                                                                    ),
                                                             ),
                                                           ),
                                                         ),
@@ -1550,6 +1919,22 @@ class _HomeScreenState extends State<HomeScreen> {
                                             ),
                                           ),
                                         ),
+                                        const SizedBox(width: 4),
+                                        IconButton(
+                                          visualDensity: VisualDensity.compact,
+                                          tooltip: _isFullScreen
+                                              ? 'Exit Full Screen (Esc / F)'
+                                              : 'Full Screen Preview (F)',
+                                          icon: Icon(
+                                            _isFullScreen
+                                                ? Icons.fullscreen_exit_rounded
+                                                : Icons.fullscreen_rounded,
+                                            size: 22,
+                                            color: const Color(0xFF06B6D4),
+                                          ),
+                                          onPressed: () => setState(() =>
+                                              _isFullScreen = !_isFullScreen),
+                                        ),
                                       ],
                                     ),
                                   ),
@@ -1558,241 +1943,262 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ),
 
-                    // Right Inspector & Tools Panel
-                    Expanded(
-                      flex: 4,
-                      child: Container(
-                        margin: const EdgeInsets.fromLTRB(6, 12, 14, 8),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF151E32),
-                          borderRadius: BorderRadius.circular(14),
-                          border:
-                              Border.all(color: Colors.white.withAlpha(18)),
-                        ),
-                        child: Column(
-                          children: [
-                            Padding(
-                              padding: const EdgeInsets.all(6),
-                              child: Row(
-                                children: [
-                                  _buildTabButton(0, Icons.tune_rounded, 'Props'),
-                                  const SizedBox(width: 2),
-                                  _buildTabButton(
-                                      1, Icons.auto_fix_high_rounded, 'Edit'),
-                                  const SizedBox(width: 2),
-                                  _buildTabButton(
-                                      2, Icons.movie_filter_rounded, 'Video'),
-                                  const SizedBox(width: 2),
-                                  _buildTabButton(
-                                      3, Icons.audiotrack_rounded, 'Audio'),
-                                  const SizedBox(width: 2),
-                                  _buildTabButton(
-                                      4, Icons.transform_rounded, 'Convert'),
-                                  const SizedBox(width: 2),
-                                  _buildTabButton(
-                                      5, Icons.auto_awesome_rounded, 'Pro'),
-                                  const SizedBox(width: 2),
-                                  _buildTabButton(
-                                      6, Icons.smart_toy_rounded, 'AI'),
-                                ],
+                    // Right Inspector & Tools Panel (Hidden in Full Screen)
+                    if (!_isFullScreen)
+                      Expanded(
+                        flex: 4,
+                        child: Container(
+                          margin: const EdgeInsets.fromLTRB(6, 12, 14, 8),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF151E32),
+                            borderRadius: BorderRadius.circular(14),
+                            border:
+                                Border.all(color: Colors.white.withAlpha(18)),
+                          ),
+                          child: Column(
+                            children: [
+                              Padding(
+                                padding: const EdgeInsets.all(6),
+                                child: Row(
+                                  children: [
+                                    _buildTabButton(
+                                        0, Icons.tune_rounded, 'Props'),
+                                    const SizedBox(width: 2),
+                                    _buildTabButton(1,
+                                        Icons.text_fields_rounded, 'Text'),
+                                    const SizedBox(width: 2),
+                                    _buildTabButton(2,
+                                        Icons.auto_fix_high_rounded, 'Edit'),
+                                    const SizedBox(width: 2),
+                                    _buildTabButton(3,
+                                        Icons.movie_filter_rounded, 'Video'),
+                                    const SizedBox(width: 2),
+                                    _buildTabButton(
+                                        4, Icons.audiotrack_rounded, 'Audio'),
+                                    const SizedBox(width: 2),
+                                    _buildTabButton(5,
+                                        Icons.transform_rounded, 'Convert'),
+                                    const SizedBox(width: 2),
+                                    _buildTabButton(
+                                        6, Icons.auto_awesome_rounded, 'Pro'),
+                                    const SizedBox(width: 2),
+                                    _buildTabButton(
+                                        7, Icons.smart_toy_rounded, 'AI'),
+                                  ],
+                                ),
                               ),
-                            ),
-                            Divider(
-                                height: 1, color: Colors.white.withAlpha(18)),
-                            Expanded(
-                              child: SingleChildScrollView(
-                                padding: const EdgeInsets.all(14),
-                                child: _buildSelectedTabContent(hasVideos),
+                              Divider(
+                                  height: 1, color: Colors.white.withAlpha(18)),
+                              Expanded(
+                                child: SingleChildScrollView(
+                                  padding: const EdgeInsets.all(14),
+                                  child: _buildSelectedTabContent(hasVideos),
+                                ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
-                    ),
                   ],
                 ),
               ),
 
-              // Bottom Premiere Pro Multi-Track Timeline
-              Expanded(
-                flex: 4,
-                child: TimelinePanel(
-                  clips: _clips,
-                  selectedClipId: _selectedClipId,
-                  selectedClipTarget: _selectedClipTarget,
-                  layers: _layers,
-                  selectedLayerId: _selectedLayerId,
-                  previewPath: _previewPath,
-                  currentPos: _currentPos,
-                  totalDur: _totalDur,
-                  totalSec: _totalSec,
-                  isPlaying: _isPlaying,
-                  isProcessing: _isProcessing,
-                  pixelsPerSecond: _pixelsPerSecond,
-                  selectedTransition: _selectedTransition,
-                  canUndo: _undoStack.isNotEmpty,
-                  canRedo: _redoStack.isNotEmpty,
-                  autoDucking: _autoDucking,
-                  onPlayPause: () => _player.playOrPause(),
-                  onBladeSplit: _runBladeSplit,
-                  onAddLayer: _showAddLayerDialog,
-                  onExportTimeline: _exportTimeline,
-                  onZoomChanged: (v) => setState(() => _pixelsPerSecond = v),
-                  onZoomIn: () => setState(() => _pixelsPerSecond =
-                      (_pixelsPerSecond + 8.0).clamp(8.0, 120.0)),
-                  onZoomOut: () => setState(() => _pixelsPerSecond =
-                      (_pixelsPerSecond - 8.0).clamp(8.0, 120.0)),
-                  onSeek: _seekToSeconds,
-                  onSelectClip: _selectClip,
-                  onToggleClipLink: (clip) {
-                    _pushHistory();
-                    setState(() {
-                      clip.isAudioLinked = !clip.isAudioLinked;
-                      _statusMessage = clip.isAudioLinked
-                          ? 'Linked V1 Video & A1 Audio'
-                          : 'Unlinked A1 Audio (You can now select & delete A1 separately)';
-                    });
-                  },
-                  onDeleteClip: (clip) {
-                    _pushHistory();
-                    setState(() {
-                      _clips.removeWhere((c) => c.id == clip.id);
-                      if (_selectedClipId == clip.id) _selectedClipId = null;
-                      _statusMessage = 'Deleted clip: ${clip.name}';
-                    });
-                  },
-                  onDeleteClipAudio: (clip) {
-                    _pushHistory();
-                    setState(() {
-                      clip.hasAudio = false;
-                      _selectedClipTarget = 'video';
-                      _statusMessage =
-                          'Removed A1 Audio track from ${clip.name}';
-                    });
-                    _player.setVolume(0.0);
-                  },
-                  onSelectLayer: _selectLayer,
-                  onToggleVisibility: (idx) {
-                    _pushHistory();
-                    setState(
-                        () => _layers[idx].isVisible = !_layers[idx].isVisible);
-                  },
-                  onDeleteLayer: (idx) {
-                    _pushHistory();
-                    setState(() {
-                      final id = _layers[idx].id;
-                      if (_selectedLayerId == id) _selectedLayerId = null;
-                      _layerStyles.remove(id);
-                      _layers.removeAt(idx);
-                    });
-                  },
-                  onLayerChanged: () => setState(() {}),
-                  onUndo: _undo,
-                  onRedo: _redo,
-                  onSaveProject: _saveProject,
-                  onLoadProject: _loadProject,
-                  onToggleAutoDucking: (v) => setState(() {
-                    _autoDucking = v;
-                    _statusMessage = v
-                        ? 'Auto-Ducking ON: Music lowers automatically during voice.'
-                        : 'Auto-Ducking OFF';
-                  }),
+              // Bottom Premiere Pro Multi-Track Timeline (Hidden in Full Screen)
+              if (!_isFullScreen)
+                Expanded(
+                  flex: 4,
+                  child: TimelinePanel(
+                    clips: _clips,
+                    selectedClipId: _selectedClipId,
+                    selectedClipTarget: _selectedClipTarget,
+                    layers: _layers,
+                    selectedLayerId: _selectedLayerId,
+                    previewPath: _previewPath,
+                    currentPos: _currentPos,
+                    totalDur: _totalDur,
+                    totalSec: _totalSec,
+                    isPlaying: _isPlaying,
+                    isProcessing: _isProcessing,
+                    pixelsPerSecond: _pixelsPerSecond,
+                    selectedTransition: _selectedTransition,
+                    canUndo: _undoStack.isNotEmpty,
+                    canRedo: _redoStack.isNotEmpty,
+                    autoDucking: _autoDucking,
+                    onPlayPause: () => _player.playOrPause(),
+                    onBladeSplit: _runBladeSplit,
+                    onAddLayer: _showAddLayerDialog,
+                    onAddShape: _addShapeLayer,
+                    onExportTimeline: _exportTimeline,
+                    onZoomChanged: (v) => setState(() => _pixelsPerSecond = v),
+                    onZoomIn: () => setState(() => _pixelsPerSecond =
+                        (_pixelsPerSecond + 8.0).clamp(8.0, 120.0)),
+                    onZoomOut: () => setState(() => _pixelsPerSecond =
+                        (_pixelsPerSecond - 8.0).clamp(8.0, 120.0)),
+                    onSeek: _seekToSeconds,
+                    onSelectClip: _selectClip,
+                    onToggleClipLink: (clip) {
+                      _pushHistory();
+                      setState(() {
+                        clip.isAudioLinked = !clip.isAudioLinked;
+                        _statusMessage = clip.isAudioLinked
+                            ? 'Linked V1 Video & A1 Audio'
+                            : 'Unlinked A1 Audio (Press Backspace to delete A1 separately)';
+                      });
+                    },
+                    onDeleteClip: (clip) {
+                      _pushHistory();
+                      setState(() {
+                        _clips.removeWhere((c) => c.id == clip.id);
+                        if (_selectedClipId == clip.id) _selectedClipId = null;
+                        _statusMessage = 'Deleted clip: ${clip.name}';
+                      });
+                    },
+                    onDeleteClipAudio: (clip) {
+                      _pushHistory();
+                      setState(() {
+                        clip.hasAudio = false;
+                        _selectedClipTarget = 'video';
+                        _statusMessage =
+                            'Removed A1 Audio track from ${clip.name}';
+                      });
+                      _player.setVolume(0.0);
+                    },
+                    onSelectLayer: _selectLayer,
+                    onToggleVisibility: (idx) {
+                      _pushHistory();
+                      setState(() =>
+                          _layers[idx].isVisible = !_layers[idx].isVisible);
+                    },
+                    onDeleteLayer: (idx) {
+                      _pushHistory();
+                      setState(() {
+                        final id = _layers[idx].id;
+                        if (_selectedLayerId == id) _selectedLayerId = null;
+                        _layerStyles.remove(id);
+                        _layers.removeAt(idx);
+                      });
+                    },
+                    onLayerChanged: () => setState(() {}),
+                    onUndo: _undo,
+                    onRedo: _redo,
+                    onSaveProject: _saveProject,
+                    onLoadProject: _loadProject,
+                    onToggleAutoDucking: (v) => setState(() {
+                      _autoDucking = v;
+                      _statusMessage = v
+                          ? 'Auto-Ducking ON: Music lowers automatically during voice.'
+                          : 'Auto-Ducking OFF';
+                    }),
+                  ),
                 ),
-              ),
             ],
           ),
         ),
-        bottomNavigationBar: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-          decoration: BoxDecoration(
-            color: const Color(0xFF151E32),
-            border: Border(top: BorderSide(color: Colors.white.withAlpha(18))),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (_isProcessing) ...[
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(6),
-                  child: LinearProgressIndicator(
-                    minHeight: 5,
-                    value: _progress > 0 ? _progress : null,
-                    backgroundColor: const Color(0xFF0B1120),
-                    color: const Color(0xFF06B6D4),
-                  ),
+        bottomNavigationBar: _isFullScreen
+            ? null
+            : Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF151E32),
+                  border:
+                      Border(top: BorderSide(color: Colors.white.withAlpha(18))),
                 ),
-                const SizedBox(height: 6),
-              ],
-              Row(
-                children: [
-                  Icon(_isProcessing ? Icons.sync : Icons.info_outline_rounded,
-                      size: 15, color: const Color(0xFF06B6D4)),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(_statusMessage,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            fontSize: 12, color: Colors.white70)),
-                  ),
-                  if (_isProcessing && _progress > 0)
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 10, vertical: 3),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF06B6D4).withAlpha(35),
-                        borderRadius: BorderRadius.circular(12),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (_isProcessing) ...[
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(6),
+                        child: LinearProgressIndicator(
+                          minHeight: 5,
+                          value: _progress > 0 ? _progress : null,
+                          backgroundColor: const Color(0xFF0B1120),
+                          color: const Color(0xFF06B6D4),
+                        ),
                       ),
-                      child: Text(
-                        '${(_progress * 100).toStringAsFixed(0)}%',
-                        style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 12,
-                            color: Color(0xFF06B6D4)),
-                      ),
-                    ),
-                  if (!_isProcessing && _canPreviewLastOutput) ...[
-                    const SizedBox(width: 10),
-                    OutlinedButton.icon(
-                      onPressed: () =>
-                          _addMediaToTimeline(_lastOutputPath!, autoPlay: true),
-                      icon: const Icon(Icons.play_arrow_rounded, size: 15),
-                      label: const Text('Load Output to Timeline'),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: const Color(0xFFA855F7),
-                        side: BorderSide(
-                            color: const Color(0xFFA855F7).withAlpha(140)),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 6),
-                        shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(8)),
-                      ),
+                      const SizedBox(height: 6),
+                    ],
+                    Row(
+                      children: [
+                        Icon(
+                            _isProcessing
+                                ? Icons.sync
+                                : Icons.info_outline_rounded,
+                            size: 15,
+                            color: const Color(0xFF06B6D4)),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(_statusMessage,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  fontSize: 12, color: Colors.white70)),
+                        ),
+                        if (_isProcessing && _progress > 0)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF06B6D4).withAlpha(35),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text(
+                              '${(_progress * 100).toStringAsFixed(0)}%',
+                              style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 12,
+                                  color: Color(0xFF06B6D4)),
+                            ),
+                          ),
+                        if (!_isProcessing && _canPreviewLastOutput) ...[
+                          const SizedBox(width: 10),
+                          OutlinedButton.icon(
+                            onPressed: () => _addMediaToTimeline(
+                                _lastOutputPath!,
+                                autoPlay: true),
+                            icon:
+                                const Icon(Icons.play_arrow_rounded, size: 15),
+                            label: const Text('Load Output to Timeline'),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: const Color(0xFFA855F7),
+                              side: BorderSide(
+                                  color:
+                                      const Color(0xFFA855F7).withAlpha(140)),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 6),
+                              shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(8)),
+                            ),
+                          ),
+                        ],
+                        if (!_isProcessing &&
+                            (_lastOutputPath != null ||
+                                _outputFolder != null)) ...[
+                          const SizedBox(width: 10),
+                          OutlinedButton.icon(
+                            onPressed: _openOutputFolder,
+                            icon:
+                                const Icon(Icons.folder_open_rounded, size: 15),
+                            label: const Text('Open Output Folder'),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: const Color(0xFF06B6D4),
+                              side: BorderSide(
+                                  color:
+                                      const Color(0xFF06B6D4).withAlpha(120)),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 6),
+                              shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(8)),
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ],
-                  if (!_isProcessing &&
-                      (_lastOutputPath != null || _outputFolder != null)) ...[
-                    const SizedBox(width: 10),
-                    OutlinedButton.icon(
-                      onPressed: _openOutputFolder,
-                      icon: const Icon(Icons.folder_open_rounded, size: 15),
-                      label: const Text('Open Output Folder'),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: const Color(0xFF06B6D4),
-                        side: BorderSide(
-                            color: const Color(0xFF06B6D4).withAlpha(120)),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 6),
-                        shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(8)),
-                      ),
-                    ),
-                  ],
-                ],
+                ),
               ),
-            ],
-          ),
-        ),
       ),
     );
   }
@@ -1816,11 +2222,13 @@ class _HomeScreenState extends State<HomeScreen> {
           child: Column(
             children: [
               Icon(icon,
-                  size: 14, color: isSelected ? Colors.white : Colors.white54),
+                  size: 13.5, color: isSelected ? Colors.white : Colors.white54),
               const SizedBox(height: 2),
               Text(label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                      fontSize: 9,
+                      fontSize: 8.5,
                       fontWeight:
                           isSelected ? FontWeight.bold : FontWeight.normal,
                       color: isSelected ? Colors.white : Colors.white60)),
@@ -1870,6 +2278,10 @@ class _HomeScreenState extends State<HomeScreen> {
                 : (v) => setState(() {
                       _selectedFontName = v ?? 'Arial';
                       _customFontPath = null;
+                      final sel = _selectedLayer;
+                      if (sel != null && sel.type == 'text') {
+                        sel.fontPath = _activeFontPath;
+                      }
                     }),
           ),
         ),
@@ -1877,10 +2289,17 @@ class _HomeScreenState extends State<HomeScreen> {
         OutlinedButton.icon(
           onPressed: _isProcessing
               ? null
-              : () => _pickSingleFile(
-                  FileType.custom, ['ttf', 'otf'], (p) => _customFontPath = p),
+              : () => _pickSingleFile(FileType.custom, ['ttf', 'otf'], (path) {
+                    _customFontPath = path;
+                    final sel = _selectedLayer;
+                    if (sel != null && sel.type == 'text') {
+                      sel.fontPath = path;
+                    }
+                  }),
           icon: const Icon(Icons.font_download_rounded, size: 15),
-          label: Text(_customFontPath == null ? 'Custom' : 'Loaded'),
+          label: Text(_customFontPath == null
+              ? 'Nastaleeq / TTF'
+              : p.basenameWithoutExtension(_customFontPath!)),
           style: OutlinedButton.styleFrom(
               padding:
                   const EdgeInsets.symmetric(vertical: 15, horizontal: 10)),
@@ -1937,14 +2356,16 @@ class _HomeScreenState extends State<HomeScreen> {
           onAddLayer: _showAddLayerDialog,
         );
       case 1:
-        return _buildEditTab(hasVideos);
+        return _buildTextAndCaptionsTab(hasVideos);
       case 2:
-        return _buildVideoTab(hasVideos);
+        return _buildEditTab(hasVideos);
       case 3:
-        return _buildAudioTab(hasVideos);
+        return _buildVideoTab(hasVideos);
       case 4:
-        return _buildConvertTab(hasVideos);
+        return _buildAudioTab(hasVideos);
       case 5:
+        return _buildConvertTab(hasVideos);
+      case 6:
         return _buildProTab(hasVideos);
       default:
         return AiToolsTab(
@@ -1962,6 +2383,649 @@ class _HomeScreenState extends State<HomeScreen> {
           onOutputReady: (path) => setState(() => _lastOutputPath = path),
         );
     }
+  }
+
+  /// DEDICATED TEXT & CAPTIONS TAB (Typography + Alignment + Spacing + Casing + Whisper + SRT Editor)
+  Widget _buildTextAndCaptionsTab(bool hasVideos) {
+    final selLayer = _selectedLayer;
+    final isEditingTextLayer = selLayer != null && selLayer.type == 'text';
+    final modelReady = AiToolsService.isModelReady(_whisperModel);
+    final isRtlLang = _whisperLang == 'ur' || _whisperLang == 'ar';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 1. Add Text & Typography Inspector
+        _buildToolCard(
+          isEditingTextLayer
+              ? 'Edit Selected Text Layer (${selLayer.name})'
+              : 'Add Text & Typography',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 8)),
+                      onPressed: _isProcessing
+                          ? null
+                          : () => _addPresetTextLayer('title'),
+                      icon: const Icon(Icons.title_rounded, size: 14),
+                      label:
+                          const Text('+ Title', style: TextStyle(fontSize: 11)),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 8)),
+                      onPressed: _isProcessing
+                          ? null
+                          : () => _addPresetTextLayer('subtitle'),
+                      icon: const Icon(Icons.subtitles_rounded, size: 14),
+                      label: const Text('+ Subtitle',
+                          style: TextStyle(fontSize: 11)),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 8)),
+                      onPressed: _isProcessing
+                          ? null
+                          : () => _addPresetTextLayer('body'),
+                      icon: const Icon(Icons.notes_rounded, size: 14),
+                      label:
+                          const Text('+ Body', style: TextStyle(fontSize: 11)),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _textController,
+                maxLines: 2,
+                decoration:
+                    const InputDecoration(labelText: 'Text Content (Live)'),
+                onChanged: (v) {
+                  setState(() {
+                    if (isEditingTextLayer) {
+                      selLayer.content = v;
+                      selLayer.name = v.isEmpty ? 'Text' : v;
+                      _propTextController.text = v;
+                    }
+                  });
+                },
+              ),
+              const SizedBox(height: 8),
+              _buildFontSelector(),
+              const SizedBox(height: 8),
+              // Casing (aA) & Bold Toggle
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: _textCase,
+                      decoration:
+                          const InputDecoration(labelText: 'Text Casing (aA)'),
+                      items: const [
+                        DropdownMenuItem(
+                            value: 'normal', child: Text('Normal Case')),
+                        DropdownMenuItem(
+                            value: 'upper', child: Text('UPPERCASE (AA)')),
+                        DropdownMenuItem(
+                            value: 'lower', child: Text('lowercase (aa)')),
+                        DropdownMenuItem(
+                            value: 'title', child: Text('Title Case (Aa)')),
+                      ],
+                      onChanged: _isProcessing
+                          ? null
+                          : (v) => setState(() {
+                                _textCase = v ?? 'normal';
+                                if (isEditingTextLayer) {
+                                  selLayer.textCase = _textCase;
+                                }
+                              }),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilterChip(
+                    label: const Text('Bold',
+                        style: TextStyle(fontWeight: FontWeight.bold)),
+                    selected: _textIsBold,
+                    selectedColor: const Color(0xFF06B6D4),
+                    onSelected: _isProcessing
+                        ? null
+                        : (v) => setState(() {
+                              _textIsBold = v;
+                              if (isEditingTextLayer) selLayer.isBold = v;
+                            }),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              // Text Alignment (Left, Center, Right)
+              Row(
+                children: [
+                  const Text('Alignment:', style: TextStyle(fontSize: 12)),
+                  const Spacer(),
+                  for (final item in const [
+                    ('Left', 'left', Icons.format_align_left_rounded),
+                    ('Center', 'center', Icons.format_align_center_rounded),
+                    ('Right', 'right', Icons.format_align_right_rounded),
+                  ])
+                    Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: ChoiceChip(
+                        avatar: Icon(item.$3, size: 14),
+                        label: Text(item.$1,
+                            style: const TextStyle(fontSize: 11)),
+                        selected: _textAlign == item.$2,
+                        selectedColor: const Color(0xFFA855F7),
+                        onSelected: _isProcessing
+                            ? null
+                            : (_) => setState(() {
+                                  _textAlign = item.$2;
+                                  if (isEditingTextLayer) {
+                                    selLayer.align = item.$2;
+                                    if (item.$2 == 'left') selLayer.xPos = 0.15;
+                                    if (item.$2 == 'center') {
+                                      selLayer.xPos = 0.50;
+                                    }
+                                    if (item.$2 == 'right') {
+                                      selLayer.xPos = 0.85;
+                                    }
+                                  }
+                                }),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              // Letter Spacing & Line Spacing Sliders
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                            'Letter Spacing: ${_letterSpacing.toStringAsFixed(1)}',
+                            style: const TextStyle(fontSize: 11)),
+                        Slider(
+                          value: _letterSpacing,
+                          min: 0.0,
+                          max: 10.0,
+                          divisions: 20,
+                          activeColor: const Color(0xFF06B6D4),
+                          onChanged: _isProcessing
+                              ? null
+                              : (v) => setState(() {
+                                    _letterSpacing = v;
+                                    if (isEditingTextLayer) {
+                                      selLayer.letterSpacing = v;
+                                    }
+                                  }),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                            'Line Spacing: ${_lineSpacing.toStringAsFixed(1)}x',
+                            style: const TextStyle(fontSize: 11)),
+                        Slider(
+                          value: _lineSpacing,
+                          min: 0.8,
+                          max: 2.5,
+                          divisions: 17,
+                          activeColor: const Color(0xFFA855F7),
+                          onChanged: _isProcessing
+                              ? null
+                              : (v) => setState(() {
+                                    _lineSpacing = v;
+                                    if (isEditingTextLayer) {
+                                      selLayer.lineSpacing = v;
+                                    }
+                                  }),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              // Color & Font Size
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: _textColor,
+                      decoration: const InputDecoration(labelText: 'Text Color'),
+                      items: const [
+                        DropdownMenuItem(value: 'white', child: Text('White')),
+                        DropdownMenuItem(
+                            value: 'yellow', child: Text('Yellow')),
+                        DropdownMenuItem(value: 'cyan', child: Text('Cyan')),
+                        DropdownMenuItem(value: 'red', child: Text('Red')),
+                        DropdownMenuItem(value: 'black', child: Text('Black')),
+                      ],
+                      onChanged: _isProcessing
+                          ? null
+                          : (v) => setState(() {
+                                _textColor = v ?? 'white';
+                                if (isEditingTextLayer) {
+                                  selLayer.color = _textColor;
+                                }
+                              }),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Size: ${_textSize.round()} px',
+                            style: const TextStyle(fontSize: 11)),
+                        Slider(
+                          value: _textSize,
+                          min: 18,
+                          max: 120,
+                          activeColor: const Color(0xFF06B6D4),
+                          onChanged: _isProcessing
+                              ? null
+                              : (v) => setState(() {
+                                    _textSize = v;
+                                    if (isEditingTextLayer) {
+                                      selLayer.size = v.round();
+                                    }
+                                  }),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Text Box Background Opacity:',
+                      style: TextStyle(fontSize: 11.5)),
+                  Text('${(_textBgOpacity * 100).round()}%',
+                      style: const TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF06B6D4))),
+                ],
+              ),
+              Slider(
+                value: _textBgOpacity,
+                min: 0.0,
+                max: 1.0,
+                divisions: 20,
+                activeColor: const Color(0xFF06B6D4),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() {
+                          _textBgOpacity = v;
+                          if (isEditingTextLayer) selLayer.bgOpacity = v;
+                        }),
+              ),
+              if (!isEditingTextLayer)
+                ElevatedButton.icon(
+                  onPressed: _isProcessing
+                      ? null
+                      : () => _addPresetTextLayer('custom'),
+                  icon: const Icon(Icons.add_comment_rounded, size: 15),
+                  label: const Text('Add Styled Text to Timeline'),
+                ),
+            ],
+          ),
+        ),
+
+        // 2. AI Auto-Captions & In-App SRT Editor (13 Languages + Nastaleeq)
+        _buildToolCard(
+          'AI Auto-Captions & SRT Editor (13 Languages)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              DropdownButtonFormField<String>(
+                value: _whisperLang,
+                decoration: const InputDecoration(labelText: 'Spoken Language'),
+                items: AiToolsService.supportedLanguages.entries
+                    .map((e) =>
+                        DropdownMenuItem(value: e.key, child: Text(e.value)))
+                    .toList(),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) {
+                        setState(() {
+                          _whisperLang = v ?? 'auto';
+                          if (_whisperLang == 'ur' ||
+                              _whisperLang == 'ar' ||
+                              _whisperLang == 'hi') {
+                            _whisperModel = 'medium';
+                            _selectedCaptionFontPreset =
+                                'Tahoma (Urdu/Arabic)';
+                          }
+                        });
+                      },
+              ),
+              const SizedBox(height: 8),
+              DropdownButtonFormField<String>(
+                value: _whisperModel,
+                decoration:
+                    const InputDecoration(labelText: 'Offline AI Model'),
+                items: const [
+                  DropdownMenuItem(
+                      value: 'medium',
+                      child:
+                          Text('Medium (~1.5 GB - Best Urdu/Arabic Accuracy)')),
+                  DropdownMenuItem(
+                      value: 'small',
+                      child: Text('Small (~488 MB - Balanced)')),
+                  DropdownMenuItem(
+                      value: 'base', child: Text('Base (~148 MB - Fastest)')),
+                ],
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _whisperModel = v ?? 'medium'),
+              ),
+              if (!modelReady) ...[
+                const SizedBox(height: 6),
+                OutlinedButton.icon(
+                  onPressed:
+                      _isProcessing ? null : _handleDownloadWhisperModelOnly,
+                  icon: const Icon(Icons.cloud_download_rounded,
+                      size: 15, color: Colors.amberAccent),
+                  label: Text(
+                      'Download $_whisperModel Model Once (Offline Cache)'),
+                ),
+              ],
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: _selectedCaptionFontPreset,
+                      decoration:
+                          const InputDecoration(labelText: 'Caption Font'),
+                      items: FFmpegService.windowsFonts.keys
+                          .map((name) =>
+                              DropdownMenuItem(value: name, child: Text(name)))
+                          .toList(),
+                      onChanged: _isProcessing
+                          ? null
+                          : (v) => setState(() {
+                                _selectedCaptionFontPreset =
+                                    v ?? 'Tahoma (Urdu/Arabic)';
+                                _customCaptionFontPath = null;
+                              }),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 14),
+                    ),
+                    onPressed: _isProcessing
+                        ? null
+                        : () => _pickSingleFile(FileType.custom, ['ttf', 'otf'],
+                            (path) => _customCaptionFontPath = path),
+                    icon: const Icon(Icons.font_download_rounded, size: 15),
+                    label: Text(
+                      _customCaptionFontPath == null
+                          ? 'Nastaleeq / TTF'
+                          : p.basenameWithoutExtension(_customCaptionFontPath!),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: _captionColorAss,
+                      decoration:
+                          const InputDecoration(labelText: 'Caption Color'),
+                      items: const [
+                        DropdownMenuItem(
+                            value: '&H0000FFFF', child: Text('Yellow')),
+                        DropdownMenuItem(
+                            value: '&H00FFFF00', child: Text('Cyan')),
+                        DropdownMenuItem(
+                            value: '&H00FFFFFF', child: Text('White')),
+                        DropdownMenuItem(
+                            value: '&H0000FF00', child: Text('Green')),
+                      ],
+                      onChanged: _isProcessing
+                          ? null
+                          : (v) => setState(
+                              () => _captionColorAss = v ?? '&H0000FFFF'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Size: ${_captionFontSize.round()} px',
+                            style: const TextStyle(fontSize: 11)),
+                        Slider(
+                          value: _captionFontSize,
+                          min: 18,
+                          max: 42,
+                          divisions: 24,
+                          activeColor: const Color(0xFF06B6D4),
+                          onChanged: _isProcessing
+                              ? null
+                              : (v) => setState(() => _captionFontSize = v),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Caption Background Opacity:',
+                      style: TextStyle(fontSize: 11.5)),
+                  Text('${(_captionBgOpacity * 100).round()}%',
+                      style: const TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFFA855F7))),
+                ],
+              ),
+              Slider(
+                value: _captionBgOpacity,
+                min: 0.0,
+                max: 1.0,
+                divisions: 20,
+                activeColor: const Color(0xFFA855F7),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _captionBgOpacity = v),
+              ),
+              SwitchListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Styled Pop-Up Box & Bold Outline',
+                    style: TextStyle(fontSize: 12)),
+                value: _styledPopUpCaptions,
+                activeColor: const Color(0xFF06B6D4),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _styledPopUpCaptions = v),
+              ),
+              SwitchListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                title: const Text(
+                    'Also Burn Immediately (Still Editable Below)',
+                    style: TextStyle(fontSize: 11.5)),
+                value: _burnImmediately,
+                activeColor: const Color(0xFFA855F7),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _burnImmediately = v),
+              ),
+              Row(
+                children: [
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      onPressed: (_isProcessing || !hasVideos)
+                          ? null
+                          : _handleGenerateCaptions,
+                      icon: const Icon(Icons.closed_caption_rounded, size: 16),
+                      label: Text(modelReady
+                          ? 'Generate Captions to Editor'
+                          : 'Download & Generate'),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  OutlinedButton.icon(
+                    onPressed: _isProcessing ? null : _handleOpenExistingSrt,
+                    icon: const Icon(Icons.folder_open_rounded, size: 15),
+                    label: const Text('Open .SRT'),
+                  ),
+                ],
+              ),
+              if (_srtCues.isNotEmpty) ...[
+                const Divider(height: 20),
+                Row(
+                  children: [
+                    const Icon(Icons.edit_note_rounded,
+                        size: 16, color: Color(0xFF06B6D4)),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'In-App SRT Editor (${_srtCues.length} lines)',
+                        style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: Color(0xFF06B6D4)),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Close SRT Editor',
+                      icon: const Icon(Icons.close_rounded,
+                          size: 15, color: Colors.white54),
+                      onPressed: _isProcessing
+                          ? null
+                          : () => setState(() {
+                                _srtCues = [];
+                                _activeSrtPath = null;
+                              }),
+                    ),
+                  ],
+                ),
+                Container(
+                  height: 230,
+                  padding: const EdgeInsets.all(6),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0B1120),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: Colors.white.withAlpha(20)),
+                  ),
+                  child: ListView.builder(
+                    itemCount: _srtCues.length,
+                    itemBuilder: (ctx, idx) {
+                      final cue = _srtCues[idx];
+                      return Container(
+                        margin: const EdgeInsets.only(bottom: 8),
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF151E32),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.white.withAlpha(14)),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Row(
+                              children: [
+                                Text(
+                                  '#${idx + 1}  ${cue.timecode}',
+                                  style: const TextStyle(
+                                      fontSize: 10.5,
+                                      fontFamily: 'Consolas',
+                                      color: Colors.white60),
+                                ),
+                                const Spacer(),
+                                InkWell(
+                                  onTap: _isProcessing
+                                      ? null
+                                      : () => setState(
+                                          () => _srtCues.removeAt(idx)),
+                                  child: const Icon(
+                                      Icons.delete_outline_rounded,
+                                      size: 14,
+                                      color: Colors.redAccent),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 4),
+                            TextFormField(
+                              key: ValueKey(
+                                  '${_activeSrtPath}_${cue.index}_$idx'),
+                              initialValue: cue.text,
+                              maxLines: null,
+                              textDirection: isRtlLang
+                                  ? TextDirection.rtl
+                                  : TextDirection.ltr,
+                              style: const TextStyle(fontSize: 13),
+                              decoration: const InputDecoration(
+                                isDense: true,
+                                contentPadding: EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 6),
+                              ),
+                              onChanged: (val) => cue.text = val,
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: _isProcessing ? null : _handleSaveSrtOnly,
+                      icon: const Icon(Icons.save_rounded, size: 14),
+                      label: const Text('Save .SRT'),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        onPressed: (_isProcessing || !hasVideos)
+                            ? null
+                            : _handleBurnEditedSrt,
+                        icon: const Icon(Icons.local_fire_department_rounded,
+                            size: 16),
+                        label: const Text('Save & Burn onto Video'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _buildEditTab(bool hasVideos) {
@@ -2025,165 +3089,6 @@ class _HomeScreenState extends State<HomeScreen> {
                     : () => _runMerge(withTransition: true),
                 icon: const Icon(Icons.auto_awesome_motion_rounded),
                 label: Text('Merge ${_clips.length} Clips with Transition'),
-              ),
-            ],
-          ),
-        ),
-        _buildToolCard(
-          'Add Text Overlay',
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              TextField(
-                  controller: _textController,
-                  decoration:
-                      const InputDecoration(labelText: 'Text Content')),
-              const SizedBox(height: 8),
-              _buildFontSelector(),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  Expanded(
-                    child: DropdownButtonFormField<String>(
-                      value: _textPosition,
-                      decoration: const InputDecoration(labelText: 'Position'),
-                      items: const [
-                        DropdownMenuItem(value: 'top', child: Text('Top')),
-                        DropdownMenuItem(
-                            value: 'center', child: Text('Center')),
-                        DropdownMenuItem(
-                            value: 'bottom', child: Text('Bottom')),
-                      ],
-                      onChanged: _isProcessing
-                          ? null
-                          : (v) =>
-                              setState(() => _textPosition = v ?? 'bottom'),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: DropdownButtonFormField<String>(
-                      value: _textColor,
-                      decoration: const InputDecoration(labelText: 'Color'),
-                      items: const [
-                        DropdownMenuItem(value: 'white', child: Text('White')),
-                        DropdownMenuItem(
-                            value: 'yellow', child: Text('Yellow')),
-                        DropdownMenuItem(value: 'cyan', child: Text('Cyan')),
-                        DropdownMenuItem(value: 'red', child: Text('Red')),
-                        DropdownMenuItem(value: 'black', child: Text('Black')),
-                      ],
-                      onChanged: _isProcessing
-                          ? null
-                          : (v) => setState(() => _textColor = v ?? 'white'),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _textStartController,
-                      keyboardType: TextInputType.number,
-                      decoration:
-                          const InputDecoration(labelText: 'Start (sec)'),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: TextField(
-                      controller: _textEndController,
-                      keyboardType: TextInputType.number,
-                      decoration:
-                          const InputDecoration(labelText: 'End (sec)'),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text('Font Size:', style: TextStyle(fontSize: 12)),
-                  Text('${_textSize.round()} px',
-                      style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.bold,
-                          color: Color(0xFF06B6D4))),
-                ],
-              ),
-              Slider(
-                value: _textSize,
-                min: 20,
-                max: 120,
-                activeColor: const Color(0xFFA855F7),
-                onChanged: _isProcessing
-                    ? null
-                    : (v) => setState(() => _textSize = v),
-              ),
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: _isProcessing
-                          ? null
-                          : () {
-                              _pushHistory();
-                              final newLayer = TimelineLayer(
-                                id: DateTime.now()
-                                    .microsecondsSinceEpoch
-                                    .toString(),
-                                type: 'text',
-                                name: _textController.text,
-                                content: _textController.text,
-                                startSec:
-                                    double.tryParse(_textStartController.text) ??
-                                        0,
-                                endSec:
-                                    double.tryParse(_textEndController.text) ??
-                                        10,
-                                position: _textPosition,
-                                size: _textSize.round(),
-                                color: _textColor,
-                                fontPath: _activeFontPath,
-                              );
-                              setState(() => _layers.add(newLayer));
-                              _selectLayer(newLayer);
-                            },
-                      icon: const Icon(Icons.layers_rounded, size: 15),
-                      label: const Text('Add to Timeline'),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: ElevatedButton.icon(
-                      onPressed: (_isProcessing || !hasVideos)
-                          ? null
-                          : () => _runTool(
-                                (path, onProg) => FFmpegService.addTextOverlay(
-                                  path,
-                                  _textController.text,
-                                  fontPath: _activeFontPath,
-                                  fontSize: _textSize.round(),
-                                  fontColor: _textColor,
-                                  position: _textPosition,
-                                  startSec: double.tryParse(
-                                          _textStartController.text) ??
-                                      0,
-                                  endSec: double.tryParse(
-                                          _textEndController.text) ??
-                                      10,
-                                  onProgress: onProg,
-                                ),
-                                'Adding Text',
-                              ),
-                      icon: const Icon(Icons.title_rounded, size: 15),
-                      label: const Text('Export Text'),
-                    ),
-                  ),
-                ],
               ),
             ],
           ),
@@ -2991,6 +3896,8 @@ class _HomeScreenState extends State<HomeScreen> {
                           (path, onProg) => FFmpegService.burnSubtitles(
                               path, _srtPath!,
                               styledPopUp: _styledPopUpSrt,
+                              customFontPath: _effectiveCaptionFontPath,
+                              bgOpacity: _captionBgOpacity,
                               onProgress: onProg),
                           'Burning Subtitles',
                         ),
