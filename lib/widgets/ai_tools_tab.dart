@@ -28,61 +28,36 @@ class AiToolsTab extends StatefulWidget {
 }
 
 class _AiToolsTabState extends State<AiToolsTab> {
-  // 0A. AI Voice Noise Removal
+  // 1. AI Voice Noise Removal
   double _noiseStrength = 0.85;
   bool _cutLowRumble = true;
 
-  // 0B. Studio Voice Enhancer
+  // 2. Studio Voice Enhancer
   bool _warmBass = true;
   bool _crispTreble = true;
   double _targetLufs = -14.0;
 
-  // 0C. Ken Burns Image Animator
+  // 3. Ken Burns Image Animator
   String? _kenBurnsImagePath;
   String _kenBurnsMotion = 'zoom_in';
   double _kenBurnsDuration = 6.0;
 
-  // 0D. Green Screen / Chroma Key
+  // 4. Green Screen / Chroma Key
   String? _greenScreenPath;
   String _chromaKeyColor = '0x00FF00';
   double _chromaSimilarity = 0.25;
   double _chromaBlend = 0.10;
   final _chromaStartCtrl = TextEditingController(text: '0');
 
-  // 1. Auto Silence Remover
+  // 5. Auto Silence Remover
   double _silenceThresholdDb = -30.0;
   double _minSilenceSec = 0.5;
 
-  // 2. yt-dlp
+  // 6. yt-dlp Downloader
   final _urlCtrl = TextEditingController();
   bool _audioOnly = false;
 
-  // 3. whisper.cpp + Styled Pop-Up Captions + In-App SRT Editor
-  String _whisperLang = 'auto';
-  String _whisperModel = 'medium';
-  bool _burnImmediately = false;
-  bool _styledPopUpCaptions = true;
-  String _captionColorAss = '&H0000FFFF'; // Yellow
-  double _captionFontSize = 24.0;
-  double _captionBgOpacity = 0.65;
-
-  String _selectedCaptionFontPreset = 'Tahoma (Urdu / Arabic)';
-  String? _customCaptionFontPath;
-
-  String? _activeSrtPath;
-  List<SrtCue> _srtCues = [];
-
-  static const Map<String, String> _captionFontPresets = {
-    'Arial (Default)': r'C:\Windows\Fonts\arial.ttf',
-    'Arial Bold': r'C:\Windows\Fonts\arialbd.ttf',
-    'Tahoma (Urdu / Arabic)': r'C:\Windows\Fonts\tahoma.ttf',
-    'Segoe UI': r'C:\Windows\Fonts\segoeui.ttf',
-  };
-
-  String? get _effectiveCaptionFontPath =>
-      _customCaptionFontPath ?? _captionFontPresets[_selectedCaptionFontPreset];
-
-  // 4. Motion Graphics / Remotion
+  // 7. Motion Graphics / Remotion
   String _motionTemplate = 'slide_title';
   final _motionTextCtrl = TextEditingController(text: 'Subscribe Now!');
   final _motionStartCtrl = TextEditingController(text: '1');
@@ -243,122 +218,6 @@ class _AiToolsTabState extends State<AiToolsTab> {
     }
   }
 
-  Future<void> _handleDownloadWhisperModelOnly() async {
-    widget.onStatusUpdate(
-        true, 'Downloading Whisper $_whisperModel model...', 0.02);
-    try {
-      await AiToolsService.downloadWhisperModel(
-        _whisperModel,
-        onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
-      );
-      setState(() {});
-      widget.onStatusUpdate(
-          false, 'Whisper $_whisperModel model ready offline!', 1.0);
-    } catch (e) {
-      widget.onStatusUpdate(false, 'Error: $e', 0.0);
-    }
-  }
-
-  Future<void> _handleWhisper() async {
-    if (widget.activeVideoPath == null) return;
-    widget.onStatusUpdate(
-        true, 'Running offline whisper.cpp ($_whisperModel)...', 0.05);
-    try {
-      final srtPath = await AiToolsService.generateAutoCaptions(
-        widget.activeVideoPath!,
-        language: _whisperLang,
-        modelSize: _whisperModel,
-        burnIntoVideo: false,
-        onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
-      );
-
-      final loadedCues = await AiToolsService.loadSrtFile(srtPath);
-      setState(() {
-        _activeSrtPath = srtPath;
-        _srtCues = loadedCues;
-      });
-      widget.onOutputReady(srtPath);
-
-      if (_burnImmediately) {
-        final burnedOut = await AiToolsService.burnEditedSrt(
-          widget.activeVideoPath!,
-          srtPath,
-          styledPopUp: _styledPopUpCaptions,
-          primaryColor: _captionColorAss,
-          fontSize: _captionFontSize.round(),
-          customFontPath: _effectiveCaptionFontPath,
-          bgOpacity: _captionBgOpacity,
-          onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
-        );
-        widget.onOutputReady(burnedOut);
-        widget.onVideoReady(burnedOut);
-        widget.onStatusUpdate(
-            false,
-            'Captions loaded in editor & burned: ${p.basename(burnedOut)}',
-            1.0);
-      } else {
-        widget.onStatusUpdate(
-            false,
-            'Generated ${loadedCues.length} caption lines — edit below & click Burn!',
-            1.0);
-      }
-    } catch (e) {
-      widget.onStatusUpdate(false, 'Error: $e', 0.0);
-    }
-  }
-
-  Future<void> _handleOpenExistingSrt() async {
-    final res = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: ['srt'],
-    );
-    if (res == null || res.files.single.path == null) return;
-    final path = res.files.single.path!;
-    final cues = await AiToolsService.loadSrtFile(path);
-    setState(() {
-      _activeSrtPath = path;
-      _srtCues = cues;
-    });
-    widget.onStatusUpdate(
-        false, 'Loaded ${cues.length} lines from ${p.basename(path)}', 1.0);
-  }
-
-  Future<void> _handleSaveSrtOnly() async {
-    if (_activeSrtPath == null || _srtCues.isEmpty) return;
-    await AiToolsService.saveSrtCues(_activeSrtPath!, _srtCues);
-    widget.onOutputReady(_activeSrtPath!);
-    widget.onStatusUpdate(
-        false, 'Saved edited SRT: ${p.basename(_activeSrtPath!)}', 1.0);
-  }
-
-  Future<void> _handleBurnEditedSrt() async {
-    if (widget.activeVideoPath == null ||
-        _activeSrtPath == null ||
-        _srtCues.isEmpty) {
-      return;
-    }
-    widget.onStatusUpdate(true, 'Saving & burning edited captions...', 0.1);
-    try {
-      await AiToolsService.saveSrtCues(_activeSrtPath!, _srtCues);
-      final out = await AiToolsService.burnEditedSrt(
-        widget.activeVideoPath!,
-        _activeSrtPath!,
-        styledPopUp: _styledPopUpCaptions,
-        primaryColor: _captionColorAss,
-        fontSize: _captionFontSize.round(),
-        customFontPath: _effectiveCaptionFontPath,
-        bgOpacity: _captionBgOpacity,
-        onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
-      );
-      widget.onOutputReady(out);
-      widget.onVideoReady(out);
-      widget.onStatusUpdate(
-          false, 'Burned edited captions: ${p.basename(out)}', 1.0);
-    } catch (e) {
-      widget.onStatusUpdate(false, 'Error: $e', 0.0);
-    }
-  }
-
   Future<void> _handleMotionGraphic() async {
     if (widget.activeVideoPath == null) return;
     widget.onStatusUpdate(
@@ -406,364 +265,11 @@ class _AiToolsTabState extends State<AiToolsTab> {
   @override
   Widget build(BuildContext context) {
     final busy = widget.isProcessing;
-    final modelReady = AiToolsService.isModelReady(_whisperModel);
-    final isRtlLang = _whisperLang == 'ur' || _whisperLang == 'ar';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // 1. whisper.cpp Auto Captions + In-App SRT Editor + Nastaleeq Font
-        _card(
-          'AI Auto-Captions & SRT Editor (13 Languages)',
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              DropdownButtonFormField<String>(
-                value: _whisperLang,
-                decoration: const InputDecoration(labelText: 'Spoken Language'),
-                items: AiToolsService.supportedLanguages.entries
-                    .map((e) =>
-                        DropdownMenuItem(value: e.key, child: Text(e.value)))
-                    .toList(),
-                onChanged: busy
-                    ? null
-                    : (v) {
-                        setState(() {
-                          _whisperLang = v ?? 'auto';
-                          if (_whisperLang == 'ur' ||
-                              _whisperLang == 'ar' ||
-                              _whisperLang == 'hi') {
-                            _whisperModel = 'medium';
-                            _selectedCaptionFontPreset =
-                                'Tahoma (Urdu / Arabic)';
-                          }
-                        });
-                      },
-              ),
-              const SizedBox(height: 8),
-              DropdownButtonFormField<String>(
-                value: _whisperModel,
-                decoration:
-                    const InputDecoration(labelText: 'Offline AI Model'),
-                items: const [
-                  DropdownMenuItem(
-                      value: 'medium',
-                      child:
-                          Text('Medium (~1.5 GB - Best Urdu/Arabic Accuracy)')),
-                  DropdownMenuItem(
-                      value: 'small',
-                      child: Text('Small (~488 MB - Balanced & Bundled)')),
-                  DropdownMenuItem(
-                      value: 'base',
-                      child: Text('Base (~148 MB - Fastest & Bundled)')),
-                ],
-                onChanged: busy
-                    ? null
-                    : (v) => setState(() => _whisperModel = v ?? 'medium'),
-              ),
-              if (!modelReady) ...[
-                const SizedBox(height: 6),
-                OutlinedButton.icon(
-                  onPressed: busy ? null : _handleDownloadWhisperModelOnly,
-                  icon: const Icon(Icons.cloud_download_rounded,
-                      size: 15, color: Colors.amberAccent),
-                  label: Text(
-                      'Download $_whisperModel Model Once (Offline Cache)'),
-                ),
-              ],
-              const SizedBox(height: 8),
-              // Caption Font Selector (Windows Fonts + Custom Nastaleeq .ttf)
-              Row(
-                children: [
-                  Expanded(
-                    child: DropdownButtonFormField<String>(
-                      value: _selectedCaptionFontPreset,
-                      decoration:
-                          const InputDecoration(labelText: 'Caption Font'),
-                      items: _captionFontPresets.keys
-                          .map((name) =>
-                              DropdownMenuItem(value: name, child: Text(name)))
-                          .toList(),
-                      onChanged: busy
-                          ? null
-                          : (v) => setState(() {
-                                _selectedCaptionFontPreset =
-                                    v ?? 'Tahoma (Urdu / Arabic)';
-                                _customCaptionFontPath = null;
-                              }),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 10, vertical: 14),
-                    ),
-                    onPressed: busy
-                        ? null
-                        : () async {
-                            final res = await FilePicker.platform.pickFiles(
-                              type: FileType.custom,
-                              allowedExtensions: ['ttf', 'otf'],
-                            );
-                            if (res != null && res.files.single.path != null) {
-                              setState(() => _customCaptionFontPath =
-                                  res.files.single.path!);
-                            }
-                          },
-                    icon: const Icon(Icons.font_download_rounded, size: 15),
-                    label: Text(
-                      _customCaptionFontPath == null
-                          ? 'Nastaleeq / TTF'
-                          : p.basenameWithoutExtension(_customCaptionFontPath!),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  if (_customCaptionFontPath != null)
-                    IconButton(
-                      tooltip: 'Clear Custom Font',
-                      icon: const Icon(Icons.close_rounded,
-                          size: 15, color: Colors.redAccent),
-                      onPressed: busy
-                          ? null
-                          : () => setState(() => _customCaptionFontPath = null),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              // Caption Color + Size + Background Opacity
-              Row(
-                children: [
-                  Expanded(
-                    child: DropdownButtonFormField<String>(
-                      value: _captionColorAss,
-                      decoration:
-                          const InputDecoration(labelText: 'Caption Color'),
-                      items: const [
-                        DropdownMenuItem(
-                            value: '&H0000FFFF', child: Text('Yellow')),
-                        DropdownMenuItem(
-                            value: '&H00FFFF00', child: Text('Cyan')),
-                        DropdownMenuItem(
-                            value: '&H00FFFFFF', child: Text('White')),
-                        DropdownMenuItem(
-                            value: '&H0000FF00', child: Text('Green')),
-                      ],
-                      onChanged: busy
-                          ? null
-                          : (v) => setState(
-                              () => _captionColorAss = v ?? '&H0000FFFF'),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text('Size: ${_captionFontSize.round()} px',
-                            style: const TextStyle(fontSize: 11)),
-                        Slider(
-                          value: _captionFontSize,
-                          min: 18,
-                          max: 42,
-                          divisions: 24,
-                          activeColor: const Color(0xFF06B6D4),
-                          onChanged: busy
-                              ? null
-                              : (v) => setState(() => _captionFontSize = v),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text('Caption Background Opacity:',
-                      style: TextStyle(fontSize: 11.5)),
-                  Text('${(_captionBgOpacity * 100).round()}%',
-                      style: const TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.bold,
-                          color: Color(0xFFA855F7))),
-                ],
-              ),
-              Slider(
-                value: _captionBgOpacity,
-                min: 0.0,
-                max: 1.0,
-                divisions: 20,
-                activeColor: const Color(0xFFA855F7),
-                onChanged:
-                    busy ? null : (v) => setState(() => _captionBgOpacity = v),
-              ),
-              SwitchListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Styled Pop-Up Box & Bold Outline',
-                    style: TextStyle(fontSize: 12)),
-                value: _styledPopUpCaptions,
-                activeColor: const Color(0xFF06B6D4),
-                onChanged: busy
-                    ? null
-                    : (v) => setState(() => _styledPopUpCaptions = v),
-              ),
-              SwitchListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Also Burn Immediately (Still Editable Below)',
-                    style: TextStyle(fontSize: 11.5)),
-                value: _burnImmediately,
-                activeColor: const Color(0xFFA855F7),
-                onChanged:
-                    busy ? null : (v) => setState(() => _burnImmediately = v),
-              ),
-              Row(
-                children: [
-                  Expanded(
-                    child: ElevatedButton.icon(
-                      onPressed:
-                          (busy || !widget.hasVideos) ? null : _handleWhisper,
-                      icon: const Icon(Icons.closed_caption_rounded, size: 16),
-                      label: Text(modelReady
-                          ? 'Generate Captions to Editor'
-                          : 'Download & Generate'),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  OutlinedButton.icon(
-                    onPressed: busy ? null : _handleOpenExistingSrt,
-                    icon: const Icon(Icons.folder_open_rounded, size: 15),
-                    label: const Text('Open .SRT'),
-                  ),
-                ],
-              ),
-
-              // IN-APP SRT CAPTION EDITOR
-              if (_srtCues.isNotEmpty) ...[
-                const Divider(height: 20),
-                Row(
-                  children: [
-                    const Icon(Icons.edit_note_rounded,
-                        size: 16, color: Color(0xFF06B6D4)),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        'In-App SRT Editor (${_srtCues.length} lines)',
-                        style: const TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.bold,
-                            color: Color(0xFF06B6D4)),
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: 'Close SRT Editor',
-                      icon: const Icon(Icons.close_rounded,
-                          size: 15, color: Colors.white54),
-                      onPressed: busy
-                          ? null
-                          : () => setState(() {
-                                _srtCues = [];
-                                _activeSrtPath = null;
-                              }),
-                    ),
-                  ],
-                ),
-                Container(
-                  height: 240,
-                  padding: const EdgeInsets.all(6),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF0B1120),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: Colors.white.withAlpha(20)),
-                  ),
-                  child: ListView.builder(
-                    itemCount: _srtCues.length,
-                    itemBuilder: (ctx, idx) {
-                      final cue = _srtCues[idx];
-                      return Container(
-                        margin: const EdgeInsets.only(bottom: 8),
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF151E32),
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: Colors.white.withAlpha(14)),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Row(
-                              children: [
-                                Text(
-                                  '#${idx + 1}  ${cue.timecode}',
-                                  style: const TextStyle(
-                                      fontSize: 10.5,
-                                      fontFamily: 'Consolas',
-                                      color: Colors.white60),
-                                ),
-                                const Spacer(),
-                                InkWell(
-                                  onTap: busy
-                                      ? null
-                                      : () => setState(
-                                          () => _srtCues.removeAt(idx)),
-                                  child: const Icon(
-                                      Icons.delete_outline_rounded,
-                                      size: 14,
-                                      color: Colors.redAccent),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 4),
-                            TextFormField(
-                              key: ValueKey('${_activeSrtPath}_${cue.index}_$idx'),
-                              initialValue: cue.text,
-                              maxLines: null,
-                              textDirection: isRtlLang
-                                  ? TextDirection.rtl
-                                  : TextDirection.ltr,
-                              style: const TextStyle(fontSize: 13),
-                              decoration: const InputDecoration(
-                                isDense: true,
-                                contentPadding: EdgeInsets.symmetric(
-                                    horizontal: 8, vertical: 6),
-                              ),
-                              onChanged: (val) => cue.text = val,
-                            ),
-                          ],
-                        ),
-                      );
-                    },
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    OutlinedButton.icon(
-                      onPressed: busy ? null : _handleSaveSrtOnly,
-                      icon: const Icon(Icons.save_rounded, size: 14),
-                      label: const Text('Save .SRT'),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: ElevatedButton.icon(
-                        onPressed: (busy || !widget.hasVideos)
-                            ? null
-                            : _handleBurnEditedSrt,
-                        icon: const Icon(Icons.local_fire_department_rounded,
-                            size: 16),
-                        label: const Text('Save & Burn onto Video'),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ],
-          ),
-        ),
-
-        // 0A. AI Voice Noise Removal (Offline Neural RNNoise)
+        // 1. AI Voice Noise Removal (Offline Neural RNNoise)
         _card(
           'AI Voice Noise Removal (Offline Neural)',
           Column(
@@ -812,7 +318,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
           ),
         ),
 
-        // 0B. Studio Voice Enhancer (EQ + Compressor + -14 LUFS)
+        // 2. Studio Voice Enhancer (EQ + Compressor + -14 LUFS)
         _card(
           'Studio Voice Enhancer (Broadcast Master)',
           Column(
@@ -865,7 +371,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
           ),
         ),
 
-        // 0C. Ken Burns Image Animator (Photo to 1080p Clip)
+        // 3. Ken Burns Image Animator (Photo to 1080p Clip)
         _card(
           'Ken Burns Photo Animator (Image to Video)',
           Column(
@@ -940,7 +446,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
           ),
         ),
 
-        // 0D. Green Screen / Chroma Key
+        // 4. Green Screen / Chroma Key
         _card(
           'Green Screen / Chroma Key Overlay',
           Column(
@@ -1049,7 +555,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
           ),
         ),
 
-        // 1. Auto Silence Remover (Jump-Cut Pauses)
+        // 5. Auto Silence Remover (Jump-Cut Pauses)
         _card(
           'Auto Silence Remover (Jump-Cut Pauses)',
           Column(
@@ -1108,7 +614,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
           ),
         ),
 
-        // 2. yt-dlp Video Downloader
+        // 6. yt-dlp Video Downloader
         _card(
           'yt-dlp Downloader (YouTube / Reels / TikTok)',
           Column(
@@ -1140,7 +646,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
           ),
         ),
 
-        // 4. Built-in Motion Graphics + Remotion CLI Bridge
+        // 7. Built-in Motion Graphics + Remotion CLI Bridge
         _card(
           'Motion Graphics & Remotion Studio',
           Column(
