@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 
 class TimelineLayer {
@@ -61,8 +62,10 @@ class FFmpegService {
   static const Map<String, String> windowsFonts = {
     'Arial': r'C:\Windows\Fonts\arial.ttf',
     'Arial Bold': r'C:\Windows\Fonts\arialbd.ttf',
-    'Impact': r'C:\Windows\Fonts\impact.ttf',
+    'Tahoma (Urdu/Arabic)': r'C:\Windows\Fonts\tahoma.ttf',
+    'Segoe UI': r'C:\Windows\Fonts\segoeui.ttf',
     'Segoe UI Bold': r'C:\Windows\Fonts\segoeuib.ttf',
+    'Impact': r'C:\Windows\Fonts\impact.ttf',
     'Times New Roman': r'C:\Windows\Fonts\times.ttf',
     'Consolas': r'C:\Windows\Fonts\consola.ttf',
   };
@@ -89,6 +92,58 @@ class FFmpegService {
     final base = p.basenameWithoutExtension(inputPath);
     final ext = newExt ?? p.extension(inputPath);
     return p.join(dir, '$base$suffix$ext');
+  }
+
+  /// Reads the internal Font Family Name from a .ttf / .otf file for libass
+  static String extractFontFamilyName(String fontFilePath) {
+    try {
+      final file = File(fontFilePath);
+      if (file.existsSync()) {
+        final bytes = file.readAsBytesSync();
+        if (bytes.length > 12) {
+          final bd = ByteData.sublistView(bytes);
+          final numTables = bd.getUint16(4, Endian.big);
+          for (int i = 0; i < numTables; i++) {
+            final recOffset = 12 + i * 16;
+            if (recOffset + 16 > bytes.length) break;
+            final tag = String.fromCharCodes(bytes.sublist(recOffset, recOffset + 4));
+            if (tag == 'name') {
+              final tableOffset = bd.getUint32(recOffset + 8, Endian.big);
+              if (tableOffset + 6 > bytes.length) break;
+              final count = bd.getUint16(tableOffset + 2, Endian.big);
+              final strStorageOffset =
+                  tableOffset + bd.getUint16(tableOffset + 4, Endian.big);
+              String? macFallback;
+              for (int j = 0; j < count; j++) {
+                final nr = tableOffset + 6 + j * 12;
+                if (nr + 12 > bytes.length) break;
+                final platformId = bd.getUint16(nr, Endian.big);
+                final nameId = bd.getUint16(nr + 6, Endian.big);
+                final length = bd.getUint16(nr + 8, Endian.big);
+                final strOffset = bd.getUint16(nr + 10, Endian.big);
+                if (nameId == 1 && strStorageOffset + strOffset + length <= bytes.length) {
+                  final raw = bytes.sublist(
+                      strStorageOffset + strOffset, strStorageOffset + strOffset + length);
+                  if (platformId == 3 || platformId == 0) {
+                    final codeUnits = <int>[];
+                    for (int k = 0; k + 1 < raw.length; k += 2) {
+                      codeUnits.add((raw[k] << 8) | raw[k + 1]);
+                    }
+                    final decoded = String.fromCharCodes(codeUnits).trim();
+                    if (decoded.isNotEmpty) return decoded;
+                  } else if (platformId == 1 && macFallback == null) {
+                    final decoded = latin1.decode(raw, allowInvalid: true).trim();
+                    if (decoded.isNotEmpty) macFallback = decoded;
+                  }
+                }
+              }
+              if (macFallback != null) return macFallback;
+            }
+          }
+        }
+      }
+    } catch (_) {}
+    return p.basenameWithoutExtension(fontFilePath);
   }
 
   static List<String> _videoEncodeArgs([String? overrideGpu, int crf = 20]) {
@@ -1016,42 +1071,91 @@ class FFmpegService {
     return out;
   }
 
-  /// Burn Subtitles (Supports Clean Standard & Styled Pop-Up Box/Outline)
+  /// Burn Subtitles (Supports Custom Font / Nastaleeq, Background Opacity & ASCII-safe Temp Path)
   static Future<String> burnSubtitles(
     String inputPath,
     String srtPath, {
-    bool styledPopUp = false,
+    bool styledPopUp = true,
     String primaryColor = '&H0000FFFF', // Yellow in ASS BGR format
     int fontSize = 24,
+    String? customFontPath,
+    double bgOpacity = 0.65,
     void Function(double progress)? onProgress,
   }) async {
     final dur = await _probeDuration(inputPath);
     final out = _outPath(inputPath, '_subtitled');
-    final safeSrt = srtPath.replaceAll('\\', '/').replaceAll(':', '\\:');
 
-    final vf = styledPopUp
-        ? "subtitles='$safeSrt':force_style='FontName=Arial,FontSize=$fontSize,Bold=1,"
-            "PrimaryColour=$primaryColor,OutlineColour=&H00000000,BackColour=&H80000000,"
-            "BorderStyle=3,Outline=2,Shadow=1,MarginV=35'"
-        : "subtitles='$safeSrt':force_style='FontName=Arial,FontSize=$fontSize,Bold=1,"
-            "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1,MarginV=30'";
+    // Copy SRT to pure-ASCII temp file so libass never fails on Unicode/Urdu filenames
+    final tempDir = await Directory.systemTemp.createTemp('ff_burn_');
+    final tempSrt = File(p.join(tempDir.path, 'subs.srt'));
+    await File(srtPath).copy(tempSrt.path);
 
-    await _runWithGpuFallback(
-      (activeGpu) => [
-        '-y',
-        '-i',
-        inputPath,
-        '-vf',
-        vf,
-        ..._videoEncodeArgs(activeGpu, 20),
-        '-c:a',
-        'copy',
-        out,
-      ],
-      totalDurationSec: dur,
-      onProgress: onProgress,
-    );
-    return out;
+    try {
+      final safeSrt = tempSrt.path.replaceAll('\\', '/').replaceAll(':', '\\:');
+
+      String fontName = 'Arial';
+      String fontsDirParam = '';
+      if (customFontPath != null &&
+          customFontPath.isNotEmpty &&
+          File(customFontPath).existsSync()) {
+        fontName = extractFontFamilyName(customFontPath);
+        final fDir = p
+            .dirname(customFontPath)
+            .replaceAll('\\', '/')
+            .replaceAll(':', '\\:');
+        fontsDirParam = ":fontsdir='$fDir'";
+      }
+
+      final clampedOpacity = bgOpacity.clamp(0.0, 1.0);
+      final alphaHex = ((1.0 - clampedOpacity) * 255)
+          .round()
+          .toRadixString(16)
+          .padLeft(2, '0')
+          .toUpperCase();
+
+      final useBox = styledPopUp && clampedOpacity > 0.05;
+      final styleParts = <String>[
+        'FontName=$fontName',
+        'FontSize=$fontSize',
+        'Bold=1',
+        'PrimaryColour=$primaryColor',
+        'OutlineColour=&H00000000',
+        if (useBox) ...[
+          'BackColour=&H${alphaHex}000000',
+          'BorderStyle=3',
+          'Outline=1',
+          'Shadow=0',
+        ] else ...[
+          'BorderStyle=1',
+          'Outline=2',
+          'Shadow=1',
+        ],
+        'MarginV=32',
+      ];
+
+      final vf = "subtitles='$safeSrt'$fontsDirParam:force_style='${styleParts.join(',')}'";
+
+      await _runWithGpuFallback(
+        (activeGpu) => [
+          '-y',
+          '-i',
+          inputPath,
+          '-vf',
+          vf,
+          ..._videoEncodeArgs(activeGpu, 20),
+          '-c:a',
+          'copy',
+          out,
+        ],
+        totalDurationSec: dur,
+        onProgress: onProgress,
+      );
+      return out;
+    } finally {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    }
   }
 
   /// Extract Frame (JPG)
