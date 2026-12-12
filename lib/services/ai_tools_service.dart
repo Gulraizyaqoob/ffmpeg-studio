@@ -54,13 +54,12 @@ class AiToolsService {
   }
 
   static const Map<String, String> whisperModels = {
-    'base': 'Base (~148 MB - Ultra Fast)',
-    'small': 'Small (~488 MB - Fast & Recommended)',
-    'medium': 'Medium (~1.5 GB - High Urdu/Arabic Accuracy)',
-    'large-v3-turbo': 'Large-v3-Turbo (~1.6 GB - Best Speed + Urdu Accuracy)',
-    'large-v3': 'Large-v3 (~3.1 GB - Maximum Accuracy, Slower)',
+    'base': 'Base (~148 MB — Fastest)',
+    'small': 'Small (~488 MB — Balanced)',
+    'medium-q5_0': 'Medium Q5_0 (~540 MB — Fast & Accurate)',
+    'medium': 'Medium (~1.5 GB — High Accuracy)',
+    'large-v3-turbo': 'Large-v3-Turbo (~1.6 GB — Best)',
   };
-
   static const Map<String, String> supportedLanguages = {
     'auto': 'Auto Detect',
     'ur': 'Urdu (اردو)',
