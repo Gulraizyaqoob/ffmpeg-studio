@@ -2389,9 +2389,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final activeCaption = _activeCaptionAtPlayhead;
 
     return ShortcutHandler(
-      onPlayPause: () {
-        if (_previewPath != null) _player.playOrPause();
-      },
+      onPlayPause: _togglePlayPause,
       onBladeSplit: _runBladeSplit,
       onDeleteSelected: _deleteSelected,
       onSeekBackward: () => _stepFrames(-1),
@@ -3101,8 +3099,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                                 color: const Color(0xFF06B6D4),
                                                 size: 26,
                                               ),
-                                              onPressed: () =>
-                                                  _player.playOrPause(),
+                                             onPressed: _togglePlayPause,
                                             ),
                                             IconButton(
                                               visualDensity:
@@ -3308,7 +3305,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         canUndo: _undoStack.isNotEmpty,
                         canRedo: _redoStack.isNotEmpty,
                         autoDucking: _autoDucking,
-                        onPlayPause: () => _player.playOrPause(),
+                        onPlayPause: _togglePlayPause,
                         onBladeSplit: _runBladeSplit,
                         onAddLayer: _handleAddLayerAction,
                         onPopulateEmptyTrack: _populateEmptyTrack,
