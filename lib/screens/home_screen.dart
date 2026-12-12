@@ -75,6 +75,7 @@ class _HomeScreenState extends State<HomeScreen> {
   double _volume = 100.0;
   double _lastVolume = 100.0;
   double _pixelsPerSecond = 24.0;
+  double _timelineHeightFraction = 0.38; // Draggable timeline height (22% to 72%)
 
   final _propTextController = TextEditingController();
   final _startController = TextEditingController(text: '00:00:00');
@@ -545,7 +546,6 @@ class _HomeScreenState extends State<HomeScreen> {
     await _loadPreview(path, autoPlay: autoPlay);
   }
 
-  /// Handles + Layer toolbar menu (ONLY Video Layer or Audio Layer) & Props quick buttons
   void _handleAddLayerAction(String type) {
     if (type == 'video_track') {
       _pushHistory();
@@ -582,7 +582,6 @@ class _HomeScreenState extends State<HomeScreen> {
     _showAddLayerDialog(type);
   }
 
-  /// Populates an open Video or Audio track with whatever the user chooses
   Future<void> _populateEmptyTrack(int idx, String itemType) async {
     if (idx < 0 || idx >= _layers.length) return;
     final id = _layers[idx].id;
@@ -1412,7 +1411,6 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  /// Renders entire multi-track timeline in ONE single pass
   Future<void> _exportTimeline() async {
     final activeLayers = _exportableLayers;
     if (_isProcessing || (activeLayers.isEmpty && _captions.isEmpty)) return;
@@ -1670,7 +1668,6 @@ class _HomeScreenState extends State<HomeScreen> {
     return playable.contains(p.extension(_lastOutputPath!).toLowerCase());
   }
 
-  /// Live Shape Renderer on Video Canvas (Exact Fill Color, Opacity & Optional Stroke)
   Widget _buildShapePreviewWidget(TimelineLayer layer, LayerStyle style) {
     final s = (layer.size * 0.55).clamp(24.0, 240.0);
     final fillCol = ColorUtils.parseColor(layer.color,
@@ -1877,7 +1874,6 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  /// Project Resources Panel
   Widget _buildProjectResourcesPanel() {
     final usedLayers = _exportableLayers;
     final totalCount =
@@ -1885,7 +1881,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
     return Container(
       width: 235,
-      margin: const EdgeInsets.fromLTRB(12, 10, 4, 6),
+      margin: const EdgeInsets.fromLTRB(12, 10, 4, 4),
       decoration: BoxDecoration(
         color: const Color(0xFF151E32),
         borderRadius: BorderRadius.circular(14),
@@ -2194,7 +2190,6 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  /// Compact Bottom-Right Corner Progress & Cancel Widget
   Widget _buildCornerProgressWidget() {
     if (_isFullScreen) return const SizedBox.shrink();
 
@@ -2398,9 +2393,9 @@ class _HomeScreenState extends State<HomeScreen> {
       onToggleMute: _toggleMute,
       onExportTimeline: _exportTimeline,
       onZoomIn: () => setState(
-          () => _pixelsPerSecond = (_pixelsPerSecond + 8.0).clamp(8.0, 120.0)),
+          () => _pixelsPerSecond = (_pixelsPerSecond * 1.25).clamp(0.5, 150.0)),
       onZoomOut: () => setState(
-          () => _pixelsPerSecond = (_pixelsPerSecond - 8.0).clamp(8.0, 120.0)),
+          () => _pixelsPerSecond = (_pixelsPerSecond * 0.80).clamp(0.5, 150.0)),
       onUndo: _undo,
       onRedo: _redo,
       onToggleFullScreen: () =>
@@ -2667,728 +2662,814 @@ class _HomeScreenState extends State<HomeScreen> {
           },
           child: Stack(
             children: [
-              Column(
-                children: [
-                  // TOP ROW: Project Resources + Exact-Fit Preview + Right Tools Panel
-                  Expanded(
-                    flex: 6,
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        if (!_isFullScreen && _showResourcesPanel)
-                          _buildProjectResourcesPanel(),
+              LayoutBuilder(
+                builder: (context, bodyConstraints) {
+                  final totalH = bodyConstraints.maxHeight.clamp(300.0, 4000.0);
+                  final timelineFlex = (_timelineHeightFraction * 1000).round();
+                  final topFlex =
+                      ((1.0 - _timelineHeightFraction) * 1000).round();
 
-                        // Exact-Fit Video Preview Canvas (No Left/Right Blank Black Bars)
-                        Expanded(
-                          flex: 6,
-                          child: Container(
-                            margin: _isFullScreen
-                                ? const EdgeInsets.all(6)
-                                : const EdgeInsets.fromLTRB(6, 10, 6, 6),
-                            decoration: BoxDecoration(
-                              color: _isDragging
-                                  ? const Color(0xFF06B6D4).withAlpha(30)
-                                  : const Color(0xFF151E32),
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(
-                                color: _isDragging
-                                    ? const Color(0xFF06B6D4)
-                                    : Colors.white.withAlpha(18),
-                                width: _isDragging ? 2 : 1,
-                              ),
-                            ),
-                            child: !hasVideos && _previewPath == null
-                                ? Center(
-                                    child: Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Container(
-                                          padding: const EdgeInsets.all(18),
-                                          decoration: BoxDecoration(
-                                            color: const Color(0xFF0B1120),
-                                            shape: BoxShape.circle,
-                                            border: Border.all(
-                                                color: const Color(0xFF06B6D4)
-                                                    .withAlpha(80)),
-                                          ),
-                                          child: const Icon(
-                                              Icons.video_library_rounded,
-                                              size: 38,
-                                              color: Color(0xFF06B6D4)),
-                                        ),
-                                        const SizedBox(height: 12),
-                                        const Text(
-                                            'Drag & Drop Videos, Audio, Images or .SRT',
-                                            style: TextStyle(
-                                                fontSize: 15,
-                                                fontWeight: FontWeight.bold)),
-                                        const SizedBox(height: 4),
-                                        const Text(
-                                            'Auto-Fits Horizontal (16:9) & Vertical (9:16) Videos with Zero Blank Sides',
-                                            style: TextStyle(
-                                                fontSize: 11,
-                                                color: Colors.white54)),
-                                      ],
-                                    ),
-                                  )
-                                : Column(
-                                    children: [
-                                      Padding(
-                                        padding: const EdgeInsets.fromLTRB(
-                                            10, 7, 10, 5),
-                                        child: Row(
+                  return Column(
+                    children: [
+                      // TOP ROW: Project Resources + Exact-Fit Preview + Right Tools Panel
+                      Expanded(
+                        flex: _isFullScreen ? 1000 : topFlex,
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            if (!_isFullScreen && _showResourcesPanel)
+                              _buildProjectResourcesPanel(),
+
+                            // Exact-Fit Video Preview Canvas
+                            Expanded(
+                              flex: 6,
+                              child: Container(
+                                margin: _isFullScreen
+                                    ? const EdgeInsets.all(6)
+                                    : const EdgeInsets.fromLTRB(6, 10, 6, 4),
+                                decoration: BoxDecoration(
+                                  color: _isDragging
+                                      ? const Color(0xFF06B6D4).withAlpha(30)
+                                      : const Color(0xFF151E32),
+                                  borderRadius: BorderRadius.circular(14),
+                                  border: Border.all(
+                                    color: _isDragging
+                                        ? const Color(0xFF06B6D4)
+                                        : Colors.white.withAlpha(18),
+                                    width: _isDragging ? 2 : 1,
+                                  ),
+                                ),
+                                child: !hasVideos && _previewPath == null
+                                    ? Center(
+                                        child: Column(
+                                          mainAxisSize: MainAxisSize.min,
                                           children: [
-                                            Flexible(
-                                              child: Container(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                        horizontal: 9,
-                                                        vertical: 4),
-                                                decoration: BoxDecoration(
-                                                  color:
-                                                      const Color(0xFF0B1120),
-                                                  borderRadius:
-                                                      BorderRadius.circular(14),
-                                                  border: Border.all(
-                                                      color: const Color(
-                                                              0xFF06B6D4)
-                                                          .withAlpha(80)),
-                                                ),
-                                                child: Row(
-                                                  mainAxisSize:
-                                                      MainAxisSize.min,
-                                                  children: [
-                                                    const Icon(
-                                                        Icons
-                                                            .play_circle_outline_rounded,
-                                                        size: 13,
-                                                        color:
-                                                            Color(0xFF06B6D4)),
-                                                    const SizedBox(width: 5),
-                                                    Flexible(
-                                                      child: Text(
-                                                        _previewPath == null
-                                                            ? 'No Preview'
-                                                            : p.basename(
-                                                                _previewPath!),
-                                                        maxLines: 1,
-                                                        overflow: TextOverflow
-                                                            .ellipsis,
-                                                        style: const TextStyle(
-                                                            fontSize: 11),
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
+                                            Container(
+                                              padding: const EdgeInsets.all(18),
+                                              decoration: BoxDecoration(
+                                                color: const Color(0xFF0B1120),
+                                                shape: BoxShape.circle,
+                                                border: Border.all(
+                                                    color:
+                                                        const Color(0xFF06B6D4)
+                                                            .withAlpha(80)),
                                               ),
+                                              child: const Icon(
+                                                  Icons.video_library_rounded,
+                                                  size: 38,
+                                                  color: Color(0xFF06B6D4)),
                                             ),
-                                            if (_videoResolutionBadge
-                                                .isNotEmpty) ...[
-                                              const SizedBox(width: 6),
-                                              Container(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                        horizontal: 7,
-                                                        vertical: 3),
-                                                decoration: BoxDecoration(
-                                                  color: Colors.white
-                                                      .withAlpha(12),
-                                                  borderRadius:
-                                                      BorderRadius.circular(10),
-                                                ),
-                                                child: Text(
-                                                  '$_videoResolutionBadge • ${_currentVideoFps.round()}fps',
-                                                  style: const TextStyle(
-                                                      fontSize: 10,
-                                                      fontFamily: 'Consolas',
-                                                      color: Colors.white70),
-                                                ),
-                                              ),
-                                            ],
-                                            const Spacer(),
-                                            if (_isFullScreen)
-                                              OutlinedButton.icon(
-                                                style: OutlinedButton.styleFrom(
-                                                  foregroundColor:
-                                                      Colors.amberAccent,
-                                                  padding: const EdgeInsets
-                                                      .symmetric(
-                                                      horizontal: 10,
-                                                      vertical: 4),
-                                                  minimumSize: Size.zero,
-                                                ),
-                                                onPressed: () => setState(() =>
-                                                    _isFullScreen = false),
-                                                icon: const Icon(
-                                                    Icons
-                                                        .fullscreen_exit_rounded,
-                                                    size: 15),
-                                                label: const Text(
-                                                    'Exit Fullscreen [Esc]',
-                                                    style: TextStyle(
-                                                        fontSize: 11)),
-                                              ),
+                                            const SizedBox(height: 12),
+                                            const Text(
+                                                'Drag & Drop Videos, Audio, Images or .SRT',
+                                                style: TextStyle(
+                                                    fontSize: 15,
+                                                    fontWeight:
+                                                        FontWeight.bold)),
+                                            const SizedBox(height: 4),
+                                            const Text(
+                                                'Auto-Fits Horizontal (16:9) & Vertical (9:16) Videos with Zero Blank Sides',
+                                                style: TextStyle(
+                                                    fontSize: 11,
+                                                    color: Colors.white54)),
                                           ],
                                         ),
-                                      ),
-
-                                      // EXACT-FIT VIDEO STAGE
-                                      Expanded(
-                                        child: Padding(
-                                          padding: const EdgeInsets.symmetric(
-                                              horizontal: 10, vertical: 2),
-                                          child: Center(
-                                            child: AspectRatio(
-                                              aspectRatio: _videoAspectRatio,
-                                              child: Container(
-                                                decoration: BoxDecoration(
-                                                  color: Colors.black,
-                                                  borderRadius:
-                                                      BorderRadius.circular(9),
-                                                  border: Border.all(
-                                                    color: Colors.white
-                                                        .withAlpha(32),
-                                                  ),
-                                                  boxShadow: const [
-                                                    BoxShadow(
-                                                      color: Colors.black45,
-                                                      blurRadius: 12,
+                                      )
+                                    : Column(
+                                        children: [
+                                          Padding(
+                                            padding: const EdgeInsets.fromLTRB(
+                                                10, 7, 10, 5),
+                                            child: Row(
+                                              children: [
+                                                Flexible(
+                                                  child: Container(
+                                                    padding: const EdgeInsets
+                                                        .symmetric(
+                                                        horizontal: 9,
+                                                        vertical: 4),
+                                                    decoration: BoxDecoration(
+                                                      color: const Color(
+                                                          0xFF0B1120),
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                              14),
+                                                      border: Border.all(
+                                                          color: const Color(
+                                                                  0xFF06B6D4)
+                                                              .withAlpha(80)),
                                                     ),
-                                                  ],
-                                                ),
-                                                child: ClipRRect(
-                                                  borderRadius:
-                                                      BorderRadius.circular(8),
-                                                  child: LayoutBuilder(
-                                                    builder:
-                                                        (context, constraints) {
-                                                      final canvasW =
-                                                          constraints.maxWidth
-                                                              .clamp(
-                                                                  1.0, 9999.0);
-                                                      final canvasH =
-                                                          constraints.maxHeight
-                                                              .clamp(
-                                                                  1.0, 9999.0);
-
-                                                      final clipScale =
-                                                          activeClip?.scale ??
-                                                              1.0;
-                                                      final clipRotRad =
-                                                          ((activeClip?.rotation ??
-                                                                  0.0) *
-                                                              math.pi /
-                                                              180.0);
-                                                      final clipOpacity =
-                                                          (activeClip?.opacity ??
-                                                                  1.0)
-                                                              .clamp(0.0, 1.0);
-                                                      final dx =
-                                                          ((activeClip?.xPos ??
-                                                                      0.5) -
-                                                                  0.5) *
-                                                              canvasW;
-                                                      final dy =
-                                                          ((activeClip?.yPos ??
-                                                                      0.5) -
-                                                                  0.5) *
-                                                              canvasH;
-
-                                                      return Stack(
-                                                        fit: StackFit.expand,
-                                                        children: [
-                                                          Opacity(
-                                                            opacity:
-                                                                clipOpacity,
-                                                            child: Transform
-                                                                .translate(
-                                                              offset: Offset(
-                                                                  dx, dy),
-                                                              child: Transform
-                                                                  .rotate(
-                                                                angle:
-                                                                    clipRotRad,
-                                                                child: Transform
-                                                                    .scale(
-                                                                  scale:
-                                                                      clipScale,
-                                                                  child:
-                                                                      ColorFiltered(
-                                                                    colorFilter:
-                                                                        ColorFilter.matrix(
-                                                                            _buildColorMatrix()),
-                                                                    child: Video(
-                                                                      controller:
-                                                                          _videoController,
-                                                                      fit: BoxFit
-                                                                          .contain,
-                                                                      controls: (state) =>
-                                                                          const SizedBox
-                                                                              .shrink(),
-                                                                    ),
-                                                                  ),
-                                                                ),
-                                                              ),
-                                                            ),
+                                                    child: Row(
+                                                      mainAxisSize:
+                                                          MainAxisSize.min,
+                                                      children: [
+                                                        const Icon(
+                                                            Icons
+                                                                .play_circle_outline_rounded,
+                                                            size: 13,
+                                                            color: Color(
+                                                                0xFF06B6D4)),
+                                                        const SizedBox(
+                                                            width: 5),
+                                                        Flexible(
+                                                          child: Text(
+                                                            _previewPath == null
+                                                                ? 'No Preview'
+                                                                : p.basename(
+                                                                    _previewPath!),
+                                                            maxLines: 1,
+                                                            overflow:
+                                                                TextOverflow
+                                                                    .ellipsis,
+                                                            style:
+                                                                const TextStyle(
+                                                                    fontSize:
+                                                                        11),
                                                           ),
-                                                          ..._layers
-                                                              .where((l) =>
-                                                                  l.isVisible &&
-                                                                  l.type !=
-                                                                      'audio' &&
-                                                                  l.type !=
-                                                                      'empty_video' &&
-                                                                  l.type !=
-                                                                      'empty_audio' &&
-                                                                  _currentSec >=
-                                                                      l.startSec &&
-                                                                  _currentSec <=
-                                                                      l.endSec)
-                                                              .map((layer) {
-                                                            final isSel =
-                                                                layer.id ==
-                                                                    _selectedLayerId;
-                                                            final lStyle =
-                                                                _layerStyles[
-                                                                        layer
-                                                                            .id] ??
-                                                                    LayerStyle();
-                                                            return Align(
-                                                              alignment: Alignment(
-                                                                  layer.xPos *
-                                                                          2 -
-                                                                      1,
-                                                                  layer.yPos *
-                                                                          2 -
-                                                                      1),
-                                                              child: Opacity(
-                                                                opacity: lStyle
-                                                                    .opacity
-                                                                    .clamp(0.0,
-                                                                        1.0),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                ),
+                                                if (_videoResolutionBadge
+                                                    .isNotEmpty) ...[
+                                                  const SizedBox(width: 6),
+                                                  Container(
+                                                    padding: const EdgeInsets
+                                                        .symmetric(
+                                                        horizontal: 7,
+                                                        vertical: 3),
+                                                    decoration: BoxDecoration(
+                                                      color: Colors.white
+                                                          .withAlpha(12),
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                              10),
+                                                    ),
+                                                    child: Text(
+                                                      '$_videoResolutionBadge • ${_currentVideoFps.round()}fps',
+                                                      style: const TextStyle(
+                                                          fontSize: 10,
+                                                          fontFamily:
+                                                              'Consolas',
+                                                          color:
+                                                              Colors.white70),
+                                                    ),
+                                                  ),
+                                                ],
+                                                const Spacer(),
+                                                if (_isFullScreen)
+                                                  OutlinedButton.icon(
+                                                    style: OutlinedButton
+                                                        .styleFrom(
+                                                      foregroundColor:
+                                                          Colors.amberAccent,
+                                                      padding: const EdgeInsets
+                                                          .symmetric(
+                                                          horizontal: 10,
+                                                          vertical: 4),
+                                                      minimumSize: Size.zero,
+                                                    ),
+                                                    onPressed: () => setState(
+                                                        () => _isFullScreen =
+                                                            false),
+                                                    icon: const Icon(
+                                                        Icons
+                                                            .fullscreen_exit_rounded,
+                                                        size: 15),
+                                                    label: const Text(
+                                                        'Exit Fullscreen [Esc]',
+                                                        style: TextStyle(
+                                                            fontSize: 11)),
+                                                  ),
+                                              ],
+                                            ),
+                                          ),
+
+                                          // EXACT-FIT VIDEO STAGE
+                                          Expanded(
+                                            child: Padding(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                      horizontal: 10,
+                                                      vertical: 2),
+                                              child: Center(
+                                                child: AspectRatio(
+                                                  aspectRatio:
+                                                      _videoAspectRatio,
+                                                  child: Container(
+                                                    decoration: BoxDecoration(
+                                                      color: Colors.black,
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                              9),
+                                                      border: Border.all(
+                                                        color: Colors.white
+                                                            .withAlpha(32),
+                                                      ),
+                                                      boxShadow: const [
+                                                        BoxShadow(
+                                                          color: Colors.black45,
+                                                          blurRadius: 12,
+                                                        ),
+                                                      ],
+                                                    ),
+                                                    child: ClipRRect(
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                              8),
+                                                      child: LayoutBuilder(
+                                                        builder: (context,
+                                                            constraints) {
+                                                          final canvasW =
+                                                              constraints
+                                                                  .maxWidth
+                                                                  .clamp(1.0,
+                                                                      9999.0);
+                                                          final canvasH =
+                                                              constraints
+                                                                  .maxHeight
+                                                                  .clamp(1.0,
+                                                                      9999.0);
+
+                                                          final clipScale =
+                                                              activeClip
+                                                                      ?.scale ??
+                                                                  1.0;
+                                                          final clipRotRad =
+                                                              ((activeClip
+                                                                          ?.rotation ??
+                                                                      0.0) *
+                                                                  math.pi /
+                                                                  180.0);
+                                                          final clipOpacity =
+                                                              (activeClip
+                                                                          ?.opacity ??
+                                                                      1.0)
+                                                                  .clamp(
+                                                                      0.0, 1.0);
+                                                          final dx =
+                                                              ((activeClip
+                                                                              ?.xPos ??
+                                                                          0.5) -
+                                                                      0.5) *
+                                                                  canvasW;
+                                                          final dy =
+                                                              ((activeClip
+                                                                              ?.yPos ??
+                                                                          0.5) -
+                                                                      0.5) *
+                                                                  canvasH;
+
+                                                          return Stack(
+                                                            fit:
+                                                                StackFit.expand,
+                                                            children: [
+                                                              Opacity(
+                                                                opacity:
+                                                                    clipOpacity,
                                                                 child: Transform
-                                                                    .rotate(
-                                                                  angle: lStyle
-                                                                          .rotation *
-                                                                      math.pi /
-                                                                      180.0,
+                                                                    .translate(
+                                                                  offset:
+                                                                      Offset(dx,
+                                                                          dy),
                                                                   child:
-                                                                      MouseRegion(
-                                                                    cursor:
-                                                                        SystemMouseCursors
-                                                                            .move,
-                                                                    child:
-                                                                        GestureDetector(
-                                                                      onTap: () =>
-                                                                          _selectLayer(
-                                                                              layer),
-                                                                      onPanStart: (_) =>
-                                                                          _selectLayer(
-                                                                              layer),
-                                                                      onPanUpdate:
-                                                                          (details) {
-                                                                        setState(
-                                                                            () {
-                                                                          layer.xPos = (layer.xPos +
-                                                                                  details.delta.dx / canvasW)
-                                                                              .clamp(0.0, 1.0);
-                                                                          layer.yPos = (layer.yPos +
-                                                                                  details.delta.dy / canvasH)
-                                                                              .clamp(0.0, 1.0);
-                                                                          layer.position =
-                                                                              'custom';
-                                                                        });
-                                                                      },
+                                                                      Transform
+                                                                          .rotate(
+                                                                    angle:
+                                                                        clipRotRad,
+                                                                    child: Transform
+                                                                        .scale(
+                                                                      scale:
+                                                                          clipScale,
                                                                       child:
-                                                                          Container(
-                                                                        padding: isSel
-                                                                            ? const EdgeInsets.all(2)
-                                                                            : EdgeInsets.zero,
-                                                                        decoration: isSel
-                                                                            ? BoxDecoration(
-                                                                                border: Border.all(
-                                                                                  color: const Color(0xFF06B6D4),
-                                                                                  width: 1.5,
-                                                                                ),
-                                                                                borderRadius: BorderRadius.circular(6),
-                                                                              )
-                                                                            : null,
-                                                                        child: layer.type ==
-                                                                                'image'
-                                                                            ? Image.file(
-                                                                                File(layer.content),
-                                                                                width: (layer.size * 0.55).clamp(30.0, 260.0),
-                                                                                fit: BoxFit.contain,
-                                                                              )
-                                                                            : layer.type == 'shape'
-                                                                                ? _buildShapePreviewWidget(layer, lStyle)
-                                                                                : Container(
-                                                                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                                                                                    decoration: layer.bgOpacity > 0.03
-                                                                                        ? BoxDecoration(
-                                                                                            color: Colors.black.withOpacity(layer.bgOpacity.clamp(0.0, 1.0)),
-                                                                                            borderRadius: BorderRadius.circular(5),
-                                                                                          )
-                                                                                        : null,
-                                                                                    child: _buildStrokedText(
-                                                                                      text: layer.formattedText,
-                                                                                      textAlign: layer.align == 'left'
-                                                                                          ? TextAlign.left
-                                                                                          : layer.align == 'right'
-                                                                                              ? TextAlign.right
-                                                                                              : TextAlign.center,
-                                                                                      textDirection: TextDirection.ltr,
-                                                                                      fontSize: (layer.size * 0.45).clamp(12.0, 52.0),
-                                                                                      fillColor: ColorUtils.parseColor(layer.color),
-                                                                                      isBold: layer.isBold,
-                                                                                      lineHeight: layer.lineSpacing,
-                                                                                      hasStroke: lStyle.hasStroke,
-                                                                                      strokeColor: ColorUtils.parseColor(lStyle.strokeColor, fallback: Colors.black),
-                                                                                      strokeWidth: lStyle.strokeWidth,
-                                                                                    ),
-                                                                                  ),
+                                                                          ColorFiltered(
+                                                                        colorFilter:
+                                                                            ColorFilter.matrix(_buildColorMatrix()),
+                                                                        child:
+                                                                            Video(
+                                                                          controller:
+                                                                              _videoController,
+                                                                          fit: BoxFit
+                                                                              .contain,
+                                                                          controls: (state) =>
+                                                                              const SizedBox.shrink(),
+                                                                        ),
                                                                       ),
                                                                     ),
                                                                   ),
                                                                 ),
                                                               ),
-                                                            );
-                                                          }),
-                                                          if (activeCaption !=
-                                                              null)
-                                                            _buildLiveAnimatedCaptionOverlay(
-                                                                activeCaption),
-                                                        ],
-                                                      );
-                                                    },
+                                                              ..._layers
+                                                                  .where((l) =>
+                                                                      l.isVisible &&
+                                                                      l.type !=
+                                                                          'audio' &&
+                                                                      l.type !=
+                                                                          'empty_video' &&
+                                                                      l.type !=
+                                                                          'empty_audio' &&
+                                                                      _currentSec >=
+                                                                          l.startSec &&
+                                                                      _currentSec <=
+                                                                          l.endSec)
+                                                                  .map((layer) {
+                                                                final isSel =
+                                                                    layer.id ==
+                                                                        _selectedLayerId;
+                                                                final lStyle =
+                                                                    _layerStyles[
+                                                                            layer
+                                                                                .id] ??
+                                                                        LayerStyle();
+                                                                return Align(
+                                                                  alignment: Alignment(
+                                                                      layer.xPos *
+                                                                              2 -
+                                                                          1,
+                                                                      layer.yPos *
+                                                                              2 -
+                                                                          1),
+                                                                  child:
+                                                                      Opacity(
+                                                                    opacity: lStyle
+                                                                        .opacity
+                                                                        .clamp(
+                                                                            0.0,
+                                                                            1.0),
+                                                                    child: Transform
+                                                                        .rotate(
+                                                                      angle: lStyle
+                                                                              .rotation *
+                                                                          math
+                                                                              .pi /
+                                                                          180.0,
+                                                                      child:
+                                                                          MouseRegion(
+                                                                        cursor:
+                                                                            SystemMouseCursors.move,
+                                                                        child:
+                                                                            GestureDetector(
+                                                                          onTap: () =>
+                                                                              _selectLayer(layer),
+                                                                          onPanStart: (_) =>
+                                                                              _selectLayer(layer),
+                                                                          onPanUpdate:
+                                                                              (details) {
+                                                                            setState(() {
+                                                                              layer.xPos = (layer.xPos + details.delta.dx / canvasW).clamp(0.0, 1.0);
+                                                                              layer.yPos = (layer.yPos + details.delta.dy / canvasH).clamp(0.0, 1.0);
+                                                                              layer.position = 'custom';
+                                                                            });
+                                                                          },
+                                                                          child:
+                                                                              Container(
+                                                                            padding: isSel
+                                                                                ? const EdgeInsets.all(2)
+                                                                                : EdgeInsets.zero,
+                                                                            decoration: isSel
+                                                                                ? BoxDecoration(
+                                                                                    border: Border.all(
+                                                                                      color: const Color(0xFF06B6D4),
+                                                                                      width: 1.5,
+                                                                                    ),
+                                                                                    borderRadius: BorderRadius.circular(6),
+                                                                                  )
+                                                                                : null,
+                                                                            child: layer.type == 'image'
+                                                                                ? Image.file(
+                                                                                    File(layer.content),
+                                                                                    width: (layer.size * 0.55).clamp(30.0, 260.0),
+                                                                                    fit: BoxFit.contain,
+                                                                                  )
+                                                                                : layer.type == 'shape'
+                                                                                    ? _buildShapePreviewWidget(layer, lStyle)
+                                                                                    : Container(
+                                                                                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                                                                        decoration: layer.bgOpacity > 0.03
+                                                                                            ? BoxDecoration(
+                                                                                                color: Colors.black.withOpacity(layer.bgOpacity.clamp(0.0, 1.0)),
+                                                                                                borderRadius: BorderRadius.circular(5),
+                                                                                              )
+                                                                                            : null,
+                                                                                        child: _buildStrokedText(
+                                                                                          text: layer.formattedText,
+                                                                                          textAlign: layer.align == 'left'
+                                                                                              ? TextAlign.left
+                                                                                              : layer.align == 'right'
+                                                                                                  ? TextAlign.right
+                                                                                                  : TextAlign.center,
+                                                                                          textDirection: TextDirection.ltr,
+                                                                                          fontSize: (layer.size * 0.45).clamp(12.0, 52.0),
+                                                                                          fillColor: ColorUtils.parseColor(layer.color),
+                                                                                          isBold: layer.isBold,
+                                                                                          lineHeight: layer.lineSpacing,
+                                                                                          hasStroke: lStyle.hasStroke,
+                                                                                          strokeColor: ColorUtils.parseColor(lStyle.strokeColor, fallback: Colors.black),
+                                                                                          strokeWidth: lStyle.strokeWidth,
+                                                                                        ),
+                                                                                      ),
+                                                                          ),
+                                                                        ),
+                                                                      ),
+                                                                    ),
+                                                                  ),
+                                                                );
+                                                              }),
+                                                              if (activeCaption !=
+                                                                  null)
+                                                                _buildLiveAnimatedCaptionOverlay(
+                                                                    activeCaption),
+                                                            ],
+                                                          );
+                                                        },
+                                                      ),
+                                                    ),
                                                   ),
                                                 ),
                                               ),
                                             ),
                                           ),
-                                        ),
-                                      ),
 
-                                      // Compact Player Control Bar
+                                          // Compact Player Control Bar
+                                          Padding(
+                                            padding: const EdgeInsets.fromLTRB(
+                                                10, 2, 10, 6),
+                                            child: Row(
+                                              children: [
+                                                IconButton(
+                                                  visualDensity:
+                                                      VisualDensity.compact,
+                                                  tooltip:
+                                                      'Previous Frame (Left Arrow | Shift: -10f)',
+                                                  icon: const Icon(
+                                                      Icons
+                                                          .skip_previous_rounded,
+                                                      size: 18,
+                                                      color: Colors.white70),
+                                                  onPressed: () =>
+                                                      _stepFrames(-1),
+                                                ),
+                                                IconButton(
+                                                  visualDensity:
+                                                      VisualDensity.compact,
+                                                  tooltip:
+                                                      'Play / Pause (Space)',
+                                                  icon: Icon(
+                                                    _isPlaying
+                                                        ? Icons
+                                                            .pause_circle_filled_rounded
+                                                        : Icons
+                                                            .play_circle_filled_rounded,
+                                                    color:
+                                                        const Color(0xFF06B6D4),
+                                                    size: 26,
+                                                  ),
+                                                  onPressed: _togglePlayPause,
+                                                ),
+                                                IconButton(
+                                                  visualDensity:
+                                                      VisualDensity.compact,
+                                                  tooltip:
+                                                      'Next Frame (Right Arrow | Shift: +10f)',
+                                                  icon: const Icon(
+                                                      Icons.skip_next_rounded,
+                                                      size: 18,
+                                                      color: Colors.white70),
+                                                  onPressed: () =>
+                                                      _stepFrames(1),
+                                                ),
+                                                Text(
+                                                  '${_formatDuration(_currentPos)} / ${_formatDuration(_totalDur)}',
+                                                  style: const TextStyle(
+                                                      fontSize: 11,
+                                                      fontFamily: 'Consolas',
+                                                      color: Colors.white70),
+                                                ),
+                                                Expanded(
+                                                  child: SliderTheme(
+                                                    data: SliderTheme.of(
+                                                            context)
+                                                        .copyWith(
+                                                      trackHeight: 3.5,
+                                                      thumbShape:
+                                                          const RoundSliderThumbShape(
+                                                              enabledThumbRadius:
+                                                                  5.5),
+                                                    ),
+                                                    child: Slider(
+                                                      value: _currentSec.clamp(
+                                                          0.0,
+                                                          (_totalDur
+                                                                      .inMilliseconds /
+                                                                  1000.0)
+                                                              .clamp(
+                                                                  0.1,
+                                                                  double
+                                                                      .infinity)),
+                                                      min: 0.0,
+                                                      max: (_totalDur
+                                                                  .inMilliseconds /
+                                                              1000.0)
+                                                          .clamp(
+                                                              0.1,
+                                                              double.infinity),
+                                                      activeColor: const Color(
+                                                          0xFF06B6D4),
+                                                      inactiveColor:
+                                                          Colors.white12,
+                                                      onChanged: (v) =>
+                                                          _seekToSeconds(v),
+                                                    ),
+                                                  ),
+                                                ),
+                                                IconButton(
+                                                  visualDensity:
+                                                      VisualDensity.compact,
+                                                  tooltip: 'Mute / Unmute (M)',
+                                                  icon: Icon(
+                                                    _volume == 0
+                                                        ? Icons
+                                                            .volume_off_rounded
+                                                        : Icons
+                                                            .volume_up_rounded,
+                                                    size: 16,
+                                                    color: Colors.white54,
+                                                  ),
+                                                  onPressed: _toggleMute,
+                                                ),
+                                                SizedBox(
+                                                  width: 68,
+                                                  child: SliderTheme(
+                                                    data: SliderTheme.of(
+                                                            context)
+                                                        .copyWith(
+                                                      trackHeight: 3,
+                                                      thumbShape:
+                                                          const RoundSliderThumbShape(
+                                                              enabledThumbRadius:
+                                                                  4.5),
+                                                    ),
+                                                    child: Slider(
+                                                      value: _volume,
+                                                      min: 0,
+                                                      max: 100,
+                                                      activeColor: const Color(
+                                                          0xFFA855F7),
+                                                      inactiveColor:
+                                                          Colors.white12,
+                                                      onChanged: (v) {
+                                                        setState(
+                                                            () => _volume = v);
+                                                        _player.setVolume(v);
+                                                      },
+                                                    ),
+                                                  ),
+                                                ),
+                                                IconButton(
+                                                  visualDensity:
+                                                      VisualDensity.compact,
+                                                  tooltip: _isFullScreen
+                                                      ? 'Exit Full Screen (Esc / F)'
+                                                      : 'Full Screen Preview (F)',
+                                                  icon: Icon(
+                                                    _isFullScreen
+                                                        ? Icons
+                                                            .fullscreen_exit_rounded
+                                                        : Icons
+                                                            .fullscreen_rounded,
+                                                    size: 21,
+                                                    color:
+                                                        const Color(0xFF06B6D4),
+                                                  ),
+                                                  onPressed: () => setState(
+                                                      () => _isFullScreen =
+                                                          !_isFullScreen),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                              ),
+                            ),
+
+                            // Right Tools & Inspector Panel
+                            if (!_isFullScreen)
+                              Expanded(
+                                flex: 4,
+                                child: Container(
+                                  margin:
+                                      const EdgeInsets.fromLTRB(4, 10, 12, 4),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFF151E32),
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(
+                                        color: Colors.white.withAlpha(18)),
+                                  ),
+                                  child: Column(
+                                    children: [
                                       Padding(
-                                        padding: const EdgeInsets.fromLTRB(
-                                            10, 2, 10, 6),
+                                        padding: const EdgeInsets.all(6),
                                         child: Row(
                                           children: [
-                                            IconButton(
-                                              visualDensity:
-                                                  VisualDensity.compact,
-                                              tooltip:
-                                                  'Previous Frame (Left Arrow | Shift: -10f)',
-                                              icon: const Icon(
-                                                  Icons.skip_previous_rounded,
-                                                  size: 18,
-                                                  color: Colors.white70),
-                                              onPressed: () => _stepFrames(-1),
-                                            ),
-                                            IconButton(
-                                              visualDensity:
-                                                  VisualDensity.compact,
-                                              tooltip: 'Play / Pause (Space)',
-                                              icon: Icon(
-                                                _isPlaying
-                                                    ? Icons
-                                                        .pause_circle_filled_rounded
-                                                    : Icons
-                                                        .play_circle_filled_rounded,
-                                                color: const Color(0xFF06B6D4),
-                                                size: 26,
-                                              ),
-                                             onPressed: _togglePlayPause,
-                                            ),
-                                            IconButton(
-                                              visualDensity:
-                                                  VisualDensity.compact,
-                                              tooltip:
-                                                  'Next Frame (Right Arrow | Shift: +10f)',
-                                              icon: const Icon(
-                                                  Icons.skip_next_rounded,
-                                                  size: 18,
-                                                  color: Colors.white70),
-                                              onPressed: () => _stepFrames(1),
-                                            ),
-                                            Text(
-                                              '${_formatDuration(_currentPos)} / ${_formatDuration(_totalDur)}',
-                                              style: const TextStyle(
-                                                  fontSize: 11,
-                                                  fontFamily: 'Consolas',
-                                                  color: Colors.white70),
-                                            ),
-                                            Expanded(
-                                              child: SliderTheme(
-                                                data: SliderTheme.of(context)
-                                                    .copyWith(
-                                                  trackHeight: 3.5,
-                                                  thumbShape:
-                                                      const RoundSliderThumbShape(
-                                                          enabledThumbRadius:
-                                                              5.5),
-                                                ),
-                                                child: Slider(
-                                                  value: _currentSec.clamp(
-                                                      0.0,
-                                                      (_totalDur.inMilliseconds /
-                                                              1000.0)
-                                                          .clamp(0.1,
-                                                              double.infinity)),
-                                                  min: 0.0,
-                                                  max: (_totalDur
-                                                              .inMilliseconds /
-                                                          1000.0)
-                                                      .clamp(
-                                                          0.1, double.infinity),
-                                                  activeColor:
-                                                      const Color(0xFF06B6D4),
-                                                  inactiveColor: Colors.white12,
-                                                  onChanged: (v) =>
-                                                      _seekToSeconds(v),
-                                                ),
-                                              ),
-                                            ),
-                                            IconButton(
-                                              visualDensity:
-                                                  VisualDensity.compact,
-                                              tooltip: 'Mute / Unmute (M)',
-                                              icon: Icon(
-                                                _volume == 0
-                                                    ? Icons.volume_off_rounded
-                                                    : Icons.volume_up_rounded,
-                                                size: 16,
-                                                color: Colors.white54,
-                                              ),
-                                              onPressed: _toggleMute,
-                                            ),
-                                            SizedBox(
-                                              width: 68,
-                                              child: SliderTheme(
-                                                data: SliderTheme.of(context)
-                                                    .copyWith(
-                                                  trackHeight: 3,
-                                                  thumbShape:
-                                                      const RoundSliderThumbShape(
-                                                          enabledThumbRadius:
-                                                              4.5),
-                                                ),
-                                                child: Slider(
-                                                  value: _volume,
-                                                  min: 0,
-                                                  max: 100,
-                                                  activeColor:
-                                                      const Color(0xFFA855F7),
-                                                  inactiveColor: Colors.white12,
-                                                  onChanged: (v) {
-                                                    setState(() => _volume = v);
-                                                    _player.setVolume(v);
-                                                  },
-                                                ),
-                                              ),
-                                            ),
-                                            IconButton(
-                                              visualDensity:
-                                                  VisualDensity.compact,
-                                              tooltip: _isFullScreen
-                                                  ? 'Exit Full Screen (Esc / F)'
-                                                  : 'Full Screen Preview (F)',
-                                              icon: Icon(
-                                                _isFullScreen
-                                                    ? Icons
-                                                        .fullscreen_exit_rounded
-                                                    : Icons.fullscreen_rounded,
-                                                size: 21,
-                                                color: const Color(0xFF06B6D4),
-                                              ),
-                                              onPressed: () => setState(() =>
-                                                  _isFullScreen =
-                                                      !_isFullScreen),
-                                            ),
+                                            _buildTabButton(0,
+                                                Icons.tune_rounded, 'Props'),
+                                            const SizedBox(width: 2),
+                                            _buildTabButton(
+                                                1,
+                                                Icons.text_fields_rounded,
+                                                'Text'),
+                                            const SizedBox(width: 2),
+                                            _buildTabButton(
+                                                2,
+                                                Icons.auto_fix_high_rounded,
+                                                'Edit'),
+                                            const SizedBox(width: 2),
+                                            _buildTabButton(
+                                                3,
+                                                Icons.movie_filter_rounded,
+                                                'Video'),
+                                            const SizedBox(width: 2),
+                                            _buildTabButton(
+                                                4,
+                                                Icons.audiotrack_rounded,
+                                                'Audio'),
+                                            const SizedBox(width: 2),
+                                            _buildTabButton(
+                                                5,
+                                                Icons.transform_rounded,
+                                                'Convert'),
+                                            const SizedBox(width: 2),
+                                            _buildTabButton(
+                                                6,
+                                                Icons.auto_awesome_rounded,
+                                                'Pro'),
+                                            const SizedBox(width: 2),
+                                            _buildTabButton(7,
+                                                Icons.smart_toy_rounded, 'AI'),
                                           ],
+                                        ),
+                                      ),
+                                      Divider(
+                                          height: 1,
+                                          color: Colors.white.withAlpha(18)),
+                                      Expanded(
+                                        child: SingleChildScrollView(
+                                          padding: const EdgeInsets.all(12),
+                                          child:
+                                              _buildSelectedTabContent(hasVideos),
                                         ),
                                       ),
                                     ],
                                   ),
-                          ),
-                        ),
-
-                        // Right Tools & Inspector Panel (Equal Height with Preview)
-                        if (!_isFullScreen)
-                          Expanded(
-                            flex: 4,
-                            child: Container(
-                              margin: const EdgeInsets.fromLTRB(4, 10, 12, 6),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF151E32),
-                                borderRadius: BorderRadius.circular(14),
-                                border: Border.all(
-                                    color: Colors.white.withAlpha(18)),
+                                ),
                               ),
-                              child: Column(
-                                children: [
-                                  Padding(
-                                    padding: const EdgeInsets.all(6),
-                                    child: Row(
-                                      children: [
-                                        _buildTabButton(
-                                            0, Icons.tune_rounded, 'Props'),
-                                        const SizedBox(width: 2),
-                                        _buildTabButton(1,
-                                            Icons.text_fields_rounded, 'Text'),
-                                        const SizedBox(width: 2),
-                                        _buildTabButton(
-                                            2,
-                                            Icons.auto_fix_high_rounded,
-                                            'Edit'),
-                                        const SizedBox(width: 2),
-                                        _buildTabButton(
-                                            3,
-                                            Icons.movie_filter_rounded,
-                                            'Video'),
-                                        const SizedBox(width: 2),
-                                        _buildTabButton(4,
-                                            Icons.audiotrack_rounded, 'Audio'),
-                                        const SizedBox(width: 2),
-                                        _buildTabButton(
-                                            5,
-                                            Icons.transform_rounded,
-                                            'Convert'),
-                                        const SizedBox(width: 2),
-                                        _buildTabButton(6,
-                                            Icons.auto_awesome_rounded, 'Pro'),
-                                        const SizedBox(width: 2),
-                                        _buildTabButton(
-                                            7, Icons.smart_toy_rounded, 'AI'),
-                                      ],
-                                    ),
-                                  ),
-                                  Divider(
-                                      height: 1,
-                                      color: Colors.white.withAlpha(18)),
-                                  Expanded(
-                                    child: SingleChildScrollView(
-                                      padding: const EdgeInsets.all(12),
-                                      child: _buildSelectedTabContent(hasVideos),
-                                    ),
-                                  ),
-                                ],
+                          ],
+                        ),
+                      ),
+
+                      // DRAGGABLE RESIZE HANDLE (Drag Up/Down like Premiere Pro & CapCut)
+                      if (!_isFullScreen)
+                        MouseRegion(
+                          cursor: SystemMouseCursors.resizeUpDown,
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onVerticalDragUpdate: (d) {
+                              setState(() {
+                                _timelineHeightFraction =
+                                    (_timelineHeightFraction -
+                                            (d.delta.dy / totalH))
+                                        .clamp(0.22, 0.72);
+                              });
+                            },
+                            child: Container(
+                              height: 10,
+                              width: double.infinity,
+                              alignment: Alignment.center,
+                              color: Colors.transparent,
+                              child: Container(
+                                width: 48,
+                                height: 3.5,
+                                decoration: BoxDecoration(
+                                  color: Colors.white.withAlpha(55),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
                               ),
                             ),
                           ),
-                      ],
-                    ),
-                  ),
+                        ),
 
-                  // BOTTOM ROW: 100% FULL-WIDTH TIMELINE
-                  if (!_isFullScreen)
-                    Expanded(
-                      flex: 4,
-                      child: TimelinePanel(
-                        clips: _clips,
-                        selectedClipId: _selectedClipId,
-                        selectedClipTarget: _selectedClipTarget,
-                        layers: _layers,
-                        selectedLayerId: _selectedLayerId,
-                        captions: _captions,
-                        selectedCaptionId: _selectedCaptionId,
-                        captionTrackVisible: _captionStyle.isVisible,
-                        previewPath: _previewPath,
-                        currentPos: _currentPos,
-                        totalDur: _totalDur,
-                        totalSec: _totalSec,
-                        isPlaying: _isPlaying,
-                        isProcessing: _isProcessing,
-                        pixelsPerSecond: _pixelsPerSecond,
-                        selectedTransition: _selectedTransition,
-                        canUndo: _undoStack.isNotEmpty,
-                        canRedo: _redoStack.isNotEmpty,
-                        autoDucking: _autoDucking,
-                        onPlayPause: _togglePlayPause,
-                        onBladeSplit: _runBladeSplit,
-                        onAddLayer: _handleAddLayerAction,
-                        onPopulateEmptyTrack: _populateEmptyTrack,
-                        onAddShape: _addShapeLayer,
-                        onImportSrt: _importSrtToTimeline,
-                        onAddCaptionAtPlayhead: _addCaptionAtPlayhead,
-                        onSelectCaption: _selectCaption,
-                        onDeleteCaption: _deleteCaption,
-                        onToggleCaptionTrackVisibility: () => setState(() {
-                          _captionStyle.isVisible = !_captionStyle.isVisible;
-                        }),
-                        onExportTimeline: _exportTimeline,
-                        onZoomChanged: (v) =>
-                            setState(() => _pixelsPerSecond = v),
-                        onZoomIn: () => setState(() => _pixelsPerSecond =
-                            (_pixelsPerSecond + 8.0).clamp(8.0, 120.0)),
-                        onZoomOut: () => setState(() => _pixelsPerSecond =
-                            (_pixelsPerSecond - 8.0).clamp(8.0, 120.0)),
-                        onSeek: _seekToSeconds,
-                        onSelectClip: _selectClip,
-                        onToggleClipLink: (clip) {
-                          _pushHistory();
-                          setState(() {
-                            clip.isAudioLinked = !clip.isAudioLinked;
-                            _statusMessage = clip.isAudioLinked
-                                ? 'Linked V1 Video & A1 Audio'
-                                : 'Unlinked A1 Audio';
-                          });
-                        },
-                        onDeleteClip: (clip) {
-                          _pushHistory();
-                          setState(() {
-                            _clips.removeWhere((c) => c.id == clip.id);
-                            if (_selectedClipId == clip.id) {
-                              _selectedClipId = null;
-                            }
-                            _statusMessage = 'Deleted clip: ${clip.name}';
-                          });
-                        },
-                        onDeleteClipAudio: (clip) {
-                          _pushHistory();
-                          setState(() {
-                            clip.hasAudio = false;
-                            _selectedClipTarget = 'video';
-                            _statusMessage =
-                                'Removed A1 Audio from ${clip.name}';
-                          });
-                          _player.setVolume(0.0);
-                        },
-                        onDuplicateClip: _duplicateClip,
-                        onChangeClipSpeed: _changeClipSpeed,
-                        onToggleClipMute: _toggleClipMute,
-                        onSelectLayer: _selectLayer,
-                        onToggleVisibility: (idx) {
-                          _pushHistory();
-                          setState(() => _layers[idx].isVisible =
-                              !_layers[idx].isVisible);
-                        },
-                        onDeleteLayer: (idx) {
-                          _pushHistory();
-                          setState(() {
-                            final id = _layers[idx].id;
-                            if (_selectedLayerId == id) {
-                              _selectedLayerId = null;
-                            }
-                            _layerStyles.remove(id);
-                            _layers.removeAt(idx);
-                          });
-                        },
-                        onLayerChanged: () => setState(() {}),
-                        onUndo: _undo,
-                        onRedo: _redo,
-                        onSaveProject: _saveProject,
-                        onLoadProject: _loadProject,
-                        onToggleAutoDucking: (v) => setState(() {
-                          _autoDucking = v;
-                          _statusMessage = v
-                              ? 'Auto-Ducking ON'
-                              : 'Auto-Ducking OFF';
-                        }),
-                      ),
-                    ),
-                ],
+                      // BOTTOM ROW: 100% FULL-WIDTH TIMELINE
+                      if (!_isFullScreen)
+                        Expanded(
+                          flex: timelineFlex,
+                          child: TimelinePanel(
+                            clips: _clips,
+                            selectedClipId: _selectedClipId,
+                            selectedClipTarget: _selectedClipTarget,
+                            layers: _layers,
+                            selectedLayerId: _selectedLayerId,
+                            captions: _captions,
+                            selectedCaptionId: _selectedCaptionId,
+                            captionTrackVisible: _captionStyle.isVisible,
+                            previewPath: _previewPath,
+                            currentPos: _currentPos,
+                            totalDur: _totalDur,
+                            totalSec: _totalSec,
+                            isPlaying: _isPlaying,
+                            isProcessing: _isProcessing,
+                            pixelsPerSecond: _pixelsPerSecond,
+                            selectedTransition: _selectedTransition,
+                            canUndo: _undoStack.isNotEmpty,
+                            canRedo: _redoStack.isNotEmpty,
+                            autoDucking: _autoDucking,
+                            onPlayPause: _togglePlayPause,
+                            onBladeSplit: _runBladeSplit,
+                            onAddLayer: _handleAddLayerAction,
+                            onPopulateEmptyTrack: _populateEmptyTrack,
+                            onAddShape: _addShapeLayer,
+                            onImportSrt: _importSrtToTimeline,
+                            onAddCaptionAtPlayhead: _addCaptionAtPlayhead,
+                            onSelectCaption: _selectCaption,
+                            onDeleteCaption: _deleteCaption,
+                            onToggleCaptionTrackVisibility: () => setState(() {
+                              _captionStyle.isVisible =
+                                  !_captionStyle.isVisible;
+                            }),
+                            onExportTimeline: _exportTimeline,
+                            onZoomChanged: (v) =>
+                                setState(() => _pixelsPerSecond = v),
+                            onZoomIn: () => setState(() => _pixelsPerSecond =
+                                (_pixelsPerSecond * 1.25).clamp(0.5, 150.0)),
+                            onZoomOut: () => setState(() => _pixelsPerSecond =
+                                (_pixelsPerSecond * 0.80).clamp(0.5, 150.0)),
+                            onSeek: _seekToSeconds,
+                            onSelectClip: _selectClip,
+                            onToggleClipLink: (clip) {
+                              _pushHistory();
+                              setState(() {
+                                clip.isAudioLinked = !clip.isAudioLinked;
+                                _statusMessage = clip.isAudioLinked
+                                    ? 'Linked V1 Video & A1 Audio'
+                                    : 'Unlinked A1 Audio';
+                              });
+                            },
+                            onDeleteClip: (clip) {
+                              _pushHistory();
+                              setState(() {
+                                _clips.removeWhere((c) => c.id == clip.id);
+                                if (_selectedClipId == clip.id) {
+                                  _selectedClipId = null;
+                                }
+                                _statusMessage = 'Deleted clip: ${clip.name}';
+                              });
+                            },
+                            onDeleteClipAudio: (clip) {
+                              _pushHistory();
+                              setState(() {
+                                clip.hasAudio = false;
+                                _selectedClipTarget = 'video';
+                                _statusMessage =
+                                    'Removed A1 Audio from ${clip.name}';
+                              });
+                              _player.setVolume(0.0);
+                            },
+                            onDuplicateClip: _duplicateClip,
+                            onChangeClipSpeed: _changeClipSpeed,
+                            onToggleClipMute: _toggleClipMute,
+                            onSelectLayer: _selectLayer,
+                            onToggleVisibility: (idx) {
+                              _pushHistory();
+                              setState(() => _layers[idx].isVisible =
+                                  !_layers[idx].isVisible);
+                            },
+                            onDeleteLayer: (idx) {
+                              _pushHistory();
+                              setState(() {
+                                final id = _layers[idx].id;
+                                if (_selectedLayerId == id) {
+                                  _selectedLayerId = null;
+                                }
+                                _layerStyles.remove(id);
+                                _layers.removeAt(idx);
+                              });
+                            },
+                            onLayerChanged: () => setState(() {}),
+                            onUndo: _undo,
+                            onRedo: _redo,
+                            onSaveProject: _saveProject,
+                            onLoadProject: _loadProject,
+                            onToggleAutoDucking: (v) => setState(() {
+                              _autoDucking = v;
+                              _statusMessage =
+                                  v ? 'Auto-Ducking ON' : 'Auto-Ducking OFF';
+                            }),
+                          ),
+                        ),
+                    ],
+                  );
+                },
               ),
 
               // Compact Bottom-Right Corner Progress & Cancel Widget
