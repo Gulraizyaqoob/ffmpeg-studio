@@ -16,6 +16,7 @@ class ShortcutHandler extends StatefulWidget {
   final VoidCallback? onRedo;
   final VoidCallback? onToggleFullScreen;
   final VoidCallback? onExitFullScreen;
+  final void Function(int frames)? onStepFrames;
 
   const ShortcutHandler({
     super.key,
@@ -33,6 +34,7 @@ class ShortcutHandler extends StatefulWidget {
     this.onRedo,
     this.onToggleFullScreen,
     this.onExitFullScreen,
+    this.onStepFrames,
   });
 
   @override
@@ -69,12 +71,17 @@ class _ShortcutHandlerState extends State<ShortcutHandler> {
   }
 
   bool _handleKey(KeyEvent event) {
-    if (event is! KeyDownEvent) return false;
+    final key = event.logicalKey;
+    final isArrowKey = key == LogicalKeyboardKey.arrowLeft ||
+        key == LogicalKeyboardKey.arrowRight;
+
+    if (event is! KeyDownEvent && !(event is KeyRepeatEvent && isArrowKey)) {
+      return false;
+    }
     if (_isTypingInTextField()) return false;
 
     final isCtrl = HardwareKeyboard.instance.isControlPressed;
     final isShift = HardwareKeyboard.instance.isShiftPressed;
-    final key = event.logicalKey;
 
     if (key == LogicalKeyboardKey.escape) {
       widget.onExitFullScreen?.call();
@@ -106,11 +113,19 @@ class _ShortcutHandlerState extends State<ShortcutHandler> {
       return true;
     }
     if (key == LogicalKeyboardKey.arrowLeft) {
-      widget.onSeekBackward();
+      if (widget.onStepFrames != null) {
+        widget.onStepFrames!(isShift ? -10 : -1);
+      } else {
+        widget.onSeekBackward();
+      }
       return true;
     }
     if (key == LogicalKeyboardKey.arrowRight) {
-      widget.onSeekForward();
+      if (widget.onStepFrames != null) {
+        widget.onStepFrames!(isShift ? 10 : 1);
+      } else {
+        widget.onSeekForward();
+      }
       return true;
     }
     if (!isCtrl && key == LogicalKeyboardKey.keyM) {
