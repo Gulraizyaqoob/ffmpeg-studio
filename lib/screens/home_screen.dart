@@ -1031,6 +1031,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _loadPreview(String path, {bool autoPlay = false}) async {
     if (!File(path).existsSync()) return;
+    final wasEmpty = _previewPath == null;
     setState(() => _previewPath = path);
 
     AiToolsService.probeFps(path).then((fps) {
@@ -1048,7 +1049,35 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     });
 
+    // Wait for the Video widget & Windows GPU texture to mount before opening media
+    await WidgetsBinding.instance.endOfFrame;
+    if (wasEmpty) {
+      await Future.delayed(const Duration(milliseconds: 120));
+    }
+    if (!mounted || _previewPath != path) return;
+
     await _player.open(Media(path), play: autoPlay);
+    await _player.setVolume(_volume);
+  }
+
+  /// Smart Play/Pause: automatically reloads media if player stalled on first import
+  Future<void> _togglePlayPause() async {
+    final targetPath = _previewPath ?? _activePreviewClip?.path;
+    if (targetPath == null || !File(targetPath).existsSync()) return;
+
+    final hasLoadedMedia = _player.state.playlist.medias.isNotEmpty;
+    if (!hasLoadedMedia) {
+      await _loadPreview(targetPath, autoPlay: true);
+      return;
+    }
+
+    if (_player.state.completed) {
+      await _player.seek(Duration.zero);
+      await _player.play();
+      return;
+    }
+
+    await _player.playOrPause();
   }
 
   Future<void> _seekToSeconds(double sec) async {
