@@ -31,6 +31,7 @@ class TimelinePanel extends StatefulWidget {
   final VoidCallback onPlayPause;
   final VoidCallback onBladeSplit;
   final void Function(String type) onAddLayer;
+  final void Function(int idx, String itemType)? onPopulateEmptyTrack;
   final void Function(String shapeType) onAddShape;
   final VoidCallback? onImportSrt;
   final VoidCallback? onAddCaptionAtPlayhead;
@@ -84,6 +85,7 @@ class TimelinePanel extends StatefulWidget {
     required this.onPlayPause,
     required this.onBladeSplit,
     required this.onAddLayer,
+    this.onPopulateEmptyTrack,
     required this.onAddShape,
     this.onImportSrt,
     this.onAddCaptionAtPlayhead,
@@ -160,7 +162,11 @@ class _TimelinePanelState extends State<TimelinePanel> {
       candidates.add(c.endSec);
     }
     for (final l in widget.layers) {
-      if (l.id == ignoreId) continue;
+      if (l.id == ignoreId ||
+          l.type == 'empty_video' ||
+          l.type == 'empty_audio') {
+        continue;
+      }
       candidates.add(l.startSec);
       candidates.add(l.endSec);
     }
@@ -530,28 +536,30 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final playheadX =
         (currentSec * widget.pixelsPerSecond).clamp(0.0, timelineWidth);
 
-    // Visual overlays (text, image, shape) above V1; extra audio layers below A1
+    // Visual layers (including open empty_video tracks) above V1; Audio tracks below A1
     final visualEntries = widget.layers
         .asMap()
         .entries
-        .where((e) => e.value.type != 'audio')
+        .where((e) => e.value.type != 'audio' && e.value.type != 'empty_audio')
         .toList()
         .reversed
         .toList();
     final audioEntries = widget.layers
         .asMap()
         .entries
-        .where((e) => e.value.type == 'audio')
+        .where((e) => e.value.type == 'audio' || e.value.type == 'empty_audio')
         .toList();
 
     final zoomPct = ((widget.pixelsPerSecond / 24.0) * 100).round();
-    final hasExportables =
-        widget.layers.isNotEmpty || widget.captions.isNotEmpty;
+    final realLayerCount = widget.layers
+        .where((l) => l.type != 'empty_video' && l.type != 'empty_audio')
+        .length;
+    final hasExportables = realLayerCount > 0 || widget.captions.isNotEmpty;
     final exportBadgeCount =
-        widget.layers.length + (widget.captions.isNotEmpty ? 1 : 0) + 1;
+        realLayerCount + (widget.captions.isNotEmpty ? 1 : 0) + 1;
 
     return Container(
-      margin: const EdgeInsets.fromLTRB(14, 4, 14, 10),
+      margin: const EdgeInsets.fromLTRB(12, 4, 12, 10),
       decoration: BoxDecoration(
         color: const Color(0xFF151E32),
         borderRadius: BorderRadius.circular(14),
@@ -643,51 +651,31 @@ class _TimelinePanelState extends State<TimelinePanel> {
                     ),
                   ),
                   const SizedBox(width: 7),
-                  // Add Layer Menu
+                  // Simplified + Layer Menu: ONLY Video Layer or Audio Layer
                   PopupMenuButton<String>(
                     enabled: !widget.isProcessing,
-                    onSelected: (val) {
-                      if (val == 'srt') {
-                        widget.onImportSrt?.call();
-                      } else {
-                        widget.onAddLayer(val);
-                      }
-                    },
+                    tooltip: 'Add a new Video Layer (V2+) or Audio Layer (A2+)',
+                    onSelected: widget.onAddLayer,
                     color: const Color(0xFF151E32),
-                    itemBuilder: (_) => [
-                      const PopupMenuItem(
-                          value: 'text',
-                          child: Row(children: [
-                            Icon(Icons.title_rounded,
-                                size: 16, color: Color(0xFFA855F7)),
-                            SizedBox(width: 8),
-                            Text('Add Text Track (V2+)'),
-                          ])),
-                      const PopupMenuItem(
-                          value: 'image',
-                          child: Row(children: [
-                            Icon(Icons.image_rounded,
-                                size: 16, color: Color(0xFF06B6D4)),
-                            SizedBox(width: 8),
-                            Text('Add Image / Logo Track (V2+)'),
-                          ])),
-                      if (widget.onImportSrt != null)
-                        const PopupMenuItem(
-                            value: 'srt',
-                            child: Row(children: [
-                              Icon(Icons.closed_caption_rounded,
-                                  size: 16, color: Color(0xFFFACC15)),
-                              SizedBox(width: 8),
-                              Text('Import .SRT Captions Layer (C1)'),
-                            ])),
-                      const PopupMenuItem(
-                          value: 'audio',
-                          child: Row(children: [
-                            Icon(Icons.audiotrack_rounded,
-                                size: 16, color: Colors.greenAccent),
-                            SizedBox(width: 8),
-                            Text('Add Audio Track (Bottom A2+)'),
-                          ])),
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(
+                        value: 'video_track',
+                        child: Row(children: [
+                          Icon(Icons.video_library_rounded,
+                              size: 16, color: Color(0xFF06B6D4)),
+                          SizedBox(width: 8),
+                          Text('Add Video Layer (V2+)'),
+                        ]),
+                      ),
+                      PopupMenuItem(
+                        value: 'audio_track',
+                        child: Row(children: [
+                          Icon(Icons.audiotrack_rounded,
+                              size: 16, color: Colors.greenAccent),
+                          SizedBox(width: 8),
+                          Text('Add Audio Layer (A2+)'),
+                        ]),
+                      ),
                     ],
                     child: Container(
                       padding: const EdgeInsets.symmetric(
@@ -706,6 +694,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
                           Text('+ Layer',
                               style: TextStyle(
                                   fontSize: 11.5, color: Colors.white)),
+                          SizedBox(width: 2),
+                          Icon(Icons.arrow_drop_down_rounded,
+                              size: 16, color: Color(0xFF06B6D4)),
                         ],
                       ),
                     ),
@@ -855,7 +846,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                         const Text('Load', style: TextStyle(fontSize: 11)),
                   ),
                   _divider(),
-                  // Zoom Controls (Ctrl + Mouse Wheel also works)
+                  // Zoom Controls
                   IconButton(
                     visualDensity: VisualDensity.compact,
                     tooltip: 'Zoom Out Timeline (Ctrl - or Ctrl+Wheel)',
@@ -899,7 +890,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                     child: InkWell(
                       onTap: () {
                         final fitPps =
-                            (900.0 / widget.totalSec.clamp(5.0, 3600.0))
+                            (950.0 / widget.totalSec.clamp(5.0, 3600.0))
                                 .clamp(8.0, 120.0);
                         widget.onZoomChanged(fitPps);
                       },
@@ -1199,7 +1190,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                 Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    // Time Ruler (Click or drag anywhere to scrub)
+                                    // Time Ruler
                                     GestureDetector(
                                       behavior: HitTestBehavior.opaque,
                                       onTapDown: (d) => widget.onSeek(
@@ -1602,7 +1593,6 @@ class _TimelinePanelState extends State<TimelinePanel> {
             ),
             child: Row(
               children: [
-                // Left Trim Handle
                 MouseRegion(
                   cursor: SystemMouseCursors.resizeLeftRight,
                   child: GestureDetector(
@@ -1644,7 +1634,6 @@ class _TimelinePanelState extends State<TimelinePanel> {
                     ),
                   ),
                 ),
-                // Right Trim Handle
                 MouseRegion(
                   cursor: SystemMouseCursors.resizeLeftRight,
                   child: GestureDetector(
@@ -1732,7 +1721,6 @@ class _TimelinePanelState extends State<TimelinePanel> {
             ),
             child: Row(
               children: [
-                // Left Trim Handle
                 MouseRegion(
                   cursor: SystemMouseCursors.resizeLeftRight,
                   child: GestureDetector(
@@ -1799,7 +1787,6 @@ class _TimelinePanelState extends State<TimelinePanel> {
                         size: 13, color: Colors.redAccent),
                   ),
                 ),
-                // Right Trim Handle
                 MouseRegion(
                   cursor: SystemMouseCursors.resizeLeftRight,
                   child: GestureDetector(
@@ -1879,7 +1866,6 @@ class _TimelinePanelState extends State<TimelinePanel> {
             child: Stack(
               fit: StackFit.expand,
               children: [
-                // Subtle Waveform Visualizer
                 if (!clip.isAudioMuted)
                   IgnorePointer(
                     child: CustomPaint(
@@ -1953,8 +1939,19 @@ class _TimelinePanelState extends State<TimelinePanel> {
     Color color,
     double height,
   ) {
+    final isEmptyVideo = layer.type == 'empty_video';
+    final isEmptyAudio = layer.type == 'empty_audio';
+    final headerTitle = isEmptyVideo
+        ? 'VIDEO LAYER'
+        : isEmptyAudio
+            ? 'AUDIO LAYER'
+            : layer.type.toUpperCase();
+    final headerSub = (isEmptyVideo || isEmptyAudio) ? 'Open Track' : layer.name;
+
     return InkWell(
-      onTap: () => widget.onSelectLayer(layer),
+      onTap: (isEmptyVideo || isEmptyAudio)
+          ? null
+          : () => widget.onSelectLayer(layer),
       child: Container(
         height: height,
         padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -1983,14 +1980,14 @@ class _TimelinePanelState extends State<TimelinePanel> {
                 mainAxisAlignment: MainAxisAlignment.center,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(layer.type.toUpperCase(),
+                  Text(headerTitle,
                       style: TextStyle(
                           fontSize: 10,
                           fontWeight: FontWeight.bold,
                           color: layer.isVisible
                               ? Colors.white
                               : Colors.white38)),
-                  Text(layer.name,
+                  Text(headerSub,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
@@ -1998,19 +1995,20 @@ class _TimelinePanelState extends State<TimelinePanel> {
                 ],
               ),
             ),
-            InkWell(
-              onTap: () => widget.onToggleVisibility(idx),
-              child: Padding(
-                padding: const EdgeInsets.all(4),
-                child: Icon(
-                  layer.isVisible
-                      ? Icons.visibility_rounded
-                      : Icons.visibility_off_rounded,
-                  size: 14,
-                  color: layer.isVisible ? Colors.white70 : Colors.white24,
+            if (!isEmptyVideo && !isEmptyAudio)
+              InkWell(
+                onTap: () => widget.onToggleVisibility(idx),
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: Icon(
+                    layer.isVisible
+                        ? Icons.visibility_rounded
+                        : Icons.visibility_off_rounded,
+                    size: 14,
+                    color: layer.isVisible ? Colors.white70 : Colors.white24,
+                  ),
                 ),
               ),
-            ),
             InkWell(
               onTap: () => widget.onDeleteLayer(idx),
               child: const Padding(
@@ -2031,6 +2029,155 @@ class _TimelinePanelState extends State<TimelinePanel> {
     double timelineWidth,
     double trackHeight,
   ) {
+    // Open Video Layer (V2+): User can add ANYTHING (Video, Image, Text, Shape) right here
+    if (layer.type == 'empty_video') {
+      return Container(
+        height: trackHeight,
+        width: timelineWidth,
+        decoration: BoxDecoration(
+          color: const Color(0xFF0B1120).withAlpha(135),
+          border: Border(bottom: BorderSide(color: Colors.white.withAlpha(12))),
+        ),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onTapDown: (d) =>
+                    widget.onSeek(d.localPosition.dx / widget.pixelsPerSecond),
+              ),
+            ),
+            Positioned(
+              left: 10,
+              top: 7,
+              bottom: 7,
+              child: PopupMenuButton<String>(
+                enabled: !widget.isProcessing,
+                color: const Color(0xFF151E32),
+                onSelected: (choice) =>
+                    widget.onPopulateEmptyTrack?.call(idx, choice),
+                itemBuilder: (_) => const [
+                  PopupMenuItem(
+                    value: 'video',
+                    child: Row(children: [
+                      Icon(Icons.videocam_rounded,
+                          size: 16, color: Color(0xFF06B6D4)),
+                      SizedBox(width: 8),
+                      Text('Add Video Clip'),
+                    ]),
+                  ),
+                  PopupMenuItem(
+                    value: 'image',
+                    child: Row(children: [
+                      Icon(Icons.image_rounded,
+                          size: 16, color: Color(0xFF06B6D4)),
+                      SizedBox(width: 8),
+                      Text('Add Image / Logo'),
+                    ]),
+                  ),
+                  PopupMenuItem(
+                    value: 'text',
+                    child: Row(children: [
+                      Icon(Icons.title_rounded,
+                          size: 16, color: Color(0xFFA855F7)),
+                      SizedBox(width: 8),
+                      Text('Add Text'),
+                    ]),
+                  ),
+                  PopupMenuItem(
+                    value: 'shape',
+                    child: Row(children: [
+                      Icon(Icons.category_rounded,
+                          size: 16, color: Colors.amberAccent),
+                      SizedBox(width: 8),
+                      Text('Add Shape'),
+                    ]),
+                  ),
+                ],
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  alignment: Alignment.centerLeft,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF06B6D4).withAlpha(18),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(
+                        color: const Color(0xFF06B6D4).withAlpha(90)),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.add_circle_outline_rounded,
+                          size: 14, color: Color(0xFF06B6D4)),
+                      SizedBox(width: 6),
+                      Text(
+                        '+ Add Anything to This Video Layer (Video / Image / Text / Shape)',
+                        style: TextStyle(fontSize: 10.5, color: Colors.white70),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    // Open Audio Layer (A2+): User can click to add any Audio file right here
+    if (layer.type == 'empty_audio') {
+      return Container(
+        height: trackHeight,
+        width: timelineWidth,
+        decoration: BoxDecoration(
+          color: const Color(0xFF0B1120).withAlpha(135),
+          border: Border(bottom: BorderSide(color: Colors.white.withAlpha(12))),
+        ),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onTapDown: (d) =>
+                    widget.onSeek(d.localPosition.dx / widget.pixelsPerSecond),
+              ),
+            ),
+            Positioned(
+              left: 10,
+              top: 7,
+              bottom: 7,
+              child: InkWell(
+                onTap: widget.isProcessing
+                    ? null
+                    : () => widget.onPopulateEmptyTrack?.call(idx, 'audio'),
+                borderRadius: BorderRadius.circular(6),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  alignment: Alignment.centerLeft,
+                  decoration: BoxDecoration(
+                    color: Colors.greenAccent.withAlpha(18),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: Colors.greenAccent.withAlpha(90)),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.add_circle_outline_rounded,
+                          size: 14, color: Colors.greenAccent),
+                      SizedBox(width: 6),
+                      Text(
+                        '+ Add Audio / Music / Voiceover to This Track',
+                        style: TextStyle(fontSize: 10.5, color: Colors.white70),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     final isSelected = layer.id == widget.selectedLayerId;
     final leftPx = layer.startSec * widget.pixelsPerSecond;
     final widthPx =
@@ -2111,7 +2258,6 @@ class _TimelinePanelState extends State<TimelinePanel> {
                           ),
                         Row(
                           children: [
-                            // Left Trim Handle
                             MouseRegion(
                               cursor: SystemMouseCursors.resizeLeftRight,
                               child: GestureDetector(
@@ -2164,7 +2310,6 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                 ),
                               ),
                             ),
-                            // Right Trim Handle
                             MouseRegion(
                               cursor: SystemMouseCursors.resizeLeftRight,
                               child: GestureDetector(
