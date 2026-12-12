@@ -267,11 +267,11 @@ class CaptionItem {
 /// Global Styling & Animation Templates for the C1 Captions Track
 class CaptionTrackStyle {
   static const Map<String, String> animationTemplates = {
-    'none': 'None (Static)',
+    'karaoke': 'Word-by-Word Karaoke (CapCut)',
     'pop_up': 'Pop-Up Bounce',
     'zoom_in': 'Smooth Zoom In',
     'slide_up': 'Slide Up',
-    'fade': 'Smooth Fade In/Out',
+    'fade': 'Clean Fade',
     'highlight_pill': 'Highlight Pill Box',
   };
 
