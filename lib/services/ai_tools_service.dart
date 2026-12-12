@@ -1012,17 +1012,13 @@ class AiToolsService {
 
   /// 3B. Fast Multi-Core & Cancellable Auto-Caption Generator
   static Future<String> generateAutoCaptions(
-    String videoPath, {
-    String language = 'auto',
-    String modelSize = 'small',
-    bool burnIntoVideo = false,
-    bool styledPopUp = true,
-    String primaryColor = '&H0000FFFF',
-    int fontSize = 24,
-    String? customFontPath,
-    double bgOpacity = 0.65,
-    void Function(String status, double progress)? onProgress,
-  }) async {
+  String videoPath, {
+  String language = 'auto',
+  String modelSize = 'medium-q5_0',
+  bool burnIntoVideo = false,
+  int maxWordsPerCaption = 4,
+  void Function(String msg, double progress)? onProgress,
+}) async {
     _cancelRequested = false;
 
     if (!isModelReady(modelSize)) {
@@ -1092,7 +1088,7 @@ class AiToolsService {
         '-t',
         '$cpuThreads',
         '-bs',
-        '1',
+        '2',
         '-bo',
         '1',
         '--print-progress',
@@ -1180,6 +1176,9 @@ class AiToolsService {
       }
 
       onProgress?.call('Auto-captions ready: ${p.basename(finalSrtPath)}', 1.0);
+      if (maxWordsPerCaption > 0) {
+  await _rechunkSrtByWords(finalSrtPath, maxWordsPerCaption);
+  }
       return finalSrtPath;
     } finally {
       _activeProcess = null;
@@ -1918,4 +1917,50 @@ class AiToolsService {
     return '${hex8(h0)}${hex8(h1)}${hex8(h2)}${hex8(h3)}'
         '${hex8(h4)}${hex8(h5)}${hex8(h6)}${hex8(h7)}';
   }
+  static Future<void> _rechunkSrtByWords(String srtPath, int maxWords) async {
+  final file = File(srtPath);
+  if (!file.existsSync() || maxWords <= 0) return;
+
+  final existing = await loadCaptionsFromSrt(srtPath);
+  if (existing.isEmpty) return;
+
+  final chunked = <CaptionItem>[];
+  int idCounter = 1;
+
+  for (final cap in existing) {
+    final words = cap.text
+        .replaceAll('\n', ' ')
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((w) => w.isNotEmpty)
+        .toList();
+
+    if (words.length <= maxWords) {
+      chunked.add(cap);
+      continue;
+    }
+
+    final totalDur = (cap.endSec - cap.startSec).clamp(0.2, 9999.0);
+    final totalWords = words.length;
+    double cursor = cap.startSec;
+
+    for (int i = 0; i < totalWords; i += maxWords) {
+      final endIdx = (i + maxWords).clamp(0, totalWords);
+      final slice = words.sublist(i, endIdx);
+      final sliceDur = totalDur * (slice.length / totalWords);
+      final nextEnd =
+          (endIdx == totalWords) ? cap.endSec : (cursor + sliceDur);
+
+      chunked.add(CaptionItem(
+        id: 'cap_${DateTime.now().microsecondsSinceEpoch}_${idCounter++}',
+        startSec: cursor,
+        endSec: nextEnd,
+        text: slice.join(' '),
+      ));
+      cursor = nextEnd;
+    }
+  }
+
+  await saveCaptionsToSrt(srtPath, chunked);
+}
 }
