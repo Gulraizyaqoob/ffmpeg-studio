@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:path/path.dart' as p;
+import '../models/editor_models.dart';
+import '../widgets/color_picker_dialog.dart';
 
 class TimelineLayer {
   final String id;
@@ -14,7 +16,7 @@ class TimelineLayer {
   double xPos;
   double yPos;
   int size;
-  String color;
+  String color; // Named color or #RRGGBB hex
   String fontPath;
   bool isVisible;
 
@@ -37,7 +39,7 @@ class TimelineLayer {
     double? xPos,
     double? yPos,
     this.size = 48,
-    this.color = 'white',
+    this.color = '#FFFFFF',
     this.fontPath = r'C:\Windows\Fonts\arial.ttf',
     this.isVisible = true,
     this.align = 'center',
@@ -134,6 +136,11 @@ class FFmpegService {
     final base = p.basenameWithoutExtension(inputPath);
     final ext = newExt ?? p.extension(inputPath);
     return p.join(dir, '$base$suffix$ext');
+  }
+
+  static String _toFfmpegColor(String raw) {
+    final c = ColorUtils.parseColor(raw);
+    return ColorUtils.toFfmpegHex(c);
   }
 
   /// Reads the internal Font Family Name from a .ttf / .otf file for libass
@@ -283,6 +290,156 @@ class FFmpegService {
     }
   }
 
+  /// Generates an animated .ASS subtitle file supporting 5 animation templates,
+  /// custom colors, stroke outline, semi-transparent background box & Nastaleeq fonts
+  static Future<String> generateAnimatedAssFile(
+    List<CaptionItem> captions,
+    CaptionTrackStyle style,
+    String outputAssPath,
+  ) async {
+    String fontName = 'Arial';
+    final fPath = style.effectiveFontPath;
+    if (fPath != null && fPath.isNotEmpty && File(fPath).existsSync()) {
+      fontName = extractFontFamilyName(fPath);
+    }
+
+    final primaryCol = ColorUtils.parseColor(style.textColorHex);
+    final strokeCol = ColorUtils.parseColor(style.strokeColorHex);
+    final bgCol = ColorUtils.parseColor(style.bgColorHex);
+
+    final primaryAss = ColorUtils.toAssColor(primaryCol);
+    final strokeAss = ColorUtils.toAssColor(strokeCol);
+    final bgAss = ColorUtils.toAssColorWithOpacity(bgCol, style.bgOpacity);
+
+    // Scale UI font size (18..48) to crisp 1080p PlayResY coordinates
+    final assFontSize = (style.fontSize * 2.4).round().clamp(34, 130);
+    final assStroke =
+        style.hasStroke ? (style.strokeWidth * 1.8).clamp(0.5, 14.0) : 0.0;
+    final boldFlag = style.isBold ? -1 : 0;
+    final yPx = (style.yPosition.clamp(0.10, 0.94) * 1080).round();
+    final drawBox =
+        (style.hasBackgroundBox || style.animationTemplate == 'highlight_pill') &&
+            style.bgOpacity > 0.04;
+    final boxPadding =
+        style.animationTemplate == 'highlight_pill' ? 18 : 12;
+
+    String buildAnimTag() {
+      switch (style.animationTemplate) {
+        case 'pop_up':
+          return r'{\an5\pos(960,' '$yPx' r')\fscx65\fscy65\t(0,110,\fscx112\fscy112)\t(110,200,\fscx100\fscy100)}';
+        case 'zoom_in':
+          return r'{\an5\pos(960,' '$yPx' r')\fscx82\fscy82\t(0,220,\fscx100\fscy100)\fad(120,100)}';
+        case 'slide_up':
+          final startY = (yPx + 48).clamp(0, 1080);
+          return r'{\an5\move(960,' '$startY,960,$yPx,0,180' r')\fad(140,100)}';
+        case 'fade':
+          return r'{\an5\pos(960,' '$yPx' r')\fad(220,220)}';
+        case 'highlight_pill':
+          return r'{\an5\pos(960,' '$yPx' r')\fscx92\fscy92\t(0,130,\fscx100\fscy100)}';
+        default:
+          return r'{\an5\pos(960,' '$yPx' r')}';
+      }
+    }
+
+    final animTag = buildAnimTag();
+    final buf = StringBuffer();
+    buf.writeln('[Script Info]');
+    buf.writeln('Title: FFmpeg Studio Captions');
+    buf.writeln('ScriptType: v4.00+');
+    buf.writeln('PlayResX: 1920');
+    buf.writeln('PlayResY: 1080');
+    buf.writeln('ScaledBorderAndShadow: yes');
+    buf.writeln('WrapStyle: 0');
+    buf.writeln();
+    buf.writeln('[V4+ Styles]');
+    buf.writeln(
+        'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding');
+
+    // Layer 0: Optional semi-transparent Background Box (allows BOTH Box + Text Stroke!)
+    buf.writeln(
+        'Style: BoxStyle,$fontName,$assFontSize,&HFF000000,&HFF000000,$bgAss,&HFF000000,$boldFlag,0,0,0,100,100,0,0,3,$boxPadding,0,5,60,60,40,1');
+
+    // Layer 1: Main Text with Optional Colored Stroke
+    buf.writeln(
+        'Style: TextStyle,$fontName,$assFontSize,$primaryAss,&H000000FF,$strokeAss,&H80000000,$boldFlag,0,0,0,100,100,0,0,1,${assStroke.toStringAsFixed(1)},${style.hasStroke ? 1 : 2},5,60,60,40,1');
+
+    buf.writeln();
+    buf.writeln('[Events]');
+    buf.writeln(
+        'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text');
+
+    for (final cap in captions) {
+      final cleanText = cap.text
+          .trim()
+          .replaceAll('{', '(')
+          .replaceAll('}', ')')
+          .replaceAll('\r\n', '\n')
+          .replaceAll('\n', r'\N');
+      if (cleanText.isEmpty) continue;
+
+      final startStr = CaptionItem.formatSecToAssTime(cap.startSec);
+      final endStr = CaptionItem.formatSecToAssTime(cap.endSec);
+
+      if (drawBox) {
+        buf.writeln(
+            'Dialogue: 0,$startStr,$endStr,BoxStyle,,0,0,0,,$animTag$cleanText');
+      }
+      buf.writeln(
+          'Dialogue: 1,$startStr,$endStr,TextStyle,,0,0,0,,$animTag$cleanText');
+    }
+
+    await File(outputAssPath).writeAsString(buf.toString(), encoding: utf8);
+    return outputAssPath;
+  }
+
+  /// Direct burn of C1 Captions with custom animations, stroke, colors & Nastaleeq font
+  static Future<String> burnCaptionItems(
+    String inputPath,
+    List<CaptionItem> captions,
+    CaptionTrackStyle style, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final dur = await _probeDuration(inputPath);
+    final out = _outPath(inputPath, '_captioned', '.mp4');
+
+    final tempDir = await Directory.systemTemp.createTemp('ff_cap_burn_');
+    final tempAssPath = p.join(tempDir.path, 'captions.ass');
+
+    try {
+      await generateAnimatedAssFile(captions, style, tempAssPath);
+      final safeAss = tempAssPath.replaceAll('\\', '/').replaceAll(':', '\\:');
+
+      String fontsDirParam = '';
+      final fPath = style.effectiveFontPath;
+      if (fPath != null && fPath.isNotEmpty && File(fPath).existsSync()) {
+        final fDir =
+            p.dirname(fPath).replaceAll('\\', '/').replaceAll(':', '\\:');
+        fontsDirParam = ":fontsdir='$fDir'";
+      }
+
+      await _runWithGpuFallback(
+        (activeGpu) => [
+          '-y',
+          '-i',
+          inputPath,
+          '-vf',
+          "ass='$safeAss'$fontsDirParam",
+          ..._videoEncodeArgs(activeGpu, 20),
+          '-c:a',
+          'copy',
+          out,
+        ],
+        totalDurationSec: dur,
+        onProgress: onProgress,
+      );
+      return out;
+    } finally {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    }
+  }
+
   /// Batch Runner
   static Future<List<String>> runBatch(
     List<String> inputs,
@@ -415,10 +572,14 @@ class FFmpegService {
     return out;
   }
 
-  /// Multi-Layer Timeline Export (Images, Shapes, Styled Text, Audio + Auto-Ducking)
+  /// Multi-Layer Timeline Export (Images, Shapes w/ Fill & Stroke, Styled Text,
+  /// Non-Destructive C1 Animated Captions Track, Audio + Auto-Ducking)
   static Future<String> exportTimeline(
     String baseVideo,
     List<TimelineLayer> layers, {
+    Map<String, LayerStyle>? layerStyles,
+    List<CaptionItem>? captions,
+    CaptionTrackStyle? captionStyle,
     bool autoDucking = false,
     void Function(double progress)? onProgress,
   }) async {
@@ -432,210 +593,333 @@ class FFmpegService {
     final textLayers = visibleLayers.where((l) => l.type == 'text').toList();
     final audioLayers = visibleLayers.where((l) => l.type == 'audio').toList();
 
-    await _runWithGpuFallback(
-      (activeGpu) {
-        final args = <String>['-y', '-i', baseVideo];
-        for (final img in imageLayers) {
-          args.addAll(['-i', img.content]);
-        }
-        for (final aud in audioLayers) {
-          args.addAll(['-i', aud.content]);
-        }
+    final hasCaptions = captions != null &&
+        captions.isNotEmpty &&
+        (captionStyle?.isVisible ?? true);
 
-        final filters = <String>[];
-        String vLabel = '0:v';
-        int inputIdx = 1;
+    Directory? tempAssDir;
+    String? tempAssPath;
+    String fontsDirParam = '';
 
-        // 1. Image / Logo Overlays
-        for (int i = 0; i < imageLayers.length; i++) {
-          final img = imageLayers[i];
-          final scaledTag = 'img_s$i';
-          final nextV = 'v_img$i';
-          filters.add('[$inputIdx:v]scale=${img.size}:-1[$scaledTag]');
-          filters.add(
-            "[$vLabel][$scaledTag]overlay="
-            "x='(W-w)*${img.xPos.toStringAsFixed(3)}':"
-            "y='(H-h)*${img.yPos.toStringAsFixed(3)}':"
-            "enable='between(t,${img.startSec},${img.endSec})'[$nextV]",
-          );
-          vLabel = nextV;
-          inputIdx++;
-        }
+    if (hasCaptions) {
+      final effStyle = captionStyle ?? CaptionTrackStyle();
+      tempAssDir = await Directory.systemTemp.createTemp('ff_tl_ass_');
+      tempAssPath = p.join(tempAssDir.path, 'captions.ass');
+      await generateAnimatedAssFile(captions, effStyle, tempAssPath);
 
-        // 2. Shape Overlays (Rectangle, Circle, Rounded Box, Line)
-        for (int i = 0; i < shapeLayers.length; i++) {
-          final shp = shapeLayers[i];
-          final nextV = 'v_shp$i';
-          final kind = shp.content.toLowerCase();
-          final s = shp.size.clamp(30, 800);
-          final alpha = shp.bgOpacity.clamp(0.15, 1.0);
-          final alpha255 = (alpha * 255).round();
+      final fPath = effStyle.effectiveFontPath;
+      if (fPath != null && fPath.isNotEmpty && File(fPath).existsSync()) {
+        final fDir =
+            p.dirname(fPath).replaceAll('\\', '/').replaceAll(':', '\\:');
+        fontsDirParam = ":fontsdir='$fDir'";
+      }
+    }
 
-          if (kind.contains('circle')) {
-            final srcTag = 'shp_c$i';
-            filters.add(
-              "color=c=${shp.color}:s=${s}x$s:d=0.04,format=rgba,"
-              "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':"
-              "a='if(lte((X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2),(W/2)*(W/2)),$alpha255,0)',"
-              "loop=loop=-1:size=1:start=0[$srcTag]",
-            );
-            filters.add(
-              "[$vLabel][$srcTag]overlay="
-              "x='(W-w)*${shp.xPos.toStringAsFixed(3)}':"
-              "y='(H-h)*${shp.yPos.toStringAsFixed(3)}':"
-              "shortest=1:enable='between(t,${shp.startSec},${shp.endSec})'[$nextV]",
-            );
-          } else if (kind.contains('round')) {
-            final srcTag = 'shp_r$i';
-            final w = (s * 1.6).round();
-            final h = s;
-            filters.add(
-              "color=c=${shp.color}:s=${w}x$h:d=0.04,format=rgba,"
-              "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':"
-              "a='if(lte(pow(max(0,max(24-X,X-(W-24))),2)+pow(max(0,max(24-Y,Y-(H-24))),2),576),$alpha255,0)',"
-              "loop=loop=-1:size=1:start=0[$srcTag]",
-            );
-            filters.add(
-              "[$vLabel][$srcTag]overlay="
-              "x='(W-w)*${shp.xPos.toStringAsFixed(3)}':"
-              "y='(H-h)*${shp.yPos.toStringAsFixed(3)}':"
-              "shortest=1:enable='between(t,${shp.startSec},${shp.endSec})'[$nextV]",
-            );
-          } else if (kind.contains('line')) {
-            final w = (s * 2.2).round();
-            filters.add(
-              "[$vLabel]drawbox="
-              "x='(iw-$w)*${shp.xPos.toStringAsFixed(3)}':"
-              "y='(ih-8)*${shp.yPos.toStringAsFixed(3)}':"
-              "w=$w:h=8:color=${shp.color}@${alpha.toStringAsFixed(2)}:t=fill:"
-              "enable='between(t,${shp.startSec},${shp.endSec})'[$nextV]",
-            );
-          } else {
-            // Default: Rectangle
-            final w = (s * 1.5).round();
-            final h = s;
-            filters.add(
-              "[$vLabel]drawbox="
-              "x='(iw-$w)*${shp.xPos.toStringAsFixed(3)}':"
-              "y='(ih-$h)*${shp.yPos.toStringAsFixed(3)}':"
-              "w=$w:h=$h:color=${shp.color}@${alpha.toStringAsFixed(2)}:t=fill:"
-              "enable='between(t,${shp.startSec},${shp.endSec})'[$nextV]",
-            );
+    try {
+      await _runWithGpuFallback(
+        (activeGpu) {
+          final args = <String>['-y', '-i', baseVideo];
+          for (final img in imageLayers) {
+            args.addAll(['-i', img.content]);
           }
-          vLabel = nextV;
-        }
+          for (final aud in audioLayers) {
+            args.addAll(['-i', aud.content]);
+          }
 
-        // 3. Styled Text Overlays
-        for (int i = 0; i < textLayers.length; i++) {
-          final txt = textLayers[i];
-          final nextV = 'v_txt$i';
-          final safeFont =
-              txt.fontPath.replaceAll('\\', '/').replaceAll(':', '\\:');
-          final safeText = txt.formattedText
-              .replaceAll('\\', '\\\\')
-              .replaceAll("'", "\\'")
-              .replaceAll(':', '\\:');
-          final lineGap = ((txt.lineSpacing - 1.0) * 24).round().clamp(0, 60);
-          final boxPart = txt.bgOpacity > 0.03
-              ? "box=1:boxcolor=black@${txt.bgOpacity.toStringAsFixed(2)}:boxborderw=10:"
-              : "box=0:";
-          final xExpr = txt.align == 'left'
-              ? 'w*0.08'
-              : txt.align == 'right'
-                  ? 'w*0.92-text_w'
-                  : '(w-text_w)*${txt.xPos.toStringAsFixed(3)}';
+          final filters = <String>[];
+          String vLabel = '0:v';
+          int inputIdx = 1;
 
-          filters.add(
-            "[$vLabel]drawtext=fontfile='$safeFont':text='$safeText':"
-            "fontcolor=${txt.color}:fontsize=${txt.size}:line_spacing=$lineGap:"
-            "x='$xExpr':y='(h-text_h)*${txt.yPos.toStringAsFixed(3)}':"
-            "$boxPart"
-            "enable='between(t,${txt.startSec},${txt.endSec})'[$nextV]",
-          );
-          vLabel = nextV;
-        }
-
-        // 4. Audio Mixing + Optional Auto-Ducking
-        String? aLabel;
-        if (audioLayers.isEmpty) {
-          if (hasBaseAudio) aLabel = '0:a';
-        } else {
-          final delayedTags = <String>[];
-          for (int i = 0; i < audioLayers.length; i++) {
-            final aud = audioLayers[i];
-            final delayMs = (aud.startSec * 1000).round();
-            final tag = 'aud_d$i';
-            filters.add('[$inputIdx:a]adelay=$delayMs|$delayMs[$tag]');
-            delayedTags.add('[$tag]');
+          // 1. Image / Logo Overlays
+          for (int i = 0; i < imageLayers.length; i++) {
+            final img = imageLayers[i];
+            final scaledTag = 'img_s$i';
+            final nextV = 'v_img$i';
+            filters.add('[$inputIdx:v]scale=${img.size}:-1[$scaledTag]');
+            filters.add(
+              "[$vLabel][$scaledTag]overlay="
+              "x='(W-w)*${img.xPos.toStringAsFixed(3)}':"
+              "y='(H-h)*${img.yPos.toStringAsFixed(3)}':"
+              "enable='between(t,${img.startSec},${img.endSec})'[$nextV]",
+            );
+            vLabel = nextV;
             inputIdx++;
           }
 
-          if (hasBaseAudio) {
-            if (delayedTags.length == 1) {
-              if (autoDucking) {
-                filters.add('[0:a]asplit=2[voice_main][voice_sc]');
+          // 2. Shape Overlays with Custom Fill Color, Fill Opacity & Optional Stroke
+          for (int i = 0; i < shapeLayers.length; i++) {
+            final shp = shapeLayers[i];
+            final st = layerStyles?[shp.id] ?? LayerStyle();
+            final nextV = 'v_shp$i';
+            final kind = shp.content.toLowerCase();
+            final s = shp.size.clamp(30, 800);
+            final fillColor = ColorUtils.parseColor(shp.color);
+            final fillHex = ColorUtils.toFfmpegHex(fillColor);
+            final alpha = shp.bgOpacity.clamp(0.0, 1.0);
+            final alpha255 = (alpha * 255).round();
+
+            final hasStroke = st.hasStroke && st.strokeWidth >= 0.5;
+            final strokeColor = ColorUtils.parseColor(st.strokeColor);
+            final strokeHex = ColorUtils.toFfmpegHex(strokeColor);
+            final sw = st.strokeWidth.round().clamp(1, 30);
+
+            if (kind.contains('circle')) {
+              final srcTag = 'shp_c$i';
+              final rOuter = s / 2.0;
+              final rOuterSq = (rOuter * rOuter).round();
+              final rInner = hasStroke ? (rOuter - sw).clamp(1.0, rOuter) : rOuter;
+              final rInnerSq = (rInner * rInner).round();
+              final distExpr = '(X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2)';
+
+              if (hasStroke) {
                 filters.add(
-                  '${delayedTags.first}[voice_sc]sidechaincompress='
-                  'threshold=0.03:ratio=8:attack=20:release=300[bg_ducked]',
-                );
-                filters.add(
-                  '[voice_main][bg_ducked]amix=inputs=2:duration=first:normalize=0[a_out]',
+                  "color=c=black:s=${s}x$s:d=0.04,format=rgba,"
+                  "geq=r='if(lte($distExpr,$rInnerSq),${fillColor.red},${strokeColor.red})':"
+                  "g='if(lte($distExpr,$rInnerSq),${fillColor.green},${strokeColor.green})':"
+                  "b='if(lte($distExpr,$rInnerSq),${fillColor.blue},${strokeColor.blue})':"
+                  "a='if(lte($distExpr,$rInnerSq),$alpha255,if(lte($distExpr,$rOuterSq),255,0))',"
+                  "loop=loop=-1:size=1:start=0[$srcTag]",
                 );
               } else {
                 filters.add(
-                  '[0:a]${delayedTags.first}amix=inputs=2:duration=first:normalize=0[a_out]',
+                  "color=c=$fillHex:s=${s}x$s:d=0.04,format=rgba,"
+                  "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':"
+                  "a='if(lte($distExpr,$rOuterSq),$alpha255,0)',"
+                  "loop=loop=-1:size=1:start=0[$srcTag]",
+                );
+              }
+              filters.add(
+                "[$vLabel][$srcTag]overlay="
+                "x='(W-w)*${shp.xPos.toStringAsFixed(3)}':"
+                "y='(H-h)*${shp.yPos.toStringAsFixed(3)}':"
+                "shortest=1:enable='between(t,${shp.startSec},${shp.endSec})'[$nextV]",
+              );
+            } else if (kind.contains('round')) {
+              final srcTag = 'shp_r$i';
+              final w = (s * 1.6).round();
+              final h = s;
+              const cr = 24;
+              const crOuterSq = cr * cr;
+              final crInner = (cr - sw).clamp(2, cr);
+              final crInnerSq = crInner * crInner;
+              const cornerDist =
+                  'pow(max(0,max(24-X,X-(W-24))),2)+pow(max(0,max(24-Y,Y-(H-24))),2)';
+
+              if (hasStroke) {
+                final insideInner =
+                    'gte(X,$sw)*lte(X,W-$sw)*gte(Y,$sw)*lte(Y,H-$sw)*lte($cornerDist,$crInnerSq)';
+                filters.add(
+                  "color=c=black:s=${w}x$h:d=0.04,format=rgba,"
+                  "geq=r='if($insideInner,${fillColor.red},${strokeColor.red})':"
+                  "g='if($insideInner,${fillColor.green},${strokeColor.green})':"
+                  "b='if($insideInner,${fillColor.blue},${strokeColor.blue})':"
+                  "a='if($insideInner,$alpha255,if(lte($cornerDist,$crOuterSq),255,0))',"
+                  "loop=loop=-1:size=1:start=0[$srcTag]",
+                );
+              } else {
+                filters.add(
+                  "color=c=$fillHex:s=${w}x$h:d=0.04,format=rgba,"
+                  "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':"
+                  "a='if(lte($cornerDist,$crOuterSq),$alpha255,0)',"
+                  "loop=loop=-1:size=1:start=0[$srcTag]",
+                );
+              }
+              filters.add(
+                "[$vLabel][$srcTag]overlay="
+                "x='(W-w)*${shp.xPos.toStringAsFixed(3)}':"
+                "y='(H-h)*${shp.yPos.toStringAsFixed(3)}':"
+                "shortest=1:enable='between(t,${shp.startSec},${shp.endSec})'[$nextV]",
+              );
+            } else if (kind.contains('line')) {
+              final w = (s * 2.2).round();
+              final h = hasStroke ? (8 + sw) : 8;
+              if (hasStroke) {
+                final midV = 'v_shpm$i';
+                filters.add(
+                  "[$vLabel]drawbox="
+                  "x='(iw-$w)*${shp.xPos.toStringAsFixed(3)}':"
+                  "y='(ih-$h)*${shp.yPos.toStringAsFixed(3)}':"
+                  "w=$w:h=$h:color=$fillHex@${alpha.toStringAsFixed(2)}:t=fill:"
+                  "enable='between(t,${shp.startSec},${shp.endSec})'[$midV]",
+                );
+                filters.add(
+                  "[$midV]drawbox="
+                  "x='(iw-$w)*${shp.xPos.toStringAsFixed(3)}':"
+                  "y='(ih-$h)*${shp.yPos.toStringAsFixed(3)}':"
+                  "w=$w:h=$h:color=$strokeHex:t=${sw.clamp(1, 6)}:"
+                  "enable='between(t,${shp.startSec},${shp.endSec})'[$nextV]",
+                );
+              } else {
+                filters.add(
+                  "[$vLabel]drawbox="
+                  "x='(iw-$w)*${shp.xPos.toStringAsFixed(3)}':"
+                  "y='(ih-8)*${shp.yPos.toStringAsFixed(3)}':"
+                  "w=$w:h=8:color=$fillHex@${alpha.toStringAsFixed(2)}:t=fill:"
+                  "enable='between(t,${shp.startSec},${shp.endSec})'[$nextV]",
                 );
               }
             } else {
-              final allMusic = delayedTags.join('');
-              filters.add(
-                '${allMusic}amix=inputs=${delayedTags.length}:duration=longest:normalize=0[bg_mix]',
-              );
-              if (autoDucking) {
-                filters.add('[0:a]asplit=2[voice_main][voice_sc]');
+              // Default: Rectangle
+              final w = (s * 1.5).round();
+              final h = s;
+              if (hasStroke) {
+                final midV = 'v_shpm$i';
                 filters.add(
-                  '[bg_mix][voice_sc]sidechaincompress='
-                  'threshold=0.03:ratio=8:attack=20:release=300[bg_ducked]',
+                  "[$vLabel]drawbox="
+                  "x='(iw-$w)*${shp.xPos.toStringAsFixed(3)}':"
+                  "y='(ih-$h)*${shp.yPos.toStringAsFixed(3)}':"
+                  "w=$w:h=$h:color=$fillHex@${alpha.toStringAsFixed(2)}:t=fill:"
+                  "enable='between(t,${shp.startSec},${shp.endSec})'[$midV]",
                 );
                 filters.add(
-                  '[voice_main][bg_ducked]amix=inputs=2:duration=first:normalize=0[a_out]',
+                  "[$midV]drawbox="
+                  "x='(iw-$w)*${shp.xPos.toStringAsFixed(3)}':"
+                  "y='(ih-$h)*${shp.yPos.toStringAsFixed(3)}':"
+                  "w=$w:h=$h:color=$strokeHex:t=$sw:"
+                  "enable='between(t,${shp.startSec},${shp.endSec})'[$nextV]",
                 );
               } else {
                 filters.add(
-                  '[0:a][bg_mix]amix=inputs=2:duration=first:normalize=0[a_out]',
+                  "[$vLabel]drawbox="
+                  "x='(iw-$w)*${shp.xPos.toStringAsFixed(3)}':"
+                  "y='(ih-$h)*${shp.yPos.toStringAsFixed(3)}':"
+                  "w=$w:h=$h:color=$fillHex@${alpha.toStringAsFixed(2)}:t=fill:"
+                  "enable='between(t,${shp.startSec},${shp.endSec})'[$nextV]",
                 );
               }
             }
-          } else {
-            filters.add(
-              '${delayedTags.join('')}amix=inputs=${delayedTags.length}:duration=longest:normalize=0[a_out]',
-            );
+            vLabel = nextV;
           }
-          aLabel = 'a_out';
-        }
 
-        if (filters.isNotEmpty) {
-          args.addAll(['-filter_complex', filters.join(';')]);
-        }
-        args.addAll(['-map', vLabel == '0:v' ? '0:v' : '[$vLabel]']);
-        if (aLabel != null) {
-          args.addAll([
-            '-map',
-            aLabel == '0:a' ? '0:a' : '[$aLabel]',
-            '-c:a',
-            'aac',
-            '-b:a',
-            '192k',
-          ]);
-        }
-        args.addAll([..._videoEncodeArgs(activeGpu, 20), out]);
-        return args;
-      },
-      totalDurationSec: dur,
-      onProgress: onProgress,
-    );
+          // 3. Styled Text Overlays (Hex Color + Optional Stroke + Box Opacity)
+          for (int i = 0; i < textLayers.length; i++) {
+            final txt = textLayers[i];
+            final st = layerStyles?[txt.id] ?? LayerStyle();
+            final nextV = 'v_txt$i';
+            final safeFont =
+                txt.fontPath.replaceAll('\\', '/').replaceAll(':', '\\:');
+            final safeText = txt.formattedText
+                .replaceAll('\\', '\\\\')
+                .replaceAll("'", "\\'")
+                .replaceAll(':', '\\:');
+            final txtHex = _toFfmpegColor(txt.color);
+            final lineGap = ((txt.lineSpacing - 1.0) * 24).round().clamp(0, 60);
+            final boxPart = txt.bgOpacity > 0.03
+                ? "box=1:boxcolor=black@${txt.bgOpacity.toStringAsFixed(2)}:boxborderw=10:"
+                : "box=0:";
+            final strokePart = st.hasStroke && st.strokeWidth >= 0.5
+                ? "borderw=${st.strokeWidth.round().clamp(1, 12)}:bordercolor=${_toFfmpegColor(st.strokeColor)}:"
+                : "";
+            final xExpr = txt.align == 'left'
+                ? 'w*0.08'
+                : txt.align == 'right'
+                    ? 'w*0.92-text_w'
+                    : '(w-text_w)*${txt.xPos.toStringAsFixed(3)}';
 
-    return out;
+            filters.add(
+              "[$vLabel]drawtext=fontfile='$safeFont':text='$safeText':"
+              "fontcolor=$txtHex:fontsize=${txt.size}:line_spacing=$lineGap:"
+              "x='$xExpr':y='(h-text_h)*${txt.yPos.toStringAsFixed(3)}':"
+              "$strokePart$boxPart"
+              "enable='between(t,${txt.startSec},${txt.endSec})'[$nextV]",
+            );
+            vLabel = nextV;
+          }
+
+          // 4. Non-Destructive C1 Animated Captions Track (Rendered Once at Final Export!)
+          if (hasCaptions && tempAssPath != null) {
+            final safeAss =
+                tempAssPath.replaceAll('\\', '/').replaceAll(':', '\\:');
+            filters.add("[$vLabel]ass='$safeAss'$fontsDirParam[v_cap]");
+            vLabel = 'v_cap';
+          }
+
+          // 5. Audio Mixing + Optional Auto-Ducking
+          String? aLabel;
+          if (audioLayers.isEmpty) {
+            if (hasBaseAudio) aLabel = '0:a';
+          } else {
+            final delayedTags = <String>[];
+            for (int i = 0; i < audioLayers.length; i++) {
+              final aud = audioLayers[i];
+              final delayMs = (aud.startSec * 1000).round();
+              final tag = 'aud_d$i';
+              filters.add('[$inputIdx:a]adelay=$delayMs|$delayMs[$tag]');
+              delayedTags.add('[$tag]');
+              inputIdx++;
+            }
+
+            if (hasBaseAudio) {
+              if (delayedTags.length == 1) {
+                if (autoDucking) {
+                  filters.add('[0:a]asplit=2[voice_main][voice_sc]');
+                  filters.add(
+                    '${delayedTags.first}[voice_sc]sidechaincompress='
+                    'threshold=0.03:ratio=8:attack=20:release=300[bg_ducked]',
+                  );
+                  filters.add(
+                    '[voice_main][bg_ducked]amix=inputs=2:duration=first:normalize=0[a_out]',
+                  );
+                } else {
+                  filters.add(
+                    '[0:a]${delayedTags.first}amix=inputs=2:duration=first:normalize=0[a_out]',
+                  );
+                }
+              } else {
+                final allMusic = delayedTags.join('');
+                filters.add(
+                  '${allMusic}amix=inputs=${delayedTags.length}:duration=longest:normalize=0[bg_mix]',
+                );
+                if (autoDucking) {
+                  filters.add('[0:a]asplit=2[voice_main][voice_sc]');
+                  filters.add(
+                    '[bg_mix][voice_sc]sidechaincompress='
+                    'threshold=0.03:ratio=8:attack=20:release=300[bg_ducked]',
+                  );
+                  filters.add(
+                    '[voice_main][bg_ducked]amix=inputs=2:duration=first:normalize=0[a_out]',
+                  );
+                } else {
+                  filters.add(
+                    '[0:a][bg_mix]amix=inputs=2:duration=first:normalize=0[a_out]',
+                  );
+                }
+              }
+            } else {
+              filters.add(
+                '${delayedTags.join('')}amix=inputs=${delayedTags.length}:duration=longest:normalize=0[a_out]',
+              );
+            }
+            aLabel = 'a_out';
+          }
+
+          if (filters.isNotEmpty) {
+            args.addAll(['-filter_complex', filters.join(';')]);
+          }
+          args.addAll(['-map', vLabel == '0:v' ? '0:v' : '[$vLabel]']);
+          if (aLabel != null) {
+            args.addAll([
+              '-map',
+              aLabel == '0:a' ? '0:a' : '[$aLabel]',
+              '-c:a',
+              'aac',
+              '-b:a',
+              '192k',
+            ]);
+          }
+          args.addAll([..._videoEncodeArgs(activeGpu, 20), out]);
+          return args;
+        },
+        totalDurationSec: dur,
+        onProgress: onProgress,
+      );
+
+      return out;
+    } finally {
+      if (tempAssDir != null && await tempAssDir.exists()) {
+        await tempAssDir.delete(recursive: true);
+      }
+    }
   }
 
   /// Merge Videos (Lossless)
@@ -644,7 +928,8 @@ class FFmpegService {
     void Function(double progress)? onProgress,
   }) async {
     final out = _outPath(paths.first, '_merged', '.mp4');
-    final tempList = File(p.join(Directory.systemTemp.path, 'ff_merge_list.txt'));
+    final tempList =
+        File(p.join(Directory.systemTemp.path, 'ff_merge_list.txt'));
     final content =
         paths.map((f) => "file '${f.replaceAll("'", "'\\''")}'").join('\n');
     await tempList.writeAsString(content);
@@ -745,6 +1030,7 @@ class FFmpegService {
         .replaceAll('\\', '\\\\')
         .replaceAll("'", "\\'")
         .replaceAll(':', '\\:');
+    final colorHex = _toFfmpegColor(fontColor);
     final xy = TimelineLayer.presetToXY(position);
 
     await _runWithGpuFallback(
@@ -753,7 +1039,7 @@ class FFmpegService {
         '-i',
         inputPath,
         '-vf',
-        "drawtext=fontfile='$safeFont':text='$safeText':fontcolor=$fontColor:"
+        "drawtext=fontfile='$safeFont':text='$safeText':fontcolor=$colorHex:"
             "fontsize=$fontSize:x='(w-text_w)*${xy.$1}':y='(h-text_h)*${xy.$2}':"
             "enable='between(t,$startSec,$endSec)'",
         ..._videoEncodeArgs(activeGpu, 20),
@@ -821,9 +1107,11 @@ class FFmpegService {
     final p2 = _outPath(inputPath, '_sec2');
     final out = _outPath(inputPath, '_cut');
 
-    await _runWithProgress(['-y', '-i', inputPath, '-to', cutStart, '-c', 'copy', p1]);
+    await _runWithProgress(
+        ['-y', '-i', inputPath, '-to', cutStart, '-c', 'copy', p1]);
     onProgress?.call(0.4);
-    await _runWithProgress(['-y', '-ss', cutEnd, '-i', inputPath, '-c', 'copy', p2]);
+    await _runWithProgress(
+        ['-y', '-ss', cutEnd, '-i', inputPath, '-c', 'copy', p2]);
     onProgress?.call(0.7);
 
     final merged = await mergeVideos([p1, p2]);
@@ -1160,6 +1448,7 @@ class FFmpegService {
         .replaceAll('\\', '\\\\')
         .replaceAll("'", "\\'")
         .replaceAll(':', '\\:');
+    final colorHex = _toFfmpegColor(fontColor);
     final xy = TimelineLayer.presetToXY(position);
 
     await _runWithGpuFallback(
@@ -1169,7 +1458,7 @@ class FFmpegService {
         inputPath,
         '-vf',
         "drawtext=fontfile='$safeFont':text='$safeText':"
-            "fontcolor=$fontColor@$opacity:fontsize=$fontSize:"
+            "fontcolor=$colorHex@$opacity:fontsize=$fontSize:"
             "x='(w-text_w)*${xy.$1}':y='(h-text_h)*${xy.$2}'",
         ..._videoEncodeArgs(activeGpu, 20),
         '-c:a',
@@ -1195,15 +1484,18 @@ class FFmpegService {
     return out;
   }
 
-  /// Burn Subtitles (Supports Custom Font / Nastaleeq, Background Opacity & ASCII-safe Temp Path)
+  /// Burn Subtitles from .SRT File (Supports Custom Font/Nastaleeq, Stroke & Opacity)
   static Future<String> burnSubtitles(
     String inputPath,
     String srtPath, {
     bool styledPopUp = true,
-    String primaryColor = '&H0000FFFF', // Yellow in ASS BGR format
+    String primaryColor = '&H0000FFFF',
     int fontSize = 24,
     String? customFontPath,
     double bgOpacity = 0.65,
+    bool hasStroke = true,
+    String strokeColorHex = '#000000',
+    double strokeWidth = 2.0,
     void Function(double progress)? onProgress,
   }) async {
     final dur = await _probeDuration(inputPath);
@@ -1229,6 +1521,12 @@ class FFmpegService {
         fontsDirParam = ":fontsdir='$fDir'";
       }
 
+      final primaryAss = primaryColor.startsWith('&H')
+          ? primaryColor
+          : ColorUtils.toAssColor(ColorUtils.parseColor(primaryColor));
+      final strokeAss =
+          ColorUtils.toAssColor(ColorUtils.parseColor(strokeColorHex));
+
       final clampedOpacity = bgOpacity.clamp(0.0, 1.0);
       final alphaHex = ((1.0 - clampedOpacity) * 255)
           .round()
@@ -1241,16 +1539,17 @@ class FFmpegService {
         'FontName=$fontName',
         'FontSize=$fontSize',
         'Bold=1',
-        'PrimaryColour=$primaryColor',
-        'OutlineColour=&H00000000',
+        'PrimaryColour=$primaryAss',
         if (useBox) ...[
+          'OutlineColour=&H${alphaHex}000000',
           'BackColour=&H${alphaHex}000000',
           'BorderStyle=3',
           'Outline=1',
           'Shadow=0',
         ] else ...[
+          'OutlineColour=$strokeAss',
           'BorderStyle=1',
-          'Outline=2',
+          'Outline=${hasStroke ? strokeWidth.toStringAsFixed(1) : "0"}',
           'Shadow=1',
         ],
         'MarginV=32',
@@ -1290,7 +1589,18 @@ class FFmpegService {
   }) async {
     final out = _outPath(inputPath, '_frame', '.jpg');
     await _runWithProgress(
-      ['-y', '-ss', timestamp, '-i', inputPath, '-frames:v', '1', '-q:v', '2', out],
+      [
+        '-y',
+        '-ss',
+        timestamp,
+        '-i',
+        inputPath,
+        '-frames:v',
+        '1',
+        '-q:v',
+        '2',
+        out
+      ],
       onProgress: onProgress,
     );
     return out;
