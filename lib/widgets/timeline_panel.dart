@@ -802,7 +802,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                         child: Row(
                           children: [
                             Icon(
-                              Icons.magnet_rounded,
+                              Icons.grid_on_rounded,
                               size: 13.5,
                               color: _snapEnabled
                                   ? const Color(0xFFFACC15)
