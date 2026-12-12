@@ -3344,7 +3344,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               });
                             },
                             child: Container(
-                              height: 10,
+                              height: 6,
                               width: double.infinity,
                               alignment: Alignment.center,
                               color: Colors.transparent,
