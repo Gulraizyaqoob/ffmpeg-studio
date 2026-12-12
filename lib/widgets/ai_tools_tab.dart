@@ -28,6 +28,15 @@ class AiToolsTab extends StatefulWidget {
 }
 
 class _AiToolsTabState extends State<AiToolsTab> {
+  // 0. Hybrid Voiceover Generator (100% Offline + Free Neural Urdu/English)
+  final _voScriptCtrl = TextEditingController();
+  bool _voOfflineMode = false;
+  String _selectedNeuralVoice = 'ur-PK-AsadNeural';
+  List<String> _offlineVoices = ['Default System Voice'];
+  String _selectedOfflineVoice = 'Default System Voice';
+  double _voSpeed = 1.0;
+  bool _isGeneratingVo = false;
+
   // 1. AI Voice Noise Removal
   double _noiseStrength = 0.85;
   bool _cutLowRumble = true;
@@ -67,7 +76,25 @@ class _AiToolsTabState extends State<AiToolsTab> {
   final _remotionCompCtrl = TextEditingController(text: 'MyComp');
 
   @override
+  void initState() {
+    super.initState();
+    _loadOfflineVoices();
+  }
+
+  Future<void> _loadOfflineVoices() async {
+    final voices = await AiToolsService.listOfflineWindowsVoices();
+    if (!mounted) return;
+    setState(() {
+      _offlineVoices = voices;
+      if (!_offlineVoices.contains(_selectedOfflineVoice)) {
+        _selectedOfflineVoice = _offlineVoices.first;
+      }
+    });
+  }
+
+  @override
   void dispose() {
+    _voScriptCtrl.dispose();
     _chromaStartCtrl.dispose();
     _urlCtrl.dispose();
     _motionTextCtrl.dispose();
@@ -77,7 +104,8 @@ class _AiToolsTabState extends State<AiToolsTab> {
     super.dispose();
   }
 
-  Widget _card(String title, Widget child) {
+  Widget _card(String title, Widget child,
+      {Color accent = const Color(0xFF22D3EE)}) {
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
       padding: const EdgeInsets.all(12),
@@ -90,15 +118,64 @@ class _AiToolsTabState extends State<AiToolsTab> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text(title,
-              style: const TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.bold,
-                  color: Color(0xFF22D3EE))),
+              style: TextStyle(
+                  fontSize: 12.5, fontWeight: FontWeight.bold, color: accent)),
           const SizedBox(height: 10),
           child,
         ],
       ),
     );
+  }
+
+  Future<void> _handleGenerateVoiceover() async {
+    final script = _voScriptCtrl.text.trim();
+    if (script.isEmpty) {
+      widget.onStatusUpdate(false, 'Please type or paste a script first.', 0.0);
+      return;
+    }
+
+    setState(() => _isGeneratingVo = true);
+    widget.onStatusUpdate(
+      true,
+      _voOfflineMode
+          ? 'Generating 100% offline voiceover...'
+          : 'Generating Neural voiceover...',
+      0.08,
+    );
+
+    try {
+      final outMp3 = await AiToolsService.generateVoiceover(
+        script: script,
+        offlineMode: _voOfflineMode,
+        neuralVoiceId: _selectedNeuralVoice,
+        offlineVoiceName: _selectedOfflineVoice,
+        speed: _voSpeed,
+        onProgress: (msg, prog) {
+          if (mounted) widget.onStatusUpdate(true, msg, prog);
+        },
+      );
+      widget.onOutputReady(outMp3);
+      widget.onVideoReady(outMp3); // Automatically adds MP3 to A2 Audio Track
+      if (mounted) {
+        widget.onStatusUpdate(
+          false,
+          'Voiceover added to timeline (A2): ${p.basename(outMp3)}',
+          1.0,
+        );
+      }
+    } catch (e) {
+      if (mounted && !AiToolsService.isCancelRequested) {
+        widget.onStatusUpdate(false, 'Error: $e', 0.0);
+      }
+    } finally {
+      if (mounted) setState(() => _isGeneratingVo = false);
+    }
+  }
+
+  void _handleCancelVoiceover() {
+    AiToolsService.cancelActiveTask();
+    setState(() => _isGeneratingVo = false);
+    widget.onStatusUpdate(false, 'Voiceover generation cancelled.', 0.0);
   }
 
   Future<void> _handleNoiseRemoval() async {
@@ -265,10 +342,164 @@ class _AiToolsTabState extends State<AiToolsTab> {
   @override
   Widget build(BuildContext context) {
     final busy = widget.isProcessing;
+    final activeNeuralOpt = AiToolsService.neuralVoices.firstWhere(
+      (v) => v.id == _selectedNeuralVoice,
+      orElse: () => AiToolsService.neuralVoices.first,
+    );
+    final isRtlVoice = !_voOfflineMode &&
+        (activeNeuralOpt.langCode == 'ur' || activeNeuralOpt.langCode == 'ar');
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        // 0. HYBRID AI VOICEOVER STUDIO (100% Offline + Free Neural Urdu/English)
+        _card(
+          'AI Voiceover Studio (Offline + Free Neural Urdu/English)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: ChoiceChip(
+                      avatar: const Icon(Icons.auto_awesome_rounded, size: 14),
+                      label: const Text('Neural (Urdu/EN)',
+                          style: TextStyle(fontSize: 11)),
+                      selected: !_voOfflineMode,
+                      selectedColor: const Color(0xFF06B6D4),
+                      onSelected: busy
+                          ? null
+                          : (_) => setState(() => _voOfflineMode = false),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: ChoiceChip(
+                      avatar: const Icon(Icons.wifi_off_rounded, size: 14),
+                      label: const Text('100% Offline',
+                          style: TextStyle(fontSize: 11)),
+                      selected: _voOfflineMode,
+                      selectedColor: const Color(0xFFA855F7),
+                      onSelected: busy
+                          ? null
+                          : (_) => setState(() => _voOfflineMode = true),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              if (!_voOfflineMode)
+                DropdownButtonFormField<String>(
+                  value: _selectedNeuralVoice,
+                  decoration: const InputDecoration(
+                    labelText: 'Neural Voice (Free, No API Key)',
+                  ),
+                  items: AiToolsService.neuralVoices
+                      .map((v) => DropdownMenuItem(
+                            value: v.id,
+                            child: Text(v.label,
+                                overflow: TextOverflow.ellipsis),
+                          ))
+                      .toList(),
+                  onChanged: busy
+                      ? null
+                      : (v) => setState(
+                          () => _selectedNeuralVoice = v ?? 'ur-PK-AsadNeural'),
+                )
+              else
+                Row(
+                  children: [
+                    Expanded(
+                      child: DropdownButtonFormField<String>(
+                        value: _offlineVoices.contains(_selectedOfflineVoice)
+                            ? _selectedOfflineVoice
+                            : _offlineVoices.first,
+                        decoration: const InputDecoration(
+                          labelText: 'Offline Windows Voice',
+                        ),
+                        items: _offlineVoices
+                            .map((name) => DropdownMenuItem(
+                                  value: name,
+                                  child: Text(name,
+                                      overflow: TextOverflow.ellipsis),
+                                ))
+                            .toList(),
+                        onChanged: busy
+                            ? null
+                            : (v) => setState(() => _selectedOfflineVoice =
+                                v ?? _offlineVoices.first),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    IconButton(
+                      tooltip: 'Refresh Installed Offline Voices',
+                      icon: const Icon(Icons.refresh_rounded,
+                          size: 18, color: Color(0xFF06B6D4)),
+                      onPressed: busy ? null : _loadOfflineVoices,
+                    ),
+                  ],
+                ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _voScriptCtrl,
+                maxLines: 4,
+                minLines: 3,
+                textDirection:
+                    isRtlVoice ? TextDirection.rtl : TextDirection.ltr,
+                style: const TextStyle(fontSize: 13),
+                decoration: InputDecoration(
+                  labelText: isRtlVoice
+                      ? 'Voiceover Script (اردو / عربی)'
+                      : 'Voiceover Script',
+                  hintText: isRtlVoice
+                      ? 'اپنا اسکرپٹ یہاں لکھیں یا پیسٹ کریں...'
+                      : 'Type or paste your voiceover script here...',
+                  alignLabelWithHint: true,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Voice Speed:', style: TextStyle(fontSize: 12)),
+                  Text('${_voSpeed.toStringAsFixed(2)}x',
+                      style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.greenAccent)),
+                ],
+              ),
+              Slider(
+                value: _voSpeed,
+                min: 0.6,
+                max: 1.8,
+                divisions: 24,
+                activeColor: Colors.greenAccent,
+                onChanged: busy ? null : (v) => setState(() => _voSpeed = v),
+              ),
+              if (_isGeneratingVo)
+                ElevatedButton.icon(
+                  onPressed: _handleCancelVoiceover,
+                  icon: const Icon(Icons.stop_circle_rounded, size: 16),
+                  label: const Text('Cancel Voiceover'),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.redAccent,
+                    foregroundColor: Colors.white,
+                  ),
+                )
+              else
+                ElevatedButton.icon(
+                  onPressed: busy ? null : _handleGenerateVoiceover,
+                  icon: const Icon(Icons.record_voice_over_rounded, size: 16),
+                  label: Text(_voOfflineMode
+                      ? 'Generate Offline Voiceover to A2'
+                      : 'Generate Neural Voiceover to A2'),
+                ),
+            ],
+          ),
+          accent: Colors.greenAccent,
+        ),
+
         // 1. AI Voice Noise Removal (Offline Neural RNNoise)
         _card(
           'AI Voice Noise Removal (Offline Neural)',
