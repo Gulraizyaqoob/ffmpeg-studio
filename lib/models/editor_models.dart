@@ -52,11 +52,11 @@ class VideoClipItem {
 
   double get endSec => startSec + durationSec;
 
-  VideoClipItem copy() => VideoClipItem(
-        id: id,
+  VideoClipItem copy({String? newId, double? newStartSec}) => VideoClipItem(
+        id: newId ?? id,
         path: path,
         name: name,
-        startSec: startSec,
+        startSec: newStartSec ?? startSec,
         trimStartSec: trimStartSec,
         durationSec: durationSec,
         sourceDurationSec: sourceDurationSec,
@@ -125,11 +125,19 @@ class LayerStyle {
   double fadeInSec;
   double fadeOutSec;
 
+  // Shape & Text Stroke Controls
+  bool hasStroke;
+  String strokeColor; // #RRGGBB
+  double strokeWidth; // px
+
   LayerStyle({
     this.rotation = 0.0,
     this.opacity = 1.0,
     this.fadeInSec = 0.0,
     this.fadeOutSec = 0.0,
+    this.hasStroke = false,
+    this.strokeColor = '#FFFFFF',
+    this.strokeWidth = 3.0,
   });
 
   LayerStyle copy() => LayerStyle(
@@ -137,6 +145,9 @@ class LayerStyle {
         opacity: opacity,
         fadeInSec: fadeInSec,
         fadeOutSec: fadeOutSec,
+        hasStroke: hasStroke,
+        strokeColor: strokeColor,
+        strokeWidth: strokeWidth,
       );
 
   JsonMap toJson() => {
@@ -144,6 +155,9 @@ class LayerStyle {
         'opacity': opacity,
         'fadeInSec': fadeInSec,
         'fadeOutSec': fadeOutSec,
+        'hasStroke': hasStroke,
+        'strokeColor': strokeColor,
+        'strokeWidth': strokeWidth,
       };
 
   factory LayerStyle.fromJson(JsonMap j) => LayerStyle(
@@ -151,6 +165,205 @@ class LayerStyle {
         opacity: (j['opacity'] ?? 1.0).toDouble(),
         fadeInSec: (j['fadeInSec'] ?? 0.0).toDouble(),
         fadeOutSec: (j['fadeOutSec'] ?? 0.0).toDouble(),
+        hasStroke: j['hasStroke'] ?? false,
+        strokeColor: j['strokeColor'] ?? '#FFFFFF',
+        strokeWidth: (j['strokeWidth'] ?? 3.0).toDouble(),
+      );
+}
+
+/// Non-destructive caption block on the C1 Timeline Captions Track
+class CaptionItem {
+  final String id;
+  double startSec;
+  double endSec;
+  String text;
+
+  CaptionItem({
+    required this.id,
+    required this.startSec,
+    required this.endSec,
+    required this.text,
+  });
+
+  double get durationSec => (endSec - startSec).clamp(0.1, 9999.0);
+
+  String get timecode =>
+      '${formatSecToSrtTime(startSec)} --> ${formatSecToSrtTime(endSec)}';
+
+  CaptionItem copy() => CaptionItem(
+        id: id,
+        startSec: startSec,
+        endSec: endSec,
+        text: text,
+      );
+
+  JsonMap toJson() => {
+        'id': id,
+        'startSec': startSec,
+        'endSec': endSec,
+        'text': text,
+      };
+
+  factory CaptionItem.fromJson(JsonMap j) => CaptionItem(
+        id: j['id'] ?? DateTime.now().microsecondsSinceEpoch.toString(),
+        startSec: (j['startSec'] ?? 0.0).toDouble(),
+        endSec: (j['endSec'] ?? 2.0).toDouble(),
+        text: j['text'] ?? '',
+      );
+
+  static double parseSrtTimeToSec(String raw) {
+    final clean = raw.trim().replaceAll(',', '.');
+    final parts = clean.split(':');
+    if (parts.length == 3) {
+      final h = double.tryParse(parts[0]) ?? 0.0;
+      final m = double.tryParse(parts[1]) ?? 0.0;
+      final s = double.tryParse(parts[2]) ?? 0.0;
+      return h * 3600.0 + m * 60.0 + s;
+    } else if (parts.length == 2) {
+      final m = double.tryParse(parts[0]) ?? 0.0;
+      final s = double.tryParse(parts[1]) ?? 0.0;
+      return m * 60.0 + s;
+    }
+    return double.tryParse(clean) ?? 0.0;
+  }
+
+  static String formatSecToSrtTime(double sec) {
+    final safe = sec.clamp(0.0, 359999.0);
+    final totalMs = (safe * 1000).round();
+    final hours = totalMs ~/ 3600000;
+    final mins = (totalMs % 3600000) ~/ 60000;
+    final secs = (totalMs % 60000) ~/ 1000;
+    final ms = totalMs % 1000;
+    return '${hours.toString().padLeft(2, '0')}:'
+        '${mins.toString().padLeft(2, '0')}:'
+        '${secs.toString().padLeft(2, '0')},'
+        '${ms.toString().padLeft(3, '0')}';
+  }
+
+  static String formatSecToAssTime(double sec) {
+    final safe = sec.clamp(0.0, 35999.0);
+    final totalCs = (safe * 100).round();
+    final hours = totalCs ~/ 360000;
+    final mins = (totalCs % 360000) ~/ 6000;
+    final secs = (totalCs % 6000) ~/ 100;
+    final cs = totalCs % 100;
+    return '$hours:'
+        '${mins.toString().padLeft(2, '0')}:'
+        '${secs.toString().padLeft(2, '0')}.'
+        '${cs.toString().padLeft(2, '0')}';
+  }
+
+  static (double, double) parseTimecodeRange(String timecode) {
+    final parts = timecode.split('-->');
+    if (parts.length >= 2) {
+      final start = parseSrtTimeToSec(parts[0]);
+      final end = parseSrtTimeToSec(parts[1]);
+      return (start, end > start ? end : start + 1.5);
+    }
+    return (0.0, 2.0);
+  }
+}
+
+/// Global Styling & Animation Templates for the C1 Captions Track
+class CaptionTrackStyle {
+  static const Map<String, String> animationTemplates = {
+    'none': 'None (Static)',
+    'pop_up': 'Pop-Up Bounce',
+    'zoom_in': 'Smooth Zoom In',
+    'slide_up': 'Slide Up',
+    'fade': 'Smooth Fade In/Out',
+    'highlight_pill': 'Highlight Pill Box',
+  };
+
+  String fontPresetName;
+  String? customFontPath;
+  double fontSize;
+  String textColorHex;
+  bool isBold;
+  bool hasStroke;
+  String strokeColorHex;
+  double strokeWidth;
+  bool hasBackgroundBox;
+  String bgColorHex;
+  double bgOpacity;
+  String animationTemplate;
+  bool isRtl;
+  double yPosition; // 0.1 (top) to 0.92 (bottom)
+  bool isVisible;
+
+  CaptionTrackStyle({
+    this.fontPresetName = 'Tahoma (Urdu/Arabic)',
+    this.customFontPath,
+    this.fontSize = 28.0,
+    this.textColorHex = '#FFFF00',
+    this.isBold = true,
+    this.hasStroke = true,
+    this.strokeColorHex = '#000000',
+    this.strokeWidth = 2.5,
+    this.hasBackgroundBox = true,
+    this.bgColorHex = '#000000',
+    this.bgOpacity = 0.65,
+    this.animationTemplate = 'pop_up',
+    this.isRtl = false,
+    this.yPosition = 0.86,
+    this.isVisible = true,
+  });
+
+  String? get effectiveFontPath =>
+      customFontPath ?? FFmpegService.windowsFonts[fontPresetName];
+
+  CaptionTrackStyle copy() => CaptionTrackStyle(
+        fontPresetName: fontPresetName,
+        customFontPath: customFontPath,
+        fontSize: fontSize,
+        textColorHex: textColorHex,
+        isBold: isBold,
+        hasStroke: hasStroke,
+        strokeColorHex: strokeColorHex,
+        strokeWidth: strokeWidth,
+        hasBackgroundBox: hasBackgroundBox,
+        bgColorHex: bgColorHex,
+        bgOpacity: bgOpacity,
+        animationTemplate: animationTemplate,
+        isRtl: isRtl,
+        yPosition: yPosition,
+        isVisible: isVisible,
+      );
+
+  JsonMap toJson() => {
+        'fontPresetName': fontPresetName,
+        'customFontPath': customFontPath,
+        'fontSize': fontSize,
+        'textColorHex': textColorHex,
+        'isBold': isBold,
+        'hasStroke': hasStroke,
+        'strokeColorHex': strokeColorHex,
+        'strokeWidth': strokeWidth,
+        'hasBackgroundBox': hasBackgroundBox,
+        'bgColorHex': bgColorHex,
+        'bgOpacity': bgOpacity,
+        'animationTemplate': animationTemplate,
+        'isRtl': isRtl,
+        'yPosition': yPosition,
+        'isVisible': isVisible,
+      };
+
+  factory CaptionTrackStyle.fromJson(JsonMap j) => CaptionTrackStyle(
+        fontPresetName: j['fontPresetName'] ?? 'Tahoma (Urdu/Arabic)',
+        customFontPath: j['customFontPath'],
+        fontSize: (j['fontSize'] ?? 28.0).toDouble(),
+        textColorHex: j['textColorHex'] ?? '#FFFF00',
+        isBold: j['isBold'] ?? true,
+        hasStroke: j['hasStroke'] ?? true,
+        strokeColorHex: j['strokeColorHex'] ?? '#000000',
+        strokeWidth: (j['strokeWidth'] ?? 2.5).toDouble(),
+        hasBackgroundBox: j['hasBackgroundBox'] ?? true,
+        bgColorHex: j['bgColorHex'] ?? '#000000',
+        bgOpacity: (j['bgOpacity'] ?? 0.65).toDouble(),
+        animationTemplate: j['animationTemplate'] ?? 'pop_up',
+        isRtl: j['isRtl'] ?? false,
+        yPosition: (j['yPosition'] ?? 0.86).toDouble(),
+        isVisible: j['isVisible'] ?? true,
       );
 }
 
@@ -159,6 +372,8 @@ class ProjectSnapshot {
   final List<VideoClipItem> clips;
   final List<JsonMap> layersData;
   final Map<String, LayerStyle> layerStyles;
+  final List<CaptionItem> captions;
+  final CaptionTrackStyle captionStyle;
   final double brightness;
   final double contrast;
   final double saturation;
@@ -167,10 +382,13 @@ class ProjectSnapshot {
     required this.clips,
     required this.layersData,
     required this.layerStyles,
+    List<CaptionItem>? captions,
+    CaptionTrackStyle? captionStyle,
     required this.brightness,
     required this.contrast,
     required this.saturation,
-  });
+  })  : captions = captions ?? const [],
+        captionStyle = captionStyle ?? CaptionTrackStyle();
 }
 
 /// Save & Load .ffproj Project Files
@@ -189,6 +407,12 @@ class ProjectFileService {
         'color': l.color,
         'fontPath': l.fontPath,
         'isVisible': l.isVisible,
+        'align': l.align,
+        'textCase': l.textCase,
+        'letterSpacing': l.letterSpacing,
+        'lineSpacing': l.lineSpacing,
+        'bgOpacity': l.bgOpacity,
+        'isBold': l.isBold,
       };
 
   static TimelineLayer layerFromJson(JsonMap j) {
@@ -203,6 +427,12 @@ class ProjectFileService {
       size: (j['size'] ?? 48) is int ? j['size'] : (j['size'] as num).round(),
       color: j['color'] ?? 'white',
       fontPath: j['fontPath'] ?? r'C:\Windows\Fonts\arial.ttf',
+      align: j['align'] ?? 'center',
+      textCase: j['textCase'] ?? 'normal',
+      letterSpacing: (j['letterSpacing'] ?? 0.0).toDouble(),
+      lineSpacing: (j['lineSpacing'] ?? 1.2).toDouble(),
+      bgOpacity: (j['bgOpacity'] ?? 0.55).toDouble(),
+      isBold: j['isBold'] ?? true,
     );
     l.xPos = (j['xPos'] ?? 0.5).toDouble();
     l.yPos = (j['yPos'] ?? 0.5).toDouble();
@@ -215,16 +445,20 @@ class ProjectFileService {
     required List<VideoClipItem> clips,
     required List<TimelineLayer> layers,
     required Map<String, LayerStyle> layerStyles,
+    List<CaptionItem> captions = const [],
+    CaptionTrackStyle? captionStyle,
     required double brightness,
     required double contrast,
     required double saturation,
   }) async {
     final data = {
-      'version': 1,
+      'version': 2,
       'savedAt': DateTime.now().toIso8601String(),
       'clips': clips.map((c) => c.toJson()).toList(),
       'layers': layers.map(layerToJson).toList(),
       'layerStyles': layerStyles.map((k, v) => MapEntry(k, v.toJson())),
+      'captions': captions.map((c) => c.toJson()).toList(),
+      'captionStyle': (captionStyle ?? CaptionTrackStyle()).toJson(),
       'color': {
         'brightness': brightness,
         'contrast': contrast,
@@ -254,12 +488,23 @@ class ProjectFileService {
       stylesMap[key] = LayerStyle.fromJson(JsonMap.from(val));
     });
 
+    final captionsList = (decoded['captions'] as List<dynamic>? ?? [])
+        .map((e) => CaptionItem.fromJson(JsonMap.from(e)))
+        .toList();
+
+    final rawCaptionStyle = decoded['captionStyle'] as JsonMap?;
+    final captionStyle = rawCaptionStyle != null
+        ? CaptionTrackStyle.fromJson(rawCaptionStyle)
+        : CaptionTrackStyle();
+
     final colorMap = decoded['color'] as JsonMap? ?? {};
 
     return {
       'clips': clipsList,
       'layers': layersList,
       'layerStyles': stylesMap,
+      'captions': captionsList,
+      'captionStyle': captionStyle,
       'brightness': (colorMap['brightness'] ?? 0.0).toDouble(),
       'contrast': (colorMap['contrast'] ?? 1.0).toDouble(),
       'saturation': (colorMap['saturation'] ?? 1.0).toDouble(),
