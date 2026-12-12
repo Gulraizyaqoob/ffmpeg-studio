@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -126,8 +129,11 @@ jobs:
         run: |
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer/setup.iss
 
-      - name: Upload Windows Setup Installer
-        uses: actions/upload-artifact@v4
+      - name: Upload Windows Setup Installer to Releases
+        uses: softprops/action-gh-release@v2
         with:
-          name: FFmpegStudio-Windows-Installer
-          path: installer_output/FFmpegStudio-Setup.exe
+          tag_name: latest-build
+          name: FFmpeg Studio Pro (Latest Build)
+          files: installer_output/FFmpegStudio-Setup.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
