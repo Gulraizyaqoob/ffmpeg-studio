@@ -3150,6 +3150,7 @@ appBar: _isFullScreen
                   ),
                 ),
               ),
+          body: DropTarget(
           onDragEntered: (_) => setState(() => _isDragging = true),
           onDragExited: (_) => setState(() => _isDragging = false),
           onDragDone: (details) async {
