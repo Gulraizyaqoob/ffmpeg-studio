@@ -186,7 +186,7 @@ class AiToolsService {
     return 30.0;
   }
 
-  /// Fast Multi-Core & Cancellable Auto-Caption Generator (Beam = 2 + Word Chunker)
+  /// Fast Flash-Attention (-fa) Multi-Core Auto-Caption Generator
   static Future<String> generateAutoCaptions(
     String videoPath, {
     String language = 'auto',
@@ -217,11 +217,14 @@ class AiToolsService {
     final tempSrtPath = '$tempOutPrefix.srt';
 
     try {
-      onProgress?.call('Step 1/2: Extracting 16kHz audio...', 0.12);
+      onProgress?.call('Step 1/2: Extracting 16kHz audio...', 0.10);
       final wavProc = await Process.start(FFmpegService.ffmpegPath, [
         '-y',
         '-i',
         videoPath,
+        '-vn',
+        '-sn',
+        '-dn',
         '-ar',
         '16000',
         '-ac',
@@ -237,45 +240,67 @@ class AiToolsService {
       if (_cancelRequested) throw Exception('Cancelled by user.');
       if (wavCode != 0) throw Exception('Audio extraction failed ($wavCode).');
 
-      onProgress?.call('Step 2/2: Transcribing ($modelSize, Beam=2)...', 0.30);
-      final threads = (Platform.numberOfProcessors - 1).clamp(2, 8);
-      final args = <String>[
-        '-m',
-        _modelFilePath(modelSize),
-        '-f',
-        tempWavPath,
-        '-osrt',
-        '-of',
-        tempOutPrefix,
-        '-t',
-        '$threads',
-        '-bs',
-        '2',
-        '-pp',
-      ];
-      if (language != 'auto') {
-        args.addAll(['-l', language]);
-      }
+      onProgress?.call('Step 2/2: Transcribing ($modelSize • Flash-Attn)...', 0.25);
+      final threads = Platform.numberOfProcessors.clamp(2, 12);
 
-      final wProc = await Process.start(resolvedWhisper, args);
-      _activeProcess = wProc;
-      final progRx = RegExp(r'progress\s*=\s*(\d+)%');
-
-      await for (final line in wProc.stderr
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .transform(const LineSplitter())) {
-        final m = progRx.firstMatch(line);
-        if (m != null) {
-          final pct = (int.tryParse(m.group(1)!) ?? 0) / 100.0;
-          onProgress?.call(
-            'Transcribing ($modelSize): ${(pct * 100).round()}%',
-            (0.30 + pct * 0.65).clamp(0.30, 0.96),
-          );
+      Future<int> runWhisperPass(bool useFlashAttn) async {
+        final args = <String>[
+          '-m',
+          _modelFilePath(modelSize),
+          '-f',
+          tempWavPath,
+          '-osrt',
+          '-of',
+          tempOutPrefix,
+          '-t',
+          '$threads',
+          '-bs',
+          '1',
+          '-bo',
+          '1',
+          '-nf',
+          '-pp',
+        ];
+        if (useFlashAttn) {
+          args.add('-fa');
         }
+        if (language != 'auto') {
+          args.addAll(['-l', language]);
+        }
+
+        final wProc = await Process.start(resolvedWhisper, args);
+        _activeProcess = wProc;
+        final progRx = RegExp(r'progress\s*=\s*(\d+)%');
+        final errHead = StringBuffer();
+
+        await for (final chunk in wProc.stderr
+            .transform(const Utf8Decoder(allowMalformed: true))) {
+          if (errHead.length < 1500) errHead.write(chunk);
+          final matches = progRx.allMatches(chunk);
+          if (matches.isNotEmpty) {
+            final pct = (int.tryParse(matches.last.group(1)!) ?? 0) / 100.0;
+            onProgress?.call(
+              'Transcribing ($modelSize • Fast): ${(pct * 100).round()}%',
+              (0.25 + pct * 0.70).clamp(0.25, 0.96),
+            );
+          }
+        }
+
+        final code = await wProc.exitCode;
+        _activeProcess = null;
+        if (code != 0 &&
+            useFlashAttn &&
+            errHead.toString().toLowerCase().contains('unknown')) {
+          return -999; // Retry cleanly without -fa on older builds
+        }
+        return code;
       }
 
-      final wCode = await wProc.exitCode;
-      _activeProcess = null;
+      var wCode = await runWhisperPass(true);
+      if (!_cancelRequested && wCode == -999) {
+        wCode = await runWhisperPass(false);
+      }
+
       if (_cancelRequested) throw Exception('Cancelled by user.');
       if (wCode != 0 || !File(tempSrtPath).existsSync()) {
         throw Exception('Whisper transcription failed (code $wCode).');
@@ -301,7 +326,6 @@ class AiToolsService {
   static const String _secMsGecVersion = '1-130.0.2849.68';
 
   static String _generateSecMsGec() {
-    // Windows file time ticks rounded down to nearest 5 minutes (300s)
     double ticks = (DateTime.now().toUtc().millisecondsSinceEpoch / 1000.0) +
         11644473600.0;
     ticks -= ticks % 300;
@@ -492,7 +516,8 @@ class AiToolsService {
       padded.add((bitLen >> i) & 0xff);
     }
 
-    int rotr(int x, int n) => ((x >> n) | ((x << (32 - n)) & 0xffffffff)) & 0xffffffff;
+    int rotr(int x, int n) =>
+        ((x >> n) | ((x << (32 - n)) & 0xffffffff)) & 0xffffffff;
 
     final w = List<int>.filled(64, 0);
     for (int offset = 0; offset < padded.length; offset += 64) {
