@@ -71,7 +71,7 @@ jobs:
       - name: Build Windows Release
         run: flutter build windows --release
 
-      - name: Bundle FFmpeg, yt-dlp, whisper.cpp & Offline AI Models
+      - name: Bundle FFmpeg, yt-dlp, whisper.cpp & Base Offline Model (148MB)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -91,7 +91,7 @@ jobs:
           # 2. Bundle yt-dlp
           Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "$releaseDir/yt-dlp.exe" -UseBasicParsing
 
-          # 3. Bundle whisper.cpp (Auto-find release asset via API, or compile from source)
+          # 3. Bundle whisper.cpp
           $whisperBundled = $false
           try {
             $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10" -UseBasicParsing
@@ -113,11 +113,11 @@ jobs:
             Get-ChildItem -Path "whisper_build" -Include "whisper-cli.exe", "main.exe" -Recurse | Copy-Item -Destination $releaseDir -Force
           }
 
-          # 4. Download Offline Whisper Models (Base + Small for Urdu/Hindi)
+          # 4. Bundle ONLY Base Whisper Model (~148 MB) to keep installer lightweight
+          # (Small, Medium Q5_0, Medium & Large-v3-Turbo are 1-click downloadable inside the app)
           Invoke-WebRequest -Uri "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin" -OutFile "$releaseDir/models/ggml-base.bin" -UseBasicParsing
-          Invoke-WebRequest -Uri "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin" -OutFile "$releaseDir/models/ggml-small.bin" -UseBasicParsing
 
-          # 5. Download Offline RNNoise Neural Model (bd.rnnn) for AI Voice Noise Removal
+          # 5. Bundle Offline RNNoise Neural Model (bd.rnnn) for AI Voice Noise Removal
           try {
             Invoke-WebRequest -Uri "https://raw.githubusercontent.com/GregorR/rnnoise-models/master/beguiling-drafter-2018-08-30/bd.rnnn" -OutFile "$releaseDir/models/bd.rnnn" -UseBasicParsing
           } catch {
