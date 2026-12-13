@@ -3,6 +3,72 @@ import '../models/editor_models.dart';
 import '../services/ffmpeg_service.dart';
 import 'color_picker_dialog.dart';
 
+/// Single Keyframe snapshot for animating properties over time
+class KeyframePoint {
+  final double timeSec;
+  final double scale;
+  final double rotation;
+  final double xPos;
+  final double yPos;
+  final double opacity;
+  final double blur;
+
+  KeyframePoint({
+    required this.timeSec,
+    required this.scale,
+    required this.rotation,
+    required this.xPos,
+    required this.yPos,
+    required this.opacity,
+    required this.blur,
+  });
+}
+
+/// Advanced Effects Data (Keyframes, Blending Modes, Masks, Blur) per Clip/Layer
+class AdvancedEffectsData {
+  String blendMode;
+  String maskType;
+  double maskSize;
+  double maskFeather;
+  bool maskInvert;
+  String blurType;
+  double blurStrength;
+  final List<KeyframePoint> keyframes;
+
+  AdvancedEffectsData({
+    this.blendMode = 'normal',
+    this.maskType = 'none',
+    this.maskSize = 0.65,
+    this.maskFeather = 5.0,
+    this.maskInvert = false,
+    this.blurType = 'gaussian',
+    this.blurStrength = 0.0,
+    List<KeyframePoint>? keyframes,
+  }) : keyframes = keyframes ?? [];
+
+  void reset() {
+    blendMode = 'normal';
+    maskType = 'none';
+    maskSize = 0.65;
+    maskFeather = 5.0;
+    maskInvert = false;
+    blurType = 'gaussian';
+    blurStrength = 0.0;
+    keyframes.clear();
+  }
+}
+
+/// Shared store so HomeScreen & FFmpegService can also read these effects
+class EffectsStore {
+  static final Map<String, AdvancedEffectsData> _items = {};
+
+  static AdvancedEffectsData of(String id) {
+    return _items.putIfAbsent(id, () => AdvancedEffectsData());
+  }
+
+  static void remove(String id) => _items.remove(id);
+}
+
 class PropertiesPanel extends StatelessWidget {
   final VideoClipItem? selectedClip;
   final String selectedClipTarget; // 'video' or 'audio'
@@ -11,6 +77,7 @@ class PropertiesPanel extends StatelessWidget {
   final CaptionItem? selectedCaption;
   final CaptionTrackStyle? captionStyle;
   final double totalSec;
+  final double currentSec;
   final bool isProcessing;
   final TextEditingController textController;
 
@@ -34,6 +101,7 @@ class PropertiesPanel extends StatelessWidget {
     this.selectedCaption,
     this.captionStyle,
     required this.totalSec,
+    this.currentSec = 0.0,
     required this.isProcessing,
     required this.textController,
     required this.onChanged,
@@ -48,13 +116,14 @@ class PropertiesPanel extends StatelessWidget {
     this.onAddShape,
   });
 
-  Widget _card(String title, Widget child, {Color accent = const Color(0xFF22D3EE)}) {
+  Widget _card(String title, Widget child,
+      {Color accent = const Color(0xFF22D3EE)}) {
     return Container(
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.all(12),
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
         color: const Color(0xFF0F172A),
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(10),
         border: Border.all(color: Colors.white.withAlpha(15)),
       ),
       child: Column(
@@ -63,12 +132,12 @@ class PropertiesPanel extends StatelessWidget {
           Text(
             title,
             style: TextStyle(
-              fontSize: 12.5,
+              fontSize: 11.5,
               fontWeight: FontWeight.bold,
               color: accent,
             ),
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
           child,
         ],
       ),
@@ -92,11 +161,12 @@ class PropertiesPanel extends StatelessWidget {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text(label, style: const TextStyle(fontSize: 11.5, color: Colors.white70)),
+            Text(label,
+                style: const TextStyle(fontSize: 11, color: Colors.white70)),
             Text(
               valueText,
               style: TextStyle(
-                fontSize: 11.5,
+                fontSize: 11,
                 fontFamily: 'Consolas',
                 fontWeight: FontWeight.bold,
                 color: activeColor,
@@ -106,8 +176,8 @@ class PropertiesPanel extends StatelessWidget {
         ),
         SliderTheme(
           data: const SliderThemeData(
-            trackHeight: 3.5,
-            thumbShape: RoundSliderThumbShape(enabledThumbRadius: 6),
+            trackHeight: 3.0,
+            thumbShape: RoundSliderThumbShape(enabledThumbRadius: 5.5),
           ),
           child: Slider(
             value: safeVal,
@@ -118,6 +188,269 @@ class PropertiesPanel extends StatelessWidget {
             inactiveColor: Colors.white12,
             onChanged: isProcessing ? null : onChangedVal,
           ),
+        ),
+      ],
+    );
+  }
+
+  /// Reusable Keyframes, Blending Modes, Masks & Blur Section
+  Widget _buildAdvancedVisualEffects({
+    required String itemId,
+    required double scale,
+    required double rotation,
+    required double xPos,
+    required double yPos,
+    required double opacity,
+  }) {
+    final fx = EffectsStore.of(itemId);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 1. KEYFRAMES
+        _card(
+          'Keyframes (Animation)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      onPressed: isProcessing
+                          ? null
+                          : () {
+                              final t = double.parse(
+                                  currentSec.toStringAsFixed(2));
+                              fx.keyframes.removeWhere(
+                                  (k) => (k.timeSec - t).abs() < 0.05);
+                              fx.keyframes.add(KeyframePoint(
+                                timeSec: t,
+                                scale: scale,
+                                rotation: rotation,
+                                xPos: xPos,
+                                yPos: yPos,
+                                opacity: opacity,
+                                blur: fx.blurStrength,
+                              ));
+                              fx.keyframes.sort(
+                                  (a, b) => a.timeSec.compareTo(b.timeSec));
+                              onChanged();
+                            },
+                      icon: const Icon(Icons.diamond_rounded, size: 13),
+                      label: Text(
+                        '+ Add Keyframe (${currentSec.toStringAsFixed(1)}s)',
+                        style: const TextStyle(fontSize: 10.5),
+                      ),
+                    ),
+                  ),
+                  if (fx.keyframes.isNotEmpty) ...[
+                    const SizedBox(width: 6),
+                    OutlinedButton(
+                      onPressed: isProcessing
+                          ? null
+                          : () {
+                              fx.keyframes.clear();
+                              onChanged();
+                            },
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.redAccent,
+                        side: BorderSide(color: Colors.redAccent.withAlpha(90)),
+                      ),
+                      child: const Text('Clear', style: TextStyle(fontSize: 10)),
+                    ),
+                  ],
+                ],
+              ),
+              if (fx.keyframes.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.only(top: 6),
+                  child: Text(
+                    'No keyframes yet. Move playhead & add keyframes to animate Scale, Position, Rotation, Opacity & Blur.',
+                    style: TextStyle(fontSize: 10, color: Colors.white45),
+                  ),
+                )
+              else ...[
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 5,
+                  runSpacing: 5,
+                  children: [
+                    for (int i = 0; i < fx.keyframes.length; i++)
+                      InputChip(
+                        avatar: const Icon(Icons.diamond_rounded,
+                            size: 12, color: Color(0xFFFACC15)),
+                        label: Text(
+                          '${fx.keyframes[i].timeSec.toStringAsFixed(1)}s',
+                          style: const TextStyle(
+                              fontSize: 10, fontFamily: 'Consolas'),
+                        ),
+                        backgroundColor: const Color(0xFF151E32),
+                        deleteIcon: const Icon(Icons.close_rounded, size: 12),
+                        onDeleted: isProcessing
+                            ? null
+                            : () {
+                                fx.keyframes.removeAt(i);
+                                onChanged();
+                              },
+                      ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+          accent: const Color(0xFFFACC15),
+        ),
+
+        // 2. BLENDING MODES
+        _card(
+          'Blending Mode',
+          DropdownButtonFormField<String>(
+            value: fx.blendMode,
+            isDense: true,
+            style: const TextStyle(fontSize: 11.5, color: Colors.white),
+            decoration: const InputDecoration(labelText: 'Blend Mode'),
+            items: const [
+              DropdownMenuItem(value: 'normal', child: Text('Normal')),
+              DropdownMenuItem(value: 'multiply', child: Text('Multiply')),
+              DropdownMenuItem(value: 'screen', child: Text('Screen')),
+              DropdownMenuItem(value: 'overlay', child: Text('Overlay')),
+              DropdownMenuItem(value: 'darken', child: Text('Darken')),
+              DropdownMenuItem(value: 'lighten', child: Text('Lighten')),
+              DropdownMenuItem(
+                  value: 'addition', child: Text('Add (Linear Dodge)')),
+              DropdownMenuItem(value: 'difference', child: Text('Difference')),
+            ],
+            onChanged: isProcessing
+                ? null
+                : (v) {
+                    fx.blendMode = v ?? 'normal';
+                    onChanged();
+                  },
+          ),
+          accent: const Color(0xFFA855F7),
+        ),
+
+        // 3. MASKS
+        _card(
+          'Mask',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              DropdownButtonFormField<String>(
+                value: fx.maskType,
+                isDense: true,
+                style: const TextStyle(fontSize: 11.5, color: Colors.white),
+                decoration: const InputDecoration(labelText: 'Mask Shape'),
+                items: const [
+                  DropdownMenuItem(value: 'none', child: Text('None')),
+                  DropdownMenuItem(
+                      value: 'rectangle', child: Text('Rectangle Mask')),
+                  DropdownMenuItem(
+                      value: 'circle', child: Text('Circle / Oval Mask')),
+                  DropdownMenuItem(
+                      value: 'split_h', child: Text('Split Horizontal')),
+                  DropdownMenuItem(
+                      value: 'split_v', child: Text('Split Vertical')),
+                ],
+                onChanged: isProcessing
+                    ? null
+                    : (v) {
+                        fx.maskType = v ?? 'none';
+                        onChanged();
+                      },
+              ),
+              if (fx.maskType != 'none') ...[
+                const SizedBox(height: 8),
+                _sliderRow(
+                  label: 'Mask Size',
+                  valueText: '${(fx.maskSize * 100).round()}%',
+                  value: fx.maskSize,
+                  min: 0.1,
+                  max: 1.0,
+                  divisions: 18,
+                  activeColor: const Color(0xFF06B6D4),
+                  onChangedVal: (v) {
+                    fx.maskSize = v;
+                    onChanged();
+                  },
+                ),
+                _sliderRow(
+                  label: 'Mask Feather (Soft Edge)',
+                  valueText: '${fx.maskFeather.round()} px',
+                  value: fx.maskFeather,
+                  min: 0.0,
+                  max: 50.0,
+                  divisions: 25,
+                  activeColor: const Color(0xFFA855F7),
+                  onChangedVal: (v) {
+                    fx.maskFeather = v;
+                    onChanged();
+                  },
+                ),
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Invert Mask',
+                      style: TextStyle(fontSize: 11.5)),
+                  value: fx.maskInvert,
+                  activeColor: const Color(0xFF06B6D4),
+                  onChanged: isProcessing
+                      ? null
+                      : (v) {
+                          fx.maskInvert = v;
+                          onChanged();
+                        },
+                ),
+              ],
+            ],
+          ),
+          accent: const Color(0xFF06B6D4),
+        ),
+
+        // 4. BLUR
+        _card(
+          'Blur Effect',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              DropdownButtonFormField<String>(
+                value: fx.blurType,
+                isDense: true,
+                style: const TextStyle(fontSize: 11.5, color: Colors.white),
+                decoration: const InputDecoration(labelText: 'Blur Type'),
+                items: const [
+                  DropdownMenuItem(
+                      value: 'gaussian', child: Text('Gaussian Blur')),
+                  DropdownMenuItem(value: 'box', child: Text('Box Blur')),
+                  DropdownMenuItem(value: 'motion', child: Text('Motion Blur')),
+                ],
+                onChanged: isProcessing
+                    ? null
+                    : (v) {
+                        fx.blurType = v ?? 'gaussian';
+                        onChanged();
+                      },
+              ),
+              const SizedBox(height: 8),
+              _sliderRow(
+                label: 'Blur Strength',
+                valueText: fx.blurStrength <= 0.1
+                    ? 'Off'
+                    : '${fx.blurStrength.toStringAsFixed(1)} px',
+                value: fx.blurStrength,
+                min: 0.0,
+                max: 30.0,
+                divisions: 60,
+                activeColor: Colors.lightBlueAccent,
+                onChangedVal: (v) {
+                  fx.blurStrength = v;
+                  onChanged();
+                },
+              ),
+            ],
+          ),
+          accent: Colors.lightBlueAccent,
         ),
       ],
     );
@@ -152,26 +485,27 @@ class PropertiesPanel extends StatelessWidget {
             children: [
               const Text(
                 'Click any Video (V1), Audio (A1), Caption (C1), Text, or Shape block on the timeline to inspect & edit its properties.',
-                style: TextStyle(fontSize: 12, color: Colors.white60, height: 1.4),
+                style:
+                    TextStyle(fontSize: 11.5, color: Colors.white60, height: 1.4),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 10),
               Wrap(
-                spacing: 8,
-                runSpacing: 8,
+                spacing: 6,
+                runSpacing: 6,
                 children: [
                   OutlinedButton.icon(
                     onPressed: isProcessing ? null : () => onAddLayer('text'),
-                    icon: const Icon(Icons.title_rounded, size: 15),
+                    icon: const Icon(Icons.title_rounded, size: 14),
                     label: const Text('+ Text'),
                   ),
                   OutlinedButton.icon(
                     onPressed: isProcessing ? null : () => onAddLayer('image'),
-                    icon: const Icon(Icons.image_rounded, size: 15),
+                    icon: const Icon(Icons.image_rounded, size: 14),
                     label: const Text('+ Image'),
                   ),
                   OutlinedButton.icon(
                     onPressed: isProcessing ? null : () => onAddLayer('audio'),
-                    icon: const Icon(Icons.audiotrack_rounded, size: 15),
+                    icon: const Icon(Icons.audiotrack_rounded, size: 14),
                     label: const Text('+ Audio'),
                   ),
                   if (onAddShape != null)
@@ -179,7 +513,7 @@ class PropertiesPanel extends StatelessWidget {
                       onPressed:
                           isProcessing ? null : () => onAddShape!('rectangle'),
                       icon: const Icon(Icons.category_rounded,
-                          size: 15, color: Colors.amberAccent),
+                          size: 14, color: Colors.amberAccent),
                       label: const Text('+ Shape'),
                     ),
                 ],
@@ -191,7 +525,7 @@ class PropertiesPanel extends StatelessWidget {
     );
   }
 
-  /// C1 Caption Block Inspector (Non-Destructive Quick Edit)
+  /// C1 Caption Block Inspector
   Widget _buildCaptionInspector(
     BuildContext context,
     CaptionItem cap,
@@ -209,7 +543,7 @@ class PropertiesPanel extends StatelessWidget {
               Text(
                 cap.timecode,
                 style: const TextStyle(
-                  fontSize: 11,
+                  fontSize: 10.5,
                   fontFamily: 'Consolas',
                   color: Color(0xFF06B6D4),
                 ),
@@ -227,7 +561,7 @@ class PropertiesPanel extends StatelessWidget {
                   onChanged();
                 },
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 8),
               _sliderRow(
                 label: 'Start Time',
                 valueText: '${cap.startSec.toStringAsFixed(2)}s',
@@ -258,7 +592,7 @@ class PropertiesPanel extends StatelessWidget {
                     foregroundColor: Colors.redAccent,
                     side: BorderSide(color: Colors.redAccent.withAlpha(110)),
                   ),
-                  icon: const Icon(Icons.delete_outline_rounded, size: 15),
+                  icon: const Icon(Icons.delete_outline_rounded, size: 14),
                   label: const Text('Delete This Caption'),
                 ),
               ],
@@ -289,7 +623,7 @@ class PropertiesPanel extends StatelessWidget {
                         onChanged();
                       },
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 8),
               Row(
                 children: [
                   Expanded(
@@ -318,12 +652,12 @@ class PropertiesPanel extends StatelessWidget {
                   ),
                 ],
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 6),
               SwitchListTile(
                 dense: true,
                 contentPadding: EdgeInsets.zero,
                 title: const Text('Caption Stroke / Outline',
-                    style: TextStyle(fontSize: 12)),
+                    style: TextStyle(fontSize: 11.5)),
                 value: style.hasStroke,
                 activeColor: const Color(0xFF06B6D4),
                 onChanged: isProcessing
@@ -390,7 +724,7 @@ class PropertiesPanel extends StatelessWidget {
     );
   }
 
-  /// Overlay Layer Inspector (Shape w/ Fill & Stroke, Text w/ Color Picker & Stroke, Image, Audio)
+  /// Overlay Layer Inspector (Shape, Text, Image, Video V2+, Audio)
   Widget _buildLayerInspector(
     BuildContext context,
     TimelineLayer layer,
@@ -404,7 +738,6 @@ class PropertiesPanel extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // 1. SHAPE PROPERTIES (Fill Color, Fill Opacity, Shape Type, Stroke ON/OFF, Stroke Color & Width)
         if (isShape)
           _card(
             'Shape Style — Fill & Stroke',
@@ -446,7 +779,7 @@ class PropertiesPanel extends StatelessWidget {
                           onChanged();
                         },
                 ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 8),
                 StudioColorSwatchButton(
                   label: 'Shape Fill Color',
                   color: ColorUtils.parseColor(layer.color,
@@ -482,18 +815,13 @@ class PropertiesPanel extends StatelessWidget {
                     onChanged();
                   },
                 ),
-                const Divider(height: 16, color: Colors.white12),
+                const Divider(height: 14, color: Colors.white12),
                 SwitchListTile(
                   dense: true,
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Enable Stroke / Border',
-                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
-                  subtitle: Text(
-                    style.hasStroke
-                        ? 'Border active (${style.strokeWidth.round()} px)'
-                        : 'No border (fill only)',
-                    style: const TextStyle(fontSize: 10.5, color: Colors.white54),
-                  ),
+                      style: TextStyle(
+                          fontSize: 11.5, fontWeight: FontWeight.w600)),
                   value: style.hasStroke,
                   activeColor: Colors.amberAccent,
                   onChanged: isProcessing
@@ -515,7 +843,7 @@ class PropertiesPanel extends StatelessWidget {
                       onChanged();
                     },
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 6),
                   _sliderRow(
                     label: 'Stroke Width',
                     valueText: '${style.strokeWidth.toStringAsFixed(1)} px',
@@ -535,7 +863,6 @@ class PropertiesPanel extends StatelessWidget {
             accent: Colors.amberAccent,
           ),
 
-        // 2. TEXT LAYER QUICK PROPERTIES
         if (isText)
           _card(
             'Text Layer Style & Stroke',
@@ -552,7 +879,7 @@ class PropertiesPanel extends StatelessWidget {
                     onChanged();
                   },
                 ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 8),
                 StudioColorSwatchButton(
                   label: 'Text Color',
                   color: ColorUtils.parseColor(layer.color),
@@ -591,7 +918,7 @@ class PropertiesPanel extends StatelessWidget {
                   dense: true,
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Text Stroke / Outline',
-                      style: TextStyle(fontSize: 12)),
+                      style: TextStyle(fontSize: 11.5)),
                   value: style.hasStroke,
                   activeColor: const Color(0xFF06B6D4),
                   onChanged: isProcessing
@@ -632,7 +959,6 @@ class PropertiesPanel extends StatelessWidget {
             accent: const Color(0xFFA855F7),
           ),
 
-        // 3. IMAGE / LOGO SIZE
         if (layer.type == 'image')
           _card(
             'Image / Logo Layer (${layer.name})',
@@ -649,8 +975,7 @@ class PropertiesPanel extends StatelessWidget {
             ),
           ),
 
-        // 4. VISUAL TRANSFORM (Position, Rotation, Overall Opacity)
-        if (!isAudio)
+        if (!isAudio) ...[
           _card(
             'Transform & Position',
             Column(
@@ -708,7 +1033,17 @@ class PropertiesPanel extends StatelessWidget {
             ),
           ),
 
-        // 5. TIMING & DELETE
+          // Keyframes, Blend Mode, Mask & Blur for Visual Layers
+          _buildAdvancedVisualEffects(
+            itemId: layer.id,
+            scale: 1.0,
+            rotation: style.rotation,
+            xPos: layer.xPos,
+            yPos: layer.yPos,
+            opacity: style.opacity,
+          ),
+        ],
+
         _card(
           'Layer Timing (${layer.type.toUpperCase()})',
           Column(
@@ -771,7 +1106,7 @@ class PropertiesPanel extends StatelessWidget {
                   foregroundColor: Colors.redAccent,
                   side: BorderSide(color: Colors.redAccent.withAlpha(110)),
                 ),
-                icon: const Icon(Icons.delete_outline_rounded, size: 16),
+                icon: const Icon(Icons.delete_outline_rounded, size: 15),
                 label: const Text('Delete Layer (Backspace)'),
               ),
             ],
@@ -800,8 +1135,9 @@ class PropertiesPanel extends StatelessWidget {
                   Expanded(
                     child: OutlinedButton.icon(
                       onPressed: isProcessing ? null : onSplitClip,
-                      icon: const Icon(Icons.content_cut_rounded, size: 14),
-                      label: const Text('Split', style: TextStyle(fontSize: 11.5)),
+                      icon: const Icon(Icons.content_cut_rounded, size: 13.5),
+                      label:
+                          const Text('Split', style: TextStyle(fontSize: 11)),
                     ),
                   ),
                   const SizedBox(width: 6),
@@ -812,17 +1148,17 @@ class PropertiesPanel extends StatelessWidget {
                         clip.isAudioLinked
                             ? Icons.link_off_rounded
                             : Icons.link_rounded,
-                        size: 14,
+                        size: 13.5,
                       ),
                       label: Text(
                         clip.isAudioLinked ? 'Unlink A1' : 'Link A1',
-                        style: const TextStyle(fontSize: 11.5),
+                        style: const TextStyle(fontSize: 11),
                       ),
                     ),
                   ),
                 ],
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 8),
               if (!isAudioFocus) ...[
                 _sliderRow(
                   label: 'Scale / Zoom',
@@ -896,12 +1232,12 @@ class PropertiesPanel extends StatelessWidget {
                 },
               ),
               if (clip.hasAudio) ...[
-                const Divider(height: 16, color: Colors.white12),
+                const Divider(height: 14, color: Colors.white12),
                 SwitchListTile(
                   dense: true,
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Mute Clip Audio (A1)',
-                      style: TextStyle(fontSize: 12)),
+                      style: TextStyle(fontSize: 11.5)),
                   value: clip.isAudioMuted,
                   activeColor: Colors.redAccent,
                   onChanged: isProcessing
@@ -967,6 +1303,7 @@ class PropertiesPanel extends StatelessWidget {
                             clip.volume = 1.0;
                             clip.fadeInSec = 0.0;
                             clip.fadeOutSec = 0.0;
+                            EffectsStore.of(clip.id).reset();
                             onChanged();
                           },
                     child: const Text('Reset'),
@@ -975,7 +1312,7 @@ class PropertiesPanel extends StatelessWidget {
                   Expanded(
                     child: ElevatedButton.icon(
                       onPressed: isProcessing ? null : onApplyClipEdits,
-                      icon: const Icon(Icons.check_circle_rounded, size: 15),
+                      icon: const Icon(Icons.check_circle_rounded, size: 14),
                       label: const Text('Render Clip Edits'),
                     ),
                   ),
@@ -993,9 +1330,9 @@ class PropertiesPanel extends StatelessWidget {
                           side: BorderSide(
                               color: Colors.amberAccent.withAlpha(110)),
                         ),
-                        icon: const Icon(Icons.volume_off_rounded, size: 14),
+                        icon: const Icon(Icons.volume_off_rounded, size: 13.5),
                         label: const Text('Remove A1',
-                            style: TextStyle(fontSize: 11)),
+                            style: TextStyle(fontSize: 10.5)),
                       ),
                     ),
                   if (clip.hasAudio) const SizedBox(width: 6),
@@ -1007,9 +1344,9 @@ class PropertiesPanel extends StatelessWidget {
                         side:
                             BorderSide(color: Colors.redAccent.withAlpha(110)),
                       ),
-                      icon: const Icon(Icons.delete_outline_rounded, size: 14),
+                      icon: const Icon(Icons.delete_outline_rounded, size: 13.5),
                       label: const Text('Delete Clip',
-                          style: TextStyle(fontSize: 11)),
+                          style: TextStyle(fontSize: 10.5)),
                     ),
                   ),
                 ],
@@ -1018,6 +1355,17 @@ class PropertiesPanel extends StatelessWidget {
           ),
           accent: isAudioFocus ? Colors.greenAccent : const Color(0xFF06B6D4),
         ),
+
+        // Keyframes, Blend Mode, Mask & Blur for V1 Video Clips
+        if (!isAudioFocus)
+          _buildAdvancedVisualEffects(
+            itemId: clip.id,
+            scale: clip.scale,
+            rotation: clip.rotation,
+            xPos: clip.xPos,
+            yPos: clip.yPos,
+            opacity: clip.opacity,
+          ),
       ],
     );
   }
