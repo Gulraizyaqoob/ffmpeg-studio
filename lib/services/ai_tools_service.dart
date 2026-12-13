@@ -283,8 +283,6 @@ class AiToolsService {
       );
 final isRomanUrdu = language == 'ur-roman';
       final whisperLangArg = isRomanUrdu ? 'ur' : language;
-      final isRomanUrdu = language == 'ur-roman';
-   final whisperLangArg = isRomanUrdu ? 'ur' : language;
       final wArgs = <String>[
         '-m',
         _modelFilePath(modelSize),
@@ -976,7 +974,6 @@ sf.write(sys.argv[6], samples, sr)
 
     await saveCaptionsToSrt(srtPath, chunked);
   }
-}
 static Future<void> _convertSrtToRomanUrdu(String srtPath) async {
     final captions = await loadCaptionsFromSrt(srtPath);
     if (captions.isEmpty) return;
@@ -1022,3 +1019,4 @@ static Future<void> _convertSrtToRomanUrdu(String srtPath) async {
       }).join(' ');
     }).join('\n');
   }
+}
