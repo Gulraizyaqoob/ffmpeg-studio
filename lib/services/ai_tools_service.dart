@@ -975,7 +975,6 @@ sf.write(sys.argv[6], samples, sr)
     await saveCaptionsToSrt(srtPath, chunked);
   }
 static Future<void> _convertSrtToRomanUrdu(String srtPath) async {
-static Future<void> _convertSrtToRomanUrdu(String srtPath) async {
     final captions = await loadCaptionsFromSrt(srtPath);
     if (captions.isEmpty) return;
 
