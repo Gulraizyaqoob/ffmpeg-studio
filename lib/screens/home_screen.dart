@@ -23,14 +23,20 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen>
+    with SingleTickerProviderStateMixin {
   final List<VideoClipItem> _clips = [];
   String? _selectedClipId;
-  String _selectedClipTarget = 'video'; // 'video' or 'audio'
+  String _selectedClipTarget = 'video';
 
   final List<TimelineLayer> _layers = [];
   final Map<String, LayerStyle> _layerStyles = {};
   String? _selectedLayerId;
+
+  // Project Bins (Folders inside Resources panel)
+  final List<String> _bins = ['Main Bin'];
+  String _activeBinFilter = 'ALL';
+  final Map<String, String> _resourceBinMap = {}; // resourceId -> binName
 
   // Non-Destructive C1 Captions Track
   final List<CaptionItem> _captions = [];
@@ -38,7 +44,6 @@ class _HomeScreenState extends State<HomeScreen> {
   CaptionTrackStyle _captionStyle = CaptionTrackStyle();
   String? _activeSrtPath;
 
-  // Undo / Redo History Stacks
   final List<ProjectSnapshot> _undoStack = [];
   final List<ProjectSnapshot> _redoStack = [];
 
@@ -50,15 +55,19 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _isFullScreen = false;
   bool _showResourcesPanel = true;
   bool _showStatusCard = false;
-  String _gpuMode = 'cpu'; // 'cpu', 'nvenc', 'qsv'
+  String _gpuMode = 'cpu';
 
   double _progress = 0.0;
-  // Tabs: 0: Props, 1: Text, 2: Edit, 3: Video, 4: Audio, 5: Convert, 6: Pro, 7: AI
   int _selectedTab = 0;
   String? _outputFolder;
   String? _lastOutputPath;
   String? _previewPath;
   String _statusMessage = 'Ready.';
+
+  late final AnimationController _spinCtrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 950),
+  );
 
   late final Player _player = Player();
   late final VideoController _videoController = VideoController(_player);
@@ -75,7 +84,7 @@ class _HomeScreenState extends State<HomeScreen> {
   double _volume = 100.0;
   double _lastVolume = 100.0;
   double _pixelsPerSecond = 24.0;
-  double _timelineHeightFraction = 0.38; // Draggable timeline height (22% to 72%)
+  double _timelineHeightFraction = 0.40;
 
   final _propTextController = TextEditingController();
   final _startController = TextEditingController(text: '00:00:00');
@@ -88,15 +97,14 @@ class _HomeScreenState extends State<HomeScreen> {
   String _selectedTransition = 'dissolve';
   double _transitionDuration = 1.0;
 
-  // Text Tab & Typography State
   final _textController = TextEditingController(text: 'FFmpeg Studio');
   String _textPosition = 'bottom';
   String _textColor = '#FFFFFF';
   double _textSize = 48;
   String _selectedFontName = 'Arial';
   String? _customFontPath;
-  String _textAlign = 'center'; // 'left', 'center', 'right'
-  String _textCase = 'normal'; // 'normal', 'upper', 'lower', 'title'
+  String _textAlign = 'center';
+  String _textCase = 'normal';
   double _letterSpacing = 0.0;
   double _lineSpacing = 1.2;
   double _textBgOpacity = 0.55;
@@ -105,9 +113,10 @@ class _HomeScreenState extends State<HomeScreen> {
   String _textStrokeColor = '#000000';
   double _textStrokeWidth = 2.0;
 
-  // Whisper Controls inside Text Tab
   String _whisperLang = 'auto';
-  String _whisperModel = 'small';
+  String _whisperModel = 'medium-q5_0';
+  int _maxWordsPerCaption = 4;
+  String _karaokeHighlightColor = '#06B6D4';
 
   String _selectedColorPreset = 'Default (Reset)';
   double _brightness = 0.0;
@@ -137,6 +146,17 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _styledPopUpSrt = true;
 
   bool get _isAnyBusy => _isProcessing || _isCaptioning;
+
+  void _syncSpinner() {
+    if (_isAnyBusy) {
+      if (!_spinCtrl.isAnimating) _spinCtrl.repeat();
+    } else {
+      if (_spinCtrl.isAnimating) {
+        _spinCtrl.stop();
+        _spinCtrl.reset();
+      }
+    }
+  }
 
   List<String> get _videoPaths => _clips.map((c) => c.path).toList();
 
@@ -232,6 +252,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     AiToolsService.cancelActiveTask();
+    _spinCtrl.dispose();
     _posSub?.cancel();
     _durSub?.cancel();
     _playSub?.cancel();
@@ -254,6 +275,48 @@ class _HomeScreenState extends State<HomeScreen> {
       _statusMessage = msg;
       _showStatusCard = true;
     });
+  }
+
+  String _binForResource(String resId) =>
+      _resourceBinMap[resId] ?? (_bins.isNotEmpty ? _bins.first : 'Main Bin');
+
+  bool _matchesActiveBin(String resId) {
+    if (_activeBinFilter == 'ALL') return true;
+    return _binForResource(resId) == _activeBinFilter;
+  }
+
+  Future<void> _showCreateBinDialog() async {
+    final nameCtrl = TextEditingController();
+    final created = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF151E32),
+        title: const Text('New Resource Bin', style: TextStyle(fontSize: 14)),
+        content: TextField(
+          controller: nameCtrl,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: 'Bin Name (e.g. Intros, Voiceovers)',
+            isDense: true,
+          ),
+          onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, nameCtrl.text.trim()),
+            child: const Text('Create'),
+          ),
+        ],
+      ),
+    );
+    if (created != null && created.isNotEmpty && !_bins.contains(created)) {
+      setState(() {
+        _bins.add(created);
+        _activeBinFilter = created;
+      });
+    }
   }
 
   Future<({double ratio, String badge})> _probeVideoDimensions(
@@ -470,6 +533,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     _pushHistory();
+    final targetBin = _activeBinFilter == 'ALL' ? _bins.first : _activeBinFilter;
 
     if (audioExts.contains(ext)) {
       final dur = await ClipService.probeDurationSec(path);
@@ -484,6 +548,7 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         _layers.add(newLayer);
         _layerStyles.putIfAbsent(newLayer.id, () => LayerStyle());
+        _resourceBinMap[newLayer.id] = targetBin;
         _selectedLayerId = newLayer.id;
         _selectedClipId = null;
         _selectedCaptionId = null;
@@ -507,6 +572,7 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         _layers.add(newLayer);
         _layerStyles[newLayer.id] = LayerStyle();
+        _resourceBinMap[newLayer.id] = targetBin;
         _selectedLayerId = newLayer.id;
         _selectedClipId = null;
         _selectedCaptionId = null;
@@ -535,6 +601,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
     setState(() {
       _clips.add(newClip);
+      _resourceBinMap[newClip.id] = targetBin;
       _selectedClipId = newClip.id;
       _selectedClipTarget = 'video';
       _selectedLayerId = null;
@@ -558,8 +625,7 @@ class _HomeScreenState extends State<HomeScreen> {
           startSec: 0,
           endSec: 5,
         ));
-        _statusMessage =
-            'Added new Video Layer (V2+) — click it to add Video, Image, Text, or Shape.';
+        _statusMessage = 'Added Video Layer (V2+)';
       });
       return;
     }
@@ -574,8 +640,7 @@ class _HomeScreenState extends State<HomeScreen> {
           startSec: 0,
           endSec: 5,
         ));
-        _statusMessage =
-            'Added new Audio Layer (A2+) — click it to add Audio or Music.';
+        _statusMessage = 'Added Audio Layer (A2+)';
       });
       return;
     }
@@ -801,12 +866,13 @@ class _HomeScreenState extends State<HomeScreen> {
         strokeColor: '#FFFFFF',
         strokeWidth: 3.0,
       );
+      _resourceBinMap[newLayer.id] =
+          _activeBinFilter == 'ALL' ? _bins.first : _activeBinFilter;
       _selectedLayerId = newLayer.id;
       _selectedClipId = null;
       _selectedCaptionId = null;
       _selectedTab = 0;
-      _statusMessage =
-          'Added ${newLayer.name} — Edit Fill Color & Stroke in Props panel.';
+      _statusMessage = 'Added ${newLayer.name}';
     });
   }
 
@@ -1048,7 +1114,6 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     });
 
-    // Wait for the Video widget & Windows GPU texture to mount before opening media
     await WidgetsBinding.instance.endOfFrame;
     if (wasEmpty) {
       await Future.delayed(const Duration(milliseconds: 120));
@@ -1059,7 +1124,6 @@ class _HomeScreenState extends State<HomeScreen> {
     await _player.setVolume(_volume);
   }
 
-  /// Smart Play/Pause: automatically reloads media if player stalled on first import
   Future<void> _togglePlayPause() async {
     final targetPath = _previewPath ?? _activePreviewClip?.path;
     if (targetPath == null || !File(targetPath).existsSync()) return;
@@ -1165,6 +1229,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _progress = 0.0;
       _statusMessage = 'Blade splitting at $splitTime...';
     });
+    _syncSpinner();
     try {
       final parts = await FFmpegService.bladeSplitAt(
         targetClip.path,
@@ -1210,6 +1275,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _setStatus('Error: $e');
     } finally {
       setState(() => _isProcessing = false);
+      _syncSpinner();
     }
   }
 
@@ -1223,6 +1289,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _progress = 0.2;
       _statusMessage = 'Rendering clip edits ($_gpuMode)...';
     });
+    _syncSpinner();
     try {
       final out = await ClipService.renderClipEdits(
         clip,
@@ -1252,6 +1319,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _setStatus('Error: $e');
     } finally {
       setState(() => _isProcessing = false);
+      _syncSpinner();
     }
   }
 
@@ -1423,6 +1491,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _statusMessage =
           'Exporting (${activeLayers.length + (_captions.isNotEmpty ? 1 : 0) + 1} tracks)...';
     });
+    _syncSpinner();
     try {
       final out = await FFmpegService.exportTimeline(
         baseVideo,
@@ -1442,6 +1511,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _setStatus('Error: $e');
     } finally {
       setState(() => _isProcessing = false);
+      _syncSpinner();
     }
   }
 
@@ -1457,6 +1527,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _progress = 0.0;
       _statusMessage = '$label started...';
     });
+    _syncSpinner();
     try {
       final outputs = await FFmpegService.runBatch(
         targets,
@@ -1477,6 +1548,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _setStatus('Error: $e');
     } finally {
       setState(() => _isProcessing = false);
+      _syncSpinner();
     }
   }
 
@@ -1489,6 +1561,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ? 'Applying $_selectedTransition transition...'
           : 'Merging ${_clips.length} videos...';
     });
+    _syncSpinner();
     try {
       final output = withTransition
           ? await FFmpegService.mergeWithTransition(
@@ -1510,6 +1583,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _setStatus('Error: $e');
     } finally {
       setState(() => _isProcessing = false);
+      _syncSpinner();
     }
   }
 
@@ -1522,6 +1596,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _statusMessage = 'Task cancelled.';
       _showStatusCard = true;
     });
+    _syncSpinner();
   }
 
   Future<void> _handleDownloadWhisperModelOnly() async {
@@ -1532,6 +1607,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _progress = 0.02;
       _statusMessage = 'Downloading Whisper $_whisperModel model...';
     });
+    _syncSpinner();
     try {
       await AiToolsService.downloadWhisperModel(
         _whisperModel,
@@ -1554,6 +1630,7 @@ class _HomeScreenState extends State<HomeScreen> {
     } finally {
       if (mounted) {
         setState(() => _isCaptioning = false);
+        _syncSpinner();
       }
     }
   }
@@ -1567,12 +1644,14 @@ class _HomeScreenState extends State<HomeScreen> {
       _progress = 0.05;
       _statusMessage = 'Starting fast whisper.cpp ($_whisperModel)...';
     });
+    _syncSpinner();
     try {
       final srtPath = await AiToolsService.generateAutoCaptions(
         activeVid,
         language: _whisperLang,
         modelSize: _whisperModel,
         burnIntoVideo: false,
+        maxWordsPerCaption: _maxWordsPerCaption,
         onProgress: (msg, prog) {
           if (mounted) {
             setState(() {
@@ -1605,6 +1684,7 @@ class _HomeScreenState extends State<HomeScreen> {
     } finally {
       if (mounted) {
         setState(() => _isCaptioning = false);
+        _syncSpinner();
       }
     }
   }
@@ -1640,6 +1720,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _progress = 0.08;
       _statusMessage = 'Direct-burning C1 animated captions...';
     });
+    _syncSpinner();
     try {
       final out = await FFmpegService.burnCaptionItems(
         activeVid,
@@ -1657,6 +1738,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _setStatus('Error: $e');
     } finally {
       setState(() => _isProcessing = false);
+      _syncSpinner();
     }
   }
 
@@ -1780,6 +1862,73 @@ class _HomeScreenState extends State<HomeScreen> {
     final elapsed = (_currentSec - cap.startSec).clamp(0.0, 999.0);
     final remaining = (cap.endSec - _currentSec).clamp(0.0, 999.0);
 
+    if (style.animationTemplate == 'karaoke') {
+      final words = cap.text
+          .replaceAll('\n', ' ')
+          .trim()
+          .split(RegExp(r'\s+'))
+          .where((w) => w.isNotEmpty)
+          .toList();
+      final dur = (cap.endSec - cap.startSec).clamp(0.1, 9999.0);
+      final ratio = (elapsed / dur).clamp(0.0, 0.999);
+      final activeIdx = words.isEmpty
+          ? 0
+          : (ratio * words.length).floor().clamp(0, words.length - 1);
+      final baseCol =
+          ColorUtils.parseColor(style.textColorHex, fallback: Colors.white);
+      final hiCol = ColorUtils.parseColor(_karaokeHighlightColor,
+          fallback: const Color(0xFF06B6D4));
+      final strokeCol =
+          ColorUtils.parseColor(style.strokeColorHex, fallback: Colors.black);
+      final fSize = (style.fontSize * 0.75).clamp(14.0, 40.0);
+
+      return Align(
+        alignment:
+            Alignment(0.0, (style.yPosition * 2.0 - 1.0).clamp(-0.9, 0.94)),
+        child: GestureDetector(
+          onTap: () => _selectCaption(cap),
+          child: Container(
+            margin: const EdgeInsets.symmetric(horizontal: 18),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: style.hasBackgroundBox && style.bgOpacity > 0.04
+                ? BoxDecoration(
+                    color: ColorUtils.parseColor(style.bgColorHex,
+                            fallback: Colors.black)
+                        .withOpacity(style.bgOpacity.clamp(0.0, 1.0)),
+                    borderRadius: BorderRadius.circular(8),
+                  )
+                : null,
+            child: Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 6,
+              runSpacing: 4,
+              textDirection:
+                  style.isRtl ? TextDirection.rtl : TextDirection.ltr,
+              children: [
+                for (int i = 0; i < words.length; i++)
+                  Transform.scale(
+                    scale: i == activeIdx ? 1.08 : 1.0,
+                    child: _buildStrokedText(
+                      text: words[i],
+                      textAlign: TextAlign.center,
+                      textDirection:
+                          style.isRtl ? TextDirection.rtl : TextDirection.ltr,
+                      fontSize: fSize,
+                      fillColor: i <= activeIdx ? hiCol : baseCol,
+                      isBold: true,
+                      lineHeight: 1.25,
+                      hasStroke: style.hasStroke,
+                      strokeColor: strokeCol,
+                      strokeWidth: style.strokeWidth,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     double scale = 1.0;
     double dy = 0.0;
     double opacity = 1.0;
@@ -1876,54 +2025,94 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildProjectResourcesPanel() {
     final usedLayers = _exportableLayers;
-    final totalCount =
-        _clips.length + usedLayers.length + (_captions.isNotEmpty ? 1 : 0);
+    final filteredClips =
+        _clips.where((c) => _matchesActiveBin(c.id)).toList();
+    final filteredAudio = usedLayers
+        .where((l) => l.type == 'audio' && _matchesActiveBin(l.id))
+        .toList();
+    final filteredGraphics = usedLayers
+        .where((l) => l.type != 'audio' && _matchesActiveBin(l.id))
+        .toList();
+    final totalCount = _clips.length +
+        usedLayers.length +
+        (_captions.isNotEmpty ? 1 : 0);
 
     return Container(
-      width: 235,
-      margin: const EdgeInsets.fromLTRB(12, 10, 4, 4),
+      width: 230,
+      margin: const EdgeInsets.fromLTRB(10, 8, 4, 2),
       decoration: BoxDecoration(
         color: const Color(0xFF151E32),
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(12),
         border: Border.all(color: Colors.white.withAlpha(18)),
       ),
       child: Column(
         children: [
           Container(
-            padding: const EdgeInsets.fromLTRB(10, 8, 8, 8),
+            padding: const EdgeInsets.fromLTRB(9, 7, 7, 7),
             decoration: BoxDecoration(
               color: const Color(0xFF0F172A),
               borderRadius:
-                  const BorderRadius.vertical(top: Radius.circular(14)),
+                  const BorderRadius.vertical(top: Radius.circular(12)),
               border: Border(
                   bottom: BorderSide(color: Colors.white.withAlpha(18))),
             ),
             child: Row(
               children: [
                 const Icon(Icons.perm_media_rounded,
-                    size: 15, color: Color(0xFF06B6D4)),
-                const SizedBox(width: 6),
+                    size: 14, color: Color(0xFF06B6D4)),
+                const SizedBox(width: 5),
                 const Expanded(
                   child: Text(
-                    'Project Resources',
+                    'Resources',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold),
                   ),
                 ),
                 Container(
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
                   decoration: BoxDecoration(
                     color: const Color(0xFF06B6D4).withAlpha(35),
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: BorderRadius.circular(9),
                   ),
                   child: Text(
                     '$totalCount',
                     style: const TextStyle(
-                      fontSize: 10.5,
+                      fontSize: 10,
                       fontWeight: FontWeight.bold,
                       color: Color(0xFF06B6D4),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Tooltip(
+                  message: 'Create New Bin Folder',
+                  child: InkWell(
+                    onTap: _showCreateBinDialog,
+                    borderRadius: BorderRadius.circular(5),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: Colors.amberAccent.withAlpha(25),
+                        borderRadius: BorderRadius.circular(5),
+                        border: Border.all(
+                            color: Colors.amberAccent.withAlpha(110)),
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.create_new_folder_rounded,
+                              size: 12, color: Colors.amberAccent),
+                          SizedBox(width: 3),
+                          Text('Bin',
+                              style: TextStyle(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.bold,
+                                  color: Colors.amberAccent)),
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -1932,18 +2121,35 @@ class _HomeScreenState extends State<HomeScreen> {
                   message: 'Import Media (Video / Audio / Image / SRT)',
                   child: InkWell(
                     onTap: _isProcessing ? null : _importAnyResource,
-                    borderRadius: BorderRadius.circular(6),
+                    borderRadius: BorderRadius.circular(5),
                     child: Container(
-                      padding: const EdgeInsets.all(4),
+                      padding: const EdgeInsets.all(3.5),
                       decoration: BoxDecoration(
                         color: const Color(0xFFA855F7).withAlpha(45),
-                        borderRadius: BorderRadius.circular(6),
+                        borderRadius: BorderRadius.circular(5),
                       ),
                       child: const Icon(Icons.add_rounded,
-                          size: 14, color: Colors.white),
+                          size: 13, color: Colors.white),
                     ),
                   ),
                 ),
+              ],
+            ),
+          ),
+          // Bins Filter Strip
+          Container(
+            height: 28,
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            decoration: BoxDecoration(
+              color: const Color(0xFF0B1120),
+              border: Border(
+                  bottom: BorderSide(color: Colors.white.withAlpha(12))),
+            ),
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              children: [
+                _binChip('ALL', 'All'),
+                for (final b in _bins) _binChip(b, b),
               ],
             ),
           ),
@@ -1951,51 +2157,45 @@ class _HomeScreenState extends State<HomeScreen> {
             child: totalCount == 0
                 ? Center(
                     child: Padding(
-                      padding: const EdgeInsets.all(14),
+                      padding: const EdgeInsets.all(12),
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(Icons.folder_open_rounded,
-                              size: 28, color: Colors.white.withAlpha(55)),
-                          const SizedBox(height: 8),
+                              size: 26, color: Colors.white.withAlpha(55)),
+                          const SizedBox(height: 6),
                           const Text(
                             'No Resources Yet',
                             style: TextStyle(
-                                fontSize: 12,
+                                fontSize: 11.5,
                                 fontWeight: FontWeight.w600,
                                 color: Colors.white60),
                           ),
-                          const SizedBox(height: 4),
-                          const Text(
-                            'Imported videos, audio, voiceovers, images & captions appear here.',
-                            textAlign: TextAlign.center,
-                            style:
-                                TextStyle(fontSize: 10.5, color: Colors.white38),
-                          ),
-                          const SizedBox(height: 10),
+                          const SizedBox(height: 8),
                           OutlinedButton.icon(
                             style: OutlinedButton.styleFrom(
                               padding: const EdgeInsets.symmetric(
-                                  horizontal: 10, vertical: 6),
+                                  horizontal: 9, vertical: 5),
                               minimumSize: Size.zero,
                             ),
                             onPressed:
                                 _isProcessing ? null : _importAnyResource,
-                            icon: const Icon(Icons.add_rounded, size: 14),
+                            icon: const Icon(Icons.add_rounded, size: 13),
                             label: const Text('Import Media',
-                                style: TextStyle(fontSize: 11)),
+                                style: TextStyle(fontSize: 10.5)),
                           ),
                         ],
                       ),
                     ),
                   )
                 : ListView(
-                    padding: const EdgeInsets.all(8),
+                    padding: const EdgeInsets.all(7),
                     children: [
-                      if (_clips.isNotEmpty) ...[
-                        _resourceSectionTitle('VIDEOS (${_clips.length})'),
-                        for (final clip in _clips)
+                      if (filteredClips.isNotEmpty) ...[
+                        _resourceSectionTitle('VIDEOS (${filteredClips.length})'),
+                        for (final clip in filteredClips)
                           _resourceTile(
+                            resId: clip.id,
                             icon: Icons.videocam_rounded,
                             accent: const Color(0xFF06B6D4),
                             title: clip.name,
@@ -2007,6 +2207,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               _pushHistory();
                               setState(() {
                                 _clips.removeWhere((c) => c.id == clip.id);
+                                _resourceBinMap.remove(clip.id);
                                 if (_selectedClipId == clip.id) {
                                   _selectedClipId = null;
                                 }
@@ -2014,11 +2215,11 @@ class _HomeScreenState extends State<HomeScreen> {
                             },
                           ),
                       ],
-                      if (usedLayers.any((l) => l.type == 'audio')) ...[
-                        _resourceSectionTitle('AUDIO & VOICEOVER'),
-                        for (final layer
-                            in usedLayers.where((l) => l.type == 'audio'))
+                      if (filteredAudio.isNotEmpty) ...[
+                        _resourceSectionTitle('AUDIO (${filteredAudio.length})'),
+                        for (final layer in filteredAudio)
                           _resourceTile(
+                            resId: layer.id,
                             icon: Icons.audiotrack_rounded,
                             accent: Colors.greenAccent,
                             title: layer.name,
@@ -2035,17 +2236,19 @@ class _HomeScreenState extends State<HomeScreen> {
                                     _selectedLayerId = null;
                                   }
                                   _layerStyles.remove(layer.id);
+                                  _resourceBinMap.remove(layer.id);
                                   _layers.removeAt(idx);
                                 });
                               }
                             },
                           ),
                       ],
-                      if (usedLayers.any((l) => l.type != 'audio')) ...[
-                        _resourceSectionTitle('GRAPHICS & OVERLAYS'),
-                        for (final layer
-                            in usedLayers.where((l) => l.type != 'audio'))
+                      if (filteredGraphics.isNotEmpty) ...[
+                        _resourceSectionTitle(
+                            'OVERLAYS (${filteredGraphics.length})'),
+                        for (final layer in filteredGraphics)
                           _resourceTile(
+                            resId: layer.id,
                             icon: layer.type == 'image'
                                 ? Icons.image_rounded
                                 : layer.type == 'shape'
@@ -2057,8 +2260,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                     ? const Color(0xFFA855F7)
                                     : const Color(0xFF06B6D4),
                             title: layer.name,
-                            subtitle:
-                                '${layer.type.toUpperCase()} • ${layer.startSec.toStringAsFixed(1)}s–${layer.endSec.toStringAsFixed(1)}s',
+                            subtitle: layer.type.toUpperCase(),
                             isSelected: layer.id == _selectedLayerId,
                             onTap: () => _selectLayer(layer),
                             onDelete: () {
@@ -2070,21 +2272,23 @@ class _HomeScreenState extends State<HomeScreen> {
                                     _selectedLayerId = null;
                                   }
                                   _layerStyles.remove(layer.id);
+                                  _resourceBinMap.remove(layer.id);
                                   _layers.removeAt(idx);
                                 });
                               }
                             },
                           ),
                       ],
-                      if (_captions.isNotEmpty) ...[
+                      if (_captions.isNotEmpty && _activeBinFilter == 'ALL') ...[
                         _resourceSectionTitle('CAPTIONS (C1)'),
                         _resourceTile(
+                          resId: 'c1_captions',
                           icon: Icons.closed_caption_rounded,
                           accent: const Color(0xFFFACC15),
                           title: _activeSrtPath != null
                               ? p.basename(_activeSrtPath!)
                               : 'C1 Captions Track',
-                          subtitle: '${_captions.length} subtitle blocks',
+                          subtitle: '${_captions.length} blocks',
                           isSelected: _selectedCaptionId != null,
                           onTap: () {
                             if (_captions.isNotEmpty) {
@@ -2110,15 +2314,46 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Widget _binChip(String key, String label) {
+    final active = _activeBinFilter == key;
+    return Padding(
+      padding: const EdgeInsets.only(right: 4),
+      child: InkWell(
+        onTap: () => setState(() => _activeBinFilter = key),
+        borderRadius: BorderRadius.circular(5),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+          decoration: BoxDecoration(
+            color: active
+                ? const Color(0xFF06B6D4).withAlpha(40)
+                : Colors.white.withAlpha(8),
+            borderRadius: BorderRadius.circular(5),
+            border: Border.all(
+              color: active ? const Color(0xFF06B6D4) : Colors.white12,
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 9.5,
+              fontWeight: active ? FontWeight.bold : FontWeight.normal,
+              color: active ? const Color(0xFF06B6D4) : Colors.white60,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _resourceSectionTitle(String label) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(4, 6, 4, 4),
+      padding: const EdgeInsets.fromLTRB(3, 5, 3, 3),
       child: Text(
         label,
         style: const TextStyle(
-          fontSize: 9.5,
+          fontSize: 9,
           fontWeight: FontWeight.bold,
-          letterSpacing: 0.6,
+          letterSpacing: 0.5,
           color: Colors.white38,
         ),
       ),
@@ -2126,6 +2361,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _resourceTile({
+    required String resId,
     required IconData icon,
     required Color accent,
     required String title,
@@ -2134,25 +2370,24 @@ class _HomeScreenState extends State<HomeScreen> {
     required VoidCallback onTap,
     required VoidCallback onDelete,
   }) {
+    final currentBin = _binForResource(resId);
     return InkWell(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(8),
+      borderRadius: BorderRadius.circular(7),
       child: Container(
-        margin: const EdgeInsets.only(bottom: 5),
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        margin: const EdgeInsets.only(bottom: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
         decoration: BoxDecoration(
-          color: isSelected
-              ? accent.withAlpha(32)
-              : const Color(0xFF0F172A),
-          borderRadius: BorderRadius.circular(8),
+          color: isSelected ? accent.withAlpha(32) : const Color(0xFF0F172A),
+          borderRadius: BorderRadius.circular(7),
           border: Border.all(
             color: isSelected ? accent : Colors.white.withAlpha(14),
           ),
         ),
         child: Row(
           children: [
-            Icon(icon, size: 15, color: accent),
-            const SizedBox(width: 7),
+            Icon(icon, size: 14, color: accent),
+            const SizedBox(width: 6),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -2162,26 +2397,43 @@ class _HomeScreenState extends State<HomeScreen> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
-                      fontSize: 11,
+                      fontSize: 10.5,
                       fontWeight: FontWeight.w600,
                       color: Colors.white,
                     ),
                   ),
                   Text(
-                    subtitle,
+                    '$subtitle • $currentBin',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 9.5, color: Colors.white54),
+                    style: const TextStyle(fontSize: 9, color: Colors.white54),
                   ),
                 ],
               ),
             ),
+            if (resId != 'c1_captions' && _bins.length > 1)
+              PopupMenuButton<String>(
+                padding: EdgeInsets.zero,
+                tooltip: 'Move to Bin',
+                color: const Color(0xFF151E32),
+                icon: const Icon(Icons.drive_file_move_rounded,
+                    size: 12.5, color: Colors.amberAccent),
+                onSelected: (targetBin) =>
+                    setState(() => _resourceBinMap[resId] = targetBin),
+                itemBuilder: (_) => _bins
+                    .map((b) => PopupMenuItem(
+                          value: b,
+                          child: Text('Move to "$b"',
+                              style: const TextStyle(fontSize: 11)),
+                        ))
+                    .toList(),
+              ),
             InkWell(
               onTap: _isProcessing ? null : onDelete,
               child: const Padding(
                 padding: EdgeInsets.all(2),
                 child: Icon(Icons.close_rounded,
-                    size: 13, color: Colors.white38),
+                    size: 12.5, color: Colors.white38),
               ),
             ),
           ],
@@ -2195,29 +2447,26 @@ class _HomeScreenState extends State<HomeScreen> {
 
     if (!_showStatusCard && !_isAnyBusy) {
       return Positioned(
-        right: 16,
-        bottom: 14,
+        right: 14,
+        bottom: 12,
         child: InkWell(
           onTap: () => setState(() => _showStatusCard = true),
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: BorderRadius.circular(18),
           child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
             decoration: BoxDecoration(
               color: const Color(0xFF151E32).withAlpha(235),
-              borderRadius: BorderRadius.circular(20),
+              borderRadius: BorderRadius.circular(18),
               border: Border.all(color: const Color(0xFF06B6D4).withAlpha(110)),
-              boxShadow: const [
-                BoxShadow(color: Colors.black54, blurRadius: 8),
-              ],
             ),
             child: const Row(
               mainAxisSize: MainAxisSize.min,
               children: [
                 Icon(Icons.info_outline_rounded,
-                    size: 13, color: Color(0xFF06B6D4)),
-                SizedBox(width: 5),
+                    size: 12, color: Color(0xFF06B6D4)),
+                SizedBox(width: 4),
                 Text('Status',
-                    style: TextStyle(fontSize: 11, color: Colors.white70)),
+                    style: TextStyle(fontSize: 10.5, color: Colors.white70)),
               ],
             ),
           ),
@@ -2226,27 +2475,27 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     return Positioned(
-      right: 16,
-      bottom: 14,
-      width: 365,
+      right: 14,
+      bottom: 12,
+      width: 345,
       child: Material(
         color: Colors.transparent,
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
           decoration: BoxDecoration(
             color: const Color(0xFF0F172A).withAlpha(245),
-            borderRadius: BorderRadius.circular(12),
+            borderRadius: BorderRadius.circular(10),
             border: Border.all(
               color: _isAnyBusy
                   ? const Color(0xFF06B6D4)
-                  : Colors.white.withAlpha(32),
-              width: _isAnyBusy ? 1.4 : 1,
+                  : Colors.white.withAlpha(30),
+              width: _isAnyBusy ? 1.3 : 1,
             ),
             boxShadow: const [
               BoxShadow(
                 color: Colors.black54,
-                blurRadius: 14,
-                offset: Offset(0, 4),
+                blurRadius: 12,
+                offset: Offset(0, 3),
               ),
             ],
           ),
@@ -2256,29 +2505,35 @@ class _HomeScreenState extends State<HomeScreen> {
             children: [
               Row(
                 children: [
-                  Icon(
-                    _isAnyBusy ? Icons.sync : Icons.info_outline_rounded,
-                    size: 14,
-                    color: _isCaptioning
-                        ? const Color(0xFFA855F7)
-                        : const Color(0xFF06B6D4),
-                  ),
-                  const SizedBox(width: 7),
+                  _isAnyBusy
+                      ? RotationTransition(
+                          turns: _spinCtrl,
+                          child: Icon(
+                            Icons.sync_rounded,
+                            size: 14,
+                            color: _isCaptioning
+                                ? const Color(0xFFA855F7)
+                                : const Color(0xFF06B6D4),
+                          ),
+                        )
+                      : const Icon(Icons.info_outline_rounded,
+                          size: 13.5, color: Color(0xFF06B6D4)),
+                  const SizedBox(width: 6),
                   Expanded(
                     child: Text(
                       _statusMessage,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style:
-                          const TextStyle(fontSize: 11.5, color: Colors.white),
+                          const TextStyle(fontSize: 11, color: Colors.white),
                     ),
                   ),
                   if (_isAnyBusy && _progress > 0) ...[
-                    const SizedBox(width: 6),
+                    const SizedBox(width: 5),
                     Text(
                       '${(_progress * 100).toStringAsFixed(0)}%',
                       style: const TextStyle(
-                        fontSize: 11.5,
+                        fontSize: 11,
                         fontWeight: FontWeight.bold,
                         fontFamily: 'Consolas',
                         color: Color(0xFF06B6D4),
@@ -2290,17 +2545,17 @@ class _HomeScreenState extends State<HomeScreen> {
                     InkWell(
                       onTap: () => setState(() => _showStatusCard = false),
                       child: const Icon(Icons.close_rounded,
-                          size: 15, color: Colors.white54),
+                          size: 14, color: Colors.white54),
                     ),
                   ],
                 ],
               ),
               if (_isAnyBusy) ...[
-                const SizedBox(height: 6),
+                const SizedBox(height: 5),
                 ClipRRect(
-                  borderRadius: BorderRadius.circular(5),
+                  borderRadius: BorderRadius.circular(4),
                   child: LinearProgressIndicator(
-                    minHeight: 5,
+                    minHeight: 4.5,
                     value: _progress > 0 ? _progress : null,
                     backgroundColor: const Color(0xFF1E293B),
                     color: _isCaptioning
@@ -2308,20 +2563,20 @@ class _HomeScreenState extends State<HomeScreen> {
                         : const Color(0xFF06B6D4),
                   ),
                 ),
-                const SizedBox(height: 7),
+                const SizedBox(height: 6),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
                     ElevatedButton.icon(
                       onPressed: _handleCancelActiveAiTask,
-                      icon: const Icon(Icons.stop_circle_rounded, size: 14),
+                      icon: const Icon(Icons.stop_circle_rounded, size: 13),
                       label: const Text('Cancel',
-                          style: TextStyle(fontSize: 11)),
+                          style: TextStyle(fontSize: 10.5)),
                       style: ElevatedButton.styleFrom(
                         backgroundColor: Colors.redAccent,
                         foregroundColor: Colors.white,
                         padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 5),
+                            horizontal: 9, vertical: 4),
                         minimumSize: Size.zero,
                       ),
                     ),
@@ -2330,7 +2585,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ] else if (_canPreviewLastOutput ||
                   _lastOutputPath != null ||
                   _outputFolder != null) ...[
-                const SizedBox(height: 6),
+                const SizedBox(height: 5),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
@@ -2338,32 +2593,32 @@ class _HomeScreenState extends State<HomeScreen> {
                       OutlinedButton.icon(
                         onPressed: () => _addMediaToTimeline(_lastOutputPath!,
                             autoPlay: true),
-                        icon: const Icon(Icons.play_arrow_rounded, size: 13),
+                        icon: const Icon(Icons.play_arrow_rounded, size: 12.5),
                         label: const Text('Load Output',
-                            style: TextStyle(fontSize: 10.5)),
+                            style: TextStyle(fontSize: 10)),
                         style: OutlinedButton.styleFrom(
                           foregroundColor: const Color(0xFFA855F7),
                           side: BorderSide(
                               color: const Color(0xFFA855F7).withAlpha(140)),
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 8, vertical: 4),
+                              horizontal: 7, vertical: 3),
                           minimumSize: Size.zero,
                         ),
                       ),
-                    if (_canPreviewLastOutput) const SizedBox(width: 6),
+                    if (_canPreviewLastOutput) const SizedBox(width: 5),
                     if (_lastOutputPath != null || _outputFolder != null)
                       OutlinedButton.icon(
                         onPressed: _openOutputFolder,
                         icon:
-                            const Icon(Icons.folder_open_rounded, size: 13),
+                            const Icon(Icons.folder_open_rounded, size: 12.5),
                         label: const Text('Open Folder',
-                            style: TextStyle(fontSize: 10.5)),
+                            style: TextStyle(fontSize: 10)),
                         style: OutlinedButton.styleFrom(
                           foregroundColor: const Color(0xFF06B6D4),
                           side: BorderSide(
                               color: const Color(0xFF06B6D4).withAlpha(120)),
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 8, vertical: 4),
+                              horizontal: 7, vertical: 3),
                           minimumSize: Size.zero,
                         ),
                       ),
@@ -2407,9 +2662,9 @@ class _HomeScreenState extends State<HomeScreen> {
         appBar: _isFullScreen
             ? null
             : PreferredSize(
-                preferredSize: const Size.fromHeight(56),
+                preferredSize: const Size.fromHeight(52),
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
                   decoration: BoxDecoration(
                     color: const Color(0xFF151E32),
                     border: Border(
@@ -2418,31 +2673,31 @@ class _HomeScreenState extends State<HomeScreen> {
                   child: Row(
                     children: [
                       Container(
-                        padding: const EdgeInsets.all(6),
+                        padding: const EdgeInsets.all(5.5),
                         decoration: BoxDecoration(
                           gradient: const LinearGradient(
                               colors: [Color(0xFF06B6D4), Color(0xFFA855F7)]),
-                          borderRadius: BorderRadius.circular(9),
+                          borderRadius: BorderRadius.circular(8),
                         ),
                         child: const Icon(Icons.bolt,
-                            color: Colors.white, size: 19),
+                            color: Colors.white, size: 17),
                       ),
-                      const SizedBox(width: 10),
+                      const SizedBox(width: 9),
                       const Column(
                         mainAxisAlignment: MainAxisAlignment.center,
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text('FFmpeg Studio',
                               style: TextStyle(
-                                  fontSize: 16,
+                                  fontSize: 15,
                                   fontWeight: FontWeight.bold,
-                                  letterSpacing: 0.4)),
+                                  letterSpacing: 0.3)),
                           Text('Pro Video, Captions & AI Editor',
                               style: TextStyle(
-                                  fontSize: 10.5, color: Colors.white54)),
+                                  fontSize: 10, color: Colors.white54)),
                         ],
                       ),
-                      const SizedBox(width: 14),
+                      const SizedBox(width: 12),
                       OutlinedButton.icon(
                         style: OutlinedButton.styleFrom(
                           foregroundColor: _showResourcesPanel
@@ -2454,21 +2709,21 @@ class _HomeScreenState extends State<HomeScreen> {
                                 : Colors.white24,
                           ),
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 10, vertical: 8),
+                              horizontal: 9, vertical: 6),
                           minimumSize: Size.zero,
                         ),
                         onPressed: () => setState(
                             () => _showResourcesPanel = !_showResourcesPanel),
-                        icon: const Icon(Icons.perm_media_rounded, size: 14),
+                        icon: const Icon(Icons.perm_media_rounded, size: 13),
                         label: const Text('Resources',
-                            style: TextStyle(fontSize: 11.5)),
+                            style: TextStyle(fontSize: 11)),
                       ),
                       const Spacer(),
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        padding: const EdgeInsets.symmetric(horizontal: 9),
                         decoration: BoxDecoration(
                           color: const Color(0xFF0B1120),
-                          borderRadius: BorderRadius.circular(10),
+                          borderRadius: BorderRadius.circular(8),
                           border: Border.all(
                             color: _gpuMode != 'cpu'
                                 ? Colors.greenAccent.withAlpha(140)
@@ -2480,9 +2735,9 @@ class _HomeScreenState extends State<HomeScreen> {
                             value: _gpuMode,
                             dropdownColor: const Color(0xFF151E32),
                             style: const TextStyle(
-                                fontSize: 11.5, color: Colors.white70),
+                                fontSize: 11, color: Colors.white70),
                             icon: const Icon(Icons.memory_rounded,
-                                size: 15, color: Colors.greenAccent),
+                                size: 14, color: Colors.greenAccent),
                             items: const [
                               DropdownMenuItem(
                                   value: 'cpu',
@@ -2506,16 +2761,16 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                         ),
                       ),
-                      const SizedBox(width: 8),
+                      const SizedBox(width: 7),
                       Tooltip(
                         message: _outputFolder ??
                             'Default: Same folder as input video',
                         child: Container(
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 10, vertical: 6),
+                              horizontal: 9, vertical: 5),
                           decoration: BoxDecoration(
                             color: const Color(0xFF0B1120),
-                            borderRadius: BorderRadius.circular(10),
+                            borderRadius: BorderRadius.circular(8),
                             border: Border.all(
                               color: _outputFolder != null
                                   ? const Color(0xFF06B6D4).withAlpha(150)
@@ -2531,40 +2786,39 @@ class _HomeScreenState extends State<HomeScreen> {
                                 child: Row(
                                   children: [
                                     const Icon(Icons.folder_open_rounded,
-                                        size: 14, color: Color(0xFF06B6D4)),
-                                    const SizedBox(width: 5),
+                                        size: 13, color: Color(0xFF06B6D4)),
+                                    const SizedBox(width: 4),
                                     Text(
                                       _outputFolder == null
                                           ? 'Output: Auto'
                                           : p.basename(_outputFolder!),
                                       style: const TextStyle(
-                                          fontSize: 11.5,
-                                          color: Colors.white70),
+                                          fontSize: 11, color: Colors.white70),
                                     ),
                                   ],
                                 ),
                               ),
                               if (_outputFolder != null) ...[
-                                const SizedBox(width: 5),
+                                const SizedBox(width: 4),
                                 InkWell(
                                   onTap: _isProcessing
                                       ? null
                                       : _clearOutputFolder,
                                   child: const Icon(Icons.close_rounded,
-                                      size: 13, color: Colors.redAccent),
+                                      size: 12, color: Colors.redAccent),
                                 ),
                               ],
                             ],
                           ),
                         ),
                       ),
-                      const SizedBox(width: 8),
+                      const SizedBox(width: 7),
                       Container(
                         padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 2),
+                            horizontal: 7, vertical: 1),
                         decoration: BoxDecoration(
                           color: const Color(0xFF0B1120),
-                          borderRadius: BorderRadius.circular(20),
+                          borderRadius: BorderRadius.circular(16),
                           border:
                               Border.all(color: Colors.white.withAlpha(20)),
                         ),
@@ -2572,8 +2826,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           children: [
                             const Text('Batch',
                                 style: TextStyle(
-                                    fontSize: 11.5, color: Colors.white70)),
-                            const SizedBox(width: 2),
+                                    fontSize: 11, color: Colors.white70)),
                             Switch(
                               value: _batchMode,
                               activeColor: const Color(0xFF06B6D4),
@@ -2584,14 +2837,20 @@ class _HomeScreenState extends State<HomeScreen> {
                           ],
                         ),
                       ),
-                      const SizedBox(width: 8),
+                      const SizedBox(width: 7),
                       ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 11, vertical: 8),
+                          minimumSize: Size.zero,
+                        ),
                         onPressed: _isProcessing ? null : _pickVideos,
-                        icon: const Icon(Icons.add_rounded, size: 17),
-                        label: const Text('Add Videos'),
+                        icon: const Icon(Icons.add_rounded, size: 16),
+                        label: const Text('Add Videos',
+                            style: TextStyle(fontSize: 11.5)),
                       ),
                       if (hasVideos) ...[
-                        const SizedBox(width: 6),
+                        const SizedBox(width: 5),
                         OutlinedButton(
                           onPressed: _isProcessing
                               ? null
@@ -2618,11 +2877,13 @@ class _HomeScreenState extends State<HomeScreen> {
                             side: BorderSide(
                                 color: Colors.redAccent.withAlpha(100)),
                             padding: const EdgeInsets.symmetric(
-                                vertical: 11, horizontal: 12),
+                                vertical: 8, horizontal: 10),
+                            minimumSize: Size.zero,
                             shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(10)),
+                                borderRadius: BorderRadius.circular(8)),
                           ),
-                          child: const Text('Clear'),
+                          child: const Text('Clear',
+                              style: TextStyle(fontSize: 11)),
                         ),
                       ],
                     ],
@@ -2671,7 +2932,6 @@ class _HomeScreenState extends State<HomeScreen> {
 
                   return Column(
                     children: [
-                      // TOP ROW: Project Resources + Exact-Fit Preview + Right Tools Panel
                       Expanded(
                         flex: _isFullScreen ? 1000 : topFlex,
                         child: Row(
@@ -2680,18 +2940,17 @@ class _HomeScreenState extends State<HomeScreen> {
                             if (!_isFullScreen && _showResourcesPanel)
                               _buildProjectResourcesPanel(),
 
-                            // Exact-Fit Video Preview Canvas
                             Expanded(
                               flex: 6,
                               child: Container(
                                 margin: _isFullScreen
                                     ? const EdgeInsets.all(6)
-                                    : const EdgeInsets.fromLTRB(6, 10, 6, 4),
+                                    : const EdgeInsets.fromLTRB(4, 8, 4, 2),
                                 decoration: BoxDecoration(
                                   color: _isDragging
                                       ? const Color(0xFF06B6D4).withAlpha(30)
                                       : const Color(0xFF151E32),
-                                  borderRadius: BorderRadius.circular(14),
+                                  borderRadius: BorderRadius.circular(12),
                                   border: Border.all(
                                     color: _isDragging
                                         ? const Color(0xFF06B6D4)
@@ -2705,7 +2964,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                           mainAxisSize: MainAxisSize.min,
                                           children: [
                                             Container(
-                                              padding: const EdgeInsets.all(18),
+                                              padding: const EdgeInsets.all(16),
                                               decoration: BoxDecoration(
                                                 color: const Color(0xFF0B1120),
                                                 shape: BoxShape.circle,
@@ -2716,21 +2975,21 @@ class _HomeScreenState extends State<HomeScreen> {
                                               ),
                                               child: const Icon(
                                                   Icons.video_library_rounded,
-                                                  size: 38,
+                                                  size: 34,
                                                   color: Color(0xFF06B6D4)),
                                             ),
-                                            const SizedBox(height: 12),
+                                            const SizedBox(height: 10),
                                             const Text(
                                                 'Drag & Drop Videos, Audio, Images or .SRT',
                                                 style: TextStyle(
-                                                    fontSize: 15,
+                                                    fontSize: 14,
                                                     fontWeight:
                                                         FontWeight.bold)),
-                                            const SizedBox(height: 4),
+                                            const SizedBox(height: 3),
                                             const Text(
-                                                'Auto-Fits Horizontal (16:9) & Vertical (9:16) Videos with Zero Blank Sides',
+                                                'Exact-Fit 16:9 & 9:16 Preview with Zero Blank Bars',
                                                 style: TextStyle(
-                                                    fontSize: 11,
+                                                    fontSize: 10.5,
                                                     color: Colors.white54)),
                                           ],
                                         ),
@@ -2739,21 +2998,21 @@ class _HomeScreenState extends State<HomeScreen> {
                                         children: [
                                           Padding(
                                             padding: const EdgeInsets.fromLTRB(
-                                                10, 7, 10, 5),
+                                                8, 5, 8, 3),
                                             child: Row(
                                               children: [
                                                 Flexible(
                                                   child: Container(
                                                     padding: const EdgeInsets
                                                         .symmetric(
-                                                        horizontal: 9,
-                                                        vertical: 4),
+                                                        horizontal: 8,
+                                                        vertical: 3),
                                                     decoration: BoxDecoration(
                                                       color: const Color(
                                                           0xFF0B1120),
                                                       borderRadius:
                                                           BorderRadius.circular(
-                                                              14),
+                                                              12),
                                                       border: Border.all(
                                                           color: const Color(
                                                                   0xFF06B6D4)
@@ -2766,11 +3025,11 @@ class _HomeScreenState extends State<HomeScreen> {
                                                         const Icon(
                                                             Icons
                                                                 .play_circle_outline_rounded,
-                                                            size: 13,
+                                                            size: 12,
                                                             color: Color(
                                                                 0xFF06B6D4)),
                                                         const SizedBox(
-                                                            width: 5),
+                                                            width: 4),
                                                         Flexible(
                                                           child: Text(
                                                             _previewPath == null
@@ -2784,7 +3043,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                                             style:
                                                                 const TextStyle(
                                                                     fontSize:
-                                                                        11),
+                                                                        10.5),
                                                           ),
                                                         ),
                                                       ],
@@ -2793,23 +3052,23 @@ class _HomeScreenState extends State<HomeScreen> {
                                                 ),
                                                 if (_videoResolutionBadge
                                                     .isNotEmpty) ...[
-                                                  const SizedBox(width: 6),
+                                                  const SizedBox(width: 5),
                                                   Container(
                                                     padding: const EdgeInsets
                                                         .symmetric(
-                                                        horizontal: 7,
-                                                        vertical: 3),
+                                                        horizontal: 6,
+                                                        vertical: 2),
                                                     decoration: BoxDecoration(
                                                       color: Colors.white
                                                           .withAlpha(12),
                                                       borderRadius:
                                                           BorderRadius.circular(
-                                                              10),
+                                                              8),
                                                     ),
                                                     child: Text(
                                                       '$_videoResolutionBadge • ${_currentVideoFps.round()}fps',
                                                       style: const TextStyle(
-                                                          fontSize: 10,
+                                                          fontSize: 9.5,
                                                           fontFamily:
                                                               'Consolas',
                                                           color:
@@ -2826,8 +3085,8 @@ class _HomeScreenState extends State<HomeScreen> {
                                                           Colors.amberAccent,
                                                       padding: const EdgeInsets
                                                           .symmetric(
-                                                          horizontal: 10,
-                                                          vertical: 4),
+                                                          horizontal: 8,
+                                                          vertical: 3),
                                                       minimumSize: Size.zero,
                                                     ),
                                                     onPressed: () => setState(
@@ -2836,22 +3095,20 @@ class _HomeScreenState extends State<HomeScreen> {
                                                     icon: const Icon(
                                                         Icons
                                                             .fullscreen_exit_rounded,
-                                                        size: 15),
+                                                        size: 14),
                                                     label: const Text(
-                                                        'Exit Fullscreen [Esc]',
+                                                        'Exit [Esc]',
                                                         style: TextStyle(
-                                                            fontSize: 11)),
+                                                            fontSize: 10.5)),
                                                   ),
                                               ],
                                             ),
                                           ),
-
-                                          // EXACT-FIT VIDEO STAGE
                                           Expanded(
                                             child: Padding(
                                               padding:
                                                   const EdgeInsets.symmetric(
-                                                      horizontal: 10,
+                                                      horizontal: 8,
                                                       vertical: 2),
                                               child: Center(
                                                 child: AspectRatio(
@@ -2862,22 +3119,16 @@ class _HomeScreenState extends State<HomeScreen> {
                                                       color: Colors.black,
                                                       borderRadius:
                                                           BorderRadius.circular(
-                                                              9),
+                                                              8),
                                                       border: Border.all(
                                                         color: Colors.white
-                                                            .withAlpha(32),
+                                                            .withAlpha(30),
                                                       ),
-                                                      boxShadow: const [
-                                                        BoxShadow(
-                                                          color: Colors.black45,
-                                                          blurRadius: 12,
-                                                        ),
-                                                      ],
                                                     ),
                                                     child: ClipRRect(
                                                       borderRadius:
                                                           BorderRadius.circular(
-                                                              8),
+                                                              7),
                                                       child: LayoutBuilder(
                                                         builder: (context,
                                                             constraints) {
@@ -3090,22 +3341,25 @@ class _HomeScreenState extends State<HomeScreen> {
                                               ),
                                             ),
                                           ),
-
-                                          // Compact Player Control Bar
                                           Padding(
                                             padding: const EdgeInsets.fromLTRB(
-                                                10, 2, 10, 6),
+                                                8, 1, 8, 4),
                                             child: Row(
                                               children: [
                                                 IconButton(
                                                   visualDensity:
                                                       VisualDensity.compact,
+                                                  padding: EdgeInsets.zero,
+                                                  constraints:
+                                                      const BoxConstraints(
+                                                          minWidth: 26,
+                                                          minHeight: 26),
                                                   tooltip:
-                                                      'Previous Frame (Left Arrow | Shift: -10f)',
+                                                      'Previous Frame (Left Arrow)',
                                                   icon: const Icon(
                                                       Icons
                                                           .skip_previous_rounded,
-                                                      size: 18,
+                                                      size: 17,
                                                       color: Colors.white70),
                                                   onPressed: () =>
                                                       _stepFrames(-1),
@@ -3113,6 +3367,11 @@ class _HomeScreenState extends State<HomeScreen> {
                                                 IconButton(
                                                   visualDensity:
                                                       VisualDensity.compact,
+                                                  padding: EdgeInsets.zero,
+                                                  constraints:
+                                                      const BoxConstraints(
+                                                          minWidth: 30,
+                                                          minHeight: 28),
                                                   tooltip:
                                                       'Play / Pause (Space)',
                                                   icon: Icon(
@@ -3123,18 +3382,23 @@ class _HomeScreenState extends State<HomeScreen> {
                                                             .play_circle_filled_rounded,
                                                     color:
                                                         const Color(0xFF06B6D4),
-                                                    size: 26,
+                                                    size: 24,
                                                   ),
                                                   onPressed: _togglePlayPause,
                                                 ),
                                                 IconButton(
                                                   visualDensity:
                                                       VisualDensity.compact,
+                                                  padding: EdgeInsets.zero,
+                                                  constraints:
+                                                      const BoxConstraints(
+                                                          minWidth: 26,
+                                                          minHeight: 26),
                                                   tooltip:
-                                                      'Next Frame (Right Arrow | Shift: +10f)',
+                                                      'Next Frame (Right Arrow)',
                                                   icon: const Icon(
                                                       Icons.skip_next_rounded,
-                                                      size: 18,
+                                                      size: 17,
                                                       color: Colors.white70),
                                                   onPressed: () =>
                                                       _stepFrames(1),
@@ -3142,7 +3406,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                                 Text(
                                                   '${_formatDuration(_currentPos)} / ${_formatDuration(_totalDur)}',
                                                   style: const TextStyle(
-                                                      fontSize: 11,
+                                                      fontSize: 10.5,
                                                       fontFamily: 'Consolas',
                                                       color: Colors.white70),
                                                 ),
@@ -3151,11 +3415,11 @@ class _HomeScreenState extends State<HomeScreen> {
                                                     data: SliderTheme.of(
                                                             context)
                                                         .copyWith(
-                                                      trackHeight: 3.5,
+                                                      trackHeight: 3,
                                                       thumbShape:
                                                           const RoundSliderThumbShape(
                                                               enabledThumbRadius:
-                                                                  5.5),
+                                                                  5),
                                                     ),
                                                     child: Slider(
                                                       value: _currentSec.clamp(
@@ -3186,6 +3450,11 @@ class _HomeScreenState extends State<HomeScreen> {
                                                 IconButton(
                                                   visualDensity:
                                                       VisualDensity.compact,
+                                                  padding: EdgeInsets.zero,
+                                                  constraints:
+                                                      const BoxConstraints(
+                                                          minWidth: 24,
+                                                          minHeight: 26),
                                                   tooltip: 'Mute / Unmute (M)',
                                                   icon: Icon(
                                                     _volume == 0
@@ -3193,22 +3462,22 @@ class _HomeScreenState extends State<HomeScreen> {
                                                             .volume_off_rounded
                                                         : Icons
                                                             .volume_up_rounded,
-                                                    size: 16,
+                                                    size: 15,
                                                     color: Colors.white54,
                                                   ),
                                                   onPressed: _toggleMute,
                                                 ),
                                                 SizedBox(
-                                                  width: 68,
+                                                  width: 62,
                                                   child: SliderTheme(
                                                     data: SliderTheme.of(
                                                             context)
                                                         .copyWith(
-                                                      trackHeight: 3,
+                                                      trackHeight: 2.5,
                                                       thumbShape:
                                                           const RoundSliderThumbShape(
                                                               enabledThumbRadius:
-                                                                  4.5),
+                                                                  4),
                                                     ),
                                                     child: Slider(
                                                       value: _volume,
@@ -3229,6 +3498,11 @@ class _HomeScreenState extends State<HomeScreen> {
                                                 IconButton(
                                                   visualDensity:
                                                       VisualDensity.compact,
+                                                  padding: EdgeInsets.zero,
+                                                  constraints:
+                                                      const BoxConstraints(
+                                                          minWidth: 26,
+                                                          minHeight: 26),
                                                   tooltip: _isFullScreen
                                                       ? 'Exit Full Screen (Esc / F)'
                                                       : 'Full Screen Preview (F)',
@@ -3238,7 +3512,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                                             .fullscreen_exit_rounded
                                                         : Icons
                                                             .fullscreen_rounded,
-                                                    size: 21,
+                                                    size: 19,
                                                     color:
                                                         const Color(0xFF06B6D4),
                                                   ),
@@ -3254,23 +3528,23 @@ class _HomeScreenState extends State<HomeScreen> {
                               ),
                             ),
 
-                            // Right Tools & Inspector Panel
+                            // Right Tools & Inspector Panel (Decent & Compact)
                             if (!_isFullScreen)
                               Expanded(
                                 flex: 4,
                                 child: Container(
                                   margin:
-                                      const EdgeInsets.fromLTRB(4, 10, 12, 4),
+                                      const EdgeInsets.fromLTRB(4, 8, 10, 2),
                                   decoration: BoxDecoration(
                                     color: const Color(0xFF151E32),
-                                    borderRadius: BorderRadius.circular(14),
+                                    borderRadius: BorderRadius.circular(12),
                                     border: Border.all(
                                         color: Colors.white.withAlpha(18)),
                                   ),
                                   child: Column(
                                     children: [
                                       Padding(
-                                        padding: const EdgeInsets.all(6),
+                                        padding: const EdgeInsets.all(4),
                                         child: Row(
                                           children: [
                                             _buildTabButton(0,
@@ -3315,10 +3589,22 @@ class _HomeScreenState extends State<HomeScreen> {
                                           height: 1,
                                           color: Colors.white.withAlpha(18)),
                                       Expanded(
-                                        child: SingleChildScrollView(
-                                          padding: const EdgeInsets.all(12),
-                                          child:
-                                              _buildSelectedTabContent(hasVideos),
+                                        child: Theme(
+                                          data: Theme.of(context).copyWith(
+                                            inputDecorationTheme:
+                                                const InputDecorationTheme(
+                                              isDense: true,
+                                              contentPadding:
+                                                  EdgeInsets.symmetric(
+                                                      horizontal: 10,
+                                                      vertical: 8),
+                                            ),
+                                          ),
+                                          child: SingleChildScrollView(
+                                            padding: const EdgeInsets.all(8),
+                                            child: _buildSelectedTabContent(
+                                                hasVideos),
+                                          ),
                                         ),
                                       ),
                                     ],
@@ -3329,7 +3615,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ),
 
-                      // DRAGGABLE RESIZE HANDLE (Drag Up/Down like Premiere Pro & CapCut)
+                      // TIGHT DRAGGABLE RESIZE HANDLE
                       if (!_isFullScreen)
                         MouseRegion(
                           cursor: SystemMouseCursors.resizeUpDown,
@@ -3349,18 +3635,18 @@ class _HomeScreenState extends State<HomeScreen> {
                               alignment: Alignment.center,
                               color: Colors.transparent,
                               child: Container(
-                                width: 48,
-                                height: 3.5,
+                                width: 42,
+                                height: 2.5,
                                 decoration: BoxDecoration(
-                                  color: Colors.white.withAlpha(55),
-                                  borderRadius: BorderRadius.circular(4),
+                                  color: Colors.white.withAlpha(50),
+                                  borderRadius: BorderRadius.circular(3),
                                 ),
                               ),
                             ),
                           ),
                         ),
 
-                      // BOTTOM ROW: 100% FULL-WIDTH TIMELINE
+                      // BOTTOM 100% FULL-WIDTH TIMELINE
                       if (!_isFullScreen)
                         Expanded(
                           flex: timelineFlex,
@@ -3471,8 +3757,6 @@ class _HomeScreenState extends State<HomeScreen> {
                   );
                 },
               ),
-
-              // Compact Bottom-Right Corner Progress & Cancel Widget
               _buildCornerProgressWidget(),
             ],
           ),
@@ -3486,27 +3770,27 @@ class _HomeScreenState extends State<HomeScreen> {
     return Expanded(
       child: InkWell(
         onTap: () => setState(() => _selectedTab = index),
-        borderRadius: BorderRadius.circular(9),
+        borderRadius: BorderRadius.circular(7),
         child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 7),
+          padding: const EdgeInsets.symmetric(vertical: 5.5),
           decoration: BoxDecoration(
             gradient: isSelected
                 ? const LinearGradient(
                     colors: [Color(0xFF06B6D4), Color(0xFFA855F7)])
                 : null,
             color: isSelected ? null : const Color(0xFF0F172A),
-            borderRadius: BorderRadius.circular(9),
+            borderRadius: BorderRadius.circular(7),
           ),
           child: Column(
             children: [
               Icon(icon,
-                  size: 13.5, color: isSelected ? Colors.white : Colors.white54),
-              const SizedBox(height: 2),
+                  size: 12.5, color: isSelected ? Colors.white : Colors.white54),
+              const SizedBox(height: 1.5),
               Text(label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                      fontSize: 8.5,
+                      fontSize: 8,
                       fontWeight:
                           isSelected ? FontWeight.bold : FontWeight.normal,
                       color: isSelected ? Colors.white : Colors.white60)),
@@ -3517,23 +3801,24 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  // Decent, compact tool card (reduces giant heavy boxes!)
   Widget _buildToolCard(String title, Widget child,
       {Color accent = const Color(0xFF22D3EE)}) {
     return Container(
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.all(12),
+      margin: const EdgeInsets.only(bottom: 7),
+      padding: const EdgeInsets.all(8),
       decoration: BoxDecoration(
         color: const Color(0xFF0F172A),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.white.withAlpha(15)),
+        borderRadius: BorderRadius.circular(9),
+        border: Border.all(color: Colors.white.withAlpha(14)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text(title,
               style: TextStyle(
-                  fontSize: 12.5, fontWeight: FontWeight.bold, color: accent)),
-          const SizedBox(height: 10),
+                  fontSize: 11, fontWeight: FontWeight.bold, color: accent)),
+          const SizedBox(height: 6),
           child,
         ],
       ),
@@ -3562,7 +3847,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     }),
           ),
         ),
-        const SizedBox(width: 8),
+        const SizedBox(width: 6),
         OutlinedButton.icon(
           onPressed: _isProcessing
               ? null
@@ -3573,13 +3858,16 @@ class _HomeScreenState extends State<HomeScreen> {
                       sel.fontPath = path;
                     }
                   }),
-          icon: const Icon(Icons.font_download_rounded, size: 15),
-          label: Text(_customFontPath == null
-              ? 'Nastaleeq / TTF'
-              : p.basenameWithoutExtension(_customFontPath!)),
+          icon: const Icon(Icons.font_download_rounded, size: 13),
+          label: Text(
+            _customFontPath == null
+                ? 'TTF'
+                : p.basenameWithoutExtension(_customFontPath!),
+            style: const TextStyle(fontSize: 10.5),
+          ),
           style: OutlinedButton.styleFrom(
-              padding:
-                  const EdgeInsets.symmetric(vertical: 15, horizontal: 10)),
+              padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 8),
+              minimumSize: Size.zero),
         ),
       ],
     );
@@ -3656,12 +3944,15 @@ class _HomeScreenState extends State<HomeScreen> {
           isProcessing: _isAnyBusy,
           activeVideoPath: _activePreviewClip?.path,
           activeFontPath: _activeFontPath,
-          onStatusUpdate: (busy, status, prog) => setState(() {
-            _isProcessing = busy;
-            _statusMessage = status;
-            _progress = prog;
-            _showStatusCard = true;
-          }),
+          onStatusUpdate: (busy, status, prog) {
+            setState(() {
+              _isProcessing = busy;
+              _statusMessage = status;
+              _progress = prog;
+              _showStatusCard = true;
+            });
+            _syncSpinner();
+          },
           onVideoReady: (path) async =>
               await _addMediaToTimeline(path, autoPlay: true),
           onOutputReady: (path) => setState(() {
@@ -3683,39 +3974,63 @@ class _HomeScreenState extends State<HomeScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _buildToolCard(
-          'C1 Captions Layer — Animations, Stroke & Models',
+          'C1 Captions — Fast Model, Words & Karaoke',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              DropdownButtonFormField<String>(
-                value: _whisperLang,
-                decoration: const InputDecoration(labelText: 'Spoken Language'),
-                items: AiToolsService.supportedLanguages.entries
-                    .map((e) =>
-                        DropdownMenuItem(value: e.key, child: Text(e.value)))
-                    .toList(),
-                onChanged: _isAnyBusy
-                    ? null
-                    : (v) {
-                        setState(() {
-                          _whisperLang = v ?? 'auto';
-                          final isRtl =
-                              _whisperLang == 'ur' || _whisperLang == 'ar';
-                          _captionStyle.isRtl = isRtl;
-                          if (isRtl || _whisperLang == 'hi') {
-                            _captionStyle.fontPresetName =
-                                'Tahoma (Urdu/Arabic)';
-                          }
-                        });
-                      },
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: _whisperLang,
+                      decoration: const InputDecoration(labelText: 'Language'),
+                      items: AiToolsService.supportedLanguages.entries
+                          .map((e) => DropdownMenuItem(
+                              value: e.key, child: Text(e.value)))
+                          .toList(),
+                      onChanged: _isAnyBusy
+                          ? null
+                          : (v) {
+                              setState(() {
+                                _whisperLang = v ?? 'auto';
+                                final isRtl =
+                                    _whisperLang == 'ur' || _whisperLang == 'ar';
+                                _captionStyle.isRtl = isRtl;
+                                if (isRtl || _whisperLang == 'hi') {
+                                  _captionStyle.fontPresetName =
+                                      'Tahoma (Urdu/Arabic)';
+                                }
+                              });
+                            },
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  SizedBox(
+                    width: 105,
+                    child: DropdownButtonFormField<int>(
+                      value: _maxWordsPerCaption,
+                      decoration: const InputDecoration(labelText: 'Words/Line'),
+                      items: const [
+                        DropdownMenuItem(value: 2, child: Text('2 Words')),
+                        DropdownMenuItem(value: 3, child: Text('3 Words')),
+                        DropdownMenuItem(value: 4, child: Text('4 Words')),
+                        DropdownMenuItem(value: 5, child: Text('5 Words')),
+                        DropdownMenuItem(value: 6, child: Text('6 Words')),
+                      ],
+                      onChanged: _isAnyBusy
+                          ? null
+                          : (v) =>
+                              setState(() => _maxWordsPerCaption = v ?? 4),
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 6),
               DropdownButtonFormField<String>(
                 value: AiToolsService.whisperModels.containsKey(_whisperModel)
                     ? _whisperModel
-                    : 'small',
-                decoration: const InputDecoration(
-                    labelText: 'Whisper Model (Base → Large-v3)'),
+                    : 'medium-q5_0',
+                decoration: const InputDecoration(labelText: 'Whisper Model'),
                 items: AiToolsService.whisperModels.entries
                     .map((e) => DropdownMenuItem(
                           value: e.key,
@@ -3724,26 +4039,31 @@ class _HomeScreenState extends State<HomeScreen> {
                     .toList(),
                 onChanged: _isAnyBusy
                     ? null
-                    : (v) => setState(() => _whisperModel = v ?? 'small'),
+                    : (v) => setState(() => _whisperModel = v ?? 'medium-q5_0'),
               ),
               if (!modelReady && !_isCaptioning) ...[
-                const SizedBox(height: 6),
+                const SizedBox(height: 5),
                 OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                    minimumSize: Size.zero,
+                  ),
                   onPressed:
                       _isAnyBusy ? null : _handleDownloadWhisperModelOnly,
                   icon: const Icon(Icons.cloud_download_rounded,
-                      size: 15, color: Colors.amberAccent),
-                  label: Text(
-                      'Download $_whisperModel Once (Offline Cache)'),
+                      size: 13, color: Colors.amberAccent),
+                  label: Text('Download $_whisperModel',
+                      style: const TextStyle(fontSize: 10.5)),
                 ),
               ],
-              const SizedBox(height: 8),
+              const SizedBox(height: 6),
               if (_isCaptioning)
                 ElevatedButton.icon(
                   onPressed: _handleCancelActiveAiTask,
-                  icon: const Icon(Icons.stop_circle_rounded, size: 17),
-                  label: Text(
-                      'Cancel Captioning (${(_progress * 100).round()}%)'),
+                  icon: const Icon(Icons.stop_circle_rounded, size: 15),
+                  label: Text('Cancel (${(_progress * 100).round()}%)',
+                      style: const TextStyle(fontSize: 11)),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: Colors.redAccent,
                     foregroundColor: Colors.white,
@@ -3754,32 +4074,42 @@ class _HomeScreenState extends State<HomeScreen> {
                   children: [
                     Expanded(
                       child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 7),
+                          minimumSize: Size.zero,
+                        ),
                         onPressed: (_isAnyBusy || !hasVideos)
                             ? null
                             : _handleGenerateCaptionsToTrack,
                         icon:
-                            const Icon(Icons.closed_caption_rounded, size: 16),
-                        label: Text(modelReady
-                            ? 'Generate to C1 Layer'
-                            : 'Download & Add to C1'),
+                            const Icon(Icons.closed_caption_rounded, size: 14),
+                        label: Text(
+                            modelReady ? 'Generate C1' : 'Download & C1',
+                            style: const TextStyle(fontSize: 11)),
                       ),
                     ),
-                    const SizedBox(width: 6),
+                    const SizedBox(width: 5),
                     OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 7),
+                        minimumSize: Size.zero,
+                      ),
                       onPressed: _isAnyBusy ? null : _importSrtToTimeline,
-                      icon: const Icon(Icons.upload_file_rounded, size: 15),
-                      label: const Text('Import .SRT'),
+                      icon: const Icon(Icons.upload_file_rounded, size: 13),
+                      label: const Text('.SRT',
+                          style: TextStyle(fontSize: 10.5)),
                     ),
                   ],
                 ),
-              const Divider(height: 20, color: Colors.white12),
+              const SizedBox(height: 8),
               DropdownButtonFormField<String>(
                 value: CaptionTrackStyle.animationTemplates
                         .containsKey(_captionStyle.animationTemplate)
                     ? _captionStyle.animationTemplate
-                    : 'pop_up',
-                decoration: const InputDecoration(
-                    labelText: 'Caption Animation Template'),
+                    : 'karaoke',
+                decoration: const InputDecoration(labelText: 'Animation Style'),
                 items: CaptionTrackStyle.animationTemplates.entries
                     .map((e) =>
                         DropdownMenuItem(value: e.key, child: Text(e.value)))
@@ -3787,9 +4117,20 @@ class _HomeScreenState extends State<HomeScreen> {
                 onChanged: _isAnyBusy
                     ? null
                     : (v) => setState(
-                        () => _captionStyle.animationTemplate = v ?? 'pop_up'),
+                        () => _captionStyle.animationTemplate = v ?? 'karaoke'),
               ),
-              const SizedBox(height: 8),
+              if (_captionStyle.animationTemplate == 'karaoke') ...[
+                const SizedBox(height: 6),
+                StudioColorSwatchButton(
+                  label: 'Karaoke Highlight Color',
+                  color: ColorUtils.parseColor(_karaokeHighlightColor,
+                      fallback: const Color(0xFF06B6D4)),
+                  enabled: !_isAnyBusy,
+                  onColorPicked: (c) => setState(
+                      () => _karaokeHighlightColor = ColorUtils.toHex(c)),
+                ),
+              ],
+              const SizedBox(height: 6),
               Row(
                 children: [
                   Expanded(
@@ -3798,8 +4139,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               .containsKey(_captionStyle.fontPresetName)
                           ? _captionStyle.fontPresetName
                           : 'Tahoma (Urdu/Arabic)',
-                      decoration:
-                          const InputDecoration(labelText: 'Caption Font'),
+                      decoration: const InputDecoration(labelText: 'Font'),
                       items: FFmpegService.windowsFonts.keys
                           .map((name) =>
                               DropdownMenuItem(value: name, child: Text(name)))
@@ -3813,11 +4153,12 @@ class _HomeScreenState extends State<HomeScreen> {
                               }),
                     ),
                   ),
-                  const SizedBox(width: 6),
-                  OutlinedButton.icon(
+                  const SizedBox(width: 5),
+                  OutlinedButton(
                     style: OutlinedButton.styleFrom(
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 10, vertical: 14),
+                          horizontal: 8, vertical: 9),
+                      minimumSize: Size.zero,
                     ),
                     onPressed: _isAnyBusy
                         ? null
@@ -3826,30 +4167,29 @@ class _HomeScreenState extends State<HomeScreen> {
                               ['ttf', 'otf'],
                               (path) => _captionStyle.customFontPath = path,
                             ),
-                    icon: const Icon(Icons.font_download_rounded, size: 15),
-                    label: Text(
+                    child: Text(
                       _captionStyle.customFontPath == null
-                          ? 'Nastaleeq / TTF'
+                          ? 'TTF'
                           : p.basenameWithoutExtension(
                               _captionStyle.customFontPath!),
-                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 10.5),
                     ),
                   ),
                 ],
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 6),
               Row(
                 children: [
                   Expanded(
                     child: StudioColorSwatchButton(
-                      label: 'Caption Color',
+                      label: 'Text Color',
                       color: ColorUtils.parseColor(_captionStyle.textColorHex),
                       enabled: !_isAnyBusy,
                       onColorPicked: (c) => setState(() =>
                           _captionStyle.textColorHex = ColorUtils.toHex(c)),
                     ),
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 6),
                   Expanded(
                     child: StudioColorSwatchButton(
                       label: 'Box Color',
@@ -3862,70 +4202,49 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ],
               ),
-              const SizedBox(height: 8),
-              SwitchListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Caption Stroke / Outline',
-                    style: TextStyle(fontSize: 12)),
-                value: _captionStyle.hasStroke,
-                activeColor: const Color(0xFF06B6D4),
-                onChanged: _isAnyBusy
-                    ? null
-                    : (v) => setState(() => _captionStyle.hasStroke = v),
+              Row(
+                children: [
+                  Expanded(
+                    child: SwitchListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Stroke',
+                          style: TextStyle(fontSize: 11)),
+                      value: _captionStyle.hasStroke,
+                      activeColor: const Color(0xFF06B6D4),
+                      onChanged: _isAnyBusy
+                          ? null
+                          : (v) =>
+                              setState(() => _captionStyle.hasStroke = v),
+                    ),
+                  ),
+                  Expanded(
+                    child: SwitchListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Urdu RTL',
+                          style: TextStyle(fontSize: 11)),
+                      value: _captionStyle.isRtl,
+                      activeColor: const Color(0xFFFACC15),
+                      onChanged: _isAnyBusy
+                          ? null
+                          : (v) => setState(() => _captionStyle.isRtl = v),
+                    ),
+                  ),
+                ],
               ),
-              if (_captionStyle.hasStroke) ...[
-                Row(
-                  children: [
-                    Expanded(
-                      child: StudioColorSwatchButton(
-                        label: 'Stroke Color',
-                        color: ColorUtils.parseColor(
-                            _captionStyle.strokeColorHex,
-                            fallback: Colors.black),
-                        enabled: !_isAnyBusy,
-                        onColorPicked: (c) => setState(() =>
-                            _captionStyle.strokeColorHex = ColorUtils.toHex(c)),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                              'Stroke: ${_captionStyle.strokeWidth.toStringAsFixed(1)} px',
-                              style: const TextStyle(fontSize: 11)),
-                          Slider(
-                            value: _captionStyle.strokeWidth,
-                            min: 0.5,
-                            max: 8.0,
-                            divisions: 15,
-                            activeColor: const Color(0xFF06B6D4),
-                            onChanged: _isAnyBusy
-                                ? null
-                                : (v) => setState(
-                                    () => _captionStyle.strokeWidth = v),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ],
               Row(
                 children: [
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('Size: ${_captionStyle.fontSize.round()} px',
-                            style: const TextStyle(fontSize: 11)),
+                        Text('Size: ${_captionStyle.fontSize.round()}px',
+                            style: const TextStyle(fontSize: 10)),
                         Slider(
                           value: _captionStyle.fontSize,
                           min: 16,
                           max: 48,
-                          divisions: 32,
                           activeColor: const Color(0xFF06B6D4),
                           onChanged: _isAnyBusy
                               ? null
@@ -3935,107 +4254,35 @@ class _HomeScreenState extends State<HomeScreen> {
                       ],
                     ),
                   ),
-                  const SizedBox(width: 8),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                            'Box Opacity: ${(_captionStyle.bgOpacity * 100).round()}%',
-                            style: const TextStyle(fontSize: 11)),
+                        Text('Y-Pos: ${(_captionStyle.yPosition * 100).round()}%',
+                            style: const TextStyle(fontSize: 10)),
                         Slider(
-                          value: _captionStyle.bgOpacity,
-                          min: 0.0,
-                          max: 1.0,
-                          divisions: 20,
-                          activeColor: const Color(0xFFA855F7),
+                          value: _captionStyle.yPosition,
+                          min: 0.10,
+                          max: 0.92,
+                          activeColor: const Color(0xFFFACC15),
                           onChanged: _isAnyBusy
                               ? null
                               : (v) =>
-                                  setState(() => _captionStyle.bgOpacity = v),
+                                  setState(() => _captionStyle.yPosition = v),
                         ),
                       ],
                     ),
                   ),
                 ],
               ),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text('Caption Vertical Position:',
-                      style: TextStyle(fontSize: 11.5)),
-                  Text('${(_captionStyle.yPosition * 100).round()}%',
-                      style: const TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.bold,
-                          color: Color(0xFFFACC15))),
-                ],
-              ),
-              Slider(
-                value: _captionStyle.yPosition,
-                min: 0.10,
-                max: 0.92,
-                activeColor: const Color(0xFFFACC15),
-                onChanged: _isAnyBusy
-                    ? null
-                    : (v) => setState(() => _captionStyle.yPosition = v),
-              ),
-              SwitchListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Right-to-Left (Urdu / Arabic RTL)',
-                    style: TextStyle(fontSize: 11.5)),
-                value: _captionStyle.isRtl,
-                activeColor: const Color(0xFFFACC15),
-                onChanged: _isAnyBusy
-                    ? null
-                    : (v) => setState(() => _captionStyle.isRtl = v),
-              ),
               if (_captions.isNotEmpty) ...[
-                const Divider(height: 18, color: Colors.white12),
-                Row(
-                  children: [
-                    const Icon(Icons.edit_note_rounded,
-                        size: 16, color: Color(0xFFFACC15)),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        'C1 Captions Editor (${_captions.length} blocks)',
-                        style: const TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.bold,
-                            color: Color(0xFFFACC15)),
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: 'Add Caption at Playhead',
-                      icon: const Icon(Icons.add_box_outlined,
-                          size: 16, color: Color(0xFF06B6D4)),
-                      onPressed: _isAnyBusy ? null : _addCaptionAtPlayhead,
-                    ),
-                    IconButton(
-                      tooltip: 'Clear C1 Track',
-                      icon: const Icon(Icons.delete_outline_rounded,
-                          size: 16, color: Colors.redAccent),
-                      onPressed: _isAnyBusy
-                          ? null
-                          : () {
-                              _pushHistory();
-                              setState(() {
-                                _captions.clear();
-                                _selectedCaptionId = null;
-                              });
-                            },
-                    ),
-                  ],
-                ),
                 Container(
-                  height: 215,
-                  padding: const EdgeInsets.all(6),
+                  height: 155,
+                  padding: const EdgeInsets.all(5),
                   decoration: BoxDecoration(
                     color: const Color(0xFF0B1120),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: Colors.white.withAlpha(20)),
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(color: Colors.white.withAlpha(16)),
                   ),
                   child: ListView.builder(
                     itemCount: _captions.length,
@@ -4048,44 +4295,30 @@ class _HomeScreenState extends State<HomeScreen> {
                           _seekToSeconds(cap.startSec + 0.05);
                         },
                         child: Container(
-                          margin: const EdgeInsets.only(bottom: 7),
-                          padding: const EdgeInsets.all(8),
+                          margin: const EdgeInsets.only(bottom: 5),
+                          padding: const EdgeInsets.all(6),
                           decoration: BoxDecoration(
                             color: isSel
-                                ? const Color(0xFFFACC15).withAlpha(26)
+                                ? const Color(0xFFFACC15).withAlpha(24)
                                 : const Color(0xFF151E32),
-                            borderRadius: BorderRadius.circular(8),
+                            borderRadius: BorderRadius.circular(6),
                             border: Border.all(
                               color: isSel
                                   ? const Color(0xFFFACC15)
-                                  : Colors.white.withAlpha(14),
+                                  : Colors.white.withAlpha(12),
                             ),
                           ),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              Row(
-                                children: [
-                                  Text(
-                                    '#${idx + 1}  ${cap.timecode}',
-                                    style: const TextStyle(
-                                        fontSize: 10,
-                                        fontFamily: 'Consolas',
-                                        color: Colors.white60),
-                                  ),
-                                  const Spacer(),
-                                  InkWell(
-                                    onTap: _isAnyBusy
-                                        ? null
-                                        : () => _deleteCaption(cap),
-                                    child: const Icon(
-                                        Icons.delete_outline_rounded,
-                                        size: 14,
-                                        color: Colors.redAccent),
-                                  ),
-                                ],
+                              Text(
+                                '#${idx + 1}  ${cap.timecode}',
+                                style: const TextStyle(
+                                    fontSize: 9,
+                                    fontFamily: 'Consolas',
+                                    color: Colors.white54),
                               ),
-                              const SizedBox(height: 4),
+                              const SizedBox(height: 3),
                               TextFormField(
                                 key: ValueKey('list_cap_${cap.id}'),
                                 initialValue: cap.text,
@@ -4093,12 +4326,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 textDirection: _captionStyle.isRtl
                                     ? TextDirection.rtl
                                     : TextDirection.ltr,
-                                style: const TextStyle(fontSize: 13),
-                                decoration: const InputDecoration(
-                                  isDense: true,
-                                  contentPadding: EdgeInsets.symmetric(
-                                      horizontal: 8, vertical: 6),
-                                ),
+                                style: const TextStyle(fontSize: 12),
                                 onChanged: (val) =>
                                     setState(() => cap.text = val),
                               ),
@@ -4109,28 +4337,38 @@ class _HomeScreenState extends State<HomeScreen> {
                     },
                   ),
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 6),
                 Row(
                   children: [
                     OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 5),
+                        minimumSize: Size.zero,
+                      ),
                       onPressed: _isAnyBusy ? null : _handleSaveC1ToSrt,
-                      icon: const Icon(Icons.save_rounded, size: 14),
-                      label: const Text('Save .SRT'),
+                      icon: const Icon(Icons.save_rounded, size: 13),
+                      label: const Text('Save .SRT',
+                          style: TextStyle(fontSize: 10.5)),
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 6),
                     Expanded(
                       child: OutlinedButton.icon(
-                        onPressed: (_isAnyBusy || !hasVideos)
-                            ? null
-                            : _handleDirectBurnC1Captions,
                         style: OutlinedButton.styleFrom(
                           foregroundColor: Colors.amberAccent,
                           side: BorderSide(
                               color: Colors.amberAccent.withAlpha(110)),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 5),
+                          minimumSize: Size.zero,
                         ),
+                        onPressed: (_isAnyBusy || !hasVideos)
+                            ? null
+                            : _handleDirectBurnC1Captions,
                         icon: const Icon(Icons.local_fire_department_rounded,
-                            size: 15),
-                        label: const Text('Direct Burn Now'),
+                            size: 13),
+                        label: const Text('Burn C1 Now',
+                            style: TextStyle(fontSize: 10.5)),
                       ),
                     ),
                   ],
@@ -4142,59 +4380,58 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         _buildToolCard(
           isEditingTextLayer
-              ? 'Edit Selected Text Layer (${selLayer.name})'
-              : 'Add Text & Typography',
+              ? 'Edit Text (${selLayer.name})'
+              : 'Add Text Layer',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Row(
                 children: [
                   Expanded(
-                    child: OutlinedButton.icon(
+                    child: OutlinedButton(
                       style: OutlinedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 8)),
+                          padding: const EdgeInsets.symmetric(vertical: 5),
+                          minimumSize: Size.zero),
                       onPressed: _isProcessing
                           ? null
                           : () => _addPresetTextLayer('title'),
-                      icon: const Icon(Icons.title_rounded, size: 14),
-                      label:
-                          const Text('+ Title', style: TextStyle(fontSize: 11)),
+                      child: const Text('+ Title',
+                          style: TextStyle(fontSize: 10.5)),
                     ),
                   ),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 4),
                   Expanded(
-                    child: OutlinedButton.icon(
+                    child: OutlinedButton(
                       style: OutlinedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 8)),
+                          padding: const EdgeInsets.symmetric(vertical: 5),
+                          minimumSize: Size.zero),
                       onPressed: _isProcessing
                           ? null
                           : () => _addPresetTextLayer('subtitle'),
-                      icon: const Icon(Icons.subtitles_rounded, size: 14),
-                      label: const Text('+ Subtitle',
-                          style: TextStyle(fontSize: 11)),
+                      child: const Text('+ Sub',
+                          style: TextStyle(fontSize: 10.5)),
                     ),
                   ),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 4),
                   Expanded(
-                    child: OutlinedButton.icon(
+                    child: OutlinedButton(
                       style: OutlinedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 8)),
+                          padding: const EdgeInsets.symmetric(vertical: 5),
+                          minimumSize: Size.zero),
                       onPressed: _isProcessing
                           ? null
                           : () => _addPresetTextLayer('body'),
-                      icon: const Icon(Icons.notes_rounded, size: 14),
-                      label:
-                          const Text('+ Body', style: TextStyle(fontSize: 11)),
+                      child: const Text('+ Body',
+                          style: TextStyle(fontSize: 10.5)),
                     ),
                   ),
                 ],
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 6),
               TextField(
                 controller: _textController,
                 maxLines: 2,
-                decoration:
-                    const InputDecoration(labelText: 'Text Content (Live)'),
+                decoration: const InputDecoration(labelText: 'Text Content'),
                 onChanged: (v) {
                   setState(() {
                     if (isEditingTextLayer) {
@@ -4205,149 +4442,14 @@ class _HomeScreenState extends State<HomeScreen> {
                   });
                 },
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 6),
               _buildFontSelector(),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  Expanded(
-                    child: DropdownButtonFormField<String>(
-                      value: _textCase,
-                      decoration:
-                          const InputDecoration(labelText: 'Text Casing (aA)'),
-                      items: const [
-                        DropdownMenuItem(
-                            value: 'normal', child: Text('Normal Case')),
-                        DropdownMenuItem(
-                            value: 'upper', child: Text('UPPERCASE (AA)')),
-                        DropdownMenuItem(
-                            value: 'lower', child: Text('lowercase (aa)')),
-                        DropdownMenuItem(
-                            value: 'title', child: Text('Title Case (Aa)')),
-                      ],
-                      onChanged: _isProcessing
-                          ? null
-                          : (v) => setState(() {
-                                _textCase = v ?? 'normal';
-                                if (isEditingTextLayer) {
-                                  selLayer.textCase = _textCase;
-                                }
-                              }),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  FilterChip(
-                    label: const Text('Bold',
-                        style: TextStyle(fontWeight: FontWeight.bold)),
-                    selected: _textIsBold,
-                    selectedColor: const Color(0xFF06B6D4),
-                    onSelected: _isProcessing
-                        ? null
-                        : (v) => setState(() {
-                              _textIsBold = v;
-                              if (isEditingTextLayer) selLayer.isBold = v;
-                            }),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  const Text('Alignment:', style: TextStyle(fontSize: 12)),
-                  const Spacer(),
-                  for (final item in const [
-                    ('Left', 'left', Icons.format_align_left_rounded),
-                    ('Center', 'center', Icons.format_align_center_rounded),
-                    ('Right', 'right', Icons.format_align_right_rounded),
-                  ])
-                    Padding(
-                      padding: const EdgeInsets.only(left: 6),
-                      child: ChoiceChip(
-                        avatar: Icon(item.$3, size: 14),
-                        label: Text(item.$1,
-                            style: const TextStyle(fontSize: 11)),
-                        selected: _textAlign == item.$2,
-                        selectedColor: const Color(0xFFA855F7),
-                        onSelected: _isProcessing
-                            ? null
-                            : (_) => setState(() {
-                                  _textAlign = item.$2;
-                                  if (isEditingTextLayer) {
-                                    selLayer.align = item.$2;
-                                    if (item.$2 == 'left') selLayer.xPos = 0.15;
-                                    if (item.$2 == 'center') {
-                                      selLayer.xPos = 0.50;
-                                    }
-                                    if (item.$2 == 'right') {
-                                      selLayer.xPos = 0.85;
-                                    }
-                                  }
-                                }),
-                      ),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                            'Letter Spacing: ${_letterSpacing.toStringAsFixed(1)}',
-                            style: const TextStyle(fontSize: 11)),
-                        Slider(
-                          value: _letterSpacing,
-                          min: 0.0,
-                          max: 10.0,
-                          divisions: 20,
-                          activeColor: const Color(0xFF06B6D4),
-                          onChanged: _isProcessing
-                              ? null
-                              : (v) => setState(() {
-                                    _letterSpacing = v;
-                                    if (isEditingTextLayer) {
-                                      selLayer.letterSpacing = v;
-                                    }
-                                  }),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                            'Line Spacing: ${_lineSpacing.toStringAsFixed(1)}x',
-                            style: const TextStyle(fontSize: 11)),
-                        Slider(
-                          value: _lineSpacing,
-                          min: 0.8,
-                          max: 2.5,
-                          divisions: 17,
-                          activeColor: const Color(0xFFA855F7),
-                          onChanged: _isProcessing
-                              ? null
-                              : (v) => setState(() {
-                                    _lineSpacing = v;
-                                    if (isEditingTextLayer) {
-                                      selLayer.lineSpacing = v;
-                                    }
-                                  }),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
+              const SizedBox(height: 6),
               Row(
                 children: [
                   Expanded(
                     child: StudioColorSwatchButton(
-                      label: 'Text Color',
+                      label: 'Color',
                       color: ColorUtils.parseColor(_textColor),
                       enabled: !_isProcessing,
                       onColorPicked: (c) => setState(() {
@@ -4356,13 +4458,13 @@ class _HomeScreenState extends State<HomeScreen> {
                       }),
                     ),
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 6),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('Size: ${_textSize.round()} px',
-                            style: const TextStyle(fontSize: 11)),
+                        Text('Size: ${_textSize.round()}px',
+                            style: const TextStyle(fontSize: 10)),
                         Slider(
                           value: _textSize,
                           min: 18,
@@ -4382,99 +4484,6 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ],
               ),
-              SwitchListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Enable Text Stroke / Outline',
-                    style: TextStyle(fontSize: 12)),
-                value: _textHasStroke,
-                activeColor: const Color(0xFF06B6D4),
-                onChanged: _isProcessing
-                    ? null
-                    : (v) => setState(() {
-                          _textHasStroke = v;
-                          if (selStyle != null) selStyle.hasStroke = v;
-                        }),
-              ),
-              if (_textHasStroke) ...[
-                Row(
-                  children: [
-                    Expanded(
-                      child: StudioColorSwatchButton(
-                        label: 'Stroke Color',
-                        color: ColorUtils.parseColor(_textStrokeColor,
-                            fallback: Colors.black),
-                        enabled: !_isProcessing,
-                        onColorPicked: (c) => setState(() {
-                          _textStrokeColor = ColorUtils.toHex(c);
-                          if (selStyle != null) {
-                            selStyle.strokeColor = _textStrokeColor;
-                          }
-                        }),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                              'Stroke: ${_textStrokeWidth.toStringAsFixed(1)} px',
-                              style: const TextStyle(fontSize: 11)),
-                          Slider(
-                            value: _textStrokeWidth,
-                            min: 1.0,
-                            max: 10.0,
-                            divisions: 18,
-                            activeColor: const Color(0xFFA855F7),
-                            onChanged: _isProcessing
-                                ? null
-                                : (v) => setState(() {
-                                      _textStrokeWidth = v;
-                                      if (selStyle != null) {
-                                        selStyle.strokeWidth = v;
-                                      }
-                                    }),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text('Text Box Background Opacity:',
-                      style: TextStyle(fontSize: 11.5)),
-                  Text('${(_textBgOpacity * 100).round()}%',
-                      style: const TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.bold,
-                          color: Color(0xFF06B6D4))),
-                ],
-              ),
-              Slider(
-                value: _textBgOpacity,
-                min: 0.0,
-                max: 1.0,
-                divisions: 20,
-                activeColor: const Color(0xFF06B6D4),
-                onChanged: _isProcessing
-                    ? null
-                    : (v) => setState(() {
-                          _textBgOpacity = v;
-                          if (isEditingTextLayer) selLayer.bgOpacity = v;
-                        }),
-              ),
-              if (!isEditingTextLayer)
-                ElevatedButton.icon(
-                  onPressed: _isProcessing
-                      ? null
-                      : () => _addPresetTextLayer('custom'),
-                  icon: const Icon(Icons.add_comment_rounded, size: 15),
-                  label: const Text('Add Styled Text to Timeline'),
-                ),
             ],
           ),
         ),
@@ -4487,14 +4496,13 @@ class _HomeScreenState extends State<HomeScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _buildToolCard(
-          'Transitions (Merge with Effects)',
+          'Transitions',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               DropdownButtonFormField<String>(
                 value: _selectedTransition,
-                decoration:
-                    const InputDecoration(labelText: 'Transition Style'),
+                decoration: const InputDecoration(labelText: 'Style'),
                 items: const [
                   DropdownMenuItem(value: 'dissolve', child: Text('Dissolve')),
                   DropdownMenuItem(value: 'fade', child: Text('Fade')),
@@ -4515,18 +4523,6 @@ class _HomeScreenState extends State<HomeScreen> {
                     : (v) =>
                         setState(() => _selectedTransition = v ?? 'dissolve'),
               ),
-              const SizedBox(height: 8),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text('Duration:', style: TextStyle(fontSize: 12)),
-                  Text('${_transitionDuration.toStringAsFixed(1)} sec',
-                      style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.bold,
-                          color: Color(0xFF06B6D4))),
-                ],
-              ),
               Slider(
                 value: _transitionDuration,
                 min: 0.5,
@@ -4541,21 +4537,20 @@ class _HomeScreenState extends State<HomeScreen> {
                 onPressed: (_isProcessing || _clips.length < 2)
                     ? null
                     : () => _runMerge(withTransition: true),
-                icon: const Icon(Icons.auto_awesome_motion_rounded),
-                label: Text('Merge ${_clips.length} Clips with Transition'),
+                icon: const Icon(Icons.auto_awesome_motion_rounded, size: 15),
+                label: Text('Merge (${_clips.length})'),
               ),
             ],
           ),
         ),
         _buildToolCard(
-          'Color Grading & 1-Click Presets',
+          'Color Grading',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               DropdownButtonFormField<String>(
                 value: _selectedColorPreset,
-                decoration:
-                    const InputDecoration(labelText: '1-Click Color Preset'),
+                decoration: const InputDecoration(labelText: 'Preset'),
                 items: FFmpegService.colorPresets.keys
                     .map((k) => DropdownMenuItem(value: k, child: Text(k)))
                     .toList(),
@@ -4573,12 +4568,8 @@ class _HomeScreenState extends State<HomeScreen> {
                         });
                       },
               ),
-              const SizedBox(height: 8),
-              Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                const Text('Brightness:', style: TextStyle(fontSize: 12)),
-                Text(_brightness.toStringAsFixed(2),
-                    style: const TextStyle(fontSize: 12)),
-              ]),
+              Text('Brightness: ${_brightness.toStringAsFixed(2)}',
+                  style: const TextStyle(fontSize: 10.5)),
               Slider(
                 value: _brightness,
                 min: -0.5,
@@ -4588,11 +4579,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     ? null
                     : (v) => setState(() => _brightness = v),
               ),
-              Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                const Text('Contrast:', style: TextStyle(fontSize: 12)),
-                Text(_contrast.toStringAsFixed(2),
-                    style: const TextStyle(fontSize: 12)),
-              ]),
+              Text('Contrast: ${_contrast.toStringAsFixed(2)}',
+                  style: const TextStyle(fontSize: 10.5)),
               Slider(
                 value: _contrast,
                 min: 0.5,
@@ -4602,11 +4590,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     ? null
                     : (v) => setState(() => _contrast = v),
               ),
-              Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                const Text('Saturation:', style: TextStyle(fontSize: 12)),
-                Text(_saturation.toStringAsFixed(2),
-                    style: const TextStyle(fontSize: 12)),
-              ]),
+              Text('Saturation: ${_saturation.toStringAsFixed(2)}',
+                  style: const TextStyle(fontSize: 10.5)),
               Slider(
                 value: _saturation,
                 min: 0.0,
@@ -4616,42 +4601,21 @@ class _HomeScreenState extends State<HomeScreen> {
                     ? null
                     : (v) => setState(() => _saturation = v),
               ),
-              Row(
-                children: [
-                  OutlinedButton(
-                    onPressed: _isProcessing
-                        ? null
-                        : () {
-                            _pushHistory();
-                            setState(() {
-                              _selectedColorPreset = 'Default (Reset)';
-                              _brightness = 0.0;
-                              _contrast = 1.0;
-                              _saturation = 1.0;
-                            });
-                          },
-                    child: const Text('Reset'),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: ElevatedButton.icon(
-                      onPressed: (_isProcessing || !hasVideos)
-                          ? null
-                          : () => _runTool(
-                                (path, onProg) => FFmpegService.adjustColors(
-                                  path,
-                                  brightness: _brightness,
-                                  contrast: _contrast,
-                                  saturation: _saturation,
-                                  onProgress: onProg,
-                                ),
-                                'Color Grading',
-                              ),
-                      icon: const Icon(Icons.tune_rounded, size: 16),
-                      label: const Text('Apply Colors'),
-                    ),
-                  ),
-                ],
+              ElevatedButton.icon(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) => FFmpegService.adjustColors(
+                            path,
+                            brightness: _brightness,
+                            contrast: _contrast,
+                            saturation: _saturation,
+                            onProgress: onProg,
+                          ),
+                          'Color Grading',
+                        ),
+                icon: const Icon(Icons.tune_rounded, size: 15),
+                label: const Text('Apply Colors'),
               ),
             ],
           ),
@@ -4665,16 +4629,16 @@ class _HomeScreenState extends State<HomeScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _buildToolCard(
-          'Merge Videos (Lossless)',
+          'Merge Videos',
           ElevatedButton.icon(
             onPressed:
                 (_isProcessing || _clips.length < 2) ? null : () => _runMerge(),
-            icon: const Icon(Icons.merge_type_rounded),
-            label: Text('Merge All (${_clips.length} Videos)'),
+            icon: const Icon(Icons.merge_type_rounded, size: 15),
+            label: Text('Merge (${_clips.length})'),
           ),
         ),
         _buildToolCard(
-          'Trim / Cut Video',
+          'Trim Video',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -4682,17 +4646,16 @@ class _HomeScreenState extends State<HomeScreen> {
                 Expanded(
                     child: TextField(
                         controller: _startController,
-                        decoration: const InputDecoration(
-                            labelText: 'Start (00:00:00)'))),
-                const SizedBox(width: 8),
+                        decoration:
+                            const InputDecoration(labelText: 'Start'))),
+                const SizedBox(width: 6),
                 Expanded(
                     child: TextField(
                         controller: _endController,
-                        decoration: const InputDecoration(
-                            labelText: 'End (00:00:10)'))),
+                        decoration: const InputDecoration(labelText: 'End'))),
               ]),
-              const SizedBox(height: 10),
-              ElevatedButton.icon(
+              const SizedBox(height: 6),
+              ElevatedButton(
                 onPressed: (_isProcessing || !hasVideos)
                     ? null
                     : () => _runTool(
@@ -4701,14 +4664,13 @@ class _HomeScreenState extends State<HomeScreen> {
                               onProgress: onProg),
                           'Trimming',
                         ),
-                icon: const Icon(Icons.content_cut_rounded),
-                label: const Text('Trim Video'),
+                child: const Text('Trim'),
               ),
             ],
           ),
         ),
         _buildToolCard(
-          'Remove Middle Section (Cut Out)',
+          'Remove Middle Section',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -4716,17 +4678,15 @@ class _HomeScreenState extends State<HomeScreen> {
                 Expanded(
                     child: TextField(
                         controller: _cutStartController,
-                        decoration:
-                            const InputDecoration(labelText: 'Remove From'))),
-                const SizedBox(width: 8),
+                        decoration: const InputDecoration(labelText: 'From'))),
+                const SizedBox(width: 6),
                 Expanded(
                     child: TextField(
                         controller: _cutEndController,
-                        decoration:
-                            const InputDecoration(labelText: 'Remove To'))),
+                        decoration: const InputDecoration(labelText: 'To'))),
               ]),
-              const SizedBox(height: 10),
-              ElevatedButton.icon(
+              const SizedBox(height: 6),
+              ElevatedButton(
                 onPressed: (_isProcessing || !hasVideos)
                     ? null
                     : () => _runTool(
@@ -4735,133 +4695,128 @@ class _HomeScreenState extends State<HomeScreen> {
                               onProgress: onProg),
                           'Removing Section',
                         ),
-                icon: const Icon(Icons.auto_fix_high_rounded),
-                label: const Text('Remove Selected Part'),
+                child: const Text('Remove Part'),
               ),
             ],
           ),
         ),
         _buildToolCard(
-          'Split Video (Equal Parts)',
-          Row(children: [
-            Expanded(
-              child: TextField(
-                controller: _splitController,
-                keyboardType: TextInputType.number,
-                decoration:
-                    const InputDecoration(labelText: 'Seconds per part'),
-              ),
-            ),
-            const SizedBox(width: 8),
-            ElevatedButton(
-              onPressed: (_isProcessing || !hasVideos)
-                  ? null
-                  : () => _runTool(
-                        (path, onProg) => FFmpegService.splitVideo(
-                            path, int.tryParse(_splitController.text) ?? 60,
-                            onProgress: onProg),
-                        'Splitting',
-                      ),
-              child: const Text('Split'),
-            ),
-          ]),
-        ),
-        _buildToolCard(
-          'Change Speed',
-          Row(children: [
-            Expanded(
-              child: DropdownButtonFormField<double>(
-                value: _selectedSpeed,
-                items: const [
-                  DropdownMenuItem(value: 0.5, child: Text('0.5x (Slow)')),
-                  DropdownMenuItem(value: 1.25, child: Text('1.25x')),
-                  DropdownMenuItem(value: 1.5, child: Text('1.5x')),
-                  DropdownMenuItem(value: 2.0, child: Text('2.0x (Fast)')),
-                ],
-                onChanged: _isProcessing
-                    ? null
-                    : (v) => setState(() => _selectedSpeed = v ?? 2.0),
-              ),
-            ),
-            const SizedBox(width: 8),
-            ElevatedButton(
-              onPressed: (_isProcessing || !hasVideos)
-                  ? null
-                  : () => _runTool(
-                        (path, onProg) => FFmpegService.changeSpeed(
-                            path, _selectedSpeed,
-                            onProgress: onProg),
-                        'Changing Speed',
-                      ),
-              child: const Text('Apply'),
-            ),
-          ]),
-        ),
-        _buildToolCard(
-          'Resize Resolution',
-          Row(children: [
-            Expanded(
-              child: DropdownButtonFormField<int>(
-                value: _selectedHeight,
-                items: const [
-                  DropdownMenuItem(value: 1080, child: Text('1080p (Full HD)')),
-                  DropdownMenuItem(value: 720, child: Text('720p (HD)')),
-                  DropdownMenuItem(value: 480, child: Text('480p (SD)')),
-                ],
-                onChanged: _isProcessing
-                    ? null
-                    : (v) => setState(() => _selectedHeight = v ?? 720),
-              ),
-            ),
-            const SizedBox(width: 8),
-            ElevatedButton(
-              onPressed: (_isProcessing || !hasVideos)
-                  ? null
-                  : () => _runTool(
-                        (path, onProg) => FFmpegService.resizeVideo(
-                            path, _selectedHeight,
-                            onProgress: onProg),
-                        'Resizing',
-                      ),
-              child: const Text('Resize'),
-            ),
-          ]),
-        ),
-        _buildToolCard(
-          'Rotate / Flip Video',
-          Row(children: [
-            Expanded(
-              child: DropdownButtonFormField<String>(
-                value: _selectedRotate,
-                items: const [
-                  DropdownMenuItem(
-                      value: '90_cw', child: Text('Rotate 90° Right')),
-                  DropdownMenuItem(
-                      value: '90_ccw', child: Text('Rotate 90° Left')),
-                  DropdownMenuItem(value: '180', child: Text('Rotate 180°')),
-                  DropdownMenuItem(
-                      value: 'hflip', child: Text('Mirror (Horizontal)')),
-                  DropdownMenuItem(
-                      value: 'vflip', child: Text('Flip (Vertical)')),
-                ],
-                onChanged: _isProcessing
-                    ? null
-                    : (v) => setState(() => _selectedRotate = v ?? '90_cw'),
-              ),
-            ),
-            const SizedBox(width: 8),
-            ElevatedButton(
-              onPressed: (_isProcessing || !hasVideos)
-                  ? null
-                  : () => _runTool(
-                        (path, onProg) => FFmpegService.rotateFlipVideo(
-                            path, _selectedRotate,
-                            onProgress: onProg),
-                        'Rotating',
-                      ),
-              child: const Text('Apply'),
-            ),
-          ]),
+          'Split / Speed / Resize / Rotate',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(children: [
+                Expanded(
+                    child: TextField(
+                        controller: _splitController,
+                        keyboardType: TextInputType.number,
+                        decoration:
+                            const InputDecoration(labelText: 'Split (sec)'))),
+                const SizedBox(width: 6),
+                ElevatedButton(
+                  onPressed: (_isProcessing || !hasVideos)
+                      ? null
+                      : () => _runTool(
+                            (path, onProg) => FFmpegService.splitVideo(path,
+                                int.tryParse(_splitController.text) ?? 60,
+                                onProgress: onProg),
+                            'Splitting',
+                          ),
+                  child: const Text('Split'),
+                ),
+              ]),
+              const SizedBox(height: 6),
+              Row(children: [
+                Expanded(
+                  child: DropdownButtonFormField<double>(
+                    value: _selectedSpeed,
+                    items: const [
+                      DropdownMenuItem(value: 0.5, child: Text('0.5x')),
+                      DropdownMenuItem(value: 1.25, child: Text('1.25x')),
+                      DropdownMenuItem(value: 1.5, child: Text('1.5x')),
+                      DropdownMenuItem(value: 2.0, child: Text('2.0x')),
+                    ],
+                    onChanged: _isProcessing
+                        ? null
+                        : (v) => setState(() => _selectedSpeed = v ?? 2.0),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                ElevatedButton(
+                  onPressed: (_isProcessing || !hasVideos)
+                      ? null
+                      : () => _runTool(
+                            (path, onProg) => FFmpegService.changeSpeed(
+                                path, _selectedSpeed,
+                                onProgress: onProg),
+                            'Speed',
+                          ),
+                  child: const Text('Speed'),
+                ),
+              ]),
+              const SizedBox(height: 6),
+              Row(children: [
+                Expanded(
+                  child: DropdownButtonFormField<int>(
+                    value: _selectedHeight,
+                    items: const [
+                      DropdownMenuItem(value: 1080, child: Text('1080p')),
+                      DropdownMenuItem(value: 720, child: Text('720p')),
+                      DropdownMenuItem(value: 480, child: Text('480p')),
+                    ],
+                    onChanged: _isProcessing
+                        ? null
+                        : (v) => setState(() => _selectedHeight = v ?? 720),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                ElevatedButton(
+                  onPressed: (_isProcessing || !hasVideos)
+                      ? null
+                      : () => _runTool(
+                            (path, onProg) => FFmpegService.resizeVideo(
+                                path, _selectedHeight,
+                                onProgress: onProg),
+                            'Resize',
+                          ),
+                  child: const Text('Resize'),
+                ),
+              ]),
+              const SizedBox(height: 6),
+              Row(children: [
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    value: _selectedRotate,
+                    items: const [
+                      DropdownMenuItem(
+                          value: '90_cw', child: Text('Rotate 90°')),
+                      DropdownMenuItem(
+                          value: '90_ccw', child: Text('Rotate -90°')),
+                      DropdownMenuItem(value: '180', child: Text('180°')),
+                      DropdownMenuItem(value: 'hflip', child: Text('Mirror')),
+                      DropdownMenuItem(value: 'vflip', child: Text('Flip')),
+                    ],
+                    onChanged: _isProcessing
+                        ? null
+                        : (v) =>
+                            setState(() => _selectedRotate = v ?? '90_cw'),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                ElevatedButton(
+                  onPressed: (_isProcessing || !hasVideos)
+                      ? null
+                      : () => _runTool(
+                            (path, onProg) => FFmpegService.rotateFlipVideo(
+                                path, _selectedRotate,
+                                onProgress: onProg),
+                            'Rotate',
+                          ),
+                  child: const Text('Rotate'),
+                ),
+              ]),
+            ],
+          ),
         ),
       ],
     );
@@ -4872,68 +4827,64 @@ class _HomeScreenState extends State<HomeScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _buildToolCard(
-          'Remove Audio (Mute Video)',
-          ElevatedButton.icon(
-            onPressed: (_isProcessing || !hasVideos)
-                ? null
-                : () => _runTool(
-                      (path, onProg) =>
-                          FFmpegService.removeAudio(path, onProgress: onProg),
-                      'Removing Audio',
-                    ),
-            icon: const Icon(Icons.volume_off_rounded),
-            label: const Text('Remove Audio (Lossless)'),
-          ),
-        ),
-        _buildToolCard(
-          'Extract Audio from Video',
-          Row(children: [
-            Expanded(
-              child: DropdownButtonFormField<String>(
-                value: _selectedAudioFormat,
-                items: const [
-                  DropdownMenuItem(
-                      value: 'mp3', child: Text('MP3 (High Quality)')),
-                  DropdownMenuItem(value: 'wav', child: Text('WAV (Lossless)')),
-                ],
-                onChanged: _isProcessing
-                    ? null
-                    : (v) =>
-                        setState(() => _selectedAudioFormat = v ?? 'mp3'),
-              ),
-            ),
-            const SizedBox(width: 8),
-            ElevatedButton(
-              onPressed: (_isProcessing || !hasVideos)
-                  ? null
-                  : () => _runTool(
-                        (path, onProg) => FFmpegService.extractAudio(path,
-                            format: _selectedAudioFormat, onProgress: onProg),
-                        'Extracting Audio',
-                      ),
-              child: const Text('Extract'),
-            ),
-          ]),
-        ),
-        _buildToolCard(
-          'Replace / Add New Audio',
+          'Audio Tools',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              ElevatedButton.icon(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) =>
+                              FFmpegService.removeAudio(path, onProgress: onProg),
+                          'Removing Audio',
+                        ),
+                icon: const Icon(Icons.volume_off_rounded, size: 15),
+                label: const Text('Mute / Remove Audio'),
+              ),
+              const SizedBox(height: 6),
+              Row(children: [
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    value: _selectedAudioFormat,
+                    items: const [
+                      DropdownMenuItem(value: 'mp3', child: Text('MP3')),
+                      DropdownMenuItem(value: 'wav', child: Text('WAV')),
+                    ],
+                    onChanged: _isProcessing
+                        ? null
+                        : (v) =>
+                            setState(() => _selectedAudioFormat = v ?? 'mp3'),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                ElevatedButton(
+                  onPressed: (_isProcessing || !hasVideos)
+                      ? null
+                      : () => _runTool(
+                            (path, onProg) => FFmpegService.extractAudio(path,
+                                format: _selectedAudioFormat,
+                                onProgress: onProg),
+                            'Extracting Audio',
+                          ),
+                  child: const Text('Extract'),
+                ),
+              ]),
+              const SizedBox(height: 6),
               OutlinedButton.icon(
                 onPressed: _isProcessing
                     ? null
                     : () => _pickSingleFile(
                         FileType.audio, null, (p) => _replaceAudioPath = p),
-                icon: const Icon(Icons.music_note_rounded),
+                icon: const Icon(Icons.music_note_rounded, size: 14),
                 label: Text(
                   _replaceAudioPath == null
-                      ? 'Select Audio File'
+                      ? 'Pick Audio'
                       : p.basename(_replaceAudioPath!),
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 4),
               ElevatedButton(
                 onPressed:
                     (_isProcessing || !hasVideos || _replaceAudioPath == null)
@@ -4946,39 +4897,37 @@ class _HomeScreenState extends State<HomeScreen> {
                             ),
                 child: const Text('Replace Audio'),
               ),
+              const SizedBox(height: 6),
+              Row(children: [
+                Expanded(
+                  child: DropdownButtonFormField<double>(
+                    value: _selectedVolume,
+                    items: const [
+                      DropdownMenuItem(value: 0.5, child: Text('50%')),
+                      DropdownMenuItem(value: 1.5, child: Text('150%')),
+                      DropdownMenuItem(value: 2.0, child: Text('200%')),
+                      DropdownMenuItem(value: 3.0, child: Text('300%')),
+                    ],
+                    onChanged: _isProcessing
+                        ? null
+                        : (v) => setState(() => _selectedVolume = v ?? 2.0),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                ElevatedButton(
+                  onPressed: (_isProcessing || !hasVideos)
+                      ? null
+                      : () => _runTool(
+                            (path, onProg) => FFmpegService.adjustVolume(
+                                path, _selectedVolume,
+                                onProgress: onProg),
+                            'Volume',
+                          ),
+                  child: const Text('Volume'),
+                ),
+              ]),
             ],
           ),
-        ),
-        _buildToolCard(
-          'Volume Boost / Adjust',
-          Row(children: [
-            Expanded(
-              child: DropdownButtonFormField<double>(
-                value: _selectedVolume,
-                items: const [
-                  DropdownMenuItem(value: 0.5, child: Text('50% (Quieter)')),
-                  DropdownMenuItem(value: 1.5, child: Text('150% Boost')),
-                  DropdownMenuItem(value: 2.0, child: Text('200% Boost')),
-                  DropdownMenuItem(value: 3.0, child: Text('300% Max Boost')),
-                ],
-                onChanged: _isProcessing
-                    ? null
-                    : (v) => setState(() => _selectedVolume = v ?? 2.0),
-              ),
-            ),
-            const SizedBox(width: 8),
-            ElevatedButton(
-              onPressed: (_isProcessing || !hasVideos)
-                  ? null
-                  : () => _runTool(
-                        (path, onProg) => FFmpegService.adjustVolume(
-                            path, _selectedVolume,
-                            onProgress: onProg),
-                        'Adjusting Volume',
-                      ),
-              child: const Text('Apply'),
-            ),
-          ]),
         ),
       ],
     );
@@ -4989,67 +4938,43 @@ class _HomeScreenState extends State<HomeScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _buildToolCard(
-          'Quick Export Presets (YouTube & Reels 9:16)',
+          'Export Presets & Compress',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               DropdownButtonFormField<String>(
                 value: _selectedExportPreset,
-                decoration:
-                    const InputDecoration(labelText: 'Select Export Preset'),
                 items: const [
                   DropdownMenuItem(
-                      value: 'youtube_1080p',
-                      child: Text('YouTube 1080p High (16:9)')),
+                      value: 'youtube_1080p', child: Text('YouTube 1080p')),
                   DropdownMenuItem(
-                      value: 'reels_9_16',
-                      child: Text('Reels / Shorts 9:16 (Blur BG)')),
+                      value: 'reels_9_16', child: Text('Reels / Shorts 9:16')),
                   DropdownMenuItem(
-                      value: 'balanced_1080p',
-                      child: Text('Balanced Quality (Fast)')),
+                      value: 'balanced_1080p', child: Text('Balanced 1080p')),
                   DropdownMenuItem(
-                      value: 'small_size',
-                      child: Text('WhatsApp / Small File (720p)')),
+                      value: 'small_size', child: Text('Small 720p')),
                 ],
                 onChanged: _isProcessing
                     ? null
                     : (v) => setState(
                         () => _selectedExportPreset = v ?? 'youtube_1080p'),
               ),
-              const SizedBox(height: 10),
-              ElevatedButton.icon(
+              const SizedBox(height: 6),
+              ElevatedButton(
                 onPressed: (_isProcessing || !hasVideos)
                     ? null
                     : () => _runTool(
                           (path, onProg) => FFmpegService.exportWithPreset(
-                            path,
-                            preset: _selectedExportPreset,
-                            onProgress: onProg,
-                          ),
-                          'Exporting Preset',
+                              path,
+                              preset: _selectedExportPreset,
+                              onProgress: onProg),
+                          'Export Preset',
                         ),
-                icon: const Icon(Icons.rocket_launch_rounded, size: 16),
-                label: const Text('Export with Preset'),
+                child: const Text('Export Preset'),
               ),
-            ],
-          ),
-        ),
-        _buildToolCard(
-          'Smart Compress (H.264 / GPU)',
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                const Text('Compression Level (CRF):',
-                    style: TextStyle(fontSize: 12)),
-                Text(
-                  '$_compressCrf (${_compressCrf <= 23 ? "High Quality" : _compressCrf <= 28 ? "Balanced" : "Small Size"})',
-                  style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                      color: Color(0xFF06B6D4)),
-                ),
-              ]),
+              const SizedBox(height: 6),
+              Text('CRF: $_compressCrf',
+                  style: const TextStyle(fontSize: 10.5)),
               Slider(
                 value: _compressCrf.toDouble(),
                 min: 18,
@@ -5060,7 +4985,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     ? null
                     : (v) => setState(() => _compressCrf = v.round()),
               ),
-              ElevatedButton.icon(
+              ElevatedButton(
                 onPressed: (_isProcessing || !hasVideos)
                     ? null
                     : () => _runTool(
@@ -5068,56 +4993,51 @@ class _HomeScreenState extends State<HomeScreen> {
                               crf: _compressCrf, onProgress: onProg),
                           'Compressing',
                         ),
-                icon: const Icon(Icons.compress_rounded),
-                label: const Text('Compress Video'),
+                child: const Text('Compress'),
+              ),
+              const SizedBox(height: 6),
+              Row(children: [
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    value: _targetFormat,
+                    items: const [
+                      DropdownMenuItem(value: 'mp4', child: Text('MP4')),
+                      DropdownMenuItem(value: 'mkv', child: Text('MKV')),
+                      DropdownMenuItem(value: 'mov', child: Text('MOV')),
+                      DropdownMenuItem(value: 'avi', child: Text('AVI')),
+                      DropdownMenuItem(value: 'webm', child: Text('WEBM')),
+                    ],
+                    onChanged: _isProcessing
+                        ? null
+                        : (v) => setState(() => _targetFormat = v ?? 'mp4'),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                ElevatedButton(
+                  onPressed: (_isProcessing || !hasVideos)
+                      ? null
+                      : () => _runTool(
+                            (path, onProg) => FFmpegService.convertFormat(
+                                path, _targetFormat,
+                                onProgress: onProg),
+                            'Converting',
+                          ),
+                  child: const Text('Convert'),
+                ),
+              ]),
+              const SizedBox(height: 6),
+              OutlinedButton.icon(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) =>
+                              FFmpegService.videoToGif(path, onProgress: onProg),
+                          'GIF',
+                        ),
+                icon: const Icon(Icons.gif_box_rounded, size: 15),
+                label: const Text('To GIF'),
               ),
             ],
-          ),
-        ),
-        _buildToolCard(
-          'Convert Video Format',
-          Row(children: [
-            Expanded(
-              child: DropdownButtonFormField<String>(
-                value: _targetFormat,
-                items: const [
-                  DropdownMenuItem(value: 'mp4', child: Text('MP4')),
-                  DropdownMenuItem(value: 'mkv', child: Text('MKV')),
-                  DropdownMenuItem(value: 'mov', child: Text('MOV')),
-                  DropdownMenuItem(value: 'avi', child: Text('AVI')),
-                  DropdownMenuItem(value: 'webm', child: Text('WEBM')),
-                ],
-                onChanged: _isProcessing
-                    ? null
-                    : (v) => setState(() => _targetFormat = v ?? 'mp4'),
-              ),
-            ),
-            const SizedBox(width: 8),
-            ElevatedButton(
-              onPressed: (_isProcessing || !hasVideos)
-                  ? null
-                  : () => _runTool(
-                        (path, onProg) => FFmpegService.convertFormat(
-                            path, _targetFormat,
-                            onProgress: onProg),
-                        'Converting',
-                      ),
-              child: const Text('Convert'),
-            ),
-          ]),
-        ),
-        _buildToolCard(
-          'Video to Animated GIF',
-          ElevatedButton.icon(
-            onPressed: (_isProcessing || !hasVideos)
-                ? null
-                : () => _runTool(
-                      (path, onProg) =>
-                          FFmpegService.videoToGif(path, onProgress: onProg),
-                      'Creating GIF',
-                    ),
-            icon: const Icon(Icons.gif_box_rounded),
-            label: const Text('Convert to GIF'),
           ),
         ),
       ],
@@ -5129,62 +5049,51 @@ class _HomeScreenState extends State<HomeScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _buildToolCard(
-          'Watermark (Image Logo or Text)',
+          'Watermark & Frame',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Row(children: [
                 Expanded(
                   child: ChoiceChip(
-                    label: const Center(child: Text('Image Logo')),
+                    label: const Center(
+                        child: Text('Logo', style: TextStyle(fontSize: 10.5))),
                     selected: !_isTextWatermark,
                     selectedColor: const Color(0xFF06B6D4),
                     onSelected: (_) =>
                         setState(() => _isTextWatermark = false),
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
                 Expanded(
                   child: ChoiceChip(
-                    label: const Center(child: Text('Text Watermark')),
+                    label: const Center(
+                        child: Text('Text', style: TextStyle(fontSize: 10.5))),
                     selected: _isTextWatermark,
                     selectedColor: const Color(0xFFA855F7),
                     onSelected: (_) => setState(() => _isTextWatermark = true),
                   ),
                 ),
               ]),
-              const SizedBox(height: 10),
+              const SizedBox(height: 6),
               if (!_isTextWatermark) ...[
                 OutlinedButton.icon(
                   onPressed: _isProcessing
                       ? null
                       : () => _pickSingleFile(
                           FileType.image, null, (p) => _watermarkPath = p),
-                  icon: const Icon(Icons.image_rounded),
+                  icon: const Icon(Icons.image_rounded, size: 14),
                   label: Text(
                     _watermarkPath == null
-                        ? 'Select Logo (PNG/JPG)'
+                        ? 'Select Logo'
                         : p.basename(_watermarkPath!),
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
-                const SizedBox(height: 8),
-                Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text('Logo Size (Width):',
-                          style: TextStyle(fontSize: 12)),
-                      Text('${_logoWidth.round()} px',
-                          style: const TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.bold,
-                              color: Color(0xFF06B6D4))),
-                    ]),
                 Slider(
                   value: _logoWidth,
                   min: 40,
                   max: 500,
-                  divisions: 46,
                   activeColor: const Color(0xFFA855F7),
                   onChanged: _isProcessing
                       ? null
@@ -5195,48 +5104,13 @@ class _HomeScreenState extends State<HomeScreen> {
                     controller: _wmTextController,
                     decoration:
                         const InputDecoration(labelText: 'Watermark Text')),
-                const SizedBox(height: 8),
-                _buildFontSelector(),
-                const SizedBox(height: 8),
+                const SizedBox(height: 6),
                 StudioColorSwatchButton(
-                  label: 'Watermark Color',
+                  label: 'Color',
                   color: ColorUtils.parseColor(_wmTextColor),
                   enabled: !_isProcessing,
                   onColorPicked: (c) =>
                       setState(() => _wmTextColor = ColorUtils.toHex(c)),
-                ),
-                const SizedBox(height: 6),
-                Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text('Font Size:', style: TextStyle(fontSize: 12)),
-                      Text('${_wmTextSize.round()} px',
-                          style: const TextStyle(fontSize: 12)),
-                    ]),
-                Slider(
-                  value: _wmTextSize,
-                  min: 18,
-                  max: 100,
-                  activeColor: const Color(0xFFA855F7),
-                  onChanged: _isProcessing
-                      ? null
-                      : (v) => setState(() => _wmTextSize = v),
-                ),
-                Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text('Opacity:', style: TextStyle(fontSize: 12)),
-                      Text('${(_wmOpacity * 100).round()}%',
-                          style: const TextStyle(fontSize: 12)),
-                    ]),
-                Slider(
-                  value: _wmOpacity,
-                  min: 0.1,
-                  max: 1.0,
-                  activeColor: const Color(0xFF06B6D4),
-                  onChanged: _isProcessing
-                      ? null
-                      : (v) => setState(() => _wmOpacity = v),
                 ),
               ],
               const SizedBox(height: 6),
@@ -5261,7 +5135,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             () => _watermarkPosition = v ?? 'bottom_right'),
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
                 ElevatedButton(
                   onPressed: (_isProcessing ||
                           !hasVideos ||
@@ -5279,7 +5153,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 position: _watermarkPosition,
                                 onProgress: onProg,
                               ),
-                              'Adding Text Watermark',
+                              'Text Watermark',
                             )
                           : _runTool(
                               (path, onProg) => FFmpegService.addWatermark(
@@ -5289,97 +5163,33 @@ class _HomeScreenState extends State<HomeScreen> {
                                 logoWidth: _logoWidth.round(),
                                 onProgress: onProg,
                               ),
-                              'Adding Logo',
+                              'Logo',
                             ),
                   child: const Text('Apply'),
                 ),
               ]),
-            ],
-          ),
-        ),
-        _buildToolCard(
-          'Subtitles / Captions (SRT)',
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              ElevatedButton.icon(
-                onPressed: (_isProcessing || !hasVideos)
-                    ? null
-                    : () => _runTool(
-                          (path, onProg) => FFmpegService.extractSubtitles(path,
-                              onProgress: onProg),
-                          'Extracting SRT',
-                        ),
-                icon: const Icon(Icons.subtitles_rounded),
-                label: const Text('Extract SRT from Video'),
-              ),
-              const SizedBox(height: 10),
-              OutlinedButton.icon(
-                onPressed: _isProcessing
-                    ? null
-                    : () => _pickSingleFile(
-                        FileType.custom, ['srt'], (p) => _srtPath = p),
-                icon: const Icon(Icons.upload_file_rounded),
-                label: Text(
-                  _srtPath == null
-                      ? 'Select .SRT File to Burn'
-                      : p.basename(_srtPath!),
-                  overflow: TextOverflow.ellipsis,
+              const SizedBox(height: 8),
+              Row(children: [
+                Expanded(
+                    child: TextField(
+                        controller: _frameTimeController,
+                        decoration:
+                            const InputDecoration(labelText: 'Frame Time'))),
+                const SizedBox(width: 6),
+                ElevatedButton(
+                  onPressed: (_isProcessing || !hasVideos)
+                      ? null
+                      : () => _runTool(
+                            (path, onProg) => FFmpegService.extractFrame(
+                                path, _frameTimeController.text,
+                                onProgress: onProg),
+                            'Frame',
+                          ),
+                  child: const Text('JPG'),
                 ),
-              ),
-              SwitchListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Styled Pop-Up Box & Bold Outline',
-                    style: TextStyle(fontSize: 12)),
-                value: _styledPopUpSrt,
-                activeColor: const Color(0xFF06B6D4),
-                onChanged: _isProcessing
-                    ? null
-                    : (v) => setState(() => _styledPopUpSrt = v),
-              ),
-              ElevatedButton(
-                onPressed: (_isProcessing || !hasVideos || _srtPath == null)
-                    ? null
-                    : () => _runTool(
-                          (path, onProg) => FFmpegService.burnSubtitles(
-                              path, _srtPath!,
-                              styledPopUp: _styledPopUpSrt,
-                              primaryColor: _captionStyle.textColorHex,
-                              customFontPath: _captionStyle.effectiveFontPath,
-                              bgOpacity: _captionStyle.bgOpacity,
-                              hasStroke: _captionStyle.hasStroke,
-                              strokeColorHex: _captionStyle.strokeColorHex,
-                              strokeWidth: _captionStyle.strokeWidth,
-                              onProgress: onProg),
-                          'Burning Subtitles',
-                        ),
-                child: const Text('Burn Subtitles onto Video'),
-              ),
+              ]),
             ],
           ),
-        ),
-        _buildToolCard(
-          'Extract Thumbnail / Frame (JPG)',
-          Row(children: [
-            Expanded(
-                child: TextField(
-                    controller: _frameTimeController,
-                    decoration:
-                        const InputDecoration(labelText: 'Time (00:00:05)'))),
-            const SizedBox(width: 8),
-            ElevatedButton(
-              onPressed: (_isProcessing || !hasVideos)
-                  ? null
-                  : () => _runTool(
-                        (path, onProg) => FFmpegService.extractFrame(
-                            path, _frameTimeController.text,
-                            onProgress: onProg),
-                        'Extracting Frame',
-                      ),
-              child: const Text('Save JPG'),
-            ),
-          ]),
         ),
       ],
     );
