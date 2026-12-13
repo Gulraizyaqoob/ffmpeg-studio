@@ -12,6 +12,7 @@ class KeyframePoint {
   final double yPos;
   final double opacity;
   final double blur;
+  final double maskSize;
 
   KeyframePoint({
     required this.timeSec,
@@ -21,6 +22,7 @@ class KeyframePoint {
     required this.yPos,
     required this.opacity,
     required this.blur,
+    this.maskSize = 0.65,
   });
 }
 
@@ -232,6 +234,7 @@ class PropertiesPanel extends StatelessWidget {
                                 yPos: yPos,
                                 opacity: opacity,
                                 blur: fx.blurStrength,
+                                maskSize: fx.maskSize,
                               ));
                               fx.keyframes.sort(
                                   (a, b) => a.timeSec.compareTo(b.timeSec));
