@@ -209,7 +209,7 @@ class AiToolsService {
     return 30.0;
   }
 
-  /// CPU-Optimized Physical-Core Auto-Caption Generator
+  /// Full 8-Core CPU Mode Auto-Caption Generator
   static Future<String> generateAutoCaptions(
     String videoPath, {
     String language = 'auto',
@@ -224,7 +224,6 @@ class AiToolsService {
       await downloadWhisperModel(
         modelSize,
         onProgress: (msg, dlProg) {
-          // Map download progress cleanly to 0.02..0.22 so user sees exact MB progress
           onProgress?.call(msg, (0.02 + dlProg * 0.20).clamp(0.02, 0.22));
         },
       );
@@ -269,10 +268,10 @@ class AiToolsService {
       if (_cancelRequested) throw Exception('Cancelled by user.');
       if (wavCode != 0) throw Exception('Audio extraction failed ($wavCode).');
 
-      // Use physical core sweet spot (4-6 threads) to prevent CPU cache thrashing
-      final physicalThreads = (Platform.numberOfProcessors ~/ 2).clamp(4, 6);
+      // Full 8 CPU Cores Mode (No GPU overhead)
+      final cpuThreads = Platform.numberOfProcessors.clamp(4, 8);
       onProgress?.call(
-        'Step 2/2: Transcribing ($modelSize, $physicalThreads cores)...',
+        'Transcribing ($modelSize, $cpuThreads CPU cores)...',
         0.30,
       );
 
@@ -285,7 +284,7 @@ class AiToolsService {
         '-of',
         tempOutPrefix,
         '-t',
-        '$physicalThreads',
+        '$cpuThreads',
         '-bs',
         '1',
         '-bo',
@@ -307,7 +306,7 @@ class AiToolsService {
         if (matches.isNotEmpty) {
           final pct = (int.tryParse(matches.last.group(1)!) ?? 0) / 100.0;
           onProgress?.call(
-            'Transcribing ($modelSize): ${(pct * 100).round()}%',
+            'Transcribing ($modelSize, $cpuThreads CPU cores): ${(pct * 100).round()}%',
             (0.30 + pct * 0.66).clamp(0.30, 0.96),
           );
         }
