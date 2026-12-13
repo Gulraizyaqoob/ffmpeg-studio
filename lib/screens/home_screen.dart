@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:media_kit/media_kit.dart';
@@ -31,18 +32,21 @@ class _HomeScreenState extends State<HomeScreen>
 
   final List<TimelineLayer> _layers = [];
   final Map<String, LayerStyle> _layerStyles = {};
+  final Map<String, String> _layerFontFamilies = {}; // layerId -> loaded FontLoader family
   String? _selectedLayerId;
 
   // Project Bins (Folders inside Resources panel)
   final List<String> _bins = ['Main Bin'];
   String _activeBinFilter = 'ALL';
-  final Map<String, String> _resourceBinMap = {}; // resourceId -> binName
+  final Map<String, String> _resourceBinMap = {};
 
   // Non-Destructive C1 Captions Track
   final List<CaptionItem> _captions = [];
   String? _selectedCaptionId;
   CaptionTrackStyle _captionStyle = CaptionTrackStyle();
   String? _activeSrtPath;
+  String? _loadedCaptionFontFamily;
+  String? _loadedTextFontFamily;
 
   final List<ProjectSnapshot> _undoStack = [];
   final List<ProjectSnapshot> _redoStack = [];
@@ -114,7 +118,7 @@ class _HomeScreenState extends State<HomeScreen>
   double _textStrokeWidth = 2.0;
 
   String _whisperLang = 'auto';
-  String _whisperModel = 'medium-q5_0';
+  String _whisperModel = 'base'; // Lightweight 148MB bundled model by default
   int _maxWordsPerCaption = 4;
   String _karaokeHighlightColor = '#06B6D4';
 
@@ -155,6 +159,50 @@ class _HomeScreenState extends State<HomeScreen>
         _spinCtrl.stop();
         _spinCtrl.reset();
       }
+    }
+  }
+
+  /// Dynamically registers any local .ttf / .otf font into Flutter runtime for Live Preview
+  Future<String?> _registerLocalFont(String fontPath) async {
+    try {
+      final file = File(fontPath);
+      if (!file.existsSync()) return null;
+      final bytes = await file.readAsBytes();
+      final familyName = 'custom_font_${DateTime.now().microsecondsSinceEpoch}';
+      final loader = FontLoader(familyName)
+        ..addFont(Future.value(ByteData.view(bytes.buffer)));
+      await loader.load();
+      return familyName;
+    } catch (e) {
+      _setStatus('Font load error: $e');
+      return null;
+    }
+  }
+
+  Future<void> _loadCustomCaptionFont(String fontPath) async {
+    final fam = await _registerLocalFont(fontPath);
+    if (fam != null && mounted) {
+      setState(() {
+        _captionStyle.customFontPath = fontPath;
+        _loadedCaptionFontFamily = fam;
+        _statusMessage = 'Caption font loaded: ${p.basename(fontPath)}';
+      });
+    }
+  }
+
+  Future<void> _loadCustomTextFont(String fontPath) async {
+    final fam = await _registerLocalFont(fontPath);
+    if (fam != null && mounted) {
+      setState(() {
+        _customFontPath = fontPath;
+        _loadedTextFontFamily = fam;
+        final sel = _selectedLayer;
+        if (sel != null && sel.type == 'text') {
+          sel.fontPath = fontPath;
+          _layerFontFamilies[sel.id] = fam;
+        }
+        _statusMessage = 'Text font loaded: ${p.basename(fontPath)}';
+      });
     }
   }
 
@@ -485,6 +533,9 @@ class _HomeScreenState extends State<HomeScreen>
         _statusMessage = 'Project loaded: ${p.basename(projPath)}';
         _showStatusCard = true;
       });
+      if (_captionStyle.customFontPath != null) {
+        await _loadCustomCaptionFont(_captionStyle.customFontPath!);
+      }
       if (_clips.isNotEmpty) {
         await _loadPreview(_clips.first.path, autoPlay: false);
       }
@@ -735,6 +786,9 @@ class _HomeScreenState extends State<HomeScreen>
           strokeColor: _textStrokeColor,
           strokeWidth: _textStrokeWidth,
         );
+        if (_loadedTextFontFamily != null) {
+          _layerFontFamilies[id] = _loadedTextFontFamily!;
+        }
       });
       _selectLayer(filled);
       return;
@@ -922,6 +976,9 @@ class _HomeScreenState extends State<HomeScreen>
         strokeColor: _textStrokeColor,
         strokeWidth: _textStrokeWidth,
       );
+      if (_loadedTextFontFamily != null) {
+        _layerFontFamilies[newLayer.id] = _loadedTextFontFamily!;
+      }
       _selectedLayerId = newLayer.id;
       _selectedClipId = null;
       _selectedCaptionId = null;
@@ -988,6 +1045,7 @@ class _HomeScreenState extends State<HomeScreen>
       setState(() {
         _layers.removeWhere((l) => l.id == _selectedLayerId);
         _layerStyles.remove(_selectedLayerId);
+        _layerFontFamilies.remove(_selectedLayerId);
         _selectedLayerId = null;
         _statusMessage = 'Layer deleted.';
       });
@@ -1210,7 +1268,7 @@ class _HomeScreenState extends State<HomeScreen>
       allowedExtensions: exts,
     );
     if (result != null && result.files.single.path != null) {
-      setState(() => onPicked(result.files.single.path!));
+      onPicked(result.files.single.path!);
     }
   }
 
@@ -1467,6 +1525,9 @@ class _HomeScreenState extends State<HomeScreen>
                     strokeColor: _textStrokeColor,
                     strokeWidth: _textStrokeWidth,
                   );
+                  if (type == 'text' && _loadedTextFontFamily != null) {
+                    _layerFontFamilies[newLayer.id] = _loadedTextFontFamily!;
+                  }
                 });
                 _selectLayer(newLayer);
                 Navigator.pop(ctx);
@@ -1816,11 +1877,13 @@ class _HomeScreenState extends State<HomeScreen>
     required bool hasStroke,
     required Color strokeColor,
     required double strokeWidth,
+    String? fontFamily,
   }) {
     final baseStyle = TextStyle(
       fontSize: fontSize,
       fontWeight: isBold ? FontWeight.bold : FontWeight.normal,
       height: lineHeight,
+      fontFamily: fontFamily,
     );
 
     if (!hasStroke || strokeWidth < 0.4) {
@@ -1920,6 +1983,7 @@ class _HomeScreenState extends State<HomeScreen>
                       hasStroke: style.hasStroke,
                       strokeColor: strokeCol,
                       strokeWidth: style.strokeWidth,
+                      fontFamily: _loadedCaptionFontFamily,
                     ),
                   ),
               ],
@@ -2014,6 +2078,7 @@ class _HomeScreenState extends State<HomeScreen>
                   hasStroke: style.hasStroke,
                   strokeColor: strokeColor,
                   strokeWidth: style.strokeWidth,
+                  fontFamily: _loadedCaptionFontFamily,
                 ),
               ),
             ),
@@ -2033,9 +2098,8 @@ class _HomeScreenState extends State<HomeScreen>
     final filteredGraphics = usedLayers
         .where((l) => l.type != 'audio' && _matchesActiveBin(l.id))
         .toList();
-    final totalCount = _clips.length +
-        usedLayers.length +
-        (_captions.isNotEmpty ? 1 : 0);
+    final totalCount =
+        _clips.length + usedLayers.length + (_captions.isNotEmpty ? 1 : 0);
 
     return Container(
       width: 230,
@@ -2136,7 +2200,6 @@ class _HomeScreenState extends State<HomeScreen>
               ],
             ),
           ),
-          // Bins Filter Strip
           Container(
             height: 28,
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
@@ -2192,7 +2255,8 @@ class _HomeScreenState extends State<HomeScreen>
                     padding: const EdgeInsets.all(7),
                     children: [
                       if (filteredClips.isNotEmpty) ...[
-                        _resourceSectionTitle('VIDEOS (${filteredClips.length})'),
+                        _resourceSectionTitle(
+                            'VIDEOS (${filteredClips.length})'),
                         for (final clip in filteredClips)
                           _resourceTile(
                             resId: clip.id,
@@ -2216,7 +2280,8 @@ class _HomeScreenState extends State<HomeScreen>
                           ),
                       ],
                       if (filteredAudio.isNotEmpty) ...[
-                        _resourceSectionTitle('AUDIO (${filteredAudio.length})'),
+                        _resourceSectionTitle(
+                            'AUDIO (${filteredAudio.length})'),
                         for (final layer in filteredAudio)
                           _resourceTile(
                             resId: layer.id,
@@ -2272,6 +2337,7 @@ class _HomeScreenState extends State<HomeScreen>
                                     _selectedLayerId = null;
                                   }
                                   _layerStyles.remove(layer.id);
+                                  _layerFontFamilies.remove(layer.id);
                                   _resourceBinMap.remove(layer.id);
                                   _layers.removeAt(idx);
                                 });
@@ -2666,7 +2732,9 @@ class _HomeScreenState extends State<HomeScreen>
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 14),
                   decoration: BoxDecoration(
-                    color: const Color(0xFF151E32),
+                    gradient: const LinearGradient(
+                      colors: [Color(0xFF131B2E), Color(0xFF172238)],
+                    ),
                     border: Border(
                         bottom: BorderSide(color: Colors.white.withAlpha(18))),
                   ),
@@ -2678,6 +2746,12 @@ class _HomeScreenState extends State<HomeScreen>
                           gradient: const LinearGradient(
                               colors: [Color(0xFF06B6D4), Color(0xFFA855F7)]),
                           borderRadius: BorderRadius.circular(8),
+                          boxShadow: [
+                            BoxShadow(
+                              color: const Color(0xFF06B6D4).withAlpha(70),
+                              blurRadius: 8,
+                            ),
+                          ],
                         ),
                         child: const Icon(Icons.bolt,
                             color: Colors.white, size: 17),
@@ -2687,12 +2761,12 @@ class _HomeScreenState extends State<HomeScreen>
                         mainAxisAlignment: MainAxisAlignment.center,
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text('FFmpeg Studio',
+                          Text('FFmpeg Studio Pro',
                               style: TextStyle(
                                   fontSize: 15,
                                   fontWeight: FontWeight.bold,
                                   letterSpacing: 0.3)),
-                          Text('Pro Video, Captions & AI Editor',
+                          Text('Video, Karaoke Captions & AI Voiceover',
                               style: TextStyle(
                                   fontSize: 10, color: Colors.white54)),
                         ],
@@ -2862,6 +2936,7 @@ class _HomeScreenState extends State<HomeScreen>
                                     _selectedClipId = null;
                                     _layers.clear();
                                     _layerStyles.clear();
+                                    _layerFontFamilies.clear();
                                     _selectedLayerId = null;
                                     _captions.clear();
                                     _selectedCaptionId = null;
@@ -2960,38 +3035,88 @@ class _HomeScreenState extends State<HomeScreen>
                                 ),
                                 child: !hasVideos && _previewPath == null
                                     ? Center(
-                                        child: Column(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Container(
-                                              padding: const EdgeInsets.all(16),
-                                              decoration: BoxDecoration(
-                                                color: const Color(0xFF0B1120),
-                                                shape: BoxShape.circle,
-                                                border: Border.all(
-                                                    color:
-                                                        const Color(0xFF06B6D4)
-                                                            .withAlpha(80)),
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 28, vertical: 22),
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xFF0E1627),
+                                            borderRadius:
+                                                BorderRadius.circular(16),
+                                            border: Border.all(
+                                                color: const Color(0xFF06B6D4)
+                                                    .withAlpha(45)),
+                                          ),
+                                          child: Column(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Container(
+                                                padding:
+                                                    const EdgeInsets.all(14),
+                                                decoration: BoxDecoration(
+                                                  gradient: LinearGradient(
+                                                    colors: [
+                                                      const Color(0xFF06B6D4)
+                                                          .withAlpha(45),
+                                                      const Color(0xFFA855F7)
+                                                          .withAlpha(45),
+                                                    ],
+                                                  ),
+                                                  shape: BoxShape.circle,
+                                                ),
+                                                child: const Icon(
+                                                    Icons.movie_filter_rounded,
+                                                    size: 32,
+                                                    color: Color(0xFF06B6D4)),
                                               ),
-                                              child: const Icon(
-                                                  Icons.video_library_rounded,
-                                                  size: 34,
-                                                  color: Color(0xFF06B6D4)),
-                                            ),
-                                            const SizedBox(height: 10),
-                                            const Text(
-                                                'Drag & Drop Videos, Audio, Images or .SRT',
+                                              const SizedBox(height: 12),
+                                              const Text(
+                                                'Drop Videos, Audio, Images or .SRT Here',
                                                 style: TextStyle(
                                                     fontSize: 14,
                                                     fontWeight:
-                                                        FontWeight.bold)),
-                                            const SizedBox(height: 3),
-                                            const Text(
-                                                'Exact-Fit 16:9 & 9:16 Preview with Zero Blank Bars',
+                                                        FontWeight.bold),
+                                              ),
+                                              const SizedBox(height: 4),
+                                              const Text(
+                                                'Exact-Fit 16:9 & 9:16 Preview • Offline Whisper • Kokoro & Urdu TTS',
                                                 style: TextStyle(
                                                     fontSize: 10.5,
-                                                    color: Colors.white54)),
-                                          ],
+                                                    color: Colors.white54),
+                                              ),
+                                              const SizedBox(height: 14),
+                                              Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  ElevatedButton.icon(
+                                                    onPressed: _isProcessing
+                                                        ? null
+                                                        : _pickVideos,
+                                                    icon: const Icon(
+                                                        Icons.add_rounded,
+                                                        size: 15),
+                                                    label: const Text(
+                                                        'Import Video',
+                                                        style: TextStyle(
+                                                            fontSize: 11.5)),
+                                                  ),
+                                                  const SizedBox(width: 8),
+                                                  OutlinedButton.icon(
+                                                    onPressed: _isProcessing
+                                                        ? null
+                                                        : _loadProject,
+                                                    icon: const Icon(
+                                                        Icons
+                                                            .folder_open_rounded,
+                                                        size: 14),
+                                                    label: const Text(
+                                                        'Open Project',
+                                                        style: TextStyle(
+                                                            fontSize: 11.5)),
+                                                  ),
+                                                ],
+                                              ),
+                                            ],
+                                          ),
                                         ),
                                       )
                                     : Column(
@@ -3233,6 +3358,11 @@ class _HomeScreenState extends State<HomeScreen>
                                                                             layer
                                                                                 .id] ??
                                                                         LayerStyle();
+                                                                final layerFontFam =
+                                                                    _layerFontFamilies[
+                                                                            layer
+                                                                                .id] ??
+                                                                        _loadedTextFontFamily;
                                                                 return Align(
                                                                   alignment: Alignment(
                                                                       layer.xPos *
@@ -3318,6 +3448,7 @@ class _HomeScreenState extends State<HomeScreen>
                                                                                           hasStroke: lStyle.hasStroke,
                                                                                           strokeColor: ColorUtils.parseColor(lStyle.strokeColor, fallback: Colors.black),
                                                                                           strokeWidth: lStyle.strokeWidth,
+                                                                                          fontFamily: layerFontFam,
                                                                                         ),
                                                                                       ),
                                                                           ),
@@ -3528,7 +3659,6 @@ class _HomeScreenState extends State<HomeScreen>
                               ),
                             ),
 
-                            // Right Tools & Inspector Panel (Decent & Compact)
                             if (!_isFullScreen)
                               Expanded(
                                 flex: 4,
@@ -3615,7 +3745,6 @@ class _HomeScreenState extends State<HomeScreen>
                         ),
                       ),
 
-                      // TIGHT DRAGGABLE RESIZE HANDLE
                       if (!_isFullScreen)
                         MouseRegion(
                           cursor: SystemMouseCursors.resizeUpDown,
@@ -3646,7 +3775,6 @@ class _HomeScreenState extends State<HomeScreen>
                           ),
                         ),
 
-                      // BOTTOM 100% FULL-WIDTH TIMELINE
                       if (!_isFullScreen)
                         Expanded(
                           flex: timelineFlex,
@@ -3738,6 +3866,7 @@ class _HomeScreenState extends State<HomeScreen>
                                   _selectedLayerId = null;
                                 }
                                 _layerStyles.remove(id);
+                                _layerFontFamilies.remove(id);
                                 _layers.removeAt(idx);
                               });
                             },
@@ -3801,7 +3930,6 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  // Decent, compact tool card (reduces giant heavy boxes!)
   Widget _buildToolCard(String title, Widget child,
       {Color accent = const Color(0xFF22D3EE)}) {
     return Container(
@@ -3840,9 +3968,11 @@ class _HomeScreenState extends State<HomeScreen>
                 : (v) => setState(() {
                       _selectedFontName = v ?? 'Arial';
                       _customFontPath = null;
+                      _loadedTextFontFamily = null;
                       final sel = _selectedLayer;
                       if (sel != null && sel.type == 'text') {
                         sel.fontPath = _activeFontPath;
+                        _layerFontFamilies.remove(sel.id);
                       }
                     }),
           ),
@@ -3851,13 +3981,8 @@ class _HomeScreenState extends State<HomeScreen>
         OutlinedButton.icon(
           onPressed: _isProcessing
               ? null
-              : () => _pickSingleFile(FileType.custom, ['ttf', 'otf'], (path) {
-                    _customFontPath = path;
-                    final sel = _selectedLayer;
-                    if (sel != null && sel.type == 'text') {
-                      sel.fontPath = path;
-                    }
-                  }),
+              : () => _pickSingleFile(FileType.custom, ['ttf', 'otf'],
+                  (path) => _loadCustomTextFont(path)),
           icon: const Icon(Icons.font_download_rounded, size: 13),
           label: Text(
             _customFontPath == null
@@ -3966,8 +4091,6 @@ class _HomeScreenState extends State<HomeScreen>
   Widget _buildTextAndCaptionsTab(bool hasVideos) {
     final selLayer = _selectedLayer;
     final isEditingTextLayer = selLayer != null && selLayer.type == 'text';
-    final selStyle =
-        isEditingTextLayer ? (_layerStyles[selLayer.id] ?? LayerStyle()) : null;
     final modelReady = AiToolsService.isModelReady(_whisperModel);
 
     return Column(
@@ -4029,7 +4152,7 @@ class _HomeScreenState extends State<HomeScreen>
               DropdownButtonFormField<String>(
                 value: AiToolsService.whisperModels.containsKey(_whisperModel)
                     ? _whisperModel
-                    : 'medium-q5_0',
+                    : 'base',
                 decoration: const InputDecoration(labelText: 'Whisper Model'),
                 items: AiToolsService.whisperModels.entries
                     .map((e) => DropdownMenuItem(
@@ -4039,7 +4162,7 @@ class _HomeScreenState extends State<HomeScreen>
                     .toList(),
                 onChanged: _isAnyBusy
                     ? null
-                    : (v) => setState(() => _whisperModel = v ?? 'medium-q5_0'),
+                    : (v) => setState(() => _whisperModel = v ?? 'base'),
               ),
               if (!modelReady && !_isCaptioning) ...[
                 const SizedBox(height: 5),
@@ -4150,6 +4273,7 @@ class _HomeScreenState extends State<HomeScreen>
                                 _captionStyle.fontPresetName =
                                     v ?? 'Tahoma (Urdu/Arabic)';
                                 _captionStyle.customFontPath = null;
+                                _loadedCaptionFontFamily = null;
                               }),
                     ),
                   ),
@@ -4165,7 +4289,7 @@ class _HomeScreenState extends State<HomeScreen>
                         : () => _pickSingleFile(
                               FileType.custom,
                               ['ttf', 'otf'],
-                              (path) => _captionStyle.customFontPath = path,
+                              (path) => _loadCustomCaptionFont(path),
                             ),
                     child: Text(
                       _captionStyle.customFontPath == null
@@ -4874,8 +4998,8 @@ class _HomeScreenState extends State<HomeScreen>
               OutlinedButton.icon(
                 onPressed: _isProcessing
                     ? null
-                    : () => _pickSingleFile(
-                        FileType.audio, null, (p) => _replaceAudioPath = p),
+                    : () => _pickSingleFile(FileType.audio, null,
+                        (path) => setState(() => _replaceAudioPath = path)),
                 icon: const Icon(Icons.music_note_rounded, size: 14),
                 label: Text(
                   _replaceAudioPath == null
@@ -5080,8 +5204,8 @@ class _HomeScreenState extends State<HomeScreen>
                 OutlinedButton.icon(
                   onPressed: _isProcessing
                       ? null
-                      : () => _pickSingleFile(
-                          FileType.image, null, (p) => _watermarkPath = p),
+                      : () => _pickSingleFile(FileType.image, null,
+                          (path) => setState(() => _watermarkPath = path)),
                   icon: const Icon(Icons.image_rounded, size: 14),
                   label: Text(
                     _watermarkPath == null
