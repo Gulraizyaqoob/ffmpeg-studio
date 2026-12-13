@@ -39,18 +39,18 @@ class AiToolsService {
   };
 
   static const Map<String, String> whisperModels = {
-    'base': 'Base (~148 MB — Bundled & Fastest)',
-    'small': 'Small (~488 MB — Balanced)',
+    'small': 'Small (~488 MB — Fast & Recommended)',
+    'base': 'Base (~148 MB — Bundled & Ultra Fast)',
     'medium-q5_0': 'Medium Q5_0 (~540 MB — Fast & Accurate)',
     'medium': 'Medium (~1.5 GB — High Accuracy)',
     'large-v3-turbo': 'Large-v3-Turbo (~1.6 GB — Best)',
   };
 
   static const Map<String, String> _whisperModelUrls = {
-    'base':
-        'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin',
     'small':
         'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin',
+    'base':
+        'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin',
     'medium-q5_0':
         'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q5_0.bin',
     'medium':
@@ -60,8 +60,8 @@ class AiToolsService {
   };
 
   static const Map<String, int> _minModelBytes = {
-    'base': 100 * 1024 * 1024,
     'small': 400 * 1024 * 1024,
+    'base': 100 * 1024 * 1024,
     'medium-q5_0': 480 * 1024 * 1024,
     'medium': 1300 * 1024 * 1024,
     'large-v3-turbo': 1400 * 1024 * 1024,
@@ -138,7 +138,7 @@ class AiToolsService {
     void Function(String msg, double progress)? onProgress,
   }) async {
     _cancelRequested = false;
-    final url = _whisperModelUrls[modelSize] ?? _whisperModelUrls['base']!;
+    final url = _whisperModelUrls[modelSize] ?? _whisperModelUrls['small']!;
     final targetPath = _modelFilePath(modelSize);
     final tempPath = '$targetPath.part';
 
@@ -149,7 +149,8 @@ class AiToolsService {
     }
 
     onProgress?.call('Connecting to download $modelSize...', 0.02);
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 20);
     try {
       final req = await client.getUrl(Uri.parse(url));
       final res = await req.close();
@@ -171,7 +172,7 @@ class AiToolsService {
         received += chunk.length;
 
         final nowMs = DateTime.now().millisecondsSinceEpoch;
-        if (nowMs - lastUiUpdateMs >= 250) {
+        if (nowMs - lastUiUpdateMs >= 200) {
           lastUiUpdateMs = nowMs;
           final mb = (received / (1024 * 1024)).toStringAsFixed(0);
           if (totalBytes > 0) {
@@ -200,7 +201,8 @@ class AiToolsService {
   static Future<double> probeFps(String videoPath) async {
     try {
       final res = await Process.run(FFmpegService.ffmpegPath, ['-i', videoPath]);
-      final m = RegExp(r'(\d+(?:\.\d+)?)\s*fps').firstMatch(res.stderr.toString());
+      final m =
+          RegExp(r'(\d+(?:\.\d+)?)\s*fps').firstMatch(res.stderr.toString());
       if (m != null) {
         final fps = double.tryParse(m.group(1)!);
         if (fps != null && fps > 1 && fps < 240) return fps;
@@ -209,11 +211,11 @@ class AiToolsService {
     return 30.0;
   }
 
-  /// Full 8-Core CPU Mode Auto-Caption Generator
+  /// Fast Multi-Core (up to 16 threads) Auto-Caption Generator (Default: small)
   static Future<String> generateAutoCaptions(
     String videoPath, {
     String language = 'auto',
-    String modelSize = 'base',
+    String modelSize = 'small',
     bool burnIntoVideo = false,
     int maxWordsPerCaption = 4,
     void Function(String msg, double progress)? onProgress,
@@ -224,7 +226,7 @@ class AiToolsService {
       await downloadWhisperModel(
         modelSize,
         onProgress: (msg, dlProg) {
-          onProgress?.call(msg, (0.02 + dlProg * 0.20).clamp(0.02, 0.22));
+          onProgress?.call(msg, (0.02 + dlProg * 0.18).clamp(0.02, 0.20));
         },
       );
     }
@@ -236,7 +238,8 @@ class AiToolsService {
     }
 
     final outDir = FFmpegService.customOutputDir ?? p.dirname(videoPath);
-    final safeBaseName = _sanitizeFileName(p.basenameWithoutExtension(videoPath));
+    final safeBaseName =
+        _sanitizeFileName(p.basenameWithoutExtension(videoPath));
     final finalSrtPath = p.join(outDir, '${safeBaseName}_auto.srt');
 
     final tempDir = await Directory.systemTemp.createTemp('ff_whisper_');
@@ -245,14 +248,11 @@ class AiToolsService {
     final tempSrtPath = '$tempOutPrefix.srt';
 
     try {
-      onProgress?.call('Step 1/2: Extracting 16kHz audio...', 0.24);
+      onProgress?.call('Step 1/2: Extracting 16kHz audio...', 0.12);
       final wavProc = await Process.start(FFmpegService.ffmpegPath, [
         '-y',
         '-i',
         videoPath,
-        '-vn',
-        '-sn',
-        '-dn',
         '-ar',
         '16000',
         '-ac',
@@ -262,70 +262,110 @@ class AiToolsService {
         tempWavPath,
       ]);
       _activeProcess = wavProc;
-      await wavProc.stderr.drain();
+      final wavErr = StringBuffer();
+      await for (final line in wavProc.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())) {
+        wavErr.writeln(line);
+      }
       final wavCode = await wavProc.exitCode;
       _activeProcess = null;
       if (_cancelRequested) throw Exception('Cancelled by user.');
-      if (wavCode != 0) throw Exception('Audio extraction failed ($wavCode).');
+      if (wavCode != 0 || !File(tempWavPath).existsSync()) {
+        throw Exception('Audio extraction failed:\n$wavErr');
+      }
 
-      // Full 8 CPU Cores Mode (No GPU overhead)
-      final cpuThreads = Platform.numberOfProcessors.clamp(4, 8);
+      final cpuThreads = Platform.numberOfProcessors.clamp(2, 16);
       onProgress?.call(
-        'Transcribing ($modelSize, $cpuThreads CPU cores)...',
-        0.30,
+        'Step 2/2: Transcribing ($modelSize, $cpuThreads threads)... 0%',
+        0.20,
       );
 
-      final args = <String>[
+      final wArgs = <String>[
         '-m',
         _modelFilePath(modelSize),
         '-f',
         tempWavPath,
-        '-osrt',
-        '-of',
-        tempOutPrefix,
+        '-l',
+        language,
         '-t',
         '$cpuThreads',
         '-bs',
         '1',
         '-bo',
         '1',
-        '-nf',
-        '-pp',
+        '--print-progress',
+        '-osrt',
+        '-of',
+        tempOutPrefix,
       ];
-      if (language != 'auto') {
-        args.addAll(['-l', language]);
-      }
 
-      final wProc = await Process.start(resolvedWhisper, args);
+      final workDir = File(resolvedWhisper).existsSync()
+          ? p.dirname(resolvedWhisper)
+          : _exeDir;
+
+      final wProc = await Process.start(
+        resolvedWhisper,
+        wArgs,
+        workingDirectory: workDir,
+      );
       _activeProcess = wProc;
-      final progRx = RegExp(r'progress\s*=\s*(\d+)%');
 
-      await for (final chunk in wProc.stderr
-          .transform(const Utf8Decoder(allowMalformed: true))) {
-        final matches = progRx.allMatches(chunk);
-        if (matches.isNotEmpty) {
-          final pct = (int.tryParse(matches.last.group(1)!) ?? 0) / 100.0;
+      final progReg = RegExp(r'progress\s*=\s*(\d+)%');
+      final logBuf = StringBuffer();
+
+      void handleWhisperLine(String line) {
+        logBuf.writeln(line);
+        final pm = progReg.firstMatch(line);
+        if (pm != null) {
+          final rawPct = int.tryParse(pm.group(1)!) ?? 0;
+          final mapped = (0.20 + (rawPct / 100.0) * 0.76).clamp(0.20, 0.96);
           onProgress?.call(
-            'Transcribing ($modelSize, $cpuThreads CPU cores): ${(pct * 100).round()}%',
-            (0.30 + pct * 0.66).clamp(0.30, 0.96),
+            'Transcribing ($modelSize, $cpuThreads cores)... $rawPct%',
+            mapped,
           );
         }
       }
 
+      final outSub = wProc.stdout
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen(handleWhisperLine)
+          .asFuture();
+
+      final errSub = wProc.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen(handleWhisperLine)
+          .asFuture();
+
+      await Future.wait([outSub, errSub]);
       final wCode = await wProc.exitCode;
       _activeProcess = null;
+
       if (_cancelRequested) throw Exception('Cancelled by user.');
-      if (wCode != 0 || !File(tempSrtPath).existsSync()) {
-        throw Exception('Whisper transcription failed (code $wCode).');
+      if (wCode != 0) {
+        if (wCode == -1073741515) {
+          throw Exception(
+              'Missing Windows Visual C++ Runtime (vcruntime140.dll). Install Microsoft VC++ Redistributable x64.');
+        }
+        final details = logBuf.toString().trim();
+        throw Exception(
+            'whisper.cpp failed (code $wCode): ${details.isEmpty ? "Check whisper-cli.exe DLLs" : details}');
+      }
+
+      if (!File(tempSrtPath).existsSync()) {
+        throw Exception('Whisper finished, but SRT file was not created.');
       }
 
       await File(tempSrtPath).copy(finalSrtPath);
       if (maxWordsPerCaption > 0) {
         await _rechunkSrtByWords(finalSrtPath, maxWordsPerCaption);
       }
-      onProgress?.call('Captions ready!', 1.0);
+      onProgress?.call('Auto-captions ready: ${p.basename(finalSrtPath)}', 1.0);
       return finalSrtPath;
     } finally {
+      _activeProcess = null;
       try {
         if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
       } catch (_) {}
