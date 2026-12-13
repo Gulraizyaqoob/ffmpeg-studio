@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
@@ -1278,7 +1279,91 @@ class _HomeScreenState extends State<HomeScreen>
     String two(int n) => n.toString().padLeft(2, '0');
     return '${two(d.inHours)}:${two(d.inMinutes.remainder(60))}:${two(d.inSeconds.remainder(60))}';
   }
+  /// Interpolates Keyframes smoothly between two points at current playhead time
+  KeyframePoint? _evalKeyframes(AdvancedEffectsData fx, double t) {
+    if (fx.keyframes.isEmpty) return null;
+    if (fx.keyframes.length == 1 || t <= fx.keyframes.first.timeSec) {
+      return fx.keyframes.first;
+    }
+    if (t >= fx.keyframes.last.timeSec) {
+      return fx.keyframes.last;
+    }
+    for (int i = 0; i < fx.keyframes.length - 1; i++) {
+      final a = fx.keyframes[i];
+      final b = fx.keyframes[i + 1];
+      if (t >= a.timeSec && t <= b.timeSec) {
+        final span = (b.timeSec - a.timeSec).clamp(0.001, 99999.0);
+        final p = ((t - a.timeSec) / span).clamp(0.0, 1.0);
+        double lerp(double v1, double v2) => v1 + (v2 - v1) * p;
+        return KeyframePoint(
+          timeSec: t,
+          scale: lerp(a.scale, b.scale),
+          rotation: lerp(a.rotation, b.rotation),
+          xPos: lerp(a.xPos, b.xPos),
+          yPos: lerp(a.yPos, b.yPos),
+          opacity: lerp(a.opacity, b.opacity),
+          blur: lerp(a.blur, b.blur),
+        );
+      }
+    }
+    return fx.keyframes.last;
+  }
 
+  /// Applies Live Blur, Mask & Blending Mode to Preview Widget
+  Widget _applyLiveEffects({
+    required Widget child,
+    required AdvancedEffectsData? fx,
+    required double blurSigma,
+  }) {
+    Widget result = child;
+
+    // 1. Live Blur (Gaussian / Box / Motion)
+    if (blurSigma > 0.1) {
+      final isMotion = fx?.blurType == 'motion';
+      result = ImageFiltered(
+        imageFilter: ui.ImageFilter.blur(
+          sigmaX: blurSigma,
+          sigmaY: isMotion ? (blurSigma * 0.15) : blurSigma,
+          tileMode: TileMode.decal,
+        ),
+        child: result,
+      );
+    }
+
+    // 2. Live Mask (Rectangle / Circle / Split H / Split V + Invert)
+    if (fx != null && fx.maskType != 'none') {
+      result = ClipPath(
+        clipper: _StudioMaskClipper(
+          maskType: fx.maskType,
+          maskSize: fx.maskSize,
+          invert: fx.maskInvert,
+        ),
+        child: result,
+      );
+    }
+
+    // 3. Live Blending Mode
+    if (fx != null && fx.blendMode != 'normal') {
+      const modeMap = {
+        'multiply': BlendMode.multiply,
+        'screen': BlendMode.screen,
+        'overlay': BlendMode.overlay,
+        'darken': BlendMode.darken,
+        'lighten': BlendMode.lighten,
+        'addition': BlendMode.plus,
+        'difference': BlendMode.difference,
+      };
+      final mode = modeMap[fx.blendMode];
+      if (mode != null) {
+        result = ColorFiltered(
+          colorFilter: ColorFilter.mode(Colors.white.withAlpha(235), mode),
+          child: result,
+        );
+      }
+    }
+
+    return result;
+  }
   List<double> _buildColorMatrix() {
     final s = _saturation, c = _contrast, b = _brightness * 255.0;
     final sr = (1.0 - s) * 0.2126,
@@ -3511,35 +3596,16 @@ appBar: _isFullScreen
                                                                   .clamp(1.0,
                                                                       9999.0);
 
-                                                          final clipScale =
-                                                              activeClip
-                                                                      ?.scale ??
-                                                                  1.0;
-                                                          final clipRotRad =
-                                                              ((activeClip
-                                                                          ?.rotation ??
-                                                                      0.0) *
-                                                                  math.pi /
-                                                                  180.0);
-                                                          final clipOpacity =
-                                                              (activeClip
-                                                                          ?.opacity ??
-                                                                      1.0)
-                                                                  .clamp(
-                                                                      0.0, 1.0);
-                                                          final dx =
-                                                              ((activeClip
-                                                                              ?.xPos ??
-                                                                          0.5) -
-                                                                      0.5) *
-                                                                  canvasW;
-                                                          final dy =
-                                                              ((activeClip
-                                                                              ?.yPos ??
-                                                                          0.5) -
-                                                                      0.5) *
-                                                                  canvasH;
+final activeFx = activeClip != null ? EffectsStore.of(activeClip.id) : null;
+final kf = activeFx != null ? _evalKeyframes(activeFx, _currentSec) : null;
 
+final clipScale = kf?.scale ?? activeClip?.scale ?? 1.0;
+final clipRotRad = ((kf?.rotation ?? activeClip?.rotation ?? 0.0) * math.pi / 180.0);
+final clipOpacity = (kf?.opacity ?? activeClip?.opacity ?? 1.0).clamp(0.0, 1.0);
+final dx = ((kf?.xPos ?? activeClip?.xPos ?? 0.5) - 0.5) * canvasW;
+final dy = ((kf?.yPos ?? activeClip?.yPos ?? 0.5) - 0.5) * canvasH;
+final blurSigma = kf?.blur ?? activeFx?.blurStrength ?? 0.0;
+                                                         
                                                           return Stack(
                                                             fit:
                                                                 StackFit.expand,
@@ -3561,20 +3627,18 @@ appBar: _isFullScreen
                                                                         .scale(
                                                                       scale:
                                                                           clipScale,
-                                                                      child:
-                                                                          ColorFiltered(
-                                                                        colorFilter:
-                                                                            ColorFilter.matrix(_buildColorMatrix()),
-                                                                        child:
-                                                                            Video(
-                                                                          controller:
-                                                                              _videoController,
-                                                                          fit: BoxFit
-                                                                              .contain,
-                                                                          controls: (state) =>
-                                                                              const SizedBox.shrink(),
-                                                                        ),
-                                                                      ),
+                                                                        child: _applyLiveEffects(
+  fx: activeFx,
+  blurSigma: blurSigma,
+  child: ColorFiltered(
+    colorFilter: ColorFilter.matrix(_buildColorMatrix()),
+    child: Video(
+      controller: _videoController,
+      fit: BoxFit.contain,
+      controls: (state) => const SizedBox.shrink(),
+    ),
+  ),
+),
                                                                     ),
                                                                   ),
                                                                 ),
@@ -4254,6 +4318,7 @@ appBar: _isFullScreen
           selectedCaption: _selectedCaption,
           captionStyle: _captionStyle,
           totalSec: _totalSec,
+          currentSec: _currentSec,
           isProcessing: _isProcessing,
           textController: _propTextController,
           onChanged: () {
@@ -5571,5 +5636,62 @@ appBar: _isFullScreen
         ),
       ],
     );
+  }
+}
+class _StudioMaskClipper extends CustomClipper<Path> {
+  final String maskType;
+  final double maskSize;
+  final bool invert;
+
+  _StudioMaskClipper({
+    required this.maskType,
+    required this.maskSize,
+    required this.invert,
+  });
+
+  @override
+  Path getClip(Size size) {
+    final w = size.width;
+    final h = size.height;
+    final s = maskSize.clamp(0.1, 1.0);
+    final shape = Path();
+
+    switch (maskType) {
+      case 'circle':
+        final rw = w * s;
+        final rh = h * s;
+        shape.addOval(Rect.fromCenter(
+          center: Offset(w / 2, h / 2),
+          width: rw,
+          height: rh,
+        ));
+        break;
+      case 'split_h':
+        shape.addRect(Rect.fromLTWH(0, 0, w, h * s));
+        break;
+      case 'split_v':
+        shape.addRect(Rect.fromLTWH(0, 0, w * s, h));
+        break;
+      default: // rectangle
+        final rw = w * s;
+        final rh = h * s;
+        shape.addRect(Rect.fromCenter(
+          center: Offset(w / 2, h / 2),
+          width: rw,
+          height: rh,
+        ));
+        break;
+    }
+
+    if (!invert) return shape;
+    final full = Path()..addRect(Rect.fromLTWH(0, 0, w, h));
+    return Path.combine(PathOperation.difference, full, shape);
+  }
+
+  @override
+  bool shouldReclip(covariant _StudioMaskClipper oldClipper) {
+    return oldClipper.maskType != maskType ||
+        oldClipper.maskSize != maskSize ||
+        oldClipper.invert != invert;
   }
 }
