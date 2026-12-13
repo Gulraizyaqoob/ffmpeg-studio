@@ -29,6 +29,7 @@ class AiToolsService {
   static const Map<String, String> supportedLanguages = {
     'auto': 'Auto Detect',
     'ur': 'Urdu (اردو)',
+    'ur-roman': 'Roman Urdu (ABC)',
     'hi': 'Hindi (हिन्दी)',
     'en': 'English',
     'ar': 'Arabic (العربية)',
@@ -280,14 +281,17 @@ class AiToolsService {
         'Step 2/2: Transcribing ($modelSize, $cpuThreads threads)... 0%',
         0.20,
       );
-
+final isRomanUrdu = language == 'ur-roman';
+      final whisperLangArg = isRomanUrdu ? 'ur' : language;
+      final isRomanUrdu = language == 'ur-roman';
+   final whisperLangArg = isRomanUrdu ? 'ur' : language;
       final wArgs = <String>[
         '-m',
         _modelFilePath(modelSize),
         '-f',
         tempWavPath,
         '-l',
-        language,
+        whisperLangArg,
         '-t',
         '$cpuThreads',
         '-bs',
@@ -359,6 +363,9 @@ class AiToolsService {
       }
 
       await File(tempSrtPath).copy(finalSrtPath);
+      if (isRomanUrdu) {
+        await _convertSrtToRomanUrdu(finalSrtPath);
+      }
       if (maxWordsPerCaption > 0) {
         await _rechunkSrtByWords(finalSrtPath, maxWordsPerCaption);
       }
@@ -970,3 +977,48 @@ sf.write(sys.argv[6], samples, sr)
     await saveCaptionsToSrt(srtPath, chunked);
   }
 }
+static Future<void> _convertSrtToRomanUrdu(String srtPath) async {
+    final captions = await loadCaptionsFromSrt(srtPath);
+    if (captions.isEmpty) return;
+    for (final cap in captions) {
+      cap.text = _urduToRoman(cap.text);
+    }
+    await saveCaptionsToSrt(srtPath, captions);
+  }
+
+  static String _urduToRoman(String input) {
+    const wordMap = {
+      'السلام': 'Assalam', 'علیکم': 'Alaikum', 'اور': 'aur', 'ہے': 'hai',
+      'ہیں': 'hain', 'تھا': 'tha', 'تھی': 'thi', 'تھے': 'the', 'کو': 'ko',
+      'کا': 'ka', 'کی': 'ki', 'کے': 'ke', 'میں': 'mein', 'پر': 'par',
+      'سے': 'se', 'نے': 'ne', 'یہ': 'yeh', 'وہ': 'woh', 'اس': 'is',
+      'ان': 'un', 'ہم': 'hum', 'آپ': 'aap', 'تم': 'tum', 'نہیں': 'nahi',
+      'بھی': 'bhi', 'تو': 'to', 'اب': 'ab', 'جب': 'jab', 'تب': 'tab',
+      'کیا': 'kya', 'کیوں': 'kyun', 'کیسے': 'kaise', 'کب': 'kab',
+      'کہاں': 'kahan', 'بہت': 'bohot', 'اچھا': 'achha', 'ویڈیو': 'video',
+      'چینل': 'channel', 'دوستو': 'dosto', 'آج': 'aaj', 'بات': 'baat',
+      'کرنا': 'karna', 'کرتے': 'karte', 'ہو': 'ho', 'ہوں': 'hoon',
+    };
+    const charMap = {
+      'آ': 'aa', 'ا': 'a', 'أ': 'a', 'ب': 'b', 'پ': 'p', 'ت': 't', 'ٹ': 't',
+      'ث': 's', 'ج': 'j', 'چ': 'ch', 'ح': 'h', 'خ': 'kh', 'د': 'd', 'ڈ': 'd',
+      'ذ': 'z', 'ر': 'r', 'ڑ': 'r', 'ز': 'z', 'ژ': 'zh', 'س': 's', 'ش': 'sh',
+      'ص': 's', 'ض': 'z', 'ط': 't', 'ظ': 'z', 'ع': 'a', 'غ': 'gh', 'ف': 'f',
+      'ق': 'q', 'ک': 'k', 'گ': 'g', 'ل': 'l', 'م': 'm', 'ن': 'n', 'ں': 'n',
+      'و': 'o', 'ہ': 'h', 'ھ': 'h', 'ء': '', 'ی': 'i', 'ے': 'e', '؟': '?',
+      '۔': '.', '،': ',',
+    };
+
+    return input.split('\n').map((line) {
+      return line.split(RegExp(r'\s+')).map((word) {
+        if (word.isEmpty) return '';
+        if (wordMap.containsKey(word)) return wordMap[word]!;
+        final buf = StringBuffer();
+        for (int i = 0; i < word.length; i++) {
+          final ch = word[i];
+          buf.write(charMap[ch] ?? ch);
+        }
+        return buf.toString();
+      }).join(' ');
+    }).join('\n');
+  }
