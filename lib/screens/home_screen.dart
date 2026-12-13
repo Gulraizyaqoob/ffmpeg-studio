@@ -17,6 +17,22 @@ import '../widgets/timeline_panel.dart';
 import '../widgets/ai_tools_tab.dart';
 import '../widgets/shortcut_handler.dart';
 
+class _MediaPoolItem {
+  final String id;
+  final String path;
+  final String name;
+  final String kind; // video, audio, image, srt
+  String binName;
+
+  _MediaPoolItem({
+    required this.id,
+    required this.path,
+    required this.name,
+    required this.kind,
+    required this.binName,
+  });
+}
+
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -32,13 +48,13 @@ class _HomeScreenState extends State<HomeScreen>
 
   final List<TimelineLayer> _layers = [];
   final Map<String, LayerStyle> _layerStyles = {};
-  final Map<String, String> _layerFontFamilies = {}; // layerId -> loaded FontLoader family
+  final Map<String, String> _layerFontFamilies = {};
   String? _selectedLayerId;
 
-  // Project Bins (Folders inside Resources panel)
+  // Isolated Project Media Pool (Resources Panel) & Bins
+  final List<_MediaPoolItem> _mediaPool = [];
   final List<String> _bins = ['Main Bin'];
   String _activeBinFilter = 'ALL';
-  final Map<String, String> _resourceBinMap = {};
 
   // Non-Destructive C1 Captions Track
   final List<CaptionItem> _captions = [];
@@ -83,6 +99,7 @@ class _HomeScreenState extends State<HomeScreen>
   Duration _totalDur = const Duration(seconds: 30);
   double _currentVideoFps = 30.0;
   double _videoAspectRatio = 16.0 / 9.0;
+  String _aspectRatioMode = 'auto'; // auto, 16:9, 9:16, 1:1
   String _videoResolutionBadge = '';
   bool _isPlaying = false;
   double _volume = 100.0;
@@ -118,7 +135,7 @@ class _HomeScreenState extends State<HomeScreen>
   double _textStrokeWidth = 2.0;
 
   String _whisperLang = 'auto';
-  String _whisperModel = 'base'; // Lightweight 148MB bundled model by default
+  String _whisperModel = 'base';
   int _maxWordsPerCaption = 4;
   String _karaokeHighlightColor = '#06B6D4';
 
@@ -146,10 +163,21 @@ class _HomeScreenState extends State<HomeScreen>
   String _wmTextColor = '#FFFFFF';
 
   String? _replaceAudioPath;
-  String? _srtPath;
-  bool _styledPopUpSrt = true;
 
   bool get _isAnyBusy => _isProcessing || _isCaptioning;
+
+  double get _effectivePreviewRatio {
+    switch (_aspectRatioMode) {
+      case '16:9':
+        return 16.0 / 9.0;
+      case '9:16':
+        return 9.0 / 16.0;
+      case '1:1':
+        return 1.0;
+      default:
+        return _videoAspectRatio;
+    }
+  }
 
   void _syncSpinner() {
     if (_isAnyBusy) {
@@ -162,7 +190,6 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
-  /// Dynamically registers any local .ttf / .otf font into Flutter runtime for Live Preview
   Future<String?> _registerLocalFont(String fontPath) async {
     try {
       final file = File(fontPath);
@@ -325,24 +352,17 @@ class _HomeScreenState extends State<HomeScreen>
     });
   }
 
-  String _binForResource(String resId) =>
-      _resourceBinMap[resId] ?? (_bins.isNotEmpty ? _bins.first : 'Main Bin');
-
-  bool _matchesActiveBin(String resId) {
-    if (_activeBinFilter == 'ALL') return true;
-    return _binForResource(resId) == _activeBinFilter;
-  }
-
   Future<void> _showCreateBinDialog() async {
     final nameCtrl = TextEditingController();
     final created = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF151E32),
-        title: const Text('New Resource Bin', style: TextStyle(fontSize: 14)),
+        title: const Text('New Resource Bin', style: TextStyle(fontSize: 13)),
         content: TextField(
           controller: nameCtrl,
           autofocus: true,
+          style: const TextStyle(fontSize: 12),
           decoration: const InputDecoration(
             labelText: 'Bin Name (e.g. Intros, Voiceovers)',
             isDense: true,
@@ -544,9 +564,39 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+  /// Adds media ONLY to the Resources Media Pool (does NOT auto-insert into Timeline)
+  void _addFileToMediaPool(String path) {
+    if (!File(path).existsSync()) return;
+    if (_mediaPool.any((m) => m.path == path)) return;
+
+    final ext = p.extension(path).toLowerCase();
+    const audioExts = {'.mp3', '.wav', '.m4a', '.aac', '.ogg'};
+    const imageExts = {'.png', '.jpg', '.jpeg', '.webp'};
+    final kind = ext == '.srt'
+        ? 'srt'
+        : audioExts.contains(ext)
+            ? 'audio'
+            : imageExts.contains(ext)
+                ? 'image'
+                : 'video';
+
+    final targetBin = _activeBinFilter == 'ALL' ? _bins.first : _activeBinFilter;
+    setState(() {
+      _mediaPool.add(_MediaPoolItem(
+        id: 'res_${DateTime.now().microsecondsSinceEpoch}_${_mediaPool.length}',
+        path: path,
+        name: p.basename(path),
+        kind: kind,
+        binName: targetBin,
+      ));
+      _statusMessage =
+          'Imported to Resources: ${p.basename(path)} (Drag to Timeline to use)';
+    });
+  }
+
   Future<void> _importAnyResource() async {
     final res = await FilePicker.platform.pickFiles(
-      dialogTitle: 'Import Project Resource (Video, Audio, Image, SRT)',
+      dialogTitle: 'Import Media to Resources Bin (Video, Audio, Image, SRT)',
       allowMultiple: true,
       type: FileType.custom,
       allowedExtensions: [
@@ -568,12 +618,14 @@ class _HomeScreenState extends State<HomeScreen>
     );
     if (res == null) return;
     for (final path in res.paths.whereType<String>()) {
-      await _addMediaToTimeline(path, autoPlay: false);
+      _addFileToMediaPool(path);
     }
   }
 
   Future<void> _addMediaToTimeline(String path, {bool autoPlay = false}) async {
     if (!File(path).existsSync()) return;
+    _addFileToMediaPool(path);
+
     final ext = p.extension(path).toLowerCase();
     const audioExts = {'.mp3', '.wav', '.m4a', '.aac', '.ogg'};
     const imageExts = {'.png', '.jpg', '.jpeg', '.webp'};
@@ -584,7 +636,6 @@ class _HomeScreenState extends State<HomeScreen>
     }
 
     _pushHistory();
-    final targetBin = _activeBinFilter == 'ALL' ? _bins.first : _activeBinFilter;
 
     if (audioExts.contains(ext)) {
       final dur = await ClipService.probeDurationSec(path);
@@ -599,12 +650,11 @@ class _HomeScreenState extends State<HomeScreen>
       setState(() {
         _layers.add(newLayer);
         _layerStyles.putIfAbsent(newLayer.id, () => LayerStyle());
-        _resourceBinMap[newLayer.id] = targetBin;
         _selectedLayerId = newLayer.id;
         _selectedClipId = null;
         _selectedCaptionId = null;
         _selectedTab = 0;
-        _statusMessage = 'Added Audio: ${p.basename(path)}';
+        _statusMessage = 'Added Audio to Timeline: ${p.basename(path)}';
       });
       return;
     }
@@ -623,12 +673,11 @@ class _HomeScreenState extends State<HomeScreen>
       setState(() {
         _layers.add(newLayer);
         _layerStyles[newLayer.id] = LayerStyle();
-        _resourceBinMap[newLayer.id] = targetBin;
         _selectedLayerId = newLayer.id;
         _selectedClipId = null;
         _selectedCaptionId = null;
         _selectedTab = 0;
-        _statusMessage = 'Added Image Layer: ${p.basename(path)}';
+        _statusMessage = 'Added Image to Timeline: ${p.basename(path)}';
       });
       return;
     }
@@ -652,16 +701,110 @@ class _HomeScreenState extends State<HomeScreen>
 
     setState(() {
       _clips.add(newClip);
-      _resourceBinMap[newClip.id] = targetBin;
       _selectedClipId = newClip.id;
       _selectedClipTarget = 'video';
       _selectedLayerId = null;
       _selectedCaptionId = null;
       _selectedTab = 0;
-      _statusMessage = 'Loaded on V1 + A1: ${newClip.name}';
+      _statusMessage = 'Added to Timeline (V1 + A1): ${newClip.name}';
     });
 
     await _loadPreview(path, autoPlay: autoPlay);
+  }
+
+  /// Moves a V1 clip up to V2, or an A1 clip audio down to A2
+  void _handleMoveClipTrack(VideoClipItem clip, String target, int direction) {
+    _pushHistory();
+    if (target == 'video' && direction < 0) {
+      // Move Video from V1 -> V2 Overlay Track
+      final newLayer = TimelineLayer(
+        id: 'v2_${DateTime.now().microsecondsSinceEpoch}',
+        type: 'video',
+        name: clip.name,
+        content: clip.path,
+        startSec: clip.startSec,
+        endSec: clip.endSec,
+        position: 'center',
+        size: 320,
+      );
+      setState(() {
+        _clips.removeWhere((c) => c.id == clip.id);
+        _layers.add(newLayer);
+        _layerStyles[newLayer.id] = LayerStyle();
+        _selectedClipId = null;
+        _selectedLayerId = newLayer.id;
+        _statusMessage = 'Moved "${clip.name}" from V1 → V2';
+      });
+    } else if (target == 'audio' && direction > 0 && clip.hasAudio) {
+      // Move Audio from A1 -> A2 Audio Track
+      final newAudio = TimelineLayer(
+        id: 'a2_${DateTime.now().microsecondsSinceEpoch}',
+        type: 'audio',
+        name: '${clip.name} (Audio)',
+        content: clip.path,
+        startSec: clip.startSec,
+        endSec: clip.endSec,
+      );
+      setState(() {
+        clip.hasAudio = false;
+        _layers.add(newAudio);
+        _layerStyles[newAudio.id] = LayerStyle();
+        _selectedClipId = null;
+        _selectedLayerId = newAudio.id;
+        _statusMessage = 'Moved "${clip.name}" audio from A1 → A2';
+      });
+      _player.setVolume(0.0);
+    }
+  }
+
+  /// Reorders V2 <-> V3 or A2 <-> A3 tracks vertically (and moves V2 video back down to V1)
+  void _handleMoveLayerTrack(int idx, int direction) {
+    if (idx < 0 || idx >= _layers.length) return;
+    final layer = _layers[idx];
+    final isAudio = layer.type == 'audio' || layer.type == 'empty_audio';
+
+    // Find nearest track in same group (visual or audio)
+    int step = isAudio ? direction : -direction;
+    int target = idx + step;
+    while (target >= 0 && target < _layers.length) {
+      final targetIsAudio = _layers[target].type == 'audio' ||
+          _layers[target].type == 'empty_audio';
+      if (targetIsAudio == isAudio) {
+        _pushHistory();
+        setState(() {
+          final item = _layers.removeAt(idx);
+          _layers.insert(target, item);
+          _statusMessage =
+              'Moved "${item.name}" track ${direction < 0 ? "Up" : "Down"}';
+        });
+        return;
+      }
+      target += step;
+    }
+
+    // If a V2 video layer is dragged down past the bottom visual track, put it back on V1
+    if (!isAudio && direction > 0 && layer.type == 'video') {
+      _pushHistory();
+      final dur = (layer.endSec - layer.startSec).clamp(0.5, 99999.0);
+      final restoredClip = VideoClipItem(
+        id: 'v1_${DateTime.now().microsecondsSinceEpoch}',
+        path: layer.content,
+        name: layer.name,
+        startSec: layer.startSec,
+        durationSec: dur,
+        sourceDurationSec: dur,
+        hasAudio: true,
+        isAudioLinked: true,
+      );
+      setState(() {
+        _layers.removeAt(idx);
+        _clips.add(restoredClip);
+        _selectedLayerId = null;
+        _selectedClipId = restoredClip.id;
+        _selectedClipTarget = 'video';
+        _statusMessage = 'Moved "${layer.name}" back to V1';
+      });
+    }
   }
 
   void _handleAddLayerAction(String type) {
@@ -920,8 +1063,6 @@ class _HomeScreenState extends State<HomeScreen>
         strokeColor: '#FFFFFF',
         strokeWidth: 3.0,
       );
-      _resourceBinMap[newLayer.id] =
-          _activeBinFilter == 'ALL' ? _bins.first : _activeBinFilter;
       _selectedLayerId = newLayer.id;
       _selectedClipId = null;
       _selectedCaptionId = null;
@@ -1223,7 +1364,7 @@ class _HomeScreenState extends State<HomeScreen>
     if (result != null) {
       final newPaths = result.paths.whereType<String>().toList();
       for (final path in newPaths) {
-        await _addMediaToTimeline(path, autoPlay: false);
+        _addFileToMediaPool(path);
       }
     }
   }
@@ -1408,31 +1549,35 @@ class _HomeScreenState extends State<HomeScreen>
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
           backgroundColor: const Color(0xFF151E32),
-          title: Text(type == 'audio'
-              ? 'Add Audio Layer (Bottom Track)'
-              : 'Add ${type.toUpperCase()} Layer (Top Track)'),
+          title: Text(
+              type == 'audio'
+                  ? 'Add Audio Layer'
+                  : 'Add ${type.toUpperCase()} Layer',
+              style: const TextStyle(fontSize: 13)),
           content: SizedBox(
-            width: 360,
+            width: 340,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 if (type == 'text') ...[
                   TextField(
                       controller: textCtrl,
+                      style: const TextStyle(fontSize: 12),
                       decoration:
                           const InputDecoration(labelText: 'Layer Text')),
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 8),
                 ] else ...[
                   Text('File: ${p.basename(pickedFile!)}',
                       style: const TextStyle(
-                          fontSize: 12, color: Color(0xFF06B6D4))),
-                  const SizedBox(height: 10),
+                          fontSize: 11.5, color: Color(0xFF06B6D4))),
+                  const SizedBox(height: 8),
                 ],
                 Row(
                   children: [
                     Expanded(
                       child: TextField(
                         controller: startCtrl,
+                        style: const TextStyle(fontSize: 12),
                         keyboardType: TextInputType.number,
                         decoration:
                             const InputDecoration(labelText: 'Start (sec)'),
@@ -1442,6 +1587,7 @@ class _HomeScreenState extends State<HomeScreen>
                     Expanded(
                       child: TextField(
                         controller: endCtrl,
+                        style: const TextStyle(fontSize: 12),
                         keyboardType: TextInputType.number,
                         decoration:
                             const InputDecoration(labelText: 'End (sec)'),
@@ -1450,11 +1596,11 @@ class _HomeScreenState extends State<HomeScreen>
                   ],
                 ),
                 if (type != 'audio') ...[
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 8),
                   DropdownButtonFormField<String>(
                     value: pos,
-                    decoration: const InputDecoration(
-                        labelText: 'Initial Position (Draggable)'),
+                    style: const TextStyle(fontSize: 12, color: Colors.white),
+                    decoration: const InputDecoration(labelText: 'Position'),
                     items: const [
                       DropdownMenuItem(
                           value: 'top_left', child: Text('Top Left')),
@@ -1472,12 +1618,14 @@ class _HomeScreenState extends State<HomeScreen>
                     onChanged: (v) =>
                         setDialogState(() => pos = v ?? 'center'),
                   ),
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 8),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text(type == 'image' ? 'Width (px):' : 'Font Size:'),
-                      Text('${size.round()}'),
+                      Text(type == 'image' ? 'Width (px):' : 'Font Size:',
+                          style: const TextStyle(fontSize: 11)),
+                      Text('${size.round()}',
+                          style: const TextStyle(fontSize: 11)),
                     ],
                   ),
                   Slider(
@@ -2088,25 +2236,18 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
+  /// Isolated Project Resources Bin: Double-Click to Import, Drag & Drop to Timeline
   Widget _buildProjectResourcesPanel() {
-    final usedLayers = _exportableLayers;
-    final filteredClips =
-        _clips.where((c) => _matchesActiveBin(c.id)).toList();
-    final filteredAudio = usedLayers
-        .where((l) => l.type == 'audio' && _matchesActiveBin(l.id))
-        .toList();
-    final filteredGraphics = usedLayers
-        .where((l) => l.type != 'audio' && _matchesActiveBin(l.id))
-        .toList();
-    final totalCount =
-        _clips.length + usedLayers.length + (_captions.isNotEmpty ? 1 : 0);
+    final visibleItems = _activeBinFilter == 'ALL'
+        ? _mediaPool
+        : _mediaPool.where((m) => m.binName == _activeBinFilter).toList();
 
     return Container(
-      width: 230,
+      width: 228,
       margin: const EdgeInsets.fromLTRB(10, 8, 4, 2),
       decoration: BoxDecoration(
         color: const Color(0xFF151E32),
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(10),
         border: Border.all(color: Colors.white.withAlpha(18)),
       ),
       child: Column(
@@ -2116,21 +2257,21 @@ class _HomeScreenState extends State<HomeScreen>
             decoration: BoxDecoration(
               color: const Color(0xFF0F172A),
               borderRadius:
-                  const BorderRadius.vertical(top: Radius.circular(12)),
+                  const BorderRadius.vertical(top: Radius.circular(10)),
               border: Border(
                   bottom: BorderSide(color: Colors.white.withAlpha(18))),
             ),
             child: Row(
               children: [
                 const Icon(Icons.perm_media_rounded,
-                    size: 14, color: Color(0xFF06B6D4)),
+                    size: 13.5, color: Color(0xFF06B6D4)),
                 const SizedBox(width: 5),
                 const Expanded(
                   child: Text(
                     'Resources',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold),
+                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
                   ),
                 ),
                 Container(
@@ -2138,12 +2279,12 @@ class _HomeScreenState extends State<HomeScreen>
                       const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
                   decoration: BoxDecoration(
                     color: const Color(0xFF06B6D4).withAlpha(35),
-                    borderRadius: BorderRadius.circular(9),
+                    borderRadius: BorderRadius.circular(8),
                   ),
                   child: Text(
-                    '$totalCount',
+                    '${_mediaPool.length}',
                     style: const TextStyle(
-                      fontSize: 10,
+                      fontSize: 9.5,
                       fontWeight: FontWeight.bold,
                       color: Color(0xFF06B6D4),
                     ),
@@ -2157,7 +2298,7 @@ class _HomeScreenState extends State<HomeScreen>
                     borderRadius: BorderRadius.circular(5),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 6, vertical: 3),
+                          horizontal: 5, vertical: 2.5),
                       decoration: BoxDecoration(
                         color: Colors.amberAccent.withAlpha(25),
                         borderRadius: BorderRadius.circular(5),
@@ -2168,11 +2309,11 @@ class _HomeScreenState extends State<HomeScreen>
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(Icons.create_new_folder_rounded,
-                              size: 12, color: Colors.amberAccent),
-                          SizedBox(width: 3),
+                              size: 11, color: Colors.amberAccent),
+                          SizedBox(width: 2.5),
                           Text('Bin',
                               style: TextStyle(
-                                  fontSize: 9.5,
+                                  fontSize: 9,
                                   fontWeight: FontWeight.bold,
                                   color: Colors.amberAccent)),
                         ],
@@ -2182,18 +2323,18 @@ class _HomeScreenState extends State<HomeScreen>
                 ),
                 const SizedBox(width: 4),
                 Tooltip(
-                  message: 'Import Media (Video / Audio / Image / SRT)',
+                  message: 'Import Media (or Double-Click anywhere below)',
                   child: InkWell(
                     onTap: _isProcessing ? null : _importAnyResource,
                     borderRadius: BorderRadius.circular(5),
                     child: Container(
-                      padding: const EdgeInsets.all(3.5),
+                      padding: const EdgeInsets.all(3),
                       decoration: BoxDecoration(
                         color: const Color(0xFFA855F7).withAlpha(45),
                         borderRadius: BorderRadius.circular(5),
                       ),
                       child: const Icon(Icons.add_rounded,
-                          size: 13, color: Colors.white),
+                          size: 12.5, color: Colors.white),
                     ),
                   ),
                 ),
@@ -2201,8 +2342,8 @@ class _HomeScreenState extends State<HomeScreen>
             ),
           ),
           Container(
-            height: 28,
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            height: 26,
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3.5),
             decoration: BoxDecoration(
               color: const Color(0xFF0B1120),
               border: Border(
@@ -2217,166 +2358,190 @@ class _HomeScreenState extends State<HomeScreen>
             ),
           ),
           Expanded(
-            child: totalCount == 0
-                ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.folder_open_rounded,
-                              size: 26, color: Colors.white.withAlpha(55)),
-                          const SizedBox(height: 6),
-                          const Text(
-                            'No Resources Yet',
-                            style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
-                                color: Colors.white60),
-                          ),
-                          const SizedBox(height: 8),
-                          OutlinedButton.icon(
-                            style: OutlinedButton.styleFrom(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 9, vertical: 5),
-                              minimumSize: Size.zero,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onDoubleTap: _isProcessing ? null : _importAnyResource,
+              child: visibleItems.isEmpty
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.folder_open_rounded,
+                                size: 24, color: Colors.white.withAlpha(55)),
+                            const SizedBox(height: 6),
+                            const Text(
+                              'Double-Click to Import Media',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.white60),
                             ),
-                            onPressed:
-                                _isProcessing ? null : _importAnyResource,
-                            icon: const Icon(Icons.add_rounded, size: 13),
-                            label: const Text('Import Media',
-                                style: TextStyle(fontSize: 10.5)),
-                          ),
-                        ],
+                            const SizedBox(height: 3),
+                            const Text(
+                              'Then Drag & Drop items onto Timeline',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                  fontSize: 9, color: Colors.white38),
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                  )
-                : ListView(
-                    padding: const EdgeInsets.all(7),
-                    children: [
-                      if (filteredClips.isNotEmpty) ...[
-                        _resourceSectionTitle(
-                            'VIDEOS (${filteredClips.length})'),
-                        for (final clip in filteredClips)
-                          _resourceTile(
-                            resId: clip.id,
-                            icon: Icons.videocam_rounded,
-                            accent: const Color(0xFF06B6D4),
-                            title: clip.name,
-                            subtitle:
-                                'V1 • ${clip.durationSec.toStringAsFixed(1)}s',
-                            isSelected: clip.id == _selectedClipId,
-                            onTap: () => _selectClip(clip, 'video'),
-                            onDelete: () {
-                              _pushHistory();
-                              setState(() {
-                                _clips.removeWhere((c) => c.id == clip.id);
-                                _resourceBinMap.remove(clip.id);
-                                if (_selectedClipId == clip.id) {
-                                  _selectedClipId = null;
-                                }
-                              });
-                            },
+                    )
+                  : ListView(
+                      padding: const EdgeInsets.all(6),
+                      children: [
+                        for (final item in visibleItems)
+                          _draggableMediaTile(item),
+                        const SizedBox(height: 16),
+                        const Center(
+                          child: Text(
+                            'Double-click empty area to import • Drag to Timeline',
+                            textAlign: TextAlign.center,
+                            style:
+                                TextStyle(fontSize: 8.5, color: Colors.white30),
                           ),
-                      ],
-                      if (filteredAudio.isNotEmpty) ...[
-                        _resourceSectionTitle(
-                            'AUDIO (${filteredAudio.length})'),
-                        for (final layer in filteredAudio)
-                          _resourceTile(
-                            resId: layer.id,
-                            icon: Icons.audiotrack_rounded,
-                            accent: Colors.greenAccent,
-                            title: layer.name,
-                            subtitle:
-                                'Audio • ${(layer.endSec - layer.startSec).toStringAsFixed(1)}s',
-                            isSelected: layer.id == _selectedLayerId,
-                            onTap: () => _selectLayer(layer),
-                            onDelete: () {
-                              final idx = _layers.indexOf(layer);
-                              if (idx != -1) {
-                                _pushHistory();
-                                setState(() {
-                                  if (_selectedLayerId == layer.id) {
-                                    _selectedLayerId = null;
-                                  }
-                                  _layerStyles.remove(layer.id);
-                                  _resourceBinMap.remove(layer.id);
-                                  _layers.removeAt(idx);
-                                });
-                              }
-                            },
-                          ),
-                      ],
-                      if (filteredGraphics.isNotEmpty) ...[
-                        _resourceSectionTitle(
-                            'OVERLAYS (${filteredGraphics.length})'),
-                        for (final layer in filteredGraphics)
-                          _resourceTile(
-                            resId: layer.id,
-                            icon: layer.type == 'image'
-                                ? Icons.image_rounded
-                                : layer.type == 'shape'
-                                    ? Icons.category_rounded
-                                    : Icons.title_rounded,
-                            accent: layer.type == 'shape'
-                                ? Colors.amberAccent
-                                : layer.type == 'text'
-                                    ? const Color(0xFFA855F7)
-                                    : const Color(0xFF06B6D4),
-                            title: layer.name,
-                            subtitle: layer.type.toUpperCase(),
-                            isSelected: layer.id == _selectedLayerId,
-                            onTap: () => _selectLayer(layer),
-                            onDelete: () {
-                              final idx = _layers.indexOf(layer);
-                              if (idx != -1) {
-                                _pushHistory();
-                                setState(() {
-                                  if (_selectedLayerId == layer.id) {
-                                    _selectedLayerId = null;
-                                  }
-                                  _layerStyles.remove(layer.id);
-                                  _layerFontFamilies.remove(layer.id);
-                                  _resourceBinMap.remove(layer.id);
-                                  _layers.removeAt(idx);
-                                });
-                              }
-                            },
-                          ),
-                      ],
-                      if (_captions.isNotEmpty && _activeBinFilter == 'ALL') ...[
-                        _resourceSectionTitle('CAPTIONS (C1)'),
-                        _resourceTile(
-                          resId: 'c1_captions',
-                          icon: Icons.closed_caption_rounded,
-                          accent: const Color(0xFFFACC15),
-                          title: _activeSrtPath != null
-                              ? p.basename(_activeSrtPath!)
-                              : 'C1 Captions Track',
-                          subtitle: '${_captions.length} blocks',
-                          isSelected: _selectedCaptionId != null,
-                          onTap: () {
-                            if (_captions.isNotEmpty) {
-                              _selectCaption(_captions.first);
-                              setState(() => _selectedTab = 1);
-                            }
-                          },
-                          onDelete: () {
-                            _pushHistory();
-                            setState(() {
-                              _captions.clear();
-                              _selectedCaptionId = null;
-                              _activeSrtPath = null;
-                            });
-                          },
                         ),
                       ],
-                    ],
-                  ),
+                    ),
+            ),
           ),
         ],
       ),
+    );
+  }
+
+  Widget _draggableMediaTile(_MediaPoolItem item) {
+    final icon = item.kind == 'video'
+        ? Icons.videocam_rounded
+        : item.kind == 'audio'
+            ? Icons.audiotrack_rounded
+            : item.kind == 'image'
+                ? Icons.image_rounded
+                : Icons.closed_caption_rounded;
+    final accent = item.kind == 'video'
+        ? const Color(0xFF06B6D4)
+        : item.kind == 'audio'
+            ? Colors.greenAccent
+            : item.kind == 'image'
+                ? const Color(0xFFA855F7)
+                : const Color(0xFFFACC15);
+
+    final tileContent = Container(
+      margin: const EdgeInsets.only(bottom: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+      decoration: BoxDecoration(
+        color: const Color(0xFF0F172A),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: Colors.white.withAlpha(14)),
+      ),
+      child: Row(
+        children: [
+          Icon(icon, size: 13.5, color: accent),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  item.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w500,
+                    color: Colors.white,
+                  ),
+                ),
+                Text(
+                  '${item.kind.toUpperCase()} • ${item.binName}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 8.5, color: Colors.white54),
+                ),
+              ],
+            ),
+          ),
+          Tooltip(
+            message: 'Add to Timeline',
+            child: InkWell(
+              onTap: _isProcessing
+                  ? null
+                  : () => _addMediaToTimeline(item.path, autoPlay: false),
+              child: const Padding(
+                padding: EdgeInsets.all(2),
+                child: Icon(Icons.add_circle_outline_rounded,
+                    size: 13, color: Color(0xFF06B6D4)),
+              ),
+            ),
+          ),
+          if (_bins.length > 1)
+            PopupMenuButton<String>(
+              padding: EdgeInsets.zero,
+              tooltip: 'Move to Bin',
+              color: const Color(0xFF151E32),
+              icon: const Icon(Icons.drive_file_move_rounded,
+                  size: 12, color: Colors.amberAccent),
+              onSelected: (targetBin) =>
+                  setState(() => item.binName = targetBin),
+              itemBuilder: (_) => _bins
+                  .map((b) => PopupMenuItem(
+                        value: b,
+                        child: Text('Move to "$b"',
+                            style: const TextStyle(fontSize: 11)),
+                      ))
+                  .toList(),
+            ),
+          InkWell(
+            onTap: _isProcessing
+                ? null
+                : () => setState(
+                    () => _mediaPool.removeWhere((m) => m.id == item.id)),
+            child: const Padding(
+              padding: EdgeInsets.all(2),
+              child: Icon(Icons.close_rounded, size: 12, color: Colors.white38),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    return Draggable<String>(
+      data: item.path,
+      feedback: Material(
+        color: Colors.transparent,
+        child: Container(
+          width: 195,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: const Color(0xFF0F172A).withAlpha(240),
+            borderRadius: BorderRadius.circular(7),
+            border: Border.all(color: accent, width: 1.4),
+            boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 10)],
+          ),
+          child: Row(
+            children: [
+              Icon(icon, size: 14, color: accent),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  item.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.white),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      childWhenDragging: Opacity(opacity: 0.4, child: tileContent),
+      child: tileContent,
     );
   }
 
@@ -2386,14 +2551,14 @@ class _HomeScreenState extends State<HomeScreen>
       padding: const EdgeInsets.only(right: 4),
       child: InkWell(
         onTap: () => setState(() => _activeBinFilter = key),
-        borderRadius: BorderRadius.circular(5),
+        borderRadius: BorderRadius.circular(4),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
           decoration: BoxDecoration(
             color: active
                 ? const Color(0xFF06B6D4).withAlpha(40)
                 : Colors.white.withAlpha(8),
-            borderRadius: BorderRadius.circular(5),
+            borderRadius: BorderRadius.circular(4),
             border: Border.all(
               color: active ? const Color(0xFF06B6D4) : Colors.white12,
             ),
@@ -2401,108 +2566,11 @@ class _HomeScreenState extends State<HomeScreen>
           child: Text(
             label,
             style: TextStyle(
-              fontSize: 9.5,
+              fontSize: 9,
               fontWeight: active ? FontWeight.bold : FontWeight.normal,
               color: active ? const Color(0xFF06B6D4) : Colors.white60,
             ),
           ),
-        ),
-      ),
-    );
-  }
-
-  Widget _resourceSectionTitle(String label) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(3, 5, 3, 3),
-      child: Text(
-        label,
-        style: const TextStyle(
-          fontSize: 9,
-          fontWeight: FontWeight.bold,
-          letterSpacing: 0.5,
-          color: Colors.white38,
-        ),
-      ),
-    );
-  }
-
-  Widget _resourceTile({
-    required String resId,
-    required IconData icon,
-    required Color accent,
-    required String title,
-    required String subtitle,
-    required bool isSelected,
-    required VoidCallback onTap,
-    required VoidCallback onDelete,
-  }) {
-    final currentBin = _binForResource(resId);
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(7),
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 4),
-        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
-        decoration: BoxDecoration(
-          color: isSelected ? accent.withAlpha(32) : const Color(0xFF0F172A),
-          borderRadius: BorderRadius.circular(7),
-          border: Border.all(
-            color: isSelected ? accent : Colors.white.withAlpha(14),
-          ),
-        ),
-        child: Row(
-          children: [
-            Icon(icon, size: 14, color: accent),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w600,
-                      color: Colors.white,
-                    ),
-                  ),
-                  Text(
-                    '$subtitle • $currentBin',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 9, color: Colors.white54),
-                  ),
-                ],
-              ),
-            ),
-            if (resId != 'c1_captions' && _bins.length > 1)
-              PopupMenuButton<String>(
-                padding: EdgeInsets.zero,
-                tooltip: 'Move to Bin',
-                color: const Color(0xFF151E32),
-                icon: const Icon(Icons.drive_file_move_rounded,
-                    size: 12.5, color: Colors.amberAccent),
-                onSelected: (targetBin) =>
-                    setState(() => _resourceBinMap[resId] = targetBin),
-                itemBuilder: (_) => _bins
-                    .map((b) => PopupMenuItem(
-                          value: b,
-                          child: Text('Move to "$b"',
-                              style: const TextStyle(fontSize: 11)),
-                        ))
-                    .toList(),
-              ),
-            InkWell(
-              onTap: _isProcessing ? null : onDelete,
-              child: const Padding(
-                padding: EdgeInsets.all(2),
-                child: Icon(Icons.close_rounded,
-                    size: 12.5, color: Colors.white38),
-              ),
-            ),
-          ],
         ),
       ),
     );
@@ -2517,12 +2585,12 @@ class _HomeScreenState extends State<HomeScreen>
         bottom: 12,
         child: InkWell(
           onTap: () => setState(() => _showStatusCard = true),
-          borderRadius: BorderRadius.circular(18),
+          borderRadius: BorderRadius.circular(16),
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
             decoration: BoxDecoration(
               color: const Color(0xFF151E32).withAlpha(235),
-              borderRadius: BorderRadius.circular(18),
+              borderRadius: BorderRadius.circular(16),
               border: Border.all(color: const Color(0xFF06B6D4).withAlpha(110)),
             ),
             child: const Row(
@@ -2532,7 +2600,7 @@ class _HomeScreenState extends State<HomeScreen>
                     size: 12, color: Color(0xFF06B6D4)),
                 SizedBox(width: 4),
                 Text('Status',
-                    style: TextStyle(fontSize: 10.5, color: Colors.white70)),
+                    style: TextStyle(fontSize: 10, color: Colors.white70)),
               ],
             ),
           ),
@@ -2543,14 +2611,14 @@ class _HomeScreenState extends State<HomeScreen>
     return Positioned(
       right: 14,
       bottom: 12,
-      width: 345,
+      width: 340,
       child: Material(
         color: Colors.transparent,
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
           decoration: BoxDecoration(
             color: const Color(0xFF0F172A).withAlpha(245),
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(9),
             border: Border.all(
               color: _isAnyBusy
                   ? const Color(0xFF06B6D4)
@@ -2576,14 +2644,14 @@ class _HomeScreenState extends State<HomeScreen>
                           turns: _spinCtrl,
                           child: Icon(
                             Icons.sync_rounded,
-                            size: 14,
+                            size: 13.5,
                             color: _isCaptioning
                                 ? const Color(0xFFA855F7)
                                 : const Color(0xFF06B6D4),
                           ),
                         )
                       : const Icon(Icons.info_outline_rounded,
-                          size: 13.5, color: Color(0xFF06B6D4)),
+                          size: 13, color: Color(0xFF06B6D4)),
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(
@@ -2591,7 +2659,7 @@ class _HomeScreenState extends State<HomeScreen>
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style:
-                          const TextStyle(fontSize: 11, color: Colors.white),
+                          const TextStyle(fontSize: 10.5, color: Colors.white),
                     ),
                   ),
                   if (_isAnyBusy && _progress > 0) ...[
@@ -2599,7 +2667,7 @@ class _HomeScreenState extends State<HomeScreen>
                     Text(
                       '${(_progress * 100).toStringAsFixed(0)}%',
                       style: const TextStyle(
-                        fontSize: 11,
+                        fontSize: 10.5,
                         fontWeight: FontWeight.bold,
                         fontFamily: 'Consolas',
                         color: Color(0xFF06B6D4),
@@ -2611,7 +2679,7 @@ class _HomeScreenState extends State<HomeScreen>
                     InkWell(
                       onTap: () => setState(() => _showStatusCard = false),
                       child: const Icon(Icons.close_rounded,
-                          size: 14, color: Colors.white54),
+                          size: 13.5, color: Colors.white54),
                     ),
                   ],
                 ],
@@ -2621,7 +2689,7 @@ class _HomeScreenState extends State<HomeScreen>
                 ClipRRect(
                   borderRadius: BorderRadius.circular(4),
                   child: LinearProgressIndicator(
-                    minHeight: 4.5,
+                    minHeight: 4,
                     value: _progress > 0 ? _progress : null,
                     backgroundColor: const Color(0xFF1E293B),
                     color: _isCaptioning
@@ -2635,15 +2703,17 @@ class _HomeScreenState extends State<HomeScreen>
                   children: [
                     ElevatedButton.icon(
                       onPressed: _handleCancelActiveAiTask,
-                      icon: const Icon(Icons.stop_circle_rounded, size: 13),
+                      icon: const Icon(Icons.stop_circle_rounded, size: 12.5),
                       label: const Text('Cancel',
-                          style: TextStyle(fontSize: 10.5)),
+                          style: TextStyle(fontSize: 10)),
                       style: ElevatedButton.styleFrom(
                         backgroundColor: Colors.redAccent,
                         foregroundColor: Colors.white,
                         padding: const EdgeInsets.symmetric(
                             horizontal: 9, vertical: 4),
                         minimumSize: Size.zero,
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(6)),
                       ),
                     ),
                   ],
@@ -2659,7 +2729,7 @@ class _HomeScreenState extends State<HomeScreen>
                       OutlinedButton.icon(
                         onPressed: () => _addMediaToTimeline(_lastOutputPath!,
                             autoPlay: true),
-                        icon: const Icon(Icons.play_arrow_rounded, size: 12.5),
+                        icon: const Icon(Icons.play_arrow_rounded, size: 12),
                         label: const Text('Load Output',
                             style: TextStyle(fontSize: 10)),
                         style: OutlinedButton.styleFrom(
@@ -2669,6 +2739,8 @@ class _HomeScreenState extends State<HomeScreen>
                           padding: const EdgeInsets.symmetric(
                               horizontal: 7, vertical: 3),
                           minimumSize: Size.zero,
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(6)),
                         ),
                       ),
                     if (_canPreviewLastOutput) const SizedBox(width: 5),
@@ -2676,7 +2748,7 @@ class _HomeScreenState extends State<HomeScreen>
                       OutlinedButton.icon(
                         onPressed: _openOutputFolder,
                         icon:
-                            const Icon(Icons.folder_open_rounded, size: 12.5),
+                            const Icon(Icons.folder_open_rounded, size: 12),
                         label: const Text('Open Folder',
                             style: TextStyle(fontSize: 10)),
                         style: OutlinedButton.styleFrom(
@@ -2686,6 +2758,8 @@ class _HomeScreenState extends State<HomeScreen>
                           padding: const EdgeInsets.symmetric(
                               horizontal: 7, vertical: 3),
                           minimumSize: Size.zero,
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(6)),
                         ),
                       ),
                   ],
@@ -2694,6 +2768,65 @@ class _HomeScreenState extends State<HomeScreen>
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  ThemeData _buildCompactInspectorTheme(BuildContext context) {
+    final base = Theme.of(context);
+    final borderSide = BorderSide(color: Colors.white.withAlpha(24), width: 1);
+    final focusBorder =
+        const BorderSide(color: Color(0xFF06B6D4), width: 1.2);
+    final radius = BorderRadius.circular(6);
+
+    return base.copyWith(
+      textTheme: base.textTheme.copyWith(
+        titleMedium: const TextStyle(
+            fontSize: 11.5, color: Colors.white, fontWeight: FontWeight.w500),
+        bodyLarge: const TextStyle(fontSize: 11.5, color: Colors.white),
+        bodyMedium: const TextStyle(fontSize: 11, color: Colors.white70),
+        bodySmall: const TextStyle(fontSize: 10, color: Colors.white54),
+        labelLarge:
+            const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        isDense: true,
+        filled: true,
+        fillColor: const Color(0xFF0B1120),
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+        labelStyle: const TextStyle(fontSize: 10.5, color: Colors.white54),
+        floatingLabelStyle:
+            const TextStyle(fontSize: 10.5, color: Color(0xFF06B6D4)),
+        border: OutlineInputBorder(borderRadius: radius, borderSide: borderSide),
+        enabledBorder:
+            OutlineInputBorder(borderRadius: radius, borderSide: borderSide),
+        focusedBorder:
+            OutlineInputBorder(borderRadius: radius, borderSide: focusBorder),
+      ),
+      elevatedButtonTheme: ElevatedButtonThemeData(
+        style: ElevatedButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          minimumSize: const Size(0, 28),
+          textStyle:
+              const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+          shape: RoundedRectangleBorder(borderRadius: radius),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+          minimumSize: const Size(0, 28),
+          textStyle:
+              const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w500),
+          side: BorderSide(color: Colors.white.withAlpha(45)),
+          shape: RoundedRectangleBorder(borderRadius: radius),
+        ),
+      ),
+      sliderTheme: base.sliderTheme.copyWith(
+        trackHeight: 2.5,
+        thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 4.5),
+        overlayShape: const RoundSliderOverlayShape(overlayRadius: 9),
       ),
     );
   }
@@ -2728,7 +2861,7 @@ class _HomeScreenState extends State<HomeScreen>
         appBar: _isFullScreen
             ? null
             : PreferredSize(
-                preferredSize: const Size.fromHeight(52),
+                preferredSize: const Size.fromHeight(50),
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 14),
                   decoration: BoxDecoration(
@@ -2741,20 +2874,14 @@ class _HomeScreenState extends State<HomeScreen>
                   child: Row(
                     children: [
                       Container(
-                        padding: const EdgeInsets.all(5.5),
+                        padding: const EdgeInsets.all(5),
                         decoration: BoxDecoration(
                           gradient: const LinearGradient(
                               colors: [Color(0xFF06B6D4), Color(0xFFA855F7)]),
-                          borderRadius: BorderRadius.circular(8),
-                          boxShadow: [
-                            BoxShadow(
-                              color: const Color(0xFF06B6D4).withAlpha(70),
-                              blurRadius: 8,
-                            ),
-                          ],
+                          borderRadius: BorderRadius.circular(7),
                         ),
                         child: const Icon(Icons.bolt,
-                            color: Colors.white, size: 17),
+                            color: Colors.white, size: 16),
                       ),
                       const SizedBox(width: 9),
                       const Column(
@@ -2763,12 +2890,12 @@ class _HomeScreenState extends State<HomeScreen>
                         children: [
                           Text('FFmpeg Studio Pro',
                               style: TextStyle(
-                                  fontSize: 15,
+                                  fontSize: 14,
                                   fontWeight: FontWeight.bold,
                                   letterSpacing: 0.3)),
                           Text('Video, Karaoke Captions & AI Voiceover',
                               style: TextStyle(
-                                  fontSize: 10, color: Colors.white54)),
+                                  fontSize: 9.5, color: Colors.white54)),
                         ],
                       ),
                       const SizedBox(width: 12),
@@ -2785,6 +2912,8 @@ class _HomeScreenState extends State<HomeScreen>
                           padding: const EdgeInsets.symmetric(
                               horizontal: 9, vertical: 6),
                           minimumSize: Size.zero,
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(7)),
                         ),
                         onPressed: () => setState(
                             () => _showResourcesPanel = !_showResourcesPanel),
@@ -2797,7 +2926,7 @@ class _HomeScreenState extends State<HomeScreen>
                         padding: const EdgeInsets.symmetric(horizontal: 9),
                         decoration: BoxDecoration(
                           color: const Color(0xFF0B1120),
-                          borderRadius: BorderRadius.circular(8),
+                          borderRadius: BorderRadius.circular(7),
                           border: Border.all(
                             color: _gpuMode != 'cpu'
                                 ? Colors.greenAccent.withAlpha(140)
@@ -2807,11 +2936,12 @@ class _HomeScreenState extends State<HomeScreen>
                         child: DropdownButtonHideUnderline(
                           child: DropdownButton<String>(
                             value: _gpuMode,
+                            isDense: true,
                             dropdownColor: const Color(0xFF151E32),
                             style: const TextStyle(
                                 fontSize: 11, color: Colors.white70),
                             icon: const Icon(Icons.memory_rounded,
-                                size: 14, color: Colors.greenAccent),
+                                size: 13.5, color: Colors.greenAccent),
                             items: const [
                               DropdownMenuItem(
                                   value: 'cpu',
@@ -2844,7 +2974,7 @@ class _HomeScreenState extends State<HomeScreen>
                               horizontal: 9, vertical: 5),
                           decoration: BoxDecoration(
                             color: const Color(0xFF0B1120),
-                            borderRadius: BorderRadius.circular(8),
+                            borderRadius: BorderRadius.circular(7),
                             border: Border.all(
                               color: _outputFolder != null
                                   ? const Color(0xFF06B6D4).withAlpha(150)
@@ -2900,7 +3030,7 @@ class _HomeScreenState extends State<HomeScreen>
                           children: [
                             const Text('Batch',
                                 style: TextStyle(
-                                    fontSize: 11, color: Colors.white70)),
+                                    fontSize: 10.5, color: Colors.white70)),
                             Switch(
                               value: _batchMode,
                               activeColor: const Color(0xFF06B6D4),
@@ -2915,15 +3045,17 @@ class _HomeScreenState extends State<HomeScreen>
                       ElevatedButton.icon(
                         style: ElevatedButton.styleFrom(
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 11, vertical: 8),
+                              horizontal: 11, vertical: 7),
                           minimumSize: Size.zero,
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(7)),
                         ),
                         onPressed: _isProcessing ? null : _pickVideos,
-                        icon: const Icon(Icons.add_rounded, size: 16),
-                        label: const Text('Add Videos',
-                            style: TextStyle(fontSize: 11.5)),
+                        icon: const Icon(Icons.add_rounded, size: 15),
+                        label: const Text('Import',
+                            style: TextStyle(fontSize: 11)),
                       ),
-                      if (hasVideos) ...[
+                      if (hasVideos || _mediaPool.isNotEmpty) ...[
                         const SizedBox(width: 5),
                         OutlinedButton(
                           onPressed: _isProcessing
@@ -2944,7 +3076,7 @@ class _HomeScreenState extends State<HomeScreen>
                                     _previewPath = null;
                                     _videoResolutionBadge = '';
                                     _currentPos = Duration.zero;
-                                    _statusMessage = 'Workspace cleared.';
+                                    _statusMessage = 'Timeline cleared.';
                                   });
                                 },
                           style: OutlinedButton.styleFrom(
@@ -2952,10 +3084,10 @@ class _HomeScreenState extends State<HomeScreen>
                             side: BorderSide(
                                 color: Colors.redAccent.withAlpha(100)),
                             padding: const EdgeInsets.symmetric(
-                                vertical: 8, horizontal: 10),
+                                vertical: 7, horizontal: 10),
                             minimumSize: Size.zero,
                             shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(8)),
+                                borderRadius: BorderRadius.circular(7)),
                           ),
                           child: const Text('Clear',
                               style: TextStyle(fontSize: 11)),
@@ -2993,7 +3125,7 @@ class _HomeScreenState extends State<HomeScreen>
                 .toList();
             setState(() => _isDragging = false);
             for (final path in dropped) {
-              await _addMediaToTimeline(path, autoPlay: false);
+              _addFileToMediaPool(path);
             }
           },
           child: Stack(
@@ -3025,7 +3157,7 @@ class _HomeScreenState extends State<HomeScreen>
                                   color: _isDragging
                                       ? const Color(0xFF06B6D4).withAlpha(30)
                                       : const Color(0xFF151E32),
-                                  borderRadius: BorderRadius.circular(12),
+                                  borderRadius: BorderRadius.circular(10),
                                   border: Border.all(
                                     color: _isDragging
                                         ? const Color(0xFF06B6D4)
@@ -3037,11 +3169,11 @@ class _HomeScreenState extends State<HomeScreen>
                                     ? Center(
                                         child: Container(
                                           padding: const EdgeInsets.symmetric(
-                                              horizontal: 28, vertical: 22),
+                                              horizontal: 26, vertical: 20),
                                           decoration: BoxDecoration(
                                             color: const Color(0xFF0E1627),
                                             borderRadius:
-                                                BorderRadius.circular(16),
+                                                BorderRadius.circular(14),
                                             border: Border.all(
                                                 color: const Color(0xFF06B6D4)
                                                     .withAlpha(45)),
@@ -3051,7 +3183,7 @@ class _HomeScreenState extends State<HomeScreen>
                                             children: [
                                               Container(
                                                 padding:
-                                                    const EdgeInsets.all(14),
+                                                    const EdgeInsets.all(12),
                                                 decoration: BoxDecoration(
                                                   gradient: LinearGradient(
                                                     colors: [
@@ -3065,39 +3197,39 @@ class _HomeScreenState extends State<HomeScreen>
                                                 ),
                                                 child: const Icon(
                                                     Icons.movie_filter_rounded,
-                                                    size: 32,
+                                                    size: 30,
                                                     color: Color(0xFF06B6D4)),
                                               ),
-                                              const SizedBox(height: 12),
+                                              const SizedBox(height: 10),
                                               const Text(
-                                                'Drop Videos, Audio, Images or .SRT Here',
+                                                'Drag Media from Resources to Timeline',
                                                 style: TextStyle(
-                                                    fontSize: 14,
+                                                    fontSize: 13.5,
                                                     fontWeight:
                                                         FontWeight.bold),
                                               ),
                                               const SizedBox(height: 4),
                                               const Text(
-                                                'Exact-Fit 16:9 & 9:16 Preview • Offline Whisper • Kokoro & Urdu TTS',
+                                                'Double-click Resources to import • Switch 16:9 / 9:16 / 1:1 anytime',
                                                 style: TextStyle(
-                                                    fontSize: 10.5,
+                                                    fontSize: 10,
                                                     color: Colors.white54),
                                               ),
-                                              const SizedBox(height: 14),
+                                              const SizedBox(height: 12),
                                               Row(
                                                 mainAxisSize: MainAxisSize.min,
                                                 children: [
                                                   ElevatedButton.icon(
                                                     onPressed: _isProcessing
                                                         ? null
-                                                        : _pickVideos,
+                                                        : _importAnyResource,
                                                     icon: const Icon(
                                                         Icons.add_rounded,
-                                                        size: 15),
+                                                        size: 14),
                                                     label: const Text(
-                                                        'Import Video',
+                                                        'Import Media',
                                                         style: TextStyle(
-                                                            fontSize: 11.5)),
+                                                            fontSize: 11)),
                                                   ),
                                                   const SizedBox(width: 8),
                                                   OutlinedButton.icon(
@@ -3107,11 +3239,11 @@ class _HomeScreenState extends State<HomeScreen>
                                                     icon: const Icon(
                                                         Icons
                                                             .folder_open_rounded,
-                                                        size: 14),
+                                                        size: 13.5),
                                                     label: const Text(
                                                         'Open Project',
                                                         style: TextStyle(
-                                                            fontSize: 11.5)),
+                                                            fontSize: 11)),
                                                   ),
                                                 ],
                                               ),
@@ -3137,7 +3269,7 @@ class _HomeScreenState extends State<HomeScreen>
                                                           0xFF0B1120),
                                                       borderRadius:
                                                           BorderRadius.circular(
-                                                              12),
+                                                              10),
                                                       border: Border.all(
                                                           color: const Color(
                                                                   0xFF06B6D4)
@@ -3188,7 +3320,7 @@ class _HomeScreenState extends State<HomeScreen>
                                                           .withAlpha(12),
                                                       borderRadius:
                                                           BorderRadius.circular(
-                                                              8),
+                                                              7),
                                                     ),
                                                     child: Text(
                                                       '$_videoResolutionBadge • ${_currentVideoFps.round()}fps',
@@ -3202,7 +3334,64 @@ class _HomeScreenState extends State<HomeScreen>
                                                   ),
                                                 ],
                                                 const Spacer(),
-                                                if (_isFullScreen)
+                                                // Aspect Ratio Selector (Auto / 16:9 / 9:16 / 1:1)
+                                                Container(
+                                                  height: 22,
+                                                  padding: const EdgeInsets
+                                                      .symmetric(horizontal: 6),
+                                                  decoration: BoxDecoration(
+                                                    color:
+                                                        const Color(0xFF0B1120),
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                            6),
+                                                    border: Border.all(
+                                                        color: const Color(
+                                                                0xFFA855F7)
+                                                            .withAlpha(110)),
+                                                  ),
+                                                  child:
+                                                      DropdownButtonHideUnderline(
+                                                    child:
+                                                        DropdownButton<String>(
+                                                      value: _aspectRatioMode,
+                                                      isDense: true,
+                                                      dropdownColor:
+                                                          const Color(
+                                                              0xFF151E32),
+                                                      style: const TextStyle(
+                                                          fontSize: 10,
+                                                          fontWeight:
+                                                              FontWeight.bold,
+                                                          color: Color(
+                                                              0xFFA855F7)),
+                                                      items: const [
+                                                        DropdownMenuItem(
+                                                            value: 'auto',
+                                                            child: Text(
+                                                                'Ratio: Auto')),
+                                                        DropdownMenuItem(
+                                                            value: '16:9',
+                                                            child: Text(
+                                                                '16:9 (Horizontal)')),
+                                                        DropdownMenuItem(
+                                                            value: '9:16',
+                                                            child: Text(
+                                                                '9:16 (Vertical)')),
+                                                        DropdownMenuItem(
+                                                            value: '1:1',
+                                                            child: Text(
+                                                                '1:1 (Square)')),
+                                                      ],
+                                                      onChanged: (v) =>
+                                                          setState(() =>
+                                                              _aspectRatioMode =
+                                                                  v ?? 'auto'),
+                                                    ),
+                                                  ),
+                                                ),
+                                                if (_isFullScreen) ...[
+                                                  const SizedBox(width: 6),
                                                   OutlinedButton.icon(
                                                     style: OutlinedButton
                                                         .styleFrom(
@@ -3226,6 +3415,7 @@ class _HomeScreenState extends State<HomeScreen>
                                                         style: TextStyle(
                                                             fontSize: 10.5)),
                                                   ),
+                                                ],
                                               ],
                                             ),
                                           ),
@@ -3238,13 +3428,13 @@ class _HomeScreenState extends State<HomeScreen>
                                               child: Center(
                                                 child: AspectRatio(
                                                   aspectRatio:
-                                                      _videoAspectRatio,
+                                                      _effectivePreviewRatio,
                                                   child: Container(
                                                     decoration: BoxDecoration(
                                                       color: Colors.black,
                                                       borderRadius:
                                                           BorderRadius.circular(
-                                                              8),
+                                                              7),
                                                       border: Border.all(
                                                         color: Colors.white
                                                             .withAlpha(30),
@@ -3253,7 +3443,7 @@ class _HomeScreenState extends State<HomeScreen>
                                                     child: ClipRRect(
                                                       borderRadius:
                                                           BorderRadius.circular(
-                                                              7),
+                                                              6),
                                                       child: LayoutBuilder(
                                                         builder: (context,
                                                             constraints) {
@@ -3345,6 +3535,8 @@ class _HomeScreenState extends State<HomeScreen>
                                                                           'empty_video' &&
                                                                       l.type !=
                                                                           'empty_audio' &&
+                                                                      l.type !=
+                                                                          'video' &&
                                                                       _currentSec >=
                                                                           l.startSec &&
                                                                       _currentSec <=
@@ -3667,7 +3859,7 @@ class _HomeScreenState extends State<HomeScreen>
                                       const EdgeInsets.fromLTRB(4, 8, 10, 2),
                                   decoration: BoxDecoration(
                                     color: const Color(0xFF151E32),
-                                    borderRadius: BorderRadius.circular(12),
+                                    borderRadius: BorderRadius.circular(10),
                                     border: Border.all(
                                         color: Colors.white.withAlpha(18)),
                                   ),
@@ -3720,16 +3912,8 @@ class _HomeScreenState extends State<HomeScreen>
                                           color: Colors.white.withAlpha(18)),
                                       Expanded(
                                         child: Theme(
-                                          data: Theme.of(context).copyWith(
-                                            inputDecorationTheme:
-                                                const InputDecorationTheme(
-                                              isDense: true,
-                                              contentPadding:
-                                                  EdgeInsets.symmetric(
-                                                      horizontal: 10,
-                                                      vertical: 8),
-                                            ),
-                                          ),
+                                          data: _buildCompactInspectorTheme(
+                                              context),
                                           child: SingleChildScrollView(
                                             padding: const EdgeInsets.all(8),
                                             child: _buildSelectedTabContent(
@@ -3871,6 +4055,10 @@ class _HomeScreenState extends State<HomeScreen>
                               });
                             },
                             onLayerChanged: () => setState(() {}),
+                            onDropResource: (path) =>
+                                _addMediaToTimeline(path, autoPlay: false),
+                            onMoveClipTrack: _handleMoveClipTrack,
+                            onMoveLayerTrack: _handleMoveLayerTrack,
                             onUndo: _undo,
                             onRedo: _redo,
                             onSaveProject: _saveProject,
@@ -3899,21 +4087,21 @@ class _HomeScreenState extends State<HomeScreen>
     return Expanded(
       child: InkWell(
         onTap: () => setState(() => _selectedTab = index),
-        borderRadius: BorderRadius.circular(7),
+        borderRadius: BorderRadius.circular(6),
         child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 5.5),
+          padding: const EdgeInsets.symmetric(vertical: 5),
           decoration: BoxDecoration(
             gradient: isSelected
                 ? const LinearGradient(
                     colors: [Color(0xFF06B6D4), Color(0xFFA855F7)])
                 : null,
             color: isSelected ? null : const Color(0xFF0F172A),
-            borderRadius: BorderRadius.circular(7),
+            borderRadius: BorderRadius.circular(6),
           ),
           child: Column(
             children: [
               Icon(icon,
-                  size: 12.5, color: isSelected ? Colors.white : Colors.white54),
+                  size: 12, color: isSelected ? Colors.white : Colors.white54),
               const SizedBox(height: 1.5),
               Text(label,
                   maxLines: 1,
@@ -3937,7 +4125,7 @@ class _HomeScreenState extends State<HomeScreen>
       padding: const EdgeInsets.all(8),
       decoration: BoxDecoration(
         color: const Color(0xFF0F172A),
-        borderRadius: BorderRadius.circular(9),
+        borderRadius: BorderRadius.circular(8),
         border: Border.all(color: Colors.white.withAlpha(14)),
       ),
       child: Column(
@@ -3945,8 +4133,8 @@ class _HomeScreenState extends State<HomeScreen>
         children: [
           Text(title,
               style: TextStyle(
-                  fontSize: 11, fontWeight: FontWeight.bold, color: accent)),
-          const SizedBox(height: 6),
+                  fontSize: 10.5, fontWeight: FontWeight.bold, color: accent)),
+          const SizedBox(height: 7),
           child,
         ],
       ),
@@ -3959,9 +4147,14 @@ class _HomeScreenState extends State<HomeScreen>
         Expanded(
           child: DropdownButtonFormField<String>(
             value: _selectedFontName,
+            isDense: true,
+            isExpanded: true,
+            style: const TextStyle(fontSize: 11.5, color: Colors.white),
             decoration: const InputDecoration(labelText: 'Font Family'),
             items: FFmpegService.windowsFonts.keys
-                .map((f) => DropdownMenuItem(value: f, child: Text(f)))
+                .map((f) => DropdownMenuItem(
+                    value: f,
+                    child: Text(f, overflow: TextOverflow.ellipsis)))
                 .toList(),
             onChanged: _isProcessing
                 ? null
@@ -3983,16 +4176,13 @@ class _HomeScreenState extends State<HomeScreen>
               ? null
               : () => _pickSingleFile(FileType.custom, ['ttf', 'otf'],
                   (path) => _loadCustomTextFont(path)),
-          icon: const Icon(Icons.font_download_rounded, size: 13),
+          icon: const Icon(Icons.font_download_rounded, size: 12.5),
           label: Text(
             _customFontPath == null
                 ? 'TTF'
                 : p.basenameWithoutExtension(_customFontPath!),
-            style: const TextStyle(fontSize: 10.5),
+            style: const TextStyle(fontSize: 10),
           ),
-          style: OutlinedButton.styleFrom(
-              padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 8),
-              minimumSize: Size.zero),
         ),
       ],
     );
@@ -4106,10 +4296,16 @@ class _HomeScreenState extends State<HomeScreen>
                   Expanded(
                     child: DropdownButtonFormField<String>(
                       value: _whisperLang,
+                      isDense: true,
+                      isExpanded: true,
+                      style:
+                          const TextStyle(fontSize: 11.5, color: Colors.white),
                       decoration: const InputDecoration(labelText: 'Language'),
                       items: AiToolsService.supportedLanguages.entries
                           .map((e) => DropdownMenuItem(
-                              value: e.key, child: Text(e.value)))
+                              value: e.key,
+                              child: Text(e.value,
+                                  overflow: TextOverflow.ellipsis)))
                           .toList(),
                       onChanged: _isAnyBusy
                           ? null
@@ -4129,9 +4325,13 @@ class _HomeScreenState extends State<HomeScreen>
                   ),
                   const SizedBox(width: 6),
                   SizedBox(
-                    width: 105,
+                    width: 96,
                     child: DropdownButtonFormField<int>(
                       value: _maxWordsPerCaption,
+                      isDense: true,
+                      isExpanded: true,
+                      style:
+                          const TextStyle(fontSize: 11.5, color: Colors.white),
                       decoration: const InputDecoration(labelText: 'Words/Line'),
                       items: const [
                         DropdownMenuItem(value: 2, child: Text('2 Words')),
@@ -4148,11 +4348,14 @@ class _HomeScreenState extends State<HomeScreen>
                   ),
                 ],
               ),
-              const SizedBox(height: 6),
+              const SizedBox(height: 7),
               DropdownButtonFormField<String>(
                 value: AiToolsService.whisperModels.containsKey(_whisperModel)
                     ? _whisperModel
                     : 'base',
+                isDense: true,
+                isExpanded: true,
+                style: const TextStyle(fontSize: 11.5, color: Colors.white),
                 decoration: const InputDecoration(labelText: 'Whisper Model'),
                 items: AiToolsService.whisperModels.entries
                     .map((e) => DropdownMenuItem(
@@ -4165,13 +4368,8 @@ class _HomeScreenState extends State<HomeScreen>
                     : (v) => setState(() => _whisperModel = v ?? 'base'),
               ),
               if (!modelReady && !_isCaptioning) ...[
-                const SizedBox(height: 5),
+                const SizedBox(height: 6),
                 OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-                    minimumSize: Size.zero,
-                  ),
                   onPressed:
                       _isAnyBusy ? null : _handleDownloadWhisperModelOnly,
                   icon: const Icon(Icons.cloud_download_rounded,
@@ -4184,9 +4382,8 @@ class _HomeScreenState extends State<HomeScreen>
               if (_isCaptioning)
                 ElevatedButton.icon(
                   onPressed: _handleCancelActiveAiTask,
-                  icon: const Icon(Icons.stop_circle_rounded, size: 15),
-                  label: Text('Cancel (${(_progress * 100).round()}%)',
-                      style: const TextStyle(fontSize: 11)),
+                  icon: const Icon(Icons.stop_circle_rounded, size: 14),
+                  label: Text('Cancel (${(_progress * 100).round()}%)'),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: Colors.redAccent,
                     foregroundColor: Colors.white,
@@ -4197,32 +4394,20 @@ class _HomeScreenState extends State<HomeScreen>
                   children: [
                     Expanded(
                       child: ElevatedButton.icon(
-                        style: ElevatedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 8, vertical: 7),
-                          minimumSize: Size.zero,
-                        ),
                         onPressed: (_isAnyBusy || !hasVideos)
                             ? null
                             : _handleGenerateCaptionsToTrack,
                         icon:
-                            const Icon(Icons.closed_caption_rounded, size: 14),
+                            const Icon(Icons.closed_caption_rounded, size: 13.5),
                         label: Text(
-                            modelReady ? 'Generate C1' : 'Download & C1',
-                            style: const TextStyle(fontSize: 11)),
+                            modelReady ? 'Generate C1' : 'Download & C1'),
                       ),
                     ),
                     const SizedBox(width: 5),
                     OutlinedButton.icon(
-                      style: OutlinedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 7),
-                        minimumSize: Size.zero,
-                      ),
                       onPressed: _isAnyBusy ? null : _importSrtToTimeline,
                       icon: const Icon(Icons.upload_file_rounded, size: 13),
-                      label: const Text('.SRT',
-                          style: TextStyle(fontSize: 10.5)),
+                      label: const Text('.SRT'),
                     ),
                   ],
                 ),
@@ -4232,10 +4417,14 @@ class _HomeScreenState extends State<HomeScreen>
                         .containsKey(_captionStyle.animationTemplate)
                     ? _captionStyle.animationTemplate
                     : 'karaoke',
+                isDense: true,
+                isExpanded: true,
+                style: const TextStyle(fontSize: 11.5, color: Colors.white),
                 decoration: const InputDecoration(labelText: 'Animation Style'),
                 items: CaptionTrackStyle.animationTemplates.entries
-                    .map((e) =>
-                        DropdownMenuItem(value: e.key, child: Text(e.value)))
+                    .map((e) => DropdownMenuItem(
+                        value: e.key,
+                        child: Text(e.value, overflow: TextOverflow.ellipsis)))
                     .toList(),
                 onChanged: _isAnyBusy
                     ? null
@@ -4253,7 +4442,7 @@ class _HomeScreenState extends State<HomeScreen>
                       () => _karaokeHighlightColor = ColorUtils.toHex(c)),
                 ),
               ],
-              const SizedBox(height: 6),
+              const SizedBox(height: 7),
               Row(
                 children: [
                   Expanded(
@@ -4262,10 +4451,16 @@ class _HomeScreenState extends State<HomeScreen>
                               .containsKey(_captionStyle.fontPresetName)
                           ? _captionStyle.fontPresetName
                           : 'Tahoma (Urdu/Arabic)',
+                      isDense: true,
+                      isExpanded: true,
+                      style:
+                          const TextStyle(fontSize: 11.5, color: Colors.white),
                       decoration: const InputDecoration(labelText: 'Font'),
                       items: FFmpegService.windowsFonts.keys
-                          .map((name) =>
-                              DropdownMenuItem(value: name, child: Text(name)))
+                          .map((name) => DropdownMenuItem(
+                              value: name,
+                              child: Text(name,
+                                  overflow: TextOverflow.ellipsis)))
                           .toList(),
                       onChanged: _isAnyBusy
                           ? null
@@ -4278,25 +4473,24 @@ class _HomeScreenState extends State<HomeScreen>
                     ),
                   ),
                   const SizedBox(width: 5),
-                  OutlinedButton(
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 9),
-                      minimumSize: Size.zero,
-                    ),
-                    onPressed: _isAnyBusy
-                        ? null
-                        : () => _pickSingleFile(
-                              FileType.custom,
-                              ['ttf', 'otf'],
-                              (path) => _loadCustomCaptionFont(path),
-                            ),
-                    child: Text(
-                      _captionStyle.customFontPath == null
-                          ? 'TTF'
-                          : p.basenameWithoutExtension(
-                              _captionStyle.customFontPath!),
-                      style: const TextStyle(fontSize: 10.5),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 115),
+                    child: OutlinedButton(
+                      onPressed: _isAnyBusy
+                          ? null
+                          : () => _pickSingleFile(
+                                FileType.custom,
+                                ['ttf', 'otf'],
+                                (path) => _loadCustomCaptionFont(path),
+                              ),
+                      child: Text(
+                        _captionStyle.customFontPath == null
+                            ? 'TTF'
+                            : p.basenameWithoutExtension(
+                                _captionStyle.customFontPath!),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
                   ),
                 ],
@@ -4333,7 +4527,7 @@ class _HomeScreenState extends State<HomeScreen>
                       dense: true,
                       contentPadding: EdgeInsets.zero,
                       title: const Text('Stroke',
-                          style: TextStyle(fontSize: 11)),
+                          style: TextStyle(fontSize: 10.5)),
                       value: _captionStyle.hasStroke,
                       activeColor: const Color(0xFF06B6D4),
                       onChanged: _isAnyBusy
@@ -4347,7 +4541,7 @@ class _HomeScreenState extends State<HomeScreen>
                       dense: true,
                       contentPadding: EdgeInsets.zero,
                       title: const Text('Urdu RTL',
-                          style: TextStyle(fontSize: 11)),
+                          style: TextStyle(fontSize: 10.5)),
                       value: _captionStyle.isRtl,
                       activeColor: const Color(0xFFFACC15),
                       onChanged: _isAnyBusy
@@ -4401,7 +4595,7 @@ class _HomeScreenState extends State<HomeScreen>
               ),
               if (_captions.isNotEmpty) ...[
                 Container(
-                  height: 155,
+                  height: 150,
                   padding: const EdgeInsets.all(5),
                   decoration: BoxDecoration(
                     color: const Color(0xFF0B1120),
@@ -4450,7 +4644,7 @@ class _HomeScreenState extends State<HomeScreen>
                                 textDirection: _captionStyle.isRtl
                                     ? TextDirection.rtl
                                     : TextDirection.ltr,
-                                style: const TextStyle(fontSize: 12),
+                                style: const TextStyle(fontSize: 11.5),
                                 onChanged: (val) =>
                                     setState(() => cap.text = val),
                               ),
@@ -4465,15 +4659,9 @@ class _HomeScreenState extends State<HomeScreen>
                 Row(
                   children: [
                     OutlinedButton.icon(
-                      style: OutlinedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 5),
-                        minimumSize: Size.zero,
-                      ),
                       onPressed: _isAnyBusy ? null : _handleSaveC1ToSrt,
-                      icon: const Icon(Icons.save_rounded, size: 13),
-                      label: const Text('Save .SRT',
-                          style: TextStyle(fontSize: 10.5)),
+                      icon: const Icon(Icons.save_rounded, size: 12.5),
+                      label: const Text('Save .SRT'),
                     ),
                     const SizedBox(width: 6),
                     Expanded(
@@ -4482,17 +4670,13 @@ class _HomeScreenState extends State<HomeScreen>
                           foregroundColor: Colors.amberAccent,
                           side: BorderSide(
                               color: Colors.amberAccent.withAlpha(110)),
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 8, vertical: 5),
-                          minimumSize: Size.zero,
                         ),
                         onPressed: (_isAnyBusy || !hasVideos)
                             ? null
                             : _handleDirectBurnC1Captions,
                         icon: const Icon(Icons.local_fire_department_rounded,
                             size: 13),
-                        label: const Text('Burn C1 Now',
-                            style: TextStyle(fontSize: 10.5)),
+                        label: const Text('Burn C1 Now'),
                       ),
                     ),
                   ],
@@ -4513,40 +4697,28 @@ class _HomeScreenState extends State<HomeScreen>
                 children: [
                   Expanded(
                     child: OutlinedButton(
-                      style: OutlinedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 5),
-                          minimumSize: Size.zero),
                       onPressed: _isProcessing
                           ? null
                           : () => _addPresetTextLayer('title'),
-                      child: const Text('+ Title',
-                          style: TextStyle(fontSize: 10.5)),
+                      child: const Text('+ Title'),
                     ),
                   ),
                   const SizedBox(width: 4),
                   Expanded(
                     child: OutlinedButton(
-                      style: OutlinedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 5),
-                          minimumSize: Size.zero),
                       onPressed: _isProcessing
                           ? null
                           : () => _addPresetTextLayer('subtitle'),
-                      child: const Text('+ Sub',
-                          style: TextStyle(fontSize: 10.5)),
+                      child: const Text('+ Sub'),
                     ),
                   ),
                   const SizedBox(width: 4),
                   Expanded(
                     child: OutlinedButton(
-                      style: OutlinedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 5),
-                          minimumSize: Size.zero),
                       onPressed: _isProcessing
                           ? null
                           : () => _addPresetTextLayer('body'),
-                      child: const Text('+ Body',
-                          style: TextStyle(fontSize: 10.5)),
+                      child: const Text('+ Body'),
                     ),
                   ),
                 ],
@@ -4555,6 +4727,7 @@ class _HomeScreenState extends State<HomeScreen>
               TextField(
                 controller: _textController,
                 maxLines: 2,
+                style: const TextStyle(fontSize: 11.5),
                 decoration: const InputDecoration(labelText: 'Text Content'),
                 onChanged: (v) {
                   setState(() {
@@ -4626,6 +4799,8 @@ class _HomeScreenState extends State<HomeScreen>
             children: [
               DropdownButtonFormField<String>(
                 value: _selectedTransition,
+                isDense: true,
+                style: const TextStyle(fontSize: 11.5, color: Colors.white),
                 decoration: const InputDecoration(labelText: 'Style'),
                 items: const [
                   DropdownMenuItem(value: 'dissolve', child: Text('Dissolve')),
@@ -4661,7 +4836,7 @@ class _HomeScreenState extends State<HomeScreen>
                 onPressed: (_isProcessing || _clips.length < 2)
                     ? null
                     : () => _runMerge(withTransition: true),
-                icon: const Icon(Icons.auto_awesome_motion_rounded, size: 15),
+                icon: const Icon(Icons.auto_awesome_motion_rounded, size: 14),
                 label: Text('Merge (${_clips.length})'),
               ),
             ],
@@ -4674,6 +4849,8 @@ class _HomeScreenState extends State<HomeScreen>
             children: [
               DropdownButtonFormField<String>(
                 value: _selectedColorPreset,
+                isDense: true,
+                style: const TextStyle(fontSize: 11.5, color: Colors.white),
                 decoration: const InputDecoration(labelText: 'Preset'),
                 items: FFmpegService.colorPresets.keys
                     .map((k) => DropdownMenuItem(value: k, child: Text(k)))
@@ -4692,8 +4869,9 @@ class _HomeScreenState extends State<HomeScreen>
                         });
                       },
               ),
+              const SizedBox(height: 6),
               Text('Brightness: ${_brightness.toStringAsFixed(2)}',
-                  style: const TextStyle(fontSize: 10.5)),
+                  style: const TextStyle(fontSize: 10)),
               Slider(
                 value: _brightness,
                 min: -0.5,
@@ -4704,7 +4882,7 @@ class _HomeScreenState extends State<HomeScreen>
                     : (v) => setState(() => _brightness = v),
               ),
               Text('Contrast: ${_contrast.toStringAsFixed(2)}',
-                  style: const TextStyle(fontSize: 10.5)),
+                  style: const TextStyle(fontSize: 10)),
               Slider(
                 value: _contrast,
                 min: 0.5,
@@ -4715,7 +4893,7 @@ class _HomeScreenState extends State<HomeScreen>
                     : (v) => setState(() => _contrast = v),
               ),
               Text('Saturation: ${_saturation.toStringAsFixed(2)}',
-                  style: const TextStyle(fontSize: 10.5)),
+                  style: const TextStyle(fontSize: 10)),
               Slider(
                 value: _saturation,
                 min: 0.0,
@@ -4738,7 +4916,7 @@ class _HomeScreenState extends State<HomeScreen>
                           ),
                           'Color Grading',
                         ),
-                icon: const Icon(Icons.tune_rounded, size: 15),
+                icon: const Icon(Icons.tune_rounded, size: 14),
                 label: const Text('Apply Colors'),
               ),
             ],
@@ -4757,7 +4935,7 @@ class _HomeScreenState extends State<HomeScreen>
           ElevatedButton.icon(
             onPressed:
                 (_isProcessing || _clips.length < 2) ? null : () => _runMerge(),
-            icon: const Icon(Icons.merge_type_rounded, size: 15),
+            icon: const Icon(Icons.merge_type_rounded, size: 14),
             label: Text('Merge (${_clips.length})'),
           ),
         ),
@@ -4770,12 +4948,14 @@ class _HomeScreenState extends State<HomeScreen>
                 Expanded(
                     child: TextField(
                         controller: _startController,
+                        style: const TextStyle(fontSize: 11.5),
                         decoration:
                             const InputDecoration(labelText: 'Start'))),
                 const SizedBox(width: 6),
                 Expanded(
                     child: TextField(
                         controller: _endController,
+                        style: const TextStyle(fontSize: 11.5),
                         decoration: const InputDecoration(labelText: 'End'))),
               ]),
               const SizedBox(height: 6),
@@ -4802,11 +4982,13 @@ class _HomeScreenState extends State<HomeScreen>
                 Expanded(
                     child: TextField(
                         controller: _cutStartController,
+                        style: const TextStyle(fontSize: 11.5),
                         decoration: const InputDecoration(labelText: 'From'))),
                 const SizedBox(width: 6),
                 Expanded(
                     child: TextField(
                         controller: _cutEndController,
+                        style: const TextStyle(fontSize: 11.5),
                         decoration: const InputDecoration(labelText: 'To'))),
               ]),
               const SizedBox(height: 6),
@@ -4833,6 +5015,7 @@ class _HomeScreenState extends State<HomeScreen>
                 Expanded(
                     child: TextField(
                         controller: _splitController,
+                        style: const TextStyle(fontSize: 11.5),
                         keyboardType: TextInputType.number,
                         decoration:
                             const InputDecoration(labelText: 'Split (sec)'))),
@@ -4854,6 +5037,8 @@ class _HomeScreenState extends State<HomeScreen>
                 Expanded(
                   child: DropdownButtonFormField<double>(
                     value: _selectedSpeed,
+                    isDense: true,
+                    style: const TextStyle(fontSize: 11.5, color: Colors.white),
                     items: const [
                       DropdownMenuItem(value: 0.5, child: Text('0.5x')),
                       DropdownMenuItem(value: 1.25, child: Text('1.25x')),
@@ -4883,6 +5068,8 @@ class _HomeScreenState extends State<HomeScreen>
                 Expanded(
                   child: DropdownButtonFormField<int>(
                     value: _selectedHeight,
+                    isDense: true,
+                    style: const TextStyle(fontSize: 11.5, color: Colors.white),
                     items: const [
                       DropdownMenuItem(value: 1080, child: Text('1080p')),
                       DropdownMenuItem(value: 720, child: Text('720p')),
@@ -4911,6 +5098,8 @@ class _HomeScreenState extends State<HomeScreen>
                 Expanded(
                   child: DropdownButtonFormField<String>(
                     value: _selectedRotate,
+                    isDense: true,
+                    style: const TextStyle(fontSize: 11.5, color: Colors.white),
                     items: const [
                       DropdownMenuItem(
                           value: '90_cw', child: Text('Rotate 90°')),
@@ -4963,7 +5152,7 @@ class _HomeScreenState extends State<HomeScreen>
                               FFmpegService.removeAudio(path, onProgress: onProg),
                           'Removing Audio',
                         ),
-                icon: const Icon(Icons.volume_off_rounded, size: 15),
+                icon: const Icon(Icons.volume_off_rounded, size: 14),
                 label: const Text('Mute / Remove Audio'),
               ),
               const SizedBox(height: 6),
@@ -4971,6 +5160,8 @@ class _HomeScreenState extends State<HomeScreen>
                 Expanded(
                   child: DropdownButtonFormField<String>(
                     value: _selectedAudioFormat,
+                    isDense: true,
+                    style: const TextStyle(fontSize: 11.5, color: Colors.white),
                     items: const [
                       DropdownMenuItem(value: 'mp3', child: Text('MP3')),
                       DropdownMenuItem(value: 'wav', child: Text('WAV')),
@@ -5000,7 +5191,7 @@ class _HomeScreenState extends State<HomeScreen>
                     ? null
                     : () => _pickSingleFile(FileType.audio, null,
                         (path) => setState(() => _replaceAudioPath = path)),
-                icon: const Icon(Icons.music_note_rounded, size: 14),
+                icon: const Icon(Icons.music_note_rounded, size: 13.5),
                 label: Text(
                   _replaceAudioPath == null
                       ? 'Pick Audio'
@@ -5026,6 +5217,8 @@ class _HomeScreenState extends State<HomeScreen>
                 Expanded(
                   child: DropdownButtonFormField<double>(
                     value: _selectedVolume,
+                    isDense: true,
+                    style: const TextStyle(fontSize: 11.5, color: Colors.white),
                     items: const [
                       DropdownMenuItem(value: 0.5, child: Text('50%')),
                       DropdownMenuItem(value: 1.5, child: Text('150%')),
@@ -5068,6 +5261,8 @@ class _HomeScreenState extends State<HomeScreen>
             children: [
               DropdownButtonFormField<String>(
                 value: _selectedExportPreset,
+                isDense: true,
+                style: const TextStyle(fontSize: 11.5, color: Colors.white),
                 items: const [
                   DropdownMenuItem(
                       value: 'youtube_1080p', child: Text('YouTube 1080p')),
@@ -5098,7 +5293,7 @@ class _HomeScreenState extends State<HomeScreen>
               ),
               const SizedBox(height: 6),
               Text('CRF: $_compressCrf',
-                  style: const TextStyle(fontSize: 10.5)),
+                  style: const TextStyle(fontSize: 10)),
               Slider(
                 value: _compressCrf.toDouble(),
                 min: 18,
@@ -5124,6 +5319,8 @@ class _HomeScreenState extends State<HomeScreen>
                 Expanded(
                   child: DropdownButtonFormField<String>(
                     value: _targetFormat,
+                    isDense: true,
+                    style: const TextStyle(fontSize: 11.5, color: Colors.white),
                     items: const [
                       DropdownMenuItem(value: 'mp4', child: Text('MP4')),
                       DropdownMenuItem(value: 'mkv', child: Text('MKV')),
@@ -5158,7 +5355,7 @@ class _HomeScreenState extends State<HomeScreen>
                               FFmpegService.videoToGif(path, onProgress: onProg),
                           'GIF',
                         ),
-                icon: const Icon(Icons.gif_box_rounded, size: 15),
+                icon: const Icon(Icons.gif_box_rounded, size: 14),
                 label: const Text('To GIF'),
               ),
             ],
@@ -5206,7 +5403,7 @@ class _HomeScreenState extends State<HomeScreen>
                       ? null
                       : () => _pickSingleFile(FileType.image, null,
                           (path) => setState(() => _watermarkPath = path)),
-                  icon: const Icon(Icons.image_rounded, size: 14),
+                  icon: const Icon(Icons.image_rounded, size: 13.5),
                   label: Text(
                     _watermarkPath == null
                         ? 'Select Logo'
@@ -5226,6 +5423,7 @@ class _HomeScreenState extends State<HomeScreen>
               ] else ...[
                 TextField(
                     controller: _wmTextController,
+                    style: const TextStyle(fontSize: 11.5),
                     decoration:
                         const InputDecoration(labelText: 'Watermark Text')),
                 const SizedBox(height: 6),
@@ -5242,6 +5440,8 @@ class _HomeScreenState extends State<HomeScreen>
                 Expanded(
                   child: DropdownButtonFormField<String>(
                     value: _watermarkPosition,
+                    isDense: true,
+                    style: const TextStyle(fontSize: 11.5, color: Colors.white),
                     items: const [
                       DropdownMenuItem(
                           value: 'top_left', child: Text('Top Left')),
@@ -5297,6 +5497,7 @@ class _HomeScreenState extends State<HomeScreen>
                 Expanded(
                     child: TextField(
                         controller: _frameTimeController,
+                        style: const TextStyle(fontSize: 11.5),
                         decoration:
                             const InputDecoration(labelText: 'Frame Time'))),
                 const SizedBox(width: 6),
