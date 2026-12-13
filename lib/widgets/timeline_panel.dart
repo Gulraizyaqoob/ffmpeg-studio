@@ -54,6 +54,12 @@ class TimelinePanel extends StatefulWidget {
   final void Function(int idx) onToggleVisibility;
   final void Function(int idx) onDeleteLayer;
   final VoidCallback onLayerChanged;
+  final void Function(String path)? onDropResource;
+
+  // Vertical Track Movement Callbacks (V1 <-> V2/V3 & A1 <-> A2/A3)
+  final void Function(int layerIdx, int direction)? onMoveLayerTrack;
+  final void Function(VideoClipItem clip, String target, int direction)?
+      onMoveClipTrack;
 
   final VoidCallback onUndo;
   final VoidCallback onRedo;
@@ -108,6 +114,9 @@ class TimelinePanel extends StatefulWidget {
     required this.onToggleVisibility,
     required this.onDeleteLayer,
     required this.onLayerChanged,
+    this.onDropResource,
+    this.onMoveLayerTrack,
+    this.onMoveClipTrack,
     required this.onUndo,
     required this.onRedo,
     required this.onSaveProject,
@@ -131,11 +140,15 @@ class _TimelinePanelState extends State<TimelinePanel> {
   final ScrollController _verticalCtrl = ScrollController();
 
   bool _snapEnabled = true;
+  bool _isResourceHovering = false;
   double _trackHeight = 26.0;
   double? _activeSnapLineX;
   double _lastViewportWidth = 1000.0;
   double _hScrollRatio = 0.0;
   double _hThumbRatio = 1.0;
+
+  // Accumulated vertical drag delta for smooth track-to-track switching
+  double _verticalDragAccum = 0.0;
 
   final Set<String> _lockedTracks = {};
 
@@ -180,7 +193,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final thumb = totalExtent > 0
         ? (viewExtent / totalExtent).clamp(0.12, 1.0)
         : 1.0;
-    final ratio = maxExtent > 0 ? (pos.pixels / maxExtent).clamp(0.0, 1.0) : 0.0;
+    final ratio =
+        maxExtent > 0 ? (pos.pixels / maxExtent).clamp(0.0, 1.0) : 0.0;
     if ((thumb - _hThumbRatio).abs() > 0.005 ||
         (ratio - _hScrollRatio).abs() > 0.005) {
       setState(() {
@@ -207,6 +221,32 @@ class _TimelinePanelState extends State<TimelinePanel> {
         _lockedTracks.add(tag);
       }
     });
+  }
+
+  /// Default built-in layer reordering if parent doesn't supply custom callback
+  void _moveLayerVertical(int idx, int direction) {
+    if (widget.onMoveLayerTrack != null) {
+      widget.onMoveLayerTrack!(idx, direction);
+      return;
+    }
+    if (idx < 0 || idx >= widget.layers.length) return;
+    final isAudio = widget.layers[idx].type == 'audio' ||
+        widget.layers[idx].type == 'empty_audio';
+
+    // Find nearest neighbor of the same category (visual or audio)
+    int step = isAudio ? direction : -direction;
+    int target = idx + step;
+    while (target >= 0 && target < widget.layers.length) {
+      final targetIsAudio = widget.layers[target].type == 'audio' ||
+          widget.layers[target].type == 'empty_audio';
+      if (targetIsAudio == isAudio) {
+        final item = widget.layers.removeAt(idx);
+        widget.layers.insert(target, item);
+        widget.onLayerChanged();
+        return;
+      }
+      target += step;
+    }
   }
 
   bool _isTypingInTextField() {
@@ -564,6 +604,26 @@ class _TimelinePanelState extends State<TimelinePanel> {
             Text('Split at Playhead (Ctrl+B)', style: TextStyle(fontSize: 12)),
           ]),
         ),
+        if (target == 'video')
+          const PopupMenuItem(
+            value: 'move_track_up',
+            child: Row(children: [
+              Icon(Icons.arrow_upward_rounded,
+                  size: 15, color: Color(0xFF06B6D4)),
+              SizedBox(width: 8),
+              Text('Move to Track V2 (Up)', style: TextStyle(fontSize: 12)),
+            ]),
+          ),
+        if (target == 'audio')
+          const PopupMenuItem(
+            value: 'move_track_down',
+            child: Row(children: [
+              Icon(Icons.arrow_downward_rounded,
+                  size: 15, color: Colors.greenAccent),
+              SizedBox(width: 8),
+              Text('Move to Track A2 (Down)', style: TextStyle(fontSize: 12)),
+            ]),
+          ),
         PopupMenuItem(
           value: 'toggle_link',
           child: Row(children: [
@@ -647,6 +707,12 @@ class _TimelinePanelState extends State<TimelinePanel> {
     switch (choice) {
       case 'split':
         widget.onBladeSplit();
+        break;
+      case 'move_track_up':
+        widget.onMoveClipTrack?.call(clip, 'video', -1);
+        break;
+      case 'move_track_down':
+        widget.onMoveClipTrack?.call(clip, 'audio', 1);
         break;
       case 'toggle_link':
         widget.onToggleClipLink(clip);
@@ -783,6 +849,25 @@ class _TimelinePanelState extends State<TimelinePanel> {
         globalPos.dy + 1,
       ),
       items: [
+        const PopupMenuItem(
+          value: 'move_up',
+          child: Row(children: [
+            Icon(Icons.arrow_upward_rounded,
+                size: 15, color: Color(0xFF06B6D4)),
+            SizedBox(width: 8),
+            Text('Move Track Up', style: TextStyle(fontSize: 12)),
+          ]),
+        ),
+        const PopupMenuItem(
+          value: 'move_down',
+          child: Row(children: [
+            Icon(Icons.arrow_downward_rounded,
+                size: 15, color: Color(0xFFA855F7)),
+            SizedBox(width: 8),
+            Text('Move Track Down', style: TextStyle(fontSize: 12)),
+          ]),
+        ),
+        const PopupMenuDivider(),
         PopupMenuItem(
           value: 'toggle_vis',
           child: Row(children: [
@@ -809,7 +894,11 @@ class _TimelinePanelState extends State<TimelinePanel> {
         ),
       ],
     );
-    if (choice == 'toggle_vis') {
+    if (choice == 'move_up') {
+      _moveLayerVertical(idx, -1);
+    } else if (choice == 'move_down') {
+      _moveLayerVertical(idx, 1);
+    } else if (choice == 'toggle_vis') {
       widget.onToggleVisibility(idx);
     } else if (choice == 'delete') {
       widget.onDeleteLayer(idx);
@@ -849,833 +938,983 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final exportBadgeCount =
         realLayerCount + (widget.captions.isNotEmpty ? 1 : 0) + 1;
 
-    return Container(
-      margin: const EdgeInsets.fromLTRB(6, 0, 6, 4),
-      decoration: BoxDecoration(
-        color: const Color(0xFF0C1220),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: Colors.white.withAlpha(14)),
-      ),
-      child: Column(
-        children: [
-          // ULTRA-TIGHT 28px TOOLBAR
-          Container(
-            height: 28,
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 6),
-            decoration: BoxDecoration(
-              color: const Color(0xFF131B2E),
-              borderRadius:
-                  const BorderRadius.vertical(top: Radius.circular(8)),
-              border: Border(
-                  bottom: BorderSide(color: Colors.white.withAlpha(14))),
-            ),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  _tinyIconBtn(
-                    icon: widget.isPlaying
-                        ? Icons.pause_rounded
-                        : Icons.play_arrow_rounded,
-                    color: const Color(0xFF06B6D4),
-                    tooltip: 'Play / Pause (Space)',
-                    onTap: hasVideos ? widget.onPlayPause : null,
-                  ),
-                  _tinyIconBtn(
-                    icon: Icons.undo_rounded,
-                    color: widget.canUndo ? Colors.white70 : Colors.white24,
-                    tooltip: 'Undo (Ctrl+Z)',
-                    onTap: (!widget.isProcessing && widget.canUndo)
-                        ? widget.onUndo
-                        : null,
-                  ),
-                  _tinyIconBtn(
-                    icon: Icons.redo_rounded,
-                    color: widget.canRedo ? Colors.white70 : Colors.white24,
-                    tooltip: 'Redo (Ctrl+Y)',
-                    onTap: (!widget.isProcessing && widget.canRedo)
-                        ? widget.onRedo
-                        : null,
-                  ),
-                  _divider(),
-                  InkWell(
-                    onTap: (widget.isProcessing || !hasVideos)
-                        ? null
-                        : widget.onBladeSplit,
-                    borderRadius: BorderRadius.circular(4),
-                    child: Container(
-                      height: 20,
-                      padding: const EdgeInsets.symmetric(horizontal: 7),
-                      decoration: BoxDecoration(
-                        gradient: const LinearGradient(
-                          colors: [Color(0xFF06B6D4), Color(0xFFA855F7)],
-                        ),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      child: const Row(
-                        children: [
-                          Icon(Icons.content_cut_rounded,
-                              size: 11.5, color: Colors.white),
-                          SizedBox(width: 3),
-                          Text('Split',
-                              style: TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.bold,
-                                  color: Colors.white)),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  PopupMenuButton<String>(
-                    enabled: !widget.isProcessing,
-                    tooltip: 'Add Video Layer (V2+) or Audio Layer (A2+)',
-                    onSelected: widget.onAddLayer,
-                    color: const Color(0xFF151E32),
-                    itemBuilder: (_) => const [
-                      PopupMenuItem(
-                        value: 'video_track',
-                        child: Row(children: [
-                          Icon(Icons.video_library_rounded,
-                              size: 15, color: Color(0xFF06B6D4)),
-                          SizedBox(width: 8),
-                          Text('Add Video Layer (V2+)'),
-                        ]),
-                      ),
-                      PopupMenuItem(
-                        value: 'audio_track',
-                        child: Row(children: [
-                          Icon(Icons.audiotrack_rounded,
-                              size: 15, color: Colors.greenAccent),
-                          SizedBox(width: 8),
-                          Text('Add Audio Layer (A2+)'),
-                        ]),
-                      ),
-                    ],
-                    child: Container(
-                      height: 20,
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withAlpha(10),
-                        borderRadius: BorderRadius.circular(4),
-                        border: Border.all(
-                            color: const Color(0xFF06B6D4).withAlpha(80)),
-                      ),
-                      child: const Row(
-                        children: [
-                          Icon(Icons.layers_rounded,
-                              size: 11.5, color: Color(0xFF06B6D4)),
-                          SizedBox(width: 3),
-                          Text('+ Layer',
-                              style: TextStyle(
-                                  fontSize: 10.5, color: Colors.white)),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  PopupMenuButton<String>(
-                    enabled: !widget.isProcessing,
-                    tooltip: 'Add Shape Overlay',
-                    onSelected: widget.onAddShape,
-                    color: const Color(0xFF151E32),
-                    itemBuilder: (_) => const [
-                      PopupMenuItem(
-                          value: 'rectangle', child: Text('Rectangle Box')),
-                      PopupMenuItem(
-                          value: 'circle', child: Text('Circle / Badge')),
-                      PopupMenuItem(
-                          value: 'rounded_box', child: Text('Rounded Box')),
-                      PopupMenuItem(value: 'line', child: Text('Accent Line')),
-                    ],
-                    child: Container(
-                      height: 20,
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withAlpha(10),
-                        borderRadius: BorderRadius.circular(4),
-                        border: Border.all(
-                            color: Colors.amberAccent.withAlpha(80)),
-                      ),
-                      child: const Row(
-                        children: [
-                          Icon(Icons.category_rounded,
-                              size: 11.5, color: Colors.amberAccent),
-                          SizedBox(width: 3),
-                          Text('+ Shape',
-                              style: TextStyle(
-                                  fontSize: 10.5, color: Colors.amberAccent)),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  Tooltip(
-                    message: 'Magnetic Snap',
-                    child: InkWell(
-                      onTap: () => setState(() => _snapEnabled = !_snapEnabled),
-                      borderRadius: BorderRadius.circular(4),
-                      child: Container(
-                        height: 20,
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        decoration: BoxDecoration(
-                          color: _snapEnabled
-                              ? const Color(0xFFFACC15).withAlpha(28)
-                              : Colors.white.withAlpha(8),
-                          borderRadius: BorderRadius.circular(4),
-                          border: Border.all(
-                            color: _snapEnabled
-                                ? const Color(0xFFFACC15).withAlpha(150)
-                                : Colors.white12,
-                          ),
-                        ),
-                        child: Row(
-                          children: [
-                            Icon(Icons.grid_on_rounded,
-                                size: 11,
-                                color: _snapEnabled
-                                    ? const Color(0xFFFACC15)
-                                    : Colors.white54),
-                            const SizedBox(width: 3),
-                            Text('Snap',
-                                style: TextStyle(
-                                    fontSize: 10,
-                                    color: _snapEnabled
-                                        ? const Color(0xFFFACC15)
-                                        : Colors.white54)),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  Tooltip(
-                    message: 'Auto-Ducking (Lower A2+ music when A1 speaks)',
-                    child: InkWell(
-                      onTap: widget.isProcessing
-                          ? null
-                          : () =>
-                              widget.onToggleAutoDucking(!widget.autoDucking),
-                      borderRadius: BorderRadius.circular(4),
-                      child: Container(
-                        height: 20,
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        decoration: BoxDecoration(
-                          color: widget.autoDucking
-                              ? Colors.greenAccent.withAlpha(28)
-                              : Colors.white.withAlpha(8),
-                          borderRadius: BorderRadius.circular(4),
-                          border: Border.all(
-                            color: widget.autoDucking
-                                ? Colors.greenAccent.withAlpha(140)
-                                : Colors.white12,
-                          ),
-                        ),
-                        child: Center(
-                          child: Text('Duck',
-                              style: TextStyle(
-                                  fontSize: 10,
-                                  color: widget.autoDucking
-                                      ? Colors.greenAccent
-                                      : Colors.white54)),
-                        ),
-                      ),
-                    ),
-                  ),
-                  if (_totalMultiSelected > 0) ...[
-                    _divider(),
-                    Container(
-                      height: 20,
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF06B6D4).withAlpha(35),
-                        borderRadius: BorderRadius.circular(4),
-                        border: Border.all(color: const Color(0xFF06B6D4)),
-                      ),
-                      child: Row(
-                        children: [
-                          Text('$_totalMultiSelected Sel',
-                              style: const TextStyle(
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.bold,
-                                  color: Color(0xFF06B6D4))),
-                          const SizedBox(width: 4),
-                          InkWell(
-                            onTap: _deleteMultiSelected,
-                            child: const Icon(Icons.delete_outline_rounded,
-                                size: 13, color: Colors.redAccent),
-                          ),
-                          const SizedBox(width: 3),
-                          InkWell(
-                            onTap: _clearMultiSelection,
-                            child: const Icon(Icons.close_rounded,
-                                size: 12, color: Colors.white70),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                  _divider(),
-                  _tinyIconBtn(
-                    icon: Icons.save_rounded,
-                    color: const Color(0xFF22D3EE),
-                    tooltip: 'Save Project',
-                    onTap: (widget.isProcessing || !hasVideos)
-                        ? null
-                        : widget.onSaveProject,
-                  ),
-                  _tinyIconBtn(
-                    icon: Icons.folder_open_rounded,
-                    color: const Color(0xFFA855F7),
-                    tooltip: 'Load Project',
-                    onTap: widget.isProcessing ? null : widget.onLoadProject,
-                  ),
-                  _divider(),
-                  const Tooltip(
-                    message: 'Horizontal Zoom (Ctrl + Scroll)',
-                    child: Icon(Icons.swap_horiz_rounded,
-                        size: 13, color: Color(0xFF06B6D4)),
-                  ),
-                  SizedBox(
-                    width: 68,
-                    child: SliderTheme(
-                      data: SliderTheme.of(context).copyWith(
-                        trackHeight: 2,
-                        overlayShape: SliderComponentShape.noOverlay,
-                        thumbShape:
-                            const RoundSliderThumbShape(enabledThumbRadius: 4),
-                      ),
-                      child: Slider(
-                        value: pps,
-                        min: _minPps,
-                        max: _maxPps,
-                        activeColor: const Color(0xFF06B6D4),
-                        inactiveColor: Colors.white12,
-                        onChanged: (v) {
-                          widget.onZoomChanged(v);
-                          WidgetsBinding.instance.addPostFrameCallback(
-                              (_) => _syncBottomScrollbar());
-                        },
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  Tooltip(
-                    message: 'Fit Entire Video into Screen',
-                    child: InkWell(
-                      onTap: _fitTimelineToViewport,
-                      borderRadius: BorderRadius.circular(4),
-                      child: Container(
-                        height: 19,
-                        padding: const EdgeInsets.symmetric(horizontal: 5),
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF06B6D4).withAlpha(28),
-                          borderRadius: BorderRadius.circular(4),
-                          border: Border.all(
-                              color: const Color(0xFF06B6D4).withAlpha(110)),
-                        ),
-                        child: const Text('Fit',
-                            style: TextStyle(
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.bold,
-                                color: Color(0xFF06B6D4))),
-                      ),
-                    ),
-                  ),
-                  _divider(),
-                  const Tooltip(
-                    message: 'Vertical Track Zoom (Alt + Scroll)',
-                    child: Icon(Icons.height_rounded,
-                        size: 13, color: Color(0xFFA855F7)),
-                  ),
-                  SizedBox(
-                    width: 58,
-                    child: SliderTheme(
-                      data: SliderTheme.of(context).copyWith(
-                        trackHeight: 2,
-                        overlayShape: SliderComponentShape.noOverlay,
-                        thumbShape:
-                            const RoundSliderThumbShape(enabledThumbRadius: 4),
-                      ),
-                      child: Slider(
-                        value: _trackHeight,
-                        min: _minTrackHeight,
-                        max: _maxTrackHeight,
-                        activeColor: const Color(0xFFA855F7),
-                        inactiveColor: Colors.white12,
-                        onChanged: (v) => setState(() => _trackHeight = v),
-                      ),
-                    ),
-                  ),
-                  if (hasExportables) ...[
-                    _divider(),
-                    InkWell(
-                      onTap: (widget.isProcessing || !hasVideos)
-                          ? null
-                          : widget.onExportTimeline,
-                      borderRadius: BorderRadius.circular(4),
-                      child: Container(
-                        height: 20,
-                        padding: const EdgeInsets.symmetric(horizontal: 7),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF06B6D4),
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: Row(
-                          children: [
-                            const Icon(Icons.movie_creation_rounded,
-                                size: 11, color: Colors.black),
-                            const SizedBox(width: 3),
-                            Text('Export ($exportBadgeCount)',
-                                style: const TextStyle(
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.bold,
-                                    color: Colors.black)),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
+    return DragTarget<String>(
+      onWillAcceptWithDetails: (details) {
+        if (!_isResourceHovering) {
+          setState(() => _isResourceHovering = true);
+        }
+        return details.data.isNotEmpty;
+      },
+      onLeave: (_) {
+        if (_isResourceHovering) {
+          setState(() => _isResourceHovering = false);
+        }
+      },
+      onAcceptWithDetails: (details) {
+        setState(() => _isResourceHovering = false);
+        widget.onDropResource?.call(details.data);
+      },
+      builder: (context, candidateData, rejectedData) {
+        final isDropping = _isResourceHovering || candidateData.isNotEmpty;
+
+        return Container(
+          margin: const EdgeInsets.fromLTRB(6, 0, 6, 4),
+          decoration: BoxDecoration(
+            color: const Color(0xFF0C1220),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: isDropping
+                  ? const Color(0xFF06B6D4)
+                  : Colors.white.withAlpha(14),
+              width: isDropping ? 1.8 : 1.0,
             ),
           ),
-
-          // TRACKS AREA (Clean without overlay scrollbar over tracks)
-          Expanded(
-            child: Listener(
-              onPointerSignal: _handlePointerSignal,
-              onPointerPanZoomStart: _handlePanZoomStart,
-              onPointerPanZoomUpdate: _handlePanZoomUpdate,
-              onPointerPanZoomEnd: _handlePanZoomEnd,
-              child: SingleChildScrollView(
-                controller: _verticalCtrl,
-                padding: const EdgeInsets.only(bottom: 18),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    SizedBox(
-                      width: _trackHeaderWidth,
-                      child: Column(
-                        children: [
-                          Container(
-                            height: _rulerHeight,
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF090E1A),
-                              border: Border(
-                                right: BorderSide(
-                                    color: Colors.white.withAlpha(14)),
-                                bottom: BorderSide(
-                                    color: Colors.white.withAlpha(14)),
-                              ),
-                            ),
-                            child: Text(
-                              _formatShortTime(widget.currentPos),
-                              style: const TextStyle(
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.bold,
-                                fontFamily: 'Consolas',
-                                color: Color(0xFF06B6D4),
-                              ),
-                            ),
-                          ),
-                          _buildSlimHeaderCell(
-                            tag: 'C1',
-                            color: const Color(0xFFFACC15),
-                            height: _captionTrackHeight,
-                            isSelected: widget.selectedCaptionId != null ||
-                                _multiSelectedCaptionIds.isNotEmpty,
-                            isVisible: widget.captionTrackVisible,
-                            isLocked: _isTrackLocked('C1'),
-                            onToggleEye: widget.onToggleCaptionTrackVisibility,
-                            onToggleLock: () => _toggleTrackLock('C1'),
-                          ),
-                          ...visualEntries.asMap().entries.map((item) {
-                            final vNum = visualEntries.length - item.key + 1;
-                            final tag = 'V$vNum';
-                            final idx = item.value.key;
-                            final layer = item.value.value;
-                            final isSelected =
-                                layer.id == widget.selectedLayerId ||
-                                    _multiSelectedLayerIds.contains(layer.id);
-                            final color = layer.type == 'text'
-                                ? const Color(0xFFA855F7)
-                                : layer.type == 'shape'
-                                    ? Colors.amberAccent
-                                    : const Color(0xFF06B6D4);
-                            return _buildSlimHeaderCell(
-                              tag: tag,
-                              color: color,
-                              height: _trackHeight,
-                              isSelected: isSelected,
-                              isVisible: layer.isVisible,
-                              isLocked: _isTrackLocked(tag),
-                              onToggleEye: () => widget.onToggleVisibility(idx),
-                              onToggleLock: () => _toggleTrackLock(tag),
-                            );
-                          }),
-                          _buildSlimHeaderCell(
-                            tag: 'V1',
-                            color: const Color(0xFF06B6D4),
-                            height: _trackHeight,
-                            isSelected: widget.selectedClipId != null &&
-                                widget.selectedClipTarget == 'video',
-                            isVisible: true,
-                            isLocked: _isTrackLocked('V1'),
-                            onToggleLock: () => _toggleTrackLock('V1'),
-                          ),
-                          _buildSlimHeaderCell(
-                            tag: 'A1',
-                            color: Colors.greenAccent,
-                            height: _trackHeight,
-                            isSelected: widget.selectedClipId != null &&
-                                widget.selectedClipTarget == 'audio',
-                            isVisible: true,
-                            isLocked: _isTrackLocked('A1'),
-                            onToggleLock: () => _toggleTrackLock('A1'),
-                          ),
-                          ...audioEntries.asMap().entries.map((item) {
-                            final aNum = item.key + 2;
-                            final tag = 'A$aNum';
-                            final idx = item.value.key;
-                            final layer = item.value.value;
-                            final isSelected =
-                                layer.id == widget.selectedLayerId ||
-                                    _multiSelectedLayerIds.contains(layer.id);
-                            return _buildSlimHeaderCell(
-                              tag: tag,
-                              color: Colors.greenAccent,
-                              height: _trackHeight,
-                              isSelected: isSelected,
-                              isVisible: layer.isVisible,
-                              isLocked: _isTrackLocked(tag),
-                              onToggleEye: () => widget.onToggleVisibility(idx),
-                              onToggleLock: () => _toggleTrackLock(tag),
-                            );
-                          }),
-                        ],
-                      ),
+          child: Stack(
+            children: [
+              Column(
+                children: [
+                  // ULTRA-TIGHT 28px TOOLBAR
+                  Container(
+                    height: 28,
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF131B2E),
+                      borderRadius:
+                          const BorderRadius.vertical(top: Radius.circular(8)),
+                      border: Border(
+                          bottom: BorderSide(color: Colors.white.withAlpha(14))),
                     ),
-                    Expanded(
-                      child: LayoutBuilder(
-                        builder: (context, constraints) {
-                          _lastViewportWidth =
-                              constraints.maxWidth.clamp(300.0, 6000.0);
-                          final timelineWidth = math.max(
-                            _lastViewportWidth,
-                            ((widget.totalSec * pps) + 260.0)
-                                .clamp(300.0, 60000.0),
-                          );
-                          final playheadX =
-                              (currentSec * pps).clamp(0.0, timelineWidth);
-
-                          WidgetsBinding.instance.addPostFrameCallback(
-                              (_) => _syncBottomScrollbar());
-
-                          return SingleChildScrollView(
-                            controller: _horizontalCtrl,
-                            scrollDirection: Axis.horizontal,
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.translucent,
-                              onPanStart: (d) {
-                                if (_isTrackpadPanZooming) return;
-                                if (d.localPosition.dy < _rulerHeight) return;
-                                setState(() {
-                                  _marqueeStart = d.localPosition;
-                                  _marqueeCurrent = d.localPosition;
-                                });
-                              },
-                              onPanUpdate: (d) {
-                                if (_isTrackpadPanZooming ||
-                                    _marqueeStart == null) {
-                                  return;
-                                }
-                                setState(() {
-                                  _marqueeCurrent = d.localPosition;
-                                });
-                                _updateMarqueeSelection(
-                                    visualEntries, audioEntries);
-                              },
-                              onPanEnd: (_) {
-                                if (_marqueeStart != null) {
-                                  setState(() {
-                                    _marqueeStart = null;
-                                    _marqueeCurrent = null;
-                                  });
-                                }
-                              },
-                              onPanCancel: () {
-                                if (_marqueeStart != null) {
-                                  setState(() {
-                                    _marqueeStart = null;
-                                    _marqueeCurrent = null;
-                                  });
-                                }
-                              },
-                              child: SizedBox(
-                                width: timelineWidth,
-                                child: Stack(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          _tinyIconBtn(
+                            icon: widget.isPlaying
+                                ? Icons.pause_rounded
+                                : Icons.play_arrow_rounded,
+                            color: const Color(0xFF06B6D4),
+                            tooltip: 'Play / Pause (Space)',
+                            onTap: hasVideos ? widget.onPlayPause : null,
+                          ),
+                          _tinyIconBtn(
+                            icon: Icons.undo_rounded,
+                            color: widget.canUndo
+                                ? Colors.white70
+                                : Colors.white24,
+                            tooltip: 'Undo (Ctrl+Z)',
+                            onTap: (!widget.isProcessing && widget.canUndo)
+                                ? widget.onUndo
+                                : null,
+                          ),
+                          _tinyIconBtn(
+                            icon: Icons.redo_rounded,
+                            color: widget.canRedo
+                                ? Colors.white70
+                                : Colors.white24,
+                            tooltip: 'Redo (Ctrl+Y)',
+                            onTap: (!widget.isProcessing && widget.canRedo)
+                                ? widget.onRedo
+                                : null,
+                          ),
+                          _divider(),
+                          InkWell(
+                            onTap: (widget.isProcessing || !hasVideos)
+                                ? null
+                                : widget.onBladeSplit,
+                            borderRadius: BorderRadius.circular(4),
+                            child: Container(
+                              height: 20,
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 7),
+                              decoration: BoxDecoration(
+                                gradient: const LinearGradient(
+                                  colors: [
+                                    Color(0xFF06B6D4),
+                                    Color(0xFFA855F7)
+                                  ],
+                                ),
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: const Row(
+                                children: [
+                                  Icon(Icons.content_cut_rounded,
+                                      size: 11.5, color: Colors.white),
+                                  SizedBox(width: 3),
+                                  Text('Split',
+                                      style: TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.bold,
+                                          color: Colors.white)),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          PopupMenuButton<String>(
+                            enabled: !widget.isProcessing,
+                            tooltip: 'Add Video Layer (V2+) or Audio Layer (A2+)',
+                            onSelected: widget.onAddLayer,
+                            color: const Color(0xFF151E32),
+                            itemBuilder: (_) => const [
+                              PopupMenuItem(
+                                value: 'video_track',
+                                child: Row(children: [
+                                  Icon(Icons.video_library_rounded,
+                                      size: 15, color: Color(0xFF06B6D4)),
+                                  SizedBox(width: 8),
+                                  Text('Add Video Layer (V2+)'),
+                                ]),
+                              ),
+                              PopupMenuItem(
+                                value: 'audio_track',
+                                child: Row(children: [
+                                  Icon(Icons.audiotrack_rounded,
+                                      size: 15, color: Colors.greenAccent),
+                                  SizedBox(width: 8),
+                                  Text('Add Audio Layer (A2+)'),
+                                ]),
+                              ),
+                            ],
+                            child: Container(
+                              height: 20,
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 6),
+                              decoration: BoxDecoration(
+                                color: Colors.white.withAlpha(10),
+                                borderRadius: BorderRadius.circular(4),
+                                border: Border.all(
+                                    color: const Color(0xFF06B6D4)
+                                        .withAlpha(80)),
+                              ),
+                              child: const Row(
+                                children: [
+                                  Icon(Icons.layers_rounded,
+                                      size: 11.5, color: Color(0xFF06B6D4)),
+                                  SizedBox(width: 3),
+                                  Text('+ Layer',
+                                      style: TextStyle(
+                                          fontSize: 10.5, color: Colors.white)),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          PopupMenuButton<String>(
+                            enabled: !widget.isProcessing,
+                            tooltip: 'Add Shape Overlay',
+                            onSelected: widget.onAddShape,
+                            color: const Color(0xFF151E32),
+                            itemBuilder: (_) => const [
+                              PopupMenuItem(
+                                  value: 'rectangle',
+                                  child: Text('Rectangle Box')),
+                              PopupMenuItem(
+                                  value: 'circle',
+                                  child: Text('Circle / Badge')),
+                              PopupMenuItem(
+                                  value: 'rounded_box',
+                                  child: Text('Rounded Box')),
+                              PopupMenuItem(
+                                  value: 'line', child: Text('Accent Line')),
+                            ],
+                            child: Container(
+                              height: 20,
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 6),
+                              decoration: BoxDecoration(
+                                color: Colors.white.withAlpha(10),
+                                borderRadius: BorderRadius.circular(4),
+                                border: Border.all(
+                                    color: Colors.amberAccent.withAlpha(80)),
+                              ),
+                              child: const Row(
+                                children: [
+                                  Icon(Icons.category_rounded,
+                                      size: 11.5, color: Colors.amberAccent),
+                                  SizedBox(width: 3),
+                                  Text('+ Shape',
+                                      style: TextStyle(
+                                          fontSize: 10.5,
+                                          color: Colors.amberAccent)),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Tooltip(
+                            message: 'Magnetic Snap',
+                            child: InkWell(
+                              onTap: () =>
+                                  setState(() => _snapEnabled = !_snapEnabled),
+                              borderRadius: BorderRadius.circular(4),
+                              child: Container(
+                                height: 20,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 6),
+                                decoration: BoxDecoration(
+                                  color: _snapEnabled
+                                      ? const Color(0xFFFACC15).withAlpha(28)
+                                      : Colors.white.withAlpha(8),
+                                  borderRadius: BorderRadius.circular(4),
+                                  border: Border.all(
+                                    color: _snapEnabled
+                                        ? const Color(0xFFFACC15)
+                                            .withAlpha(150)
+                                        : Colors.white12,
+                                  ),
+                                ),
+                                child: Row(
                                   children: [
-                                    Positioned.fill(
-                                      top: _rulerHeight,
-                                      child: IgnorePointer(
-                                        child: CustomPaint(
-                                          painter: _TimelineGridPainter(
-                                            pixelsPerSecond: pps,
-                                            totalSeconds: widget.totalSec + 30,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                    Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        GestureDetector(
-                                          behavior: HitTestBehavior.opaque,
-                                          onTapDown: (d) {
-                                            _clearMultiSelection();
-                                            widget
-                                                .onSeek(d.localPosition.dx / pps);
-                                          },
-                                          onHorizontalDragUpdate: (d) =>
-                                              widget
-                                                  .onSeek(d.localPosition.dx / pps),
-                                          child: Container(
-                                            height: _rulerHeight,
-                                            width: timelineWidth,
-                                            decoration: BoxDecoration(
-                                              color: const Color(0xFF090E1A),
-                                              border: Border(
-                                                  bottom: BorderSide(
-                                                      color: Colors.white
-                                                          .withAlpha(14))),
-                                            ),
-                                            child: CustomPaint(
-                                              painter: _TimeRulerPainter(
-                                                pixelsPerSecond: pps,
-                                                totalSeconds:
-                                                    widget.totalSec + 30,
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                        _buildCaptionsLane(timelineWidth,
-                                            _captionTrackHeight, pps),
-                                        ...visualEntries.asMap().entries.map(
-                                            (item) {
-                                          final vNum = visualEntries.length -
-                                              item.key +
-                                              1;
-                                          return _buildOverlayLane(
-                                            'V$vNum',
-                                            item.value.key,
-                                            item.value.value,
-                                            timelineWidth,
-                                            _trackHeight,
-                                            pps,
-                                          );
-                                        }),
-                                        Container(
-                                          height: _trackHeight,
-                                          width: timelineWidth,
-                                          decoration: BoxDecoration(
-                                            border: Border(
-                                                bottom: BorderSide(
-                                                    color: Colors.white
-                                                        .withAlpha(8))),
-                                          ),
-                                          child: Stack(
-                                            children: [
-                                              for (final clip in widget.clips)
-                                                _buildVideoClipBlock(context,
-                                                    clip, timelineWidth, pps),
-                                            ],
-                                          ),
-                                        ),
-                                        Container(
-                                          height: _trackHeight,
-                                          width: timelineWidth,
-                                          decoration: BoxDecoration(
-                                            border: Border(
-                                                bottom: BorderSide(
-                                                    color: Colors.white
-                                                        .withAlpha(8))),
-                                          ),
-                                          child: Stack(
-                                            children: [
-                                              for (final clip in widget.clips)
-                                                if (clip.hasAudio)
-                                                  _buildAudioClipBlock(
-                                                      context,
-                                                      clip,
-                                                      timelineWidth,
-                                                      pps),
-                                            ],
-                                          ),
-                                        ),
-                                        ...audioEntries.asMap().entries.map(
-                                            (item) {
-                                          final aNum = item.key + 2;
-                                          return _buildOverlayLane(
-                                            'A$aNum',
-                                            item.value.key,
-                                            item.value.value,
-                                            timelineWidth,
-                                            _trackHeight,
-                                            pps,
-                                          );
-                                        }),
-                                      ],
-                                    ),
-                                    if (_activeSnapLineX != null)
-                                      Positioned(
-                                        left: _activeSnapLineX!,
-                                        top: 0,
-                                        bottom: 0,
-                                        child: IgnorePointer(
-                                          child: Container(
-                                            width: 1.4,
-                                            color: const Color(0xFFFACC15),
-                                          ),
-                                        ),
-                                      ),
-                                    if (_marqueeStart != null &&
-                                        _marqueeCurrent != null)
-                                      Positioned.fromRect(
-                                        rect: Rect.fromPoints(
-                                            _marqueeStart!, _marqueeCurrent!),
-                                        child: IgnorePointer(
-                                          child: Container(
-                                            decoration: BoxDecoration(
-                                              color: const Color(0xFF06B6D4)
-                                                  .withAlpha(42),
-                                              border: Border.all(
-                                                color: const Color(0xFF06B6D4),
-                                                width: 1.2,
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    Positioned(
-                                      left: (playheadX - 6)
-                                          .clamp(0.0, timelineWidth),
-                                      top: 0,
-                                      bottom: 0,
-                                      width: 12,
-                                      child: Column(
-                                        children: [
-                                          MouseRegion(
-                                            cursor: SystemMouseCursors.grab,
-                                            child: GestureDetector(
-                                              behavior: HitTestBehavior.opaque,
-                                              onHorizontalDragUpdate: (d) {
-                                                final nextSec =
-                                                    (playheadX + d.delta.dx) /
-                                                        pps;
-                                                widget.onSeek(nextSec);
-                                              },
-                                              child: Container(
-                                                width: 11,
-                                                height: 11,
-                                                decoration: const BoxDecoration(
-                                                  color: Color(0xFF06B6D4),
-                                                  borderRadius:
-                                                      BorderRadius.only(
-                                                    topLeft: Radius.circular(2),
-                                                    topRight: Radius.circular(2),
-                                                    bottomLeft:
-                                                        Radius.circular(5),
-                                                    bottomRight:
-                                                        Radius.circular(5),
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                          Expanded(
-                                            child: IgnorePointer(
-                                              child: Container(
-                                                width: 1.5,
-                                                color: const Color(0xFF06B6D4),
-                                              ),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
+                                    Icon(Icons.grid_on_rounded,
+                                        size: 11,
+                                        color: _snapEnabled
+                                            ? const Color(0xFFFACC15)
+                                            : Colors.white54),
+                                    const SizedBox(width: 3),
+                                    Text('Snap',
+                                        style: TextStyle(
+                                            fontSize: 10,
+                                            color: _snapEnabled
+                                                ? const Color(0xFFFACC15)
+                                                : Colors.white54)),
                                   ],
                                 ),
                               ),
                             ),
-                          );
-                        },
+                          ),
+                          const SizedBox(width: 5),
+                          Tooltip(
+                            message:
+                                'Auto-Ducking (Lower A2+ music when A1 speaks)',
+                            child: InkWell(
+                              onTap: widget.isProcessing
+                                  ? null
+                                  : () => widget.onToggleAutoDucking(
+                                      !widget.autoDucking),
+                              borderRadius: BorderRadius.circular(4),
+                              child: Container(
+                                height: 20,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 6),
+                                decoration: BoxDecoration(
+                                  color: widget.autoDucking
+                                      ? Colors.greenAccent.withAlpha(28)
+                                      : Colors.white.withAlpha(8),
+                                  borderRadius: BorderRadius.circular(4),
+                                  border: Border.all(
+                                    color: widget.autoDucking
+                                        ? Colors.greenAccent.withAlpha(140)
+                                        : Colors.white12,
+                                  ),
+                                ),
+                                child: Center(
+                                  child: Text('Duck',
+                                      style: TextStyle(
+                                          fontSize: 10,
+                                          color: widget.autoDucking
+                                              ? Colors.greenAccent
+                                              : Colors.white54)),
+                                ),
+                              ),
+                            ),
+                          ),
+                          if (_totalMultiSelected > 0) ...[
+                            _divider(),
+                            Container(
+                              height: 20,
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 6),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF06B6D4).withAlpha(35),
+                                borderRadius: BorderRadius.circular(4),
+                                border:
+                                    Border.all(color: const Color(0xFF06B6D4)),
+                              ),
+                              child: Row(
+                                children: [
+                                  Text('$_totalMultiSelected Sel',
+                                      style: const TextStyle(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.bold,
+                                          color: Color(0xFF06B6D4))),
+                                  const SizedBox(width: 4),
+                                  InkWell(
+                                    onTap: _deleteMultiSelected,
+                                    child: const Icon(
+                                        Icons.delete_outline_rounded,
+                                        size: 13,
+                                        color: Colors.redAccent),
+                                  ),
+                                  const SizedBox(width: 3),
+                                  InkWell(
+                                    onTap: _clearMultiSelection,
+                                    child: const Icon(Icons.close_rounded,
+                                        size: 12, color: Colors.white70),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                          _divider(),
+                          _tinyIconBtn(
+                            icon: Icons.save_rounded,
+                            color: const Color(0xFF22D3EE),
+                            tooltip: 'Save Project',
+                            onTap: (widget.isProcessing || !hasVideos)
+                                ? null
+                                : widget.onSaveProject,
+                          ),
+                          _tinyIconBtn(
+                            icon: Icons.folder_open_rounded,
+                            color: const Color(0xFFA855F7),
+                            tooltip: 'Load Project',
+                            onTap: widget.isProcessing
+                                ? null
+                                : widget.onLoadProject,
+                          ),
+                          _divider(),
+                          const Tooltip(
+                            message: 'Horizontal Zoom (Ctrl + Scroll)',
+                            child: Icon(Icons.swap_horiz_rounded,
+                                size: 13, color: Color(0xFF06B6D4)),
+                          ),
+                          SizedBox(
+                            width: 68,
+                            child: SliderTheme(
+                              data: SliderTheme.of(context).copyWith(
+                                trackHeight: 2,
+                                overlayShape: SliderComponentShape.noOverlay,
+                                thumbShape: const RoundSliderThumbShape(
+                                    enabledThumbRadius: 4),
+                              ),
+                              child: Slider(
+                                value: pps,
+                                min: _minPps,
+                                max: _maxPps,
+                                activeColor: const Color(0xFF06B6D4),
+                                inactiveColor: Colors.white12,
+                                onChanged: (v) {
+                                  widget.onZoomChanged(v);
+                                  WidgetsBinding.instance.addPostFrameCallback(
+                                      (_) => _syncBottomScrollbar());
+                                },
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Tooltip(
+                            message: 'Fit Entire Video into Screen',
+                            child: InkWell(
+                              onTap: _fitTimelineToViewport,
+                              borderRadius: BorderRadius.circular(4),
+                              child: Container(
+                                height: 19,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 5),
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF06B6D4).withAlpha(28),
+                                  borderRadius: BorderRadius.circular(4),
+                                  border: Border.all(
+                                      color: const Color(0xFF06B6D4)
+                                          .withAlpha(110)),
+                                ),
+                                child: const Text('Fit',
+                                    style: TextStyle(
+                                        fontSize: 9.5,
+                                        fontWeight: FontWeight.bold,
+                                        color: Color(0xFF06B6D4))),
+                              ),
+                            ),
+                          ),
+                          _divider(),
+                          const Tooltip(
+                            message: 'Vertical Track Zoom (Alt + Scroll)',
+                            child: Icon(Icons.height_rounded,
+                                size: 13, color: Color(0xFFA855F7)),
+                          ),
+                          SizedBox(
+                            width: 58,
+                            child: SliderTheme(
+                              data: SliderTheme.of(context).copyWith(
+                                trackHeight: 2,
+                                overlayShape: SliderComponentShape.noOverlay,
+                                thumbShape: const RoundSliderThumbShape(
+                                    enabledThumbRadius: 4),
+                              ),
+                              child: Slider(
+                                value: _trackHeight,
+                                min: _minTrackHeight,
+                                max: _maxTrackHeight,
+                                activeColor: const Color(0xFFA855F7),
+                                inactiveColor: Colors.white12,
+                                onChanged: (v) =>
+                                    setState(() => _trackHeight = v),
+                              ),
+                            ),
+                          ),
+                          if (hasExportables) ...[
+                            _divider(),
+                            InkWell(
+                              onTap: (widget.isProcessing || !hasVideos)
+                                  ? null
+                                  : widget.onExportTimeline,
+                              borderRadius: BorderRadius.circular(4),
+                              child: Container(
+                                height: 20,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 7),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF06B6D4),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Row(
+                                  children: [
+                                    const Icon(Icons.movie_creation_rounded,
+                                        size: 11, color: Colors.black),
+                                    const SizedBox(width: 3),
+                                    Text('Export ($exportBadgeCount)',
+                                        style: const TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: FontWeight.bold,
+                                            color: Colors.black)),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
                     ),
-                  ],
-                ),
-              ),
-            ),
-          ),
+                  ),
 
-          // PINNED BOTTOM HORIZONTAL SCROLLBAR (Always at very bottom, never over tracks!)
-          Container(
-            height: 11,
-            width: double.infinity,
-            padding: const EdgeInsets.fromLTRB(58, 1.5, 4, 1.5),
-            decoration: BoxDecoration(
-              color: const Color(0xFF090E1A),
-              borderRadius:
-                  const BorderRadius.vertical(bottom: Radius.circular(8)),
-              border:
-                  Border(top: BorderSide(color: Colors.white.withAlpha(12))),
-            ),
-            child: LayoutBuilder(
-              builder: (context, sbConstraints) {
-                final trackW = sbConstraints.maxWidth.clamp(40.0, 6000.0);
-                final thumbW = (trackW * _hThumbRatio).clamp(28.0, trackW);
-                final maxLeft = math.max(0.0, trackW - thumbW);
-                final thumbLeft = (_hScrollRatio * maxLeft).clamp(0.0, maxLeft);
+                  // TRACKS AREA
+                  Expanded(
+                    child: Listener(
+                      onPointerSignal: _handlePointerSignal,
+                      onPointerPanZoomStart: _handlePanZoomStart,
+                      onPointerPanZoomUpdate: _handlePanZoomUpdate,
+                      onPointerPanZoomEnd: _handlePanZoomEnd,
+                      child: SingleChildScrollView(
+                        controller: _verticalCtrl,
+                        padding: const EdgeInsets.only(bottom: 18),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            SizedBox(
+                              width: _trackHeaderWidth,
+                              child: Column(
+                                children: [
+                                  Container(
+                                    height: _rulerHeight,
+                                    alignment: Alignment.center,
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF090E1A),
+                                      border: Border(
+                                        right: BorderSide(
+                                            color: Colors.white.withAlpha(14)),
+                                        bottom: BorderSide(
+                                            color: Colors.white.withAlpha(14)),
+                                      ),
+                                    ),
+                                    child: Text(
+                                      _formatShortTime(widget.currentPos),
+                                      style: const TextStyle(
+                                        fontSize: 9.5,
+                                        fontWeight: FontWeight.bold,
+                                        fontFamily: 'Consolas',
+                                        color: Color(0xFF06B6D4),
+                                      ),
+                                    ),
+                                  ),
+                                  _buildSlimHeaderCell(
+                                    tag: 'C1',
+                                    color: const Color(0xFFFACC15),
+                                    height: _captionTrackHeight,
+                                    isSelected:
+                                        widget.selectedCaptionId != null ||
+                                            _multiSelectedCaptionIds.isNotEmpty,
+                                    isVisible: widget.captionTrackVisible,
+                                    isLocked: _isTrackLocked('C1'),
+                                    onToggleEye:
+                                        widget.onToggleCaptionTrackVisibility,
+                                    onToggleLock: () => _toggleTrackLock('C1'),
+                                  ),
+                                  ...visualEntries.asMap().entries.map((item) {
+                                    final vNum =
+                                        visualEntries.length - item.key + 1;
+                                    final tag = 'V$vNum';
+                                    final idx = item.value.key;
+                                    final layer = item.value.value;
+                                    final isSelected =
+                                        layer.id == widget.selectedLayerId ||
+                                            _multiSelectedLayerIds
+                                                .contains(layer.id);
+                                    final color = layer.type == 'text'
+                                        ? const Color(0xFFA855F7)
+                                        : layer.type == 'shape'
+                                            ? Colors.amberAccent
+                                            : const Color(0xFF06B6D4);
+                                    return _buildSlimHeaderCell(
+                                      tag: tag,
+                                      color: color,
+                                      height: _trackHeight,
+                                      isSelected: isSelected,
+                                      isVisible: layer.isVisible,
+                                      isLocked: _isTrackLocked(tag),
+                                      onToggleEye: () =>
+                                          widget.onToggleVisibility(idx),
+                                      onToggleLock: () => _toggleTrackLock(tag),
+                                    );
+                                  }),
+                                  _buildSlimHeaderCell(
+                                    tag: 'V1',
+                                    color: const Color(0xFF06B6D4),
+                                    height: _trackHeight,
+                                    isSelected: widget.selectedClipId != null &&
+                                        widget.selectedClipTarget == 'video',
+                                    isVisible: true,
+                                    isLocked: _isTrackLocked('V1'),
+                                    onToggleLock: () => _toggleTrackLock('V1'),
+                                  ),
+                                  _buildSlimHeaderCell(
+                                    tag: 'A1',
+                                    color: Colors.greenAccent,
+                                    height: _trackHeight,
+                                    isSelected: widget.selectedClipId != null &&
+                                        widget.selectedClipTarget == 'audio',
+                                    isVisible: true,
+                                    isLocked: _isTrackLocked('A1'),
+                                    onToggleLock: () => _toggleTrackLock('A1'),
+                                  ),
+                                  ...audioEntries.asMap().entries.map((item) {
+                                    final aNum = item.key + 2;
+                                    final tag = 'A$aNum';
+                                    final idx = item.value.key;
+                                    final layer = item.value.value;
+                                    final isSelected =
+                                        layer.id == widget.selectedLayerId ||
+                                            _multiSelectedLayerIds
+                                                .contains(layer.id);
+                                    return _buildSlimHeaderCell(
+                                      tag: tag,
+                                      color: Colors.greenAccent,
+                                      height: _trackHeight,
+                                      isSelected: isSelected,
+                                      isVisible: layer.isVisible,
+                                      isLocked: _isTrackLocked(tag),
+                                      onToggleEye: () =>
+                                          widget.onToggleVisibility(idx),
+                                      onToggleLock: () => _toggleTrackLock(tag),
+                                    );
+                                  }),
+                                ],
+                              ),
+                            ),
+                            Expanded(
+                              child: LayoutBuilder(
+                                builder: (context, constraints) {
+                                  _lastViewportWidth =
+                                      constraints.maxWidth.clamp(300.0, 6000.0);
+                                  final timelineWidth = math.max(
+                                    _lastViewportWidth,
+                                    ((widget.totalSec * pps) + 260.0)
+                                        .clamp(300.0, 60000.0),
+                                  );
+                                  final playheadX = (currentSec * pps)
+                                      .clamp(0.0, timelineWidth);
 
-                return GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTapDown: (d) {
-                    if (maxLeft <= 0) return;
-                    _setHorizontalFromRatio(
-                        (d.localPosition.dx - thumbW * 0.5) / maxLeft);
-                  },
-                  onHorizontalDragUpdate: (d) {
-                    if (maxLeft <= 0) return;
-                    _setHorizontalFromRatio(
-                        (thumbLeft + d.delta.dx) / maxLeft);
-                  },
-                  child: Stack(
-                    children: [
-                      Positioned(
-                        left: thumbLeft,
-                        top: 0,
-                        bottom: 0,
-                        width: thumbW,
-                        child: Container(
-                          decoration: BoxDecoration(
-                            color: Colors.white.withAlpha(55),
-                            borderRadius: BorderRadius.circular(5),
-                          ),
+                                  WidgetsBinding.instance.addPostFrameCallback(
+                                      (_) => _syncBottomScrollbar());
+
+                                  return SingleChildScrollView(
+                                    controller: _horizontalCtrl,
+                                    scrollDirection: Axis.horizontal,
+                                    child: GestureDetector(
+                                      behavior: HitTestBehavior.translucent,
+                                      onPanStart: (d) {
+                                        if (_isTrackpadPanZooming) return;
+                                        if (d.localPosition.dy < _rulerHeight) {
+                                          return;
+                                        }
+                                        setState(() {
+                                          _marqueeStart = d.localPosition;
+                                          _marqueeCurrent = d.localPosition;
+                                        });
+                                      },
+                                      onPanUpdate: (d) {
+                                        if (_isTrackpadPanZooming ||
+                                            _marqueeStart == null) {
+                                          return;
+                                        }
+                                        setState(() {
+                                          _marqueeCurrent = d.localPosition;
+                                        });
+                                        _updateMarqueeSelection(
+                                            visualEntries, audioEntries);
+                                      },
+                                      onPanEnd: (_) {
+                                        if (_marqueeStart != null) {
+                                          setState(() {
+                                            _marqueeStart = null;
+                                            _marqueeCurrent = null;
+                                          });
+                                        }
+                                      },
+                                      onPanCancel: () {
+                                        if (_marqueeStart != null) {
+                                          setState(() {
+                                            _marqueeStart = null;
+                                            _marqueeCurrent = null;
+                                          });
+                                        }
+                                      },
+                                      child: SizedBox(
+                                        width: timelineWidth,
+                                        child: Stack(
+                                          children: [
+                                            Positioned.fill(
+                                              top: _rulerHeight,
+                                              child: IgnorePointer(
+                                                child: CustomPaint(
+                                                  painter: _TimelineGridPainter(
+                                                    pixelsPerSecond: pps,
+                                                    totalSeconds:
+                                                        widget.totalSec + 30,
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                            Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                GestureDetector(
+                                                  behavior:
+                                                      HitTestBehavior.opaque,
+                                                  onTapDown: (d) {
+                                                    _clearMultiSelection();
+                                                    widget.onSeek(
+                                                        d.localPosition.dx /
+                                                            pps);
+                                                  },
+                                                  onHorizontalDragUpdate: (d) =>
+                                                      widget.onSeek(
+                                                          d.localPosition.dx /
+                                                              pps),
+                                                  child: Container(
+                                                    height: _rulerHeight,
+                                                    width: timelineWidth,
+                                                    decoration: BoxDecoration(
+                                                      color: const Color(
+                                                          0xFF090E1A),
+                                                      border: Border(
+                                                          bottom: BorderSide(
+                                                              color: Colors
+                                                                  .white
+                                                                  .withAlpha(
+                                                                      14))),
+                                                    ),
+                                                    child: CustomPaint(
+                                                      painter:
+                                                          _TimeRulerPainter(
+                                                        pixelsPerSecond: pps,
+                                                        totalSeconds:
+                                                            widget.totalSec +
+                                                                30,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                                _buildCaptionsLane(
+                                                    timelineWidth,
+                                                    _captionTrackHeight,
+                                                    pps),
+                                                ...visualEntries
+                                                    .asMap()
+                                                    .entries
+                                                    .map((item) {
+                                                  final vNum =
+                                                      visualEntries.length -
+                                                          item.key +
+                                                          1;
+                                                  return _buildOverlayLane(
+                                                    'V$vNum',
+                                                    item.value.key,
+                                                    item.value.value,
+                                                    timelineWidth,
+                                                    _trackHeight,
+                                                    pps,
+                                                  );
+                                                }),
+                                                Container(
+                                                  height: _trackHeight,
+                                                  width: timelineWidth,
+                                                  decoration: BoxDecoration(
+                                                    border: Border(
+                                                        bottom: BorderSide(
+                                                            color: Colors.white
+                                                                .withAlpha(8))),
+                                                  ),
+                                                  child: Stack(
+                                                    children: [
+                                                      for (final clip
+                                                          in widget.clips)
+                                                        _buildVideoClipBlock(
+                                                            context,
+                                                            clip,
+                                                            timelineWidth,
+                                                            pps),
+                                                    ],
+                                                  ),
+                                                ),
+                                                Container(
+                                                  height: _trackHeight,
+                                                  width: timelineWidth,
+                                                  decoration: BoxDecoration(
+                                                    border: Border(
+                                                        bottom: BorderSide(
+                                                            color: Colors.white
+                                                                .withAlpha(8))),
+                                                  ),
+                                                  child: Stack(
+                                                    children: [
+                                                      for (final clip
+                                                          in widget.clips)
+                                                        if (clip.hasAudio)
+                                                          _buildAudioClipBlock(
+                                                              context,
+                                                              clip,
+                                                              timelineWidth,
+                                                              pps),
+                                                    ],
+                                                  ),
+                                                ),
+                                                ...audioEntries
+                                                    .asMap()
+                                                    .entries
+                                                    .map((item) {
+                                                  final aNum = item.key + 2;
+                                                  return _buildOverlayLane(
+                                                    'A$aNum',
+                                                    item.value.key,
+                                                    item.value.value,
+                                                    timelineWidth,
+                                                    _trackHeight,
+                                                    pps,
+                                                  );
+                                                }),
+                                              ],
+                                            ),
+                                            if (_activeSnapLineX != null)
+                                              Positioned(
+                                                left: _activeSnapLineX!,
+                                                top: 0,
+                                                bottom: 0,
+                                                child: IgnorePointer(
+                                                  child: Container(
+                                                    width: 1.4,
+                                                    color:
+                                                        const Color(0xFFFACC15),
+                                                  ),
+                                                ),
+                                              ),
+                                            if (_marqueeStart != null &&
+                                                _marqueeCurrent != null)
+                                              Positioned.fromRect(
+                                                rect: Rect.fromPoints(
+                                                    _marqueeStart!,
+                                                    _marqueeCurrent!),
+                                                child: IgnorePointer(
+                                                  child: Container(
+                                                    decoration: BoxDecoration(
+                                                      color: const Color(
+                                                              0xFF06B6D4)
+                                                          .withAlpha(42),
+                                                      border: Border.all(
+                                                        color: const Color(
+                                                            0xFF06B6D4),
+                                                        width: 1.2,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            Positioned(
+                                              left: (playheadX - 6)
+                                                  .clamp(0.0, timelineWidth),
+                                              top: 0,
+                                              bottom: 0,
+                                              width: 12,
+                                              child: Column(
+                                                children: [
+                                                  MouseRegion(
+                                                    cursor:
+                                                        SystemMouseCursors.grab,
+                                                    child: GestureDetector(
+                                                      behavior: HitTestBehavior
+                                                          .opaque,
+                                                      onHorizontalDragUpdate:
+                                                          (d) {
+                                                        final nextSec =
+                                                            (playheadX +
+                                                                    d.delta
+                                                                        .dx) /
+                                                                pps;
+                                                        widget.onSeek(nextSec);
+                                                      },
+                                                      child: Container(
+                                                        width: 11,
+                                                        height: 11,
+                                                        decoration:
+                                                            const BoxDecoration(
+                                                          color:
+                                                              Color(0xFF06B6D4),
+                                                          borderRadius:
+                                                              BorderRadius.only(
+                                                            topLeft:
+                                                                Radius.circular(
+                                                                    2),
+                                                            topRight:
+                                                                Radius.circular(
+                                                                    2),
+                                                            bottomLeft:
+                                                                Radius.circular(
+                                                                    5),
+                                                            bottomRight:
+                                                                Radius.circular(
+                                                                    5),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  Expanded(
+                                                    child: IgnorePointer(
+                                                      child: Container(
+                                                        width: 1.5,
+                                                        color: const Color(
+                                                            0xFF06B6D4),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                            ),
+                          ],
                         ),
                       ),
-                    ],
+                    ),
                   ),
-                );
-              },
-            ),
+
+                  // PINNED BOTTOM HORIZONTAL SCROLLBAR
+                  Container(
+                    height: 11,
+                    width: double.infinity,
+                    padding: const EdgeInsets.fromLTRB(58, 1.5, 4, 1.5),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF090E1A),
+                      borderRadius: const BorderRadius.vertical(
+                          bottom: Radius.circular(8)),
+                      border: Border(
+                          top: BorderSide(color: Colors.white.withAlpha(12))),
+                    ),
+                    child: LayoutBuilder(
+                      builder: (context, sbConstraints) {
+                        final trackW =
+                            sbConstraints.maxWidth.clamp(40.0, 6000.0);
+                        final thumbW =
+                            (trackW * _hThumbRatio).clamp(28.0, trackW);
+                        final maxLeft = math.max(0.0, trackW - thumbW);
+                        final thumbLeft =
+                            (_hScrollRatio * maxLeft).clamp(0.0, maxLeft);
+
+                        return GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTapDown: (d) {
+                            if (maxLeft <= 0) return;
+                            _setHorizontalFromRatio(
+                                (d.localPosition.dx - thumbW * 0.5) / maxLeft);
+                          },
+                          onHorizontalDragUpdate: (d) {
+                            if (maxLeft <= 0) return;
+                            _setHorizontalFromRatio(
+                                (thumbLeft + d.delta.dx) / maxLeft);
+                          },
+                          child: Stack(
+                            children: [
+                              Positioned(
+                                left: thumbLeft,
+                                top: 0,
+                                bottom: 0,
+                                width: thumbW,
+                                child: Container(
+                                  decoration: BoxDecoration(
+                                    color: Colors.white.withAlpha(55),
+                                    borderRadius: BorderRadius.circular(5),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+
+              if (isDropping)
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF06B6D4).withAlpha(24),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      alignment: Alignment.center,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 14, vertical: 7),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF0F172A).withAlpha(235),
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(color: const Color(0xFF06B6D4)),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.add_to_queue_rounded,
+                                size: 15, color: Color(0xFF06B6D4)),
+                            SizedBox(width: 6),
+                            Text(
+                              'Drop Media Here to Add to Timeline',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 
@@ -1985,24 +2224,39 @@ class _TimelinePanelState extends State<TimelinePanel> {
           },
           onSecondaryTapUp: (d) =>
               _showClipContextMenu(context, d.globalPosition, clip, 'video'),
-          onHorizontalDragUpdate: (d) {
+          // 2D Drag: Horizontal (Time) + Vertical (Move V1 -> V2)
+          onPanStart: (_) => _verticalDragAccum = 0.0,
+          onPanUpdate: (d) {
             if (_isTrackpadPanZooming || isLocked) return;
-            final deltaSec = d.delta.dx / pps;
-            if (isMultiSelected && _multiSelectedClipIds.length > 1) {
-              for (final c in widget.clips) {
-                if (_multiSelectedClipIds.contains(c.id)) {
-                  c.startSec = (c.startSec + deltaSec).clamp(0.0, 99999.0);
+            if (d.delta.dx.abs() > 0.01) {
+              final deltaSec = d.delta.dx / pps;
+              if (isMultiSelected && _multiSelectedClipIds.length > 1) {
+                for (final c in widget.clips) {
+                  if (_multiSelectedClipIds.contains(c.id)) {
+                    c.startSec = (c.startSec + deltaSec).clamp(0.0, 99999.0);
+                  }
                 }
+                widget.onLayerChanged();
+              } else {
+                clip.startSec =
+                    _snapTime(clip.startSec + deltaSec, ignoreId: clip.id);
+                widget.onLayerChanged();
               }
-              widget.onLayerChanged();
-              return;
             }
-            clip.startSec =
-                _snapTime(clip.startSec + deltaSec, ignoreId: clip.id);
-            widget.onLayerChanged();
+            _verticalDragAccum += d.delta.dy;
+            if (_verticalDragAccum <= -(_trackHeight * 0.75)) {
+              _verticalDragAccum = 0.0;
+              widget.onMoveClipTrack?.call(clip, 'video', -1);
+            }
           },
-          onHorizontalDragEnd: (_) => _clearSnapLine(),
-          onHorizontalDragCancel: _clearSnapLine,
+          onPanEnd: (_) {
+            _verticalDragAccum = 0.0;
+            _clearSnapLine();
+          },
+          onPanCancel: () {
+            _verticalDragAccum = 0.0;
+            _clearSnapLine();
+          },
           child: Container(
             decoration: BoxDecoration(
               gradient: LinearGradient(
@@ -2125,84 +2379,103 @@ class _TimelinePanelState extends State<TimelinePanel> {
       top: 2,
       bottom: 2,
       width: widthPx,
-      child: GestureDetector(
-        onTap: () {
-          _clearMultiSelection();
-          widget.onSelectClip(clip, 'audio');
-        },
-        onSecondaryTapUp: (d) =>
-            _showClipContextMenu(context, d.globalPosition, clip, 'audio'),
-        onHorizontalDragUpdate: (d) {
-          if (_isTrackpadPanZooming || isLocked) return;
-          final rawStart = clip.startSec + (d.delta.dx / pps);
-          clip.startSec = _snapTime(rawStart, ignoreId: clip.id);
-          widget.onLayerChanged();
-        },
-        onHorizontalDragEnd: (_) => _clearSnapLine(),
-        onHorizontalDragCancel: _clearSnapLine,
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(4),
-          child: Container(
-            decoration: BoxDecoration(
-              color: clip.isAudioMuted
-                  ? Colors.white10
-                  : Colors.greenAccent.withAlpha(isSelected ? 90 : 35),
-              borderRadius: BorderRadius.circular(4),
-              border: Border.all(
-                color: isSelected
-                    ? Colors.white
-                    : (clip.isAudioLinked
-                        ? Colors.greenAccent.withAlpha(145)
-                        : Colors.amberAccent),
-                width: isSelected ? 1.4 : 0.8,
+      child: MouseRegion(
+        cursor:
+            isLocked ? SystemMouseCursors.forbidden : SystemMouseCursors.grab,
+        child: GestureDetector(
+          onTap: () {
+            _clearMultiSelection();
+            widget.onSelectClip(clip, 'audio');
+          },
+          onSecondaryTapUp: (d) =>
+              _showClipContextMenu(context, d.globalPosition, clip, 'audio'),
+          // 2D Drag: Horizontal (Time) + Vertical (Move A1 -> A2)
+          onPanStart: (_) => _verticalDragAccum = 0.0,
+          onPanUpdate: (d) {
+            if (_isTrackpadPanZooming || isLocked) return;
+            if (d.delta.dx.abs() > 0.01) {
+              final rawStart = clip.startSec + (d.delta.dx / pps);
+              clip.startSec = _snapTime(rawStart, ignoreId: clip.id);
+              widget.onLayerChanged();
+            }
+            _verticalDragAccum += d.delta.dy;
+            if (_verticalDragAccum >= (_trackHeight * 0.75)) {
+              _verticalDragAccum = 0.0;
+              widget.onMoveClipTrack?.call(clip, 'audio', 1);
+            }
+          },
+          onPanEnd: (_) {
+            _verticalDragAccum = 0.0;
+            _clearSnapLine();
+          },
+          onPanCancel: () {
+            _verticalDragAccum = 0.0;
+            _clearSnapLine();
+          },
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(4),
+            child: Container(
+              decoration: BoxDecoration(
+                color: clip.isAudioMuted
+                    ? Colors.white10
+                    : Colors.greenAccent.withAlpha(isSelected ? 90 : 35),
+                borderRadius: BorderRadius.circular(4),
+                border: Border.all(
+                  color: isSelected
+                      ? Colors.white
+                      : (clip.isAudioLinked
+                          ? Colors.greenAccent.withAlpha(145)
+                          : Colors.amberAccent),
+                  width: isSelected ? 1.4 : 0.8,
+                ),
               ),
-            ),
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                if (!clip.isAudioMuted)
-                  IgnorePointer(
-                    child: CustomPaint(
-                      painter: _WaveformPainter(
-                        seed: clip.name.hashCode,
-                        color: Colors.greenAccent.withAlpha(65),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (!clip.isAudioMuted)
+                    IgnorePointer(
+                      child: CustomPaint(
+                        painter: _WaveformPainter(
+                          seed: clip.name.hashCode,
+                          color: Colors.greenAccent.withAlpha(65),
+                        ),
                       ),
                     ),
-                  ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 4),
-                  child: Row(
-                    children: [
-                      InkWell(
-                        onTap: () => widget.onToggleClipLink(clip),
-                        child: Icon(
-                          clip.isAudioLinked
-                              ? Icons.link_rounded
-                              : Icons.link_off_rounded,
-                          size: 11.5,
-                          color: clip.isAudioLinked
-                              ? const Color(0xFF22D3EE)
-                              : Colors.amberAccent,
-                        ),
-                      ),
-                      const SizedBox(width: 3),
-                      Expanded(
-                        child: Text(
-                          '${clip.name}${clip.isAudioMuted ? " [Muted]" : ""}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 9.5,
-                            color: clip.isAudioMuted
-                                ? Colors.white38
-                                : Colors.white,
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: Row(
+                      children: [
+                        InkWell(
+                          onTap: () => widget.onToggleClipLink(clip),
+                          child: Icon(
+                            clip.isAudioLinked
+                                ? Icons.link_rounded
+                                : Icons.link_off_rounded,
+                            size: 11.5,
+                            color: clip.isAudioLinked
+                                ? const Color(0xFF22D3EE)
+                                : Colors.amberAccent,
                           ),
                         ),
-                      ),
-                    ],
+                        const SizedBox(width: 3),
+                        Expanded(
+                          child: Text(
+                            '${clip.name}${clip.isAudioMuted ? " [Muted]" : ""}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 9.5,
+                              color: clip.isAudioMuted
+                                  ? Colors.white38
+                                  : Colors.white,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -2340,18 +2613,36 @@ class _TimelinePanelState extends State<TimelinePanel> {
                 },
                 onSecondaryTapUp: (d) =>
                     _showLayerContextMenu(context, d.globalPosition, idx, layer),
-                onHorizontalDragUpdate: (details) {
+                // 2D Drag: Horizontal (Time) + Vertical (Move V2 <-> V3 / A2 <-> A3)
+                onPanStart: (_) => _verticalDragAccum = 0.0,
+                onPanUpdate: (details) {
                   if (_isTrackpadPanZooming || isLocked) return;
-                  final deltaSec = details.delta.dx / pps;
-                  final duration = layer.endSec - layer.startSec;
-                  final snappedStart =
-                      _snapTime(layer.startSec + deltaSec, ignoreId: layer.id);
-                  layer.startSec = snappedStart;
-                  layer.endSec = snappedStart + duration;
-                  widget.onLayerChanged();
+                  if (details.delta.dx.abs() > 0.01) {
+                    final deltaSec = details.delta.dx / pps;
+                    final duration = layer.endSec - layer.startSec;
+                    final snappedStart = _snapTime(layer.startSec + deltaSec,
+                        ignoreId: layer.id);
+                    layer.startSec = snappedStart;
+                    layer.endSec = snappedStart + duration;
+                    widget.onLayerChanged();
+                  }
+                  _verticalDragAccum += details.delta.dy;
+                  if (_verticalDragAccum <= -(_trackHeight * 0.75)) {
+                    _verticalDragAccum = 0.0;
+                    _moveLayerVertical(idx, -1);
+                  } else if (_verticalDragAccum >= (_trackHeight * 0.75)) {
+                    _verticalDragAccum = 0.0;
+                    _moveLayerVertical(idx, 1);
+                  }
                 },
-                onHorizontalDragEnd: (_) => _clearSnapLine(),
-                onHorizontalDragCancel: _clearSnapLine,
+                onPanEnd: (_) {
+                  _verticalDragAccum = 0.0;
+                  _clearSnapLine();
+                },
+                onPanCancel: () {
+                  _verticalDragAccum = 0.0;
+                  _clearSnapLine();
+                },
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(4),
                   child: Container(
