@@ -1303,6 +1303,7 @@ class _HomeScreenState extends State<HomeScreen>
           yPos: lerp(a.yPos, b.yPos),
           opacity: lerp(a.opacity, b.opacity),
           blur: lerp(a.blur, b.blur),
+          maskSize: lerp(a.maskSize, b.maskSize),
         );
       }
     }
@@ -1314,6 +1315,7 @@ class _HomeScreenState extends State<HomeScreen>
     required Widget child,
     required AdvancedEffectsData? fx,
     required double blurSigma,
+    required double maskSize,
   }) {
     Widget result = child;
 
@@ -1330,12 +1332,12 @@ class _HomeScreenState extends State<HomeScreen>
       );
     }
 
-    // 2. Live Mask (Rectangle / Circle / Split H / Split V + Invert)
+  // 2. Live Mask (Rectangle / Circle / Split H / Split V + Invert)
     if (fx != null && fx.maskType != 'none') {
       result = ClipPath(
         clipper: _StudioMaskClipper(
           maskType: fx.maskType,
-          maskSize: fx.maskSize,
+          maskSize: maskSize,
           invert: fx.maskInvert,
         ),
         child: result,
@@ -3605,6 +3607,8 @@ final clipOpacity = (kf?.opacity ?? activeClip?.opacity ?? 1.0).clamp(0.0, 1.0);
 final dx = ((kf?.xPos ?? activeClip?.xPos ?? 0.5) - 0.5) * canvasW;
 final dy = ((kf?.yPos ?? activeClip?.yPos ?? 0.5) - 0.5) * canvasH;
 final blurSigma = kf?.blur ?? activeFx?.blurStrength ?? 0.0;
+final maskSize = kf?.maskSize ?? activeFx?.maskSize ?? 0.65;
+                                                          
                                                          
                                                           return Stack(
                                                             fit:
@@ -3630,6 +3634,7 @@ final blurSigma = kf?.blur ?? activeFx?.blurStrength ?? 0.0;
                                                                         child: _applyLiveEffects(
   fx: activeFx,
   blurSigma: blurSigma,
+  maskSize: maskSize,                                                                        
   child: ColorFiltered(
     colorFilter: ColorFilter.matrix(_buildColorMatrix()),
     child: Video(
