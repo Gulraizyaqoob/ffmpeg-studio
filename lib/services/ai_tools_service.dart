@@ -975,14 +975,84 @@ sf.write(sys.argv[6], samples, sr)
     await saveCaptionsToSrt(srtPath, chunked);
   }
 static Future<void> _convertSrtToRomanUrdu(String srtPath) async {
+static Future<void> _convertSrtToRomanUrdu(String srtPath) async {
     final captions = await loadCaptionsFromSrt(srtPath);
     if (captions.isEmpty) return;
-    for (final cap in captions) {
-      cap.text = _urduToRoman(cap.text);
+
+    const batchSize = 15;
+    for (int i = 0; i < captions.length; i += batchSize) {
+      final end = (i + batchSize).clamp(0, captions.length);
+      final batch = captions.sublist(i, end);
+      final rawLines = batch
+          .map((c) => c.text.replaceAll('\n', ' ').trim())
+          .toList();
+
+      final onlineLines = await _fetchOnlineRomanUrduBatch(rawLines);
+      if (onlineLines != null && onlineLines.length == batch.length) {
+        for (int j = 0; j < batch.length; j++) {
+          final cleaned = onlineLines[j].trim();
+          batch[j].text =
+              cleaned.isNotEmpty ? cleaned : _urduToRoman(batch[j].text);
+        }
+      } else {
+        // Offline Fallback if internet is unavailable
+        for (final cap in batch) {
+          cap.text = _urduToRoman(cap.text);
+        }
+      }
     }
+
     await saveCaptionsToSrt(srtPath, captions);
   }
 
+  /// Online High-Accuracy Urdu -> Roman Urdu Transliteration (No API Key Needed)
+  static Future<List<String>?> _fetchOnlineRomanUrduBatch(
+      List<String> lines) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final joined = lines.join('\n');
+      final uri = Uri.https('translate.googleapis.com', '/translate_a/single', {
+        'client': 'gtx',
+        'sl': 'ur',
+        'tl': 'en',
+        'dt': 'rm',
+        'q': joined,
+      });
+
+      final req = await client.getUrl(uri);
+      req.headers.set('User-Agent', 'Mozilla/5.0');
+      final res = await req.close().timeout(const Duration(seconds: 10));
+      if (res.statusCode != 200) return null;
+
+      final body = await res.transform(utf8.decoder).join();
+      final decoded = jsonDecode(body);
+      if (decoded is! List || decoded.isEmpty || decoded[0] is! List) {
+        return null;
+      }
+
+      final buf = StringBuffer();
+      for (final seg in decoded[0] as List) {
+        if (seg is List && seg.length > 3 && seg[3] is String) {
+          buf.write(seg[3] as String);
+        }
+      }
+
+      final fullRoman = buf.toString().trim();
+      if (fullRoman.isEmpty) return null;
+
+      final resultLines = fullRoman.split('\n');
+      if (resultLines.length == lines.length) {
+        return resultLines;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Improved Offline Fallback Transliterator (Punctuation + Aspirated + Dictionary)
   static String _urduToRoman(String input) {
     const wordMap = {
       'السلام': 'Assalam', 'علیکم': 'Alaikum', 'اور': 'aur', 'ہے': 'hai',
@@ -995,7 +1065,20 @@ static Future<void> _convertSrtToRomanUrdu(String srtPath) async {
       'کہاں': 'kahan', 'بہت': 'bohot', 'اچھا': 'achha', 'ویڈیو': 'video',
       'چینل': 'channel', 'دوستو': 'dosto', 'آج': 'aaj', 'بات': 'baat',
       'کرنا': 'karna', 'کرتے': 'karte', 'ہو': 'ho', 'ہوں': 'hoon',
+      'سبسکرائب': 'subscribe', 'لائک': 'like', 'شیئر': 'share', 'کمنٹ': 'comment',
+      'مطلب': 'matlab', 'لیکن': 'lekin', 'مگر': 'magar', 'اگر': 'agar',
+      'کیونکہ': 'kyunke', 'پاکستان': 'Pakistan', 'دنیا': 'duniya', 'لوگ': 'log',
+      'وقت': 'waqt', 'کام': 'kaam', 'نام': 'naam', 'صرف': 'sirf', 'سب': 'sab',
+      'کچھ': 'kuch', 'تاکہ': 'taake', 'پہلے': 'pehle', 'بعد': 'baad',
+      'ساتھ': 'saath', 'پاس': 'paas', 'ہوتا': 'hota', 'ہوتی': 'hoti',
+      'رہا': 'raha', 'رہی': 'rahi', 'رہے': 'rahe', 'گیا': 'gaya', 'گئی': 'gayi',
     };
+
+    const digraphMap = {
+      'بھ': 'bh', 'پھ': 'ph', 'تھ': 'th', 'ٹھ': 'th', 'جھ': 'jh',
+      'چھ': 'chh', 'دھ': 'dh', 'ڈھ': 'dh', 'کھ': 'kh', 'گھ': 'gh',
+    };
+
     const charMap = {
       'آ': 'aa', 'ا': 'a', 'أ': 'a', 'ب': 'b', 'پ': 'p', 'ت': 't', 'ٹ': 't',
       'ث': 's', 'ج': 'j', 'چ': 'ch', 'ح': 'h', 'خ': 'kh', 'د': 'd', 'ڈ': 'd',
@@ -1006,16 +1089,41 @@ static Future<void> _convertSrtToRomanUrdu(String srtPath) async {
       '۔': '.', '،': ',',
     };
 
+    final punctRx = RegExp(r'^([^\w\u0600-\u06FF]*)(.*?)([^\w\u0600-\u06FF]*)$');
+
     return input.split('\n').map((line) {
-      return line.split(RegExp(r'\s+')).map((word) {
-        if (word.isEmpty) return '';
-        if (wordMap.containsKey(word)) return wordMap[word]!;
-        final buf = StringBuffer();
-        for (int i = 0; i < word.length; i++) {
-          final ch = word[i];
-          buf.write(charMap[ch] ?? ch);
+      return line.split(RegExp(r'\s+')).map((rawWord) {
+        if (rawWord.isEmpty) return '';
+        final m = punctRx.firstMatch(rawWord);
+        final prefix = m?.group(1) ?? '';
+        final core = m?.group(2) ?? rawWord;
+        final suffix = (m?.group(3) ?? '')
+            .replaceAll('۔', '.')
+            .replaceAll('،', ',')
+            .replaceAll('؟', '?');
+
+        if (wordMap.containsKey(core)) {
+          return '$prefix${wordMap[core]}$suffix';
         }
-        return buf.toString();
+
+        final buf = StringBuffer();
+        for (int i = 0; i < core.length; i++) {
+          if (i + 1 < core.length) {
+            final pair = core.substring(i, i + 2);
+            if (digraphMap.containsKey(pair)) {
+              buf.write(digraphMap[pair]);
+              i++;
+              continue;
+            }
+          }
+          final ch = core[i];
+          if (ch == 'و' && i == 0) {
+            buf.write('w');
+          } else {
+            buf.write(charMap[ch] ?? ch);
+          }
+        }
+        return '$prefix$buf$suffix';
       }).join(' ');
     }).join('\n');
   }
