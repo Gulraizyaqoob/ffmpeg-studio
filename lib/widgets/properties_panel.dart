@@ -267,7 +267,7 @@ class PropertiesPanel extends StatelessWidget {
                   padding: EdgeInsets.only(top: 6),
                   child: Text(
                     'No keyframes yet. Move playhead & add keyframes to animate Scale, Position, Rotation, Opacity & Blur.',
-                    style: TextStyle(fontSize: 10, color: Colors.white45),
+                    style: TextStyle(fontSize: 10, color: Colors.white54),
                   ),
                 )
               else ...[
