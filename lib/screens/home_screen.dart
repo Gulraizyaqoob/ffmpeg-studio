@@ -2858,12 +2858,13 @@ class _HomeScreenState extends State<HomeScreen>
         if (_isFullScreen) setState(() => _isFullScreen = false);
       },
       child: Scaffold(
-        appBar: _isFullScreen
+appBar: _isFullScreen
             ? null
             : PreferredSize(
-                preferredSize: const Size.fromHeight(50),
+                preferredSize: const Size.fromHeight(34),
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  height: 34,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
                   decoration: BoxDecoration(
                     gradient: const LinearGradient(
                       colors: [Color(0xFF131B2E), Color(0xFF172238)],
@@ -2872,65 +2873,72 @@ class _HomeScreenState extends State<HomeScreen>
                         bottom: BorderSide(color: Colors.white.withAlpha(18))),
                   ),
                   child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
+                      // Compact Single-Line Logo & Title
                       Container(
-                        padding: const EdgeInsets.all(5),
+                        width: 22,
+                        height: 22,
                         decoration: BoxDecoration(
                           gradient: const LinearGradient(
                               colors: [Color(0xFF06B6D4), Color(0xFFA855F7)]),
-                          borderRadius: BorderRadius.circular(7),
+                          borderRadius: BorderRadius.circular(5),
                         ),
                         child: const Icon(Icons.bolt,
-                            color: Colors.white, size: 16),
+                            color: Colors.white, size: 13),
                       ),
-                      const SizedBox(width: 9),
-                      const Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text('FFmpeg Studio Pro',
-                              style: TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.bold,
-                                  letterSpacing: 0.3)),
-                          Text('Video, Karaoke Captions & AI Voiceover',
-                              style: TextStyle(
-                                  fontSize: 9.5, color: Colors.white54)),
-                        ],
-                      ),
-                      const SizedBox(width: 12),
-                      OutlinedButton.icon(
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: _showResourcesPanel
-                              ? const Color(0xFF06B6D4)
-                              : Colors.white60,
-                          side: BorderSide(
-                            color: _showResourcesPanel
-                                ? const Color(0xFF06B6D4).withAlpha(140)
-                                : Colors.white24,
-                          ),
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 9, vertical: 6),
-                          minimumSize: Size.zero,
-                          shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(7)),
+                      const SizedBox(width: 7),
+                      const Text(
+                        'FFmpeg Studio Pro',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 0.2,
                         ),
-                        onPressed: () => setState(
-                            () => _showResourcesPanel = !_showResourcesPanel),
-                        icon: const Icon(Icons.perm_media_rounded, size: 13),
-                        label: const Text('Resources',
-                            style: TextStyle(fontSize: 11)),
                       ),
+                      const SizedBox(width: 10),
+
+                      // 1. Resources Button (24px height)
+                      SizedBox(
+                        height: 24,
+                        child: OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: _showResourcesPanel
+                                ? const Color(0xFF06B6D4)
+                                : Colors.white60,
+                            side: BorderSide(
+                              color: _showResourcesPanel
+                                  ? const Color(0xFF06B6D4).withAlpha(140)
+                                  : Colors.white24,
+                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(5)),
+                          ),
+                          onPressed: () => setState(
+                              () => _showResourcesPanel = !_showResourcesPanel),
+                          icon: const Icon(Icons.perm_media_rounded, size: 12),
+                          label: const Text('Resources',
+                              style: TextStyle(fontSize: 10.5)),
+                        ),
+                      ),
+
                       const Spacer(),
+
+                      // 2. Render GPU/CPU Dropdown (24px height)
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 9),
+                        height: 24,
+                        padding: const EdgeInsets.symmetric(horizontal: 7),
+                        alignment: Alignment.center,
                         decoration: BoxDecoration(
                           color: const Color(0xFF0B1120),
-                          borderRadius: BorderRadius.circular(7),
+                          borderRadius: BorderRadius.circular(5),
                           border: Border.all(
                             color: _gpuMode != 'cpu'
                                 ? Colors.greenAccent.withAlpha(140)
-                                : Colors.white.withAlpha(20),
+                                : Colors.white.withAlpha(24),
                           ),
                         ),
                         child: DropdownButtonHideUnderline(
@@ -2939,9 +2947,12 @@ class _HomeScreenState extends State<HomeScreen>
                             isDense: true,
                             dropdownColor: const Color(0xFF151E32),
                             style: const TextStyle(
-                                fontSize: 11, color: Colors.white70),
-                            icon: const Icon(Icons.memory_rounded,
-                                size: 13.5, color: Colors.greenAccent),
+                                fontSize: 10.5, color: Colors.white70),
+                            icon: const Padding(
+                              padding: EdgeInsets.only(left: 4),
+                              child: Icon(Icons.memory_rounded,
+                                  size: 12, color: Colors.greenAccent),
+                            ),
                             items: const [
                               DropdownMenuItem(
                                   value: 'cpu',
@@ -2965,20 +2976,23 @@ class _HomeScreenState extends State<HomeScreen>
                           ),
                         ),
                       ),
-                      const SizedBox(width: 7),
+                      const SizedBox(width: 6),
+
+                      // 3. Output Folder Button (24px height)
                       Tooltip(
                         message: _outputFolder ??
                             'Default: Same folder as input video',
                         child: Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 9, vertical: 5),
+                          height: 24,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          alignment: Alignment.center,
                           decoration: BoxDecoration(
                             color: const Color(0xFF0B1120),
-                            borderRadius: BorderRadius.circular(7),
+                            borderRadius: BorderRadius.circular(5),
                             border: Border.all(
                               color: _outputFolder != null
                                   ? const Color(0xFF06B6D4).withAlpha(150)
-                                  : Colors.white.withAlpha(20),
+                                  : Colors.white.withAlpha(24),
                             ),
                           ),
                           child: Row(
@@ -2990,14 +3004,15 @@ class _HomeScreenState extends State<HomeScreen>
                                 child: Row(
                                   children: [
                                     const Icon(Icons.folder_open_rounded,
-                                        size: 13, color: Color(0xFF06B6D4)),
+                                        size: 12, color: Color(0xFF06B6D4)),
                                     const SizedBox(width: 4),
                                     Text(
                                       _outputFolder == null
                                           ? 'Output: Auto'
                                           : p.basename(_outputFolder!),
                                       style: const TextStyle(
-                                          fontSize: 11, color: Colors.white70),
+                                          fontSize: 10.5,
+                                          color: Colors.white70),
                                     ),
                                   ],
                                 ),
@@ -3009,95 +3024,132 @@ class _HomeScreenState extends State<HomeScreen>
                                       ? null
                                       : _clearOutputFolder,
                                   child: const Icon(Icons.close_rounded,
-                                      size: 12, color: Colors.redAccent),
+                                      size: 11.5, color: Colors.redAccent),
                                 ),
                               ],
                             ],
                           ),
                         ),
                       ),
-                      const SizedBox(width: 7),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 7, vertical: 1),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF0B1120),
-                          borderRadius: BorderRadius.circular(16),
-                          border:
-                              Border.all(color: Colors.white.withAlpha(20)),
-                        ),
-                        child: Row(
-                          children: [
-                            const Text('Batch',
-                                style: TextStyle(
-                                    fontSize: 10.5, color: Colors.white70)),
-                            Switch(
-                              value: _batchMode,
-                              activeColor: const Color(0xFF06B6D4),
-                              onChanged: _isProcessing
-                                  ? null
-                                  : (v) => setState(() => _batchMode = v),
+                      const SizedBox(width: 6),
+
+                      // 4. Compact Batch Toggle (24px height - replaces giant Switch)
+                      InkWell(
+                        onTap: _isProcessing
+                            ? null
+                            : () => setState(() => _batchMode = !_batchMode),
+                        borderRadius: BorderRadius.circular(5),
+                        child: Container(
+                          height: 24,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: _batchMode
+                                ? const Color(0xFF06B6D4).withAlpha(32)
+                                : const Color(0xFF0B1120),
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(
+                              color: _batchMode
+                                  ? const Color(0xFF06B6D4).withAlpha(150)
+                                  : Colors.white.withAlpha(24),
                             ),
-                          ],
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _batchMode
+                                    ? Icons.check_circle_rounded
+                                    : Icons.radio_button_unchecked_rounded,
+                                size: 12,
+                                color: _batchMode
+                                    ? const Color(0xFF06B6D4)
+                                    : Colors.white38,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                'Batch',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: _batchMode
+                                      ? FontWeight.w600
+                                      : FontWeight.normal,
+                                  color: _batchMode
+                                      ? const Color(0xFF06B6D4)
+                                      : Colors.white60,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
-                      const SizedBox(width: 7),
-                      ElevatedButton.icon(
-                        style: ElevatedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 11, vertical: 7),
-                          minimumSize: Size.zero,
-                          shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(7)),
+                      const SizedBox(width: 6),
+
+                      // 5. Import Button (24px height)
+                      SizedBox(
+                        height: 24,
+                        child: ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 9),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(5)),
+                          ),
+                          onPressed: _isProcessing ? null : _pickVideos,
+                          icon: const Icon(Icons.add_rounded, size: 13),
+                          label: const Text('Import',
+                              style: TextStyle(fontSize: 10.5)),
                         ),
-                        onPressed: _isProcessing ? null : _pickVideos,
-                        icon: const Icon(Icons.add_rounded, size: 15),
-                        label: const Text('Import',
-                            style: TextStyle(fontSize: 11)),
                       ),
+
+                      // 6. Clear Button (24px height)
                       if (hasVideos || _mediaPool.isNotEmpty) ...[
                         const SizedBox(width: 5),
-                        OutlinedButton(
-                          onPressed: _isProcessing
-                              ? null
-                              : () async {
-                                  _pushHistory();
-                                  await _player.stop();
-                                  setState(() {
-                                    _clips.clear();
-                                    _selectedClipId = null;
-                                    _layers.clear();
-                                    _layerStyles.clear();
-                                    _layerFontFamilies.clear();
-                                    _selectedLayerId = null;
-                                    _captions.clear();
-                                    _selectedCaptionId = null;
-                                    _activeSrtPath = null;
-                                    _previewPath = null;
-                                    _videoResolutionBadge = '';
-                                    _currentPos = Duration.zero;
-                                    _statusMessage = 'Timeline cleared.';
-                                  });
-                                },
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: Colors.redAccent,
-                            side: BorderSide(
-                                color: Colors.redAccent.withAlpha(100)),
-                            padding: const EdgeInsets.symmetric(
-                                vertical: 7, horizontal: 10),
-                            minimumSize: Size.zero,
-                            shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(7)),
+                        SizedBox(
+                          height: 24,
+                          child: OutlinedButton(
+                            onPressed: _isProcessing
+                                ? null
+                                : () async {
+                                    _pushHistory();
+                                    await _player.stop();
+                                    setState(() {
+                                      _clips.clear();
+                                      _selectedClipId = null;
+                                      _layers.clear();
+                                      _layerStyles.clear();
+                                      _layerFontFamilies.clear();
+                                      _selectedLayerId = null;
+                                      _captions.clear();
+                                      _selectedCaptionId = null;
+                                      _activeSrtPath = null;
+                                      _previewPath = null;
+                                      _videoResolutionBadge = '';
+                                      _currentPos = Duration.zero;
+                                      _statusMessage = 'Timeline cleared.';
+                                    });
+                                  },
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.redAccent,
+                              side: BorderSide(
+                                  color: Colors.redAccent.withAlpha(110)),
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 8),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(5)),
+                            ),
+                            child: const Text('Clear',
+                                style: TextStyle(fontSize: 10.5)),
                           ),
-                          child: const Text('Clear',
-                              style: TextStyle(fontSize: 11)),
                         ),
                       ],
                     ],
                   ),
                 ),
               ),
-        body: DropTarget(
           onDragEntered: (_) => setState(() => _isDragging = true),
           onDragExited: (_) => setState(() => _isDragging = false),
           onDragDone: (details) async {
