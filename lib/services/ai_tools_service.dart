@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
 import 'ffmpeg_service.dart';
@@ -254,7 +255,7 @@ class AiToolsService {
     return 30.0;
   }
 
-  /// Sync-Locked Multi-Core Auto-Caption Generator
+  /// Hybrid Auto-Caption Generator: Fast Whisper Timestamps + Gemini 2.5 Flash Audio Listening
   static Future<String> generateAutoCaptions(
     String videoPath, {
     String language = 'auto',
@@ -291,14 +292,12 @@ class AiToolsService {
     final tempSrtPath = '$tempOutPrefix.srt';
 
     try {
-      onProgress?.call('Step 1/2: Extracting sync-locked 16kHz audio...', 0.12);
+      onProgress?.call('Step 1/2: Extracting 16kHz audio...', 0.12);
       final wavProc = await Process.start(FFmpegService.ffmpegPath, [
         '-y',
         '-i',
         videoPath,
         '-vn',
-        '-af',
-        'aresample=async=1:first_pts=0',
         '-ar',
         '16000',
         '-ac',
@@ -329,8 +328,8 @@ class AiToolsService {
 
       final isRomanUrdu = language == 'ur-roman';
       final whisperLangArg = isRomanUrdu ? 'ur' : language;
-      final maxCharsPerSegment = (maxWordsPerCaption * 6).clamp(12, 60);
 
+      // Fast greedy decoding (-bs 1 -bo 1) + -mc 0 to prevent 30s window drift
       final wArgs = <String>[
         '-m',
         _modelFilePath(modelSize),
@@ -344,11 +343,8 @@ class AiToolsService {
         '1',
         '-bo',
         '1',
-        if (maxWordsPerCaption > 0) ...[
-          '-ml',
-          '$maxCharsPerSegment',
-          '-sow',
-        ],
+        '-mc',
+        '0',
         '--print-progress',
         '-osrt',
         '-of',
@@ -374,7 +370,7 @@ class AiToolsService {
         final pm = progReg.firstMatch(line);
         if (pm != null) {
           final rawPct = int.tryParse(pm.group(1)!) ?? 0;
-          final mapped = (0.20 + (rawPct / 100.0) * 0.72).clamp(0.20, 0.92);
+          final mapped = (0.20 + (rawPct / 100.0) * 0.65).clamp(0.20, 0.85);
           onProgress?.call(
             'Transcribing ($modelSize, $cpuThreads cores)... $rawPct%',
             mapped,
@@ -415,31 +411,40 @@ class AiToolsService {
 
       await File(tempSrtPath).copy(finalSrtPath);
 
+      // Snap captions to actual vocal energy boundaries
+      onProgress?.call('Aligning captions to speaker voice...', 0.88);
+      await _snapCaptionsToSpeech(tempWavPath, finalSrtPath);
+
       String geminiNote = '';
       final hasGemini = enableGeminiProofread && geminiApiKey.trim().isNotEmpty;
 
-      if (isRomanUrdu) {
-        if (hasGemini) {
-          onProgress?.call(
-              'Proofreading & converting to Roman Urdu with Gemini AI...', 0.95);
-          final status =
-              await _proofreadSrtWithGemini(finalSrtPath, toRomanUrdu: true);
-          geminiNote = ' ($status)';
-          if (status.startsWith('Gemini Error')) {
+      if (hasGemini) {
+        onProgress?.call(
+            'Gemini AI listening to audio & correcting words...', 0.93);
+        final audioStatus = await _transcribeAudioWithGemini(
+          tempWavPath,
+          finalSrtPath,
+          languageCode: language,
+        );
+        if (!audioStatus.startsWith('Gemini Error')) {
+          geminiNote = ' ($audioStatus)';
+        } else {
+          // Fallback to text-level Gemini proofreading if audio upload fails
+          final textStatus = await _proofreadSrtWithGemini(
+            finalSrtPath,
+            toRomanUrdu: isRomanUrdu,
+          );
+          geminiNote = ' ($textStatus)';
+          if (isRomanUrdu && textStatus.startsWith('Gemini Error')) {
             await _convertSrtToRomanUrdu(finalSrtPath);
           }
-        } else {
-          onProgress?.call('Converting captions to Roman Urdu...', 0.95);
-          await _convertSrtToRomanUrdu(finalSrtPath);
-          if (enableGeminiProofread) {
-            geminiNote = ' (Gemini skipped: Key empty)';
-          }
         }
-      } else if (hasGemini) {
-        onProgress?.call('Proofreading captions with Gemini AI...', 0.95);
-        final status =
-            await _proofreadSrtWithGemini(finalSrtPath, toRomanUrdu: false);
-        geminiNote = ' ($status)';
+      } else if (isRomanUrdu) {
+        onProgress?.call('Converting captions to Roman Urdu...', 0.94);
+        await _convertSrtToRomanUrdu(finalSrtPath);
+        if (enableGeminiProofread) {
+          geminiNote = ' (Gemini skipped: Key empty)';
+        }
       }
 
       if (maxWordsPerCaption > 0) {
@@ -457,6 +462,262 @@ class AiToolsService {
     }
   }
 
+  /// Sends compressed audio (~32kbps MP3) + Whisper timestamps to Gemini 2.5 Flash
+  /// so Gemini actually HEARS the speaker's voice and fixes misheard words!
+  static Future<String> _transcribeAudioWithGemini(
+    String wavPath,
+    String srtPath, {
+    required String languageCode,
+  }) async {
+    final key = geminiApiKey.trim();
+    if (key.isEmpty) return 'Gemini Error: Empty API Key';
+
+    final captions = await loadCaptionsFromSrt(srtPath);
+    if (captions.isEmpty) return 'No captions';
+
+    final tempMp3 = '$wavPath.gemini.mp3';
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+
+    try {
+      // Compress 16kHz WAV to tiny 32kbps mono MP3 (~240 KB per minute)
+      final compRes = await Process.run(FFmpegService.ffmpegPath, [
+        '-y',
+        '-i',
+        wavPath,
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        '-b:a',
+        '32k',
+        tempMp3,
+      ]);
+      if (compRes.exitCode != 0 || !File(tempMp3).existsSync()) {
+        return 'Gemini Error: Audio compression failed';
+      }
+
+      final audioBytes = await File(tempMp3).readAsBytes();
+      // Keep inline payload under ~14 MB (covers up to ~55 mins of 32kbps audio)
+      if (audioBytes.length > 14 * 1024 * 1024) {
+        return 'Gemini Error: Audio too long for inline upload';
+      }
+
+      final base64Audio = base64Encode(audioBytes);
+      final isRomanUrdu = languageCode == 'ur-roman';
+      final langName = supportedLanguages[languageCode] ?? 'the spoken language';
+
+      final slotList = [
+        for (int i = 0; i < captions.length; i++)
+          '${i + 1}|${captions[i].startSec.toStringAsFixed(2)}s-${captions[i].endSec.toStringAsFixed(2)}s|${captions[i].text.replaceAll('\n', ' ').trim()}'
+      ].join('\n');
+
+      final instruction = isRomanUrdu
+          ? 'Listen carefully to the attached audio track. Below are ${captions.length} numbered subtitle time slots with rough speech-to-text drafts that may contain misheard words.\n'
+              'Transcribe what the speaker ACTUALLY says in each time slot into natural, accurate Roman Urdu (English alphabet, e.g. "Assalam o Alaikum dosto, aaj ki video mein").\n'
+              'Rules:\n'
+              '1. Trust the AUDIO over the rough draft whenever the draft misheard a word.\n'
+              '2. Keep the exact same ${captions.length} line numbers.\n'
+              '3. Return ONLY lines in the exact format: number|||roman urdu text\n'
+              'No markdown, no timestamps, no extra commentary.\n\n$slotList'
+          : 'Listen carefully to the attached audio track (language: $langName). Below are ${captions.length} numbered subtitle time slots with rough speech-to-text drafts that may contain misheard words.\n'
+              'Transcribe what the speaker ACTUALLY says in each time slot in its original spoken language and script (e.g. Urdu script for Urdu, Hindi Devanagari for Hindi, English for English).\n'
+              'Rules:\n'
+              '1. Trust the AUDIO over the rough draft whenever the draft misheard a word.\n'
+              '2. Do NOT translate into another language.\n'
+              '3. Keep the exact same ${captions.length} line numbers.\n'
+              '4. Return ONLY lines in the exact format: number|||accurate spoken text\n'
+              'No markdown, no timestamps, no extra commentary.\n\n$slotList';
+
+      final uri = Uri.https(
+        'generativelanguage.googleapis.com',
+        '/v1beta/models/gemini-2.5-flash:generateContent',
+        {'key': key},
+      );
+
+      final req = await client.postUrl(uri);
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode({
+        'contents': [
+          {
+            'parts': [
+              {
+                'inline_data': {
+                  'mime_type': 'audio/mp3',
+                  'data': base64Audio,
+                }
+              },
+              {'text': instruction},
+            ]
+          }
+        ],
+        'generationConfig': {
+          'temperature': 0.1,
+        },
+      }));
+
+      final res = await req.close().timeout(const Duration(seconds: 60));
+      final body = await res.transform(utf8.decoder).join();
+      if (res.statusCode != 200) {
+        String detail = 'HTTP ${res.statusCode}';
+        try {
+          final errJson = jsonDecode(body);
+          final msg = errJson['error']?['message'];
+          if (msg is String && msg.isNotEmpty) {
+            detail = 'HTTP ${res.statusCode}: ${msg.split('\n').first}';
+          }
+        } catch (_) {}
+        return 'Gemini Error: $detail';
+      }
+
+      final decoded = jsonDecode(body);
+      final text = decoded['candidates']?[0]?['content']?['parts']?[0]?['text'];
+      if (text is! String || text.trim().isEmpty) {
+        return 'Gemini Error: Empty AI reply';
+      }
+
+      int updatedCount = 0;
+      for (final raw in text.trim().split('\n')) {
+        final idx = raw.indexOf('|||');
+        if (idx <= 0) continue;
+        final lineNum = int.tryParse(raw.substring(0, idx).trim());
+        final fixedText = raw.substring(idx + 3).trim();
+        if (lineNum != null &&
+            lineNum >= 1 &&
+            lineNum <= captions.length &&
+            fixedText.isNotEmpty) {
+          captions[lineNum - 1].text = fixedText;
+          updatedCount++;
+        }
+      }
+
+      if (updatedCount > 0) {
+        await saveCaptionsToSrt(srtPath, captions);
+        return 'Gemini Audio AI: $updatedCount/${captions.length} lines transcribed';
+      }
+      return 'Gemini Error: Could not parse AI lines';
+    } catch (e) {
+      return 'Gemini Error: $e';
+    } finally {
+      client.close(force: true);
+      try {
+        if (File(tempMp3).existsSync()) File(tempMp3).deleteSync();
+      } catch (_) {}
+    }
+  }
+
+  /// Detects real speech intervals via FFmpeg silencedetect and snaps early captions
+  static Future<void> _snapCaptionsToSpeech(
+    String wavPath,
+    String srtPath,
+  ) async {
+    final captions = await loadCaptionsFromSrt(srtPath);
+    if (captions.isEmpty) return;
+
+    try {
+      final res = await Process.run(FFmpegService.ffmpegPath, [
+        '-i',
+        wavPath,
+        '-af',
+        'silencedetect=noise=-32dB:d=0.35',
+        '-f',
+        'null',
+        '-',
+      ]);
+      final err = res.stderr.toString();
+      final startRx = RegExp(r'silence_start:\s*([0-9.]+)');
+      final endRx = RegExp(r'silence_end:\s*([0-9.]+)');
+      final durRx = RegExp(r'Duration:\s*(\d+):(\d+):(\d+\.\d+)');
+
+      double totalDur = captions.last.endSec + 5.0;
+      final dm = durRx.firstMatch(err);
+      if (dm != null) {
+        totalDur = int.parse(dm.group(1)!) * 3600 +
+            int.parse(dm.group(2)!) * 60 +
+            double.parse(dm.group(3)!);
+      }
+
+      final silences = <({double start, double end})>[];
+      double? pendingStart;
+      for (final line in err.split('\n')) {
+        final sm = startRx.firstMatch(line);
+        if (sm != null) {
+          pendingStart = double.tryParse(sm.group(1)!);
+        }
+        final em = endRx.firstMatch(line);
+        if (em != null) {
+          final endVal = double.tryParse(em.group(1)!) ?? 0.0;
+          silences.add((start: pendingStart ?? 0.0, end: endVal));
+          pendingStart = null;
+        }
+      }
+      if (pendingStart != null) {
+        silences.add((start: pendingStart, end: totalDur));
+      }
+
+      if (silences.isEmpty) return;
+
+      final speechSpans = <({double start, double end})>[];
+      double cursor = 0.0;
+      for (final s in silences) {
+        if (s.start > cursor + 0.05) {
+          speechSpans.add((start: cursor, end: s.start));
+        }
+        if (s.end > cursor) cursor = s.end;
+      }
+      if (totalDur > cursor + 0.05) {
+        speechSpans.add((start: cursor, end: totalDur));
+      }
+
+      if (speechSpans.isEmpty) return;
+
+      bool changed = false;
+      for (int i = 0; i < captions.length; i++) {
+        final cap = captions[i];
+        final capDur = (cap.endSec - cap.startSec).clamp(0.3, 30.0);
+
+        ({double start, double end})? overlapping;
+        for (final sp in speechSpans) {
+          if (sp.end > cap.startSec + 0.05 && sp.start < cap.endSec - 0.05) {
+            overlapping = sp;
+            break;
+          }
+        }
+
+        if (overlapping != null) {
+          if (overlapping.start > cap.startSec + 0.15 &&
+              overlapping.start < cap.endSec - 0.15) {
+            cap.startSec = overlapping.start;
+            changed = true;
+          }
+        } else {
+          final prevEnd = i > 0 ? captions[i - 1].endSec : 0.0;
+          ({double start, double end})? targetSpan;
+          for (final sp in speechSpans) {
+            if (sp.end > prevEnd + 0.05 &&
+                sp.start >= cap.startSec - 2.0 &&
+                sp.start <= cap.startSec + 32.0) {
+              targetSpan = sp;
+              break;
+            }
+          }
+          if (targetSpan != null) {
+            final newStart = math.max(targetSpan.start, prevEnd);
+            final maxEnd = math.min(targetSpan.end, newStart + capDur);
+            if (maxEnd > newStart + 0.2) {
+              cap.startSec = newStart;
+              cap.endSec = maxEnd;
+              changed = true;
+            }
+          }
+        }
+      }
+
+      if (changed) {
+        await saveCaptionsToSrt(srtPath, captions);
+      }
+    } catch (_) {}
+  }
+
   // =========================================================================
   // REAL PYTHON DETECTOR (Skips empty Windows Store python.exe stub)
   // =========================================================================
@@ -467,7 +728,8 @@ class AiToolsService {
 
     for (final ver in ['313', '312', '311', '310', '39']) {
       if (localApp.isNotEmpty) {
-        candidates.add(p.join(localApp, 'Programs', 'Python', 'Python$ver', 'python.exe'));
+        candidates.add(
+            p.join(localApp, 'Programs', 'Python', 'Python$ver', 'python.exe'));
       }
       if (userProf.isNotEmpty) {
         candidates.add(p.join(userProf, 'miniconda3', 'python.exe'));
@@ -482,8 +744,9 @@ class AiToolsService {
       if (exe.contains('\\') && !File(exe).existsSync()) continue;
       if (exe.toLowerCase().contains('windowsapps')) continue;
       try {
-        final res = await Process.run(exe, ['-c', 'import sys; print(sys.executable)'])
-            .timeout(const Duration(seconds: 4));
+        final res =
+            await Process.run(exe, ['-c', 'import sys; print(sys.executable)'])
+                .timeout(const Duration(seconds: 4));
         if (res.exitCode == 0) {
           final realPath = res.stdout.toString().trim();
           if (realPath.isNotEmpty &&
@@ -560,7 +823,6 @@ class AiToolsService {
     final safeVoice = voiceId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
     final outPath = p.join(outFolder, 'voice_${safeVoice}_$stamp.mp3');
 
-    // 1. Try modern Python edge-tts (>= 7.3.0 with Sec-MS-GEC v2) if installed
     final pyExe = await _findRealPythonExe();
     if (pyExe != null) {
       final rateStr = ratePercent >= 0
@@ -595,7 +857,6 @@ class AiToolsService {
       }
     }
 
-    // 2. Zero-Python Built-in Multi-Chunk Neural TTS (Works out-of-the-box without 403)
     final langCode = voiceId.startsWith('ur')
         ? 'ur'
         : voiceId.startsWith('hi')
@@ -654,7 +915,8 @@ class AiToolsService {
         final listFile = File(p.join(tempDir.path, 'concat.txt'));
         await listFile.writeAsString(
           partFiles
-              .map((f) => "file '${f.replaceAll('\\', '/').replaceAll("'", "'\\''")}'")
+              .map((f) =>
+                  "file '${f.replaceAll('\\', '/').replaceAll("'", "'\\''")}'")
               .join('\n'),
         );
 
@@ -724,7 +986,8 @@ class AiToolsService {
     final onnxPath = p.join(kokoroDir, 'kokoro-v1.0.onnx');
     final voicesPath = p.join(kokoroDir, 'voices-v1.0.bin');
 
-    if (!File(onnxPath).existsSync() || File(onnxPath).lengthSync() < 100000000) {
+    if (!File(onnxPath).existsSync() ||
+        File(onnxPath).lengthSync() < 100000000) {
       await _downloadFile(
         'https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx',
         onnxPath,
@@ -732,7 +995,8 @@ class AiToolsService {
         onProgress,
       );
     }
-    if (!File(voicesPath).existsSync() || File(voicesPath).lengthSync() < 1000000) {
+    if (!File(voicesPath).existsSync() ||
+        File(voicesPath).lengthSync() < 1000000) {
       await _downloadFile(
         'https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin',
         voicesPath,
@@ -1052,7 +1316,7 @@ sf.write(sys.argv[6], samples, sr)
     await File(srtPath).writeAsString(buf.toString(), encoding: utf8);
   }
 
-  /// Safety fallback: only splits lines that still exceed maxWords + 1
+  /// Splits subtitle lines into punchy maxWords chunks proportionally
   static Future<void> _rechunkSrtByWords(String srtPath, int maxWords) async {
     final file = File(srtPath);
     if (!file.existsSync() || maxWords <= 0) return;
@@ -1071,7 +1335,7 @@ sf.write(sys.argv[6], samples, sr)
           .where((w) => w.isNotEmpty)
           .toList();
 
-      if (words.length <= maxWords + 1) {
+      if (words.length <= maxWords) {
         chunked.add(cap);
         continue;
       }
@@ -1101,7 +1365,7 @@ sf.write(sys.argv[6], samples, sr)
   }
 
   // =========================================================================
-  // MULTILINGUAL + ROMAN URDU GEMINI AI PROOFREADER (FREE API TIER)
+  // TEXT-ONLY FALLBACK GEMINI PROOFREADER (Used if audio upload fails)
   // =========================================================================
   static Future<String> _proofreadSrtWithGemini(
     String srtPath, {
@@ -1145,7 +1409,6 @@ sf.write(sys.argv[6], samples, sr)
     return 'Gemini Error: ${lastError ?? "No response"}';
   }
 
-  /// Sends a batch of subtitle lines to Gemini 2.5 Flash for proofreading / Roman Urdu
   static Future<({List<String>? lines, String? error})>
       _fetchGeminiProofreadBatch(
     List<String> lines, {
