@@ -12,6 +12,10 @@ class AiToolsService {
   static WebSocket? _activeSocket;
   static bool _cancelRequested = false;
 
+  /// Free Gemini API Key & Proofread Toggle (Auto-saved in local JSON)
+  static String geminiApiKey = Platform.environment['GEMINI_API_KEY'] ?? '';
+  static bool enableGeminiProofread = false;
+
   static bool get isCancelRequested => _cancelRequested;
 
   static void cancelActiveTask() {
@@ -26,6 +30,45 @@ class AiToolsService {
     _activeSocket = null;
   }
 
+  static String get _settingsFilePath {
+    final appData = Platform.environment['LOCALAPPDATA'] ?? _exeDir;
+    final dir = p.join(appData, 'FFmpegStudioPro');
+    Directory(dir).createSync(recursive: true);
+    return p.join(dir, 'ai_settings.json');
+  }
+
+  /// App start hone par saved Gemini Key aur toggle load karein
+  static void loadGeminiSettings() {
+    try {
+      final file = File(_settingsFilePath);
+      if (!file.existsSync()) return;
+      final data = jsonDecode(file.readAsStringSync(encoding: utf8));
+      if (data is Map) {
+        if (data['geminiApiKey'] is String &&
+            (data['geminiApiKey'] as String).isNotEmpty) {
+          geminiApiKey = data['geminiApiKey'] as String;
+        }
+        if (data['enableGeminiProofread'] is bool) {
+          enableGeminiProofread = data['enableGeminiProofread'] as bool;
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// Key ya toggle change hone par foran local file mein save karein
+  static void saveGeminiSettings() {
+    try {
+      final file = File(_settingsFilePath);
+      file.writeAsStringSync(
+        jsonEncode({
+          'geminiApiKey': geminiApiKey.trim(),
+          'enableGeminiProofread': enableGeminiProofread,
+        }),
+        encoding: utf8,
+      );
+    } catch (_) {}
+  }
+
   static const Map<String, String> supportedLanguages = {
     'auto': 'Auto Detect',
     'ur': 'Urdu (اردو)',
@@ -33,6 +76,7 @@ class AiToolsService {
     'hi': 'Hindi (हिन्दी)',
     'en': 'English',
     'ar': 'Arabic (العربية)',
+    'tr': 'Turkish (Türkçe)',
     'it': 'Italian',
     'es': 'Spanish',
     'fr': 'French',
@@ -281,7 +325,8 @@ class AiToolsService {
         'Step 2/2: Transcribing ($modelSize, $cpuThreads threads)... 0%',
         0.20,
       );
-final isRomanUrdu = language == 'ur-roman';
+
+      final isRomanUrdu = language == 'ur-roman';
       final whisperLangArg = isRomanUrdu ? 'ur' : language;
       final wArgs = <String>[
         '-m',
@@ -321,7 +366,7 @@ final isRomanUrdu = language == 'ur-roman';
         final pm = progReg.firstMatch(line);
         if (pm != null) {
           final rawPct = int.tryParse(pm.group(1)!) ?? 0;
-          final mapped = (0.20 + (rawPct / 100.0) * 0.76).clamp(0.20, 0.96);
+          final mapped = (0.20 + (rawPct / 100.0) * 0.74).clamp(0.20, 0.94);
           onProgress?.call(
             'Transcribing ($modelSize, $cpuThreads cores)... $rawPct%',
             mapped,
@@ -361,12 +406,19 @@ final isRomanUrdu = language == 'ur-roman';
       }
 
       await File(tempSrtPath).copy(finalSrtPath);
+
       if (isRomanUrdu) {
+        onProgress?.call('Converting captions to Roman Urdu...', 0.96);
         await _convertSrtToRomanUrdu(finalSrtPath);
+      } else if (enableGeminiProofread && geminiApiKey.trim().isNotEmpty) {
+        onProgress?.call('Proofreading captions with Gemini AI...', 0.96);
+        await _proofreadSrtWithGemini(finalSrtPath);
       }
+
       if (maxWordsPerCaption > 0) {
         await _rechunkSrtByWords(finalSrtPath, maxWordsPerCaption);
       }
+
       onProgress?.call('Auto-captions ready: ${p.basename(finalSrtPath)}', 1.0);
       return finalSrtPath;
     } finally {
@@ -974,7 +1026,111 @@ sf.write(sys.argv[6], samples, sr)
 
     await saveCaptionsToSrt(srtPath, chunked);
   }
-static Future<void> _convertSrtToRomanUrdu(String srtPath) async {
+
+  // =========================================================================
+  // MULTILINGUAL GEMINI AI PROOFREADER (ALL LANGUAGES — FREE API TIER)
+  // =========================================================================
+  static Future<void> _proofreadSrtWithGemini(String srtPath) async {
+    final captions = await loadCaptionsFromSrt(srtPath);
+    if (captions.isEmpty) return;
+
+    const batchSize = 15;
+    for (int i = 0; i < captions.length; i += batchSize) {
+      if (_cancelRequested) break;
+      final end = (i + batchSize).clamp(0, captions.length);
+      final batch = captions.sublist(i, end);
+      final rawLines = batch
+          .map((c) => c.text.replaceAll('\n', ' ').trim())
+          .toList();
+
+      final fixedLines = await _fetchGeminiProofreadBatch(rawLines);
+      if (fixedLines != null && fixedLines.length == batch.length) {
+        for (int j = 0; j < batch.length; j++) {
+          final cleaned = fixedLines[j].trim();
+          if (cleaned.isNotEmpty) {
+            batch[j].text = cleaned;
+          }
+        }
+      }
+    }
+
+    await saveCaptionsToSrt(srtPath, captions);
+  }
+
+  /// Sends a batch of subtitle lines (any language) to Gemini 2.5 Flash for proofreading
+  static Future<List<String>?> _fetchGeminiProofreadBatch(
+      List<String> lines) async {
+    final key = geminiApiKey.trim();
+    if (key.isEmpty) return null;
+
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+    try {
+      final uri = Uri.https(
+        'generativelanguage.googleapis.com',
+        '/v1beta/models/gemini-2.5-flash:generateContent',
+        {'key': key},
+      );
+
+      final numberedInput = [
+        for (int i = 0; i < lines.length; i++) '${i + 1}|||${lines[i]}'
+      ].join('\n');
+
+      final prompt =
+          'You are an expert multilingual subtitle proofreader. Detect the language '
+          'of the input lines and fix ONLY spelling, punctuation, spacing, and '
+          'obvious speech-to-text errors in that exact same language. '
+          'Do NOT translate. Keep the exact same number of lines (${lines.length}), '
+          'and return ONLY the corrected lines in the exact format "number|||corrected text" '
+          'with no extra explanation or markdown.\n\n$numberedInput';
+
+      final req = await client.postUrl(uri);
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode({
+        'contents': [
+          {
+            'parts': [
+              {'text': prompt}
+            ]
+          }
+        ],
+        'generationConfig': {
+          'temperature': 0.1,
+        },
+      }));
+
+      final res = await req.close().timeout(const Duration(seconds: 20));
+      if (res.statusCode != 200) return null;
+
+      final body = await res.transform(utf8.decoder).join();
+      final decoded = jsonDecode(body);
+      final text = decoded['candidates']?[0]?['content']?['parts']?[0]?['text'];
+      if (text is! String || text.trim().isEmpty) return null;
+
+      final result = List<String>.from(lines);
+      for (final raw in text.trim().split('\n')) {
+        final idx = raw.indexOf('|||');
+        if (idx <= 0) continue;
+        final lineNum = int.tryParse(raw.substring(0, idx).trim());
+        final fixedText = raw.substring(idx + 3).trim();
+        if (lineNum != null &&
+            lineNum >= 1 &&
+            lineNum <= lines.length &&
+            fixedText.isNotEmpty) {
+          result[lineNum - 1] = fixedText;
+        }
+      }
+      return result;
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  // =========================================================================
+  // HYBRID ROMAN URDU ENGINE (ONLINE GOOGLE + OFFLINE FALLBACK)
+  // =========================================================================
+  static Future<void> _convertSrtToRomanUrdu(String srtPath) async {
     final captions = await loadCaptionsFromSrt(srtPath);
     if (captions.isEmpty) return;
 
