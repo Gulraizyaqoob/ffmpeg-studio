@@ -71,7 +71,7 @@ jobs:
       - name: Build Windows Release
         run: flutter build windows --release
 
-      - name: Bundle FFmpeg, yt-dlp & whisper.cpp
+      - name: Bundle FFmpeg, yt-dlp, whisper.cpp & Portable Python
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -119,6 +119,17 @@ jobs:
           } catch {
             Write-Host "RNNoise model download skipped; app will use built-in fallback."
           }
+
+          # 5. Bundle Portable Python 3.11 + kokoro-onnx + soundfile + edge-tts (Zero user setup)
+          $pyDir = "$releaseDir/python_env"
+          New-Item -ItemType Directory -Force -Path $pyDir | Out-Null
+          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip" -OutFile "py_embed.zip" -UseBasicParsing
+          Expand-Archive -Path "py_embed.zip" -DestinationPath $pyDir -Force
+          $pthFile = Get-ChildItem -Path $pyDir -Filter "python311._pth" | Select-Object -First 1
+          (Get-Content $pthFile.FullName) -replace "#import site", "import site" | Set-Content $pthFile.FullName
+          Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile "get-pip.py" -UseBasicParsing
+          & "$pyDir/python.exe" get-pip.py --no-warn-script-location
+          & "$pyDir/python.exe" -m pip install --no-warn-script-location kokoro-onnx soundfile edge-tts
 
       - name: Compile Windows Setup Installer (.exe)
         shell: pwsh
