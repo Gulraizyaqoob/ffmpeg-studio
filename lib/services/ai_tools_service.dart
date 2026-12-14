@@ -85,7 +85,7 @@ class AiToolsService {
 
   static const Map<String, String> whisperModels = {
     'small': 'Small (~488 MB — Fast & Recommended)',
-    'base': 'Base (~148 MB — Bundled & Ultra Fast)',
+    'base': 'Base (~148 MB — Ultra Fast)',
     'medium-q5_0': 'Medium Q5_0 (~540 MB — Fast & Accurate)',
     'medium': 'Medium (~1.5 GB — High Accuracy)',
     'large-v3-turbo': 'Large-v3-Turbo (~1.6 GB — Best)',
@@ -898,47 +898,86 @@ sf.write(sys.argv[6], samples, sr)
     return outPath;
   }
 
-  /// Download Video via yt-dlp
+  /// Download Video via yt-dlp with Resolution Selection & Live Progress
   static Future<String> downloadVideoUrl(
     String url, {
+    int? maxHeight,
     void Function(String msg, double progress)? onProgress,
   }) async {
     _cancelRequested = false;
     final outDir = FFmpegService.customOutputDir ??
         p.join(Platform.environment['USERPROFILE'] ?? _exeDir, 'Downloads');
     Directory(outDir).createSync(recursive: true);
-    final outTemplate = p.join(outDir, '%(title).60s.%(ext)s');
 
-    onProgress?.call('Downloading video...', 0.15);
-    final proc = await Process.start(ytDlpPath, [
+    final resTag = maxHeight != null ? '_${maxHeight}p' : '';
+    final outTemplate = p.join(outDir, '%(title).60s$resTag.%(ext)s');
+    final resLabel = maxHeight != null ? '${maxHeight}p' : 'Best Quality';
+
+    final formatSelector = maxHeight != null
+        ? 'bestvideo[height<=$maxHeight][ext=mp4]+bestaudio[ext=m4a]/'
+            'bestvideo[height<=$maxHeight]+bestaudio/'
+            'best[height<=$maxHeight][ext=mp4]/best[height<=$maxHeight]/best'
+        : 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/'
+            'bestvideo+bestaudio/best[ext=mp4]/best';
+
+    final ffmpegExe = FFmpegService.ffmpegPath;
+    final args = <String>[
       '-f',
-      'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+      formatSelector,
       '--merge-output-format',
       'mp4',
+      '--newline',
+      if (File(ffmpegExe).existsSync()) ...[
+        '--ffmpeg-location',
+        p.dirname(ffmpegExe),
+      ],
       '-o',
       outTemplate,
       '--print',
       'after_move:filepath',
       url,
-    ]);
+    ];
+
+    onProgress?.call('Fetching $resLabel stream...', 0.08);
+    final proc = await Process.start(ytDlpPath, args);
     _activeProcess = proc;
+
     String? savedPath;
-    proc.stdout
+    final pctRx = RegExp(r'\[download\]\s+(\d+(?:\.\d+)?)%');
+
+    final outSub = proc.stdout
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
         .listen((line) {
-      if (line.trim().isNotEmpty && File(line.trim()).existsSync()) {
-        savedPath = line.trim();
+      final trimmed = line.trim();
+      final m = pctRx.firstMatch(trimmed);
+      if (m != null) {
+        final raw = double.tryParse(m.group(1)!) ?? 0.0;
+        final mapped = (0.10 + (raw / 100.0) * 0.85).clamp(0.10, 0.95);
+        onProgress?.call(
+            'Downloading ($resLabel)... ${raw.toStringAsFixed(0)}%', mapped);
+      } else if (trimmed.isNotEmpty && File(trimmed).existsSync()) {
+        savedPath = trimmed;
       }
-    });
-    await proc.stderr.drain();
+    }).asFuture();
+
+    final errBuf = StringBuffer();
+    final errSub = proc.stderr
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .transform(const LineSplitter())
+        .listen(errBuf.writeln)
+        .asFuture();
+
+    await Future.wait([outSub, errSub]);
     final code = await proc.exitCode;
     _activeProcess = null;
+
     if (_cancelRequested) throw Exception('Cancelled by user.');
     if (code != 0 || savedPath == null) {
-      throw Exception('Video download failed ($code).');
+      throw Exception(
+          'Video download failed ($code): ${errBuf.toString().trim()}');
     }
-    onProgress?.call('Download complete!', 1.0);
+    onProgress?.call('Downloaded ($resLabel)!', 1.0);
     return savedPath!;
   }
 
