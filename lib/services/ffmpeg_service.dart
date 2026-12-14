@@ -1,3 +1,4 @@
+import '../widgets/properties_panel.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
