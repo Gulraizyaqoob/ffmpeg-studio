@@ -6012,7 +6012,7 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 }
-
+}
 class _StudioMaskClipper extends CustomClipper<Path> {
   final String maskType;
   final double maskSize;
