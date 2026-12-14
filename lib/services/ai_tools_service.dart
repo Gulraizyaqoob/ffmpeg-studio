@@ -366,7 +366,7 @@ class AiToolsService {
         final pm = progReg.firstMatch(line);
         if (pm != null) {
           final rawPct = int.tryParse(pm.group(1)!) ?? 0;
-          final mapped = (0.20 + (rawPct / 100.0) * 0.74).clamp(0.20, 0.94);
+          final mapped = (0.20 + (rawPct / 100.0) * 0.72).clamp(0.20, 0.92);
           onProgress?.call(
             'Transcribing ($modelSize, $cpuThreads cores)... $rawPct%',
             mapped,
@@ -407,19 +407,39 @@ class AiToolsService {
 
       await File(tempSrtPath).copy(finalSrtPath);
 
+      String geminiNote = '';
+      final hasGemini = enableGeminiProofread && geminiApiKey.trim().isNotEmpty;
+
       if (isRomanUrdu) {
-        onProgress?.call('Converting captions to Roman Urdu...', 0.96);
-        await _convertSrtToRomanUrdu(finalSrtPath);
-      } else if (enableGeminiProofread && geminiApiKey.trim().isNotEmpty) {
-        onProgress?.call('Proofreading captions with Gemini AI...', 0.96);
-        await _proofreadSrtWithGemini(finalSrtPath);
+        if (hasGemini) {
+          onProgress?.call(
+              'Proofreading & converting to Roman Urdu with Gemini AI...', 0.95);
+          final status =
+              await _proofreadSrtWithGemini(finalSrtPath, toRomanUrdu: true);
+          geminiNote = ' ($status)';
+          if (status.startsWith('Gemini Error')) {
+            await _convertSrtToRomanUrdu(finalSrtPath);
+          }
+        } else {
+          onProgress?.call('Converting captions to Roman Urdu...', 0.95);
+          await _convertSrtToRomanUrdu(finalSrtPath);
+          if (enableGeminiProofread) {
+            geminiNote = ' (Gemini skipped: Key empty)';
+          }
+        }
+      } else if (hasGemini) {
+        onProgress?.call('Proofreading captions with Gemini AI...', 0.95);
+        final status =
+            await _proofreadSrtWithGemini(finalSrtPath, toRomanUrdu: false);
+        geminiNote = ' ($status)';
       }
 
       if (maxWordsPerCaption > 0) {
         await _rechunkSrtByWords(finalSrtPath, maxWordsPerCaption);
       }
 
-      onProgress?.call('Auto-captions ready: ${p.basename(finalSrtPath)}', 1.0);
+      onProgress?.call(
+          'Ready: ${p.basename(finalSrtPath)}$geminiNote', 1.0);
       return finalSrtPath;
     } finally {
       _activeProcess = null;
@@ -1028,40 +1048,58 @@ sf.write(sys.argv[6], samples, sr)
   }
 
   // =========================================================================
-  // MULTILINGUAL GEMINI AI PROOFREADER (ALL LANGUAGES — FREE API TIER)
+  // MULTILINGUAL + ROMAN URDU GEMINI AI PROOFREADER (FREE API TIER)
   // =========================================================================
-  static Future<void> _proofreadSrtWithGemini(String srtPath) async {
+  static Future<String> _proofreadSrtWithGemini(
+    String srtPath, {
+    bool toRomanUrdu = false,
+  }) async {
     final captions = await loadCaptionsFromSrt(srtPath);
-    if (captions.isEmpty) return;
+    if (captions.isEmpty) return 'No captions';
 
+    int updatedCount = 0;
+    String? lastError;
     const batchSize = 15;
+
     for (int i = 0; i < captions.length; i += batchSize) {
       if (_cancelRequested) break;
       final end = (i + batchSize).clamp(0, captions.length);
       final batch = captions.sublist(i, end);
-      final rawLines = batch
-          .map((c) => c.text.replaceAll('\n', ' ').trim())
-          .toList();
+      final rawLines =
+          batch.map((c) => c.text.replaceAll('\n', ' ').trim()).toList();
 
-      final fixedLines = await _fetchGeminiProofreadBatch(rawLines);
-      if (fixedLines != null && fixedLines.length == batch.length) {
+      final res = await _fetchGeminiProofreadBatch(
+        rawLines,
+        toRomanUrdu: toRomanUrdu,
+      );
+      if (res.lines != null && res.lines!.length == batch.length) {
         for (int j = 0; j < batch.length; j++) {
-          final cleaned = fixedLines[j].trim();
+          final cleaned = res.lines![j].trim();
           if (cleaned.isNotEmpty) {
             batch[j].text = cleaned;
+            updatedCount++;
           }
         }
+      } else if (res.error != null) {
+        lastError = res.error;
       }
     }
 
-    await saveCaptionsToSrt(srtPath, captions);
+    if (updatedCount > 0) {
+      await saveCaptionsToSrt(srtPath, captions);
+      return 'Gemini AI: $updatedCount/${captions.length} lines updated';
+    }
+    return 'Gemini Error: ${lastError ?? "No response"}';
   }
 
-  /// Sends a batch of subtitle lines (any language) to Gemini 2.5 Flash for proofreading
-  static Future<List<String>?> _fetchGeminiProofreadBatch(
-      List<String> lines) async {
+  /// Sends a batch of subtitle lines to Gemini 2.5 Flash for proofreading / Roman Urdu
+  static Future<({List<String>? lines, String? error})>
+      _fetchGeminiProofreadBatch(
+    List<String> lines, {
+    bool toRomanUrdu = false,
+  }) async {
     final key = geminiApiKey.trim();
-    if (key.isEmpty) return null;
+    if (key.isEmpty) return (lines: null, error: 'Empty API Key');
 
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
     try {
@@ -1075,13 +1113,21 @@ sf.write(sys.argv[6], samples, sr)
         for (int i = 0; i < lines.length; i++) '${i + 1}|||${lines[i]}'
       ].join('\n');
 
-      final prompt =
-          'You are an expert multilingual subtitle proofreader. Detect the language '
-          'of the input lines and fix ONLY spelling, punctuation, spacing, and '
-          'obvious speech-to-text errors in that exact same language. '
-          'Do NOT translate. Keep the exact same number of lines (${lines.length}), '
-          'and return ONLY the corrected lines in the exact format "number|||corrected text" '
-          'with no extra explanation or markdown.\n\n$numberedInput';
+      final prompt = toRomanUrdu
+          ? 'You are an expert Urdu and Roman Urdu subtitle proofreader. '
+              'The input lines are Urdu speech-to-text transcripts that may contain '
+              'recognition or spelling mistakes. Fix any speech-to-text errors based '
+              'on context and convert EVERY line into natural, accurate Roman Urdu '
+              '(English alphabet, e.g. "Assalam o Alaikum dosto, aaj ki video mein"). '
+              'Keep the exact same number of lines (${lines.length}), and return ONLY '
+              'the corrected lines in the exact format "number|||roman urdu text" '
+              'with no extra explanation or markdown.\n\n$numberedInput'
+          : 'You are an expert multilingual subtitle proofreader. Detect the language '
+              'of the input lines and fix ONLY spelling, punctuation, spacing, and '
+              'obvious speech-to-text errors in that exact same language. '
+              'Do NOT translate. Keep the exact same number of lines (${lines.length}), '
+              'and return ONLY the corrected lines in the exact format "number|||corrected text" '
+              'with no extra explanation or markdown.\n\n$numberedInput';
 
       final req = await client.postUrl(uri);
       req.headers.contentType = ContentType.json;
@@ -1098,13 +1144,25 @@ sf.write(sys.argv[6], samples, sr)
         },
       }));
 
-      final res = await req.close().timeout(const Duration(seconds: 20));
-      if (res.statusCode != 200) return null;
-
+      final res = await req.close().timeout(const Duration(seconds: 25));
       final body = await res.transform(utf8.decoder).join();
+      if (res.statusCode != 200) {
+        String detail = 'HTTP ${res.statusCode}';
+        try {
+          final errJson = jsonDecode(body);
+          final msg = errJson['error']?['message'];
+          if (msg is String && msg.isNotEmpty) {
+            detail = 'HTTP ${res.statusCode}: ${msg.split('\n').first}';
+          }
+        } catch (_) {}
+        return (lines: null, error: detail);
+      }
+
       final decoded = jsonDecode(body);
       final text = decoded['candidates']?[0]?['content']?['parts']?[0]?['text'];
-      if (text is! String || text.trim().isEmpty) return null;
+      if (text is! String || text.trim().isEmpty) {
+        return (lines: null, error: 'Empty AI reply');
+      }
 
       final result = List<String>.from(lines);
       for (final raw in text.trim().split('\n')) {
@@ -1119,9 +1177,9 @@ sf.write(sys.argv[6], samples, sr)
           result[lineNum - 1] = fixedText;
         }
       }
-      return result;
-    } catch (_) {
-      return null;
+      return (lines: result, error: null);
+    } catch (e) {
+      return (lines: null, error: e.toString());
     } finally {
       client.close(force: true);
     }
