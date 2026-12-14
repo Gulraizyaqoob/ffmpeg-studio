@@ -103,6 +103,7 @@ class TimelineLayer {
 class FFmpegService {
   static String? customOutputDir;
   static String gpuMode = 'cpu'; // 'cpu', 'nvenc', 'qsv'
+  static bool _gpuAutoChecked = false;
 
   static const Map<String, String> windowsFonts = {
     'Arial': r'C:\Windows\Fonts\arial.ttf',
@@ -132,6 +133,38 @@ class FFmpegService {
     return 'ffmpeg';
   }
 
+  /// Automatically detects working Hardware GPU Encoder (NVENC / Intel QSV)
+  static Future<String> autoDetectGpu() async {
+    if (_gpuAutoChecked) return gpuMode;
+    _gpuAutoChecked = true;
+    for (final candidate in const [
+      (mode: 'nvenc', codec: 'h264_nvenc'),
+      (mode: 'qsv', codec: 'h264_qsv'),
+    ]) {
+      try {
+        final test = await Process.run(ffmpegPath, [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-f',
+          'lavfi',
+          '-i',
+          'nullsrc=s=256x256:d=0.05',
+          '-c:v',
+          candidate.codec,
+          '-f',
+          'null',
+          '-',
+        ]).timeout(const Duration(seconds: 4));
+        if (test.exitCode == 0) {
+          gpuMode = candidate.mode;
+          return gpuMode;
+        }
+      } catch (_) {}
+    }
+    return gpuMode;
+  }
+
   static String _outPath(String inputPath, String suffix, [String? newExt]) {
     final dir = customOutputDir ?? p.dirname(inputPath);
     final base = p.basenameWithoutExtension(inputPath);
@@ -144,16 +177,16 @@ class FFmpegService {
     return ColorUtils.toFfmpegHex(c);
   }
 
-  /// Builds FFmpeg video filter chain for Resolution, Blur, Mask & Keyframes
+  /// Builds fast FFmpeg video filter chain for Resolution, Blur, Mask & Keyframes
   static List<String> buildAdvancedExportFilters({
     int? targetHeight,
     AdvancedEffectsData? fx,
   }) {
     final filters = <String>[];
 
-    // 1. Resolution Scaling (4K / 2K / 1080p / 720p / 480p)
+    // 1. Fast Bilinear Resolution Scaling (4K / 2K / 1080p / 720p / 480p)
     if (targetHeight != null && targetHeight > 0) {
-      filters.add('scale=-2:$targetHeight');
+      filters.add('scale=-2:$targetHeight:flags=bilinear');
     }
 
     if (fx == null) return filters;
@@ -173,8 +206,8 @@ class FFmpegService {
       }
     }
 
-    // 3. Mask (Rectangle / Circle / Split H / Split V + Invert)
-    if (fx.maskType != 'none') {
+    // 3. Fast Rectangular & Split Masks (Circle mask is handled via fast scale2ref overlay)
+    if (fx.maskType != 'none' && fx.maskType != 'circle') {
       final s = (fx.keyframes.isNotEmpty
               ? fx.keyframes.last.maskSize
               : fx.maskSize)
@@ -193,14 +226,6 @@ class FFmpegService {
         } else {
           filters.add('drawbox=x=iw*$sStr:y=0:w=iw:h=ih:color=black:t=fill');
         }
-      } else if (fx.maskType == 'circle') {
-        final cmp = fx.maskInvert ? 'gt' : 'lte';
-        final cond =
-            '$cmp(hypot((X-W/2)/(W*$sStr/2),(Y-H/2)/(H*$sStr/2)),1)';
-        filters.add(
-          "format=yuv420p,geq=lum='if($cond,p(X,Y),0)':"
-          "cb='if($cond,p(X,Y),128)':cr='if($cond,p(X,Y),128)'",
-        );
       } else {
         // Rectangle mask
         if (fx.maskInvert) {
@@ -277,15 +302,43 @@ class FFmpegService {
     return p.basenameWithoutExtension(fontFilePath);
   }
 
+  /// High-speed encoding arguments across NVIDIA NVENC, Intel QSV, and Multi-Core CPU
   static List<String> _videoEncodeArgs([String? overrideGpu, int crf = 20]) {
     final mode = overrideGpu ?? gpuMode;
     switch (mode) {
       case 'nvenc':
-        return ['-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '$crf'];
+        return [
+          '-c:v',
+          'h264_nvenc',
+          '-preset',
+          'p2',
+          '-rc',
+          'vbr',
+          '-cq',
+          '$crf',
+          '-b:v',
+          '0',
+        ];
       case 'qsv':
-        return ['-c:v', 'h264_qsv', '-global_quality', '$crf'];
+        return [
+          '-c:v',
+          'h264_qsv',
+          '-preset',
+          'veryfast',
+          '-global_quality',
+          '$crf',
+        ];
       default:
-        return ['-c:v', 'libx264', '-preset', 'fast', '-crf', '$crf'];
+        return [
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-threads',
+          '0',
+          '-crf',
+          '$crf',
+        ];
     }
   }
 
@@ -350,6 +403,9 @@ class FFmpegService {
     double? totalDurationSec,
     void Function(double progress)? onProgress,
   }) async {
+    if (gpuMode == 'cpu' && !_gpuAutoChecked) {
+      await autoDetectGpu();
+    }
     try {
       await _runWithProgress(
         buildArgs(gpuMode),
@@ -358,6 +414,7 @@ class FFmpegService {
       );
     } catch (e) {
       if (gpuMode != 'cpu') {
+        gpuMode = 'cpu';
         await _runWithProgress(
           buildArgs('cpu'),
           totalDurationSec: totalDurationSec,
@@ -588,7 +645,7 @@ class FFmpegService {
               '-i',
               inputPath,
               '-vf',
-              'scale=-2:1080',
+              'scale=-2:1080:flags=bilinear',
               ..._videoEncodeArgs(activeGpu, 18),
               '-c:a',
               'aac',
@@ -602,8 +659,8 @@ class FFmpegService {
               '-i',
               inputPath,
               '-filter_complex',
-              '[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:10[bg];'
-                  '[0:v]scale=1080:-2[fg];'
+              '[0:v]scale=1080:1920:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:1920,boxblur=25:10[bg];'
+                  '[0:v]scale=1080:-2:flags=bilinear[fg];'
                   '[bg][fg]overlay=(W-w)/2:(H-h)/2[v]',
               '-map',
               '[v]',
@@ -622,7 +679,7 @@ class FFmpegService {
               '-i',
               inputPath,
               '-vf',
-              'scale=-2:720',
+              'scale=-2:720:flags=bilinear',
               ..._videoEncodeArgs(activeGpu, 29),
               '-c:a',
               'aac',
@@ -651,8 +708,8 @@ class FFmpegService {
     return out;
   }
 
-  /// Multi-Layer Timeline Export (Resolution, Blur, Mask, Keyframes, Images,
-  /// Shapes w/ Fill & Stroke, Styled Text, C1 Animated Captions, Audio + Auto-Ducking)
+  /// High-Speed Multi-Layer Timeline Export (Auto GPU, Smart Stream Copy,
+  /// Fast Bilinear Scaling, Fast Alpha Circle Mask, Overlays, Captions & Audio)
   static Future<String> exportTimeline(
     String baseVideo,
     List<TimelineLayer> layers, {
@@ -666,7 +723,8 @@ class FFmpegService {
   }) async {
     final dur = await _probeDuration(baseVideo);
     final hasBaseAudio = await _probeHasAudio(baseVideo);
-    final resSuffix = targetHeight != null ? '_timeline_${targetHeight}p' : '_timeline';
+    final resSuffix =
+        targetHeight != null ? '_timeline_${targetHeight}p' : '_timeline';
     final out = _outPath(baseVideo, resSuffix, '.mp4');
 
     final visibleLayers = layers.where((l) => l.isVisible).toList();
@@ -686,7 +744,7 @@ class FFmpegService {
     if (hasCaptions) {
       final effStyle = captionStyle ?? CaptionTrackStyle();
       tempAssDir = await Directory.systemTemp.createTemp('ff_tl_ass_');
-      tempAssPath = p.join(tempAssDir.path, 'captions.ass');
+      tempAssPath = p.join(tempDir.path, 'captions.ass');
       await generateAnimatedAssFile(captions, effStyle, tempAssPath);
 
       final fPath = effStyle.effectiveFontPath;
@@ -712,7 +770,7 @@ class FFmpegService {
           String vLabel = '0:v';
           int inputIdx = 1;
 
-          // 0. Resolution Scaling, Blur, Mask & Keyframe Effects
+          // 0a. Fast Resolution Scaling, Blur, Rectangular & Split Masks
           final advFilters = buildAdvancedExportFilters(
             targetHeight: targetHeight,
             fx: clipEffects,
@@ -722,12 +780,33 @@ class FFmpegService {
             vLabel = 'v_fx';
           }
 
+          // 0b. Ultra-Fast Circle Mask (160x160 pre-cached mask + native scale2ref overlay)
+          if (clipEffects != null && clipEffects.maskType == 'circle') {
+            final s = (clipEffects.keyframes.isNotEmpty
+                    ? clipEffects.keyframes.last.maskSize
+                    : clipEffects.maskSize)
+                .clamp(0.1, 1.0);
+            final sStr = s.toStringAsFixed(3);
+            final innerAlpha = clipEffects.maskInvert ? '255' : '0';
+            final outerAlpha = clipEffects.maskInvert ? '0' : '255';
+            filters.add(
+              "color=c=black:s=160x160:d=0.04,format=rgba,"
+              "geq=r='0':g='0':b='0':"
+              "a='if(lte(hypot((X-W/2)/(W*$sStr/2),(Y-H/2)/(H*$sStr/2)),1),$innerAlpha,$outerAlpha)',"
+              "loop=loop=-1:size=1:start=0[msk_raw]",
+            );
+            filters.add('[msk_raw][$vLabel]scale2ref[msk_s][v_mref]');
+            filters.add('[v_mref][msk_s]overlay=0:0:shortest=1[v_cmask]');
+            vLabel = 'v_cmask';
+          }
+
           // 1. Image / Logo Overlays
           for (int i = 0; i < imageLayers.length; i++) {
             final img = imageLayers[i];
             final scaledTag = 'img_s$i';
             final nextV = 'v_img$i';
-            filters.add('[$inputIdx:v]scale=${img.size}:-1[$scaledTag]');
+            filters.add(
+                '[$inputIdx:v]scale=${img.size}:-1:flags=bilinear[$scaledTag]');
             filters.add(
               "[$vLabel][$scaledTag]overlay="
               "x='(W-w)*${img.xPos.toStringAsFixed(3)}':"
@@ -759,7 +838,8 @@ class FFmpegService {
               final srcTag = 'shp_c$i';
               final rOuter = s / 2.0;
               final rOuterSq = (rOuter * rOuter).round();
-              final rInner = hasStroke ? (rOuter - sw).clamp(1.0, rOuter) : rOuter;
+              final rInner =
+                  hasStroke ? (rOuter - sw).clamp(1.0, rOuter) : rOuter;
               final rInnerSq = (rInner * rInner).round();
               final distExpr = '(X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2)';
 
@@ -918,7 +998,7 @@ class FFmpegService {
             vLabel = nextV;
           }
 
-          // 4. Non-Destructive C1 Animated Captions Track (Rendered Once at Final Export!)
+          // 4. Non-Destructive C1 Animated Captions Track
           if (hasCaptions && tempAssPath != null) {
             final safeAss =
                 tempAssPath.replaceAll('\\', '/').replaceAll(':', '\\:');
@@ -988,18 +1068,24 @@ class FFmpegService {
           if (filters.isNotEmpty) {
             args.addAll(['-filter_complex', filters.join(';')]);
           }
-          args.addAll(['-map', vLabel == '0:v' ? '0:v' : '[$vLabel]']);
-          if (aLabel != null) {
-            args.addAll([
-              '-map',
-              aLabel == '0:a' ? '0:a' : '[$aLabel]',
-              '-c:a',
-              'aac',
-              '-b:a',
-              '192k',
-            ]);
+
+          // Smart Stream Copy when video has zero visual filters
+          if (vLabel == '0:v') {
+            args.addAll(['-map', '0:v', '-c:v', 'copy']);
+          } else {
+            args.addAll(['-map', '[$vLabel]', ..._videoEncodeArgs(activeGpu, 20)]);
           }
-          args.addAll([..._videoEncodeArgs(activeGpu, 20), out]);
+
+          // Smart Audio Stream Copy when no extra audio layers are mixed
+          if (aLabel != null) {
+            if (aLabel == '0:a') {
+              args.addAll(['-map', '0:a', '-c:a', 'copy']);
+            } else {
+              args.addAll(['-map', '[$aLabel]', '-c:a', 'aac', '-b:a', '192k']);
+            }
+          }
+
+          args.add(out);
           return args;
         },
         totalDurationSec: dur,
@@ -1173,7 +1259,7 @@ class FFmpegService {
     return out;
   }
 
-  /// Trim Video
+  /// Trim Video (Lossless Stream Copy)
   static Future<String> trimVideo(
     String inputPath,
     String start,
@@ -1188,7 +1274,7 @@ class FFmpegService {
     return out;
   }
 
-  /// Remove Middle Section
+  /// Remove Middle Section (Lossless Stream Copy)
   static Future<String> removeSection(
     String inputPath,
     String cutStart,
@@ -1214,7 +1300,7 @@ class FFmpegService {
     return out;
   }
 
-  /// Split Video into Equal Segments
+  /// Split Video into Equal Segments (Lossless Stream Copy)
   static Future<String> splitVideo(
     String inputPath,
     int segmentSeconds, {
@@ -1278,7 +1364,7 @@ class FFmpegService {
     return out;
   }
 
-  /// Resize Video Resolution
+  /// Fast Resize Video Resolution
   static Future<String> resizeVideo(
     String inputPath,
     int height, {
@@ -1292,7 +1378,7 @@ class FFmpegService {
         '-i',
         inputPath,
         '-vf',
-        'scale=-2:$height',
+        'scale=-2:$height:flags=bilinear',
         ..._videoEncodeArgs(activeGpu, 20),
         '-c:a',
         'copy',
@@ -1375,7 +1461,7 @@ class FFmpegService {
     return out;
   }
 
-  /// Replace Audio
+  /// Replace Audio (Lossless Video Stream Copy)
   static Future<String> replaceAudio(
     String inputPath,
     String audioPath, {
@@ -1403,7 +1489,7 @@ class FFmpegService {
     return out;
   }
 
-  /// Adjust Volume
+  /// Adjust Volume (Lossless Video Stream Copy)
   static Future<String> adjustVolume(
     String inputPath,
     double volume, {
@@ -1510,7 +1596,7 @@ class FFmpegService {
         '-i',
         logoPath,
         '-filter_complex',
-        "[1:v]scale=$logoWidth:-1[lg];[0:v][lg]overlay=x='(W-w)*${xy.$1}':y='(H-h)*${xy.$2}'",
+        "[1:v]scale=$logoWidth:-1:flags=bilinear[lg];[0:v][lg]overlay=x='(W-w)*${xy.$1}':y='(H-h)*${xy.$2}'",
         ..._videoEncodeArgs(activeGpu, 20),
         '-c:a',
         'copy',
@@ -1608,7 +1694,8 @@ class FFmpegService {
         fontName = extractFontFamilyName(customFontPath);
         final fDir = p
             .dirname(customFontPath)
-            .replaceAll('\\', '/').replaceAll(':', '\\:');
+            .replaceAll('\\', '/')
+            .replaceAll(':', '\\:');
         fontsDirParam = ":fontsdir='$fDir'";
       }
 
