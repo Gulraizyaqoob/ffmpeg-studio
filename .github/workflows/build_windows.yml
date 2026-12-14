@@ -71,7 +71,7 @@ jobs:
       - name: Build Windows Release
         run: flutter build windows --release
 
-      - name: Bundle FFmpeg, yt-dlp, whisper.cpp & Base Offline Model (148MB)
+      - name: Bundle FFmpeg, yt-dlp & whisper.cpp
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -113,11 +113,7 @@ jobs:
             Get-ChildItem -Path "whisper_build" -Include "whisper-cli.exe", "main.exe" -Recurse | Copy-Item -Destination $releaseDir -Force
           }
 
-          # 4. Bundle ONLY Base Whisper Model (~148 MB) to keep installer lightweight
-          # (Small, Medium Q5_0, Medium & Large-v3-Turbo are 1-click downloadable inside the app)
-          Invoke-WebRequest -Uri "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin" -OutFile "$releaseDir/models/ggml-base.bin" -UseBasicParsing
-
-          # 5. Bundle Offline RNNoise Neural Model (bd.rnnn) for AI Voice Noise Removal
+          # 4. Bundle Offline RNNoise Neural Model (~85 KB) for AI Voice Noise Removal
           try {
             Invoke-WebRequest -Uri "https://raw.githubusercontent.com/GregorR/rnnoise-models/master/beguiling-drafter-2018-08-30/bd.rnnn" -OutFile "$releaseDir/models/bd.rnnn" -UseBasicParsing
           } catch {
