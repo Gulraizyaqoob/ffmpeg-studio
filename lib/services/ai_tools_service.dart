@@ -1,8 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math' as math;
-import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
 import 'ffmpeg_service.dart';
@@ -112,7 +110,7 @@ class AiToolsService {
     'large-v3-turbo': 1400 * 1024 * 1024,
   };
 
-  /// Pure Dart Edge-TTS Voices (No Python Required — Male & Female Urdu/Hindi/English)
+  /// Edge-TTS / Neural Voices (Urdu / Hindi / English)
   static const Map<String, String> edgeTtsVoices = {
     'ur-PK-AsadNeural': 'Urdu (Pakistan) — Asad (Male)',
     'ur-PK-UzmaNeural': 'Urdu (Pakistan) — Uzma (Female)',
@@ -256,7 +254,7 @@ class AiToolsService {
     return 30.0;
   }
 
-  /// Sync-Locked Multi-Core Auto-Caption Generator (Audio-Frame Sync + Native Word Timestamps)
+  /// Sync-Locked Multi-Core Auto-Caption Generator
   static Future<String> generateAutoCaptions(
     String videoPath, {
     String language = 'auto',
@@ -460,39 +458,88 @@ class AiToolsService {
   }
 
   // =========================================================================
-  // PURE DART EDGE-TTS (ZERO PYTHON REQUIRED — Direct WebSocket + Sec-MS-GEC)
+  // REAL PYTHON DETECTOR (Skips empty Windows Store python.exe stub)
   // =========================================================================
-  static const String _trustedClientToken = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
-  static const String _secMsGecVersion = '1-130.0.2849.68';
+  static Future<String?> _findRealPythonExe() async {
+    final candidates = <String>[];
+    final localApp = Platform.environment['LOCALAPPDATA'] ?? '';
+    final userProf = Platform.environment['USERPROFILE'] ?? '';
 
-  static String _generateSecMsGec() {
-    double ticks = (DateTime.now().toUtc().millisecondsSinceEpoch / 1000.0) +
-        11644473600.0;
-    ticks -= ticks % 300;
-    final int ticksInt = (ticks * 10000000).truncate();
-    final strToHash = '$ticksInt$_trustedClientToken';
-    return _sha256HexUpper(utf8.encode(strToHash));
-  }
-
-  static String _randomHex32() {
-    final rng = math.Random.secure();
-    final buf = StringBuffer();
-    for (int i = 0; i < 32; i++) {
-      buf.write(rng.nextInt(16).toRadixString(16));
+    for (final ver in ['313', '312', '311', '310', '39']) {
+      if (localApp.isNotEmpty) {
+        candidates.add(p.join(localApp, 'Programs', 'Python', 'Python$ver', 'python.exe'));
+      }
+      if (userProf.isNotEmpty) {
+        candidates.add(p.join(userProf, 'miniconda3', 'python.exe'));
+        candidates.add(p.join(userProf, 'anaconda3', 'python.exe'));
+      }
+      candidates.add('C:\\Python$ver\\python.exe');
+      candidates.add('C:\\Program Files\\Python$ver\\python.exe');
     }
-    return buf.toString();
+    candidates.addAll(['python', 'python3']);
+
+    for (final exe in candidates) {
+      if (exe.contains('\\') && !File(exe).existsSync()) continue;
+      if (exe.toLowerCase().contains('windowsapps')) continue;
+      try {
+        final res = await Process.run(exe, ['-c', 'import sys; print(sys.executable)'])
+            .timeout(const Duration(seconds: 4));
+        if (res.exitCode == 0) {
+          final realPath = res.stdout.toString().trim();
+          if (realPath.isNotEmpty &&
+              !realPath.toLowerCase().contains('windowsapps') &&
+              File(realPath).existsSync()) {
+            return realPath;
+          }
+        }
+      } catch (_) {}
+    }
+    return null;
   }
 
-  static String _escapeXml(String input) {
-    return input
-        .replaceAll('&', '&amp;')
-        .replaceAll('<', '&lt;')
-        .replaceAll('>', '&gt;')
-        .replaceAll('"', '&quot;')
-        .replaceAll("'", '&apos;');
+  // =========================================================================
+  // URDU / HINDI / ENGLISH VOICEOVER (Edge-TTS v2 + Zero-Python TTS Fallback)
+  // =========================================================================
+  static List<String> _splitTextIntoTtsChunks(String text, {int maxLen = 170}) {
+    final clean = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (clean.length <= maxLen) return [clean];
+
+    final sentences = clean.split(RegExp(r'(?<=[۔\.!\?؟،,])\s+'));
+    final chunks = <String>[];
+    final buf = StringBuffer();
+
+    for (final s in sentences) {
+      if (s.isEmpty) continue;
+      if (buf.length + s.length + 1 <= maxLen) {
+        if (buf.isNotEmpty) buf.write(' ');
+        buf.write(s);
+      } else {
+        if (buf.isNotEmpty) {
+          chunks.add(buf.toString().trim());
+          buf.clear();
+        }
+        if (s.length <= maxLen) {
+          buf.write(s);
+        } else {
+          final words = s.split(' ');
+          for (final w in words) {
+            if (buf.length + w.length + 1 <= maxLen) {
+              if (buf.isNotEmpty) buf.write(' ');
+              buf.write(w);
+            } else {
+              if (buf.isNotEmpty) chunks.add(buf.toString().trim());
+              buf
+                ..clear()
+                ..write(w);
+            }
+          }
+        }
+      }
+    }
+    if (buf.isNotEmpty) chunks.add(buf.toString().trim());
+    return chunks.where((c) => c.isNotEmpty).toList();
   }
 
-  /// Pure Dart Urdu / Hindi / English Neural Voiceover (No Python Needed!)
   static Future<String> generateEdgeVoiceover({
     required String text,
     required String voiceId,
@@ -513,201 +560,141 @@ class AiToolsService {
     final safeVoice = voiceId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
     final outPath = p.join(outFolder, 'voice_${safeVoice}_$stamp.mp3');
 
-    final rateStr = ratePercent >= 0
-        ? '+${ratePercent.round()}%'
-        : '${ratePercent.round()}%';
+    // 1. Try modern Python edge-tts (>= 7.3.0 with Sec-MS-GEC v2) if installed
+    final pyExe = await _findRealPythonExe();
+    if (pyExe != null) {
+      final rateStr = ratePercent >= 0
+          ? '+${ratePercent.round()}%'
+          : '${ratePercent.round()}%';
+      try {
+        onProgress?.call('Trying Edge-TTS Neural ($voiceId)...', 0.25);
+        final proc = await Process.start(pyExe, [
+          '-m',
+          'edge_tts',
+          '--voice',
+          voiceId,
+          '--rate=$rateStr',
+          '--text',
+          cleanText,
+          '--write-media',
+          outPath,
+        ]);
+        _activeProcess = proc;
+        await proc.stderr.drain();
+        final code = await proc.exitCode;
+        _activeProcess = null;
+        if (_cancelRequested) throw Exception('Cancelled by user.');
+        if (code == 0 &&
+            File(outPath).existsSync() &&
+            File(outPath).lengthSync() > 500) {
+          onProgress?.call('Edge-TTS Voiceover saved!', 1.0);
+          return outPath;
+        }
+      } catch (e) {
+        if (_cancelRequested) rethrow;
+      }
+    }
 
-    final connId = _randomHex32();
-    final reqId = _randomHex32();
-    final secMsGec = _generateSecMsGec();
-    final url =
-        'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1'
-        '?TrustedClientToken=$_trustedClientToken'
-        '&Sec-MS-GEC=$secMsGec'
-        '&Sec-MS-GEC-Version=$_secMsGecVersion'
-        '&ConnectionId=$connId';
+    // 2. Zero-Python Built-in Multi-Chunk Neural TTS (Works out-of-the-box without 403)
+    final langCode = voiceId.startsWith('ur')
+        ? 'ur'
+        : voiceId.startsWith('hi')
+            ? 'hi'
+            : voiceId.startsWith('en-GB')
+                ? 'en-uk'
+                : 'en';
 
-    onProgress?.call('Connecting to Edge Neural Voice ($voiceId)...', 0.20);
-
-    final socket = await WebSocket.connect(
-      url,
-      headers: {
-        'Pragma': 'no-cache',
-        'Cache-Control': 'no-cache',
-        'Origin': 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold',
-        'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0',
-      },
-    );
-    _activeSocket = socket;
-
-    final audioBytes = BytesBuilder(copy: false);
-    final completer = Completer<void>();
+    final chunks = _splitTextIntoTtsChunks(cleanText, maxLen: 165);
+    final tempDir = await Directory.systemTemp.createTemp('ff_tts_');
+    final partFiles = <String>[];
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
 
     try {
-      final nowIso = DateTime.now().toUtc().toIso8601String();
-      const configPayload =
-          '{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}';
+      for (int i = 0; i < chunks.length; i++) {
+        if (_cancelRequested) throw Exception('Cancelled by user.');
+        final pct = (0.15 + ((i + 1) / chunks.length) * 0.65).clamp(0.15, 0.80);
+        onProgress?.call(
+            'Generating Voice (${i + 1}/${chunks.length})...', pct);
 
-      socket.add(
-        'X-Timestamp:$nowIso\r\n'
-        'Content-Type:application/json; charset=utf-8\r\n'
-        'Path:speech.config\r\n\r\n'
-        '$configPayload',
-      );
+        final uri = Uri.https('translate.google.com', '/translate_tts', {
+          'ie': 'UTF-8',
+          'client': 'tw-ob',
+          'tl': langCode,
+          'q': chunks[i],
+        });
 
-      final ssml =
-          "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>"
-          "<voice name='$voiceId'>"
-          "<prosody pitch='+0Hz' rate='$rateStr' volume='+0%'>"
-          '${_escapeXml(cleanText)}'
-          '</prosody></voice></speak>';
+        final req = await client.getUrl(uri);
+        req.headers.set(
+          'User-Agent',
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        );
+        final res = await req.close().timeout(const Duration(seconds: 20));
+        if (res.statusCode != 200) {
+          throw Exception('TTS HTTP ${res.statusCode} — check internet connection.');
+        }
 
-      socket.add(
-        'X-RequestId:$reqId\r\n'
-        'Content-Type:application/ssml+xml\r\n'
-        'X-Timestamp:$nowIso\r\n'
-        'Path:ssml\r\n\r\n'
-        '$ssml',
-      );
-
-      onProgress?.call('Synthesizing voice ($voiceId)...', 0.45);
-      int chunkCount = 0;
-
-      socket.listen(
-        (data) {
-          if (_cancelRequested) {
-            if (!completer.isCompleted) {
-              completer.completeError(Exception('Cancelled by user.'));
-            }
-            return;
-          }
-          if (data is String) {
-            if (data.contains('Path:turn.end')) {
-              if (!completer.isCompleted) completer.complete();
-            }
-          } else if (data is List<int> && data.length > 2) {
-            final headerLen = (data[0] << 8) | data[1];
-            final audioStart = 2 + headerLen;
-            if (audioStart < data.length) {
-              final headerStr =
-                  utf8.decode(data.sublist(2, audioStart), allowMalformed: true);
-              if (headerStr.contains('Path:audio')) {
-                audioBytes.add(data.sublist(audioStart));
-                chunkCount++;
-                final prog = (0.45 + (chunkCount * 0.02)).clamp(0.45, 0.94);
-                onProgress?.call('Receiving audio ($voiceId)...', prog);
-              }
-            }
-          }
-        },
-        onError: (err) {
-          if (!completer.isCompleted) completer.completeError(err);
-        },
-        onDone: () {
-          if (!completer.isCompleted) completer.complete();
-        },
-      );
-
-      await completer.future.timeout(const Duration(seconds: 60));
-
-      if (_cancelRequested) throw Exception('Cancelled by user.');
-      final bytes = audioBytes.takeBytes();
-      if (bytes.isEmpty) {
-        throw Exception('No audio received from Edge-TTS. Check internet.');
+        final partPath = p.join(tempDir.path, 'part_$i.mp3');
+        final sink = File(partPath).openWrite();
+        await res.pipe(sink);
+        if (File(partPath).existsSync() && File(partPath).lengthSync() > 100) {
+          partFiles.add(partPath);
+        }
       }
 
-      await File(outPath).writeAsBytes(bytes, flush: true);
+      if (partFiles.isEmpty) {
+        throw Exception('No audio generated. Please check internet connection.');
+      }
+
+      onProgress?.call('Finalizing voiceover audio...', 0.88);
+      final tempo = (1.0 + (ratePercent / 100.0)).clamp(0.7, 1.4);
+
+      if (partFiles.length == 1 && (tempo - 1.0).abs() < 0.02) {
+        await File(partFiles.first).copy(outPath);
+      } else {
+        final listFile = File(p.join(tempDir.path, 'concat.txt'));
+        await listFile.writeAsString(
+          partFiles
+              .map((f) => "file '${f.replaceAll('\\', '/').replaceAll("'", "'\\''")}'")
+              .join('\n'),
+        );
+
+        final ffArgs = <String>[
+          '-y',
+          '-f',
+          'concat',
+          '-safe',
+          '0',
+          '-i',
+          listFile.path,
+          if ((tempo - 1.0).abs() >= 0.02) ...[
+            '-af',
+            'atempo=${tempo.toStringAsFixed(2)}',
+          ],
+          '-c:a',
+          'libmp3lame',
+          '-q:a',
+          '2',
+          outPath,
+        ];
+        final ffRes = await Process.run(FFmpegService.ffmpegPath, ffArgs);
+        if (ffRes.exitCode != 0 || !File(outPath).existsSync()) {
+          await File(partFiles.first).copy(outPath);
+        }
+      }
+
       onProgress?.call('Voiceover saved!', 1.0);
       return outPath;
     } finally {
+      client.close(force: true);
       try {
-        await socket.close();
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
       } catch (_) {}
-      _activeSocket = null;
     }
   }
 
-  /// Minimal Pure Dart SHA-256 (Zero external package needed for Sec-MS-GEC)
-  static String _sha256HexUpper(List<int> input) {
-    const k = <int>[
-      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
-      0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
-      0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-      0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
-      0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-      0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-      0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-      0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-      0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-
-    int h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
-    int h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
-
-    final bitLen = input.length * 8;
-    final padded = List<int>.from(input)..add(0x80);
-    while ((padded.length % 64) != 56) {
-      padded.add(0);
-    }
-    for (int i = 56; i >= 0; i -= 8) {
-      padded.add((bitLen >> i) & 0xff);
-    }
-
-    int rotr(int x, int n) =>
-        ((x >> n) | ((x << (32 - n)) & 0xffffffff)) & 0xffffffff;
-
-    final w = List<int>.filled(64, 0);
-    for (int offset = 0; offset < padded.length; offset += 64) {
-      for (int i = 0; i < 16; i++) {
-        w[i] = ((padded[offset + i * 4] << 24) |
-                (padded[offset + i * 4 + 1] << 16) |
-                (padded[offset + i * 4 + 2] << 8) |
-                padded[offset + i * 4 + 3]) &
-            0xffffffff;
-      }
-      for (int i = 16; i < 64; i++) {
-        final s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        final s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xffffffff;
-      }
-
-      int a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
-      for (int i = 0; i < 64; i++) {
-        final s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-        final ch = (e & f) ^ ((~e & 0xffffffff) & g);
-        final temp1 = (h + s1 + ch + k[i] + w[i]) & 0xffffffff;
-        final s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-        final maj = (a & b) ^ (a & c) ^ (b & c);
-        final temp2 = (s0 + maj) & 0xffffffff;
-
-        h = g;
-        g = f;
-        f = e;
-        e = (d + temp1) & 0xffffffff;
-        d = c;
-        c = b;
-        b = a;
-        a = (temp1 + temp2) & 0xffffffff;
-      }
-
-      h0 = (h0 + a) & 0xffffffff;
-      h1 = (h1 + b) & 0xffffffff;
-      h2 = (h2 + c) & 0xffffffff;
-      h3 = (h3 + d) & 0xffffffff;
-      h4 = (h4 + e) & 0xffffffff;
-      h5 = (h5 + f) & 0xffffffff;
-      h6 = (h6 + g) & 0xffffffff;
-      h7 = (h7 + h) & 0xffffffff;
-    }
-
-    String hex8(int v) => v.toRadixString(16).padLeft(8, '0').toUpperCase();
-    return '${hex8(h0)}${hex8(h1)}${hex8(h2)}${hex8(h3)}${hex8(h4)}${hex8(h5)}${hex8(h6)}${hex8(h7)}';
-  }
-
-  /// Kokoro-TTS Offline English Neural Voiceover (Requires Python 3 + kokoro-onnx)
+  // =========================================================================
+  // KOKORO-TTS OFFLINE ENGLISH NEURAL VOICEOVER (Auto-Detects Real Python)
+  // =========================================================================
   static Future<String> generateKokoroVoiceover({
     required String text,
     required String voiceId,
@@ -717,14 +704,27 @@ class AiToolsService {
   }) async {
     _cancelRequested = false;
     final cleanText = text.trim();
-    if (cleanText.isEmpty) throw Exception('Please enter English text for Kokoro.');
+    if (cleanText.isEmpty) {
+      throw Exception('Please enter English text for Kokoro.');
+    }
+
+    if (RegExp(r'[\u0600-\u06FF]').hasMatch(cleanText)) {
+      throw Exception(
+          'Kokoro only supports English text. For Urdu, select "Urdu / Edge-TTS" tab.');
+    }
+
+    final pyExe = await _findRealPythonExe();
+    if (pyExe == null) {
+      throw Exception(
+          'Python 3 not found on PC. Install Python 3.11/3.12 (check "Add to PATH"), or use "Urdu / Edge-TTS" English voices without Python.');
+    }
 
     final kokoroDir = p.join(modelsDir, 'kokoro');
     Directory(kokoroDir).createSync(recursive: true);
     final onnxPath = p.join(kokoroDir, 'kokoro-v1.0.onnx');
     final voicesPath = p.join(kokoroDir, 'voices-v1.0.bin');
 
-    if (!File(onnxPath).existsSync()) {
+    if (!File(onnxPath).existsSync() || File(onnxPath).lengthSync() < 100000000) {
       await _downloadFile(
         'https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx',
         onnxPath,
@@ -732,7 +732,7 @@ class AiToolsService {
         onProgress,
       );
     }
-    if (!File(voicesPath).existsSync()) {
+    if (!File(voicesPath).existsSync() || File(voicesPath).lengthSync() < 1000000) {
       await _downloadFile(
         'https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin',
         voicesPath,
@@ -768,7 +768,7 @@ sf.write(sys.argv[6], samples, sr)
 
     try {
       onProgress?.call('Synthesizing Kokoro ($voiceId)...', 0.45);
-      var proc = await Process.start('python', [
+      var proc = await Process.start(pyExe, [
         scriptFile.path,
         textFile.path,
         onnxPath,
@@ -788,13 +788,14 @@ sf.write(sys.argv[6], samples, sr)
       if (code != 0 && errBuf.toString().contains('No module named')) {
         onProgress?.call('Installing kokoro-onnx & soundfile once...', 0.55);
         final pip = await Process.run(
-            'python', ['-m', 'pip', 'install', 'kokoro-onnx', 'soundfile']);
+            pyExe, ['-m', 'pip', 'install', 'kokoro-onnx', 'soundfile']);
         if (pip.exitCode != 0) {
           throw Exception(
-              'Kokoro needs Python 3. Install Python & run: pip install kokoro-onnx soundfile');
+              'pip install failed: ${pip.stderr.toString().trim()}');
         }
+        errBuf.clear();
         onProgress?.call('Synthesizing Kokoro ($voiceId)...', 0.78);
-        proc = await Process.start('python', [
+        proc = await Process.start(pyExe, [
           scriptFile.path,
           textFile.path,
           onnxPath,
@@ -804,6 +805,9 @@ sf.write(sys.argv[6], samples, sr)
           outPath,
         ]);
         _activeProcess = proc;
+        proc.stderr
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .listen(errBuf.write);
         code = await proc.exitCode;
         _activeProcess = null;
       }
@@ -1257,7 +1261,6 @@ sf.write(sys.argv[6], samples, sr)
               cleaned.isNotEmpty ? cleaned : _urduToRoman(batch[j].text);
         }
       } else {
-        // Offline Fallback if internet is unavailable
         for (final cap in batch) {
           cap.text = _urduToRoman(cap.text);
         }
@@ -1267,7 +1270,6 @@ sf.write(sys.argv[6], samples, sr)
     await saveCaptionsToSrt(srtPath, captions);
   }
 
-  /// Online High-Accuracy Urdu -> Roman Urdu Transliteration (No API Key Needed)
   static Future<List<String>?> _fetchOnlineRomanUrduBatch(
       List<String> lines) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
@@ -1314,7 +1316,6 @@ sf.write(sys.argv[6], samples, sr)
     }
   }
 
-  /// Improved Offline Fallback Transliterator (Punctuation + Aspirated + Dictionary)
   static String _urduToRoman(String input) {
     const wordMap = {
       'السلام': 'Assalam', 'علیکم': 'Alaikum', 'اور': 'aur', 'ہے': 'hai',
