@@ -11,7 +11,6 @@ class AiToolsService {
   static WebSocket? _activeSocket;
   static bool _cancelRequested = false;
 
-  /// Free Gemini API Key & Proofread Toggle (Auto-saved in local JSON)
   static String geminiApiKey = Platform.environment['GEMINI_API_KEY'] ?? '';
   static bool enableGeminiProofread = false;
 
@@ -36,7 +35,6 @@ class AiToolsService {
     return p.join(dir, 'ai_settings.json');
   }
 
-  /// App start hone par saved Gemini Key aur toggle load karein
   static void loadGeminiSettings() {
     try {
       final file = File(_settingsFilePath);
@@ -54,7 +52,6 @@ class AiToolsService {
     } catch (_) {}
   }
 
-  /// Key ya toggle change hone par foran local file mein save karein
   static void saveGeminiSettings() {
     try {
       final file = File(_settingsFilePath);
@@ -125,15 +122,25 @@ class AiToolsService {
     'en-GB-SoniaNeural': 'English (UK) — Sonia (Female)',
   };
 
-  /// Kokoro-TTS Offline English Neural Voices (Requires local Python + kokoro-onnx)
+  /// Kokoro-TTS v1.0 Offline Neural Voices (English US/UK + Hindi Male/Female)
   static const Map<String, String> kokoroVoices = {
     'af_heart': 'Kokoro US — Heart (Female • Natural)',
     'af_bella': 'Kokoro US — Bella (Female • Warm)',
     'af_sarah': 'Kokoro US — Sarah (Female • Clear)',
+    'af_nicole': 'Kokoro US — Nicole (Female • Soft)',
+    'af_sky': 'Kokoro US — Sky (Female • Bright)',
     'am_adam': 'Kokoro US — Adam (Male • Deep)',
     'am_michael': 'Kokoro US — Michael (Male • Narrator)',
+    'am_fenrir': 'Kokoro US — Fenrir (Male • Strong)',
+    'am_liam': 'Kokoro US — Liam (Male • Calm)',
     'bf_emma': 'Kokoro UK — Emma (Female • British)',
+    'bf_isabella': 'Kokoro UK — Isabella (Female • British)',
     'bm_george': 'Kokoro UK — George (Male • British)',
+    'bm_lewis': 'Kokoro UK — Lewis (Male • British)',
+    'hf_alpha': 'Kokoro Hindi — Swara (Female • हिन्दी)',
+    'hf_beta': 'Kokoro Hindi — Kavya (Female • हिन्दी)',
+    'hm_omega': 'Kokoro Hindi — Ravi (Male • हिन्दी)',
+    'hm_psi': 'Kokoro Hindi — Vikram (Male • हिन्दी)',
   };
 
   static String get _exeDir => p.dirname(Platform.resolvedExecutable);
@@ -255,7 +262,6 @@ class AiToolsService {
     return 30.0;
   }
 
-  /// Hybrid Auto-Caption Generator: Fast Whisper Timestamps + Gemini 2.5 Flash Audio Listening
   static Future<String> generateAutoCaptions(
     String videoPath, {
     String language = 'auto',
@@ -329,7 +335,6 @@ class AiToolsService {
       final isRomanUrdu = language == 'ur-roman';
       final whisperLangArg = isRomanUrdu ? 'ur' : language;
 
-      // Fast greedy decoding (-bs 1 -bo 1) + -mc 0 to prevent 30s window drift
       final wArgs = <String>[
         '-m',
         _modelFilePath(modelSize),
@@ -396,10 +401,6 @@ class AiToolsService {
 
       if (_cancelRequested) throw Exception('Cancelled by user.');
       if (wCode != 0) {
-        if (wCode == -1073741515) {
-          throw Exception(
-              'Missing Windows Visual C++ Runtime (vcruntime140.dll). Install Microsoft VC++ Redistributable x64.');
-        }
         final details = logBuf.toString().trim();
         throw Exception(
             'whisper.cpp failed (code $wCode): ${details.isEmpty ? "Check whisper-cli.exe DLLs" : details}');
@@ -411,7 +412,6 @@ class AiToolsService {
 
       await File(tempSrtPath).copy(finalSrtPath);
 
-      // Snap captions to actual vocal energy boundaries
       onProgress?.call('Aligning captions to speaker voice...', 0.88);
       await _snapCaptionsToSpeech(tempWavPath, finalSrtPath);
 
@@ -429,7 +429,6 @@ class AiToolsService {
         if (!audioStatus.startsWith('Gemini Error')) {
           geminiNote = ' ($audioStatus)';
         } else {
-          // Fallback to text-level Gemini proofreading if audio upload fails
           final textStatus = await _proofreadSrtWithGemini(
             finalSrtPath,
             toRomanUrdu: isRomanUrdu,
@@ -463,7 +462,6 @@ class AiToolsService {
   }
 
   /// Sends compressed audio (~32kbps MP3) + Whisper timestamps to Gemini 2.5 Flash
-  /// so Gemini actually HEARS the speaker's voice and fixes misheard words!
   static Future<String> _transcribeAudioWithGemini(
     String wavPath,
     String srtPath, {
@@ -479,7 +477,6 @@ class AiToolsService {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
 
     try {
-      // Compress 16kHz WAV to tiny 32kbps mono MP3 (~240 KB per minute)
       final compRes = await Process.run(FFmpegService.ffmpegPath, [
         '-y',
         '-i',
@@ -497,7 +494,6 @@ class AiToolsService {
       }
 
       final audioBytes = await File(tempMp3).readAsBytes();
-      // Keep inline payload under ~14 MB (covers up to ~55 mins of 32kbps audio)
       if (audioBytes.length > 14 * 1024 * 1024) {
         return 'Gemini Error: Audio too long for inline upload';
       }
@@ -520,7 +516,7 @@ class AiToolsService {
               '3. Return ONLY lines in the exact format: number|||roman urdu text\n'
               'No markdown, no timestamps, no extra commentary.\n\n$slotList'
           : 'Listen carefully to the attached audio track (language: $langName). Below are ${captions.length} numbered subtitle time slots with rough speech-to-text drafts that may contain misheard words.\n'
-              'Transcribe what the speaker ACTUALLY says in each time slot in its original spoken language and script (e.g. Urdu script for Urdu, Hindi Devanagari for Hindi, English for English).\n'
+              'Transcribe what the speaker ACTUALLY says in each time slot in its original spoken language and script.\n'
               'Rules:\n'
               '1. Trust the AUDIO over the rough draft whenever the draft misheard a word.\n'
               '2. Do NOT translate into another language.\n'
@@ -605,7 +601,6 @@ class AiToolsService {
     }
   }
 
-  /// Detects real speech intervals via FFmpeg silencedetect and snaps early captions
   static Future<void> _snapCaptionsToSpeech(
     String wavPath,
     String srtPath,
@@ -719,10 +714,13 @@ class AiToolsService {
   }
 
   // =========================================================================
-  // REAL PYTHON DETECTOR (Skips empty Windows Store python.exe stub)
+  // BUNDLED & SYSTEM PYTHON DETECTOR
   // =========================================================================
   static Future<String?> _findRealPythonExe() async {
-    final candidates = <String>[];
+    final candidates = <String>[
+      // 1. Bundled Portable Python inside app folder (Works on every PC!)
+      p.join(_exeDir, 'python_env', 'python.exe'),
+    ];
     final localApp = Platform.environment['LOCALAPPDATA'] ?? '';
     final userProf = Platform.environment['USERPROFILE'] ?? '';
 
@@ -761,7 +759,7 @@ class AiToolsService {
   }
 
   // =========================================================================
-  // URDU / HINDI / ENGLISH VOICEOVER (Edge-TTS v2 + Zero-Python TTS Fallback)
+  // URDU / HINDI / ENGLISH VOICEOVER (Bundled Edge-TTS Male/Female + Fallback)
   // =========================================================================
   static List<String> _splitTextIntoTtsChunks(String text, {int maxLen = 170}) {
     final clean = text.replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -828,35 +826,67 @@ class AiToolsService {
       final rateStr = ratePercent >= 0
           ? '+${ratePercent.round()}%'
           : '${ratePercent.round()}%';
+      final tempDir = await Directory.systemTemp.createTemp('ff_edge_');
+      final txtFile = File(p.join(tempDir.path, 'voice_input.txt'));
+      await txtFile.writeAsString(cleanText, encoding: utf8);
+
       try {
-        onProgress?.call('Trying Edge-TTS Neural ($voiceId)...', 0.25);
-        final proc = await Process.start(pyExe, [
+        onProgress?.call('Generating Edge-TTS ($voiceId)...', 0.30);
+        var proc = await Process.start(pyExe, [
           '-m',
           'edge_tts',
           '--voice',
           voiceId,
           '--rate=$rateStr',
-          '--text',
-          cleanText,
+          '--file',
+          txtFile.path,
           '--write-media',
           outPath,
         ]);
         _activeProcess = proc;
-        await proc.stderr.drain();
-        final code = await proc.exitCode;
+        final errBuf = StringBuffer();
+        proc.stderr
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .listen(errBuf.write);
+        var code = await proc.exitCode;
         _activeProcess = null;
+
+        if (code != 0 && errBuf.toString().contains('No module named')) {
+          onProgress?.call('Installing edge-tts once...', 0.45);
+          await Process.run(pyExe, ['-m', 'pip', 'install', '-U', 'edge-tts']);
+          proc = await Process.start(pyExe, [
+            '-m',
+            'edge_tts',
+            '--voice',
+            voiceId,
+            '--rate=$rateStr',
+            '--file',
+            txtFile.path,
+            '--write-media',
+            outPath,
+          ]);
+          _activeProcess = proc;
+          code = await proc.exitCode;
+          _activeProcess = null;
+        }
+
         if (_cancelRequested) throw Exception('Cancelled by user.');
         if (code == 0 &&
             File(outPath).existsSync() &&
             File(outPath).lengthSync() > 500) {
-          onProgress?.call('Edge-TTS Voiceover saved!', 1.0);
+          onProgress?.call('Edge-TTS Voiceover ($voiceId) saved!', 1.0);
           return outPath;
         }
       } catch (e) {
         if (_cancelRequested) rethrow;
+      } finally {
+        try {
+          if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+        } catch (_) {}
       }
     }
 
+    // Fallback TTS if Edge-TTS is unreachable
     final langCode = voiceId.startsWith('ur')
         ? 'ur'
         : voiceId.startsWith('hi')
@@ -955,7 +985,7 @@ class AiToolsService {
   }
 
   // =========================================================================
-  // KOKORO-TTS OFFLINE ENGLISH NEURAL VOICEOVER (Auto-Detects Real Python)
+  // KOKORO-TTS OFFLINE NEURAL VOICEOVER (English + Hindi • Bundled Python)
   // =========================================================================
   static Future<String> generateKokoroVoiceover({
     required String text,
@@ -967,18 +997,19 @@ class AiToolsService {
     _cancelRequested = false;
     final cleanText = text.trim();
     if (cleanText.isEmpty) {
-      throw Exception('Please enter English text for Kokoro.');
+      throw Exception('Please enter script text for Kokoro.');
     }
 
-    if (RegExp(r'[\u0600-\u06FF]').hasMatch(cleanText)) {
+    final isHindiVoice = voiceId.startsWith('h');
+    if (!isHindiVoice && RegExp(r'[\u0600-\u06FF]').hasMatch(cleanText)) {
       throw Exception(
-          'Kokoro only supports English text. For Urdu, select "Urdu / Edge-TTS" tab.');
+          'For Urdu script, select "Urdu / Edge-TTS" tab. For Hindi, select a Kokoro Hindi voice.');
     }
 
     final pyExe = await _findRealPythonExe();
     if (pyExe == null) {
       throw Exception(
-          'Python 3 not found on PC. Install Python 3.11/3.12 (check "Add to PATH"), or use "Urdu / Edge-TTS" English voices without Python.');
+          'Bundled Python not found. Reinstall latest build or install Python 3.11+.');
     }
 
     final kokoroDir = p.join(modelsDir, 'kokoro');
@@ -1023,8 +1054,9 @@ from kokoro_onnx import Kokoro
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     txt = f.read().strip()
 kokoro = Kokoro(sys.argv[2], sys.argv[3])
-lang = "en-gb" if sys.argv[4].startswith("b") else "en-us"
-samples, sr = kokoro.create(txt, voice=sys.argv[4], speed=float(sys.argv[5]), lang=lang)
+v = sys.argv[4]
+lang = "hi" if v.startswith("h") else ("en-gb" if v.startswith("b") else "en-us")
+samples, sr = kokoro.create(txt, voice=v, speed=float(sys.argv[5]), lang=lang)
 sf.write(sys.argv[6], samples, sr)
 ''';
     final scriptFile = File(p.join(tempDir.path, 'run_kokoro.py'));
@@ -1128,7 +1160,6 @@ sf.write(sys.argv[6], samples, sr)
     }
   }
 
-  /// AI Voice Noise Removal (RNNoise bd.rnnn with built-in fallback)
   static Future<String> removeVoiceNoise(
     String inputPath, {
     void Function(String msg, double progress)? onProgress,
@@ -1166,7 +1197,6 @@ sf.write(sys.argv[6], samples, sr)
     return outPath;
   }
 
-  /// Download Video via yt-dlp with Resolution Selection & Live Progress
   static Future<String> downloadVideoUrl(
     String url, {
     int? maxHeight,
@@ -1249,7 +1279,6 @@ sf.write(sys.argv[6], samples, sr)
     return savedPath!;
   }
 
-  /// Load SRT file into CaptionItem list
   static Future<List<CaptionItem>> loadCaptionsFromSrt(String srtPath) async {
     final file = File(srtPath);
     if (!file.existsSync()) return [];
@@ -1302,7 +1331,6 @@ sf.write(sys.argv[6], samples, sr)
     return '$h:$m:$s,$ms';
   }
 
-  /// Save CaptionItem list back to SRT
   static Future<void> saveCaptionsToSrt(
       String srtPath, List<CaptionItem> captions) async {
     final buf = StringBuffer();
@@ -1316,7 +1344,6 @@ sf.write(sys.argv[6], samples, sr)
     await File(srtPath).writeAsString(buf.toString(), encoding: utf8);
   }
 
-  /// Splits subtitle lines into punchy maxWords chunks proportionally
   static Future<void> _rechunkSrtByWords(String srtPath, int maxWords) async {
     final file = File(srtPath);
     if (!file.existsSync() || maxWords <= 0) return;
@@ -1364,9 +1391,6 @@ sf.write(sys.argv[6], samples, sr)
     await saveCaptionsToSrt(srtPath, chunked);
   }
 
-  // =========================================================================
-  // TEXT-ONLY FALLBACK GEMINI PROOFREADER (Used if audio upload fails)
-  // =========================================================================
   static Future<String> _proofreadSrtWithGemini(
     String srtPath, {
     bool toRomanUrdu = false,
@@ -1431,19 +1455,13 @@ sf.write(sys.argv[6], samples, sr)
 
       final prompt = toRomanUrdu
           ? 'You are an expert Urdu and Roman Urdu subtitle proofreader. '
-              'The input lines are Urdu speech-to-text transcripts that may contain '
-              'recognition or spelling mistakes. Fix any speech-to-text errors based '
-              'on context and convert EVERY line into natural, accurate Roman Urdu '
-              '(English alphabet, e.g. "Assalam o Alaikum dosto, aaj ki video mein"). '
+              'Fix any speech-to-text errors based on context and convert EVERY line '
+              'into natural, accurate Roman Urdu. Keep the exact same number of lines (${lines.length}), '
+              'and return ONLY the corrected lines in the exact format "number|||roman urdu text".\n\n$numberedInput'
+          : 'You are an expert multilingual subtitle proofreader. Fix ONLY spelling, '
+              'punctuation, spacing, and obvious speech-to-text errors in that exact same language. '
               'Keep the exact same number of lines (${lines.length}), and return ONLY '
-              'the corrected lines in the exact format "number|||roman urdu text" '
-              'with no extra explanation or markdown.\n\n$numberedInput'
-          : 'You are an expert multilingual subtitle proofreader. Detect the language '
-              'of the input lines and fix ONLY spelling, punctuation, spacing, and '
-              'obvious speech-to-text errors in that exact same language. '
-              'Do NOT translate. Keep the exact same number of lines (${lines.length}), '
-              'and return ONLY the corrected lines in the exact format "number|||corrected text" '
-              'with no extra explanation or markdown.\n\n$numberedInput';
+              'the corrected lines in the exact format "number|||corrected text".\n\n$numberedInput';
 
       final req = await client.postUrl(uri);
       req.headers.contentType = ContentType.json;
@@ -1463,15 +1481,7 @@ sf.write(sys.argv[6], samples, sr)
       final res = await req.close().timeout(const Duration(seconds: 25));
       final body = await res.transform(utf8.decoder).join();
       if (res.statusCode != 200) {
-        String detail = 'HTTP ${res.statusCode}';
-        try {
-          final errJson = jsonDecode(body);
-          final msg = errJson['error']?['message'];
-          if (msg is String && msg.isNotEmpty) {
-            detail = 'HTTP ${res.statusCode}: ${msg.split('\n').first}';
-          }
-        } catch (_) {}
-        return (lines: null, error: detail);
+        return (lines: null, error: 'HTTP ${res.statusCode}');
       }
 
       final decoded = jsonDecode(body);
@@ -1501,9 +1511,6 @@ sf.write(sys.argv[6], samples, sr)
     }
   }
 
-  // =========================================================================
-  // HYBRID ROMAN URDU ENGINE (ONLINE GOOGLE + OFFLINE FALLBACK)
-  // =========================================================================
   static Future<void> _convertSrtToRomanUrdu(String srtPath) async {
     final captions = await loadCaptionsFromSrt(srtPath);
     if (captions.isEmpty) return;
