@@ -6070,4 +6070,3 @@ class _StudioMaskClipper extends CustomClipper<Path> {
         oldClipper.invert != invert;
   }
 }
-  }
