@@ -136,9 +136,13 @@ class _HomeScreenState extends State<HomeScreen>
   double _textStrokeWidth = 2.0;
 
   String _whisperLang = 'auto';
-  String _whisperModel = 'base';
+  String _whisperModel = 'small';
   int _maxWordsPerCaption = 4;
   String _karaokeHighlightColor = '#06B6D4';
+
+  bool _geminiProofread = false;
+  final TextEditingController _geminiKeyController =
+      TextEditingController(text: AiToolsService.geminiApiKey);
 
   String _selectedColorPreset = 'Default (Reset)';
   double _brightness = 0.0;
@@ -314,6 +318,10 @@ class _HomeScreenState extends State<HomeScreen>
   @override
   void initState() {
     super.initState();
+    AiToolsService.loadGeminiSettings();
+    _geminiProofread = AiToolsService.enableGeminiProofread;
+    _geminiKeyController.text = AiToolsService.geminiApiKey;
+
     _posSub = _player.stream.position.listen((pos) {
       if (mounted) setState(() => _currentPos = pos);
     });
@@ -341,6 +349,7 @@ class _HomeScreenState extends State<HomeScreen>
     _splitController.dispose();
     _frameTimeController.dispose();
     _textController.dispose();
+    _geminiKeyController.dispose();
     _wmTextController.dispose();
     super.dispose();
   }
@@ -1279,6 +1288,7 @@ class _HomeScreenState extends State<HomeScreen>
     String two(int n) => n.toString().padLeft(2, '0');
     return '${two(d.inHours)}:${two(d.inMinutes.remainder(60))}:${two(d.inSeconds.remainder(60))}';
   }
+
   /// Interpolates Keyframes smoothly between two points at current playhead time
   KeyframePoint? _evalKeyframes(AdvancedEffectsData fx, double t) {
     if (fx.keyframes.isEmpty) return null;
@@ -1332,7 +1342,7 @@ class _HomeScreenState extends State<HomeScreen>
       );
     }
 
-  // 2. Live Mask (Rectangle / Circle / Split H / Split V + Invert)
+    // 2. Live Mask (Rectangle / Circle / Split H / Split V + Invert)
     if (fx != null && fx.maskType != 'none') {
       result = ClipPath(
         clipper: _StudioMaskClipper(
@@ -1366,6 +1376,7 @@ class _HomeScreenState extends State<HomeScreen>
 
     return result;
   }
+
   List<double> _buildColorMatrix() {
     final s = _saturation, c = _contrast, b = _brightness * 255.0;
     final sr = (1.0 - s) * 0.2126,
@@ -1775,7 +1786,6 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  Future<void> _exportTimeline() async {
   /// Export se pehle Resolution (4K / 2K / 1080p / 720p / 480p) poochne ka dialog
   Future<int?> _showExportResolutionDialog() async {
     int? chosenHeight = 1080; // Default: 1080p Full HD
@@ -2949,7 +2959,6 @@ class _HomeScreenState extends State<HomeScreen>
       ),
     );
   }
-
   ThemeData _buildCompactInspectorTheme(BuildContext context) {
     final base = Theme.of(context);
     final borderSide = BorderSide(color: Colors.white.withAlpha(24), width: 1);
@@ -3036,7 +3045,7 @@ class _HomeScreenState extends State<HomeScreen>
         if (_isFullScreen) setState(() => _isFullScreen = false);
       },
       child: Scaffold(
-appBar: _isFullScreen
+        appBar: _isFullScreen
             ? null
             : PreferredSize(
                 preferredSize: const Size.fromHeight(34),
@@ -3211,7 +3220,7 @@ appBar: _isFullScreen
                       ),
                       const SizedBox(width: 6),
 
-                      // 4. Compact Batch Toggle (24px height - replaces giant Switch)
+                      // 4. Compact Batch Toggle (24px height)
                       InkWell(
                         onTap: _isProcessing
                             ? null
@@ -3328,7 +3337,7 @@ appBar: _isFullScreen
                   ),
                 ),
               ),
-          body: DropTarget(
+        body: DropTarget(
           onDragEntered: (_) => setState(() => _isDragging = true),
           onDragExited: (_) => setState(() => _isDragging = false),
           onDragDone: (details) async {
@@ -3689,18 +3698,60 @@ appBar: _isFullScreen
                                                                   .clamp(1.0,
                                                                       9999.0);
 
-final activeFx = activeClip != null ? EffectsStore.of(activeClip.id) : null;
-final kf = activeFx != null ? _evalKeyframes(activeFx, _currentSec) : null;
+                                                          final activeFx =
+                                                              activeClip != null
+                                                                  ? EffectsStore
+                                                                      .of(activeClip
+                                                                          .id)
+                                                                  : null;
+                                                          final kf = activeFx !=
+                                                                  null
+                                                              ? _evalKeyframes(
+                                                                  activeFx,
+                                                                  _currentSec)
+                                                              : null;
 
-final clipScale = kf?.scale ?? activeClip?.scale ?? 1.0;
-final clipRotRad = ((kf?.rotation ?? activeClip?.rotation ?? 0.0) * math.pi / 180.0);
-final clipOpacity = (kf?.opacity ?? activeClip?.opacity ?? 1.0).clamp(0.0, 1.0);
-final dx = ((kf?.xPos ?? activeClip?.xPos ?? 0.5) - 0.5) * canvasW;
-final dy = ((kf?.yPos ?? activeClip?.yPos ?? 0.5) - 0.5) * canvasH;
-final blurSigma = kf?.blur ?? activeFx?.blurStrength ?? 0.0;
-final maskSize = kf?.maskSize ?? activeFx?.maskSize ?? 0.65;
-                                                          
-                                                         
+                                                          final clipScale =
+                                                              kf?.scale ??
+                                                                  activeClip
+                                                                      ?.scale ??
+                                                                  1.0;
+                                                          final clipRotRad = ((kf
+                                                                          ?.rotation ??
+                                                                      activeClip
+                                                                          ?.rotation ??
+                                                                      0.0) *
+                                                                  math.pi /
+                                                                  180.0);
+                                                          final clipOpacity = (kf
+                                                                      ?.opacity ??
+                                                                  activeClip
+                                                                      ?.opacity ??
+                                                                  1.0)
+                                                              .clamp(0.0, 1.0);
+                                                          final dx = ((kf?.xPos ??
+                                                                      activeClip
+                                                                          ?.xPos ??
+                                                                      0.5) -
+                                                                  0.5) *
+                                                              canvasW;
+                                                          final dy = ((kf?.yPos ??
+                                                                      activeClip
+                                                                          ?.yPos ??
+                                                                      0.5) -
+                                                                  0.5) *
+                                                              canvasH;
+                                                          final blurSigma =
+                                                              kf?.blur ??
+                                                                  activeFx
+                                                                      ?.blurStrength ??
+                                                                  0.0;
+                                                          final maskSize =
+                                                              kf?.maskSize ??
+                                                                  activeFx
+                                                                      ?.maskSize ??
+                                                                  0.65;
+
                                                           return Stack(
                                                             fit:
                                                                 StackFit.expand,
@@ -3722,19 +3773,26 @@ final maskSize = kf?.maskSize ?? activeFx?.maskSize ?? 0.65;
                                                                         .scale(
                                                                       scale:
                                                                           clipScale,
-                                                                        child: _applyLiveEffects(
-  fx: activeFx,
-  blurSigma: blurSigma,
-  maskSize: maskSize,                                                                        
-  child: ColorFiltered(
-    colorFilter: ColorFilter.matrix(_buildColorMatrix()),
-    child: Video(
-      controller: _videoController,
-      fit: BoxFit.contain,
-      controls: (state) => const SizedBox.shrink(),
-    ),
-  ),
-),
+                                                                      child: _applyLiveEffects(
+                                                                        fx: activeFx,
+                                                                        blurSigma:
+                                                                            blurSigma,
+                                                                        maskSize:
+                                                                            maskSize,
+                                                                        child: ColorFiltered(
+                                                                          colorFilter:
+                                                                              ColorFilter.matrix(_buildColorMatrix()),
+                                                                          child:
+                                                                              Video(
+                                                                            controller:
+                                                                                _videoController,
+                                                                            fit:
+                                                                                BoxFit.contain,
+                                                                            controls: (state) =>
+                                                                                const SizedBox.shrink(),
+                                                                          ),
+                                                                        ),
+                                                                      ),
                                                                     ),
                                                                   ),
                                                                 ),
@@ -4141,7 +4199,6 @@ final maskSize = kf?.maskSize ?? activeFx?.maskSize ?? 0.65;
                           ],
                         ),
                       ),
-
                       if (!_isFullScreen)
                         MouseRegion(
                           cursor: SystemMouseCursors.resizeUpDown,
@@ -4566,7 +4623,7 @@ final maskSize = kf?.maskSize ?? activeFx?.maskSize ?? 0.65;
               DropdownButtonFormField<String>(
                 value: AiToolsService.whisperModels.containsKey(_whisperModel)
                     ? _whisperModel
-                    : 'base',
+                    : 'small',
                 isDense: true,
                 isExpanded: true,
                 style: const TextStyle(fontSize: 11.5, color: Colors.white),
@@ -4579,7 +4636,7 @@ final maskSize = kf?.maskSize ?? activeFx?.maskSize ?? 0.65;
                     .toList(),
                 onChanged: _isAnyBusy
                     ? null
-                    : (v) => setState(() => _whisperModel = v ?? 'base'),
+                    : (v) => setState(() => _whisperModel = v ?? 'small'),
               ),
               if (!modelReady && !_isCaptioning) ...[
                 const SizedBox(height: 6),
@@ -4625,7 +4682,48 @@ final maskSize = kf?.maskSize ?? activeFx?.maskSize ?? 0.65;
                     ),
                   ],
                 ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 6),
+              SwitchListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                title: const Text(
+                  'Gemini AI Proofread (All Languages)',
+                  style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600),
+                ),
+                subtitle: const Text(
+                  'Fixes spelling & punctuation after Whisper',
+                  style: TextStyle(fontSize: 9.5, color: Colors.white54),
+                ),
+                value: _geminiProofread,
+                activeColor: const Color(0xFF06B6D4),
+                onChanged: _isAnyBusy
+                    ? null
+                    : (v) {
+                        setState(() {
+                          _geminiProofread = v;
+                          AiToolsService.enableGeminiProofread = v;
+                        });
+                        AiToolsService.saveGeminiSettings();
+                      },
+              ),
+              if (_geminiProofread) ...[
+                TextField(
+                  controller: _geminiKeyController,
+                  obscureText: true,
+                  style: const TextStyle(fontSize: 11),
+                  decoration: const InputDecoration(
+                    labelText: 'Gemini Free API Key (AIza...)',
+                    prefixIcon: Icon(Icons.key_rounded,
+                        size: 14, color: Color(0xFF06B6D4)),
+                  ),
+                  onChanged: (v) {
+                    AiToolsService.geminiApiKey = v.trim();
+                    AiToolsService.saveGeminiSettings();
+                  },
+                ),
+                const SizedBox(height: 4),
+              ],
+              const SizedBox(height: 4),
               DropdownButtonFormField<String>(
                 value: CaptionTrackStyle.animationTemplates
                         .containsKey(_captionStyle.animationTemplate)
@@ -5734,6 +5832,7 @@ final maskSize = kf?.maskSize ?? activeFx?.maskSize ?? 0.65;
     );
   }
 }
+
 class _StudioMaskClipper extends CustomClipper<Path> {
   final String maskType;
   final double maskSize;
