@@ -256,7 +256,7 @@ class AiToolsService {
     return 30.0;
   }
 
-  /// Fast Multi-Core (up to 16 threads) Auto-Caption Generator (Default: small)
+  /// Sync-Locked Multi-Core Auto-Caption Generator (Audio-Frame Sync + Native Word Timestamps)
   static Future<String> generateAutoCaptions(
     String videoPath, {
     String language = 'auto',
@@ -293,11 +293,14 @@ class AiToolsService {
     final tempSrtPath = '$tempOutPrefix.srt';
 
     try {
-      onProgress?.call('Step 1/2: Extracting 16kHz audio...', 0.12);
+      onProgress?.call('Step 1/2: Extracting sync-locked 16kHz audio...', 0.12);
       final wavProc = await Process.start(FFmpegService.ffmpegPath, [
         '-y',
         '-i',
         videoPath,
+        '-vn',
+        '-af',
+        'aresample=async=1:first_pts=0',
         '-ar',
         '16000',
         '-ac',
@@ -328,6 +331,8 @@ class AiToolsService {
 
       final isRomanUrdu = language == 'ur-roman';
       final whisperLangArg = isRomanUrdu ? 'ur' : language;
+      final maxCharsPerSegment = (maxWordsPerCaption * 6).clamp(12, 60);
+
       final wArgs = <String>[
         '-m',
         _modelFilePath(modelSize),
@@ -341,6 +346,11 @@ class AiToolsService {
         '1',
         '-bo',
         '1',
+        if (maxWordsPerCaption > 0) ...[
+          '-ml',
+          '$maxCharsPerSegment',
+          '-sow',
+        ],
         '--print-progress',
         '-osrt',
         '-of',
@@ -999,7 +1009,7 @@ sf.write(sys.argv[6], samples, sr)
     await File(srtPath).writeAsString(buf.toString(), encoding: utf8);
   }
 
-  /// Splits long SRT subtitle blocks into punchy 2-6 word captions
+  /// Safety fallback: only splits lines that still exceed maxWords + 1
   static Future<void> _rechunkSrtByWords(String srtPath, int maxWords) async {
     final file = File(srtPath);
     if (!file.existsSync() || maxWords <= 0) return;
@@ -1018,7 +1028,7 @@ sf.write(sys.argv[6], samples, sr)
           .where((w) => w.isNotEmpty)
           .toList();
 
-      if (words.length <= maxWords) {
+      if (words.length <= maxWords + 1) {
         chunked.add(cap);
         continue;
       }
