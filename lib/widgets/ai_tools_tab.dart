@@ -112,21 +112,96 @@ class _AiToolsTabState extends State<AiToolsTab> {
     }
   }
 
+  Future<int?> _showYtResolutionDialog() async {
+    int? chosenHeight = 1080; // Default: 1080p Full HD
+    return await showDialog<int?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFF151E32),
+          title: const Row(
+            children: [
+              Icon(Icons.hd_rounded, size: 18, color: Color(0xFF06B6D4)),
+              SizedBox(width: 8),
+              Text('Select Download Resolution',
+                  style: TextStyle(fontSize: 13.5)),
+            ],
+          ),
+          content: SizedBox(
+            width: 330,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Choose maximum video quality to download:',
+                  style: TextStyle(fontSize: 11.5, color: Colors.white70),
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<int>(
+                  value: chosenHeight ?? 0,
+                  isDense: true,
+                  dropdownColor: const Color(0xFF0F172A),
+                  style: const TextStyle(fontSize: 12, color: Colors.white),
+                  decoration: const InputDecoration(labelText: 'Resolution'),
+                  items: const [
+                    DropdownMenuItem(
+                        value: 0, child: Text('Best Available (Auto Max)')),
+                    DropdownMenuItem(
+                        value: 2160, child: Text('4K Ultra HD (2160p)')),
+                    DropdownMenuItem(
+                        value: 1440, child: Text('2K QHD (1440p)')),
+                    DropdownMenuItem(
+                        value: 1080,
+                        child: Text('1080p Full HD (Recommended)')),
+                    DropdownMenuItem(value: 720, child: Text('720p HD')),
+                    DropdownMenuItem(value: 480, child: Text('480p SD')),
+                    DropdownMenuItem(
+                        value: 360, child: Text('360p (Data Saver)')),
+                  ],
+                  onChanged: (v) =>
+                      setDialogState(() => chosenHeight = (v == 0) ? null : v),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, -1),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton.icon(
+              onPressed: () => Navigator.pop(ctx, chosenHeight ?? 0),
+              icon: const Icon(Icons.download_rounded, size: 14),
+              label: const Text('Download'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Future<void> _downloadVideo() async {
     final url = _urlController.text.trim();
     if (url.isEmpty || widget.isProcessing) return;
 
-    widget.onStatusUpdate(true, 'Downloading video...', 0.12);
+    final picked = await _showYtResolutionDialog();
+    if (picked == null || picked == -1) return;
+    final int? maxHeight = (picked == 0) ? null : picked;
+    final resLabel = maxHeight != null ? '${maxHeight}p' : 'Best Quality';
+
+    widget.onStatusUpdate(true, 'Downloading video ($resLabel)...', 0.12);
     try {
       final outPath = await AiToolsService.downloadVideoUrl(
         url,
+        maxHeight: maxHeight,
         onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
       );
       widget.onOutputReady(outPath);
       await widget.onVideoReady(outPath);
       widget.onStatusUpdate(
         false,
-        'Downloaded: ${p.basename(outPath)}',
+        'Downloaded ($resLabel): ${p.basename(outPath)}',
         1.0,
       );
     } catch (e) {
