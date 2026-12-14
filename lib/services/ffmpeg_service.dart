@@ -144,6 +144,84 @@ class FFmpegService {
     return ColorUtils.toFfmpegHex(c);
   }
 
+  /// Builds FFmpeg video filter chain for Resolution, Blur, Mask & Keyframes
+  static List<String> buildAdvancedExportFilters({
+    int? targetHeight,
+    AdvancedEffectsData? fx,
+  }) {
+    final filters = <String>[];
+
+    // 1. Resolution Scaling (4K / 2K / 1080p / 720p / 480p)
+    if (targetHeight != null && targetHeight > 0) {
+      filters.add('scale=-2:$targetHeight');
+    }
+
+    if (fx == null) return filters;
+
+    // 2. Blur (Gaussian / Box / Motion) — Keyframe ya static value
+    final blurVal = fx.keyframes.isNotEmpty
+        ? fx.keyframes.last.blur
+        : fx.blurStrength;
+    if (blurVal > 0.1) {
+      if (fx.blurType == 'box') {
+        final r = blurVal.round().clamp(1, 20);
+        filters.add('boxblur=$r:1');
+      } else if (fx.blurType == 'motion') {
+        filters.add('gblur=sigma=${blurVal.toStringAsFixed(1)}:sigmaV=0.5');
+      } else {
+        filters.add('gblur=sigma=${blurVal.toStringAsFixed(1)}');
+      }
+    }
+
+    // 3. Mask (Rectangle / Circle / Split H / Split V + Invert)
+    if (fx.maskType != 'none') {
+      final s = (fx.keyframes.isNotEmpty
+              ? fx.keyframes.last.maskSize
+              : fx.maskSize)
+          .clamp(0.1, 1.0);
+      final sStr = s.toStringAsFixed(3);
+
+      if (fx.maskType == 'split_h') {
+        if (fx.maskInvert) {
+          filters.add('drawbox=x=0:y=0:w=iw:h=ih*$sStr:color=black:t=fill');
+        } else {
+          filters.add('drawbox=x=0:y=ih*$sStr:w=iw:h=ih:color=black:t=fill');
+        }
+      } else if (fx.maskType == 'split_v') {
+        if (fx.maskInvert) {
+          filters.add('drawbox=x=0:y=0:w=iw*$sStr:h=ih:color=black:t=fill');
+        } else {
+          filters.add('drawbox=x=iw*$sStr:y=0:w=iw:h=ih:color=black:t=fill');
+        }
+      } else if (fx.maskType == 'circle') {
+        final cmp = fx.maskInvert ? 'gt' : 'lte';
+        final cond =
+            '$cmp(hypot((X-W/2)/(W*$sStr/2),(Y-H/2)/(H*$sStr/2)),1)';
+        filters.add(
+          "format=yuv420p,geq=lum='if($cond,p(X,Y),0)':"
+          "cb='if($cond,p(X,Y),128)':cr='if($cond,p(X,Y),128)'",
+        );
+      } else {
+        // Rectangle mask
+        if (fx.maskInvert) {
+          filters.add(
+            'drawbox=x=(iw-iw*$sStr)/2:y=(ih-ih*$sStr)/2:'
+            'w=iw*$sStr:h=ih*$sStr:color=black:t=fill',
+          );
+        } else {
+          filters.add(
+            'drawbox=x=0:y=0:w=iw:h=(ih-ih*$sStr)/2:color=black:t=fill,'
+            'drawbox=x=0:y=(ih+ih*$sStr)/2:w=iw:h=ih:color=black:t=fill,'
+            'drawbox=x=0:y=0:w=(iw-iw*$sStr)/2:h=ih:color=black:t=fill,'
+            'drawbox=x=(iw+iw*$sStr)/2:y=0:w=iw:h=ih:color=black:t=fill',
+          );
+        }
+      }
+    }
+
+    return filters;
+  }
+
   /// Reads the internal Font Family Name from a .ttf / .otf file for libass
   static String extractFontFamilyName(String fontFilePath) {
     try {
@@ -573,8 +651,8 @@ class FFmpegService {
     return out;
   }
 
-  /// Multi-Layer Timeline Export (Images, Shapes w/ Fill & Stroke, Styled Text,
-  /// Non-Destructive C1 Animated Captions Track, Audio + Auto-Ducking)
+  /// Multi-Layer Timeline Export (Resolution, Blur, Mask, Keyframes, Images,
+  /// Shapes w/ Fill & Stroke, Styled Text, C1 Animated Captions, Audio + Auto-Ducking)
   static Future<String> exportTimeline(
     String baseVideo,
     List<TimelineLayer> layers, {
@@ -582,11 +660,14 @@ class FFmpegService {
     List<CaptionItem>? captions,
     CaptionTrackStyle? captionStyle,
     bool autoDucking = false,
+    int? targetHeight,
+    AdvancedEffectsData? clipEffects,
     void Function(double progress)? onProgress,
   }) async {
     final dur = await _probeDuration(baseVideo);
     final hasBaseAudio = await _probeHasAudio(baseVideo);
-    final out = _outPath(baseVideo, '_timeline', '.mp4');
+    final resSuffix = targetHeight != null ? '_timeline_${targetHeight}p' : '_timeline';
+    final out = _outPath(baseVideo, resSuffix, '.mp4');
 
     final visibleLayers = layers.where((l) => l.isVisible).toList();
     final imageLayers = visibleLayers.where((l) => l.type == 'image').toList();
@@ -630,6 +711,16 @@ class FFmpegService {
           final filters = <String>[];
           String vLabel = '0:v';
           int inputIdx = 1;
+
+          // 0. Resolution Scaling, Blur, Mask & Keyframe Effects
+          final advFilters = buildAdvancedExportFilters(
+            targetHeight: targetHeight,
+            fx: clipEffects,
+          );
+          if (advFilters.isNotEmpty) {
+            filters.add('[$vLabel]${advFilters.join(',')}[v_fx]');
+            vLabel = 'v_fx';
+          }
 
           // 1. Image / Logo Overlays
           for (int i = 0; i < imageLayers.length; i++) {
@@ -1517,8 +1608,7 @@ class FFmpegService {
         fontName = extractFontFamilyName(customFontPath);
         final fDir = p
             .dirname(customFontPath)
-            .replaceAll('\\', '/')
-            .replaceAll(':', '\\:');
+            .replaceAll('\\', '/').replaceAll(':', '\\:');
         fontsDirParam = ":fontsdir='$fDir'";
       }
 
