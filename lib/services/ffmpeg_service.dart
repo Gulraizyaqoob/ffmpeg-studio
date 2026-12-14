@@ -744,7 +744,7 @@ class FFmpegService {
     if (hasCaptions) {
       final effStyle = captionStyle ?? CaptionTrackStyle();
       tempAssDir = await Directory.systemTemp.createTemp('ff_tl_ass_');
-      tempAssPath = p.join(tempDir.path, 'captions.ass');
+      tempAssPath = p.join(tempAssDir.path, 'captions.ass');
       await generateAnimatedAssFile(captions, effStyle, tempAssPath);
 
       final fPath = effStyle.effectiveFontPath;
