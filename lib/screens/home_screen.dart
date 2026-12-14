@@ -666,9 +666,6 @@ class _HomeScreenState extends State<HomeScreen>
         _selectedTab = 0;
         _statusMessage = 'Added Audio to Timeline: ${p.basename(path)}';
       });
-      if (_clips.isEmpty) {
-        await _loadPreview(path, autoPlay: autoPlay);
-      }
       return;
     }
 
@@ -1186,12 +1183,6 @@ class _HomeScreenState extends State<HomeScreen>
       }
       _statusMessage = 'Selected ${layer.type.toUpperCase()}: ${layer.name}';
     });
-    if (layer.type == 'audio' &&
-        _clips.isEmpty &&
-        _previewPath != layer.content &&
-        File(layer.content).existsSync()) {
-      _loadPreview(layer.content, autoPlay: false);
-    }
   }
 
   void _deleteSelected() {
@@ -1431,31 +1422,6 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _togglePlayPause() async {
-    String? targetPath = _previewPath ?? _activePreviewClip?.path;
-    if (targetPath == null) {
-      for (final l in _layers) {
-        if (l.type == 'audio' && File(l.content).existsSync()) {
-          targetPath = l.content;
-          break;
-        }
-      }
-    }
-    if (targetPath == null || !File(targetPath).existsSync()) return;
-
-    final hasLoadedMedia = _player.state.playlist.medias.isNotEmpty;
-    if (!hasLoadedMedia) {
-      await _loadPreview(targetPath, autoPlay: true);
-      return;
-    }
-
-    if (_player.state.completed) {
-      await _player.seek(Duration.zero);
-      await _player.play();
-      return;
-    }
-
-    await _player.playOrPause();
-  }
     final targetPath = _previewPath ?? _activePreviewClip?.path;
     if (targetPath == null || !File(targetPath).existsSync()) return;
 
