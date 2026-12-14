@@ -1776,31 +1776,122 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _exportTimeline() async {
+  /// Export se pehle Resolution (4K / 2K / 1080p / 720p / 480p) poochne ka dialog
+  Future<int?> _showExportResolutionDialog() async {
+    int? chosenHeight = 1080; // Default: 1080p Full HD
+    return await showDialog<int?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFF151E32),
+          title: const Row(
+            children: [
+              Icon(Icons.high_quality_rounded,
+                  size: 18, color: Color(0xFF06B6D4)),
+              SizedBox(width: 8),
+              Text('Export Resolution Settings',
+                  style: TextStyle(fontSize: 13.5)),
+            ],
+          ),
+          content: SizedBox(
+            width: 340,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Select output resolution before exporting:',
+                  style: TextStyle(fontSize: 11.5, color: Colors.white70),
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<int>(
+                  value: chosenHeight ?? 0,
+                  isDense: true,
+                  dropdownColor: const Color(0xFF0F172A),
+                  style: const TextStyle(fontSize: 12, color: Colors.white),
+                  decoration:
+                      const InputDecoration(labelText: 'Output Resolution'),
+                  items: const [
+                    DropdownMenuItem(
+                        value: 0, child: Text('Original (Source Resolution)')),
+                    DropdownMenuItem(
+                        value: 2160, child: Text('4K Ultra HD (3840 × 2160)')),
+                    DropdownMenuItem(
+                        value: 1440, child: Text('2K QHD (2560 × 1440)')),
+                    DropdownMenuItem(
+                        value: 1080,
+                        child: Text('1080p Full HD (1920 × 1080) — Recommended')),
+                    DropdownMenuItem(
+                        value: 720, child: Text('720p HD (1280 × 720 — Fast)')),
+                    DropdownMenuItem(
+                        value: 480,
+                        child: Text('480p SD (854 × 480 — Small Size)')),
+                  ],
+                  onChanged: (v) =>
+                      setDialogState(() => chosenHeight = (v == 0) ? null : v),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, -1), // Cancel signal
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton.icon(
+              onPressed: () => Navigator.pop(ctx, chosenHeight ?? 0),
+              icon: const Icon(Icons.movie_creation_rounded, size: 14),
+              label: const Text('Start Export'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _exportTimeline() async {
     final activeLayers = _exportableLayers;
-    if (_isProcessing || (activeLayers.isEmpty && _captions.isEmpty)) return;
-    final baseVideo = _activePreviewClip?.path;
-    if (baseVideo == null) return;
+    final activeClip = _activePreviewClip;
+    final activeFx = activeClip != null ? EffectsStore.of(activeClip.id) : null;
+    final hasEffects = activeFx != null &&
+        (activeFx.blurStrength > 0.1 ||
+            activeFx.maskType != 'none' ||
+            activeFx.keyframes.isNotEmpty);
+
+    if (_isProcessing ||
+        activeClip == null ||
+        (activeLayers.isEmpty && _captions.isEmpty && !hasEffects)) {
+      return;
+    }
+
+    // Export se pehle user se resolution poochein
+    final picked = await _showExportResolutionDialog();
+    if (picked == null || picked == -1) return; // User ne Cancel kiya
+    final int? targetHeight = (picked == 0) ? null : picked;
+    final resLabel = targetHeight == null ? 'Original' : '${targetHeight}p';
+
     setState(() {
       _isProcessing = true;
       _showStatusCard = true;
       _progress = 0.0;
-      _statusMessage =
-          'Exporting (${activeLayers.length + (_captions.isNotEmpty ? 1 : 0) + 1} tracks)...';
+      _statusMessage = 'Exporting ($resLabel)...';
     });
     _syncSpinner();
     try {
       final out = await FFmpegService.exportTimeline(
-        baseVideo,
+        activeClip.path,
         activeLayers,
         layerStyles: _layerStyles,
         captions: _captions,
         captionStyle: _captionStyle,
         autoDucking: _autoDucking,
+        targetHeight: targetHeight,
+        clipEffects: activeFx,
         onProgress: (val) => setState(() => _progress = val),
       );
       setState(() {
         _lastOutputPath = out;
-        _statusMessage = 'Timeline exported: ${p.basename(out)}';
+        _statusMessage = 'Exported ($resLabel): ${p.basename(out)}';
         _showStatusCard = true;
       });
     } catch (e) {
