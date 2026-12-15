@@ -2603,7 +2603,7 @@ class _HomeScreenState extends State<HomeScreen>
           : (ratio * words.length).floor().clamp(0, words.length - 1);
       final baseCol =
           ColorUtils.parseColor(style.textColorHex, fallback: Colors.white);
-      final hiCol = ColorUtils.parseColor(_karaokeHighlightColor,
+      final hiCol = ColorUtils.parseColor(style.karaokeHighlightColorHex,
           fallback: const Color(0xFF06B6D4));
       final strokeCol =
           ColorUtils.parseColor(style.strokeColorHex, fallback: Colors.black);
@@ -5579,11 +5579,15 @@ class _HomeScreenState extends State<HomeScreen>
                 const SizedBox(height: 6),
                 StudioColorSwatchButton(
                   label: 'Karaoke Highlight Color',
-                  color: ColorUtils.parseColor(_karaokeHighlightColor,
+                  color: ColorUtils.parseColor(
+                      _captionStyle.karaokeHighlightColorHex,
                       fallback: const Color(0xFF06B6D4)),
                   enabled: !_isAnyBusy,
-                  onColorPicked: (c) => setState(
-                      () => _karaokeHighlightColor = ColorUtils.toHex(c)),
+                  onColorPicked: (c) => setState(() {
+                    final hex = ColorUtils.toHex(c);
+                    _karaokeHighlightColor = hex;
+                    _captionStyle.karaokeHighlightColorHex = hex;
+                  }),
                 ),
               ],
               const SizedBox(height: 7),
