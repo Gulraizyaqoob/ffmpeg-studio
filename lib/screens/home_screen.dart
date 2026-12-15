@@ -1641,18 +1641,22 @@ class _HomeScreenState extends State<HomeScreen>
           opacity: lerp(a.opacity, b.opacity),
           blur: lerp(a.blur, b.blur),
           maskSize: lerp(a.maskSize, b.maskSize),
+          maskX: lerp(a.maskX, b.maskX),
+          maskY: lerp(a.maskY, b.maskY),
         );
       }
     }
     return fx.keyframes.last;
   }
 
-  /// Applies Live Blur, Mask & Blending Mode to Preview Widget
+  /// Applies Live Blur, Animated Mask & Blending Mode to Preview Widget
   Widget _applyLiveEffects({
     required Widget child,
     required AdvancedEffectsData? fx,
     required double blurSigma,
     required double maskSize,
+    double maskX = 0.5,
+    double maskY = 0.5,
   }) {
     Widget result = child;
 
@@ -1669,12 +1673,14 @@ class _HomeScreenState extends State<HomeScreen>
       );
     }
 
-    // 2. Live Mask (Rectangle / Circle / Split H / Split V + Invert)
+    // 2. Live Mask (Rectangle / Circle / Split H / Split V + Position X/Y + Invert)
     if (fx != null && fx.maskType != 'none') {
       result = ClipPath(
         clipper: _StudioMaskClipper(
           maskType: fx.maskType,
           maskSize: maskSize,
+          maskX: maskX,
+          maskY: maskY,
           invert: fx.maskInvert,
         ),
         child: result,
@@ -4607,6 +4613,16 @@ class _HomeScreenState extends State<HomeScreen>
                                                                   activeFx
                                                                       ?.maskSize ??
                                                                   0.65;
+                                                          final maskX =
+                                                              kf?.maskX ??
+                                                                  activeFx
+                                                                      ?.maskX ??
+                                                                  0.5;
+                                                          final maskY =
+                                                              kf?.maskY ??
+                                                                  activeFx
+                                                                      ?.maskY ??
+                                                                  0.5;
 
                                                           return Stack(
                                                             fit:
@@ -4635,6 +4651,10 @@ class _HomeScreenState extends State<HomeScreen>
                                                                             blurSigma,
                                                                         maskSize:
                                                                             maskSize,
+                                                                        maskX:
+                                                                            maskX,
+                                                                        maskY:
+                                                                            maskY,
                                                                         child: ColorFiltered(
                                                                           colorFilter:
                                                                               ColorFilter.matrix(_buildColorMatrix()),
@@ -4862,6 +4882,53 @@ class _HomeScreenState extends State<HomeScreen>
                                                                   null)
                                                                 _buildLiveAnimatedCaptionOverlay(
                                                                     activeCaption),
+                                                              if (activeFx != null &&
+                                                                  activeFx
+                                                                      .chromaKeyEnabled)
+                                                                Positioned(
+                                                                  left: 8,
+                                                                  top: 8,
+                                                                  child: IgnorePointer(
+                                                                    child: Container(
+                                                                      padding: const EdgeInsets.symmetric(
+                                                                          horizontal: 7,
+                                                                          vertical: 3),
+                                                                      decoration: BoxDecoration(
+                                                                        color: Colors.black.withAlpha(185),
+                                                                        borderRadius: BorderRadius.circular(12),
+                                                                        border: Border.all(
+                                                                          color: activeFx.chromaKeyColor == 'blue'
+                                                                              ? const Color(0xFF3B82F6)
+                                                                              : const Color(0xFF22C55E),
+                                                                        ),
+                                                                      ),
+                                                                      child: Row(
+                                                                        mainAxisSize: MainAxisSize.min,
+                                                                        children: [
+                                                                          Container(
+                                                                            width: 7,
+                                                                            height: 7,
+                                                                            decoration: BoxDecoration(
+                                                                              color: activeFx.chromaKeyColor == 'blue'
+                                                                                  ? const Color(0xFF3B82F6)
+                                                                                  : const Color(0xFF22C55E),
+                                                                              shape: BoxShape.circle,
+                                                                            ),
+                                                                          ),
+                                                                          const SizedBox(width: 5),
+                                                                          Text(
+                                                                            'Chroma Key: ${activeFx.chromaKeyColor == 'blue' ? 'BLUE' : 'GREEN'}',
+                                                                            style: const TextStyle(
+                                                                              fontSize: 9.5,
+                                                                              fontWeight: FontWeight.bold,
+                                                                              color: Colors.white,
+                                                                            ),
+                                                                          ),
+                                                                        ],
+                                                                      ),
+                                                                    ),
+                                                                  ),
+                                                                ),
                                                             ],
                                                           );
                                                         },
@@ -6795,11 +6862,15 @@ class _HomeScreenState extends State<HomeScreen>
 class _StudioMaskClipper extends CustomClipper<Path> {
   final String maskType;
   final double maskSize;
+  final double maskX;
+  final double maskY;
   final bool invert;
 
   _StudioMaskClipper({
     required this.maskType,
     required this.maskSize,
+    this.maskX = 0.5,
+    this.maskY = 0.5,
     required this.invert,
   });
 
@@ -6808,6 +6879,8 @@ class _StudioMaskClipper extends CustomClipper<Path> {
     final w = size.width;
     final h = size.height;
     final s = maskSize.clamp(0.1, 1.0);
+    final cx = w * maskX.clamp(0.0, 1.0);
+    final cy = h * maskY.clamp(0.0, 1.0);
     final shape = Path();
 
     switch (maskType) {
@@ -6815,7 +6888,7 @@ class _StudioMaskClipper extends CustomClipper<Path> {
         final rw = w * s;
         final rh = h * s;
         shape.addOval(Rect.fromCenter(
-          center: Offset(w / 2, h / 2),
+          center: Offset(cx, cy),
           width: rw,
           height: rh,
         ));
@@ -6830,7 +6903,7 @@ class _StudioMaskClipper extends CustomClipper<Path> {
         final rw = w * s;
         final rh = h * s;
         shape.addRect(Rect.fromCenter(
-          center: Offset(w / 2, h / 2),
+          center: Offset(cx, cy),
           width: rw,
           height: rh,
         ));
@@ -6846,6 +6919,8 @@ class _StudioMaskClipper extends CustomClipper<Path> {
   bool shouldReclip(covariant _StudioMaskClipper oldClipper) {
     return oldClipper.maskType != maskType ||
         oldClipper.maskSize != maskSize ||
+        oldClipper.maskX != maskX ||
+        oldClipper.maskY != maskY ||
         oldClipper.invert != invert;
   }
 }
