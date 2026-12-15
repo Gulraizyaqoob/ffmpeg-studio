@@ -150,6 +150,10 @@ class _TimelinePanelState extends State<TimelinePanel> {
   // Accumulated vertical drag delta for smooth track-to-track switching
   double _verticalDragAccum = 0.0;
 
+  // Smooth 60fps Playhead Scrubbing state
+  double? _scrubSec;
+  bool _wasPlayingBeforeScrub = false;
+
   final Set<String> _lockedTracks = {};
 
   double get _captionTrackHeight => (_trackHeight - 2.0).clamp(20.0, 64.0);
@@ -389,7 +393,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
     }
 
     final thresholdSec = 10.0 / widget.pixelsPerSecond.clamp(_minPps, _maxPps);
-    final currentSec = widget.currentPos.inMilliseconds / 1000.0;
+    final currentSec =
+        _scrubSec ?? (widget.currentPos.inMilliseconds / 1000.0);
     final candidates = <double>[0.0, currentSec];
 
     for (final c in widget.clips) {
@@ -915,7 +920,10 @@ class _TimelinePanelState extends State<TimelinePanel> {
   @override
   Widget build(BuildContext context) {
     final hasVideos = widget.clips.isNotEmpty;
-    final currentSec = widget.currentPos.inMilliseconds / 1000.0;
+    final hasAnyMedia =
+        hasVideos || widget.layers.any((l) => l.type == 'audio');
+    final currentSec =
+        _scrubSec ?? (widget.currentPos.inMilliseconds / 1000.0);
     final pps = widget.pixelsPerSecond.clamp(_minPps, _maxPps);
 
     final visualEntries = widget.layers
@@ -996,7 +1004,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                 : Icons.play_arrow_rounded,
                             color: const Color(0xFF06B6D4),
                             tooltip: 'Play / Pause (Space)',
-                            onTap: hasVideos ? widget.onPlayPause : null,
+                            onTap: hasAnyMedia ? widget.onPlayPause : null,
                           ),
                           _tinyIconBtn(
                             icon: Icons.undo_rounded,
@@ -1262,7 +1270,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                             icon: Icons.save_rounded,
                             color: const Color(0xFF22D3EE),
                             tooltip: 'Save Project',
-                            onTap: (widget.isProcessing || !hasVideos)
+                            onTap: (widget.isProcessing || !hasAnyMedia)
                                 ? null
                                 : widget.onSaveProject,
                           ),
@@ -1420,7 +1428,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                       ),
                                     ),
                                     child: Text(
-                                      _formatShortTime(widget.currentPos),
+                                      _formatShortTime(Duration(
+                                          milliseconds:
+                                              (currentSec * 1000).round())),
                                       style: const TextStyle(
                                         fontSize: 9.5,
                                         fontWeight: FontWeight.bold,
@@ -1533,7 +1543,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                     controller: _horizontalCtrl,
                                     scrollDirection: Axis.horizontal,
                                     child: GestureDetector(
-                                      behavior: HitTestBehavior.translucent,
+                                      behavior: HitTestBehavior.opaque,
                                       onPanStart: (d) {
                                         if (_isTrackpadPanZooming) return;
                                         if (d.localPosition.dy < _rulerHeight) {
@@ -1571,8 +1581,12 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                           });
                                         }
                                       },
-                                      child: SizedBox(
-                                        width: timelineWidth,
+                                      child: ConstrainedBox(
+                                        constraints: BoxConstraints(
+                                          minWidth: timelineWidth,
+                                          maxWidth: timelineWidth,
+                                          minHeight: 220,
+                                        ),
                                         child: Stack(
                                           children: [
                                             Positioned.fill(
@@ -1600,10 +1614,40 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                         d.localPosition.dx /
                                                             pps);
                                                   },
-                                                  onHorizontalDragUpdate: (d) =>
-                                                      widget.onSeek(
-                                                          d.localPosition.dx /
-                                                              pps),
+                                                  onHorizontalDragStart: (d) {
+                                                    _wasPlayingBeforeScrub =
+                                                        widget.isPlaying;
+                                                    if (widget.isPlaying) {
+                                                      widget.onPlayPause();
+                                                    }
+                                                    final s =
+                                                        (d.localPosition.dx /
+                                                                pps)
+                                                            .clamp(0.0,
+                                                                widget.totalSec);
+                                                    setState(
+                                                        () => _scrubSec = s);
+                                                    widget.onSeek(s);
+                                                  },
+                                                  onHorizontalDragUpdate: (d) {
+                                                    final s =
+                                                        (d.localPosition.dx /
+                                                                pps)
+                                                            .clamp(0.0,
+                                                                widget.totalSec);
+                                                    setState(
+                                                        () => _scrubSec = s);
+                                                    widget.onSeek(s);
+                                                  },
+                                                  onHorizontalDragEnd: (_) {
+                                                    setState(
+                                                        () => _scrubSec = null);
+                                                    if (_wasPlayingBeforeScrub) {
+                                                      _wasPlayingBeforeScrub =
+                                                          false;
+                                                      widget.onPlayPause();
+                                                    }
+                                                  },
                                                   child: Container(
                                                     height: _rulerHeight,
                                                     width: timelineWidth,
@@ -1742,12 +1786,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                   ),
                                                 ),
                                               ),
+                                            // SMOOTH 60FPS PLAYHEAD
                                             Positioned(
-                                              left: (playheadX - 6)
+                                              left: (playheadX - 9)
                                                   .clamp(0.0, timelineWidth),
                                               top: 0,
                                               bottom: 0,
-                                              width: 12,
+                                              width: 18,
                                               child: Column(
                                                 children: [
                                                   MouseRegion(
@@ -1756,36 +1801,79 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                     child: GestureDetector(
                                                       behavior: HitTestBehavior
                                                           .opaque,
+                                                      onHorizontalDragStart:
+                                                          (_) {
+                                                        _wasPlayingBeforeScrub =
+                                                            widget.isPlaying;
+                                                        if (widget.isPlaying) {
+                                                          widget.onPlayPause();
+                                                        }
+                                                        setState(() {
+                                                          _scrubSec =
+                                                              currentSec;
+                                                        });
+                                                      },
                                                       onHorizontalDragUpdate:
                                                           (d) {
-                                                        final nextSec =
-                                                            (playheadX +
-                                                                    d.delta
-                                                                        .dx) /
-                                                                pps;
+                                                        final base =
+                                                            _scrubSec ??
+                                                                currentSec;
+                                                        final nextSec = (base +
+                                                                (d.delta.dx /
+                                                                    pps))
+                                                            .clamp(
+                                                                0.0,
+                                                                widget
+                                                                    .totalSec);
+                                                        setState(() {
+                                                          _scrubSec = nextSec;
+                                                        });
                                                         widget.onSeek(nextSec);
                                                       },
+                                                      onHorizontalDragEnd: (_) {
+                                                        setState(() {
+                                                          _scrubSec = null;
+                                                        });
+                                                        if (_wasPlayingBeforeScrub) {
+                                                          _wasPlayingBeforeScrub =
+                                                              false;
+                                                          widget.onPlayPause();
+                                                        }
+                                                      },
+                                                      onHorizontalDragCancel:
+                                                          () {
+                                                        setState(() {
+                                                          _scrubSec = null;
+                                                        });
+                                                      },
                                                       child: Container(
-                                                        width: 11,
-                                                        height: 11,
-                                                        decoration:
-                                                            const BoxDecoration(
-                                                          color:
-                                                              Color(0xFF06B6D4),
-                                                          borderRadius:
-                                                              BorderRadius.only(
-                                                            topLeft:
-                                                                Radius.circular(
-                                                                    2),
-                                                            topRight:
-                                                                Radius.circular(
-                                                                    2),
-                                                            bottomLeft:
-                                                                Radius.circular(
-                                                                    5),
-                                                            bottomRight:
-                                                                Radius.circular(
-                                                                    5),
+                                                        width: 16,
+                                                        height: 15,
+                                                        alignment:
+                                                            Alignment.topCenter,
+                                                        child: Container(
+                                                          width: 12,
+                                                          height: 12,
+                                                          decoration:
+                                                              const BoxDecoration(
+                                                            color: Color(
+                                                                0xFF06B6D4),
+                                                            borderRadius:
+                                                                BorderRadius
+                                                                    .only(
+                                                              topLeft:
+                                                                  Radius.circular(
+                                                                      2),
+                                                              topRight:
+                                                                  Radius.circular(
+                                                                      2),
+                                                              bottomLeft:
+                                                                  Radius.circular(
+                                                                      6),
+                                                              bottomRight:
+                                                                  Radius.circular(
+                                                                      6),
+                                                            ),
                                                           ),
                                                         ),
                                                       ),
@@ -1794,7 +1882,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                   Expanded(
                                                     child: IgnorePointer(
                                                       child: Container(
-                                                        width: 1.5,
+                                                        width: 1.6,
                                                         color: const Color(
                                                             0xFF06B6D4),
                                                       ),
