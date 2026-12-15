@@ -369,39 +369,155 @@ class _HomeScreenState extends State<HomeScreen>
     });
   }
 
-  Future<void> _showCreateBinDialog() async {
+  Future<void> _showCreateBinDialog({String? defaultParent}) async {
     final nameCtrl = TextEditingController();
-    final created = await showDialog<String>(
+    String selectedParent = defaultParent ??
+        (_activeBinFilter != 'ALL' ? _activeBinFilter : '');
+
+    final createdPath = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF151E32),
-        title: const Text('New Resource Bin', style: TextStyle(fontSize: 13)),
-        content: TextField(
-          controller: nameCtrl,
-          autofocus: true,
-          style: const TextStyle(fontSize: 12),
-          decoration: const InputDecoration(
-            labelText: 'Bin Name (e.g. Intros, Voiceovers)',
-            isDense: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFF151E32),
+          title: Row(
+            children: [
+              const Icon(Icons.create_new_folder_rounded,
+                  size: 16, color: Colors.amberAccent),
+              const SizedBox(width: 7),
+              Text(
+                selectedParent.isEmpty
+                    ? 'New Resource Bin'
+                    : 'New Sub-Bin inside "${selectedParent.split('/').last}"',
+                style: const TextStyle(fontSize: 13),
+              ),
+            ],
           ),
-          onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
+          content: SizedBox(
+            width: 320,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                DropdownButtonFormField<String>(
+                  value: (_bins.contains(selectedParent)) ? selectedParent : '',
+                  isDense: true,
+                  dropdownColor: const Color(0xFF0F172A),
+                  style: const TextStyle(fontSize: 11.5, color: Colors.white),
+                  decoration: const InputDecoration(
+                    labelText: 'Parent Folder (Location)',
+                    isDense: true,
+                  ),
+                  items: [
+                    const DropdownMenuItem(
+                      value: '',
+                      child: Text('Top Level (Root Resources)'),
+                    ),
+                    for (final b in _bins)
+                      DropdownMenuItem(
+                        value: b,
+                        child: Text('Inside: ${b.replaceAll('/', ' / ')}'),
+                      ),
+                  ],
+                  onChanged: (v) =>
+                      setDialogState(() => selectedParent = v ?? ''),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: nameCtrl,
+                  autofocus: true,
+                  style: const TextStyle(fontSize: 12),
+                  decoration: const InputDecoration(
+                    labelText: 'Bin Name (e.g. Voiceovers, Urdu, Music)',
+                    isDense: true,
+                  ),
+                  onSubmitted: (v) {
+                    final clean = v.trim().replaceAll('/', '-');
+                    if (clean.isEmpty) return;
+                    final full = selectedParent.isEmpty
+                        ? clean
+                        : '$selectedParent/$clean';
+                    Navigator.pop(ctx, full);
+                  },
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel')),
+            ElevatedButton(
+              onPressed: () {
+                final clean = nameCtrl.text.trim().replaceAll('/', '-');
+                if (clean.isEmpty) return;
+                final full = selectedParent.isEmpty
+                    ? clean
+                    : '$selectedParent/$clean';
+                Navigator.pop(ctx, full);
+              },
+              child: const Text('Create Bin'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, nameCtrl.text.trim()),
-            child: const Text('Create'),
-          ),
-        ],
       ),
     );
-    if (created != null && created.isNotEmpty && !_bins.contains(created)) {
+    if (createdPath != null &&
+        createdPath.isNotEmpty &&
+        !_bins.contains(createdPath)) {
       setState(() {
-        _bins.add(created);
-        _activeBinFilter = created;
+        // Insert right after parent bin if nested so tree order stays clean
+        final slashIdx = createdPath.lastIndexOf('/');
+        if (slashIdx != -1) {
+          final parent = createdPath.substring(0, slashIdx);
+          final pIdx = _bins.indexOf(parent);
+          if (pIdx != -1) {
+            int insertAt = pIdx + 1;
+            while (insertAt < _bins.length &&
+                _bins[insertAt].startsWith('$parent/')) {
+              insertAt++;
+            }
+            _bins.insert(insertAt, createdPath);
+          } else {
+            _bins.add(createdPath);
+          }
+        } else {
+          _bins.add(createdPath);
+        }
+        _activeBinFilter = createdPath;
+        _statusMessage =
+            'Created bin: ${createdPath.replaceAll('/', ' > ')}';
       });
     }
+  }
+
+  void _deleteBin(String binPath) {
+    if (binPath == 'ALL' || binPath == 'Main Bin') return;
+    setState(() {
+      // Safely move any media items inside this bin or its sub-bins to Main Bin
+      int movedCount = 0;
+      for (final item in _mediaPool) {
+        if (item.binName == binPath ||
+            item.binName.startsWith('$binPath/')) {
+          item.binName = 'Main Bin';
+          movedCount++;
+        }
+      }
+      _bins.removeWhere((b) => b == binPath || b.startsWith('$binPath/'));
+      if (_activeBinFilter == binPath ||
+          _activeBinFilter.startsWith('$binPath/')) {
+        final slashIdx = binPath.lastIndexOf('/');
+        if (slashIdx != -1) {
+          final parent = binPath.substring(0, slashIdx);
+          _activeBinFilter = _bins.contains(parent) ? parent : 'ALL';
+        } else {
+          _activeBinFilter = 'ALL';
+        }
+      }
+      final shortName = binPath.split('/').last;
+      _statusMessage = movedCount > 0
+          ? 'Deleted bin "$shortName" ($movedCount item(s) moved to Main Bin)'
+          : 'Deleted bin "$shortName"';
+    });
   }
 
   Future<({double ratio, String badge})> _probeVideoDimensions(
@@ -820,18 +936,107 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
-  /// Reorders V2 <-> V3 or A1 <-> A2 <-> A3 tracks vertically (and moves V2 video back down to V1)
+  /// Cleans up unused trailing empty_audio tracks when audio moves up
+  void _cleanupTrailingEmptyAudioTracks() {
+    while (_layers.isNotEmpty) {
+      final lastAudioIdx = _layers.lastIndexWhere(
+          (l) => (l.type == 'audio' && l.position != 'a1') || l.type == 'empty_audio');
+      if (lastAudioIdx != -1 && _layers[lastAudioIdx].type == 'empty_audio') {
+        _layers.removeAt(lastAudioIdx);
+      } else {
+        break;
+      }
+    }
+  }
+
+  /// Directly moves an audio layer to track A1, A2, A3, or A4
+  void _handleMoveLayerToAudioTrack(int idx, int targetTrackNum) {
+    if (idx < 0 || idx >= _layers.length) return;
+    final layer = _layers[idx];
+    if (layer.type != 'audio') return;
+
+    _pushHistory();
+    setState(() {
+      if (targetTrackNum <= 1) {
+        layer.position = 'a1';
+        _cleanupTrailingEmptyAudioTracks();
+        _statusMessage = 'Moved "${layer.name}" → A1';
+        return;
+      }
+
+      layer.position = 'a2';
+      final item = _layers.removeAt(idx);
+      final targetSlotIndex = targetTrackNum - 2; // 0 => A2, 1 => A3, 2 => A4
+
+      // Count current A2+ audio entries
+      int currentA2PlusCount() => _layers
+          .where((l) =>
+              (l.type == 'audio' && l.position != 'a1') ||
+              l.type == 'empty_audio')
+          .length;
+
+      while (currentA2PlusCount() < targetSlotIndex) {
+        _layers.add(TimelineLayer(
+          id: 'open_a_${DateTime.now().microsecondsSinceEpoch}_${currentA2PlusCount()}',
+          type: 'empty_audio',
+          name: 'Open Audio Layer',
+          content: '',
+          startSec: 0,
+          endSec: 5,
+        ));
+      }
+
+      // Insert item at exact targetSlotIndex among A2+ audio entries
+      int seen = 0;
+      int insertPos = _layers.length;
+      for (int i = 0; i < _layers.length; i++) {
+        final l = _layers[i];
+        final isA2Plus =
+            (l.type == 'audio' && l.position != 'a1') || l.type == 'empty_audio';
+        if (isA2Plus) {
+          if (seen == targetSlotIndex) {
+            insertPos = i;
+            break;
+          }
+          seen++;
+        }
+      }
+      _layers.insert(insertPos, item);
+      // If we replaced an empty_audio slot right after it, remove that redundant empty slot
+      if (insertPos + 1 < _layers.length &&
+          _layers[insertPos + 1].type == 'empty_audio') {
+        _layers.removeAt(insertPos + 1);
+      }
+      _cleanupTrailingEmptyAudioTracks();
+      _statusMessage = 'Moved "${item.name}" → A$targetTrackNum';
+    });
+  }
+
+  /// Reorders V2 <-> V3 or A1 <-> A2 <-> A3 <-> A4 tracks vertically (and moves V2 video back down to V1)
   void _handleMoveLayerTrack(int idx, int direction) {
     if (idx < 0 || idx >= _layers.length) return;
     final layer = _layers[idx];
     final isAudio = layer.type == 'audio' || layer.type == 'empty_audio';
 
-    // 1. If audio layer is already on A1 and dragged down -> move to A2
+    // 1. Audio on A1 dragged DOWN -> move to A2 (top of A2+ list)
     if (layer.type == 'audio' && layer.position == 'a1' && direction > 0) {
       _pushHistory();
       setState(() {
         layer.position = 'a2';
-        _statusMessage = 'Moved "${layer.name}" from A1 → A2';
+        final item = _layers.removeAt(idx);
+        final firstA2Idx = _layers.indexWhere((l) =>
+            (l.type == 'audio' && l.position != 'a1') ||
+            l.type == 'empty_audio');
+        if (firstA2Idx != -1) {
+          _layers.insert(firstA2Idx, item);
+          if (firstA2Idx + 1 < _layers.length &&
+              _layers[firstA2Idx + 1].type == 'empty_audio') {
+            _layers.removeAt(firstA2Idx + 1);
+          }
+        } else {
+          _layers.add(item);
+        }
+        _statusMessage = 'Moved "${item.name}" from A1 → A2';
       });
       return;
     }
@@ -850,6 +1055,9 @@ class _HomeScreenState extends State<HomeScreen>
         setState(() {
           final item = _layers.removeAt(idx);
           _layers.insert(target, item);
+          if (isAudio && direction < 0) {
+            _cleanupTrailingEmptyAudioTracks();
+          }
           _statusMessage =
               'Moved "${item.name}" track ${direction < 0 ? "Up" : "Down"}';
         });
@@ -858,17 +1066,47 @@ class _HomeScreenState extends State<HomeScreen>
       target += step;
     }
 
-    // 3. If topmost A2 audio layer is dragged up -> move into A1 track
+    // 3. Audio on A2+ dragged DOWN when no track exists below it -> create empty slot above so it moves to A3 / A4
+    if (layer.type == 'audio' && layer.position != 'a1' && direction > 0) {
+      final a2PlusList = _layers
+          .where((l) =>
+              (l.type == 'audio' && l.position != 'a1') ||
+              l.type == 'empty_audio')
+          .toList();
+      final currentSlot = a2PlusList.indexOf(layer); // 0 => A2, 1 => A3, 2 => A4
+      final nextTrackNum = currentSlot + 3; // A3, A4, ...
+      if (nextTrackNum <= 6) {
+        _pushHistory();
+        setState(() {
+          _layers.insert(
+            idx,
+            TimelineLayer(
+              id: 'open_a_${DateTime.now().microsecondsSinceEpoch}',
+              type: 'empty_audio',
+              name: 'Open Audio Layer',
+              content: '',
+              startSec: 0,
+              endSec: 5,
+            ),
+          );
+          _statusMessage = 'Moved "${layer.name}" → A$nextTrackNum';
+        });
+      }
+      return;
+    }
+
+    // 4. Topmost A2 audio layer dragged UP -> move into A1 track
     if (layer.type == 'audio' && layer.position != 'a1' && direction < 0) {
       _pushHistory();
       setState(() {
         layer.position = 'a1';
+        _cleanupTrailingEmptyAudioTracks();
         _statusMessage = 'Moved "${layer.name}" from A2 → A1';
       });
       return;
     }
 
-    // 4. If a V2 video layer is dragged down past the bottom visual track, put it back on V1
+    // 5. V2 video layer dragged DOWN past bottom visual track -> put back on V1
     if (!isAudio && direction > 0 && layer.type == 'video') {
       _pushHistory();
       final dur = (layer.endSec - layer.startSec).clamp(0.5, 99999.0);
@@ -2514,11 +2752,23 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  /// Isolated Project Resources Bin: Double-Click to Import, Drag & Drop to Timeline
+  /// Isolated Project Resources Bin: Nested Bins, Delete Bin, Double-Click to Import, Drag & Drop to Timeline
   Widget _buildProjectResourcesPanel() {
     final visibleItems = _activeBinFilter == 'ALL'
         ? _mediaPool
-        : _mediaPool.where((m) => m.binName == _activeBinFilter).toList();
+        : _mediaPool
+            .where((m) =>
+                m.binName == _activeBinFilter ||
+                m.binName.startsWith('$_activeBinFilter/'))
+            .toList();
+
+    final directSubBins = _activeBinFilter == 'ALL'
+        ? <String>[]
+        : _bins.where((b) {
+            if (!b.startsWith('$_activeBinFilter/')) return false;
+            final rest = b.substring(_activeBinFilter.length + 1);
+            return !rest.contains('/');
+          }).toList();
 
     return Container(
       width: 290,
@@ -2570,9 +2820,9 @@ class _HomeScreenState extends State<HomeScreen>
                 ),
                 const SizedBox(width: 4),
                 Tooltip(
-                  message: 'Create New Bin Folder',
+                  message: 'Create New Top-Level Bin',
                   child: InkWell(
-                    onTap: _showCreateBinDialog,
+                    onTap: () => _showCreateBinDialog(defaultParent: ''),
                     borderRadius: BorderRadius.circular(5),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
@@ -2599,6 +2849,41 @@ class _HomeScreenState extends State<HomeScreen>
                     ),
                   ),
                 ),
+                if (_activeBinFilter != 'ALL') ...[
+                  const SizedBox(width: 3),
+                  Tooltip(
+                    message:
+                        'Create Sub-Bin inside "${_activeBinFilter.split('/').last}"',
+                    child: InkWell(
+                      onTap: () =>
+                          _showCreateBinDialog(defaultParent: _activeBinFilter),
+                      borderRadius: BorderRadius.circular(5),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 5, vertical: 2.5),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF06B6D4).withAlpha(28),
+                          borderRadius: BorderRadius.circular(5),
+                          border: Border.all(
+                              color: const Color(0xFF06B6D4).withAlpha(120)),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.subdirectory_arrow_right_rounded,
+                                size: 11, color: Color(0xFF06B6D4)),
+                            SizedBox(width: 2),
+                            Text('Sub',
+                                style: TextStyle(
+                                    fontSize: 9,
+                                    fontWeight: FontWeight.bold,
+                                    color: Color(0xFF06B6D4))),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
                 const SizedBox(width: 4),
                 Tooltip(
                   message: 'Import Media (or Double-Click anywhere below)',
@@ -2627,16 +2912,116 @@ class _HomeScreenState extends State<HomeScreen>
               border: Border(
                   bottom: BorderSide(color: Colors.white.withAlpha(14))),
             ),
-            child: Wrap(
-              spacing: 4,
-              runSpacing: 4,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _binChip('ALL', 'All (${_mediaPool.length})'),
-                for (final b in _bins)
-                  _binChip(
-                    b,
-                    '$b (${_mediaPool.where((m) => m.binName == b).length})',
+                Wrap(
+                  spacing: 4,
+                  runSpacing: 4,
+                  children: [
+                    _binChip('ALL', 'All (${_mediaPool.length})'),
+                    for (final b in _bins)
+                      _binChip(
+                        b,
+                        '${b.contains('/') ? '↳ ' : ''}${b.split('/').last} (${_mediaPool.where((m) => m.binName == b || m.binName.startsWith('$b/')).length})',
+                      ),
+                  ],
+                ),
+                if (_activeBinFilter != 'ALL') ...[
+                  const SizedBox(height: 5),
+                  Row(
+                    children: [
+                      const Icon(Icons.folder_open_rounded,
+                          size: 11, color: Colors.amberAccent),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: [
+                              InkWell(
+                                onTap: () =>
+                                    setState(() => _activeBinFilter = 'ALL'),
+                                child: const Text(
+                                  'All',
+                                  style: TextStyle(
+                                    fontSize: 9,
+                                    color: Color(0xFF06B6D4),
+                                    decoration: TextDecoration.underline,
+                                  ),
+                                ),
+                              ),
+                              ...() {
+                                final parts = _activeBinFilter.split('/');
+                                final widgets = <Widget>[];
+                                String acc = '';
+                                for (int i = 0; i < parts.length; i++) {
+                                  acc = i == 0 ? parts[i] : '$acc/${parts[i]}';
+                                  final target = acc;
+                                  final isLast = i == parts.length - 1;
+                                  widgets.add(const Text(' > ',
+                                      style: TextStyle(
+                                          fontSize: 9, color: Colors.white38)));
+                                  widgets.add(InkWell(
+                                    onTap: isLast
+                                        ? null
+                                        : () => setState(
+                                            () => _activeBinFilter = target),
+                                    child: Text(
+                                      parts[i],
+                                      style: TextStyle(
+                                        fontSize: 9,
+                                        fontWeight: isLast
+                                            ? FontWeight.bold
+                                            : FontWeight.normal,
+                                        color: isLast
+                                            ? Colors.amberAccent
+                                            : const Color(0xFF06B6D4),
+                                      ),
+                                    ),
+                                  ));
+                                }
+                                return widgets;
+                              }(),
+                            ],
+                          ),
+                        ),
+                      ),
+                      if (_activeBinFilter != 'Main Bin')
+                        Tooltip(
+                          message:
+                              'Delete Bin "${_activeBinFilter.split('/').last}"',
+                          child: InkWell(
+                            onTap: () => _deleteBin(_activeBinFilter),
+                            borderRadius: BorderRadius.circular(4),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 5, vertical: 1.5),
+                              decoration: BoxDecoration(
+                                color: Colors.redAccent.withAlpha(30),
+                                borderRadius: BorderRadius.circular(4),
+                                border: Border.all(
+                                    color: Colors.redAccent.withAlpha(110)),
+                              ),
+                              child: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(Icons.delete_outline_rounded,
+                                      size: 10.5, color: Colors.redAccent),
+                                  SizedBox(width: 2),
+                                  Text('Delete Bin',
+                                      style: TextStyle(
+                                          fontSize: 8.5,
+                                          fontWeight: FontWeight.bold,
+                                          color: Colors.redAccent)),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
+                ],
               ],
             ),
           ),
@@ -2700,7 +3085,7 @@ class _HomeScreenState extends State<HomeScreen>
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onDoubleTap: _isProcessing ? null : _importAnyResource,
-              child: visibleItems.isEmpty
+              child: (visibleItems.isEmpty && directSubBins.isEmpty)
                   ? Center(
                       child: Padding(
                         padding: const EdgeInsets.all(12),
@@ -2732,6 +3117,8 @@ class _HomeScreenState extends State<HomeScreen>
                   : ListView(
                       padding: const EdgeInsets.all(6),
                       children: [
+                        for (final sb in directSubBins)
+                          _subBinFolderTile(sb),
                         for (final item in visibleItems)
                           _draggableMediaTile(item),
                         const SizedBox(height: 16),
@@ -2923,28 +3310,156 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  Widget _binChip(String key, String label) {
-    final active = _activeBinFilter == key;
-    return InkWell(
-      onTap: () => setState(() => _activeBinFilter = key),
-      borderRadius: BorderRadius.circular(4),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2.5),
-        decoration: BoxDecoration(
-          color: active
-              ? const Color(0xFF06B6D4).withAlpha(40)
-              : Colors.white.withAlpha(8),
-          borderRadius: BorderRadius.circular(4),
-          border: Border.all(
-            color: active ? const Color(0xFF06B6D4) : Colors.white12,
+  Widget _subBinFolderTile(String subBinPath) {
+    final shortName = subBinPath.split('/').last;
+    final count = _mediaPool
+        .where((m) =>
+            m.binName == subBinPath || m.binName.startsWith('$subBinPath/'))
+        .length;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 4),
+      decoration: BoxDecoration(
+        color: Colors.amberAccent.withAlpha(16),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: Colors.amberAccent.withAlpha(65)),
+      ),
+      child: InkWell(
+        onTap: () => setState(() => _activeBinFilter = subBinPath),
+        borderRadius: BorderRadius.circular(6),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+          child: Row(
+            children: [
+              const Icon(Icons.folder_rounded,
+                  size: 14, color: Colors.amberAccent),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '$shortName ($count)',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.amberAccent,
+                  ),
+                ),
+              ),
+              Tooltip(
+                message: 'Create Sub-Bin inside "$shortName"',
+                child: InkWell(
+                  onTap: () =>
+                      _showCreateBinDialog(defaultParent: subBinPath),
+                  child: const Padding(
+                    padding: EdgeInsets.all(2),
+                    child: Icon(Icons.create_new_folder_rounded,
+                        size: 12.5, color: Color(0xFF06B6D4)),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 3),
+              Tooltip(
+                message: 'Delete Bin "$shortName"',
+                child: InkWell(
+                  onTap: () => _deleteBin(subBinPath),
+                  child: const Padding(
+                    padding: EdgeInsets.all(2),
+                    child: Icon(Icons.delete_outline_rounded,
+                        size: 12.5, color: Colors.redAccent),
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 9,
-            fontWeight: active ? FontWeight.bold : FontWeight.normal,
-            color: active ? const Color(0xFF06B6D4) : Colors.white60,
+      ),
+    );
+  }
+
+  Widget _binChip(String key, String label) {
+    final active = _activeBinFilter == key;
+    final canDelete = key != 'ALL' && key != 'Main Bin';
+    return GestureDetector(
+      onSecondaryTapUp: key == 'ALL'
+          ? null
+          : (d) async {
+              final choice = await showMenu<String>(
+                context: context,
+                color: const Color(0xFF151E32),
+                position: RelativeRect.fromLTRB(
+                  d.globalPosition.dx,
+                  d.globalPosition.dy,
+                  d.globalPosition.dx + 1,
+                  d.globalPosition.dy + 1,
+                ),
+                items: [
+                  PopupMenuItem(
+                    value: 'sub_bin',
+                    child: Row(children: [
+                      const Icon(Icons.create_new_folder_rounded,
+                          size: 14, color: Color(0xFF06B6D4)),
+                      const SizedBox(width: 7),
+                      Text('New Sub-Bin inside "${key.split('/').last}"',
+                          style: const TextStyle(fontSize: 11.5)),
+                    ]),
+                  ),
+                  if (canDelete)
+                    PopupMenuItem(
+                      value: 'delete_bin',
+                      child: Row(children: [
+                        const Icon(Icons.delete_outline_rounded,
+                            size: 14, color: Colors.redAccent),
+                        const SizedBox(width: 7),
+                        Text('Delete Bin "${key.split('/').last}"',
+                            style: const TextStyle(
+                                fontSize: 11.5, color: Colors.redAccent)),
+                      ]),
+                    ),
+                ],
+              );
+              if (choice == 'sub_bin') {
+                await _showCreateBinDialog(defaultParent: key);
+              } else if (choice == 'delete_bin') {
+                _deleteBin(key);
+              }
+            },
+      child: InkWell(
+        onTap: () => setState(() => _activeBinFilter = key),
+        borderRadius: BorderRadius.circular(4),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
+          decoration: BoxDecoration(
+            color: active
+                ? const Color(0xFF06B6D4).withAlpha(40)
+                : Colors.white.withAlpha(8),
+            borderRadius: BorderRadius.circular(4),
+            border: Border.all(
+              color: active ? const Color(0xFF06B6D4) : Colors.white12,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 9,
+                  fontWeight: active ? FontWeight.bold : FontWeight.normal,
+                  color: active ? const Color(0xFF06B6D4) : Colors.white60,
+                ),
+              ),
+              if (canDelete) ...[
+                const SizedBox(width: 4),
+                Tooltip(
+                  message: 'Delete Bin',
+                  child: InkWell(
+                    onTap: () => _deleteBin(key),
+                    child: const Icon(Icons.close_rounded,
+                        size: 10.5, color: Colors.redAccent),
+                  ),
+                ),
+              ],
+            ],
           ),
         ),
       ),
@@ -4644,6 +5159,8 @@ class _HomeScreenState extends State<HomeScreen>
                                 _addMediaToTimeline(path, autoPlay: false),
                             onMoveClipTrack: _handleMoveClipTrack,
                             onMoveLayerTrack: _handleMoveLayerTrack,
+                            onMoveLayerToAudioTrack:
+                                _handleMoveLayerToAudioTrack,
                             onUndo: _undo,
                             onRedo: _redo,
                             onSaveProject: _saveProject,
