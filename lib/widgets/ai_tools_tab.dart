@@ -190,7 +190,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
     final int? maxHeight = (picked == 0) ? null : picked;
     final resLabel = maxHeight != null ? '${maxHeight}p' : 'Best Quality';
 
-    widget.onStatusUpdate(true, 'Downloading video ($resLabel)...', 0.12);
+    widget.onStatusUpdate(true, 'Starting download ($resLabel)...', 0.05);
     try {
       final outPath = await AiToolsService.downloadVideoUrl(
         url,
@@ -199,9 +199,10 @@ class _AiToolsTabState extends State<AiToolsTab> {
       );
       widget.onOutputReady(outPath);
       await widget.onVideoReady(outPath);
+      _urlController.clear();
       widget.onStatusUpdate(
         false,
-        'Downloaded ($resLabel): ${p.basename(outPath)}',
+        'Downloaded & Added to Timeline ($resLabel): ${p.basename(outPath)}',
         1.0,
       );
     } catch (e) {
