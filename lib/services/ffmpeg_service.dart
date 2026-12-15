@@ -231,7 +231,46 @@ class FFmpegService {
     ];
   }
 
-  /// Builds fast FFmpeg video filter chain for Resolution, Blur, Mask & Keyframes
+  /// Builds a piecewise-linear FFmpeg expression over frame time `T` for keyframe animation
+  static String _buildKeyframeExpr(List<({double t, double v})> pts) {
+    if (pts.isEmpty) return '0.500';
+    if (pts.length == 1) return pts.first.v.toStringAsFixed(3);
+    String expr = pts.last.v.toStringAsFixed(3);
+    for (int i = pts.length - 2; i >= 0; i--) {
+      final a = pts[i];
+      final b = pts[i + 1];
+      final dt = (b.t - a.t).abs() < 0.05 ? 0.05 : (b.t - a.t);
+      final t1 = b.t.toStringAsFixed(3);
+      final t0 = a.t.toStringAsFixed(3);
+      final v0 = a.v.toStringAsFixed(3);
+      final dv = (b.v - a.v).toStringAsFixed(3);
+      final dtStr = dt.toStringAsFixed(3);
+      final seg = (b.v - a.v).abs() < 0.001
+          ? v0
+          : '($v0+($dv)*(T-$t0)/$dtStr)';
+      expr = 'if(lte(T,$t1),$seg,$expr)';
+    }
+    final firstT = pts.first.t.toStringAsFixed(3);
+    final firstV = pts.first.v.toStringAsFixed(3);
+    return 'if(lte(T,$firstT),$firstV,$expr)';
+  }
+
+  static bool _hasAnimatedMaskKeyframes(AdvancedEffectsData? fx) {
+    if (fx == null || fx.maskType == 'none' || fx.keyframes.length < 2) {
+      return false;
+    }
+    final first = fx.keyframes.first;
+    for (final k in fx.keyframes) {
+      if ((k.maskSize - first.maskSize).abs() > 0.005 ||
+          (k.maskX - first.maskX).abs() > 0.005 ||
+          (k.maskY - first.maskY).abs() > 0.005) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Builds fast FFmpeg video filter chain for Resolution, Blur, Static Rect/Split Masks
   static List<String> buildAdvancedExportFilters({
     int? targetHeight,
     AdvancedEffectsData? fx,
@@ -260,13 +299,27 @@ class FFmpegService {
       }
     }
 
-    // 3. Fast Rectangular & Split Masks (Circle mask is handled via fast scale2ref overlay)
-    if (fx.maskType != 'none' && fx.maskType != 'circle') {
+    // 3. Fast Static Rectangular & Split Masks (Circle & Animated Keyframe Masks use scale2ref overlay)
+    if (fx.maskType != 'none' &&
+        fx.maskType != 'circle' &&
+        !_hasAnimatedMaskKeyframes(fx)) {
       final s = (fx.keyframes.isNotEmpty
               ? fx.keyframes.last.maskSize
               : fx.maskSize)
           .clamp(0.1, 1.0);
+      final mx = (fx.keyframes.isNotEmpty
+              ? fx.keyframes.last.maskX
+              : fx.maskX)
+          .clamp(0.0, 1.0);
+      final my = (fx.keyframes.isNotEmpty
+              ? fx.keyframes.last.maskY
+              : fx.maskY)
+          .clamp(0.0, 1.0);
       final sStr = s.toStringAsFixed(3);
+      final x0 = (mx - s / 2.0).clamp(0.0, 1.0).toStringAsFixed(3);
+      final y0 = (my - s / 2.0).clamp(0.0, 1.0).toStringAsFixed(3);
+      final x1 = (mx + s / 2.0).clamp(0.0, 1.0).toStringAsFixed(3);
+      final y1 = (my + s / 2.0).clamp(0.0, 1.0).toStringAsFixed(3);
 
       if (fx.maskType == 'split_h') {
         if (fx.maskInvert) {
@@ -281,18 +334,18 @@ class FFmpegService {
           filters.add('drawbox=x=iw*$sStr:y=0:w=iw:h=ih:color=black:t=fill');
         }
       } else {
-        // Rectangle mask
+        // Rectangle mask with custom center (maskX, maskY)
         if (fx.maskInvert) {
           filters.add(
-            'drawbox=x=(iw-iw*$sStr)/2:y=(ih-ih*$sStr)/2:'
+            'drawbox=x=iw*$x0:y=ih*$y0:'
             'w=iw*$sStr:h=ih*$sStr:color=black:t=fill',
           );
         } else {
           filters.add(
-            'drawbox=x=0:y=0:w=iw:h=(ih-ih*$sStr)/2:color=black:t=fill,'
-            'drawbox=x=0:y=(ih+ih*$sStr)/2:w=iw:h=ih:color=black:t=fill,'
-            'drawbox=x=0:y=0:w=(iw-iw*$sStr)/2:h=ih:color=black:t=fill,'
-            'drawbox=x=(iw+iw*$sStr)/2:y=0:w=iw:h=ih:color=black:t=fill',
+            'drawbox=x=0:y=0:w=iw:h=ih*$y0:color=black:t=fill,'
+            'drawbox=x=0:y=ih*$y1:w=iw:h=ih:color=black:t=fill,'
+            'drawbox=x=0:y=0:w=iw*$x0:h=ih:color=black:t=fill,'
+            'drawbox=x=iw*$x1:y=0:w=iw:h=ih:color=black:t=fill',
           );
         }
       }
@@ -1101,33 +1154,130 @@ class FFmpegService {
             vLabel = 'v_fx';
           }
 
-          // 0b. Ultra-Fast Circle Mask (160x160 pre-cached mask + native scale2ref overlay)
-          if (clipEffects != null && clipEffects.maskType == 'circle') {
-            final s = (clipEffects.keyframes.isNotEmpty
-                    ? clipEffects.keyframes.last.maskSize
-                    : clipEffects.maskSize)
-                .clamp(0.1, 1.0);
-            final sStr = s.toStringAsFixed(3);
+          // 0b. Chroma Key (Green / Blue Screen Removal + Optional Despill)
+          if (clipEffects != null && clipEffects.chromaKeyEnabled) {
+            final ckHex =
+                clipEffects.chromaKeyColor == 'blue' ? '0x0000FF' : '0x00FF00';
+            final despillType =
+                clipEffects.chromaKeyColor == 'blue' ? 'blue' : 'green';
+            final sim =
+                clipEffects.chromaSimilarity.clamp(0.05, 0.80).toStringAsFixed(2);
+            final blend =
+                clipEffects.chromaBlend.clamp(0.0, 0.60).toStringAsFixed(2);
+            final despillPart =
+                clipEffects.chromaDespill ? ',despill=type=$despillType' : '';
+            filters.add(
+                '[$vLabel]chromakey=$ckHex:$sim:$blend$despillPart[v_ck_alpha]');
+            filters.add('color=c=black:s=16x16[ck_bg_raw]');
+            filters.add('[ck_bg_raw][v_ck_alpha]scale2ref[ck_bg_s][v_ck_ref]');
+            filters.add(
+                '[ck_bg_s][v_ck_ref]overlay=0:0:shortest=1:format=auto[v_ck_out]');
+            vLabel = 'v_ck_out';
+          }
+
+          // 0c. Animated Keyframe Masks (All Shapes) OR Ultra-Fast Static Circle Mask
+          if (clipEffects != null &&
+              clipEffects.maskType != 'none' &&
+              (clipEffects.maskType == 'circle' ||
+                  _hasAnimatedMaskKeyframes(clipEffects))) {
+            final isAnimated = _hasAnimatedMaskKeyframes(clipEffects);
             final innerAlpha = clipEffects.maskInvert ? '255' : '0';
             final outerAlpha = clipEffects.maskInvert ? '0' : '255';
-            filters.add(
-              "color=c=black:s=160x160:d=0.04,format=rgba,"
-              "geq=r='0':g='0':b='0':"
-              "a='if(lte(hypot((X-W/2)/(W*$sStr/2),(Y-H/2)/(H*$sStr/2)),1),$innerAlpha,$outerAlpha)',"
-              "loop=loop=-1:size=1:start=0[msk_raw]",
-            );
+
+            String sExpr;
+            String xExpr;
+            String yExpr;
+            if (isAnimated) {
+              sExpr = _buildKeyframeExpr([
+                for (final k in clipEffects.keyframes)
+                  (t: k.timeSec, v: k.maskSize.clamp(0.05, 1.0)),
+              ]);
+              xExpr = _buildKeyframeExpr([
+                for (final k in clipEffects.keyframes)
+                  (t: k.timeSec, v: k.maskX.clamp(0.0, 1.0)),
+              ]);
+              yExpr = _buildKeyframeExpr([
+                for (final k in clipEffects.keyframes)
+                  (t: k.timeSec, v: k.maskY.clamp(0.0, 1.0)),
+              ]);
+            } else {
+              final s = (clipEffects.keyframes.isNotEmpty
+                      ? clipEffects.keyframes.last.maskSize
+                      : clipEffects.maskSize)
+                  .clamp(0.1, 1.0);
+              final mx = (clipEffects.keyframes.isNotEmpty
+                      ? clipEffects.keyframes.last.maskX
+                      : clipEffects.maskX)
+                  .clamp(0.0, 1.0);
+              final my = (clipEffects.keyframes.isNotEmpty
+                      ? clipEffects.keyframes.last.maskY
+                      : clipEffects.maskY)
+                  .clamp(0.0, 1.0);
+              sExpr = s.toStringAsFixed(3);
+              xExpr = mx.toStringAsFixed(3);
+              yExpr = my.toStringAsFixed(3);
+            }
+
+            String insideCond;
+            switch (clipEffects.maskType) {
+              case 'circle':
+                insideCond =
+                    'lte(hypot((X-W*($xExpr))/(W*($sExpr)/2),(Y-H*($yExpr))/(H*($sExpr)/2)),1)';
+                break;
+              case 'split_h':
+                insideCond = 'lte(Y,H*($sExpr))';
+                break;
+              case 'split_v':
+                insideCond = 'lte(X,W*($sExpr))';
+                break;
+              default: // rectangle
+                insideCond =
+                    'lte(abs(X-W*($xExpr)),W*($sExpr)/2)*lte(abs(Y-H*($yExpr)),H*($sExpr)/2)';
+                break;
+            }
+
+            if (isAnimated) {
+              final safeDur = (dur > 0.5 ? dur : 60.0).toStringAsFixed(2);
+              filters.add(
+                "color=c=black:s=240x135:d=$safeDur:r=25,format=rgba,"
+                "geq=r='0':g='0':b='0':"
+                "a='if($insideCond,$innerAlpha,$outerAlpha)'[msk_raw]",
+              );
+            } else {
+              filters.add(
+                "color=c=black:s=160x160:d=0.04,format=rgba,"
+                "geq=r='0':g='0':b='0':"
+                "a='if($insideCond,$innerAlpha,$outerAlpha)',"
+                "loop=loop=-1:size=1:start=0[msk_raw]",
+              );
+            }
             filters.add('[msk_raw][$vLabel]scale2ref[msk_s][v_mref]');
             filters.add('[v_mref][msk_s]overlay=0:0:shortest=1[v_cmask]');
             vLabel = 'v_cmask';
           }
 
-          // 1. Image / Logo Overlays
+          // 1. Image / Logo Overlays (Supports Chroma Key on Image Layers too!)
           for (int i = 0; i < imageLayers.length; i++) {
             final img = imageLayers[i];
+            final imgFx = EffectsStore.of(img.id);
             final scaledTag = 'img_s$i';
             final nextV = 'v_img$i';
-            filters.add(
-                '[$inputIdx:v]scale=${img.size}:-1:flags=bilinear[$scaledTag]');
+            final imgChain = <String>['scale=${img.size}:-1:flags=bilinear'];
+            if (imgFx.chromaKeyEnabled) {
+              final ckHex =
+                  imgFx.chromaKeyColor == 'blue' ? '0x0000FF' : '0x00FF00';
+              final despillType =
+                  imgFx.chromaKeyColor == 'blue' ? 'blue' : 'green';
+              final sim =
+                  imgFx.chromaSimilarity.clamp(0.05, 0.80).toStringAsFixed(2);
+              final blend =
+                  imgFx.chromaBlend.clamp(0.0, 0.60).toStringAsFixed(2);
+              imgChain.add('chromakey=$ckHex:$sim:$blend');
+              if (imgFx.chromaDespill) {
+                imgChain.add('despill=type=$despillType');
+              }
+            }
+            filters.add('[$inputIdx:v]${imgChain.join(',')}[$scaledTag]');
             filters.add(
               "[$vLabel][$scaledTag]overlay="
               "x='(W-w)*${img.xPos.toStringAsFixed(3)}':"
