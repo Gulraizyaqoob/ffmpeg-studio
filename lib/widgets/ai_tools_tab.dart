@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
 import '../services/ai_tools_service.dart';
 
@@ -36,6 +37,11 @@ class _AiToolsTabState extends State<AiToolsTab> {
   String _selectedKokoroVoice = 'am_adam';
   double _edgeRatePercent = 0.0; // -30% to +30%
   double _kokoroSpeed = 1.0; // 0.7x to 1.4x
+
+  // Video Background Removal (RVM MobileNetV3) state
+  String _videoBgMode = 'green'; // green, blur, black, blue, image, transparent
+  String _videoBgQuality = 'fast'; // fast, high
+  String? _customBgImagePath;
 
   @override
   void dispose() {
@@ -84,6 +90,55 @@ class _AiToolsTabState extends State<AiToolsTab> {
     } catch (e) {
       if (!AiToolsService.isCancelRequested) {
         widget.onStatusUpdate(false, 'Error: $e', 0.0);
+      }
+    }
+  }
+
+  Future<void> _pickCustomBgImage() async {
+    final res = await FilePicker.platform.pickFiles(
+      dialogTitle: 'Select Background Image for Video',
+      type: FileType.image,
+    );
+    if (res != null && res.files.single.path != null && mounted) {
+      setState(() => _customBgImagePath = res.files.single.path!);
+    }
+  }
+
+  Future<void> _runVideoBgRemoval() async {
+    final vid = widget.activeVideoPath;
+    if (vid == null || widget.isProcessing) return;
+    if (_videoBgMode == 'image' && _customBgImagePath == null) {
+      widget.onStatusUpdate(
+        false,
+        'Please pick a background image first.',
+        0.0,
+      );
+      return;
+    }
+
+    widget.onStatusUpdate(
+      true,
+      'Preparing AI Video Background Removal (RVM)...',
+      0.04,
+    );
+    try {
+      final outPath = await AiToolsService.removeVideoBackground(
+        vid,
+        bgMode: _videoBgMode,
+        qualityMode: _videoBgQuality,
+        customBgImagePath: _customBgImagePath,
+        onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
+      );
+      widget.onOutputReady(outPath);
+      await widget.onVideoReady(outPath);
+      widget.onStatusUpdate(
+        false,
+        'Video BG Removed & Added to Timeline: ${p.basename(outPath)}',
+        1.0,
+      );
+    } catch (e) {
+      if (!AiToolsService.isCancelRequested) {
+        widget.onStatusUpdate(false, 'Video BG Error: $e', 0.0);
       }
     }
   }
@@ -247,6 +302,132 @@ class _AiToolsTabState extends State<AiToolsTab> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        // 0. AI VIDEO BACKGROUND REMOVAL (Robust Video Matting — Universal Fast Offline AI)
+        _card(
+          'AI Video Background Removal (RVM • Offline)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'CapCut-style flicker-free human cutout (works on any PC without admin rights).',
+                style: TextStyle(fontSize: 10, color: Colors.white60),
+              ),
+              const SizedBox(height: 7),
+              Row(
+                children: [
+                  Expanded(
+                    flex: 3,
+                    child: DropdownButtonFormField<String>(
+                      value: _videoBgMode,
+                      isDense: true,
+                      isExpanded: true,
+                      dropdownColor: const Color(0xFF0F172A),
+                      style: const TextStyle(fontSize: 11, color: Colors.white),
+                      decoration: const InputDecoration(
+                        labelText: 'Background Style',
+                      ),
+                      items: const [
+                        DropdownMenuItem(
+                          value: 'green',
+                          child: Text('Green Screen (Chroma Ready)'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'blur',
+                          child: Text('Blur Background (DSLR)'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'black',
+                          child: Text('Solid Black Studio'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'blue',
+                          child: Text('Blue Screen'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'image',
+                          child: Text('Custom Image Background'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'transparent',
+                          child: Text('Transparent Video (.WebM)'),
+                        ),
+                      ],
+                      onChanged: widget.isProcessing
+                          ? null
+                          : (v) => setState(() => _videoBgMode = v ?? 'green'),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    flex: 2,
+                    child: DropdownButtonFormField<String>(
+                      value: _videoBgQuality,
+                      isDense: true,
+                      isExpanded: true,
+                      dropdownColor: const Color(0xFF0F172A),
+                      style: const TextStyle(fontSize: 11, color: Colors.white),
+                      decoration: const InputDecoration(
+                        labelText: 'Speed / Quality',
+                      ),
+                      items: const [
+                        DropdownMenuItem(
+                          value: 'fast',
+                          child: Text('Fast (Balanced)'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'high',
+                          child: Text('High Quality'),
+                        ),
+                      ],
+                      onChanged: widget.isProcessing
+                          ? null
+                          : (v) =>
+                              setState(() => _videoBgQuality = v ?? 'fast'),
+                    ),
+                  ),
+                ],
+              ),
+              if (_videoBgMode == 'image') ...[
+                const SizedBox(height: 6),
+                OutlinedButton.icon(
+                  onPressed: widget.isProcessing ? null : _pickCustomBgImage,
+                  icon: const Icon(Icons.image_rounded, size: 13.5),
+                  label: Text(
+                    _customBgImagePath == null
+                        ? 'Pick Background Photo (JPG / PNG)'
+                        : p.basename(_customBgImagePath!),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 10.5),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 7),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF22C55E),
+                  foregroundColor: Colors.black,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  minimumSize: Size.zero,
+                ),
+                onPressed: (widget.isProcessing ||
+                        !widget.hasVideos ||
+                        (_videoBgMode == 'image' &&
+                            _customBgImagePath == null))
+                    ? null
+                    : _runVideoBgRemoval,
+                icon: const Icon(Icons.auto_fix_high_rounded, size: 15),
+                label: const Text(
+                  'Remove Video Background (1-Click AI)',
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+          accent: const Color(0xFF22C55E),
+        ),
+
         // 1. AI VOICEOVER STUDIO (Edge-TTS Urdu/Hindi + Kokoro-TTS Offline English)
         _card(
           'AI Voiceover Studio (Urdu / Hindi & Kokoro English)',
