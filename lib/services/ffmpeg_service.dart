@@ -920,6 +920,55 @@ class FFmpegService {
     }
   }
 
+  /// Generates a fast, ultra-lightweight Black Video (or Color Matte) clip
+  /// that can be stretched to any length on the timeline (Premiere Pro style)
+  static Future<String> createBlackVideo({
+    int width = 1920,
+    int height = 1080,
+    int fps = 24,
+    double sourceClipSec = 5.0,
+    String colorHex = 'black',
+    String? customName,
+  }) async {
+    final safeW = (width ~/ 2) * 2;
+    final safeH = (height ~/ 2) * 2;
+    final safeFps = fps.clamp(12, 60);
+    final safeDur = sourceClipSec.clamp(1.0, 60.0);
+
+    final appData = Platform.environment['LOCALAPPDATA'] ??
+        p.dirname(Platform.resolvedExecutable);
+    final dir = customOutputDir ??
+        p.join(appData, 'FFmpegStudioPro', 'black_videos');
+    Directory(dir).createSync(recursive: true);
+
+    final stamp = DateTime.now().millisecondsSinceEpoch % 100000;
+    final cleanName = (customName ?? 'black_video_${safeW}x${safeH}')
+        .replaceAll(RegExp(r'[^\w\-]+'), '_');
+    final outPath = p.join(dir, '${cleanName}_$stamp.mp4');
+    final ffColor = colorHex == 'black' ? 'black' : _toFfmpegColor(colorHex);
+
+    await _runWithProgress([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=$ffColor:s=${safeW}x$safeH:r=$safeFps:d=${safeDur.toStringAsFixed(2)}',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-crf',
+      '32',
+      '-pix_fmt',
+      'yuv420p',
+      '-movflags',
+      '+faststart',
+      outPath,
+    ]);
+
+    return outPath;
+  }
+
   /// Batch Runner
   static Future<List<String>> runBatch(
     List<String> inputs,
@@ -1064,10 +1113,19 @@ class FFmpegService {
     int? targetHeight,
     String aspectRatioMode = 'auto',
     String aspectFitMode = 'fit',
+    double? baseClipDurationSec,
     AdvancedEffectsData? clipEffects,
     void Function(double progress)? onProgress,
   }) async {
-    final dur = await _probeDuration(baseVideo);
+    final probedDur = await _probeDuration(baseVideo);
+    final isStretchedLoop = baseClipDurationSec != null &&
+        baseClipDurationSec > (probedDur + 0.25);
+    final isShortenedTrim = baseClipDurationSec != null &&
+        baseClipDurationSec > 0.2 &&
+        baseClipDurationSec < (probedDur - 0.25);
+    final dur = (isStretchedLoop || isShortenedTrim)
+        ? baseClipDurationSec
+        : probedDur;
     final hasBaseAudio = await _probeHasAudio(baseVideo);
     final ratioSuffix = aspectRatioMode != 'auto'
         ? '_${aspectRatioMode.replaceAll(':', 'x')}'
@@ -1118,7 +1176,20 @@ class FFmpegService {
     try {
       await _runWithGpuFallback(
         (activeGpu) {
-          final args = <String>['-y', '-i', baseVideo];
+          final args = <String>[
+            '-y',
+            if (isStretchedLoop) ...[
+              '-stream_loop',
+              '-1',
+              '-t',
+              baseClipDurationSec.toStringAsFixed(3),
+            ] else if (isShortenedTrim) ...[
+              '-t',
+              baseClipDurationSec.toStringAsFixed(3),
+            ],
+            '-i',
+            baseVideo,
+          ];
           for (final img in imageLayers) {
             args.addAll(['-i', img.content]);
           }
@@ -1540,8 +1611,8 @@ class FFmpegService {
             args.addAll(['-filter_complex', filters.join(';')]);
           }
 
-          // Smart Stream Copy when video has zero visual filters
-          if (vLabel == '0:v') {
+          // Smart Stream Copy when video has zero visual filters (skip copy if stretched loop)
+          if (vLabel == '0:v' && !isStretchedLoop) {
             args.addAll(['-map', '0:v', '-c:v', 'copy']);
           } else {
             args.addAll(['-map', '[$vLabel]', ..._videoEncodeArgs(activeGpu, 20)]);
