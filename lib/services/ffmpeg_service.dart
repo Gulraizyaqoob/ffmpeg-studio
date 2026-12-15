@@ -1,6 +1,7 @@
 import '../widgets/properties_panel.dart';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
@@ -365,6 +366,75 @@ class FFmpegService {
     }
   }
 
+  /// Probes video dimensions so ASS PlayRes matches exact aspect ratio (16:9, 9:16, 1:1)
+  static Future<({int playResX, int playResY})> _probeAssPlayRes(
+      String inputPath) async {
+    try {
+      final res = await Process.run(ffmpegPath, ['-i', inputPath]);
+      final err = res.stderr.toString();
+      final m = RegExp(r'Video:.*?,\s*(\d{2,5})x(\d{2,5})').firstMatch(err);
+      if (m != null) {
+        final w = int.tryParse(m.group(1)!) ?? 1920;
+        final h = int.tryParse(m.group(2)!) ?? 1080;
+        if (w > 0 && h > 0) {
+          final isRotated =
+              RegExp(r'rotation of\s+-?(?:90|270)', caseSensitive: false)
+                  .hasMatch(err);
+          final effW = isRotated ? h : w;
+          final effH = isRotated ? w : h;
+          if (effW >= effH) {
+            return (
+              playResX: (1080.0 * effW / effH).round().clamp(1080, 3240),
+              playResY: 1080,
+            );
+          } else {
+            return (
+              playResX: 1080,
+              playResY: (1080.0 * effH / effW).round().clamp(1080, 3240),
+            );
+          }
+        }
+      }
+    } catch (_) {}
+    return (playResX: 1920, playResY: 1080);
+  }
+
+  static String _toAssInlineBgr(dynamic color) {
+    final b = (color.blue as int).toRadixString(16).padLeft(2, '0').toUpperCase();
+    final g = (color.green as int).toRadixString(16).padLeft(2, '0').toUpperCase();
+    final r = (color.red as int).toRadixString(16).padLeft(2, '0').toUpperCase();
+    return '&H$b$g$r&';
+  }
+
+  static String _toAssInlineAlpha(double opacity) {
+    final a = ((1.0 - opacity.clamp(0.0, 1.0)) * 255)
+        .round()
+        .clamp(0, 255)
+        .toRadixString(16)
+        .padLeft(2, '0')
+        .toUpperCase();
+    return '&H$a&';
+  }
+
+  /// Builds a clean ASS vector drawing rounded rectangle path (0..w, 0..h)
+  /// Replaces libass BorderStyle=3 so Urdu/Nastaleeq boxes are 100% smooth & unbroken
+  static String _buildRoundedRectAssPath(int w, int h, int radius) {
+    final r = math.min(radius, math.min(w ~/ 2, h ~/ 2)).clamp(0, 200);
+    if (r <= 1) {
+      return 'm 0 0 l $w 0 l $w $h l 0 $h';
+    }
+    final k = (r * 0.448).round();
+    return 'm $r 0 '
+        'l ${w - r} 0 '
+        'b ${w - k} 0 $w $k $w $r '
+        'l $w ${h - r} '
+        'b $w ${h - k} ${w - k} $h ${w - r} $h '
+        'l $r $h '
+        'b $k $h 0 ${h - k} 0 ${h - r} '
+        'l 0 $r '
+        'b 0 $k $k 0 $r 0';
+  }
+
   static Future<void> _runWithProgress(
     List<String> args, {
     double? totalDurationSec,
@@ -426,13 +496,16 @@ class FFmpegService {
     }
   }
 
-  /// Generates an animated .ASS subtitle file supporting 5 animation templates,
-  /// custom colors, stroke outline, semi-transparent background box & Nastaleeq fonts
+  /// Generates an animated .ASS subtitle file supporting ALL 6 animation templates
+  /// (including CapCut Word-by-Word Karaoke), smooth rounded vector background boxes
+  /// (fixes broken Urdu/Nastaleeq boxes), custom colors, stroke outline & RTL fonts
   static Future<String> generateAnimatedAssFile(
     List<CaptionItem> captions,
     CaptionTrackStyle style,
-    String outputAssPath,
-  ) async {
+    String outputAssPath, {
+    int playResX = 1920,
+    int playResY = 1080,
+  }) async {
     String fontName = 'Arial';
     final fPath = style.effectiveFontPath;
     if (fPath != null && fPath.isNotEmpty && File(fPath).existsSync()) {
@@ -440,6 +513,10 @@ class FFmpegService {
     }
 
     final primaryCol = ColorUtils.parseColor(style.textColorHex);
+    final hiHex = style.karaokeHighlightColorHex.trim().isEmpty
+        ? '#06B6D4'
+        : style.karaokeHighlightColorHex;
+    final hiCol = ColorUtils.parseColor(hiHex);
     final strokeCol = ColorUtils.parseColor(style.strokeColorHex);
     final bgCol = ColorUtils.parseColor(style.bgColorHex);
 
@@ -447,43 +524,101 @@ class FFmpegService {
     final strokeAss = ColorUtils.toAssColor(strokeCol);
     final bgAss = ColorUtils.toAssColorWithOpacity(bgCol, style.bgOpacity);
 
-    // Scale UI font size (18..48) to crisp 1080p PlayResY coordinates
+    final baseBgr = _toAssInlineBgr(primaryCol);
+    final hiBgr = _toAssInlineBgr(hiCol);
+    final bgBgr = _toAssInlineBgr(bgCol);
+    final bgAlpha = _toAssInlineAlpha(style.bgOpacity);
+
+    // Scale UI font size (16..48) crisply relative to video short edge (1080px base)
     final assFontSize = (style.fontSize * 2.4).round().clamp(34, 130);
     final assStroke =
         style.hasStroke ? (style.strokeWidth * 1.8).clamp(0.5, 14.0) : 0.0;
     final boldFlag = style.isBold ? -1 : 0;
-    final yPx = (style.yPosition.clamp(0.10, 0.94) * 1080).round();
+    final centerX = playResX ~/ 2;
+    final yPx = (style.yPosition.clamp(0.10, 0.94) * playResY).round();
+    final isPill = style.animationTemplate == 'highlight_pill';
+    final isKaraoke = style.animationTemplate == 'karaoke';
     final drawBox =
-        (style.hasBackgroundBox || style.animationTemplate == 'highlight_pill') &&
-            style.bgOpacity > 0.04;
-    final boxPadding =
-        style.animationTemplate == 'highlight_pill' ? 18 : 12;
+        (style.hasBackgroundBox || isPill) && style.bgOpacity > 0.04;
 
-    String buildAnimTag() {
+    final maxBoxW = (playResX * 0.88).round().clamp(320, playResX - 40);
+    final rtlRx = RegExp(r'[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]');
+
+    ({int w, int h, int r}) estimateBoxSize(String rawText) {
+      final hasRtlScript = style.isRtl || rtlRx.hasMatch(rawText);
+      final padX = (assFontSize * (isPill ? 0.90 : 0.65)).round();
+      final padY = (assFontSize * (isPill ? 0.36 : 0.28)).round();
+      final maxInnerW = (maxBoxW - padX * 2).clamp(200, maxBoxW);
+
+      final rawLines = rawText.split('\n');
+      double maxLineW = 0.0;
+      int totalVisualLines = 0;
+
+      for (final ln in rawLines) {
+        final t = ln.trim();
+        if (t.isEmpty) continue;
+        double lw = 0.0;
+        for (final rune in t.runes) {
+          final ch = String.fromCharCode(rune);
+          if (ch == ' ') {
+            lw += assFontSize * 0.32;
+          } else if (rtlRx.hasMatch(ch)) {
+            lw += assFontSize * 0.50;
+          } else if (RegExp(r'[A-ZMW@#%]').hasMatch(ch)) {
+            lw += assFontSize * 0.64;
+          } else if (RegExp(r'[ilI1.,!|:\x27]').hasMatch(ch)) {
+            lw += assFontSize * 0.30;
+          } else {
+            lw += assFontSize * 0.56;
+          }
+        }
+        if (style.isBold) lw *= 1.05;
+        final wrappedLines = math.max(1, (lw / maxInnerW).ceil());
+        totalVisualLines += wrappedLines;
+        final clampedW = math.min(lw, maxInnerW.toDouble());
+        if (clampedW > maxLineW) maxLineW = clampedW;
+      }
+
+      if (totalVisualLines == 0) totalVisualLines = 1;
+      final lineH = assFontSize * (hasRtlScript ? 1.52 : 1.26);
+      final boxW = (maxLineW + padX * 2)
+          .round()
+          .clamp((assFontSize * 2.6).round(), maxBoxW);
+      final boxH = (totalVisualLines * lineH + padY * 2)
+          .round()
+          .clamp((assFontSize * 1.45).round(), (playResY * 0.45).round());
+      final radius = isPill ? (boxH ~/ 2) : 22;
+      return (w: boxW, h: boxH, r: radius);
+    }
+
+    String buildAnimInnerTag() {
       switch (style.animationTemplate) {
         case 'pop_up':
-          return r'{\an5\pos(960,' '$yPx' r')\fscx65\fscy65\t(0,110,\fscx112\fscy112)\t(110,200,\fscx100\fscy100)}';
+          return r'\an5\pos(' '$centerX,$yPx' r')\fscx65\fscy65\t(0,110,\fscx112\fscy112)\t(110,200,\fscx100\fscy100)';
         case 'zoom_in':
-          return r'{\an5\pos(960,' '$yPx' r')\fscx82\fscy82\t(0,220,\fscx100\fscy100)\fad(120,100)}';
+          return r'\an5\pos(' '$centerX,$yPx' r')\fscx82\fscy82\t(0,220,\fscx100\fscy100)\fad(120,100)';
         case 'slide_up':
-          final startY = (yPx + 48).clamp(0, 1080);
-          return r'{\an5\move(960,' '$startY,960,$yPx,0,180' r')\fad(140,100)}';
+          final startY = (yPx + 48).clamp(0, playResY);
+          return r'\an5\move(' '$centerX,$startY,$centerX,$yPx,0,180' r')\fad(140,100)';
         case 'fade':
-          return r'{\an5\pos(960,' '$yPx' r')\fad(220,220)}';
+          return r'\an5\pos(' '$centerX,$yPx' r')\fad(220,220)';
         case 'highlight_pill':
-          return r'{\an5\pos(960,' '$yPx' r')\fscx92\fscy92\t(0,130,\fscx100\fscy100)}';
+          return r'\an5\pos(' '$centerX,$yPx' r')\fscx92\fscy92\t(0,130,\fscx100\fscy100)';
+        case 'karaoke':
         default:
-          return r'{\an5\pos(960,' '$yPx' r')}';
+          return r'\an5\pos(' '$centerX,$yPx' r')';
       }
     }
 
-    final animTag = buildAnimTag();
+    final animInner = buildAnimInnerTag();
+    final animTag = '{$animInner}';
+
     final buf = StringBuffer();
     buf.writeln('[Script Info]');
     buf.writeln('Title: FFmpeg Studio Captions');
     buf.writeln('ScriptType: v4.00+');
-    buf.writeln('PlayResX: 1920');
-    buf.writeln('PlayResY: 1080');
+    buf.writeln('PlayResX: $playResX');
+    buf.writeln('PlayResY: $playResY');
     buf.writeln('ScaledBorderAndShadow: yes');
     buf.writeln('WrapStyle: 0');
     buf.writeln();
@@ -491,11 +626,11 @@ class FFmpegService {
     buf.writeln(
         'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding');
 
-    // Layer 0: Optional semi-transparent Background Box (allows BOTH Box + Text Stroke!)
+    // Layer 0: Smooth Rounded Vector Box (Never breaks on Urdu Nastaleeq glyphs!)
     buf.writeln(
-        'Style: BoxStyle,$fontName,$assFontSize,&HFF000000,&HFF000000,$bgAss,&HFF000000,$boldFlag,0,0,0,100,100,0,0,3,$boxPadding,0,5,60,60,40,1');
+        'Style: BoxDraw,Arial,20,$bgAss,&HFF000000,&HFF000000,&HFF000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1');
 
-    // Layer 1: Main Text with Optional Colored Stroke
+    // Layer 1: Main Text with Optional Colored Stroke (BorderStyle=1)
     buf.writeln(
         'Style: TextStyle,$fontName,$assFontSize,$primaryAss,&H000000FF,$strokeAss,&H80000000,$boldFlag,0,0,0,100,100,0,0,1,${assStroke.toStringAsFixed(1)},${style.hasStroke ? 1 : 2},5,60,60,40,1');
 
@@ -505,23 +640,74 @@ class FFmpegService {
         'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text');
 
     for (final cap in captions) {
-      final cleanText = cap.text
+      final safeRaw = cap.text
           .trim()
           .replaceAll('{', '(')
           .replaceAll('}', ')')
-          .replaceAll('\r\n', '\n')
-          .replaceAll('\n', r'\N');
-      if (cleanText.isEmpty) continue;
+          .replaceAll('\r\n', '\n');
+      if (safeRaw.isEmpty) continue;
 
       final startStr = CaptionItem.formatSecToAssTime(cap.startSec);
       final endStr = CaptionItem.formatSecToAssTime(cap.endSec);
+      final rtlPrefix = style.isRtl ? '\u200F' : '';
 
+      // Layer 0: Continuous smooth rounded vector background box
       if (drawBox) {
+        final box = estimateBoxSize(safeRaw);
+        final rectPath = _buildRoundedRectAssPath(box.w, box.h, box.r);
         buf.writeln(
-            'Dialogue: 0,$startStr,$endStr,BoxStyle,,0,0,0,,$animTag$cleanText');
+          'Dialogue: 0,$startStr,$endStr,BoxDraw,,0,0,0,,'
+          '{$animInner\\bord0\\shad0\\1c$bgBgr\\1a$bgAlpha\\p1}$rectPath{\\p0}',
+        );
       }
-      buf.writeln(
-          'Dialogue: 1,$startStr,$endStr,TextStyle,,0,0,0,,$animTag$cleanText');
+
+      // Layer 1: Word-by-Word Karaoke (CapCut Highlight) OR Standard Animated Caption
+      if (isKaraoke) {
+        final words = safeRaw
+            .replaceAll('\n', ' ')
+            .trim()
+            .split(RegExp(r'\s+'))
+            .where((w) => w.isNotEmpty)
+            .toList();
+
+        if (words.length <= 1) {
+          final single = words.isEmpty ? safeRaw : words.first;
+          buf.writeln(
+            'Dialogue: 1,$startStr,$endStr,TextStyle,,0,0,0,,'
+            '{\\an5\\pos($centerX,$yPx)\\1c$hiBgr\\fscx92\\fscy92\\t(0,100,\\fscx106\\fscy106)\\t(100,180,\\fscx100\\fscy100)}'
+            '$rtlPrefix$single',
+          );
+        } else {
+          final dur = (cap.endSec - cap.startSec).clamp(0.1, 9999.0);
+          final step = dur / words.length;
+
+          for (int i = 0; i < words.length; i++) {
+            final sliceStart = cap.startSec + (i * step);
+            final sliceEnd = (i == words.length - 1)
+                ? cap.endSec
+                : (cap.startSec + ((i + 1) * step));
+            final sStartStr = CaptionItem.formatSecToAssTime(sliceStart);
+            final sEndStr = CaptionItem.formatSecToAssTime(sliceEnd);
+
+            final spokenPart = words.sublist(0, i + 1).join(' ');
+            final restPart =
+                (i + 1 < words.length) ? words.sublist(i + 1).join(' ') : '';
+
+            final highlightedLine = restPart.isEmpty
+                ? '{\\an5\\pos($centerX,$yPx)}$rtlPrefix{\\1c$hiBgr}$spokenPart'
+                : '{\\an5\\pos($centerX,$yPx)}$rtlPrefix{\\1c$hiBgr}$spokenPart{\\1c$baseBgr} $restPart';
+
+            buf.writeln(
+              'Dialogue: 1,$sStartStr,$sEndStr,TextStyle,,0,0,0,,$highlightedLine',
+            );
+          }
+        }
+      } else {
+        final cleanText = safeRaw.replaceAll('\n', r'\N');
+        buf.writeln(
+          'Dialogue: 1,$startStr,$endStr,TextStyle,,0,0,0,,$animTag$rtlPrefix$cleanText',
+        );
+      }
     }
 
     await File(outputAssPath).writeAsString(buf.toString(), encoding: utf8);
@@ -542,7 +728,14 @@ class FFmpegService {
     final tempAssPath = p.join(tempDir.path, 'captions.ass');
 
     try {
-      await generateAnimatedAssFile(captions, style, tempAssPath);
+      final playRes = await _probeAssPlayRes(inputPath);
+      await generateAnimatedAssFile(
+        captions,
+        style,
+        tempAssPath,
+        playResX: playRes.playResX,
+        playResY: playRes.playResY,
+      );
       final safeAss = tempAssPath.replaceAll('\\', '/').replaceAll(':', '\\:');
 
       String fontsDirParam = '';
@@ -743,9 +936,16 @@ class FFmpegService {
 
     if (hasCaptions) {
       final effStyle = captionStyle ?? CaptionTrackStyle();
+      final playRes = await _probeAssPlayRes(baseVideo);
       tempAssDir = await Directory.systemTemp.createTemp('ff_tl_ass_');
       tempAssPath = p.join(tempAssDir.path, 'captions.ass');
-      await generateAnimatedAssFile(captions, effStyle, tempAssPath);
+      await generateAnimatedAssFile(
+        captions,
+        effStyle,
+        tempAssPath,
+        playResX: playRes.playResX,
+        playResY: playRes.playResY,
+      );
 
       final fPath = effStyle.effectiveFontPath;
       if (fPath != null && fPath.isNotEmpty && File(fPath).existsSync()) {
