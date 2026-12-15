@@ -56,8 +56,9 @@ class TimelinePanel extends StatefulWidget {
   final VoidCallback onLayerChanged;
   final void Function(String path)? onDropResource;
 
-  // Vertical Track Movement Callbacks (V1 <-> V2/V3 & A1 <-> A2/A3)
+  // Vertical Track Movement Callbacks (V1 <-> V2/V3 & A1 <-> A2/A3/A4)
   final void Function(int layerIdx, int direction)? onMoveLayerTrack;
+  final void Function(int layerIdx, int targetTrackNum)? onMoveLayerToAudioTrack;
   final void Function(VideoClipItem clip, String target, int direction)?
       onMoveClipTrack;
 
@@ -116,6 +117,7 @@ class TimelinePanel extends StatefulWidget {
     required this.onLayerChanged,
     this.onDropResource,
     this.onMoveLayerTrack,
+    this.onMoveLayerToAudioTrack,
     this.onMoveClipTrack,
     required this.onUndo,
     required this.onRedo,
@@ -227,29 +229,58 @@ class _TimelinePanelState extends State<TimelinePanel> {
     });
   }
 
-  /// Default built-in layer reordering if parent doesn't supply custom callback
+  /// Moves layers vertically across tracks (including A1 <-> A2 <-> A3 <-> A4)
   void _moveLayerVertical(int idx, int direction) {
     if (widget.onMoveLayerTrack != null) {
       widget.onMoveLayerTrack!(idx, direction);
       return;
     }
     if (idx < 0 || idx >= widget.layers.length) return;
-    final isAudio = widget.layers[idx].type == 'audio' ||
-        widget.layers[idx].type == 'empty_audio';
+    final layer = widget.layers[idx];
+    final isAudio = layer.type == 'audio' || layer.type == 'empty_audio';
 
-    // Find nearest neighbor of the same category (visual or audio)
+    if (layer.type == 'audio' && layer.position == 'a1' && direction > 0) {
+      layer.position = 'a2';
+      widget.onLayerChanged();
+      return;
+    }
+
     int step = isAudio ? direction : -direction;
     int target = idx + step;
     while (target >= 0 && target < widget.layers.length) {
-      final targetIsAudio = widget.layers[target].type == 'audio' ||
-          widget.layers[target].type == 'empty_audio';
-      if (targetIsAudio == isAudio) {
+      final targetLayer = widget.layers[target];
+      final targetIsAudio = targetLayer.type == 'audio' ||
+          targetLayer.type == 'empty_audio';
+      final targetIsA1 =
+          targetLayer.type == 'audio' && targetLayer.position == 'a1';
+      if (targetIsAudio == isAudio && !targetIsA1) {
         final item = widget.layers.removeAt(idx);
         widget.layers.insert(target, item);
         widget.onLayerChanged();
         return;
       }
       target += step;
+    }
+
+    if (layer.type == 'audio' && layer.position != 'a1' && direction > 0) {
+      widget.layers.insert(
+        idx,
+        TimelineLayer(
+          id: 'open_a_${DateTime.now().microsecondsSinceEpoch}',
+          type: 'empty_audio',
+          name: 'Open Audio Layer',
+          content: '',
+          startSec: 0,
+          endSec: 5,
+        ),
+      );
+      widget.onLayerChanged();
+      return;
+    }
+
+    if (layer.type == 'audio' && layer.position != 'a1' && direction < 0) {
+      layer.position = 'a1';
+      widget.onLayerChanged();
     }
   }
 
@@ -495,6 +526,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
 
   void _updateMarqueeSelection(
     List<MapEntry<int, TimelineLayer>> visualEntries,
+    List<MapEntry<int, TimelineLayer>> a1AudioEntries,
     List<MapEntry<int, TimelineLayer>> audioEntries,
   ) {
     if (_marqueeStart == null || _marqueeCurrent == null) return;
@@ -537,6 +569,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
     }
 
     final v1Top = yCursor;
+    final a1Top = v1Top + _trackHeight;
     final a1Bottom = v1Top + (_trackHeight * 2);
     for (final clip in widget.clips) {
       final itemRect = Rect.fromLTRB(
@@ -547,6 +580,19 @@ class _TimelinePanelState extends State<TimelinePanel> {
       );
       if (rect.overlaps(itemRect)) {
         nextClips.add(clip.id);
+      }
+    }
+
+    for (final entry in a1AudioEntries) {
+      final layer = entry.value;
+      final itemRect = Rect.fromLTRB(
+        layer.startSec * pps,
+        a1Top + 2,
+        math.max(layer.endSec * pps, layer.startSec * pps + 36.0),
+        a1Bottom - 2,
+      );
+      if (rect.overlaps(itemRect)) {
+        nextLayers.add(layer.id);
       }
     }
 
@@ -872,6 +918,20 @@ class _TimelinePanelState extends State<TimelinePanel> {
             Text('Move Track Down', style: TextStyle(fontSize: 12)),
           ]),
         ),
+        if (layer.type == 'audio') ...[
+          const PopupMenuDivider(),
+          for (final tNum in const [1, 2, 3, 4])
+            PopupMenuItem(
+              value: 'audio_track_$tNum',
+              child: Row(children: [
+                const Icon(Icons.audiotrack_rounded,
+                    size: 14, color: Colors.greenAccent),
+                const SizedBox(width: 8),
+                Text('Move to Track A$tNum',
+                    style: const TextStyle(fontSize: 12)),
+              ]),
+            ),
+        ],
         const PopupMenuDivider(),
         PopupMenuItem(
           value: 'toggle_vis',
@@ -903,6 +963,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
       _moveLayerVertical(idx, -1);
     } else if (choice == 'move_down') {
       _moveLayerVertical(idx, 1);
+    } else if (choice != null && choice.startsWith('audio_track_')) {
+      final tNum = int.tryParse(choice.replaceFirst('audio_track_', '')) ?? 1;
+      widget.onMoveLayerToAudioTrack?.call(idx, tNum);
     } else if (choice == 'toggle_vis') {
       widget.onToggleVisibility(idx);
     } else if (choice == 'delete') {
@@ -933,10 +996,17 @@ class _TimelinePanelState extends State<TimelinePanel> {
         .toList()
         .reversed
         .toList();
+    final a1AudioEntries = widget.layers
+        .asMap()
+        .entries
+        .where((e) => e.value.type == 'audio' && e.value.position == 'a1')
+        .toList();
     final audioEntries = widget.layers
         .asMap()
         .entries
-        .where((e) => e.value.type == 'audio' || e.value.type == 'empty_audio')
+        .where((e) =>
+            (e.value.type == 'audio' && e.value.position != 'a1') ||
+            e.value.type == 'empty_audio')
         .toList();
 
     final realLayerCount = widget.layers
@@ -1493,8 +1563,14 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                     tag: 'A1',
                                     color: Colors.greenAccent,
                                     height: _trackHeight,
-                                    isSelected: widget.selectedClipId != null &&
-                                        widget.selectedClipTarget == 'audio',
+                                    isSelected: (widget.selectedClipId != null &&
+                                            widget.selectedClipTarget ==
+                                                'audio') ||
+                                        a1AudioEntries.any((e) =>
+                                            e.value.id ==
+                                                widget.selectedLayerId ||
+                                            _multiSelectedLayerIds
+                                                .contains(e.value.id)),
                                     isVisible: true,
                                     isLocked: _isTrackLocked('A1'),
                                     onToggleLock: () => _toggleTrackLock('A1'),
@@ -1563,7 +1639,10 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                           _marqueeCurrent = d.localPosition;
                                         });
                                         _updateMarqueeSelection(
-                                            visualEntries, audioEntries);
+                                          visualEntries,
+                                          a1AudioEntries,
+                                          audioEntries,
+                                        );
                                       },
                                       onPanEnd: (_) {
                                         if (_marqueeStart != null) {
@@ -1623,8 +1702,10 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                     final s =
                                                         (d.localPosition.dx /
                                                                 pps)
-                                                            .clamp(0.0,
-                                                                widget.totalSec);
+                                                            .clamp(
+                                                                0.0,
+                                                                widget
+                                                                    .totalSec);
                                                     setState(
                                                         () => _scrubSec = s);
                                                     widget.onSeek(s);
@@ -1633,8 +1714,10 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                     final s =
                                                         (d.localPosition.dx /
                                                                 pps)
-                                                            .clamp(0.0,
-                                                                widget.totalSec);
+                                                            .clamp(
+                                                                0.0,
+                                                                widget
+                                                                    .totalSec);
                                                     setState(
                                                         () => _scrubSec = s);
                                                     widget.onSeek(s);
@@ -1733,6 +1816,14 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                               clip,
                                                               timelineWidth,
                                                               pps),
+                                                      for (final entry
+                                                          in a1AudioEntries)
+                                                        _buildOverlayBlockInLane(
+                                                            'A1',
+                                                            entry.key,
+                                                            entry.value,
+                                                            timelineWidth,
+                                                            pps),
                                                     ],
                                                   ),
                                                 ),
@@ -2332,7 +2423,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
               }
             }
             _verticalDragAccum += d.delta.dy;
-            if (_verticalDragAccum <= -(_trackHeight * 0.75)) {
+            if (_verticalDragAccum <= -(_trackHeight * 0.55)) {
               _verticalDragAccum = 0.0;
               widget.onMoveClipTrack?.call(clip, 'video', -1);
             }
@@ -2487,7 +2578,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
               widget.onLayerChanged();
             }
             _verticalDragAccum += d.delta.dy;
-            if (_verticalDragAccum >= (_trackHeight * 0.75)) {
+            if (_verticalDragAccum >= (_trackHeight * 0.55)) {
               _verticalDragAccum = 0.0;
               widget.onMoveClipTrack?.call(clip, 'audio', 1);
             }
@@ -2561,6 +2652,168 @@ class _TimelinePanelState extends State<TimelinePanel> {
                         ),
                       ],
                     ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Renders standalone Audio layers when moved into the A1 lane (with GlobalObjectKey so vertical drag stays unbroken)
+  Widget _buildOverlayBlockInLane(
+    String tag,
+    int idx,
+    TimelineLayer layer,
+    double timelineWidth,
+    double pps,
+  ) {
+    final isLocked = _isTrackLocked(tag);
+    final isMultiSelected = _multiSelectedLayerIds.contains(layer.id);
+    final isSelected = layer.id == widget.selectedLayerId || isMultiSelected;
+    final leftPx = layer.startSec * pps;
+    final widthPx =
+        ((layer.endSec - layer.startSec).clamp(0.5, 99999.0)) * pps;
+
+    return Positioned(
+      key: GlobalObjectKey(layer.id),
+      left: leftPx,
+      top: 2,
+      bottom: 2,
+      width: widthPx.clamp(22.0, timelineWidth),
+      child: MouseRegion(
+        cursor:
+            isLocked ? SystemMouseCursors.forbidden : SystemMouseCursors.grab,
+        child: GestureDetector(
+          onTap: () {
+            _clearMultiSelection();
+            widget.onSelectLayer(layer);
+          },
+          onSecondaryTapUp: (d) =>
+              _showLayerContextMenu(context, d.globalPosition, idx, layer),
+          onPanStart: (_) => _verticalDragAccum = 0.0,
+          onPanUpdate: (details) {
+            if (_isTrackpadPanZooming || isLocked) return;
+            if (details.delta.dx.abs() > 0.01) {
+              final deltaSec = details.delta.dx / pps;
+              final duration = layer.endSec - layer.startSec;
+              final snappedStart =
+                  _snapTime(layer.startSec + deltaSec, ignoreId: layer.id);
+              layer.startSec = snappedStart;
+              layer.endSec = snappedStart + duration;
+              widget.onLayerChanged();
+            }
+            _verticalDragAccum += details.delta.dy;
+            if (_verticalDragAccum >= (_trackHeight * 0.55)) {
+              _verticalDragAccum = 0.0;
+              _moveLayerVertical(idx, 1); // Move A1 -> A2
+            }
+          },
+          onPanEnd: (_) {
+            _verticalDragAccum = 0.0;
+            _clearSnapLine();
+          },
+          onPanCancel: () {
+            _verticalDragAccum = 0.0;
+            _clearSnapLine();
+          },
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(4),
+            child: Container(
+              decoration: BoxDecoration(
+                color: layer.isVisible
+                    ? Colors.greenAccent.withAlpha(isSelected ? 110 : 45)
+                    : Colors.white10,
+                borderRadius: BorderRadius.circular(4),
+                border: Border.all(
+                  color: isSelected
+                      ? Colors.white
+                      : Colors.greenAccent.withAlpha(155),
+                  width: isSelected ? 1.4 : 0.8,
+                ),
+              ),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (layer.isVisible)
+                    IgnorePointer(
+                      child: CustomPaint(
+                        painter: _WaveformPainter(
+                          seed: layer.name.hashCode,
+                          color: Colors.greenAccent.withAlpha(65),
+                        ),
+                      ),
+                    ),
+                  Row(
+                    children: [
+                      if (widthPx >= 32 && !isLocked)
+                        MouseRegion(
+                          cursor: SystemMouseCursors.resizeLeftRight,
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onHorizontalDragUpdate: (details) {
+                              if (_isTrackpadPanZooming) return;
+                              final nextStart = _snapTime(
+                                layer.startSec + (details.delta.dx / pps),
+                                ignoreId: layer.id,
+                              );
+                              if (layer.endSec - nextStart >= 0.4) {
+                                layer.startSec = nextStart;
+                                widget.onLayerChanged();
+                              }
+                            },
+                            onHorizontalDragEnd: (_) => _clearSnapLine(),
+                            child: Container(
+                              width: 4,
+                              height: double.infinity,
+                              color: Colors.white
+                                  .withAlpha(isSelected ? 160 : 50),
+                            ),
+                          ),
+                        ),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Text(
+                          layer.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w500,
+                            color: layer.isVisible
+                                ? Colors.white
+                                : Colors.white38,
+                          ),
+                        ),
+                      ),
+                      if (widthPx >= 32 && !isLocked)
+                        MouseRegion(
+                          cursor: SystemMouseCursors.resizeLeftRight,
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onHorizontalDragUpdate: (details) {
+                              if (_isTrackpadPanZooming) return;
+                              final nextEnd = _snapTime(
+                                layer.endSec + (details.delta.dx / pps),
+                                ignoreId: layer.id,
+                              );
+                              if (nextEnd - layer.startSec >= 0.4) {
+                                layer.endSec = nextEnd;
+                                widget.onLayerChanged();
+                              }
+                            },
+                            onHorizontalDragEnd: (_) => _clearSnapLine(),
+                            child: Container(
+                              width: 4,
+                              height: double.infinity,
+                              color: Colors.white
+                                  .withAlpha(isSelected ? 160 : 50),
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
                 ],
               ),
@@ -2686,6 +2939,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
       child: Stack(
         children: [
           Positioned(
+            key: GlobalObjectKey(layer.id),
             left: leftPx,
             top: 2,
             bottom: 2,
@@ -2701,7 +2955,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                 },
                 onSecondaryTapUp: (d) =>
                     _showLayerContextMenu(context, d.globalPosition, idx, layer),
-                // 2D Drag: Horizontal (Time) + Vertical (Move V2 <-> V3 / A2 <-> A3)
+                // 2D Drag: Horizontal (Time) + Vertical (Move V2 <-> V3 / A1 <-> A2 <-> A3 <-> A4)
                 onPanStart: (_) => _verticalDragAccum = 0.0,
                 onPanUpdate: (details) {
                   if (_isTrackpadPanZooming || isLocked) return;
@@ -2715,10 +2969,10 @@ class _TimelinePanelState extends State<TimelinePanel> {
                     widget.onLayerChanged();
                   }
                   _verticalDragAccum += details.delta.dy;
-                  if (_verticalDragAccum <= -(_trackHeight * 0.75)) {
+                  if (_verticalDragAccum <= -(_trackHeight * 0.55)) {
                     _verticalDragAccum = 0.0;
                     _moveLayerVertical(idx, -1);
-                  } else if (_verticalDragAccum >= (_trackHeight * 0.75)) {
+                  } else if (_verticalDragAccum >= (_trackHeight * 0.55)) {
                     _verticalDragAccum = 0.0;
                     _moveLayerVertical(idx, 1);
                   }
