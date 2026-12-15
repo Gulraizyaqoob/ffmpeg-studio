@@ -287,6 +287,7 @@ class CaptionTrackStyle {
   String bgColorHex;
   double bgOpacity;
   String animationTemplate;
+  String karaokeHighlightColorHex;
   bool isRtl;
   double yPosition; // 0.1 (top) to 0.92 (bottom)
   bool isVisible;
@@ -303,7 +304,8 @@ class CaptionTrackStyle {
     this.hasBackgroundBox = true,
     this.bgColorHex = '#000000',
     this.bgOpacity = 0.65,
-    this.animationTemplate = 'pop_up',
+    this.animationTemplate = 'karaoke',
+    this.karaokeHighlightColorHex = '#06B6D4',
     this.isRtl = false,
     this.yPosition = 0.86,
     this.isVisible = true,
@@ -325,6 +327,7 @@ class CaptionTrackStyle {
         bgColorHex: bgColorHex,
         bgOpacity: bgOpacity,
         animationTemplate: animationTemplate,
+        karaokeHighlightColorHex: karaokeHighlightColorHex,
         isRtl: isRtl,
         yPosition: yPosition,
         isVisible: isVisible,
@@ -343,6 +346,7 @@ class CaptionTrackStyle {
         'bgColorHex': bgColorHex,
         'bgOpacity': bgOpacity,
         'animationTemplate': animationTemplate,
+        'karaokeHighlightColorHex': karaokeHighlightColorHex,
         'isRtl': isRtl,
         'yPosition': yPosition,
         'isVisible': isVisible,
@@ -360,7 +364,8 @@ class CaptionTrackStyle {
         hasBackgroundBox: j['hasBackgroundBox'] ?? true,
         bgColorHex: j['bgColorHex'] ?? '#000000',
         bgOpacity: (j['bgOpacity'] ?? 0.65).toDouble(),
-        animationTemplate: j['animationTemplate'] ?? 'pop_up',
+        animationTemplate: j['animationTemplate'] ?? 'karaoke',
+        karaokeHighlightColorHex: j['karaokeHighlightColorHex'] ?? '#06B6D4',
         isRtl: j['isRtl'] ?? false,
         yPosition: (j['yPosition'] ?? 0.86).toDouble(),
         isVisible: j['isVisible'] ?? true,
