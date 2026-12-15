@@ -129,6 +129,7 @@ class PropertiesPanel extends StatefulWidget {
   final void Function(String type) onAddLayer;
   final void Function(String shapeType)? onAddShape;
   final void Function(double sec)? onSeek;
+  final void Function(TimelineLayer layer)? onRemoveImageBackground;
 
   const PropertiesPanel({
     super.key,
@@ -153,6 +154,7 @@ class PropertiesPanel extends StatefulWidget {
     required this.onAddLayer,
     this.onAddShape,
     this.onSeek,
+    this.onRemoveImageBackground,
   });
 
   @override
@@ -1738,17 +1740,39 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
               cardKey: 'layer_style',
               title: 'Image / Logo (${layer.name})',
               icon: Icons.image_rounded,
-              child: _sliderRow(
-                label: 'Image Width',
-                valueText: '${layer.size} px',
-                value: layer.size.toDouble(),
-                defaultValue: 180.0,
-                min: 40,
-                max: 800,
-                onChangedVal: (v) {
-                  layer.size = v.round();
-                  widget.onChanged();
-                },
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _sliderRow(
+                    label: 'Image Width',
+                    valueText: '${layer.size} px',
+                    value: layer.size.toDouble(),
+                    defaultValue: 180.0,
+                    min: 40,
+                    max: 800,
+                    onChangedVal: (v) {
+                      layer.size = v.round();
+                      widget.onChanged();
+                    },
+                  ),
+                  if (widget.onRemoveImageBackground != null) ...[
+                    const SizedBox(height: 6),
+                    ElevatedButton.icon(
+                      onPressed: widget.isProcessing
+                          ? null
+                          : () => widget.onRemoveImageBackground!(layer),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFFA855F7),
+                        foregroundColor: Colors.white,
+                      ),
+                      icon: const Icon(Icons.auto_fix_high_rounded, size: 14),
+                      label: const Text(
+                        'Remove Background (1-Click AI)',
+                        style: TextStyle(fontSize: 10.5),
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ),
 
