@@ -145,14 +145,27 @@ class AiToolsService {
 
   static String get _exeDir => p.dirname(Platform.resolvedExecutable);
 
-  static String get modelsDir {
-    final localModels = p.join(_exeDir, 'models');
-    if (Directory(localModels).existsSync()) return localModels;
-    final appData = Platform.environment['LOCALAPPDATA'] ?? _exeDir;
-    final fallback = p.join(appData, 'FFmpegStudioPro', 'models');
-    Directory(fallback).createSync(recursive: true);
-    return fallback;
+  /// Always-writable user AppData folder for downloaded AI models (never fails in Program Files!)
+  static String get writableModelsDir {
+    final appData = Platform.environment['LOCALAPPDATA'] ??
+        Platform.environment['USERPROFILE'] ??
+        Directory.systemTemp.path;
+    final dir = p.join(appData, 'FFmpegStudioPro', 'models');
+    Directory(dir).createSync(recursive: true);
+    return dir;
   }
+
+  /// Always-writable folder for on-demand Python AI packages (avoids Program Files Access Denied)
+  static String get writablePyLibsDir {
+    final appData = Platform.environment['LOCALAPPDATA'] ??
+        Platform.environment['USERPROFILE'] ??
+        Directory.systemTemp.path;
+    final dir = p.join(appData, 'FFmpegStudioPro', 'py_libs');
+    Directory(dir).createSync(recursive: true);
+    return dir;
+  }
+
+  static String get modelsDir => writableModelsDir;
 
   static String get whisperPath {
     for (final name in ['whisper-cli.exe', 'main.exe']) {
@@ -1128,8 +1141,10 @@ sf.write(sys.argv[6], samples, sr)
     String label,
     void Function(String msg, double progress)? onProgress,
   ) async {
+    Directory(p.dirname(targetPath)).createSync(recursive: true);
     final tempPath = '$targetPath.part';
-    final client = HttpClient();
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 25);
     try {
       onProgress?.call(label, 0.05);
       final req = await client.getUrl(Uri.parse(url));
@@ -1139,6 +1154,7 @@ sf.write(sys.argv[6], samples, sr)
       }
       final total = res.contentLength;
       int rec = 0;
+      int lastUiMs = 0;
       final sink = File(tempPath).openWrite();
       await for (final chunk in res) {
         if (_cancelRequested) {
@@ -1148,8 +1164,19 @@ sf.write(sys.argv[6], samples, sr)
         }
         sink.add(chunk);
         rec += chunk.length;
-        if (total > 0) {
-          onProgress?.call(label, (rec / total).clamp(0.05, 0.95));
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (nowMs - lastUiMs >= 200) {
+          lastUiMs = nowMs;
+          final mb = (rec / (1024 * 1024)).toStringAsFixed(1);
+          if (total > 0) {
+            final totMb = (total / (1024 * 1024)).toStringAsFixed(0);
+            onProgress?.call(
+              '$label ($mb / $totMb MB)',
+              (rec / total).clamp(0.05, 0.95),
+            );
+          } else {
+            onProgress?.call('$label ($mb MB)', 0.25);
+          }
         }
       }
       await sink.close();
@@ -1160,9 +1187,9 @@ sf.write(sys.argv[6], samples, sr)
     }
   }
 
-  /// 1-Click Offline AI Image Background Removal (Direct u2netp.onnx — Only 4.7 MB!)
-  /// Skips heavy rembg dependencies (scipy/numba/opencv ~300 MB) and drains both
-  /// stdout & stderr cleanly so Windows pip never deadlocks at 45%.
+  /// 1-Click Offline HD AI Image Background Removal (IS-Net General Use • 1024x1024)
+  /// 10x higher resolution than u2netp (320x320) -> studio-clean edges around hands,
+  /// fur, hair & tight gaps even on complex multi-color backgrounds (~4-7s on CPU).
   static Future<String> removeImageBackground(
     String imagePath, {
     void Function(String msg, double progress)? onProgress,
@@ -1178,30 +1205,53 @@ sf.write(sys.argv[6], samples, sr)
           'Python not found. Install Python 3.11+ or use the bundled build to enable AI Background Removal.');
     }
 
-    // 1. Download lightweight u2netp.onnx model directly (only 4.7 MB!)
-    final modelPath = p.join(modelsDir, 'u2netp.onnx');
-    if (!File(modelPath).existsSync() || File(modelPath).lengthSync() < 3000000) {
+    // 1. Locate bundled isnet-general-use.onnx OR download once into writable %LOCALAPPDATA%\FFmpegStudioPro\models (~176 MB)
+    const modelFileName = 'isnet-general-use.onnx';
+    const minModelSizeBytes = 150 * 1024 * 1024;
+    final bundledModel = p.join(_exeDir, 'models', modelFileName);
+    final userModel = p.join(writableModelsDir, modelFileName);
+    final String modelPath = (File(bundledModel).existsSync() &&
+            File(bundledModel).lengthSync() >= minModelSizeBytes)
+        ? bundledModel
+        : userModel;
+
+    if (!File(modelPath).existsSync() ||
+        File(modelPath).lengthSync() < minModelSizeBytes) {
       await _downloadFile(
-        'https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx',
+        'https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx',
         modelPath,
-        'Downloading Fast AI Model (u2netp • 4.7 MB)...',
-        (msg, pVal) => onProgress?.call(msg, (0.05 + pVal * 0.25).clamp(0.05, 0.30)),
+        'Downloading HD AI Model (IS-Net)',
+        (msg, pVal) =>
+            onProgress?.call(msg, (0.05 + pVal * 0.45).clamp(0.05, 0.50)),
       );
     }
     if (_cancelRequested) throw Exception('Cancelled by user.');
 
-    // 2. Verify lightweight Python deps (onnxruntime + pillow + numpy — ~30 MB total)
-    onProgress?.call('Checking fast AI runtime...', 0.34);
+    // 2. Verify lightweight Python deps using writable AppData py_libs (safe even inside Program Files!)
+    final pyLibsDir = writablePyLibsDir;
+    final baseEnv = <String, String>{
+      'PYTHONUNBUFFERED': '1',
+      'PYTHONIOENCODING': 'utf-8',
+      'OMP_NUM_THREADS': '${Platform.numberOfProcessors.clamp(2, 8)}',
+      'PYTHONPATH': pyLibsDir,
+    };
+
+    onProgress?.call('Checking fast AI runtime...', 0.54);
     final checkRes = await Process.run(
       pyExe,
-      ['-c', 'import onnxruntime, PIL, numpy; print("OK")'],
-    ).timeout(const Duration(seconds: 10));
+      [
+        '-c',
+        'import sys; sys.path.insert(0, sys.argv[1]); import onnxruntime, PIL, numpy; print("OK")',
+        pyLibsDir,
+      ],
+      environment: baseEnv,
+    ).timeout(const Duration(seconds: 12));
 
     if (_cancelRequested) throw Exception('Cancelled by user.');
 
     if (checkRes.exitCode != 0) {
       onProgress?.call(
-          'Installing lightweight AI runtime (~30 MB, one-time)...', 0.38);
+          'Installing lightweight AI runtime (~30 MB, one-time)...', 0.56);
       final pipProc = await Process.start(
         pyExe,
         [
@@ -1212,19 +1262,19 @@ sf.write(sys.argv[6], samples, sr)
           '--no-input',
           '--progress-bar',
           'off',
+          '--target',
+          pyLibsDir,
+          '--upgrade',
           'onnxruntime',
           'pillow',
           'numpy',
         ],
-        environment: {
-          'PYTHONUNBUFFERED': '1',
-          'PYTHONIOENCODING': 'utf-8',
-        },
+        environment: baseEnv,
       );
       _activeProcess = pipProc;
 
       final pipErr = StringBuffer();
-      double pipProg = 0.40;
+      double pipProg = 0.58;
 
       // Drain BOTH stdout and stderr to prevent Windows pipe buffer deadlock!
       final outFut = pipProc.stdout
@@ -1236,7 +1286,7 @@ sf.write(sys.argv[6], samples, sr)
         if (t.startsWith('Collecting ') ||
             t.startsWith('Downloading ') ||
             t.startsWith('Installing collected')) {
-          pipProg = (pipProg + 0.06).clamp(0.42, 0.74);
+          pipProg = (pipProg + 0.05).clamp(0.60, 0.78);
           final shortLine = t.length > 52 ? '${t.substring(0, 52)}...' : t;
           onProgress?.call(shortLine, pipProg);
         }
@@ -1260,9 +1310,22 @@ sf.write(sys.argv[6], samples, sr)
       }
     }
 
-    // 3. Prepare output PNG path
-    final outDir = FFmpegService.customOutputDir ?? p.dirname(imagePath);
-    Directory(outDir).createSync(recursive: true);
+    // 3. Pick a guaranteed-writable output folder (falls back to Downloads if image folder is read-only)
+    String outDir = FFmpegService.customOutputDir ?? p.dirname(imagePath);
+    try {
+      Directory(outDir).createSync(recursive: true);
+      final probe = File(p.join(
+          outDir, '.ff_write_test_${DateTime.now().microsecondsSinceEpoch}'));
+      probe.writeAsStringSync('ok');
+      probe.deleteSync();
+    } catch (_) {
+      final userProf = Platform.environment['USERPROFILE'] ??
+          Platform.environment['LOCALAPPDATA'] ??
+          Directory.systemTemp.path;
+      outDir = p.join(userProf, 'Downloads');
+      Directory(outDir).createSync(recursive: true);
+    }
+
     final base = p.basenameWithoutExtension(imagePath);
     var outPath = p.join(outDir, '${base}_nobg.png');
     int counter = 1;
@@ -1271,38 +1334,45 @@ sf.write(sys.argv[6], samples, sr)
       counter++;
     }
 
-    final tempDir = await Directory.systemTemp.createTemp('ff_u2netp_');
-    final scriptFile = File(p.join(tempDir.path, 'remove_bg_fast.py'));
+    final tempDir = await Directory.systemTemp.createTemp('ff_isnet_');
+    final scriptFile = File(p.join(tempDir.path, 'remove_bg_hd.py'));
     const pyScript = '''
 import os, sys
+if len(sys.argv) > 4 and sys.argv[4]:
+    sys.path.insert(0, sys.argv[4])
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 import onnxruntime as ort
 
 img_path, model_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
-orig = Image.open(img_path).convert("RGBA")
+orig = ImageOps.exif_transpose(Image.open(img_path)).convert("RGBA")
 orig_size = orig.size
 
-# Standard u2netp 320x320 ImageNet normalization
-rgb = orig.convert("RGB").resize((320, 320), Image.LANCZOS)
+# IS-Net General Use (1024x1024 HD input, mean=0.5, std=1.0)
+rgb = orig.convert("RGB").resize((1024, 1024), Image.LANCZOS)
 arr = np.asarray(rgb, dtype=np.float32)
 mx = float(np.max(arr))
 if mx > 0:
-    arr /= mx
-mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-arr = (arr - mean) / std
+    arr = arr / mx
+arr = arr - 0.5
 inp = np.transpose(arr, (2, 0, 1))[None, :, :, :].astype(np.float32)
 
 opts = ort.SessionOptions()
 opts.intra_op_num_threads = max(2, min(8, os.cpu_count() or 4))
+opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 sess = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
 in_name = sess.get_inputs()[0].name
 pred = sess.run(None, {in_name: inp})[0][:, 0, :, :]
 
 mi, ma = float(np.min(pred)), float(np.max(pred))
 pred = (pred - mi) / (ma - mi + 1e-8)
-mask = Image.fromarray((np.squeeze(pred) * 255.0).clip(0, 255).astype(np.uint8), mode="L")
+pred = np.squeeze(pred)
+
+# Edge & halo cleanup: removes faint semi-transparent haze around hands & tight gaps
+# while preserving smooth anti-aliased fur/hair edges
+pred = np.clip((pred - 0.08) / (0.92 - 0.08), 0.0, 1.0)
+
+mask = Image.fromarray((pred * 255.0).astype(np.uint8), mode="L")
 mask = mask.resize(orig_size, Image.LANCZOS)
 
 empty = Image.new("RGBA", orig_size, (0, 0, 0, 0))
@@ -1312,15 +1382,11 @@ cutout.save(out_path, "PNG", compress_level=1)
     await scriptFile.writeAsString(pyScript, encoding: utf8);
 
     try {
-      onProgress?.call('Removing background (Fast AI — u2netp)...', 0.82);
+      onProgress?.call('Removing background (HD AI — IS-Net 1024px)...', 0.84);
       final proc = await Process.start(
         pyExe,
-        [scriptFile.path, imagePath, modelPath, outPath],
-        environment: {
-          'PYTHONUNBUFFERED': '1',
-          'PYTHONIOENCODING': 'utf-8',
-          'OMP_NUM_THREADS': '${Platform.numberOfProcessors.clamp(2, 8)}',
-        },
+        [scriptFile.path, imagePath, modelPath, outPath, pyLibsDir],
+        environment: baseEnv,
       );
       _activeProcess = proc;
 
@@ -1343,7 +1409,7 @@ cutout.save(out_path, "PNG", compress_level=1)
             'Background removal failed ($code): ${errBuf.toString().trim()}');
       }
 
-      onProgress?.call('Background removed: ${p.basename(outPath)}', 1.0);
+      onProgress?.call('HD Background removed: ${p.basename(outPath)}', 1.0);
       return outPath;
     } finally {
       _activeProcess = null;
@@ -1363,7 +1429,10 @@ cutout.save(out_path, "PNG", compress_level=1)
     final ext = p.extension(inputPath);
     final outPath = p.join(outDir, '${base}_clean$ext');
 
-    final rnnoiseModel = p.join(modelsDir, 'bd.rnnn');
+    final bundledRnnn = p.join(_exeDir, 'models', 'bd.rnnn');
+    final rnnoiseModel = File(bundledRnnn).existsSync()
+        ? bundledRnnn
+        : p.join(modelsDir, 'bd.rnnn');
     final hasModel = File(rnnoiseModel).existsSync();
     final filter = hasModel
         ? "arnndn=m='${rnnoiseModel.replaceAll('\\', '/').replaceAll(':', '\\:')}'"
