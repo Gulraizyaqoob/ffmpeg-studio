@@ -178,6 +178,59 @@ class FFmpegService {
     return ColorUtils.toFfmpegHex(c);
   }
 
+  /// Resolves final (width, height) when an explicit Aspect Ratio (16:9, 9:16, 1:1) is chosen
+  static ({int width, int height})? resolveTargetCanvas(
+    int? targetHeight,
+    String aspectRatioMode,
+  ) {
+    if (aspectRatioMode == 'auto') return null;
+    final shortEdge = ((targetHeight ?? 1080) ~/ 2) * 2;
+    switch (aspectRatioMode) {
+      case '9:16':
+        final w = shortEdge;
+        final h = (((shortEdge * 16.0 / 9.0).round()) ~/ 2) * 2;
+        return (width: w, height: h);
+      case '1:1':
+        return (width: shortEdge, height: shortEdge);
+      case '16:9':
+      default:
+        final h = shortEdge;
+        final w = (((shortEdge * 16.0 / 9.0).round()) ~/ 2) * 2;
+        return (width: w, height: h);
+    }
+  }
+
+  /// Builds FFmpeg filter stage(s) to convert video into target aspect ratio canvas
+  /// fitMode: 'fit' (letterbox/black bars like preview), 'crop' (fill screen), 'blur' (Reels blurred bg)
+  static List<String> buildAspectRatioFilters(
+    String inputLabel,
+    String outputLabel, {
+    required int width,
+    required int height,
+    String fitMode = 'fit',
+  }) {
+    if (fitMode == 'crop') {
+      return [
+        '[$inputLabel]scale=$width:$height:force_original_aspect_ratio=increase:flags=bilinear,'
+            'crop=$width:$height,setsar=1[$outputLabel]',
+      ];
+    }
+    if (fitMode == 'blur') {
+      return [
+        '[$inputLabel]split=2[ar_bg_in][ar_fg_in]',
+        '[ar_bg_in]scale=$width:$height:force_original_aspect_ratio=increase:flags=bilinear,'
+            'crop=$width:$height,boxblur=25:10[ar_bg]',
+        '[ar_fg_in]scale=$width:$height:force_original_aspect_ratio=decrease:flags=bilinear[ar_fg]',
+        '[ar_bg][ar_fg]overlay=(W-w)/2:(H-h)/2,setsar=1[$outputLabel]',
+      ];
+    }
+    // Default: 'fit' (preserves full frame with black padding, exact match with editor preview)
+    return [
+      '[$inputLabel]scale=$width:$height:force_original_aspect_ratio=decrease:flags=bilinear,'
+          'pad=$width:$height:(ow-iw)/2:(oh-ih)/2:black,setsar=1[$outputLabel]',
+    ];
+  }
+
   /// Builds fast FFmpeg video filter chain for Resolution, Blur, Mask & Keyframes
   static List<String> buildAdvancedExportFilters({
     int? targetHeight,
@@ -366,9 +419,14 @@ class FFmpegService {
     }
   }
 
-  /// Probes video dimensions so ASS PlayRes matches exact aspect ratio (16:9, 9:16, 1:1)
+  /// Probes video dimensions so ASS PlayRes matches target aspect ratio (Auto, 16:9, 9:16, 1:1)
   static Future<({int playResX, int playResY})> _probeAssPlayRes(
-      String inputPath) async {
+    String inputPath, {
+    String aspectRatioMode = 'auto',
+  }) async {
+    if (aspectRatioMode == '9:16') return (playResX: 1080, playResY: 1920);
+    if (aspectRatioMode == '16:9') return (playResX: 1920, playResY: 1080);
+    if (aspectRatioMode == '1:1') return (playResX: 1080, playResY: 1080);
     try {
       final res = await Process.run(ffmpegPath, ['-i', inputPath]);
       final err = res.stderr.toString();
@@ -714,21 +772,30 @@ class FFmpegService {
     return outputAssPath;
   }
 
-  /// Direct burn of C1 Captions with custom animations, stroke, colors & Nastaleeq font
+  /// Direct burn of C1 Captions with custom animations, stroke, colors, Nastaleeq font & Aspect Ratio
   static Future<String> burnCaptionItems(
     String inputPath,
     List<CaptionItem> captions,
     CaptionTrackStyle style, {
+    String aspectRatioMode = 'auto',
+    String aspectFitMode = 'fit',
+    int? targetHeight,
     void Function(double progress)? onProgress,
   }) async {
     final dur = await _probeDuration(inputPath);
-    final out = _outPath(inputPath, '_captioned', '.mp4');
+    final ratioSuffix = aspectRatioMode != 'auto'
+        ? '_${aspectRatioMode.replaceAll(':', 'x')}'
+        : '';
+    final out = _outPath(inputPath, '${ratioSuffix}_captioned', '.mp4');
 
     final tempDir = await Directory.systemTemp.createTemp('ff_cap_burn_');
     final tempAssPath = p.join(tempDir.path, 'captions.ass');
 
     try {
-      final playRes = await _probeAssPlayRes(inputPath);
+      final playRes = await _probeAssPlayRes(
+        inputPath,
+        aspectRatioMode: aspectRatioMode,
+      );
       await generateAnimatedAssFile(
         captions,
         style,
@@ -746,18 +813,49 @@ class FFmpegService {
         fontsDirParam = ":fontsdir='$fDir'";
       }
 
+      final canvas = resolveTargetCanvas(targetHeight, aspectRatioMode);
+
       await _runWithGpuFallback(
-        (activeGpu) => [
-          '-y',
-          '-i',
-          inputPath,
-          '-vf',
-          "ass='$safeAss'$fontsDirParam",
-          ..._videoEncodeArgs(activeGpu, 20),
-          '-c:a',
-          'copy',
-          out,
-        ],
+        (activeGpu) {
+          if (canvas == null) {
+            return [
+              '-y',
+              '-i',
+              inputPath,
+              '-vf',
+              "ass='$safeAss'$fontsDirParam",
+              ..._videoEncodeArgs(activeGpu, 20),
+              '-c:a',
+              'copy',
+              out,
+            ];
+          }
+          final fc = <String>[
+            ...buildAspectRatioFilters(
+              '0:v',
+              'v_ar',
+              width: canvas.width,
+              height: canvas.height,
+              fitMode: aspectFitMode,
+            ),
+            "[v_ar]ass='$safeAss'$fontsDirParam[v_out]",
+          ];
+          return [
+            '-y',
+            '-i',
+            inputPath,
+            '-filter_complex',
+            fc.join(';'),
+            '-map',
+            '[v_out]',
+            '-map',
+            '0:a?',
+            ..._videoEncodeArgs(activeGpu, 20),
+            '-c:a',
+            'copy',
+            out,
+          ];
+        },
         totalDurationSec: dur,
         onProgress: onProgress,
       );
@@ -911,13 +1009,19 @@ class FFmpegService {
     CaptionTrackStyle? captionStyle,
     bool autoDucking = false,
     int? targetHeight,
+    String aspectRatioMode = 'auto',
+    String aspectFitMode = 'fit',
     AdvancedEffectsData? clipEffects,
     void Function(double progress)? onProgress,
   }) async {
     final dur = await _probeDuration(baseVideo);
     final hasBaseAudio = await _probeHasAudio(baseVideo);
-    final resSuffix =
-        targetHeight != null ? '_timeline_${targetHeight}p' : '_timeline';
+    final ratioSuffix = aspectRatioMode != 'auto'
+        ? '_${aspectRatioMode.replaceAll(':', 'x')}'
+        : '';
+    final resSuffix = targetHeight != null
+        ? '_timeline${ratioSuffix}_${targetHeight}p'
+        : '_timeline$ratioSuffix';
     final out = _outPath(baseVideo, resSuffix, '.mp4');
 
     final visibleLayers = layers.where((l) => l.isVisible).toList();
@@ -936,7 +1040,10 @@ class FFmpegService {
 
     if (hasCaptions) {
       final effStyle = captionStyle ?? CaptionTrackStyle();
-      final playRes = await _probeAssPlayRes(baseVideo);
+      final playRes = await _probeAssPlayRes(
+        baseVideo,
+        aspectRatioMode: aspectRatioMode,
+      );
       tempAssDir = await Directory.systemTemp.createTemp('ff_tl_ass_');
       tempAssPath = p.join(tempAssDir.path, 'captions.ass');
       await generateAnimatedAssFile(
@@ -970,9 +1077,23 @@ class FFmpegService {
           String vLabel = '0:v';
           int inputIdx = 1;
 
-          // 0a. Fast Resolution Scaling, Blur, Rectangular & Split Masks
+          // 0. Target Aspect Ratio Canvas (16:9 / 9:16 / 1:1) — applied BEFORE overlays & captions
+          final targetCanvas =
+              resolveTargetCanvas(targetHeight, aspectRatioMode);
+          if (targetCanvas != null) {
+            filters.addAll(buildAspectRatioFilters(
+              vLabel,
+              'v_ar',
+              width: targetCanvas.width,
+              height: targetCanvas.height,
+              fitMode: aspectFitMode,
+            ));
+            vLabel = 'v_ar';
+          }
+
+          // 0a. Fast Resolution Scaling (only when Auto ratio), Blur, Rectangular & Split Masks
           final advFilters = buildAdvancedExportFilters(
-            targetHeight: targetHeight,
+            targetHeight: targetCanvas == null ? targetHeight : null,
             fx: clipEffects,
           );
           if (advFilters.isNotEmpty) {
