@@ -1207,6 +1207,14 @@ sf.write(sys.argv[6], samples, sr)
         p.join(Platform.environment['USERPROFILE'] ?? _exeDir, 'Downloads');
     Directory(outDir).createSync(recursive: true);
 
+    final startTime = DateTime.now().subtract(const Duration(seconds: 2));
+    final existingBefore = <String>{};
+    try {
+      for (final ent in Directory(outDir).listSync()) {
+        if (ent is File) existingBefore.add(ent.path);
+      }
+    } catch (_) {}
+
     final resTag = maxHeight != null ? '_${maxHeight}p' : '';
     final outTemplate = p.join(outDir, '%(title).60s$resTag.%(ext)s');
     final resLabel = maxHeight != null ? '${maxHeight}p' : 'Best Quality';
@@ -1224,7 +1232,13 @@ sf.write(sys.argv[6], samples, sr)
       formatSelector,
       '--merge-output-format',
       'mp4',
+      '--no-playlist',
+      '--encoding',
+      'utf-8',
+      '--progress',
       '--newline',
+      '--progress-template',
+      'download:FFPROG:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s',
       if (File(ffmpegExe).existsSync()) ...[
         '--ffmpeg-location',
         p.dirname(ffmpegExe),
@@ -1232,50 +1246,139 @@ sf.write(sys.argv[6], samples, sr)
       '-o',
       outTemplate,
       '--print',
-      'after_move:filepath',
+      'after_move:FFSAVED:%(filepath)s',
       url,
     ];
 
-    onProgress?.call('Fetching $resLabel stream...', 0.08);
-    final proc = await Process.start(ytDlpPath, args);
+    onProgress?.call('Fetching $resLabel stream...', 0.05);
+    final proc = await Process.start(
+      ytDlpPath,
+      args,
+      environment: {'PYTHONIOENCODING': 'utf-8'},
+    );
     _activeProcess = proc;
 
     String? savedPath;
-    final pctRx = RegExp(r'\[download\]\s+(\d+(?:\.\d+)?)%');
+    final customProgRx = RegExp(r'FFPROG:\s*([0-9.]+)%\s*\|([^|]*)\|(.*)');
+    final stdPctRx = RegExp(r'\[download\]\s+(\d+(?:\.\d+)?)%');
+
+    void handleYtLine(String rawLine) {
+      final trimmed = rawLine.trim();
+      if (trimmed.isEmpty) return;
+
+      // 1. Exact saved path printed after FFmpeg merge/move
+      if (trimmed.startsWith('FFSAVED:')) {
+        var candidate = trimmed.substring('FFSAVED:'.length).trim();
+        if ((candidate.startsWith('"') && candidate.endsWith('"')) ||
+            (candidate.startsWith("'") && candidate.endsWith("'"))) {
+          candidate = candidate.substring(1, candidate.length - 1);
+        }
+        if (candidate.isNotEmpty && File(candidate).existsSync()) {
+          savedPath = candidate;
+        }
+        return;
+      }
+
+      // 2. Custom progress template (percent | speed | eta)
+      final cm = customProgRx.firstMatch(trimmed);
+      if (cm != null) {
+        final raw = double.tryParse(cm.group(1)!) ?? 0.0;
+        final speed = cm.group(2)?.trim() ?? '';
+        final eta = cm.group(3)?.trim() ?? '';
+        final mapped = (0.08 + (raw / 100.0) * 0.84).clamp(0.08, 0.92);
+        final extra = (speed.isNotEmpty && speed != 'N/A')
+            ? ' • $speed${(eta.isNotEmpty && eta != 'N/A') ? ' (ETA $eta)' : ''}'
+            : '';
+        onProgress?.call(
+          'Downloading ($resLabel)... ${raw.toStringAsFixed(0)}%$extra',
+          mapped,
+        );
+        return;
+      }
+
+      // 3. Fallback standard [download] XX% line
+      final sm = stdPctRx.firstMatch(trimmed);
+      if (sm != null) {
+        final raw = double.tryParse(sm.group(1)!) ?? 0.0;
+        final mapped = (0.08 + (raw / 100.0) * 0.84).clamp(0.08, 0.92);
+        onProgress?.call(
+          'Downloading ($resLabel)... ${raw.toStringAsFixed(0)}%',
+          mapped,
+        );
+        return;
+      }
+
+      // 4. Merging audio + video notification
+      if (trimmed.startsWith('[Merger]') ||
+          trimmed.startsWith('[Fixup') ||
+          trimmed.contains('Merging formats')) {
+        onProgress?.call('Merging video & audio ($resLabel)...', 0.95);
+        return;
+      }
+
+      // 5. Fallback raw file path line
+      if (File(trimmed).existsSync()) {
+        savedPath = trimmed;
+      }
+    }
 
     final outSub = proc.stdout
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
-        .listen((line) {
-      final trimmed = line.trim();
-      final m = pctRx.firstMatch(trimmed);
-      if (m != null) {
-        final raw = double.tryParse(m.group(1)!) ?? 0.0;
-        final mapped = (0.10 + (raw / 100.0) * 0.85).clamp(0.10, 0.95);
-        onProgress?.call(
-            'Downloading ($resLabel)... ${raw.toStringAsFixed(0)}%', mapped);
-      } else if (trimmed.isNotEmpty && File(trimmed).existsSync()) {
-        savedPath = trimmed;
-      }
-    }).asFuture();
+        .listen(handleYtLine)
+        .asFuture();
 
     final errBuf = StringBuffer();
     final errSub = proc.stderr
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
-        .listen(errBuf.writeln)
-        .asFuture();
+        .listen((line) {
+      errBuf.writeln(line);
+      handleYtLine(line);
+    }).asFuture();
 
     await Future.wait([outSub, errSub]);
     final code = await proc.exitCode;
     _activeProcess = null;
 
     if (_cancelRequested) throw Exception('Cancelled by user.');
-    if (code != 0 || savedPath == null) {
-      throw Exception(
-          'Video download failed ($code): ${errBuf.toString().trim()}');
+
+    // Fallback: If yt-dlp exited 0 (or merged file exists) but Unicode filename obscured stdout path,
+    // pick the newest completed video file created in outDir since download started.
+    if (savedPath == null || !File(savedPath!).existsSync()) {
+      const videoExts = {'.mp4', '.mkv', '.webm', '.mov', '.avi'};
+      File? newestFile;
+      DateTime newestMod = startTime;
+      try {
+        for (final ent in Directory(outDir).listSync()) {
+          if (ent is! File) continue;
+          final ext = p.extension(ent.path).toLowerCase();
+          if (!videoExts.contains(ext)) continue;
+          // Ignore temporary unmerged stream files like .f137.mp4 or .f140.m4a
+          if (RegExp(r'\.f\d+\.[^.]+$').hasMatch(ent.path)) continue;
+          final stat = ent.statSync();
+          if (stat.size > 10000 &&
+              (!existingBefore.contains(ent.path) ||
+                  stat.modified.isAfter(newestMod))) {
+            if (stat.modified.isAfter(newestMod)) {
+              newestMod = stat.modified;
+              newestFile = ent;
+            }
+          }
+        }
+      } catch (_) {}
+      if (newestFile != null) {
+        savedPath = newestFile.path;
+      }
     }
-    onProgress?.call('Downloaded ($resLabel)!', 1.0);
+
+    if (savedPath == null || !File(savedPath!).existsSync()) {
+      final errText = errBuf.toString().trim();
+      throw Exception(
+          'Video download failed ($code): ${errText.isEmpty ? "File not found after download" : errText}');
+    }
+
+    onProgress?.call('Adding to Timeline: ${p.basename(savedPath!)}', 0.98);
     return savedPath!;
   }
 
