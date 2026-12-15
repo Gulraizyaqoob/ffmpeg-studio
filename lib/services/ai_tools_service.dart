@@ -1419,6 +1419,470 @@ cutout.save(out_path, "PNG", compress_level=1)
     }
   }
 
+  /// 1-Click Offline AI Video Background Removal (Robust Video Matting — MobileNetV3)
+  /// Universally optimized for ANY laptop/PC:
+  /// - Zero Admin required (models & libs stored in %LOCALAPPDATA%\FFmpegStudioPro)
+  /// - Auto-selects best available ONNX provider (CUDA / DirectML / CPU multi-core)
+  /// - Zero-disk streaming FFmpeg pipe (low RAM ~1 GB, preserves original audio)
+  /// - Smart dynamic downsample_ratio for fast, flicker-free portrait cutouts
+  static Future<String> removeVideoBackground(
+    String videoPath, {
+    String bgMode = 'green', // 'green', 'blur', 'black', 'blue', 'image', 'transparent'
+    String qualityMode = 'fast', // 'fast' (auto 480p mask), 'high' (auto 640p mask)
+    String? customBgImagePath,
+    void Function(String msg, double progress)? onProgress,
+  }) async {
+    _cancelRequested = false;
+    if (!File(videoPath).existsSync()) {
+      throw Exception('Video file not found: $videoPath');
+    }
+    if (bgMode == 'image' &&
+        (customBgImagePath == null || !File(customBgImagePath).existsSync())) {
+      throw Exception('Please select a background image first.');
+    }
+
+    final pyExe = await _findRealPythonExe();
+    if (pyExe == null) {
+      throw Exception(
+          'Python not found. Install Python 3.11+ or use the bundled build to enable AI Video Background Removal.');
+    }
+
+    // 1. Locate bundled rvm_mobilenetv3_fp32.onnx OR download once (~14.3 MB) to writable AppData
+    const modelFileName = 'rvm_mobilenetv3_fp32.onnx';
+    const minModelBytes = 10 * 1024 * 1024;
+    final bundledModel = p.join(_exeDir, 'models', modelFileName);
+    final userModel = p.join(writableModelsDir, modelFileName);
+    final String modelPath = (File(bundledModel).existsSync() &&
+            File(bundledModel).lengthSync() >= minModelBytes)
+        ? bundledModel
+        : userModel;
+
+    if (!File(modelPath).existsSync() ||
+        File(modelPath).lengthSync() < minModelBytes) {
+      await _downloadFile(
+        'https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx',
+        modelPath,
+        'Downloading Video AI Model (RVM • 14 MB)',
+        (msg, pVal) =>
+            onProgress?.call(msg, (0.03 + pVal * 0.14).clamp(0.03, 0.17)),
+      );
+    }
+    if (_cancelRequested) throw Exception('Cancelled by user.');
+
+    // 2. Verify lightweight Python runtime in writable AppData py_libs (no Program Files writes!)
+    final pyLibsDir = writablePyLibsDir;
+    final baseEnv = <String, String>{
+      'PYTHONUNBUFFERED': '1',
+      'PYTHONIOENCODING': 'utf-8',
+      'OMP_NUM_THREADS': '${Platform.numberOfProcessors.clamp(2, 8)}',
+      'PYTHONPATH': pyLibsDir,
+    };
+
+    onProgress?.call('Checking AI video runtime...', 0.19);
+    final checkRes = await Process.run(
+      pyExe,
+      [
+        '-c',
+        'import sys; sys.path.insert(0, sys.argv[1]); import onnxruntime, PIL, numpy; print("OK")',
+        pyLibsDir,
+      ],
+      environment: baseEnv,
+    ).timeout(const Duration(seconds: 12));
+
+    if (_cancelRequested) throw Exception('Cancelled by user.');
+
+    if (checkRes.exitCode != 0) {
+      onProgress?.call(
+          'Installing lightweight AI runtime (~30 MB, one-time)...', 0.21);
+      final pipProc = await Process.start(
+        pyExe,
+        [
+          '-m',
+          'pip',
+          'install',
+          '--disable-pip-version-check',
+          '--no-input',
+          '--progress-bar',
+          'off',
+          '--target',
+          pyLibsDir,
+          '--upgrade',
+          'onnxruntime',
+          'pillow',
+          'numpy',
+        ],
+        environment: baseEnv,
+      );
+      _activeProcess = pipProc;
+
+      final pipErr = StringBuffer();
+      double pipProg = 0.22;
+
+      final outFut = pipProc.stdout
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen((line) {
+        final t = line.trim();
+        if (t.isEmpty) return;
+        if (t.startsWith('Collecting ') ||
+            t.startsWith('Downloading ') ||
+            t.startsWith('Installing collected')) {
+          pipProg = (pipProg + 0.03).clamp(0.23, 0.34);
+          final shortLine = t.length > 52 ? '${t.substring(0, 52)}...' : t;
+          onProgress?.call(shortLine, pipProg);
+        }
+      }).asFuture();
+
+      final errFut = pipProc.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen((line) => pipErr.writeln(line))
+          .asFuture();
+
+      await Future.wait([outFut, errFut]);
+      final pipCode = await pipProc.exitCode;
+      _activeProcess = null;
+
+      if (_cancelRequested) throw Exception('Cancelled by user.');
+      if (pipCode != 0) {
+        throw Exception(
+            'Failed to install AI runtime: ${pipErr.toString().trim()}');
+      }
+    }
+
+    // 3. Probe video dimensions, FPS & duration via FFmpeg
+    onProgress?.call('Analyzing video stream...', 0.24);
+    final probeRes =
+        await Process.run(FFmpegService.ffmpegPath, ['-i', videoPath]);
+    final probeErr = probeRes.stderr.toString();
+
+    int vidW = 1280;
+    int vidH = 720;
+    final dimMatch =
+        RegExp(r'Video:.*?,\s*(\d{2,5})x(\d{2,5})').firstMatch(probeErr);
+    if (dimMatch != null) {
+      vidW = int.tryParse(dimMatch.group(1)!) ?? 1280;
+      vidH = int.tryParse(dimMatch.group(2)!) ?? 720;
+    }
+    final isRotated =
+        RegExp(r'rotation of\s+-?(?:90|270)', caseSensitive: false)
+            .hasMatch(probeErr);
+    if (isRotated) {
+      final tmp = vidW;
+      vidW = vidH;
+      vidH = tmp;
+    }
+    // Ensure even dimensions for H.264/VP9 compatibility
+    vidW = ((vidW ~/ 2) * 2).clamp(64, 3840);
+    vidH = ((vidH ~/ 2) * 2).clamp(64, 3840);
+
+    double fps = 30.0;
+    final fpsMatch = RegExp(r'(\d+(?:\.\d+)?)\s*fps').firstMatch(probeErr);
+    if (fpsMatch != null) {
+      final parsedFps = double.tryParse(fpsMatch.group(1)!);
+      if (parsedFps != null && parsedFps > 1 && parsedFps < 121) {
+        fps = parsedFps;
+      }
+    }
+
+    double durSec = 0.0;
+    final durMatch =
+        RegExp(r'Duration:\s*(\d+):(\d+):(\d+\.\d+)').firstMatch(probeErr);
+    if (durMatch != null) {
+      durSec = int.parse(durMatch.group(1)!) * 3600 +
+          int.parse(durMatch.group(2)!) * 60 +
+          double.parse(durMatch.group(3)!);
+    }
+    final estFrames = math.max(1, (durSec * fps).round());
+
+    // 4. Pick guaranteed-writable output folder (fallback to Downloads if read-only)
+    String outDir = FFmpegService.customOutputDir ?? p.dirname(videoPath);
+    try {
+      Directory(outDir).createSync(recursive: true);
+      final probe = File(p.join(
+          outDir, '.ff_write_test_${DateTime.now().microsecondsSinceEpoch}'));
+      probe.writeAsStringSync('ok');
+      probe.deleteSync();
+    } catch (_) {
+      final userProf = Platform.environment['USERPROFILE'] ??
+          Platform.environment['LOCALAPPDATA'] ??
+          Directory.systemTemp.path;
+      outDir = p.join(userProf, 'Downloads');
+      Directory(outDir).createSync(recursive: true);
+    }
+
+    final baseName = _sanitizeFileName(p.basenameWithoutExtension(videoPath));
+    final outExt = bgMode == 'transparent' ? '.webm' : '.mp4';
+    var outPath = p.join(outDir, '${baseName}_nobg_$bgMode$outExt');
+    int counter = 1;
+    while (File(outPath).existsSync()) {
+      outPath = p.join(outDir, '${baseName}_nobg_${bgMode}_$counter$outExt');
+      counter++;
+    }
+
+    // 5. Write universal streaming RVM processor script
+    final tempDir = await Directory.systemTemp.createTemp('ff_rvm_');
+    final scriptFile = File(p.join(tempDir.path, 'rvm_video_bg.py'));
+    const pyScript = r'''
+import os, sys, time, subprocess
+if len(sys.argv) > 10 and sys.argv[10]:
+    sys.path.insert(0, sys.argv[10])
+
+import numpy as np
+from PIL import Image, ImageFilter, ImageOps
+import onnxruntime as ort
+
+ffmpeg_exe = sys.argv[1]
+in_video = sys.argv[2]
+out_video = sys.argv[3]
+model_path = sys.argv[4]
+w = int(sys.argv[5])
+h = int(sys.argv[6])
+fps_str = sys.argv[7]
+bg_mode = sys.argv[8]
+quality_mode = sys.argv[9]
+# argv[10] = py_libs_dir
+bg_img_path = sys.argv[11] if len(sys.argv) > 11 else ""
+est_frames = max(1, int(sys.argv[12])) if len(sys.argv) > 12 else 1
+
+# Universal hardware provider auto-selection (GPU if available, else optimized multi-core CPU)
+avail = ort.get_available_providers()
+providers = []
+for p_name in ("CUDAExecutionProvider", "DmlExecutionProvider", "CoreMLExecutionProvider"):
+    if p_name in avail:
+        providers.append(p_name)
+providers.append("CPUExecutionProvider")
+
+opts = ort.SessionOptions()
+cpu_cnt = os.cpu_count() or 4
+opts.intra_op_num_threads = max(2, min(8, cpu_cnt))
+opts.inter_op_num_threads = 1
+opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+try:
+    sess = ort.InferenceSession(model_path, sess_options=opts, providers=providers)
+except Exception:
+    sess = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+
+# Smart dynamic downsample_ratio for any video resolution (480p / 720p / 1080p / 4K)
+max_dim = max(w, h)
+target_short = 640.0 if quality_mode == "high" else 480.0
+ds_val = min(1.0, max(0.125, target_short / float(max_dim)))
+downsample_ratio = np.array([ds_val], dtype=np.float32)
+
+# Pre-build background array if static color or custom image
+bg_arr = None
+if bg_mode == "green":
+    bg_arr = np.array([0.0, 1.0, 0.0], dtype=np.float32).reshape(1, 1, 3)
+elif bg_mode == "blue":
+    bg_arr = np.array([0.0, 0.0, 1.0], dtype=np.float32).reshape(1, 1, 3)
+elif bg_mode == "black":
+    bg_arr = np.array([0.0, 0.0, 0.0], dtype=np.float32).reshape(1, 1, 3)
+elif bg_mode == "image" and bg_img_path and os.path.exists(bg_img_path):
+    bg_pil = ImageOps.exif_transpose(Image.open(bg_img_path)).convert("RGB")
+    bg_pil = ImageOps.fit(bg_pil, (w, h), method=Image.LANCZOS)
+    bg_arr = (np.asarray(bg_pil, dtype=np.float32) / 255.0)
+
+# Decoder FFmpeg: streams exact WxH RGB24 frames (handles rotation & odd sizes cleanly)
+dec_cmd = [
+    ffmpeg_exe, "-hide_banner", "-loglevel", "error",
+    "-i", in_video,
+    "-vf", f"scale={w}:{h}:flags=bilinear",
+    "-f", "rawvideo", "-pix_fmt", "rgb24", "-"
+]
+
+# Encoder FFmpeg: streams composited frames back & copies original audio
+if bg_mode == "transparent":
+    enc_cmd = [
+        ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{w}x{h}", "-r", fps_str, "-i", "-",
+        "-i", in_video,
+        "-map", "0:v:0", "-map", "1:a?",
+        "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-crf", "26", "-b:v", "0", "-deadline", "realtime", "-cpu-used", "6",
+        "-c:a", "libopus", "-b:a", "128k",
+        "-shortest", out_video
+    ]
+else:
+    enc_cmd = [
+        ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", fps_str, "-i", "-",
+        "-i", in_video,
+        "-map", "0:v:0", "-map", "1:a?",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "copy", "-movflags", "+faststart",
+        "-shortest", out_video
+    ]
+
+dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+
+r1 = np.zeros((1, 1, 1, 1), dtype=np.float32)
+r2 = np.zeros((1, 1, 1, 1), dtype=np.float32)
+r3 = np.zeros((1, 1, 1, 1), dtype=np.float32)
+r4 = np.zeros((1, 1, 1, 1), dtype=np.float32)
+
+frame_bytes = w * h * 3
+blur_w = max(32, w // 4)
+blur_h = max(32, h // 4)
+done = 0
+t0 = time.time()
+last_print = 0.0
+
+try:
+    while True:
+        raw = dec.stdout.read(frame_bytes)
+        if not raw or len(raw) < frame_bytes:
+            break
+
+        frame_u8 = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3))
+        frame_f = frame_u8.astype(np.float32) * (1.0 / 255.0)
+        src = np.transpose(frame_f, (2, 0, 1))[None, :, :, :]
+
+        fgr, pha, r1, r2, r3, r4 = sess.run(
+            ["fgr", "pha", "r1o", "r2o", "r3o", "r4o"],
+            {
+                "src": src,
+                "r1i": r1,
+                "r2i": r2,
+                "r3i": r3,
+                "r4i": r4,
+                "downsample_ratio": downsample_ratio,
+            },
+        )
+
+        # fgr: [1,3,H,W] -> [H,W,3], pha: [1,1,H,W] -> [H,W,1]
+        fgr_hwc = np.transpose(fgr[0], (1, 2, 0))
+        pha_hw1 = np.transpose(pha[0], (1, 2, 0))
+        # Subtle edge cleanup to eliminate faint background bleed
+        pha_hw1 = np.clip((pha_hw1 - 0.04) / 0.94, 0.0, 1.0)
+
+        if bg_mode == "transparent":
+            rgba = np.concatenate([
+                np.clip(fgr_hwc * 255.0, 0, 255).astype(np.uint8),
+                np.clip(pha_hw1 * 255.0, 0, 255).astype(np.uint8),
+            ], axis=2)
+            enc.stdin.write(rgba.tobytes())
+        else:
+            if bg_mode == "blur":
+                small = Image.fromarray(frame_u8, mode="RGB").resize((blur_w, blur_h), Image.BILINEAR)
+                blurred = small.filter(ImageFilter.GaussianBlur(radius=6)).resize((w, h), Image.BILINEAR)
+                cur_bg = np.asarray(blurred, dtype=np.float32) * (1.0 / 255.0)
+            else:
+                cur_bg = bg_arr
+
+            comp = fgr_hwc * pha_hw1 + cur_bg * (1.0 - pha_hw1)
+            enc.stdin.write(np.clip(comp * 255.0, 0, 255).astype(np.uint8).tobytes())
+
+        done += 1
+        now = time.time()
+        if now - last_print >= 0.30 or done == 1:
+            last_print = now
+            elapsed = max(0.01, now - t0)
+            cur_fps = done / elapsed
+            print(f"RVMPROG:{done}|{est_frames}|{cur_fps:.1f}", flush=True)
+
+finally:
+    try:
+        if dec.stdout:
+            dec.stdout.close()
+    except Exception:
+        pass
+    try:
+        if enc.stdin:
+            enc.stdin.close()
+    except Exception:
+        pass
+
+dec_err = dec.stderr.read().decode("utf-8", errors="ignore") if dec.stderr else ""
+enc_err = enc.stderr.read().decode("utf-8", errors="ignore") if enc.stderr else ""
+dec.wait()
+enc_code = enc.wait()
+
+if done == 0:
+    sys.stderr.write(f"No frames decoded. {dec_err}\n")
+    sys.exit(2)
+if enc_code != 0:
+    sys.stderr.write(f"Encoder failed ({enc_code}): {enc_err}\n")
+    sys.exit(enc_code)
+
+print(f"RVMPROG:{done}|{done}|DONE", flush=True)
+''';
+    await scriptFile.writeAsString(pyScript, encoding: utf8);
+
+    try {
+      onProgress?.call('Starting AI Video Background Removal (RVM)...', 0.26);
+      final proc = await Process.start(
+        pyExe,
+        [
+          scriptFile.path,
+          FFmpegService.ffmpegPath,
+          videoPath,
+          outPath,
+          modelPath,
+          '$vidW',
+          '$vidH',
+          fps.toStringAsFixed(2),
+          bgMode,
+          qualityMode,
+          pyLibsDir,
+          customBgImagePath ?? '',
+          '$estFrames',
+        ],
+        environment: baseEnv,
+      );
+      _activeProcess = proc;
+
+      final errBuf = StringBuffer();
+      final outFut = proc.stdout
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen((line) {
+        final t = line.trim();
+        if (t.startsWith('RVMPROG:')) {
+          final parts = t.substring(8).split('|');
+          if (parts.length >= 2) {
+            final curF = int.tryParse(parts[0]) ?? 0;
+            final totF = math.max(1, int.tryParse(parts[1]) ?? estFrames);
+            final fpsTag =
+                (parts.length >= 3 && parts[2] != 'DONE') ? ' • ${parts[2]} fps' : '';
+            final ratio = (curF / totF).clamp(0.0, 1.0);
+            final mapped = (0.26 + ratio * 0.72).clamp(0.26, 0.98);
+            onProgress?.call(
+              'Removing Video BG ($curF/$totF frames$fpsTag)...',
+              mapped,
+            );
+          }
+        }
+      }).asFuture();
+
+      final errFut = proc.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen((line) => errBuf.writeln(line))
+          .asFuture();
+
+      await Future.wait([outFut, errFut]);
+      final code = await proc.exitCode;
+      _activeProcess = null;
+
+      if (_cancelRequested) throw Exception('Cancelled by user.');
+      if (code != 0 ||
+          !File(outPath).existsSync() ||
+          File(outPath).lengthSync() < 1024) {
+        throw Exception(
+            'Video BG removal failed ($code): ${errBuf.toString().trim()}');
+      }
+
+      onProgress?.call('Video BG Removed: ${p.basename(outPath)}', 1.0);
+      return outPath;
+    } finally {
+      _activeProcess = null;
+      try {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      } catch (_) {}
+    }
+  }
+
   static Future<String> removeVoiceNoise(
     String inputPath, {
     void Function(String msg, double progress)? onProgress,
