@@ -1207,16 +1207,15 @@ sf.write(sys.argv[6], samples, sr)
         p.join(Platform.environment['USERPROFILE'] ?? _exeDir, 'Downloads');
     Directory(outDir).createSync(recursive: true);
 
-    final startTime = DateTime.now().subtract(const Duration(seconds: 2));
-    final existingBefore = <String>{};
-    try {
-      for (final ent in Directory(outDir).listSync()) {
-        if (ent is File) existingBefore.add(ent.path);
-      }
-    } catch (_) {}
+    // Dedicated temporary folder inside outDir so we ALWAYS detect the exact
+    // downloaded file (even with Urdu/Unicode titles or duplicate URLs) and
+    // avoid using --print (which turns on quiet mode in yt-dlp).
+    final stamp = DateTime.now().millisecondsSinceEpoch;
+    final workDir = Directory(p.join(outDir, '.ff_yt_tmp_$stamp'));
+    workDir.createSync(recursive: true);
 
     final resTag = maxHeight != null ? '_${maxHeight}p' : '';
-    final outTemplate = p.join(outDir, '%(title).60s$resTag.%(ext)s');
+    final outTemplate = p.join(workDir.path, '%(title).60s$resTag.%(ext)s');
     final resLabel = maxHeight != null ? '${maxHeight}p' : 'Best Quality';
 
     final formatSelector = maxHeight != null
@@ -1233,153 +1232,188 @@ sf.write(sys.argv[6], samples, sr)
       '--merge-output-format',
       'mp4',
       '--no-playlist',
-      '--encoding',
-      'utf-8',
+      '--no-quiet',
       '--progress',
       '--newline',
+      '--no-color',
+      '--force-overwrites',
       '--progress-template',
-      'download:FFPROG:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s',
+      'download:FFPROG:%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s',
       if (File(ffmpegExe).existsSync()) ...[
         '--ffmpeg-location',
         p.dirname(ffmpegExe),
       ],
       '-o',
       outTemplate,
-      '--print',
-      'after_move:FFSAVED:%(filepath)s',
       url,
     ];
 
     onProgress?.call('Fetching $resLabel stream...', 0.05);
-    final proc = await Process.start(
-      ytDlpPath,
-      args,
-      environment: {'PYTHONIOENCODING': 'utf-8'},
-    );
-    _activeProcess = proc;
 
-    String? savedPath;
-    final customProgRx = RegExp(r'FFPROG:\s*([0-9.]+)%\s*\|([^|]*)\|(.*)');
-    final stdPctRx = RegExp(r'\[download\]\s+(\d+(?:\.\d+)?)%');
+    try {
+      final proc = await Process.start(
+        ytDlpPath,
+        args,
+        environment: {
+          'PYTHONUNBUFFERED': '1',
+          'PYTHONIOENCODING': 'utf-8',
+        },
+      );
+      _activeProcess = proc;
 
-    void handleYtLine(String rawLine) {
-      final trimmed = rawLine.trim();
-      if (trimmed.isEmpty) return;
+      final ansiRx = RegExp(r'\x1B\[[0-9;]*[a-zA-Z]');
+      final stdPctRx = RegExp(r'\[download\]\s+(\d+(?:\.\d+)?)%');
+      final anyPctRx = RegExp(r'(\d+(?:\.\d+)?)%');
+      int lastUiMs = 0;
 
-      // 1. Exact saved path printed after FFmpeg merge/move
-      if (trimmed.startsWith('FFSAVED:')) {
-        var candidate = trimmed.substring('FFSAVED:'.length).trim();
-        if ((candidate.startsWith('"') && candidate.endsWith('"')) ||
-            (candidate.startsWith("'") && candidate.endsWith("'"))) {
-          candidate = candidate.substring(1, candidate.length - 1);
-        }
-        if (candidate.isNotEmpty && File(candidate).existsSync()) {
-          savedPath = candidate;
-        }
-        return;
+      void emitProgress(String msg, double prog, {bool force = false}) {
+        final now = DateTime.now().millisecondsSinceEpoch;
+        if (!force && now - lastUiMs < 120) return;
+        lastUiMs = now;
+        onProgress?.call(msg, prog);
       }
 
-      // 2. Custom progress template (percent | speed | eta)
-      final cm = customProgRx.firstMatch(trimmed);
-      if (cm != null) {
-        final raw = double.tryParse(cm.group(1)!) ?? 0.0;
-        final speed = cm.group(2)?.trim() ?? '';
-        final eta = cm.group(3)?.trim() ?? '';
-        final mapped = (0.08 + (raw / 100.0) * 0.84).clamp(0.08, 0.92);
-        final extra = (speed.isNotEmpty && speed != 'N/A')
-            ? ' • $speed${(eta.isNotEmpty && eta != 'N/A') ? ' (ETA $eta)' : ''}'
-            : '';
-        onProgress?.call(
-          'Downloading ($resLabel)... ${raw.toStringAsFixed(0)}%$extra',
-          mapped,
-        );
-        return;
-      }
+      void handleYtLine(String rawLine) {
+        final clean = rawLine.replaceAll(ansiRx, '').trim();
+        if (clean.isEmpty) return;
 
-      // 3. Fallback standard [download] XX% line
-      final sm = stdPctRx.firstMatch(trimmed);
-      if (sm != null) {
-        final raw = double.tryParse(sm.group(1)!) ?? 0.0;
-        final mapped = (0.08 + (raw / 100.0) * 0.84).clamp(0.08, 0.92);
-        onProgress?.call(
-          'Downloading ($resLabel)... ${raw.toStringAsFixed(0)}%',
-          mapped,
-        );
-        return;
-      }
-
-      // 4. Merging audio + video notification
-      if (trimmed.startsWith('[Merger]') ||
-          trimmed.startsWith('[Fixup') ||
-          trimmed.contains('Merging formats')) {
-        onProgress?.call('Merging video & audio ($resLabel)...', 0.95);
-        return;
-      }
-
-      // 5. Fallback raw file path line
-      if (File(trimmed).existsSync()) {
-        savedPath = trimmed;
-      }
-    }
-
-    final outSub = proc.stdout
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .transform(const LineSplitter())
-        .listen(handleYtLine)
-        .asFuture();
-
-    final errBuf = StringBuffer();
-    final errSub = proc.stderr
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .transform(const LineSplitter())
-        .listen((line) {
-      errBuf.writeln(line);
-      handleYtLine(line);
-    }).asFuture();
-
-    await Future.wait([outSub, errSub]);
-    final code = await proc.exitCode;
-    _activeProcess = null;
-
-    if (_cancelRequested) throw Exception('Cancelled by user.');
-
-    // Fallback: If yt-dlp exited 0 (or merged file exists) but Unicode filename obscured stdout path,
-    // pick the newest completed video file created in outDir since download started.
-    if (savedPath == null || !File(savedPath!).existsSync()) {
-      const videoExts = {'.mp4', '.mkv', '.webm', '.mov', '.avi'};
-      File? newestFile;
-      DateTime newestMod = startTime;
-      try {
-        for (final ent in Directory(outDir).listSync()) {
-          if (ent is! File) continue;
-          final ext = p.extension(ent.path).toLowerCase();
-          if (!videoExts.contains(ext)) continue;
-          // Ignore temporary unmerged stream files like .f137.mp4 or .f140.m4a
-          if (RegExp(r'\.f\d+\.[^.]+$').hasMatch(ent.path)) continue;
-          final stat = ent.statSync();
-          if (stat.size > 10000 &&
-              (!existingBefore.contains(ent.path) ||
-                  stat.modified.isAfter(newestMod))) {
-            if (stat.modified.isAfter(newestMod)) {
-              newestMod = stat.modified;
-              newestFile = ent;
+        // 1. Custom FFPROG template (raw bytes + percent + speed + eta)
+        if (clean.contains('FFPROG:')) {
+          final payload = clean.substring(clean.indexOf('FFPROG:') + 7).trim();
+          final parts = payload.split('|');
+          double? pct;
+          if (parts.length >= 3) {
+            final dlBytes = double.tryParse(parts[0].trim());
+            final totBytes = double.tryParse(parts[1].trim()) ??
+                double.tryParse(parts[2].trim());
+            if (dlBytes != null && totBytes != null && totBytes > 0) {
+              pct = ((dlBytes / totBytes) * 100.0).clamp(0.0, 100.0);
             }
           }
+          if (pct == null && parts.length >= 4) {
+            final pm = anyPctRx.firstMatch(parts[3]);
+            if (pm != null) {
+              pct = double.tryParse(pm.group(1)!);
+            }
+          }
+          if (pct != null) {
+            final speed = parts.length >= 5 ? parts[4].trim() : '';
+            final eta = parts.length >= 6 ? parts[5].trim() : '';
+            final mapped = (0.08 + (pct / 100.0) * 0.84).clamp(0.08, 0.92);
+            final extra = (speed.isNotEmpty &&
+                    speed != 'NA' &&
+                    speed != 'N/A' &&
+                    speed != 'Unknown')
+                ? ' • $speed${(eta.isNotEmpty && eta != 'NA' && eta != 'N/A' && eta != 'Unknown') ? ' (ETA $eta)' : ''}'
+                : '';
+            emitProgress(
+              'Downloading ($resLabel)... ${pct.toStringAsFixed(0)}%$extra',
+              mapped,
+              force: pct >= 99.5,
+            );
+          }
+          return;
         }
-      } catch (_) {}
-      if (newestFile != null) {
-        savedPath = newestFile.path;
+
+        // 2. Fallback standard [download] XX% line
+        final sm = stdPctRx.firstMatch(clean);
+        if (sm != null) {
+          final raw = double.tryParse(sm.group(1)!) ?? 0.0;
+          final mapped = (0.08 + (raw / 100.0) * 0.84).clamp(0.08, 0.92);
+          emitProgress(
+            'Downloading ($resLabel)... ${raw.toStringAsFixed(0)}%',
+            mapped,
+            force: raw >= 99.5,
+          );
+          return;
+        }
+
+        // 3. Merging audio + video notification
+        if (clean.startsWith('[Merger]') ||
+            clean.startsWith('[Fixup') ||
+            clean.contains('Merging formats')) {
+          emitProgress('Merging video & audio ($resLabel)...', 0.95,
+              force: true);
+        }
       }
-    }
 
-    if (savedPath == null || !File(savedPath!).existsSync()) {
-      final errText = errBuf.toString().trim();
-      throw Exception(
-          'Video download failed ($code): ${errText.isEmpty ? "File not found after download" : errText}');
-    }
+      final outSub = proc.stdout
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen(handleYtLine)
+          .asFuture();
 
-    onProgress?.call('Adding to Timeline: ${p.basename(savedPath!)}', 0.98);
-    return savedPath!;
+      final errBuf = StringBuffer();
+      final errSub = proc.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen((line) {
+        errBuf.writeln(line);
+        handleYtLine(line);
+      }).asFuture();
+
+      await Future.wait([outSub, errSub]);
+      final code = await proc.exitCode;
+      _activeProcess = null;
+
+      if (_cancelRequested) throw Exception('Cancelled by user.');
+
+      // Find the completed media file inside our dedicated temporary folder
+      const mediaExts = {'.mp4', '.mkv', '.webm', '.mov', '.avi', '.m4a', '.mp3'};
+      File? downloadedFile;
+      int largestBytes = 0;
+
+      if (workDir.existsSync()) {
+        for (final ent in workDir.listSync()) {
+          if (ent is! File) continue;
+          final ext = p.extension(ent.path).toLowerCase();
+          if (!mediaExts.contains(ext)) continue;
+          // Skip temporary unmerged stream parts like .f137.mp4 or .part
+          if (RegExp(r'\.f\d+\.[^.]+$').hasMatch(ent.path)) continue;
+          final sz = ent.lengthSync();
+          if (sz > largestBytes) {
+            largestBytes = sz;
+            downloadedFile = ent;
+          }
+        }
+      }
+
+      if (downloadedFile == null || largestBytes < 1024) {
+        final errText = errBuf
+            .toString()
+            .split('\n')
+            .where((l) => l.contains('ERROR:'))
+            .join('\n')
+            .trim();
+        throw Exception(
+          'Video download failed ($code): ${errText.isNotEmpty ? errText : errBuf.toString().trim()}',
+        );
+      }
+
+      // Move completed file into outDir cleanly (avoid overwrite collisions)
+      final baseName = p.basenameWithoutExtension(downloadedFile.path);
+      final ext = p.extension(downloadedFile.path);
+      var finalPath = p.join(outDir, '$baseName$ext');
+      int counter = 1;
+      while (File(finalPath).existsSync()) {
+        finalPath = p.join(outDir, '${baseName}_$counter$ext');
+        counter++;
+      }
+
+      try {
+        downloadedFile.renameSync(finalPath);
+      } catch (_) {
+        downloadedFile.copySync(finalPath);
+      }
+
+      onProgress?.call('Adding to Timeline: ${p.basename(finalPath)}', 0.98);
+      return finalPath;
+    } finally {
+      _activeProcess = null;
+      try {
+        if (workDir.existsSync()) workDir.deleteSync(recursive: true);
+      } catch (_) {}
+    }
   }
 
   static Future<List<CaptionItem>> loadCaptionsFromSrt(String srtPath) async {
