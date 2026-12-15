@@ -22,7 +22,7 @@ class _MediaPoolItem {
   final String id;
   final String path;
   final String name;
-  final String kind; // video, audio, image, srt
+  final String kind; // video, audio, image, srt, black_video, sequence
   String binName;
 
   _MediaPoolItem({
@@ -32,6 +32,71 @@ class _MediaPoolItem {
     required this.kind,
     required this.binName,
   });
+}
+
+class _SequenceData {
+  final String id;
+  String name;
+  List<VideoClipItem> clips;
+  String? selectedClipId;
+  String selectedClipTarget;
+  List<TimelineLayer> layers;
+  Map<String, LayerStyle> layerStyles;
+  Map<String, String> layerFontFamilies;
+  String? selectedLayerId;
+  List<CaptionItem> captions;
+  String? selectedCaptionId;
+  CaptionTrackStyle captionStyle;
+  String? activeSrtPath;
+  String aspectRatioMode;
+  String aspectFitMode;
+  double fps;
+  double videoAspectRatio;
+  String resolutionBadge;
+  String? previewPath;
+  Duration currentPos;
+  Duration totalDur;
+  double brightness;
+  double contrast;
+  double saturation;
+  List<ProjectSnapshot> undoStack;
+  List<ProjectSnapshot> redoStack;
+
+  _SequenceData({
+    required this.id,
+    required this.name,
+    List<VideoClipItem>? clips,
+    this.selectedClipId,
+    this.selectedClipTarget = 'video',
+    List<TimelineLayer>? layers,
+    Map<String, LayerStyle>? layerStyles,
+    Map<String, String>? layerFontFamilies,
+    this.selectedLayerId,
+    List<CaptionItem>? captions,
+    this.selectedCaptionId,
+    CaptionTrackStyle? captionStyle,
+    this.activeSrtPath,
+    this.aspectRatioMode = 'auto',
+    this.aspectFitMode = 'fit',
+    this.fps = 30.0,
+    this.videoAspectRatio = 16.0 / 9.0,
+    this.resolutionBadge = '',
+    this.previewPath,
+    this.currentPos = Duration.zero,
+    this.totalDur = const Duration(seconds: 30),
+    this.brightness = 0.0,
+    this.contrast = 1.0,
+    this.saturation = 1.0,
+    List<ProjectSnapshot>? undoStack,
+    List<ProjectSnapshot>? redoStack,
+  })  : clips = clips ?? [],
+        layers = layers ?? [],
+        layerStyles = layerStyles ?? {},
+        layerFontFamilies = layerFontFamilies ?? {},
+        captions = captions ?? [],
+        captionStyle = captionStyle ?? CaptionTrackStyle(),
+        undoStack = undoStack ?? [],
+        redoStack = redoStack ?? [];
 }
 
 class HomeScreen extends StatefulWidget {
@@ -102,6 +167,10 @@ class _HomeScreenState extends State<HomeScreen>
   double _videoAspectRatio = 16.0 / 9.0;
   String _aspectRatioMode = 'auto'; // auto, 16:9, 9:16, 1:1
   String _aspectFitMode = 'fit'; // fit (black bars), crop (fill), blur (reels bg)
+  final List<_SequenceData> _sequences = [];
+  int _activeSequenceIndex = 0;
+  String _activeSequenceName = 'Sequence 01';
+  int _sequenceCounter = 1;
   String _videoResolutionBadge = '';
   bool _isPlaying = false;
   double _volume = 100.0;
@@ -326,6 +395,7 @@ class _HomeScreenState extends State<HomeScreen>
   @override
   void initState() {
     super.initState();
+    _sequences.add(_SequenceData(id: 'seq_1', name: 'Sequence 01'));
     AiToolsService.loadGeminiSettings();
     _geminiProofread = AiToolsService.enableGeminiProofread;
     _geminiKeyController.text = AiToolsService.geminiApiKey;
@@ -521,6 +591,874 @@ class _HomeScreenState extends State<HomeScreen>
     });
   }
 
+  /// Saves the active timeline state into the currently selected sequence slot
+  void _saveCurrentSequenceState() {
+    if (_sequences.isEmpty ||
+        _activeSequenceIndex < 0 ||
+        _activeSequenceIndex >= _sequences.length) {
+      return;
+    }
+    final cur = _sequences[_activeSequenceIndex];
+    cur
+      ..name = _activeSequenceName
+      ..clips = List<VideoClipItem>.from(_clips)
+      ..selectedClipId = _selectedClipId
+      ..selectedClipTarget = _selectedClipTarget
+      ..layers = List<TimelineLayer>.from(_layers)
+      ..layerStyles = Map<String, LayerStyle>.from(_layerStyles)
+      ..layerFontFamilies = Map<String, String>.from(_layerFontFamilies)
+      ..selectedLayerId = _selectedLayerId
+      ..captions = List<CaptionItem>.from(_captions)
+      ..selectedCaptionId = _selectedCaptionId
+      ..captionStyle = _captionStyle.copy()
+      ..activeSrtPath = _activeSrtPath
+      ..aspectRatioMode = _aspectRatioMode
+      ..aspectFitMode = _aspectFitMode
+      ..fps = _currentVideoFps
+      ..videoAspectRatio = _videoAspectRatio
+      ..resolutionBadge = _videoResolutionBadge
+      ..previewPath = _previewPath
+      ..currentPos = _currentPos
+      ..totalDur = _totalDur
+      ..brightness = _brightness
+      ..contrast = _contrast
+      ..saturation = _saturation
+      ..undoStack = List<ProjectSnapshot>.from(_undoStack)
+      ..redoStack = List<ProjectSnapshot>.from(_redoStack);
+  }
+
+  /// Switches seamlessly between multiple open Sequence Tabs (Premiere Pro style)
+  Future<void> _switchToSequence(int targetIndex) async {
+    if (_isAnyBusy ||
+        targetIndex < 0 ||
+        targetIndex >= _sequences.length ||
+        targetIndex == _activeSequenceIndex) {
+      return;
+    }
+
+    _saveCurrentSequenceState();
+    await _player.pause();
+
+    final next = _sequences[targetIndex];
+    setState(() {
+      _activeSequenceIndex = targetIndex;
+      _activeSequenceName = next.name;
+      _clips
+        ..clear()
+        ..addAll(next.clips);
+      _selectedClipId = next.selectedClipId;
+      _selectedClipTarget = next.selectedClipTarget;
+      _layers
+        ..clear()
+        ..addAll(next.layers);
+      _layerStyles
+        ..clear()
+        ..addAll(next.layerStyles);
+      _layerFontFamilies
+        ..clear()
+        ..addAll(next.layerFontFamilies);
+      _selectedLayerId = next.selectedLayerId;
+      _captions
+        ..clear()
+        ..addAll(next.captions);
+      _selectedCaptionId = next.selectedCaptionId;
+      _captionStyle = next.captionStyle.copy();
+      _activeSrtPath = next.activeSrtPath;
+      _aspectRatioMode = next.aspectRatioMode;
+      _aspectFitMode = next.aspectFitMode;
+      _currentVideoFps = next.fps;
+      _videoAspectRatio = next.videoAspectRatio;
+      _videoResolutionBadge = next.resolutionBadge;
+      _previewPath = next.previewPath;
+      _currentPos = next.currentPos;
+      _totalDur = next.totalDur;
+      _brightness = next.brightness;
+      _contrast = next.contrast;
+      _saturation = next.saturation;
+      _undoStack
+        ..clear()
+        ..addAll(next.undoStack);
+      _redoStack
+        ..clear()
+        ..addAll(next.redoStack);
+      _statusMessage = 'Switched to ${next.name}';
+    });
+
+    final reloadPath = next.previewPath ??
+        (next.clips.isNotEmpty ? next.clips.first.path : null);
+    if (reloadPath != null && File(reloadPath).existsSync()) {
+      await _loadPreview(reloadPath, autoPlay: false);
+      if (next.currentPos.inMilliseconds > 0) {
+        await _player.seek(next.currentPos);
+      }
+    } else {
+      await _player.stop();
+    }
+  }
+
+  Future<void> _openSequenceById(String seqId) async {
+    final idx = _sequences.indexWhere((s) => s.id == seqId);
+    if (idx != -1) {
+      await _switchToSequence(idx);
+    }
+  }
+
+  Future<void> _closeSequenceTab(int idx) async {
+    if (_isAnyBusy || _sequences.length <= 1) {
+      _setStatus('At least one sequence must remain open.');
+      return;
+    }
+    if (idx < 0 || idx >= _sequences.length) return;
+
+    final closing = _sequences[idx];
+    if (idx != _activeSequenceIndex) {
+      setState(() {
+        _sequences.removeAt(idx);
+        if (idx < _activeSequenceIndex) _activeSequenceIndex--;
+        _mediaPool.removeWhere((m) => m.path == 'sequence://${closing.id}');
+        _statusMessage = 'Closed ${closing.name}';
+      });
+      return;
+    }
+
+    // Closing the active sequence -> switch to neighbor first
+    final nextIdx = idx > 0 ? idx - 1 : 1;
+    await _switchToSequence(nextIdx);
+    final removeIdx = _sequences.indexWhere((s) => s.id == closing.id);
+    if (removeIdx != -1) {
+      setState(() {
+        _sequences.removeAt(removeIdx);
+        if (removeIdx < _activeSequenceIndex) _activeSequenceIndex--;
+        _mediaPool.removeWhere((m) => m.path == 'sequence://${closing.id}');
+        _statusMessage = 'Closed ${closing.name}';
+      });
+    }
+  }
+
+  Future<void> _renameSequenceDialog(int idx) async {
+    if (idx < 0 || idx >= _sequences.length) return;
+    final currentName =
+        idx == _activeSequenceIndex ? _activeSequenceName : _sequences[idx].name;
+    final ctrl = TextEditingController(text: currentName);
+    final newName = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF151E32),
+        title: const Text('Rename Sequence', style: TextStyle(fontSize: 13)),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          style: const TextStyle(fontSize: 12),
+          decoration: const InputDecoration(
+            labelText: 'Sequence Name',
+            isDense: true,
+          ),
+          onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+              child: const Text('Rename')),
+        ],
+      ),
+    );
+    if (newName != null && newName.isNotEmpty) {
+      setState(() {
+        _sequences[idx].name = newName;
+        if (idx == _activeSequenceIndex) {
+          _activeSequenceName = newName;
+        }
+        _statusMessage = 'Renamed sequence to "$newName"';
+      });
+    }
+  }
+
+  /// Compact Premiere Pro-style Multi-Sequence Tab Strip right above the Timeline
+  Widget _buildSequenceTabBar() {
+    return Container(
+      height: 26,
+      margin: const EdgeInsets.fromLTRB(10, 2, 10, 0),
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      decoration: BoxDecoration(
+        color: const Color(0xFF0B1120),
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(8)),
+        border: Border(
+          top: BorderSide(color: Colors.white.withAlpha(20)),
+          left: BorderSide(color: Colors.white.withAlpha(20)),
+          right: BorderSide(color: Colors.white.withAlpha(20)),
+        ),
+      ),
+      child: Row(
+        children: [
+          const Padding(
+            padding: EdgeInsets.only(left: 4, right: 6),
+            child: Icon(Icons.view_timeline_rounded,
+                size: 12.5, color: Color(0xFF06B6D4)),
+          ),
+          Expanded(
+            child: ListView.builder(
+              scrollDirection: Axis.horizontal,
+              itemCount: _sequences.length,
+              itemBuilder: (ctx, i) {
+                final isActive = i == _activeSequenceIndex;
+                final seq = _sequences[i];
+                final title = isActive ? _activeSequenceName : seq.name;
+                final ratio =
+                    isActive ? _aspectRatioMode : seq.aspectRatioMode;
+                final clipCount = isActive ? _clips.length : seq.clips.length;
+
+                return GestureDetector(
+                  onTap: () => _switchToSequence(i),
+                  onDoubleTap: () => _renameSequenceDialog(i),
+                  child: Container(
+                    margin: const EdgeInsets.only(right: 4, top: 3),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    decoration: BoxDecoration(
+                      color: isActive
+                          ? const Color(0xFF151E32)
+                          : const Color(0xFF0F172A).withAlpha(150),
+                      borderRadius: const BorderRadius.vertical(
+                        top: Radius.circular(6),
+                      ),
+                      border: Border(
+                        top: BorderSide(
+                          color: isActive
+                              ? const Color(0xFF06B6D4)
+                              : Colors.white.withAlpha(18),
+                          width: isActive ? 1.8 : 1.0,
+                        ),
+                        left: BorderSide(
+                          color: isActive
+                              ? const Color(0xFF06B6D4).withAlpha(110)
+                              : Colors.white.withAlpha(14),
+                        ),
+                        right: BorderSide(
+                          color: isActive
+                              ? const Color(0xFF06B6D4).withAlpha(110)
+                              : Colors.white.withAlpha(14),
+                        ),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          title,
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight:
+                                isActive ? FontWeight.bold : FontWeight.w500,
+                            color: isActive
+                                ? const Color(0xFF06B6D4)
+                                : Colors.white60,
+                          ),
+                        ),
+                        if (ratio != 'auto') ...[
+                          const SizedBox(width: 4),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 4, vertical: 0.5),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFA855F7).withAlpha(35),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: Text(
+                              ratio,
+                              style: const TextStyle(
+                                fontSize: 8,
+                                fontWeight: FontWeight.bold,
+                                color: Color(0xFFD8B4FE),
+                              ),
+                            ),
+                          ),
+                        ],
+                        if (clipCount > 0) ...[
+                          const SizedBox(width: 4),
+                          Text(
+                            '($clipCount)',
+                            style: const TextStyle(
+                              fontSize: 8.5,
+                              color: Colors.white38,
+                            ),
+                          ),
+                        ],
+                        if (_sequences.length > 1) ...[
+                          const SizedBox(width: 5),
+                          Tooltip(
+                            message: 'Close $title',
+                            child: InkWell(
+                              onTap: () => _closeSequenceTab(i),
+                              child: const Icon(
+                                Icons.close_rounded,
+                                size: 11,
+                                color: Colors.white38,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          Tooltip(
+            message: 'New Sequence Tab (Double-click tab to rename)',
+            child: InkWell(
+              onTap: _isAnyBusy ? null : _showNewSequenceDialog,
+              borderRadius: BorderRadius.circular(4),
+              child: Container(
+                margin: const EdgeInsets.only(left: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF06B6D4).withAlpha(28),
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(
+                      color: const Color(0xFF06B6D4).withAlpha(110)),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.add_rounded, size: 12, color: Color(0xFF06B6D4)),
+                    SizedBox(width: 2),
+                    Text(
+                      'New Seq',
+                      style: TextStyle(
+                        fontSize: 9,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF06B6D4),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Premiere Pro style: Create a New Sequence (Resolution, Ratio, FPS + optional default Black Video)
+  Future<void> _showNewSequenceDialog() async {
+    final nameCtrl =
+        TextEditingController(text: 'Sequence 0${_sequenceCounter + 1}');
+    String seqRatio = _aspectRatioMode == 'auto' ? '16:9' : _aspectRatioMode;
+    int seqHeight = 1080;
+    int seqFps = 30;
+    bool includeBlackVideo = true;
+    double blackDurSec = 30.0;
+
+    final result = await showDialog<
+        ({
+          String name,
+          String ratio,
+          int height,
+          int fps,
+          bool addBlack,
+          double blackDur,
+        })?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFF151E32),
+          title: const Row(
+            children: [
+              Icon(Icons.video_settings_rounded,
+                  size: 17, color: Color(0xFF06B6D4)),
+              SizedBox(width: 8),
+              Text('New Sequence Settings', style: TextStyle(fontSize: 13.5)),
+            ],
+          ),
+          content: SizedBox(
+            width: 350,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  controller: nameCtrl,
+                  style: const TextStyle(fontSize: 12),
+                  decoration: const InputDecoration(
+                    labelText: 'Sequence Name',
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<String>(
+                  value: seqRatio,
+                  isDense: true,
+                  dropdownColor: const Color(0xFF0F172A),
+                  style: const TextStyle(fontSize: 12, color: Colors.white),
+                  decoration: const InputDecoration(labelText: 'Aspect Ratio'),
+                  items: const [
+                    DropdownMenuItem(
+                        value: '16:9', child: Text('16:9 Horizontal (YouTube)')),
+                    DropdownMenuItem(
+                        value: '9:16',
+                        child: Text('9:16 Vertical (Shorts / Reels)')),
+                    DropdownMenuItem(
+                        value: '1:1', child: Text('1:1 Square (Instagram)')),
+                  ],
+                  onChanged: (v) =>
+                      setDialogState(() => seqRatio = v ?? '16:9'),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: DropdownButtonFormField<int>(
+                        value: seqHeight,
+                        isDense: true,
+                        dropdownColor: const Color(0xFF0F172A),
+                        style:
+                            const TextStyle(fontSize: 12, color: Colors.white),
+                        decoration:
+                            const InputDecoration(labelText: 'Resolution'),
+                        items: const [
+                          DropdownMenuItem(value: 2160, child: Text('4K (2160p)')),
+                          DropdownMenuItem(value: 1080, child: Text('1080p HD')),
+                          DropdownMenuItem(value: 720, child: Text('720p HD')),
+                        ],
+                        onChanged: (v) =>
+                            setDialogState(() => seqHeight = v ?? 1080),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: DropdownButtonFormField<int>(
+                        value: seqFps,
+                        isDense: true,
+                        dropdownColor: const Color(0xFF0F172A),
+                        style:
+                            const TextStyle(fontSize: 12, color: Colors.white),
+                        decoration: const InputDecoration(labelText: 'FPS'),
+                        items: const [
+                          DropdownMenuItem(value: 24, child: Text('24 fps')),
+                          DropdownMenuItem(value: 30, child: Text('30 fps')),
+                          DropdownMenuItem(value: 60, child: Text('60 fps')),
+                        ],
+                        onChanged: (v) =>
+                            setDialogState(() => seqFps = v ?? 30),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    'Include Default Black Video Track',
+                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: const Text(
+                    'Stretchable black canvas on V1 (drag edge to extend)',
+                    style: TextStyle(fontSize: 9.5, color: Colors.white54),
+                  ),
+                  value: includeBlackVideo,
+                  activeColor: const Color(0xFF06B6D4),
+                  onChanged: (v) =>
+                      setDialogState(() => includeBlackVideo = v),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton.icon(
+              onPressed: () => Navigator.pop(
+                ctx,
+                (
+                  name: nameCtrl.text.trim().isEmpty
+                      ? 'Sequence 0${_sequenceCounter + 1}'
+                      : nameCtrl.text.trim(),
+                  ratio: seqRatio,
+                  height: seqHeight,
+                  fps: seqFps,
+                  addBlack: includeBlackVideo,
+                  blackDur: blackDurSec,
+                ),
+              ),
+              icon: const Icon(Icons.add_to_queue_rounded, size: 14),
+              label: const Text('Create Sequence'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (result == null) return;
+
+    // Preserve everything in the current sequence tab before creating the new tab!
+    _saveCurrentSequenceState();
+    await _player.pause();
+
+    final canvas =
+        FFmpegService.resolveTargetCanvas(result.height, result.ratio);
+    final w = canvas?.width ?? 1920;
+    final h = canvas?.height ?? 1080;
+    final newSeqId = 'seq_${DateTime.now().microsecondsSinceEpoch}';
+
+    final newSeq = _SequenceData(
+      id: newSeqId,
+      name: result.name,
+      aspectRatioMode: result.ratio,
+      fps: result.fps.toDouble(),
+      videoAspectRatio: w / h,
+      resolutionBadge: '${w}x$h',
+    );
+
+    setState(() {
+      _sequenceCounter++;
+      _sequences.add(newSeq);
+      _activeSequenceIndex = _sequences.length - 1;
+      _activeSequenceName = newSeq.name;
+      _aspectRatioMode = newSeq.aspectRatioMode;
+      _aspectFitMode = newSeq.aspectFitMode;
+      _currentVideoFps = newSeq.fps;
+      _videoAspectRatio = newSeq.videoAspectRatio;
+      _videoResolutionBadge = newSeq.resolutionBadge;
+      _clips.clear();
+      _selectedClipId = null;
+      _layers.clear();
+      _layerStyles.clear();
+      _layerFontFamilies.clear();
+      _selectedLayerId = null;
+      _captions.clear();
+      _selectedCaptionId = null;
+      _activeSrtPath = null;
+      _previewPath = null;
+      _currentPos = Duration.zero;
+      _totalDur = const Duration(seconds: 30);
+      _undoStack.clear();
+      _redoStack.clear();
+      _mediaPool.add(_MediaPoolItem(
+        id: 'pool_$newSeqId',
+        path: 'sequence://$newSeqId',
+        name: '${result.name} (${result.ratio} • ${result.height}p)',
+        kind: 'sequence',
+        binName: _activeBinFilter == 'ALL' ? _bins.first : _activeBinFilter,
+      ));
+      _statusMessage =
+          'Created & opened "${result.name}" (${w}x$h @ ${result.fps}fps) — previous sequence preserved!';
+      _showStatusCard = true;
+    });
+
+    if (result.addBlack) {
+      await _generateAndAddBlackVideo(
+        width: w,
+        height: h,
+        fps: result.fps,
+        initialDurationSec: result.blackDur,
+        colorHex: 'black',
+        displayName: 'Black Video (${result.ratio})',
+        addToTimelineImmediately: true,
+      );
+    }
+  }
+
+  /// Premiere Pro style: Create a stretchable Black Video / Color Matte
+  Future<void> _showCreateBlackVideoDialog() async {
+    String ratio = _aspectRatioMode == 'auto' ? '16:9' : _aspectRatioMode;
+    double durSec = 30.0;
+    String colorKey = 'black';
+    bool addToTimeline = true;
+
+    final picked = await showDialog<
+        ({
+          String ratio,
+          double durSec,
+          String colorKey,
+          bool addToTimeline,
+        })?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFF151E32),
+          title: const Row(
+            children: [
+              Icon(Icons.crop_din_rounded, size: 17, color: Colors.white),
+              SizedBox(width: 8),
+              Text('New Black Video / Matte',
+                  style: TextStyle(fontSize: 13.5)),
+            ],
+          ),
+          content: SizedBox(
+            width: 340,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Adds a solid black canvas clip you can stretch to any duration on the timeline (drag right edge).',
+                  style: TextStyle(fontSize: 10.5, color: Colors.white60),
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<String>(
+                  value: ratio,
+                  isDense: true,
+                  dropdownColor: const Color(0xFF0F172A),
+                  style: const TextStyle(fontSize: 12, color: Colors.white),
+                  decoration: const InputDecoration(labelText: 'Aspect Ratio'),
+                  items: const [
+                    DropdownMenuItem(
+                        value: '16:9', child: Text('16:9 Horizontal (1920×1080)')),
+                    DropdownMenuItem(
+                        value: '9:16', child: Text('9:16 Vertical (1080×1920)')),
+                    DropdownMenuItem(
+                        value: '1:1', child: Text('1:1 Square (1080×1080)')),
+                  ],
+                  onChanged: (v) =>
+                      setDialogState(() => ratio = v ?? '16:9'),
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<String>(
+                  value: colorKey,
+                  isDense: true,
+                  dropdownColor: const Color(0xFF0F172A),
+                  style: const TextStyle(fontSize: 12, color: Colors.white),
+                  decoration: const InputDecoration(labelText: 'Matte Color'),
+                  items: const [
+                    DropdownMenuItem(
+                        value: 'black', child: Text('Pure Black (#000000)')),
+                    DropdownMenuItem(
+                        value: '#0F172A', child: Text('Dark Slate (#0F172A)')),
+                    DropdownMenuItem(
+                        value: '#FFFFFF', child: Text('Pure White (#FFFFFF)')),
+                  ],
+                  onChanged: (v) =>
+                      setDialogState(() => colorKey = v ?? 'black'),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Text('Initial Length (Stretchable):',
+                        style: TextStyle(fontSize: 11, color: Colors.white70)),
+                    Text(
+                      '${durSec.round()}s',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                        fontFamily: 'Consolas',
+                        color: Color(0xFF06B6D4),
+                      ),
+                    ),
+                  ],
+                ),
+                Slider(
+                  value: durSec,
+                  min: 5,
+                  max: 300,
+                  divisions: 59,
+                  activeColor: const Color(0xFF06B6D4),
+                  onChanged: (v) => setDialogState(() => durSec = v),
+                ),
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Add Directly to Timeline (V1)',
+                      style: TextStyle(fontSize: 11)),
+                  value: addToTimeline,
+                  activeColor: const Color(0xFF06B6D4),
+                  onChanged: (v) =>
+                      setDialogState(() => addToTimeline = v),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton.icon(
+              onPressed: () => Navigator.pop(
+                ctx,
+                (
+                  ratio: ratio,
+                  durSec: durSec,
+                  colorKey: colorKey,
+                  addToTimeline: addToTimeline,
+                ),
+              ),
+              icon: const Icon(Icons.add_rounded, size: 14),
+              label: const Text('Create Black Video'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (picked == null) return;
+    final canvas = FFmpegService.resolveTargetCanvas(1080, picked.ratio);
+    final w = canvas?.width ?? 1920;
+    final h = canvas?.height ?? 1080;
+
+    await _generateAndAddBlackVideo(
+      width: w,
+      height: h,
+      fps: _currentVideoFps.round().clamp(24, 60),
+      initialDurationSec: picked.durSec,
+      colorHex: picked.colorKey,
+      displayName: picked.colorKey == 'black'
+          ? 'Black Video (${picked.ratio})'
+          : 'Color Matte (${picked.ratio})',
+      addToTimelineImmediately: picked.addToTimeline,
+    );
+  }
+
+  Future<void> _generateAndAddBlackVideo({
+    required int width,
+    required int height,
+    required int fps,
+    required double initialDurationSec,
+    required String colorHex,
+    required String displayName,
+    required bool addToTimelineImmediately,
+  }) async {
+    if (_isProcessing) return;
+    setState(() {
+      _isProcessing = true;
+      _showStatusCard = true;
+      _progress = 0.25;
+      _statusMessage = 'Creating $displayName (${width}x$height)...';
+    });
+    _syncSpinner();
+    try {
+      final path = await FFmpegService.createBlackVideo(
+        width: width,
+        height: height,
+        fps: fps,
+        sourceClipSec: 5.0,
+        colorHex: colorHex,
+        customName:
+            colorHex == 'black' ? 'black_video_${width}x$height' : 'color_matte_${width}x$height',
+      );
+
+      final targetBin =
+          _activeBinFilter == 'ALL' ? _bins.first : _activeBinFilter;
+      setState(() {
+        _mediaPool.add(_MediaPoolItem(
+          id: 'blk_${DateTime.now().microsecondsSinceEpoch}',
+          path: path,
+          name: displayName,
+          kind: 'black_video',
+          binName: targetBin,
+        ));
+      });
+
+      if (addToTimelineImmediately) {
+        _pushHistory();
+        double startAt = 0.0;
+        for (final c in _clips) {
+          if (c.endSec > startAt) startAt = c.endSec;
+        }
+        final clip = VideoClipItem(
+          id: 'blkclip_${DateTime.now().microsecondsSinceEpoch}',
+          path: path,
+          name: displayName,
+          startSec: startAt,
+          durationSec: initialDurationSec,
+          sourceDurationSec: 36000.0, // Stretchable up to 10 hours!
+          hasAudio: false,
+          isAudioLinked: false,
+        );
+        setState(() {
+          _clips.add(clip);
+          _selectedClipId = clip.id;
+          _selectedClipTarget = 'video';
+          _selectedLayerId = null;
+          _selectedCaptionId = null;
+          _selectedTab = 0;
+          _statusMessage =
+              'Added $displayName (${initialDurationSec.round()}s) — drag right edge to stretch!';
+        });
+        await _loadPreview(path, autoPlay: false);
+      } else {
+        setState(() {
+          _statusMessage =
+              'Created $displayName in Resources (Drag to Timeline & stretch freely)';
+        });
+      }
+    } catch (e) {
+      _setStatus('Error creating Black Video: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _isProcessing = false);
+        _syncSpinner();
+      }
+    }
+  }
+
+  /// 1-Click AI Background Removal for any imported Image (Resources or Timeline Layer)
+  Future<void> _handleRemoveImageBackground(
+    String imagePath, {
+    TimelineLayer? targetLayer,
+  }) async {
+    if (_isAnyBusy || !File(imagePath).existsSync()) return;
+    setState(() {
+      _isProcessing = true;
+      _showStatusCard = true;
+      _progress = 0.12;
+      _statusMessage =
+          'Removing background: ${p.basename(imagePath)}...';
+    });
+    _syncSpinner();
+
+    try {
+      final outPath = await AiToolsService.removeImageBackground(
+        imagePath,
+        onProgress: (msg, prog) {
+          if (mounted) {
+            setState(() {
+              _statusMessage = msg;
+              _progress = prog;
+            });
+          }
+        },
+      );
+
+      if (!mounted) return;
+      _addFileToMediaPool(outPath);
+
+      if (targetLayer != null) {
+        _pushHistory();
+        setState(() {
+          targetLayer.content = outPath;
+          targetLayer.name = p.basename(outPath);
+          _lastOutputPath = outPath;
+          _statusMessage =
+              'Background removed & updated layer: ${p.basename(outPath)}';
+          _showStatusCard = true;
+        });
+      } else {
+        setState(() {
+          _lastOutputPath = outPath;
+          _statusMessage =
+              'Background removed! Saved to Resources: ${p.basename(outPath)}';
+          _showStatusCard = true;
+        });
+      }
+    } catch (e) {
+      if (mounted && !AiToolsService.isCancelRequested) {
+        _setStatus('Remove BG Error: $e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isProcessing = false);
+        _syncSpinner();
+      }
+    }
+  }
+
   Future<({double ratio, String badge})> _probeVideoDimensions(
       String path) async {
     try {
@@ -706,13 +1644,18 @@ class _HomeScreenState extends State<HomeScreen>
     final ext = p.extension(path).toLowerCase();
     const audioExts = {'.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'};
     const imageExts = {'.png', '.jpg', '.jpeg', '.webp'};
+    final baseLower = p.basename(path).toLowerCase();
+    final isBlackMatte = baseLower.startsWith('black_video_') ||
+        baseLower.startsWith('color_matte_');
     final kind = ext == '.srt'
         ? 'srt'
         : audioExts.contains(ext)
             ? 'audio'
             : imageExts.contains(ext)
                 ? 'image'
-                : 'video';
+                : isBlackMatte
+                    ? 'black_video'
+                    : 'video';
 
     final targetBin = _activeBinFilter == 'ALL' ? _bins.first : _activeBinFilter;
     setState(() {
@@ -861,7 +1804,15 @@ class _HomeScreenState extends State<HomeScreen>
       return;
     }
 
-    final durSec = await ClipService.probeDurationSec(path);
+    final baseLower = p.basename(path).toLowerCase();
+    final isBlackMatte = baseLower.startsWith('black_video_') ||
+        baseLower.startsWith('color_matte_') ||
+        _mediaPool.any((m) => m.path == path && m.kind == 'black_video');
+
+    final probedDur = await ClipService.probeDurationSec(path);
+    final initialDur = isBlackMatte ? math.max(probedDur, 30.0) : probedDur;
+    final maxStretchDur = isBlackMatte ? 36000.0 : probedDur; // 10 hours stretchable!
+
     double startAt = 0.0;
     for (final c in _clips) {
       if (c.endSec > startAt) startAt = c.endSec;
@@ -870,12 +1821,12 @@ class _HomeScreenState extends State<HomeScreen>
     final newClip = VideoClipItem(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
       path: path,
-      name: p.basename(path),
+      name: isBlackMatte ? 'Black Video' : p.basename(path),
       startSec: startAt,
-      durationSec: durSec,
-      sourceDurationSec: durSec,
-      hasAudio: true,
-      isAudioLinked: true,
+      durationSec: initialDur,
+      sourceDurationSec: maxStretchDur,
+      hasAudio: !isBlackMatte,
+      isAudioLinked: !isBlackMatte,
     );
 
     setState(() {
@@ -2324,6 +3275,7 @@ class _HomeScreenState extends State<HomeScreen>
         targetHeight: targetHeight,
         aspectRatioMode: chosenRatio,
         aspectFitMode: chosenFit,
+        baseClipDurationSec: activeClip.durationSec,
         clipEffects: activeFx,
         onProgress: (val) => setState(() => _progress = val),
       );
@@ -2461,13 +3413,15 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _handleGenerateCaptionsToTrack() async {
-    final activeVid = _activePreviewClip?.path;
-    if (activeVid == null || _isAnyBusy) return;
+    final activeClip = _activePreviewClip;
+    final activeVid = activeClip?.path;
+    if (activeClip == null || activeVid == null || _isAnyBusy) return;
     setState(() {
       _isCaptioning = true;
       _showStatusCard = true;
       _progress = 0.05;
-      _statusMessage = 'Starting fast whisper.cpp ($_whisperModel)...';
+      _statusMessage =
+          'Starting fast whisper.cpp ($_whisperModel) for "${activeClip.name}"...';
     });
     _syncSpinner();
     try {
@@ -2488,17 +3442,44 @@ class _HomeScreenState extends State<HomeScreen>
       );
       final loaded = await AiToolsService.loadCaptionsFromSrt(srtPath);
       if (mounted) {
+        // Offset newly generated captions to the selected clip's timeline position
+        final clipStart = activeClip.startSec;
+        final clipEnd = activeClip.endSec;
+        for (final cap in loaded) {
+          cap.startSec += clipStart;
+          cap.endSec += clipStart;
+          if (_clips.length > 1 && cap.endSec > clipEnd) {
+            cap.endSec = clipEnd;
+          }
+        }
+        final validLoaded =
+            loaded.where((c) => c.endSec > c.startSec + 0.05).toList();
+
         _pushHistory();
         setState(() {
           _activeSrtPath = srtPath;
           _lastOutputPath = srtPath;
+
+          // Non-destructive partial regeneration:
+          // Keep captions outside [clipStart, clipEnd] completely untouched!
+          final keptOutside = _captions.where((existing) {
+            final mid = (existing.startSec + existing.endSec) / 2.0;
+            return mid < (clipStart - 0.05) || mid > (clipEnd + 0.05);
+          }).toList();
+
           _captions
             ..clear()
-            ..addAll(loaded);
-          _selectedCaptionId = loaded.isNotEmpty ? loaded.first.id : null;
+            ..addAll(keptOutside)
+            ..addAll(validLoaded)
+            ..sort((a, b) => a.startSec.compareTo(b.startSec));
+
+          _selectedCaptionId =
+              validLoaded.isNotEmpty ? validLoaded.first.id : null;
           _captionStyle.isVisible = true;
           _captionStyle.isRtl = (_whisperLang == 'ur' || _whisperLang == 'ar');
-          _statusMessage = 'Added ${loaded.length} captions to C1 Track!';
+          _statusMessage = keptOutside.isNotEmpty
+              ? 'Updated ${validLoaded.length} captions for "${activeClip.name}" (${keptOutside.length} other captions preserved!)'
+              : 'Added ${validLoaded.length} captions to C1 Track!';
           _showStatusCard = true;
         });
       }
@@ -3236,26 +4217,130 @@ class _HomeScreenState extends State<HomeScreen>
                     ),
             ),
           ),
+          // PREMIERE-STYLE BOTTOM ACTION BAR: + Sequence & + Black Video
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+            decoration: BoxDecoration(
+              color: const Color(0xFF0B1120),
+              borderRadius:
+                  const BorderRadius.vertical(bottom: Radius.circular(10)),
+              border: Border(
+                  top: BorderSide(color: Colors.white.withAlpha(18))),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Tooltip(
+                    message: 'Create New Sequence (Ratio, Resolution & FPS)',
+                    child: InkWell(
+                      onTap: _isProcessing ? null : _showNewSequenceDialog,
+                      borderRadius: BorderRadius.circular(5),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF06B6D4).withAlpha(26),
+                          borderRadius: BorderRadius.circular(5),
+                          border: Border.all(
+                              color: const Color(0xFF06B6D4).withAlpha(115)),
+                        ),
+                        child: const Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(Icons.video_settings_rounded,
+                                size: 12, color: Color(0xFF06B6D4)),
+                            SizedBox(width: 4),
+                            Flexible(
+                              child: Text(
+                                '+ Sequence',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.bold,
+                                  color: Color(0xFF06B6D4),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 5),
+                Expanded(
+                  child: Tooltip(
+                    message:
+                        'Add Stretchable Black Video / Matte (Drag to any length)',
+                    child: InkWell(
+                      onTap: _isProcessing ? null : _showCreateBlackVideoDialog,
+                      borderRadius: BorderRadius.circular(5),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withAlpha(14),
+                          borderRadius: BorderRadius.circular(5),
+                          border: Border.all(
+                              color: Colors.white.withAlpha(75)),
+                        ),
+                        child: const Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(Icons.crop_din_rounded,
+                                size: 12, color: Colors.white),
+                            SizedBox(width: 4),
+                            Flexible(
+                              child: Text(
+                                '+ Black Video',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.bold,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
         ],
       ),
     );
   }
 
   Widget _draggableMediaTile(_MediaPoolItem item) {
-    final icon = item.kind == 'video'
-        ? Icons.videocam_rounded
-        : item.kind == 'audio'
-            ? Icons.audiotrack_rounded
-            : item.kind == 'image'
-                ? Icons.image_rounded
-                : Icons.closed_caption_rounded;
-    final accent = item.kind == 'video'
-        ? const Color(0xFF06B6D4)
-        : item.kind == 'audio'
-            ? Colors.greenAccent
-            : item.kind == 'image'
-                ? const Color(0xFFA855F7)
-                : const Color(0xFFFACC15);
+    final icon = item.kind == 'sequence'
+        ? Icons.video_settings_rounded
+        : item.kind == 'black_video'
+            ? Icons.crop_din_rounded
+            : item.kind == 'video'
+                ? Icons.videocam_rounded
+                : item.kind == 'audio'
+                    ? Icons.audiotrack_rounded
+                    : item.kind == 'image'
+                        ? Icons.image_rounded
+                        : Icons.closed_caption_rounded;
+    final accent = item.kind == 'sequence'
+        ? const Color(0xFF22D3EE)
+        : item.kind == 'black_video'
+            ? Colors.white70
+            : item.kind == 'video'
+                ? const Color(0xFF06B6D4)
+                : item.kind == 'audio'
+                    ? Colors.greenAccent
+                    : item.kind == 'image'
+                        ? const Color(0xFFA855F7)
+                        : const Color(0xFFFACC15);
 
     final tileContent = Container(
       margin: const EdgeInsets.only(bottom: 4),
@@ -3292,19 +4377,89 @@ class _HomeScreenState extends State<HomeScreen>
               ],
             ),
           ),
-          Tooltip(
-            message: 'Add to Timeline',
-            child: InkWell(
-              onTap: _isProcessing
-                  ? null
-                  : () => _addMediaToTimeline(item.path, autoPlay: false),
-              child: const Padding(
-                padding: EdgeInsets.all(2),
-                child: Icon(Icons.add_circle_outline_rounded,
-                    size: 13, color: Color(0xFF06B6D4)),
+          if (item.kind == 'image')
+            Tooltip(
+              message: 'Remove Background (1-Click AI)',
+              child: InkWell(
+                onTap: _isAnyBusy
+                    ? null
+                    : () => _handleRemoveImageBackground(item.path),
+                borderRadius: BorderRadius.circular(4),
+                child: Container(
+                  margin: const EdgeInsets.only(right: 3),
+                  padding: const EdgeInsets.symmetric(
+                      horizontal: 4, vertical: 1.5),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFA855F7).withAlpha(38),
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(
+                        color: const Color(0xFFA855F7).withAlpha(120)),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.auto_fix_high_rounded,
+                          size: 10.5, color: Color(0xFFE9D5FF)),
+                      SizedBox(width: 2),
+                      Text(
+                        'NoBG',
+                        style: TextStyle(
+                          fontSize: 8,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
-          ),
+          if (item.kind == 'sequence')
+            Tooltip(
+              message: 'Open / Switch to this Sequence Tab',
+              child: InkWell(
+                onTap: _isAnyBusy
+                    ? null
+                    : () {
+                        final id = item.path.replaceFirst('sequence://', '');
+                        _openSequenceById(id);
+                      },
+                borderRadius: BorderRadius.circular(4),
+                child: Container(
+                  margin: const EdgeInsets.only(right: 3),
+                  padding: const EdgeInsets.symmetric(
+                      horizontal: 5, vertical: 1.5),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF06B6D4).withAlpha(32),
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(
+                        color: const Color(0xFF06B6D4).withAlpha(120)),
+                  ),
+                  child: const Text(
+                    'Open',
+                    style: TextStyle(
+                      fontSize: 8.5,
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFF06B6D4),
+                    ),
+                  ),
+                ),
+              ),
+            )
+          else
+            Tooltip(
+              message: 'Add to Timeline',
+              child: InkWell(
+                onTap: _isProcessing
+                    ? null
+                    : () => _addMediaToTimeline(item.path, autoPlay: false),
+                child: const Padding(
+                  padding: EdgeInsets.all(2),
+                  child: Icon(Icons.add_circle_outline_rounded,
+                      size: 13, color: Color(0xFF06B6D4)),
+                ),
+              ),
+            ),
           if (_bins.length > 1)
             PopupMenuButton<String>(
               padding: EdgeInsets.zero,
@@ -5252,7 +6407,11 @@ class _HomeScreenState extends State<HomeScreen>
                       if (!_isFullScreen)
                         Expanded(
                           flex: timelineFlex,
-                          child: TimelinePanel(
+                          child: Column(
+                            children: [
+                              _buildSequenceTabBar(),
+                              Expanded(
+                                child: TimelinePanel(
                             clips: _clips,
                             selectedClipId: _selectedClipId,
                             selectedClipTarget: _selectedClipTarget,
@@ -5360,6 +6519,9 @@ class _HomeScreenState extends State<HomeScreen>
                               _statusMessage =
                                   v ? 'Auto-Ducking ON' : 'Auto-Ducking OFF';
                             }),
+                          ),
+                              ),
+                            ],
                           ),
                         ),
                     ],
@@ -5533,6 +6695,9 @@ class _HomeScreenState extends State<HomeScreen>
               : null,
           onAddLayer: _handleAddLayerAction,
           onAddShape: _addShapeLayer,
+          onSeek: _seekToSeconds,
+          onRemoveImageBackground: (layer) =>
+              _handleRemoveImageBackground(layer.content, targetLayer: layer),
         );
       case 1:
         return _buildTextAndCaptionsTab(hasVideos);
