@@ -1160,6 +1160,134 @@ sf.write(sys.argv[6], samples, sr)
     }
   }
 
+  /// 1-Click Offline AI Image Background Removal (Transparent PNG via rembg)
+  static Future<String> removeImageBackground(
+    String imagePath, {
+    void Function(String msg, double progress)? onProgress,
+  }) async {
+    _cancelRequested = false;
+    if (!File(imagePath).existsSync()) {
+      throw Exception('Image file not found: $imagePath');
+    }
+
+    final pyExe = await _findRealPythonExe();
+    if (pyExe == null) {
+      throw Exception(
+          'Python not found. Install Python 3.11+ or use the bundled build to enable AI Background Removal.');
+    }
+
+    final outDir = FFmpegService.customOutputDir ?? p.dirname(imagePath);
+    Directory(outDir).createSync(recursive: true);
+    final base = p.basenameWithoutExtension(imagePath);
+    var outPath = p.join(outDir, '${base}_nobg.png');
+    int counter = 1;
+    while (File(outPath).existsSync()) {
+      outPath = p.join(outDir, '${base}_nobg_$counter.png');
+      counter++;
+    }
+
+    final tempDir = await Directory.systemTemp.createTemp('ff_rembg_');
+    final scriptFile = File(p.join(tempDir.path, 'remove_bg.py'));
+    // Ultra-fast u2netp model (only 4.7 MB -> ~1 to 2 seconds per image on CPU!)
+    const pyScript = '''
+import os, sys
+os.environ.setdefault("OMP_NUM_THREADS", "4")
+from PIL import Image
+from rembg import new_session, remove
+
+inp = Image.open(sys.argv[1]).convert("RGBA")
+session = new_session("u2netp", providers=["CPUExecutionProvider"])
+out = remove(inp, session=session, post_process_mask=True)
+out.save(sys.argv[2], "PNG", compress_level=1)
+''';
+    await scriptFile.writeAsString(pyScript, encoding: utf8);
+
+    try {
+      onProgress?.call('Removing image background (Fast AI — u2netp)...', 0.25);
+      var proc = await Process.start(
+        pyExe,
+        [scriptFile.path, imagePath, outPath],
+        environment: {
+          'PYTHONUNBUFFERED': '1',
+          'PYTHONIOENCODING': 'utf-8',
+          'OMP_NUM_THREADS': '${Platform.numberOfProcessors.clamp(2, 8)}',
+        },
+      );
+      _activeProcess = proc;
+      final errBuf = StringBuffer();
+      proc.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .listen(errBuf.write);
+      var code = await proc.exitCode;
+      _activeProcess = null;
+
+      if (_cancelRequested) throw Exception('Cancelled by user.');
+
+      final errText = errBuf.toString();
+      if (code != 0 &&
+          (errText.contains('No module named') ||
+              errText.contains('rembg') ||
+              errText.contains('PIL') ||
+              errText.contains('onnxruntime'))) {
+        onProgress?.call(
+            'Installing rembg AI model engine once (first time)...', 0.45);
+        final pipProc = await Process.start(
+          pyExe,
+          ['-m', 'pip', 'install', 'rembg', 'onnxruntime', 'pillow'],
+          environment: {'PYTHONUNBUFFERED': '1'},
+        );
+        _activeProcess = pipProc;
+        final pipErr = StringBuffer();
+        pipProc.stderr
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .listen(pipErr.write);
+        final pipCode = await pipProc.exitCode;
+        _activeProcess = null;
+
+        if (_cancelRequested) throw Exception('Cancelled by user.');
+        if (pipCode != 0) {
+          throw Exception(
+              'Failed to install rembg: ${pipErr.toString().trim()}');
+        }
+
+        errBuf.clear();
+        onProgress?.call(
+            'Removing background (downloading 4.7 MB fast AI model)...', 0.72);
+        proc = await Process.start(
+          pyExe,
+          [scriptFile.path, imagePath, outPath],
+          environment: {
+            'PYTHONUNBUFFERED': '1',
+            'PYTHONIOENCODING': 'utf-8',
+            'OMP_NUM_THREADS': '${Platform.numberOfProcessors.clamp(2, 8)}',
+          },
+        );
+        _activeProcess = proc;
+        proc.stderr
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .listen(errBuf.write);
+        code = await proc.exitCode;
+        _activeProcess = null;
+      }
+
+      if (_cancelRequested) throw Exception('Cancelled by user.');
+      if (code != 0 ||
+          !File(outPath).existsSync() ||
+          File(outPath).lengthSync() < 100) {
+        throw Exception(
+            'Background removal failed ($code): ${errBuf.toString().trim()}');
+      }
+
+      onProgress?.call('Background removed: ${p.basename(outPath)}', 1.0);
+      return outPath;
+    } finally {
+      _activeProcess = null;
+      try {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      } catch (_) {}
+    }
+  }
+
   static Future<String> removeVoiceNoise(
     String inputPath, {
     void Function(String msg, double progress)? onProgress,
