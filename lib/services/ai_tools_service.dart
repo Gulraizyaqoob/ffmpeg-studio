@@ -1160,7 +1160,9 @@ sf.write(sys.argv[6], samples, sr)
     }
   }
 
-  /// 1-Click Offline AI Image Background Removal (Transparent PNG via rembg)
+  /// 1-Click Offline AI Image Background Removal (Direct u2netp.onnx — Only 4.7 MB!)
+  /// Skips heavy rembg dependencies (scipy/numba/opencv ~300 MB) and drains both
+  /// stdout & stderr cleanly so Windows pip never deadlocks at 45%.
   static Future<String> removeImageBackground(
     String imagePath, {
     void Function(String msg, double progress)? onProgress,
@@ -1176,6 +1178,89 @@ sf.write(sys.argv[6], samples, sr)
           'Python not found. Install Python 3.11+ or use the bundled build to enable AI Background Removal.');
     }
 
+    // 1. Download lightweight u2netp.onnx model directly (only 4.7 MB!)
+    final modelPath = p.join(modelsDir, 'u2netp.onnx');
+    if (!File(modelPath).existsSync() || File(modelPath).lengthSync() < 3000000) {
+      await _downloadFile(
+        'https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx',
+        modelPath,
+        'Downloading Fast AI Model (u2netp • 4.7 MB)...',
+        (msg, pVal) => onProgress?.call(msg, (0.05 + pVal * 0.25).clamp(0.05, 0.30)),
+      );
+    }
+    if (_cancelRequested) throw Exception('Cancelled by user.');
+
+    // 2. Verify lightweight Python deps (onnxruntime + pillow + numpy — ~30 MB total)
+    onProgress?.call('Checking fast AI runtime...', 0.34);
+    final checkRes = await Process.run(
+      pyExe,
+      ['-c', 'import onnxruntime, PIL, numpy; print("OK")'],
+    ).timeout(const Duration(seconds: 10));
+
+    if (_cancelRequested) throw Exception('Cancelled by user.');
+
+    if (checkRes.exitCode != 0) {
+      onProgress?.call(
+          'Installing lightweight AI runtime (~30 MB, one-time)...', 0.38);
+      final pipProc = await Process.start(
+        pyExe,
+        [
+          '-m',
+          'pip',
+          'install',
+          '--disable-pip-version-check',
+          '--no-input',
+          '--progress-bar',
+          'off',
+          'onnxruntime',
+          'pillow',
+          'numpy',
+        ],
+        environment: {
+          'PYTHONUNBUFFERED': '1',
+          'PYTHONIOENCODING': 'utf-8',
+        },
+      );
+      _activeProcess = pipProc;
+
+      final pipErr = StringBuffer();
+      double pipProg = 0.40;
+
+      // Drain BOTH stdout and stderr to prevent Windows pipe buffer deadlock!
+      final outFut = pipProc.stdout
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen((line) {
+        final t = line.trim();
+        if (t.isEmpty) return;
+        if (t.startsWith('Collecting ') ||
+            t.startsWith('Downloading ') ||
+            t.startsWith('Installing collected')) {
+          pipProg = (pipProg + 0.06).clamp(0.42, 0.74);
+          final shortLine = t.length > 52 ? '${t.substring(0, 52)}...' : t;
+          onProgress?.call(shortLine, pipProg);
+        }
+      }).asFuture();
+
+      final errFut = pipProc.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen((line) {
+        pipErr.writeln(line);
+      }).asFuture();
+
+      await Future.wait([outFut, errFut]);
+      final pipCode = await pipProc.exitCode;
+      _activeProcess = null;
+
+      if (_cancelRequested) throw Exception('Cancelled by user.');
+      if (pipCode != 0) {
+        throw Exception(
+            'Failed to install AI runtime: ${pipErr.toString().trim()}');
+      }
+    }
+
+    // 3. Prepare output PNG path
     final outDir = FFmpegService.customOutputDir ?? p.dirname(imagePath);
     Directory(outDir).createSync(recursive: true);
     final base = p.basenameWithoutExtension(imagePath);
@@ -1186,27 +1271,51 @@ sf.write(sys.argv[6], samples, sr)
       counter++;
     }
 
-    final tempDir = await Directory.systemTemp.createTemp('ff_rembg_');
-    final scriptFile = File(p.join(tempDir.path, 'remove_bg.py'));
-    // Ultra-fast u2netp model (only 4.7 MB -> ~1 to 2 seconds per image on CPU!)
+    final tempDir = await Directory.systemTemp.createTemp('ff_u2netp_');
+    final scriptFile = File(p.join(tempDir.path, 'remove_bg_fast.py'));
     const pyScript = '''
 import os, sys
-os.environ.setdefault("OMP_NUM_THREADS", "4")
+import numpy as np
 from PIL import Image
-from rembg import new_session, remove
+import onnxruntime as ort
 
-inp = Image.open(sys.argv[1]).convert("RGBA")
-session = new_session("u2netp", providers=["CPUExecutionProvider"])
-out = remove(inp, session=session, post_process_mask=True)
-out.save(sys.argv[2], "PNG", compress_level=1)
+img_path, model_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+orig = Image.open(img_path).convert("RGBA")
+orig_size = orig.size
+
+# Standard u2netp 320x320 ImageNet normalization
+rgb = orig.convert("RGB").resize((320, 320), Image.LANCZOS)
+arr = np.asarray(rgb, dtype=np.float32)
+mx = float(np.max(arr))
+if mx > 0:
+    arr /= mx
+mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+arr = (arr - mean) / std
+inp = np.transpose(arr, (2, 0, 1))[None, :, :, :].astype(np.float32)
+
+opts = ort.SessionOptions()
+opts.intra_op_num_threads = max(2, min(8, os.cpu_count() or 4))
+sess = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+in_name = sess.get_inputs()[0].name
+pred = sess.run(None, {in_name: inp})[0][:, 0, :, :]
+
+mi, ma = float(np.min(pred)), float(np.max(pred))
+pred = (pred - mi) / (ma - mi + 1e-8)
+mask = Image.fromarray((np.squeeze(pred) * 255.0).clip(0, 255).astype(np.uint8), mode="L")
+mask = mask.resize(orig_size, Image.LANCZOS)
+
+empty = Image.new("RGBA", orig_size, (0, 0, 0, 0))
+cutout = Image.composite(orig, empty, mask)
+cutout.save(out_path, "PNG", compress_level=1)
 ''';
     await scriptFile.writeAsString(pyScript, encoding: utf8);
 
     try {
-      onProgress?.call('Removing image background (Fast AI — u2netp)...', 0.25);
-      var proc = await Process.start(
+      onProgress?.call('Removing background (Fast AI — u2netp)...', 0.82);
+      final proc = await Process.start(
         pyExe,
-        [scriptFile.path, imagePath, outPath],
+        [scriptFile.path, imagePath, modelPath, outPath],
         environment: {
           'PYTHONUNBUFFERED': '1',
           'PYTHONIOENCODING': 'utf-8',
@@ -1214,61 +1323,17 @@ out.save(sys.argv[2], "PNG", compress_level=1)
         },
       );
       _activeProcess = proc;
+
       final errBuf = StringBuffer();
-      proc.stderr
+      final outFut = proc.stdout.drain<void>();
+      final errFut = proc.stderr
           .transform(const Utf8Decoder(allowMalformed: true))
-          .listen(errBuf.write);
-      var code = await proc.exitCode;
+          .listen(errBuf.write)
+          .asFuture();
+
+      await Future.wait([outFut, errFut]);
+      final code = await proc.exitCode;
       _activeProcess = null;
-
-      if (_cancelRequested) throw Exception('Cancelled by user.');
-
-      final errText = errBuf.toString();
-      if (code != 0 &&
-          (errText.contains('No module named') ||
-              errText.contains('rembg') ||
-              errText.contains('PIL') ||
-              errText.contains('onnxruntime'))) {
-        onProgress?.call(
-            'Installing rembg AI model engine once (first time)...', 0.45);
-        final pipProc = await Process.start(
-          pyExe,
-          ['-m', 'pip', 'install', 'rembg', 'onnxruntime', 'pillow'],
-          environment: {'PYTHONUNBUFFERED': '1'},
-        );
-        _activeProcess = pipProc;
-        final pipErr = StringBuffer();
-        pipProc.stderr
-            .transform(const Utf8Decoder(allowMalformed: true))
-            .listen(pipErr.write);
-        final pipCode = await pipProc.exitCode;
-        _activeProcess = null;
-
-        if (_cancelRequested) throw Exception('Cancelled by user.');
-        if (pipCode != 0) {
-          throw Exception(
-              'Failed to install rembg: ${pipErr.toString().trim()}');
-        }
-
-        errBuf.clear();
-        onProgress?.call(
-            'Removing background (downloading 4.7 MB fast AI model)...', 0.72);
-        proc = await Process.start(
-          pyExe,
-          [scriptFile.path, imagePath, outPath],
-          environment: {
-            'PYTHONUNBUFFERED': '1',
-            'PYTHONIOENCODING': 'utf-8',
-            'OMP_NUM_THREADS': '${Platform.numberOfProcessors.clamp(2, 8)}',
-          },
-        );
-        _activeProcess = proc;
-        proc.stderr
-            .transform(const Utf8Decoder(allowMalformed: true))
-            .listen(errBuf.write);
-        code = await proc.exitCode;
-        _activeProcess = null;
-      }
 
       if (_cancelRequested) throw Exception('Cancelled by user.');
       if (code != 0 ||
