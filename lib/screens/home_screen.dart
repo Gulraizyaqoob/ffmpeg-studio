@@ -101,6 +101,7 @@ class _HomeScreenState extends State<HomeScreen>
   double _currentVideoFps = 30.0;
   double _videoAspectRatio = 16.0 / 9.0;
   String _aspectRatioMode = 'auto'; // auto, 16:9, 9:16, 1:1
+  String _aspectFitMode = 'fit'; // fit (black bars), crop (fill), blur (reels bg)
   String _videoResolutionBadge = '';
   bool _isPlaying = false;
   double _volume = 100.0;
@@ -2114,10 +2115,26 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  /// Export se pehle Resolution (4K / 2K / 1080p / 720p / 480p) poochne ka dialog
-  Future<int?> _showExportResolutionDialog() async {
+  /// Export se pehle Aspect Ratio (Auto / 16:9 / 9:16 / 1:1), Fit Mode aur Resolution dialog
+  Future<({int? height, String ratioMode, String fitMode})?>
+      _showExportResolutionDialog() async {
     int? chosenHeight = 1080; // Default: 1080p Full HD
-    return await showDialog<int?>(
+    String chosenRatio = _aspectRatioMode;
+    String chosenFit = _aspectFitMode;
+
+    String dimHint(int h, String ratio) {
+      if (ratio == '9:16') {
+        final longEdge = (((h * 16.0 / 9.0).round()) ~/ 2) * 2;
+        return '$h × $longEdge';
+      }
+      if (ratio == '1:1') {
+        return '$h × $h';
+      }
+      final w = (((h * 16.0 / 9.0).round()) ~/ 2) * 2;
+      return '$w × $h';
+    }
+
+    return await showDialog<({int? height, String ratioMode, String fitMode})?>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
@@ -2127,43 +2144,105 @@ class _HomeScreenState extends State<HomeScreen>
               Icon(Icons.high_quality_rounded,
                   size: 18, color: Color(0xFF06B6D4)),
               SizedBox(width: 8),
-              Text('Export Resolution Settings',
+              Text('Export Ratio & Resolution Settings',
                   style: TextStyle(fontSize: 13.5)),
             ],
           ),
           content: SizedBox(
-            width: 340,
+            width: 360,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Text(
-                  'Select output resolution before exporting:',
-                  style: TextStyle(fontSize: 11.5, color: Colors.white70),
+                DropdownButtonFormField<String>(
+                  value: chosenRatio,
+                  isDense: true,
+                  dropdownColor: const Color(0xFF0F172A),
+                  style: const TextStyle(fontSize: 12, color: Colors.white),
+                  decoration: const InputDecoration(
+                    labelText: 'Aspect Ratio (Dimensions)',
+                  ),
+                  items: const [
+                    DropdownMenuItem(
+                        value: 'auto', child: Text('Original (Auto Source Ratio)')),
+                    DropdownMenuItem(
+                        value: '16:9',
+                        child: Text('16:9 Horizontal (YouTube / Landscape)')),
+                    DropdownMenuItem(
+                        value: '9:16',
+                        child: Text('9:16 Vertical (Reels / Shorts / TikTok)')),
+                    DropdownMenuItem(
+                        value: '1:1', child: Text('1:1 Square (Instagram)')),
+                  ],
+                  onChanged: (v) => setDialogState(() {
+                    chosenRatio = v ?? 'auto';
+                    if (chosenRatio != 'auto' && chosenHeight == null) {
+                      chosenHeight = 1080;
+                    }
+                  }),
                 ),
+                if (chosenRatio != 'auto') ...[
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String>(
+                    value: chosenFit,
+                    isDense: true,
+                    dropdownColor: const Color(0xFF0F172A),
+                    style: const TextStyle(fontSize: 12, color: Colors.white),
+                    decoration: const InputDecoration(
+                      labelText: 'Frame Fit Mode',
+                    ),
+                    items: const [
+                      DropdownMenuItem(
+                        value: 'fit',
+                        child: Text('Fit Inside (Black Bars — Same as Preview)'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'crop',
+                        child: Text('Fill Screen (Center Crop — No Black Bars)'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'blur',
+                        child: Text('Blur Background (Reels / Shorts Style)'),
+                      ),
+                    ],
+                    onChanged: (v) =>
+                        setDialogState(() => chosenFit = v ?? 'fit'),
+                  ),
+                ],
                 const SizedBox(height: 10),
                 DropdownButtonFormField<int>(
-                  value: chosenHeight ?? 0,
+                  value: (chosenRatio != 'auto' && chosenHeight == null)
+                      ? 1080
+                      : (chosenHeight ?? 0),
                   isDense: true,
                   dropdownColor: const Color(0xFF0F172A),
                   style: const TextStyle(fontSize: 12, color: Colors.white),
                   decoration:
                       const InputDecoration(labelText: 'Output Resolution'),
-                  items: const [
+                  items: [
+                    if (chosenRatio == 'auto')
+                      const DropdownMenuItem(
+                          value: 0,
+                          child: Text('Original (Source Resolution)')),
                     DropdownMenuItem(
-                        value: 0, child: Text('Original (Source Resolution)')),
+                        value: 2160,
+                        child: Text(
+                            '4K Ultra HD (${dimHint(2160, chosenRatio)})')),
                     DropdownMenuItem(
-                        value: 2160, child: Text('4K Ultra HD (3840 × 2160)')),
-                    DropdownMenuItem(
-                        value: 1440, child: Text('2K QHD (2560 × 1440)')),
+                        value: 1440,
+                        child: Text('2K QHD (${dimHint(1440, chosenRatio)})')),
                     DropdownMenuItem(
                         value: 1080,
-                        child: Text('1080p Full HD (1920 × 1080) — Recommended')),
+                        child: Text(
+                            '1080p Full HD (${dimHint(1080, chosenRatio)}) — Recommended')),
                     DropdownMenuItem(
-                        value: 720, child: Text('720p HD (1280 × 720 — Fast)')),
+                        value: 720,
+                        child: Text(
+                            '720p HD (${dimHint(720, chosenRatio)} — Fast)')),
                     DropdownMenuItem(
                         value: 480,
-                        child: Text('480p SD (854 × 480 — Small Size)')),
+                        child: Text(
+                            '480p SD (${dimHint(480, chosenRatio)} — Small Size)')),
                   ],
                   onChanged: (v) =>
                       setDialogState(() => chosenHeight = (v == 0) ? null : v),
@@ -2173,11 +2252,20 @@ class _HomeScreenState extends State<HomeScreen>
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(ctx, -1), // Cancel signal
+              onPressed: () => Navigator.pop(ctx, null),
               child: const Text('Cancel'),
             ),
             ElevatedButton.icon(
-              onPressed: () => Navigator.pop(ctx, chosenHeight ?? 0),
+              onPressed: () => Navigator.pop(
+                ctx,
+                (
+                  height: (chosenRatio != 'auto' && chosenHeight == null)
+                      ? 1080
+                      : chosenHeight,
+                  ratioMode: chosenRatio,
+                  fitMode: chosenFit,
+                ),
+              ),
               icon: const Icon(Icons.movie_creation_rounded, size: 14),
               label: const Text('Start Export'),
             ),
@@ -2191,22 +2279,26 @@ class _HomeScreenState extends State<HomeScreen>
     final activeLayers = _exportableLayers;
     final activeClip = _activePreviewClip;
     final activeFx = activeClip != null ? EffectsStore.of(activeClip.id) : null;
-    final hasEffects = activeFx != null &&
-        (activeFx.blurStrength > 0.1 ||
-            activeFx.maskType != 'none' ||
-            activeFx.keyframes.isNotEmpty);
 
-    if (_isProcessing ||
-        activeClip == null ||
-        (activeLayers.isEmpty && _captions.isEmpty && !hasEffects)) {
+    if (_isProcessing || activeClip == null) {
       return;
     }
 
-    // Export se pehle user se resolution poochein
+    // Export se pehle user se Aspect Ratio, Fit Mode aur Resolution poochein
     final picked = await _showExportResolutionDialog();
-    if (picked == null || picked == -1) return; // User ne Cancel kiya
-    final int? targetHeight = (picked == 0) ? null : picked;
-    final resLabel = targetHeight == null ? 'Original' : '${targetHeight}p';
+    if (picked == null) return; // User ne Cancel kiya
+    final int? targetHeight = picked.height;
+    final String chosenRatio = picked.ratioMode;
+    final String chosenFit = picked.fitMode;
+
+    setState(() {
+      _aspectRatioMode = chosenRatio;
+      _aspectFitMode = chosenFit;
+    });
+
+    final ratioLabel = chosenRatio == 'auto' ? '' : '$chosenRatio • ';
+    final resLabel =
+        '$ratioLabel${targetHeight == null ? 'Original' : '${targetHeight}p'}';
 
     setState(() {
       _isProcessing = true;
@@ -2224,6 +2316,8 @@ class _HomeScreenState extends State<HomeScreen>
         captionStyle: _captionStyle,
         autoDucking: _autoDucking,
         targetHeight: targetHeight,
+        aspectRatioMode: chosenRatio,
+        aspectFitMode: chosenFit,
         clipEffects: activeFx,
         onProgress: (val) => setState(() => _progress = val),
       );
@@ -2451,6 +2545,8 @@ class _HomeScreenState extends State<HomeScreen>
         activeVid,
         _captions,
         _captionStyle,
+        aspectRatioMode: _aspectRatioMode,
+        aspectFitMode: _aspectFitMode,
         onProgress: (v) => setState(() => _progress = v),
       );
       setState(() {
@@ -3991,6 +4087,33 @@ class _HomeScreenState extends State<HomeScreen>
                               style: TextStyle(fontSize: 10.5)),
                         ),
                       ),
+
+                      // 5b. Export Button (24px height — exports Ratio, Resolution, Layers & Captions)
+                      if (hasVideos) ...[
+                        const SizedBox(width: 5),
+                        SizedBox(
+                          height: 24,
+                          child: ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF06B6D4),
+                              foregroundColor: Colors.black,
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 9),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(5)),
+                            ),
+                            onPressed: _isProcessing ? null : _exportTimeline,
+                            icon: const Icon(Icons.movie_creation_rounded,
+                                size: 12.5),
+                            label: const Text('Export',
+                                style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.bold)),
+                          ),
+                        ),
+                      ],
 
                       // 6. Clear Button (24px height)
                       if (hasVideos || _layers.isNotEmpty || _mediaPool.isNotEmpty) ...[
