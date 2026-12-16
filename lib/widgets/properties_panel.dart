@@ -1012,25 +1012,16 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              SwitchListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                title: const Text(
-                  'Enable Chroma Key',
-                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
-                ),
-                subtitle: const Text(
-                  'Remove green or blue screen background on export',
-                  style: TextStyle(fontSize: 9.5, color: Colors.white54),
-                ),
+              StudioCompactToggle(
+                label: 'Enable Chroma Key',
+                subtitle: 'Remove green or blue screen background on export',
                 value: fx.chromaKeyEnabled,
                 activeColor: const Color(0xFF22C55E),
-                onChanged: widget.isProcessing
-                    ? null
-                    : (v) {
-                        fx.chromaKeyEnabled = v;
-                        widget.onChanged();
-                      },
+                enabled: !widget.isProcessing,
+                onChanged: (v) {
+                  fx.chromaKeyEnabled = v;
+                  widget.onChanged();
+                },
               ),
               if (fx.chromaKeyEnabled) ...[
                 const SizedBox(height: 6),
@@ -1092,21 +1083,15 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                     widget.onChanged();
                   },
                 ),
-                SwitchListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text(
-                    'Spill Suppression (Clean Color Edges)',
-                    style: TextStyle(fontSize: 11),
-                  ),
+                StudioCompactToggle(
+                  label: 'Spill Suppression (Clean Color Edges)',
                   value: fx.chromaDespill,
                   activeColor: const Color(0xFF06B6D4),
-                  onChanged: widget.isProcessing
-                      ? null
-                      : (v) {
-                          fx.chromaDespill = v;
-                          widget.onChanged();
-                        },
+                  enabled: !widget.isProcessing,
+                  onChanged: (v) {
+                    fx.chromaDespill = v;
+                    widget.onChanged();
+                  },
                 ),
               ],
             ],
@@ -1226,19 +1211,16 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                     widget.onChanged();
                   },
                 ),
-                SwitchListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Invert Mask',
-                      style: TextStyle(fontSize: 11.5)),
+                StudioCompactToggle(
+                  label: 'Invert Mask',
                   value: fx.maskInvert,
                   activeColor: const Color(0xFF06B6D4),
-                  onChanged: widget.isProcessing
-                      ? null
-                      : (v) {
-                          fx.maskInvert = v;
-                          widget.onChanged();
-                        },
+                  enabled: !widget.isProcessing,
+                  boxed: true,
+                  onChanged: (v) {
+                    fx.maskInvert = v;
+                    widget.onChanged();
+                  },
                 ),
                 const SizedBox(height: 4),
                 OutlinedButton.icon(
@@ -1588,19 +1570,16 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                 ],
               ),
               const SizedBox(height: 6),
-              SwitchListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Caption Stroke / Outline',
-                    style: TextStyle(fontSize: 11.5)),
+              StudioCompactToggle(
+                label: 'Caption Stroke / Outline',
                 value: style.hasStroke,
                 activeColor: const Color(0xFF06B6D4),
-                onChanged: widget.isProcessing
-                    ? null
-                    : (v) {
-                        style.hasStroke = v;
-                        widget.onChanged();
-                      },
+                enabled: !widget.isProcessing,
+                boxed: true,
+                onChanged: (v) {
+                  style.hasStroke = v;
+                  widget.onChanged();
+                },
               ),
               if (style.hasStroke) ...[
                 StudioColorSwatchButton(
@@ -2685,20 +2664,16 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                     },
                   ),
                   const Divider(height: 14, color: Colors.white12),
-                  SwitchListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('Enable Stroke / Border',
-                        style: TextStyle(
-                            fontSize: 11.5, fontWeight: FontWeight.w600)),
+                  StudioCompactToggle(
+                    label: 'Enable Stroke / Border',
                     value: style.hasStroke,
                     activeColor: Colors.amberAccent,
-                    onChanged: widget.isProcessing
-                        ? null
-                        : (v) {
-                            style.hasStroke = v;
-                            widget.onChanged();
-                          },
+                    enabled: !widget.isProcessing,
+                    boxed: true,
+                    onChanged: (v) {
+                      style.hasStroke = v;
+                      widget.onChanged();
+                    },
                   ),
                   if (style.hasStroke) ...[
                     const SizedBox(height: 6),
@@ -3507,19 +3482,16 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                 : Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      SwitchListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        title: const Text('Mute Clip Audio (A1)',
-                            style: TextStyle(fontSize: 11.5)),
+                      StudioCompactToggle(
+                        label: 'Mute Clip Audio (A1)',
                         value: clip.isAudioMuted,
                         activeColor: Colors.redAccent,
-                        onChanged: widget.isProcessing
-                            ? null
-                            : (v) {
-                                clip.isAudioMuted = v;
-                                widget.onChanged();
-                              },
+                        enabled: !widget.isProcessing,
+                        boxed: true,
+                        onChanged: (v) {
+                          clip.isAudioMuted = v;
+                          widget.onChanged();
+                        },
                       ),
                       _sliderRow(
                         label: 'Clip Volume',
