@@ -491,9 +491,95 @@ class AiToolsService {
 
   static const List<String> _geminiModelCascade = [
     'gemini-2.5-flash',
-    'gemini-2.0-flash',
     'gemini-2.5-flash-lite',
+    'gemini-2.0-flash',
+    'gemini-2.0-flash-lite',
   ];
+
+  static List<String>? _cachedLiveGeminiModels;
+  static String _cachedLiveModelsForKey = '';
+
+  /// Queries Google's /v1beta/models endpoint for the exact active Flash models supported by this API key
+  static Future<List<String>> _resolveGeminiModels(
+    HttpClient client,
+    String apiKey,
+  ) async {
+    if (_cachedLiveGeminiModels != null &&
+        _cachedLiveGeminiModels!.isNotEmpty &&
+        _cachedLiveModelsForKey == apiKey) {
+      return _cachedLiveGeminiModels!;
+    }
+    try {
+      final uri = Uri.https(
+        'generativelanguage.googleapis.com',
+        '/v1beta/models',
+        {'key': apiKey},
+      );
+      final req = await client.getUrl(uri);
+      final res = await req.close().timeout(const Duration(seconds: 10));
+      if (res.statusCode == 200) {
+        final body = await res.transform(utf8.decoder).join();
+        final decoded = jsonDecode(body);
+        final modelsList = decoded?['models'];
+        if (modelsList is List) {
+          final flashModels = <String>[];
+          for (final m in modelsList) {
+            if (m is! Map) continue;
+            final nameRaw = (m['name'] ?? '').toString();
+            final methods = m['supportedGenerationMethods'];
+            if (methods is! List || !methods.contains('generateContent')) {
+              continue;
+            }
+            final shortName = nameRaw.startsWith('models/')
+                ? nameRaw.substring(7)
+                : nameRaw;
+            final lower = shortName.toLowerCase();
+            if (lower.contains('flash') &&
+                !lower.contains('tts') &&
+                !lower.contains('image') &&
+                !lower.contains('live') &&
+                !lower.contains('audio-only') &&
+                !lower.contains('thinking')) {
+              flashModels.add(shortName);
+            }
+          }
+          if (flashModels.isNotEmpty) {
+            final ordered = <String>[];
+            for (final pref in _geminiModelCascade) {
+              if (flashModels.contains(pref)) ordered.add(pref);
+            }
+            for (final extra in flashModels) {
+              if (!ordered.contains(extra)) ordered.add(extra);
+            }
+            _cachedLiveGeminiModels = ordered.take(6).toList();
+            _cachedLiveModelsForKey = apiKey;
+            return _cachedLiveGeminiModels!;
+          }
+        }
+      }
+    } catch (_) {}
+    return _geminiModelCascade;
+  }
+
+  /// Extracts a clean, concise error summary from Gemini API error JSON
+  static String _formatGeminiHttpError(int statusCode, String body) {
+    String detail = 'HTTP $statusCode';
+    try {
+      final errJson = jsonDecode(body);
+      final msg = errJson['error']?['message'];
+      if (msg is String && msg.isNotEmpty) {
+        final firstLine = msg.split('\n').first.trim();
+        detail = 'HTTP $statusCode: $firstLine';
+      }
+    } catch (_) {}
+    if (statusCode == 400 && detail.toLowerCase().contains('api key')) {
+      return 'Invalid API Key ($detail)';
+    }
+    if (statusCode == 429) {
+      return 'Quota / Rate Limit ($detail)';
+    }
+    return detail;
+  }
 
   static const String _romanUrduStyleGuide =
       'PAKISTANI ROMAN URDU STYLE RULES (FOLLOW STRICTLY):\n'
@@ -540,24 +626,19 @@ class AiToolsService {
     return (statusCode: res.statusCode, body: body);
   }
 
-  /// 1-Click Gemini API Key Tester for Settings UI
+  /// 1-Click Gemini API Key Tester for Settings UI (auto-discovers live models + returns full error report)
   static Future<({bool ok, String message})> testGeminiApiKey() async {
     final key = geminiApiKey.trim();
     if (key.isEmpty) {
       return (ok: false, message: 'API Key empty hai. Pehle AIza... key paste karein.');
     }
+    _cachedLiveGeminiModels = null;
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
-    String lastErr = 'No response';
+    final errors = <String>[];
     try {
-      for (final model in _geminiModelCascade) {
+      final models = await _resolveGeminiModels(client, key);
+      for (final model in models) {
         try {
-          final genCfg = <String, dynamic>{
-            'temperature': 0.0,
-            'maxOutputTokens': 32,
-          };
-          if (model.startsWith('gemini-2.5')) {
-            genCfg['thinkingConfig'] = {'thinkingBudget': 0};
-          }
           final resp = await _postGeminiJson(
             client: client,
             model: model,
@@ -570,34 +651,180 @@ class AiToolsService {
                   ]
                 }
               ],
-              'generationConfig': genCfg,
+              'generationConfig': {
+                'temperature': 0.0,
+                'maxOutputTokens': 64,
+              },
             },
-            timeout: const Duration(seconds: 18),
+            timeout: const Duration(seconds: 20),
           );
           if (resp.statusCode == 200) {
             final decoded = jsonDecode(resp.body);
             final reply = _extractGeminiText(decoded) ?? 'Connected';
             return (
               ok: true,
-              message: 'Gemini Working ($model)! Reply: ${reply.replaceAll('\n', ' ').trim()}',
+              message: 'Gemini Working ($model)!\nReply: ${reply.replaceAll('\n', ' ').trim()}\nAvailable Flash models: ${models.join(', ')}',
             );
           }
-          String detail = 'HTTP ${resp.statusCode}';
-          try {
-            final errJson = jsonDecode(resp.body);
-            final msg = errJson['error']?['message'];
-            if (msg is String && msg.isNotEmpty) {
-              detail = 'HTTP ${resp.statusCode}: ${msg.split('\n').first}';
-            }
-          } catch (_) {}
-          lastErr = '$model ($detail)';
+          final detail = _formatGeminiHttpError(resp.statusCode, resp.body);
+          errors.add('$model -> $detail');
+          if (resp.statusCode == 400 &&
+              detail.toLowerCase().contains('api key')) {
+            break;
+          }
         } catch (e) {
-          lastErr = '$model ($e)';
+          errors.add('$model -> $e');
         }
       }
-      return (ok: false, message: 'Gemini Failed: $lastErr');
+      return (
+        ok: false,
+        message: 'Gemini Failed:\n${errors.join('\n')}',
+      );
     } finally {
       client.close(force: true);
+    }
+  }
+
+  /// 1-Click Fix for existing C1 captions using Gemini WITHOUT re-running Whisper.
+  /// If [videoPath] is provided, compresses audio (~32kbps MP3) so Gemini hears the actual speaker.
+  /// Automatically falls back to context-aware text proofreading if no video is provided or audio > 14MB.
+  static Future<({List<CaptionItem> captions, String report, bool success})>
+      fixExistingCaptionsWithGemini(
+    List<CaptionItem> existingCaptions, {
+    required String languageCode,
+    String? videoPath,
+    void Function(String msg, double progress)? onProgress,
+  }) async {
+    _cancelRequested = false;
+    lastCaptionReport = '';
+
+    if (existingCaptions.isEmpty) {
+      return (
+        captions: existingCaptions,
+        report: 'No captions on C1 Track to fix.',
+        success: false,
+      );
+    }
+
+    final key = geminiApiKey.trim();
+    if (key.isEmpty) {
+      lastCaptionReport = 'Gemini Error: Empty API Key';
+      return (
+        captions: existingCaptions,
+        report: 'Gemini Error: API Key empty hai. Pehle AIza... key paste karein.',
+        success: false,
+      );
+    }
+
+    final isRomanUrdu = languageCode == 'ur-roman';
+    final tempDir = await Directory.systemTemp.createTemp('ff_fix_c1_');
+    final tempSrtPath = p.join(tempDir.path, 'existing_c1.srt');
+
+    try {
+      await saveCaptionsToSrt(tempSrtPath, existingCaptions);
+
+      String? audioError;
+      if (videoPath != null && File(videoPath).existsSync()) {
+        onProgress?.call(
+          'Gemini listening to audio & fixing ${existingCaptions.length} C1 lines...',
+          0.35,
+        );
+        final audioStatus = await _transcribeAudioWithGemini(
+          videoPath,
+          tempSrtPath,
+          languageCode: languageCode,
+        );
+        if (_cancelRequested) {
+          return (
+            captions: existingCaptions,
+            report: 'Cancelled by user.',
+            success: false,
+          );
+        }
+        if (!audioStatus.startsWith('Gemini Error')) {
+          final reloaded = await loadCaptionsFromSrt(tempSrtPath);
+          final updated = <CaptionItem>[];
+          final stamp = DateTime.now().microsecondsSinceEpoch;
+          for (int i = 0; i < existingCaptions.length; i++) {
+            final orig = existingCaptions[i];
+            final newText = (i < reloaded.length && reloaded[i].text.trim().isNotEmpty)
+                ? reloaded[i].text.trim()
+                : orig.text;
+            updated.add(CaptionItem(
+              id: 'cap_gfix_${stamp}_$i',
+              startSec: orig.startSec,
+              endSec: orig.endSec,
+              text: newText,
+            ));
+          }
+          lastCaptionReport = audioStatus;
+          onProgress?.call('Done! $audioStatus', 1.0);
+          return (captions: updated, report: audioStatus, success: true);
+        }
+        audioError = audioStatus;
+      }
+
+      if (_cancelRequested) {
+        return (
+          captions: existingCaptions,
+          report: 'Cancelled by user.',
+          success: false,
+        );
+      }
+
+      onProgress?.call(
+        audioError != null
+            ? 'Switching to Gemini text proofread (${existingCaptions.length} lines)...'
+            : 'Gemini proofreading ${existingCaptions.length} C1 lines...',
+        0.60,
+      );
+
+      final textStatus = await _proofreadSrtWithGemini(
+        tempSrtPath,
+        toRomanUrdu: isRomanUrdu,
+      );
+
+      if (_cancelRequested) {
+        return (
+          captions: existingCaptions,
+          report: 'Cancelled by user.',
+          success: false,
+        );
+      }
+
+      if (!textStatus.startsWith('Gemini Error')) {
+        final reloaded = await loadCaptionsFromSrt(tempSrtPath);
+        final updated = <CaptionItem>[];
+        final stamp = DateTime.now().microsecondsSinceEpoch;
+        for (int i = 0; i < existingCaptions.length; i++) {
+          final orig = existingCaptions[i];
+          final newText = (i < reloaded.length && reloaded[i].text.trim().isNotEmpty)
+              ? reloaded[i].text.trim()
+              : orig.text;
+          updated.add(CaptionItem(
+            id: 'cap_gfix_${stamp}_$i',
+            startSec: orig.startSec,
+            endSec: orig.endSec,
+            text: newText,
+          ));
+        }
+        lastCaptionReport = textStatus;
+        onProgress?.call('Done! $textStatus', 1.0);
+        return (captions: updated, report: textStatus, success: true);
+      }
+
+      final combined =
+          audioError != null ? '$audioError | $textStatus' : textStatus;
+      lastCaptionReport = combined;
+      return (captions: existingCaptions, report: combined, success: false);
+    } catch (e) {
+      final err = 'Gemini Error: $e';
+      lastCaptionReport = err;
+      return (captions: existingCaptions, report: err, success: false);
+    } finally {
+      try {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      } catch (_) {}
     }
   }
 
@@ -690,7 +917,10 @@ class AiToolsService {
     final captions = await loadCaptionsFromSrt(srtPath);
     if (captions.isEmpty) return 'No captions';
 
-    final tempMp3 = '$wavPath.gemini.mp3';
+    final tempMp3 = p.join(
+      Directory.systemTemp.path,
+      'ff_gemini_audio_${DateTime.now().microsecondsSinceEpoch}.mp3',
+    );
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 25);
 
     try {
@@ -698,6 +928,7 @@ class AiToolsService {
         '-y',
         '-i',
         wavPath,
+        '-vn',
         '-ac',
         '1',
         '-ar',
@@ -744,18 +975,11 @@ class AiToolsService {
               'SLOTS:\n$slotList';
 
       String lastError = 'No response';
+      final models = await _resolveGeminiModels(client, key);
 
-      for (final model in _geminiModelCascade) {
+      for (final model in models) {
         if (_cancelRequested) return 'Gemini Error: Cancelled';
         try {
-          final genCfg = <String, dynamic>{
-            'temperature': 0.1,
-            'responseMimeType': 'application/json',
-          };
-          if (model.startsWith('gemini-2.5')) {
-            genCfg['thinkingConfig'] = {'thinkingBudget': 0};
-          }
-
           final resp = await _postGeminiJson(
             client: client,
             model: model,
@@ -774,20 +998,21 @@ class AiToolsService {
                   ]
                 }
               ],
-              'generationConfig': genCfg,
+              'generationConfig': {
+                'temperature': 0.1,
+                'maxOutputTokens': 8192,
+                'responseMimeType': 'application/json',
+              },
             },
-            timeout: const Duration(seconds: 80),
+            timeout: const Duration(seconds: 90),
           );
           if (resp.statusCode != 200) {
-            String detail = 'HTTP ${resp.statusCode}';
-            try {
-              final errJson = jsonDecode(resp.body);
-              final msg = errJson['error']?['message'];
-              if (msg is String && msg.isNotEmpty) {
-                detail = 'HTTP ${resp.statusCode}: ${msg.split('\n').first}';
-              }
-            } catch (_) {}
+            final detail = _formatGeminiHttpError(resp.statusCode, resp.body);
             lastError = '$model ($detail)';
+            if (resp.statusCode == 400 &&
+                detail.toLowerCase().contains('api key')) {
+              break;
+            }
             continue;
           }
 
@@ -2482,10 +2707,13 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     int updatedCount = 0;
     String? lastError;
     String usedModel = 'gemini';
-    const batchSize = 25;
+    const batchSize = 40;
 
     for (int i = 0; i < captions.length; i += batchSize) {
       if (_cancelRequested) break;
+      if (i > 0) {
+        await Future.delayed(const Duration(milliseconds: 350));
+      }
       final end = (i + batchSize).clamp(0, captions.length);
       final batch = captions.sublist(i, end);
       final rawLines =
@@ -2546,20 +2774,13 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
               'INPUT LINES:\n$numberedInput';
 
       String lastErr = 'No response';
+      final models = await _resolveGeminiModels(client, key);
 
-      for (final model in _geminiModelCascade) {
+      for (final model in models) {
         if (_cancelRequested) {
           return (lines: null, error: 'Cancelled', model: null);
         }
         try {
-          final genCfg = <String, dynamic>{
-            'temperature': 0.1,
-            'responseMimeType': 'application/json',
-          };
-          if (model.startsWith('gemini-2.5')) {
-            genCfg['thinkingConfig'] = {'thinkingBudget': 0};
-          }
-
           final resp = await _postGeminiJson(
             client: client,
             model: model,
@@ -2572,20 +2793,21 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
                   ]
                 }
               ],
-              'generationConfig': genCfg,
+              'generationConfig': {
+                'temperature': 0.1,
+                'maxOutputTokens': 8192,
+                'responseMimeType': 'application/json',
+              },
             },
-            timeout: const Duration(seconds: 40),
+            timeout: const Duration(seconds: 45),
           );
           if (resp.statusCode != 200) {
-            String detail = 'HTTP ${resp.statusCode}';
-            try {
-              final errJson = jsonDecode(resp.body);
-              final msg = errJson['error']?['message'];
-              if (msg is String && msg.isNotEmpty) {
-                detail = 'HTTP ${resp.statusCode}: ${msg.split('\n').first}';
-              }
-            } catch (_) {}
+            final detail = _formatGeminiHttpError(resp.statusCode, resp.body);
             lastErr = '$model ($detail)';
+            if (resp.statusCode == 400 &&
+                detail.toLowerCase().contains('api key')) {
+              break;
+            }
             continue;
           }
 
