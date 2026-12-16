@@ -364,13 +364,51 @@ class CaptionItem {
 /// Global Styling & Animation Templates for the C1 Captions Track
 class CaptionTrackStyle {
   static const Map<String, String> animationTemplates = {
+    // Word-by-Word & Viral Reels/Shorts Styles
     'karaoke': 'Word-by-Word Karaoke (CapCut)',
+    'word_pop': 'Hormozi Word Pop (Viral)',
+    'word_box': 'Active Word Box Highlight',
+    'word_glow': 'Neon Word Glow',
+    'word_reveal': 'Word-by-Word Reveal',
+    'word_underline': 'Word Underline Sweep',
+    'typewriter': 'Typewriter Reveal',
+    // Pop, Bounce & Scale Styles
     'pop_up': 'Pop-Up Bounce',
+    'elastic_bounce': 'Elastic Spring Bounce',
     'zoom_in': 'Smooth Zoom In',
+    'zoom_out_punch': 'Punch Zoom Out (Impact)',
+    'heartbeat_pulse': 'Heartbeat Pulse',
+    'stretch_pop': 'Elastic Stretch Pop',
+    // Directional Slide & Motion Styles
     'slide_up': 'Slide Up',
+    'slide_down': 'Slide Down Drop',
+    'slide_left': 'Slide From Left',
+    'slide_right': 'Slide From Right',
+    'tilt_swing': 'Swing Tilt Pop',
+    'flip_in': '3D Flip In',
+    // Cinematic, Glow & FX Styles
     'fade': 'Clean Fade',
     'highlight_pill': 'Highlight Pill Box',
+    'blur_focus': 'Cinematic Blur Focus',
+    'neon_glow': 'Neon Glow Aura',
+    'cinematic_spread': 'Cinematic Letter Spread',
+    'glitch_flicker': 'Glitch Flicker (Tech)',
+    'shake_impact': 'Impact Shake Punch',
   };
+
+  static const Set<String> accentColorTemplates = {
+    'karaoke',
+    'word_pop',
+    'word_box',
+    'word_glow',
+    'word_reveal',
+    'word_underline',
+    'neon_glow',
+    'glitch_flicker',
+  };
+
+  bool get usesHighlightColor =>
+      accentColorTemplates.contains(animationTemplate);
 
   String fontPresetName;
   String? customFontPath;
