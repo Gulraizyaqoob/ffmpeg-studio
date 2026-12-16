@@ -1041,6 +1041,7 @@ class StudioFontManager {
   static final Map<String, Future<String?>> _loadingFutures = {};
   static bool _initialized = false;
   static bool _cancelDownload = false;
+  static HttpClient? _activeHttpClient;
 
   static String get proFontsDir {
     final appData = Platform.environment['LOCALAPPDATA'] ??
@@ -1053,6 +1054,10 @@ class StudioFontManager {
 
   static void cancelFontDownload() {
     _cancelDownload = true;
+    try {
+      _activeHttpClient?.close(force: true);
+    } catch (_) {}
+    _activeHttpClient = null;
   }
 
   /// Curated 48 Pro Caption Fonts (~15 MB total when downloaded) —
@@ -1891,24 +1896,34 @@ class StudioFontManager {
     return false;
   }
 
-  static Future<List<int>?> _fetchBytes(HttpClient client, String url) async {
+  static Future<List<int>?> _fetchBytes(
+    HttpClient client,
+    String url, {
+    Duration timeout = const Duration(seconds: 12),
+  }) async {
     try {
-      final req = await client.getUrl(Uri.parse(url));
+      final req = await client.getUrl(Uri.parse(url)).timeout(timeout);
       req.headers.set('User-Agent', 'FFmpegStudioPro/1.0');
-      final res = await req.close().timeout(const Duration(seconds: 20));
-      if (res.statusCode != 200) return null;
-      final builder = BytesBuilder(copy: false);
-      await for (final chunk in res) {
-        if (_cancelDownload) return null;
-        builder.add(chunk);
+      final res = await req.close().timeout(timeout);
+      if (res.statusCode != 200) {
+        // CRITICAL: Drain non-200 body so Dart HttpClient releases the keep-alive socket!
+        await res.drain<void>().timeout(const Duration(seconds: 3)).catchError((_) {});
+        return null;
       }
+      final builder = BytesBuilder(copy: false);
+      await res
+          .forEach((chunk) {
+            if (_cancelDownload) throw Exception('Cancelled');
+            builder.add(chunk);
+          })
+          .timeout(timeout);
       return builder.takeBytes();
     } catch (_) {
       return null;
     }
   }
 
-  /// Automatic fallback: queries Google Fonts CSS API for direct fonts.gstatic.com .ttf URL
+  /// Fast Google Fonts CDN CSS2 lookup -> returns direct fonts.gstatic.com .ttf URL
   static Future<String?> _resolveGoogleFontsCssTtfUrl(
     HttpClient client,
     String googleFamily,
@@ -1917,14 +1932,18 @@ class StudioFontManager {
       final uri = Uri.https('fonts.googleapis.com', '/css2', {
         'family': googleFamily,
       });
-      final req = await client.getUrl(uri);
+      final req = await client.getUrl(uri).timeout(const Duration(seconds: 8));
       // Simple non-WOFF2 User-Agent forces Google Fonts to serve standard .ttf URLs
       req.headers.set('User-Agent', 'FFmpegStudioPro/1.0');
-      final res = await req.close().timeout(const Duration(seconds: 12));
-      if (res.statusCode != 200) return null;
+      final res = await req.close().timeout(const Duration(seconds: 8));
+      if (res.statusCode != 200) {
+        await res.drain<void>().timeout(const Duration(seconds: 3)).catchError((_) {});
+        return null;
+      }
       final css = await res
           .transform(const Utf8Decoder(allowMalformed: true))
-          .join();
+          .join()
+          .timeout(const Duration(seconds: 8));
       final matches = RegExp(
         r'url\((https://fonts\.gstatic\.com/[^)]+\.(?:ttf|otf))\)',
       ).allMatches(css);
@@ -1935,7 +1954,9 @@ class StudioFontManager {
     }
   }
 
-  /// Downloads a single Pro Font (2-tier: Full GitHub TTF -> Google Fonts CDN fallback)
+  /// Downloads a single Pro Font:
+  /// Tier 1: Fast Google Fonts CDN (fonts.gstatic.com — instant edge cache, never 404s!)
+  /// Tier 2: Full-charset GitHub TTF fallback (also preferred for Urdu/Hindi full glyph sets)
   static Future<bool> downloadSingleFont(
     StudioFontItem item, {
     HttpClient? sharedClient,
@@ -1949,33 +1970,48 @@ class StudioFontManager {
     }
 
     final ownsClient = sharedClient == null;
-    final client =
-        sharedClient ?? (HttpClient()..connectionTimeout = const Duration(seconds: 15));
+    final client = sharedClient ??
+        (HttpClient()
+          ..connectionTimeout = const Duration(seconds: 8)
+          ..idleTimeout = const Duration(seconds: 10));
+    if (ownsClient) _activeHttpClient = client;
 
     try {
       List<int>? bytes;
+      final preferGithubFullCharset =
+          item.category == 'urdu' || item.category == 'hindi';
 
-      // Tier 1: Full-charset TTF directly from google/fonts GitHub repo
-      if (item.downloadUrl != null && item.downloadUrl!.isNotEmpty) {
-        bytes = await _fetchBytes(client, item.downloadUrl!);
-        if (bytes != null && !_isValidFontBytes(bytes)) {
-          bytes = null;
+      Future<List<int>?> tryCdn() async {
+        if (_cancelDownload ||
+            item.googleFamily == null ||
+            item.googleFamily!.isEmpty) {
+          return null;
         }
-      }
-
-      // Tier 2: Official Google Fonts CDN CSS2 fallback (never 404s!)
-      if (bytes == null &&
-          !_cancelDownload &&
-          item.googleFamily != null &&
-          item.googleFamily!.isNotEmpty) {
         final cdnUrl =
             await _resolveGoogleFontsCssTtfUrl(client, item.googleFamily!);
-        if (cdnUrl != null) {
-          bytes = await _fetchBytes(client, cdnUrl);
-          if (bytes != null && !_isValidFontBytes(bytes)) {
-            bytes = null;
-          }
+        if (cdnUrl == null || _cancelDownload) return null;
+        final b = await _fetchBytes(client, cdnUrl,
+            timeout: const Duration(seconds: 10));
+        return (b != null && _isValidFontBytes(b)) ? b : null;
+      }
+
+      Future<List<int>?> tryGithub() async {
+        if (_cancelDownload ||
+            item.downloadUrl == null ||
+            item.downloadUrl!.isEmpty) {
+          return null;
         }
+        final b = await _fetchBytes(client, item.downloadUrl!,
+            timeout: const Duration(seconds: 10));
+        return (b != null && _isValidFontBytes(b)) ? b : null;
+      }
+
+      if (preferGithubFullCharset) {
+        bytes = await tryGithub();
+        bytes ??= await tryCdn();
+      } else {
+        bytes = await tryCdn();
+        bytes ??= await tryGithub();
       }
 
       if (bytes == null || !_isValidFontBytes(bytes)) return false;
@@ -1993,11 +2029,14 @@ class StudioFontManager {
     } catch (_) {
       return false;
     } finally {
-      if (ownsClient) client.close(force: true);
+      if (ownsClient) {
+        if (_activeHttpClient == client) _activeHttpClient = null;
+        client.close(force: true);
+      }
     }
   }
 
-  /// 1-Click Parallel Downloader for ALL 48 Pro Fonts (~15 MB total, resumable!)
+  /// Ultra-Fast 1-Click Parallel Downloader for ALL 48 Pro Fonts (~15 MB total, resumable, zero-hang!)
   static Future<({int downloaded, int total, int failed, bool cancelled})>
       downloadProFontPack({
     void Function(int done, int total, String currentFontName)? onProgress,
@@ -2017,26 +2056,31 @@ class StudioFontManager {
     }
 
     final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 15)
-      ..maxConnectionsPerHost = 6;
+      ..connectionTimeout = const Duration(seconds: 8)
+      ..idleTimeout = const Duration(seconds: 10)
+      ..maxConnectionsPerHost = 12;
+    _activeHttpClient = client;
 
     try {
-      const concurrency = 4;
+      const concurrency = 6;
       int nextIdx = 0;
 
       Future<void> worker() async {
         while (!_cancelDownload) {
           if (nextIdx >= pending.length) break;
           final item = pending[nextIdx++];
-          onProgress?.call(doneCount, total, item.name);
-          final ok = await downloadSingleFont(item, sharedClient: client);
+          final attempted = (doneCount + failedCount).clamp(0, total);
+          onProgress?.call(attempted, total, item.name);
+          final ok = await downloadSingleFont(item, sharedClient: client)
+              .timeout(const Duration(seconds: 18), onTimeout: () => false);
           if (_cancelDownload) break;
           if (ok) {
             doneCount++;
           } else {
             failedCount++;
           }
-          onProgress?.call(doneCount, total, item.name);
+          final nowProgress = (doneCount + failedCount).clamp(0, total);
+          onProgress?.call(nowProgress, total, item.name);
         }
       }
 
@@ -2051,6 +2095,7 @@ class StudioFontManager {
         cancelled: _cancelDownload,
       );
     } finally {
+      if (_activeHttpClient == client) _activeHttpClient = null;
       client.close(force: true);
     }
   }
