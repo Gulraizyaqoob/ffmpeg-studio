@@ -186,6 +186,7 @@ class _HomeScreenState extends State<HomeScreen>
   // Non-Destructive C1 Captions Track & Timeline Markers
   final List<CaptionItem> _captions = [];
   String? _selectedCaptionId;
+  int _captionListRev = 0;
   final List<TimelineMarker> _markers = [];
   int _nestCounter = 1;
   CaptionTrackStyle _captionStyle = CaptionTrackStyle();
@@ -2103,6 +2104,7 @@ class _HomeScreenState extends State<HomeScreen>
       _captions
         ..clear()
         ..addAll(snap.captions.map((c) => c.copy()));
+      _captionListRev++;
       _captionStyle = snap.captionStyle.copy();
       _markers
         ..clear()
@@ -4281,6 +4283,101 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+  Future<void> _handleFixC1WithGemini() async {
+    if (_captions.isEmpty || _isAnyBusy) return;
+
+    final typedKey = _geminiKeyController.text.trim();
+    if (typedKey.isNotEmpty) {
+      AiToolsService.geminiApiKey = typedKey;
+      AiToolsService.saveGeminiSettings();
+    }
+
+    if (AiToolsService.geminiApiKey.trim().isEmpty) {
+      setState(() {
+        _geminiProofread = true;
+        AiToolsService.enableGeminiProofread = true;
+        _statusMessage =
+            'Gemini API Key empty hai — pehle AIza... key paste karein.';
+        _showStatusCard = true;
+      });
+      return;
+    }
+
+    setState(() {
+      _isCaptioning = true;
+      _showStatusCard = true;
+      _progress = 0.12;
+      _statusMessage =
+          'Fixing ${_captions.length} C1 captions with Gemini (No Whisper)...';
+    });
+    _syncSpinner();
+
+    try {
+      // If a single video clip starts at 0s, pass it so Gemini hears the actual speaker audio!
+      String? audioSourcePath;
+      if (_clips.length == 1 &&
+          _clips.first.startSec.abs() < 0.15 &&
+          File(_clips.first.path).existsSync()) {
+        audioSourcePath = _clips.first.path;
+      }
+
+      final prevSelectedIdx = _selectedCaptionId == null
+          ? -1
+          : _captions.indexWhere((c) => c.id == _selectedCaptionId);
+
+      final res = await AiToolsService.fixExistingCaptionsWithGemini(
+        _captions,
+        languageCode: _whisperLang,
+        videoPath: audioSourcePath,
+        onProgress: (msg, prog) {
+          if (mounted) {
+            setState(() {
+              _statusMessage = msg;
+              _progress = prog;
+            });
+          }
+        },
+      );
+
+      if (!mounted) return;
+
+      if (res.success) {
+        _pushHistory();
+        setState(() {
+          _captions
+            ..clear()
+            ..addAll(res.captions);
+          _captionListRev++;
+          if (prevSelectedIdx >= 0 && prevSelectedIdx < _captions.length) {
+            _selectedCaptionId = _captions[prevSelectedIdx].id;
+          } else if (_captions.isNotEmpty) {
+            _selectedCaptionId = _captions.first.id;
+          }
+          _captionStyle.isVisible = true;
+          _captionStyle.isRtl = (_whisperLang == 'ur' || _whisperLang == 'ar');
+          _statusMessage = 'Fixed ${_captions.length} C1 captions • ${res.report}';
+          _showStatusCard = true;
+        });
+        if (_activeSrtPath != null) {
+          try {
+            await AiToolsService.saveCaptionsToSrt(_activeSrtPath!, _captions);
+          } catch (_) {}
+        }
+      } else if (!AiToolsService.isCancelRequested) {
+        _setStatus(res.report);
+      }
+    } catch (e) {
+      if (mounted && !AiToolsService.isCancelRequested) {
+        _setStatus('Gemini Fix Error: $e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isCaptioning = false);
+        _syncSpinner();
+      }
+    }
+  }
+
   Future<void> _handleSaveC1ToSrt() async {
     if (_captions.isEmpty) return;
     String? targetPath = _activeSrtPath;
@@ -6366,10 +6463,13 @@ class _HomeScreenState extends State<HomeScreen>
       );
     }
 
+    final isErrorMsg = _statusMessage.toLowerCase().contains('error') ||
+        _statusMessage.toLowerCase().contains('failed');
+
     return Positioned(
       right: 14,
       bottom: 12,
-      width: 340,
+      width: isErrorMsg ? 440 : 360,
       child: Material(
         color: Colors.transparent,
         child: Container(
@@ -6378,10 +6478,12 @@ class _HomeScreenState extends State<HomeScreen>
             color: const Color(0xFF0F172A).withAlpha(245),
             borderRadius: BorderRadius.circular(9),
             border: Border.all(
-              color: _isAnyBusy
-                  ? const Color(0xFF06B6D4)
-                  : Colors.white.withAlpha(30),
-              width: _isAnyBusy ? 1.3 : 1,
+              color: isErrorMsg
+                  ? Colors.redAccent.withAlpha(180)
+                  : (_isAnyBusy
+                      ? const Color(0xFF06B6D4)
+                      : Colors.white.withAlpha(30)),
+              width: (_isAnyBusy || isErrorMsg) ? 1.3 : 1,
             ),
             boxShadow: const [
               BoxShadow(
@@ -6396,28 +6498,42 @@ class _HomeScreenState extends State<HomeScreen>
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _isAnyBusy
-                      ? RotationTransition(
-                          turns: _spinCtrl,
-                          child: Icon(
-                            Icons.sync_rounded,
+                  Padding(
+                    padding: const EdgeInsets.only(top: 1),
+                    child: _isAnyBusy
+                        ? RotationTransition(
+                            turns: _spinCtrl,
+                            child: Icon(
+                              Icons.sync_rounded,
+                              size: 13.5,
+                              color: _isCaptioning
+                                  ? const Color(0xFFA855F7)
+                                  : const Color(0xFF06B6D4),
+                            ),
+                          )
+                        : Icon(
+                            isErrorMsg
+                                ? Icons.error_outline_rounded
+                                : Icons.info_outline_rounded,
                             size: 13.5,
-                            color: _isCaptioning
-                                ? const Color(0xFFA855F7)
+                            color: isErrorMsg
+                                ? Colors.redAccent
                                 : const Color(0xFF06B6D4),
                           ),
-                        )
-                      : const Icon(Icons.info_outline_rounded,
-                          size: 13, color: Color(0xFF06B6D4)),
+                  ),
                   const SizedBox(width: 6),
                   Expanded(
-                    child: Text(
+                    child: SelectableText(
                       _statusMessage,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style:
-                          const TextStyle(fontSize: 10.5, color: Colors.white),
+                      maxLines: isErrorMsg ? 5 : 2,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        color: isErrorMsg
+                            ? const Color(0xFFFCA5A5)
+                            : Colors.white,
+                      ),
                     ),
                   ),
                   if (_isAnyBusy && _progress > 0) ...[
@@ -8996,6 +9112,26 @@ class _HomeScreenState extends State<HomeScreen>
                     ),
                   ],
                 ),
+                if (_captions.isNotEmpty) ...[
+                  const SizedBox(height: 5),
+                  Tooltip(
+                    message:
+                        'Fix existing C1 captions with Gemini without re-running Whisper (Ctrl+Z to Undo)',
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFF06B6D4),
+                        side: BorderSide(
+                          color: const Color(0xFF06B6D4).withAlpha(140),
+                        ),
+                      ),
+                      onPressed: _isAnyBusy ? null : _handleFixC1WithGemini,
+                      icon: const Icon(Icons.auto_awesome_rounded, size: 13.5),
+                      label: Text(
+                        'Fix C1 with Gemini (${_captions.length})',
+                      ),
+                    ),
+                  ),
+                ],
               const SizedBox(height: 6),
               StudioCompactToggle(
                 label: 'Gemini AI Proofread (All Languages)',
@@ -9043,9 +9179,61 @@ class _HomeScreenState extends State<HomeScreen>
                                 _setStatus('Testing Gemini API Key...');
                                 final res =
                                     await AiToolsService.testGeminiApiKey();
-                                if (mounted) {
-                                  _setStatus(res.message);
-                                }
+                                if (!mounted) return;
+                                _setStatus(res.message.replaceAll('\n', ' • '));
+                                showDialog<void>(
+                                  context: context,
+                                  builder: (ctx) => AlertDialog(
+                                    backgroundColor: const Color(0xFF151E32),
+                                    title: Row(
+                                      children: [
+                                        Icon(
+                                          res.ok
+                                              ? Icons.check_circle_rounded
+                                              : Icons.error_outline_rounded,
+                                          size: 18,
+                                          color: res.ok
+                                              ? Colors.greenAccent
+                                              : Colors.redAccent,
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Text(
+                                          res.ok
+                                              ? 'Gemini API Connected'
+                                              : 'Gemini API Diagnostic',
+                                          style: const TextStyle(fontSize: 13.5),
+                                        ),
+                                      ],
+                                    ),
+                                    content: SizedBox(
+                                      width: 420,
+                                      child: SelectableText(
+                                        res.message,
+                                        style: const TextStyle(
+                                          fontSize: 11.5,
+                                          fontFamily: 'Consolas',
+                                          color: Colors.white,
+                                        ),
+                                      ),
+                                    ),
+                                    actions: [
+                                      TextButton.icon(
+                                        onPressed: () {
+                                          Clipboard.setData(
+                                              ClipboardData(text: res.message));
+                                          Navigator.pop(ctx);
+                                        },
+                                        icon: const Icon(Icons.copy_rounded,
+                                            size: 14),
+                                        label: const Text('Copy'),
+                                      ),
+                                      ElevatedButton(
+                                        onPressed: () => Navigator.pop(ctx),
+                                        child: const Text('OK'),
+                                      ),
+                                    ],
+                                  ),
+                                );
                               },
                         style: OutlinedButton.styleFrom(
                           foregroundColor: const Color(0xFF06B6D4),
@@ -9291,7 +9479,7 @@ class _HomeScreenState extends State<HomeScreen>
                               ),
                               const SizedBox(height: 3),
                               TextFormField(
-                                key: ValueKey('list_cap_${cap.id}'),
+                                key: ValueKey('list_cap_${cap.id}_$_captionListRev'),
                                 initialValue: cap.text,
                                 maxLines: null,
                                 textDirection: _captionStyle.isRtl
