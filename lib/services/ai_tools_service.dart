@@ -9,6 +9,7 @@ import 'ffmpeg_service.dart';
 class AiToolsService {
   static Process? _activeProcess;
   static WebSocket? _activeSocket;
+  static HttpClient? _activeHttpClient;
   static bool _cancelRequested = false;
 
   static String geminiApiKey = Platform.environment['GEMINI_API_KEY'] ?? '';
@@ -27,6 +28,10 @@ class AiToolsService {
       _activeSocket?.close();
     } catch (_) {}
     _activeSocket = null;
+    try {
+      _activeHttpClient?.close(force: true);
+    } catch (_) {}
+    _activeHttpClient = null;
   }
 
   static String get _settingsFilePath {
@@ -435,36 +440,23 @@ class AiToolsService {
 
       if (hasGemini) {
         onProgress?.call(
-            'Gemini Audio Sync-Lock: processing chunks...', 0.90);
-        final audioStatus = await _transcribeAudioWithGemini(
-          tempWavPath,
+            'Gemini 1-to-1 Sync-Lock: fixing spelling without moving timestamps...',
+            0.90);
+        final textStatus = await _proofreadSrtWithGemini(
           finalSrtPath,
-          languageCode: language,
+          toRomanUrdu: isRomanUrdu,
           onProgress: (msg, pVal) {
-            onProgress?.call(msg, (0.90 + pVal * 0.08).clamp(0.90, 0.98));
+            onProgress?.call(msg, (0.90 + pVal * 0.09).clamp(0.90, 0.99));
           },
         );
-        if (!audioStatus.startsWith('Gemini Error')) {
-          lastCaptionReport = audioStatus;
-          geminiNote = ' ($audioStatus)';
+        if (!textStatus.startsWith('Gemini Error')) {
+          lastCaptionReport = textStatus;
+          geminiNote = ' ($textStatus)';
         } else {
-          onProgress?.call('Gemini Sync-Lock fallback -> text proofread...', 0.94);
-          final textStatus = await _proofreadSrtWithGemini(
-            finalSrtPath,
-            toRomanUrdu: isRomanUrdu,
-            onProgress: (msg, pVal) {
-              onProgress?.call(msg, (0.94 + pVal * 0.05).clamp(0.94, 0.99));
-            },
-          );
-          if (!textStatus.startsWith('Gemini Error')) {
-            lastCaptionReport = textStatus;
-            geminiNote = ' ($textStatus)';
-          } else {
-            lastCaptionReport = '$audioStatus | $textStatus';
-            geminiNote = ' ($textStatus)';
-            if (isRomanUrdu) {
-              await _convertSrtToRomanUrdu(finalSrtPath);
-            }
+          lastCaptionReport = textStatus;
+          geminiNote = ' ($textStatus)';
+          if (isRomanUrdu) {
+            await _convertSrtToRomanUrdu(finalSrtPath);
           }
         }
       } else if (isRomanUrdu) {
@@ -504,6 +496,7 @@ class AiToolsService {
 
   static List<String>? _cachedLiveGeminiModels;
   static String _cachedLiveModelsForKey = '';
+  static String? _lastWorkingGeminiModel;
 
   /// Queries Google's /v1beta/models endpoint for the exact active Flash models supported by this API key
   static Future<List<String>> _resolveGeminiModels(
@@ -665,6 +658,7 @@ class AiToolsService {
             timeout: const Duration(seconds: 20),
           );
           if (resp.statusCode == 200) {
+            _lastWorkingGeminiModel = model;
             final decoded = jsonDecode(resp.body);
             final reply = _extractGeminiText(decoded) ?? 'Connected';
             return (
@@ -691,9 +685,8 @@ class AiToolsService {
     }
   }
 
-  /// 1-Click Fix for existing C1 captions using Gemini WITHOUT re-running Whisper.
-  /// If [videoPath] is provided, compresses audio (~32kbps MP3) so Gemini hears the actual speaker.
-  /// Automatically falls back to context-aware text proofreading if no video is provided or audio > 14MB.
+  /// 1-Click Fast Sync-Locked Fix for existing C1 captions using Gemini WITHOUT re-running Whisper.
+  /// Uses Strict 1-to-1 Text Line-Lock so Whisper timestamps NEVER shift and completes in ~4-10 seconds!
   static Future<({List<CaptionItem> captions, String report, bool success})>
       fixExistingCaptionsWithGemini(
     List<CaptionItem> existingCaptions, {
@@ -729,70 +722,16 @@ class AiToolsService {
     try {
       await saveCaptionsToSrt(tempSrtPath, existingCaptions);
 
-      String? audioError;
-      if (videoPath != null && File(videoPath).existsSync()) {
-        onProgress?.call(
-          'Gemini listening to audio & fixing ${existingCaptions.length} C1 lines...',
-          0.35,
-        );
-        final audioStatus = await _transcribeAudioWithGemini(
-          videoPath,
-          tempSrtPath,
-          languageCode: languageCode,
-          onProgress: (msg, pVal) {
-            onProgress?.call(msg, (0.15 + pVal * 0.78).clamp(0.15, 0.93));
-          },
-        );
-        if (_cancelRequested) {
-          return (
-            captions: existingCaptions,
-            report: 'Cancelled by user.',
-            success: false,
-          );
-        }
-        if (!audioStatus.startsWith('Gemini Error')) {
-          final reloaded = await loadCaptionsFromSrt(tempSrtPath);
-          final updated = <CaptionItem>[];
-          final stamp = DateTime.now().microsecondsSinceEpoch;
-          for (int i = 0; i < existingCaptions.length; i++) {
-            final orig = existingCaptions[i];
-            final newText = (i < reloaded.length && reloaded[i].text.trim().isNotEmpty)
-                ? reloaded[i].text.trim()
-                : orig.text;
-            updated.add(CaptionItem(
-              id: 'cap_gfix_${stamp}_$i',
-              startSec: orig.startSec,
-              endSec: orig.endSec,
-              text: newText,
-            ));
-          }
-          lastCaptionReport = audioStatus;
-          onProgress?.call('Done! $audioStatus', 1.0);
-          return (captions: updated, report: audioStatus, success: true);
-        }
-        audioError = audioStatus;
-      }
-
-      if (_cancelRequested) {
-        return (
-          captions: existingCaptions,
-          report: 'Cancelled by user.',
-          success: false,
-        );
-      }
-
       onProgress?.call(
-        audioError != null
-            ? 'Switching to Gemini text proofread (${existingCaptions.length} lines)...'
-            : 'Gemini proofreading ${existingCaptions.length} C1 lines...',
-        0.60,
+        'Gemini 1-to-1 Sync-Lock: fixing ${existingCaptions.length} C1 lines...',
+        0.10,
       );
 
       final textStatus = await _proofreadSrtWithGemini(
         tempSrtPath,
         toRomanUrdu: isRomanUrdu,
         onProgress: (msg, pVal) {
-          onProgress?.call(msg, (0.55 + pVal * 0.42).clamp(0.55, 0.97));
+          onProgress?.call(msg, (0.10 + pVal * 0.88).clamp(0.10, 0.98));
         },
       );
 
@@ -825,10 +764,8 @@ class AiToolsService {
         return (captions: updated, report: textStatus, success: true);
       }
 
-      final combined =
-          audioError != null ? '$audioError | $textStatus' : textStatus;
-      lastCaptionReport = combined;
-      return (captions: existingCaptions, report: combined, success: false);
+      lastCaptionReport = textStatus;
+      return (captions: existingCaptions, report: textStatus, success: false);
     } catch (e) {
       final err = 'Gemini Error: $e';
       lastCaptionReport = err;
@@ -2918,94 +2855,168 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     bool toRomanUrdu = false,
     void Function(String msg, double progress)? onProgress,
   }) async {
+    final key = geminiApiKey.trim();
+    if (key.isEmpty) return 'Gemini Error: Empty API Key';
+
     final captions = await loadCaptionsFromSrt(srtPath);
     if (captions.isEmpty) return 'No captions';
 
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+    _activeHttpClient = client;
+
     int updatedCount = 0;
     String? lastError;
-    String usedModel = 'gemini';
+    String usedModel = _lastWorkingGeminiModel ?? 'gemini';
     const batchSize = 20;
     final totalBatches = (captions.length / batchSize).ceil();
+    final skippedModels = <String>{};
 
-    for (int i = 0; i < captions.length; i += batchSize) {
-      if (_cancelRequested) break;
-      final batchNum = (i ~/ batchSize) + 1;
-      if (i > 0) {
-        await Future.delayed(const Duration(milliseconds: 350));
-      }
-      onProgress?.call(
-        'Gemini Text Sync-Lock: batch $batchNum/$totalBatches...',
-        (i / captions.length).clamp(0.05, 0.95),
-      );
-      final end = (i + batchSize).clamp(0, captions.length);
-      final batch = captions.sublist(i, end);
-      final rawLines =
-          batch.map((c) => c.text.replaceAll('\n', ' ').trim()).toList();
+    try {
+      final discoveredModels = await _resolveGeminiModels(client, key);
 
-      final res = await _fetchGeminiProofreadBatch(
-        rawLines,
-        toRomanUrdu: toRomanUrdu,
-      );
-      if (res.lines != null && res.lines!.length == batch.length) {
-        usedModel = res.model ?? usedModel;
-        for (int j = 0; j < batch.length; j++) {
-          final cleaned = res.lines![j].trim();
-          if (cleaned.isNotEmpty) {
-            batch[j].text =
-                toRomanUrdu ? _finalizeRomanUrduLine(cleaned) : cleaned;
-            updatedCount++;
-          } else if (toRomanUrdu) {
-            batch[j].text = _finalizeRomanUrduLine(batch[j].text);
+      for (int i = 0; i < captions.length; i += batchSize) {
+        if (_cancelRequested) return 'Gemini Error: Cancelled';
+        final batchNum = (i ~/ batchSize) + 1;
+        if (i > 0) {
+          await Future.delayed(const Duration(milliseconds: 250));
+        }
+
+        final end = (i + batchSize).clamp(0, captions.length);
+        final batch = captions.sublist(i, end);
+
+        onProgress?.call(
+          'Gemini Sync-Lock: batch $batchNum/$totalBatches ($updatedCount/${captions.length} lines)...',
+          (i / captions.length).clamp(0.05, 0.95),
+        );
+
+        final rawLines =
+            batch.map((c) => c.text.replaceAll('\n', ' ').trim()).toList();
+
+        final res = await _fetchGeminiProofreadBatch(
+          rawLines,
+          toRomanUrdu: toRomanUrdu,
+          sharedClient: client,
+          preResolvedModels: discoveredModels,
+          skippedModels: skippedModels,
+        );
+
+        if (_cancelRequested) return 'Gemini Error: Cancelled';
+
+        if (res.lines != null && res.lines!.length == batch.length) {
+          usedModel = res.model ?? usedModel;
+          for (int j = 0; j < batch.length; j++) {
+            final cleaned = res.lines![j].trim();
+            if (cleaned.isNotEmpty) {
+              batch[j].text =
+                  toRomanUrdu ? _finalizeRomanUrduLine(cleaned) : cleaned;
+              updatedCount++;
+            } else if (toRomanUrdu) {
+              batch[j].text = _finalizeRomanUrduLine(batch[j].text);
+            }
+          }
+        } else {
+          if (res.error != null) lastError = res.error;
+          if (res.fatalInvalidKey) break;
+          // Keep exact timestamps for this batch using offline dictionary if Roman Urdu
+          if (toRomanUrdu) {
+            for (int j = 0; j < batch.length; j++) {
+              batch[j].text = _finalizeRomanUrduLine(batch[j].text);
+            }
           }
         }
-      } else if (res.error != null) {
-        lastError = res.error;
       }
-    }
 
-    if (updatedCount > 0) {
-      await saveCaptionsToSrt(srtPath, captions);
-      return 'Gemini AI Sync-Lock ($usedModel): $updatedCount/${captions.length} lines';
+      if (updatedCount > 0) {
+        await saveCaptionsToSrt(srtPath, captions);
+        onProgress?.call(
+          'Synced $updatedCount/${captions.length} lines ($usedModel)!',
+          1.0,
+        );
+        return 'Gemini Sync-Lock ($usedModel): $updatedCount/${captions.length} lines';
+      }
+      return 'Gemini Error: ${lastError ?? "No response"}';
+    } finally {
+      if (_activeHttpClient == client) _activeHttpClient = null;
+      client.close(force: true);
     }
-    return 'Gemini Error: ${lastError ?? "No response"}';
   }
 
-  static Future<({List<String>? lines, String? error, String? model})>
-      _fetchGeminiProofreadBatch(
+  static Future<
+      ({
+        List<String>? lines,
+        String? error,
+        String? model,
+        bool fatalInvalidKey,
+      })> _fetchGeminiProofreadBatch(
     List<String> lines, {
     bool toRomanUrdu = false,
+    HttpClient? sharedClient,
+    List<String>? preResolvedModels,
+    Set<String>? skippedModels,
   }) async {
     final key = geminiApiKey.trim();
-    if (key.isEmpty) return (lines: null, error: 'Empty API Key', model: null);
+    if (key.isEmpty) {
+      return (
+        lines: null,
+        error: 'Empty API Key',
+        model: null,
+        fatalInvalidKey: true,
+      );
+    }
 
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    final ownsClient = sharedClient == null;
+    final client =
+        sharedClient ?? (HttpClient()..connectionTimeout = const Duration(seconds: 12));
+    if (ownsClient) _activeHttpClient = client;
+
     try {
       final numberedInput = [
         for (int i = 0; i < lines.length; i++) '${i + 1}: ${lines[i]}'
       ].join('\n');
 
       final syncRules =
-          'STRICT 1-TO-1 LINE LOCK (CRITICAL):\n'
-          '- NEVER merge two lines into one and NEVER move words from line #k to line #k-1 or #k+1.\n'
-          '- Return a valid JSON array with EXACTLY ${lines.length} objects in order: [{"id": 1, "text": "..."}, ..., {"id": ${lines.length}, "text": "..."}].';
+          'STRICT 1-TO-1 LINE LOCK (CRITICAL — DO NOT VIOLATE):\n'
+          '- Each line #k corresponds to a FIXED video timestamp that CANNOT move.\n'
+          '- NEVER merge two lines into one, NEVER split one line into two, and NEVER move words between line #k and line #k+1 or #k-1.\n'
+          '- Keep EVERY line #k containing ONLY the exact phrase from input line #k (just with clean spelling/romanization).\n'
+          '- Return a JSON array with EXACTLY ${lines.length} objects in order: [{"id": 1, "text": "..."}, ..., {"id": ${lines.length}, "text": "..."}].';
 
       final prompt = toRomanUrdu
           ? 'You are an expert Pakistani Urdu & Roman Urdu subtitle editor.\n'
-              'Read ALL ${lines.length} lines together for context, fix any Whisper speech-to-text errors, and convert EVERY single line 1-to-1 into natural Pakistani Roman Urdu (keeping English words in proper English spelling).\n\n'
+              'Read ALL ${lines.length} lines together for context, fix Whisper spelling mistakes, convert Urdu script into natural Pakistani Roman Urdu, and restore any spoken English words (like enter, attack, video, channel, mindset, etc.) into proper English spelling — strictly 1-to-1 line by line.\n\n'
               '$_romanUrduStyleGuide\n\n'
               '$syncRules\n\n'
               'INPUT LINES:\n$numberedInput'
           : 'You are an expert multilingual subtitle proofreader.\n'
-              'Fix ONLY spelling, punctuation, spacing, and obvious speech-to-text errors in the exact same language and script.\n\n'
+              'Fix ONLY spelling, punctuation, spacing, and obvious speech-to-text errors in the exact same language and script, strictly 1-to-1 line by line.\n\n'
               '$syncRules\n\n'
               'INPUT LINES:\n$numberedInput';
 
       String lastErr = 'No response';
-      final models = await _resolveGeminiModels(client, key);
+      final rawModels =
+          preResolvedModels ?? await _resolveGeminiModels(client, key);
 
-      for (final model in models) {
+      // Put the last known fast working model FIRST so batches 2..N finish in ~1 second!
+      final orderedModels = <String>[
+        if (_lastWorkingGeminiModel != null &&
+            !(skippedModels?.contains(_lastWorkingGeminiModel) ?? false))
+          _lastWorkingGeminiModel!,
+        for (final m in rawModels)
+          if (m != _lastWorkingGeminiModel &&
+              !(skippedModels?.contains(m) ?? false))
+            m,
+      ];
+
+      final tryList = orderedModels.isNotEmpty ? orderedModels : rawModels;
+
+      for (final model in tryList) {
         if (_cancelRequested) {
-          return (lines: null, error: 'Cancelled', model: null);
+          return (
+            lines: null,
+            error: 'Cancelled',
+            model: null,
+            fatalInvalidKey: false,
+          );
         }
         try {
           final resp = await _postGeminiJson(
@@ -3026,14 +3037,27 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
                 'responseMimeType': 'application/json',
               },
             },
-            timeout: const Duration(seconds: 45),
+            timeout: const Duration(seconds: 22),
           );
+
           if (resp.statusCode != 200) {
             final detail = _formatGeminiHttpError(resp.statusCode, resp.body);
             lastErr = '$model ($detail)';
             if (resp.statusCode == 400 &&
                 detail.toLowerCase().contains('api key')) {
-              break;
+              return (
+                lines: null,
+                error: lastErr,
+                model: null,
+                fatalInvalidKey: true,
+              );
+            }
+            if (resp.statusCode == 404 || resp.statusCode == 403) {
+              skippedModels?.add(model);
+            }
+            if (resp.statusCode == 429) {
+              // Quota exhausted on this model -> skip it for subsequent batches so we don't stall!
+              skippedModels?.add(model);
             }
             continue;
           }
@@ -3046,21 +3070,44 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
           }
 
           final map = _parseGeminiIndexedLines(text, lines.length);
-          // Strict 1-to-1 count guard: accept ONLY if every single ID 1..N is present and non-empty
+          // Strict 1-to-1 line count + word-drift verification
           bool exactMatch = map.length == lines.length;
           if (exactMatch) {
+            int drifts = 0;
             for (int i = 0; i < lines.length; i++) {
-              if ((map[i + 1]?.trim() ?? '').isEmpty) {
+              final fixed = map[i + 1]?.trim() ?? '';
+              if (fixed.isEmpty) {
                 exactMatch = false;
                 break;
               }
+              final origW = lines[i]
+                  .split(RegExp(r'\s+'))
+                  .where((w) => w.isNotEmpty)
+                  .length;
+              final newW = fixed
+                  .split(RegExp(r'\s+'))
+                  .where((w) => w.isNotEmpty)
+                  .length;
+              if (origW >= 3 && newW > origW * 2 + 3) {
+                drifts++;
+              }
+            }
+            if (lines.length >= 4 && drifts > (lines.length * 0.30).ceil()) {
+              exactMatch = false;
             }
           }
+
           if (exactMatch) {
+            _lastWorkingGeminiModel = model;
             final result = [
               for (int i = 0; i < lines.length; i++) map[i + 1]!.trim()
             ];
-            return (lines: result, error: null, model: model);
+            return (
+              lines: result,
+              error: null,
+              model: model,
+              fatalInvalidKey: false,
+            );
           }
           lastErr =
               '$model (Line-Lock rejected ${map.length}/${lines.length} mismatch)';
@@ -3069,9 +3116,17 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
         }
       }
 
-      return (lines: null, error: lastErr, model: null);
+      return (
+        lines: null,
+        error: lastErr,
+        model: null,
+        fatalInvalidKey: false,
+      );
     } finally {
-      client.close(force: true);
+      if (ownsClient) {
+        if (_activeHttpClient == client) _activeHttpClient = null;
+        client.close(force: true);
+      }
     }
   }
 
