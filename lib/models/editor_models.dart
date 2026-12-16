@@ -469,6 +469,65 @@ class CaptionTrackStyle {
       );
 }
 
+/// Timeline Marker with custom Color, Title & Detailed Note (Premiere Pro style)
+class TimelineMarker {
+  static const Map<String, String> colorPresets = {
+    '#22C55E': 'Green',
+    '#FACC15': 'Yellow',
+    '#06B6D4': 'Cyan',
+    '#EF4444': 'Red',
+    '#A855F7': 'Purple',
+    '#F97316': 'Orange',
+    '#EC4899': 'Pink',
+    '#FFFFFF': 'White',
+  };
+
+  final String id;
+  double timeSec;
+  String label;
+  String note;
+  String colorHex;
+
+  TimelineMarker({
+    required this.id,
+    required this.timeSec,
+    this.label = 'Marker',
+    this.note = '',
+    this.colorHex = '#22C55E',
+  });
+
+  String get formattedTime {
+    final safe = timeSec.clamp(0.0, 359999.0);
+    final mins = (safe ~/ 60).toString().padLeft(2, '0');
+    final secs = (safe % 60).toStringAsFixed(1).padLeft(4, '0');
+    return '$mins:$secs';
+  }
+
+  TimelineMarker copy() => TimelineMarker(
+        id: id,
+        timeSec: timeSec,
+        label: label,
+        note: note,
+        colorHex: colorHex,
+      );
+
+  JsonMap toJson() => {
+        'id': id,
+        'timeSec': timeSec,
+        'label': label,
+        'note': note,
+        'colorHex': colorHex,
+      };
+
+  factory TimelineMarker.fromJson(JsonMap j) => TimelineMarker(
+        id: j['id'] ?? DateTime.now().microsecondsSinceEpoch.toString(),
+        timeSec: (j['timeSec'] ?? 0.0).toDouble(),
+        label: j['label'] ?? 'Marker',
+        note: j['note'] ?? '',
+        colorHex: j['colorHex'] ?? '#22C55E',
+      );
+}
+
 /// Snapshot for Undo / Redo History
 class ProjectSnapshot {
   final List<VideoClipItem> clips;
@@ -476,6 +535,7 @@ class ProjectSnapshot {
   final Map<String, LayerStyle> layerStyles;
   final List<CaptionItem> captions;
   final CaptionTrackStyle captionStyle;
+  final List<TimelineMarker> markers;
   final double brightness;
   final double contrast;
   final double saturation;
@@ -486,11 +546,13 @@ class ProjectSnapshot {
     required this.layerStyles,
     List<CaptionItem>? captions,
     CaptionTrackStyle? captionStyle,
+    List<TimelineMarker>? markers,
     required this.brightness,
     required this.contrast,
     required this.saturation,
   })  : captions = captions ?? const [],
-        captionStyle = captionStyle ?? CaptionTrackStyle();
+        captionStyle = captionStyle ?? CaptionTrackStyle(),
+        markers = markers ?? const [];
 }
 
 /// Save & Load .ffproj Project Files
@@ -515,9 +577,14 @@ class ProjectFileService {
         'lineSpacing': l.lineSpacing,
         'bgOpacity': l.bgOpacity,
         'isBold': l.isBold,
+        if (l.nestedChildren.isNotEmpty)
+          'nestedChildren': l.nestedChildren.map(layerToJson).toList(),
       };
 
   static TimelineLayer layerFromJson(JsonMap j) {
+    final nestedRaw = j['nestedChildren'] as List<dynamic>? ?? const [];
+    final nestedList =
+        nestedRaw.map((e) => layerFromJson(JsonMap.from(e))).toList();
     final l = TimelineLayer(
       id: j['id'] ?? DateTime.now().microsecondsSinceEpoch.toString(),
       type: j['type'] ?? 'text',
@@ -535,6 +602,7 @@ class ProjectFileService {
       lineSpacing: (j['lineSpacing'] ?? 1.2).toDouble(),
       bgOpacity: (j['bgOpacity'] ?? 0.55).toDouble(),
       isBold: j['isBold'] ?? true,
+      nestedChildren: nestedList,
     );
     l.xPos = (j['xPos'] ?? 0.5).toDouble();
     l.yPos = (j['yPos'] ?? 0.5).toDouble();
@@ -549,18 +617,20 @@ class ProjectFileService {
     required Map<String, LayerStyle> layerStyles,
     List<CaptionItem> captions = const [],
     CaptionTrackStyle? captionStyle,
+    List<TimelineMarker> markers = const [],
     required double brightness,
     required double contrast,
     required double saturation,
   }) async {
     final data = {
-      'version': 2,
+      'version': 3,
       'savedAt': DateTime.now().toIso8601String(),
       'clips': clips.map((c) => c.toJson()).toList(),
       'layers': layers.map(layerToJson).toList(),
       'layerStyles': layerStyles.map((k, v) => MapEntry(k, v.toJson())),
       'captions': captions.map((c) => c.toJson()).toList(),
       'captionStyle': (captionStyle ?? CaptionTrackStyle()).toJson(),
+      'markers': markers.map((m) => m.toJson()).toList(),
       'color': {
         'brightness': brightness,
         'contrast': contrast,
@@ -599,6 +669,10 @@ class ProjectFileService {
         ? CaptionTrackStyle.fromJson(rawCaptionStyle)
         : CaptionTrackStyle();
 
+    final markersList = (decoded['markers'] as List<dynamic>? ?? [])
+        .map((e) => TimelineMarker.fromJson(JsonMap.from(e)))
+        .toList();
+
     final colorMap = decoded['color'] as JsonMap? ?? {};
 
     return {
@@ -607,6 +681,7 @@ class ProjectFileService {
       'layerStyles': stylesMap,
       'captions': captionsList,
       'captionStyle': captionStyle,
+      'markers': markersList,
       'brightness': (colorMap['brightness'] ?? 0.0).toDouble(),
       'contrast': (colorMap['contrast'] ?? 1.0).toDouble(),
       'saturation': (colorMap['saturation'] ?? 1.0).toDouble(),
