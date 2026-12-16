@@ -9,7 +9,7 @@ import '../widgets/color_picker_dialog.dart';
 
 class TimelineLayer {
   final String id;
-  String type; // 'text', 'image', 'shape', 'audio'
+  String type; // 'text', 'image', 'shape', 'audio', 'nest', 'video'
   String name;
   String content; // text string, file path, or shape key ('rectangle', 'circle', 'rounded_box', 'line')
   double startSec;
@@ -29,6 +29,9 @@ class TimelineLayer {
   double lineSpacing;
   double bgOpacity;
   bool isBold;
+
+  // Child layers when type == 'nest' (Premiere Pro-style Nested Sequence Layer)
+  final List<TimelineLayer> nestedChildren;
 
   TimelineLayer({
     required this.id,
@@ -50,8 +53,53 @@ class TimelineLayer {
     this.lineSpacing = 1.2,
     this.bgOpacity = 0.55,
     this.isBold = true,
+    List<TimelineLayer>? nestedChildren,
   })  : xPos = xPos ?? presetToXY(position).$1,
-        yPos = yPos ?? presetToXY(position).$2;
+        yPos = yPos ?? presetToXY(position).$2,
+        nestedChildren = nestedChildren ?? [];
+
+  /// Recursively flattens visible layers (expanding visible 'nest' containers) for Preview & FFmpeg Export
+  static List<TimelineLayer> flattenVisible(List<TimelineLayer> input) {
+    final result = <TimelineLayer>[];
+    for (final l in input) {
+      if (!l.isVisible) continue;
+      if (l.type == 'empty_video' || l.type == 'empty_audio') continue;
+      if (l.type == 'nest') {
+        result.addAll(flattenVisible(l.nestedChildren));
+      } else {
+        result.add(l);
+      }
+    }
+    return result;
+  }
+
+  /// Shifts this layer AND all nested children (+ their keyframes) by deltaSec
+  void shiftTiming(double deltaSec) {
+    if (deltaSec.abs() < 0.0001) return;
+    startSec = (startSec + deltaSec).clamp(0.0, 99999.0).toDouble();
+    endSec = (endSec + deltaSec).clamp(startSec + 0.2, 99999.0).toDouble();
+    final fx = EffectsStore.of(id);
+    if (fx.keyframes.isNotEmpty) {
+      for (int i = 0; i < fx.keyframes.length; i++) {
+        final k = fx.keyframes[i];
+        fx.keyframes[i] = KeyframePoint(
+          timeSec: (k.timeSec + deltaSec).clamp(0.0, 99999.0).toDouble(),
+          scale: k.scale,
+          rotation: k.rotation,
+          xPos: k.xPos,
+          yPos: k.yPos,
+          opacity: k.opacity,
+          blur: k.blur,
+          maskSize: k.maskSize,
+          maskX: k.maskX,
+          maskY: k.maskY,
+        );
+      }
+    }
+    for (final child in nestedChildren) {
+      child.shiftTiming(deltaSec);
+    }
+  }
 
   String get formattedText {
     String out = content;
@@ -1159,7 +1207,7 @@ class FFmpegService {
         : '_timeline$ratioSuffix';
     final out = _outPath(baseVideo, resSuffix, '.mp4');
 
-    final visibleLayers = layers.where((l) => l.isVisible).toList();
+    final visibleLayers = TimelineLayer.flattenVisible(layers);
     final imageLayers = visibleLayers.where((l) => l.type == 'image').toList();
     final shapeLayers = visibleLayers.where((l) => l.type == 'shape').toList();
     final textLayers = visibleLayers.where((l) => l.type == 'text').toList();
