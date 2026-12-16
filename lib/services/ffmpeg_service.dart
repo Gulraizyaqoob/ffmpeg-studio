@@ -231,8 +231,13 @@ class FFmpegService {
     ];
   }
 
-  /// Builds a piecewise-linear FFmpeg expression over frame time `T` for keyframe animation
-  static String _buildKeyframeExpr(List<({double t, double v})> pts) {
+  /// Builds a piecewise FFmpeg expression over frame time (`T` for geq, `t` for drawtext/overlay)
+  /// Supports smooth easing curves: 'linear', 'ease_in', 'ease_out', 'ease_in_out'
+  static String _buildKeyframeExpr(
+    List<({double t, double v})> pts, {
+    String timeVar = 'T',
+    String easing = 'linear',
+  }) {
     if (pts.isEmpty) return '0.500';
     if (pts.length == 1) return pts.first.v.toStringAsFixed(3);
     String expr = pts.last.v.toStringAsFixed(3);
@@ -245,14 +250,33 @@ class FFmpegService {
       final v0 = a.v.toStringAsFixed(3);
       final dv = (b.v - a.v).toStringAsFixed(3);
       final dtStr = dt.toStringAsFixed(3);
+      final u = '(($timeVar-$t0)/$dtStr)';
+
+      String easedU;
+      switch (easing) {
+        case 'ease_in':
+          easedU = 'pow($u,3)';
+          break;
+        case 'ease_out':
+          easedU = '(1-pow(1-$u,3))';
+          break;
+        case 'ease_in_out':
+          easedU = '(3*pow($u,2)-2*pow($u,3))';
+          break;
+        case 'linear':
+        default:
+          easedU = u;
+          break;
+      }
+
       final seg = (b.v - a.v).abs() < 0.001
           ? v0
-          : '($v0+($dv)*(T-$t0)/$dtStr)';
-      expr = 'if(lte(T,$t1),$seg,$expr)';
+          : '($v0+($dv)*$easedU)';
+      expr = 'if(lte($timeVar,$t1),$seg,$expr)';
     }
     final firstT = pts.first.t.toStringAsFixed(3);
     final firstV = pts.first.v.toStringAsFixed(3);
-    return 'if(lte(T,$firstT),$firstV,$expr)';
+    return 'if(lte($timeVar,$firstT),$firstV,$expr)';
   }
 
   static bool _hasAnimatedMaskKeyframes(AdvancedEffectsData? fx) {
@@ -1262,15 +1286,15 @@ class FFmpegService {
               sExpr = _buildKeyframeExpr([
                 for (final k in clipEffects.keyframes)
                   (t: k.timeSec, v: k.maskSize.clamp(0.05, 1.0)),
-              ]);
+              ], easing: clipEffects.easing);
               xExpr = _buildKeyframeExpr([
                 for (final k in clipEffects.keyframes)
                   (t: k.timeSec, v: k.maskX.clamp(0.0, 1.0)),
-              ]);
+              ], easing: clipEffects.easing);
               yExpr = _buildKeyframeExpr([
                 for (final k in clipEffects.keyframes)
                   (t: k.timeSec, v: k.maskY.clamp(0.0, 1.0)),
-              ]);
+              ], easing: clipEffects.easing);
             } else {
               final s = (clipEffects.keyframes.isNotEmpty
                       ? clipEffects.keyframes.last.maskSize
@@ -1327,13 +1351,15 @@ class FFmpegService {
             vLabel = 'v_cmask';
           }
 
-          // 1. Image / Logo Overlays (Supports Chroma Key on Image Layers too!)
+          // 1. Image / Logo Overlays (Supports Keyframes, Off-Screen Slide-In, Scale & Chroma Key!)
           for (int i = 0; i < imageLayers.length; i++) {
             final img = imageLayers[i];
+            final st = layerStyles?[img.id] ?? LayerStyle();
             final imgFx = EffectsStore.of(img.id);
             final scaledTag = 'img_s$i';
             final nextV = 'v_img$i';
-            final imgChain = <String>['scale=${img.size}:-1:flags=bilinear'];
+            final scaledW = (img.size * st.scale).round().clamp(16, 3840);
+            final imgChain = <String>['scale=$scaledW:-1:flags=bilinear'];
             if (imgFx.chromaKeyEnabled) {
               final ckHex =
                   imgFx.chromaKeyColor == 'blue' ? '0x0000FF' : '0x00FF00';
@@ -1349,10 +1375,20 @@ class FFmpegService {
               }
             }
             filters.add('[$inputIdx:v]${imgChain.join(',')}[$scaledTag]');
+            final xPosExpr = imgFx.keyframes.isNotEmpty
+                ? 'W*(${_buildKeyframeExpr([
+                    for (final k in imgFx.keyframes) (t: k.timeSec, v: k.xPos)
+                  ], timeVar: 't', easing: imgFx.easing)})-w/2'
+                : 'W*${img.xPos.toStringAsFixed(3)}-w/2';
+            final yPosExpr = imgFx.keyframes.isNotEmpty
+                ? 'H*(${_buildKeyframeExpr([
+                    for (final k in imgFx.keyframes) (t: k.timeSec, v: k.yPos)
+                  ], timeVar: 't', easing: imgFx.easing)})-h/2'
+                : 'H*${img.yPos.toStringAsFixed(3)}-h/2';
             filters.add(
               "[$vLabel][$scaledTag]overlay="
-              "x='(W-w)*${img.xPos.toStringAsFixed(3)}':"
-              "y='(H-h)*${img.yPos.toStringAsFixed(3)}':"
+              "x='$xPosExpr':"
+              "y='$yPosExpr':"
               "enable='between(t,${img.startSec},${img.endSec})'[$nextV]",
             );
             vLabel = nextV;
@@ -1505,10 +1541,11 @@ class FFmpegService {
             vLabel = nextV;
           }
 
-          // 3. Styled Text Overlays (Hex Color + Optional Stroke + Box Opacity)
+          // 3. Styled Text Overlays (Premiere Pro Styling + Keyframe X/Y/Opacity + Off-Screen Slide-In!)
           for (int i = 0; i < textLayers.length; i++) {
             final txt = textLayers[i];
             final st = layerStyles?[txt.id] ?? LayerStyle();
+            final txtFx = EffectsStore.of(txt.id);
             final nextV = 'v_txt$i';
             final safeFont =
                 txt.fontPath.replaceAll('\\', '/').replaceAll(':', '\\:');
@@ -1516,25 +1553,46 @@ class FFmpegService {
                 .replaceAll('\\', '\\\\')
                 .replaceAll("'", "\\'")
                 .replaceAll(':', '\\:');
-            final txtHex = _toFfmpegColor(txt.color);
+            final txtHex = st.hasFill
+                ? _toFfmpegColor(txt.color)
+                : '0x000000@0.00';
+            final effFontSize = (txt.size * st.scale).round().clamp(10, 420);
             final lineGap = ((txt.lineSpacing - 1.0) * 24).round().clamp(0, 60);
-            final boxPart = txt.bgOpacity > 0.03
-                ? "box=1:boxcolor=black@${txt.bgOpacity.toStringAsFixed(2)}:boxborderw=10:"
+            final bgHex = _toFfmpegColor(st.bgColor);
+            final padPx = ((st.bgPaddingH + st.bgPaddingV) / 2.0).round().clamp(0, 60);
+            final boxPart = (st.hasBackground && txt.bgOpacity > 0.02)
+                ? "box=1:boxcolor=$bgHex@${txt.bgOpacity.toStringAsFixed(2)}:boxborderw=$padPx:"
                 : "box=0:";
             final strokePart = st.hasStroke && st.strokeWidth >= 0.5
-                ? "borderw=${st.strokeWidth.round().clamp(1, 12)}:bordercolor=${_toFfmpegColor(st.strokeColor)}:"
+                ? "borderw=${st.strokeWidth.round().clamp(1, 20)}:bordercolor=${_toFfmpegColor(st.strokeColor)}:"
                 : "";
-            final xExpr = txt.align == 'left'
-                ? 'w*0.08'
-                : txt.align == 'right'
-                    ? 'w*0.92-text_w'
-                    : '(w-text_w)*${txt.xPos.toStringAsFixed(3)}';
+            final shadowPart = st.hasShadow
+                ? "shadowcolor=${_toFfmpegColor(st.shadowColor)}@${st.shadowOpacity.toStringAsFixed(2)}:shadowx=${st.shadowOffsetX.round()}:shadowy=${st.shadowOffsetY.round()}:"
+                : "";
+
+            // Center-anchored X/Y coordinates (supports negative / >100% off-screen animation + Easing!)
+            final xExpr = txtFx.keyframes.isNotEmpty
+                ? 'w*(${_buildKeyframeExpr([
+                    for (final k in txtFx.keyframes) (t: k.timeSec, v: k.xPos)
+                  ], timeVar: 't', easing: txtFx.easing)})-text_w/2'
+                : 'w*${txt.xPos.toStringAsFixed(3)}-text_w/2';
+            final yExpr = txtFx.keyframes.isNotEmpty
+                ? 'h*(${_buildKeyframeExpr([
+                    for (final k in txtFx.keyframes) (t: k.timeSec, v: k.yPos)
+                  ], timeVar: 't', easing: txtFx.easing)})-text_h/2'
+                : 'h*${txt.yPos.toStringAsFixed(3)}-text_h/2';
+            final alphaPart = txtFx.keyframes.isNotEmpty
+                ? "alpha='${_buildKeyframeExpr([
+                    for (final k in txtFx.keyframes)
+                      (t: k.timeSec, v: k.opacity.clamp(0.0, 1.0))
+                  ], timeVar: 't', easing: txtFx.easing)}'"
+                : "alpha='${st.opacity.clamp(0.0, 1.0).toStringAsFixed(2)}'";
 
             filters.add(
               "[$vLabel]drawtext=fontfile='$safeFont':text='$safeText':"
-              "fontcolor=$txtHex:fontsize=${txt.size}:line_spacing=$lineGap:"
-              "x='$xExpr':y='(h-text_h)*${txt.yPos.toStringAsFixed(3)}':"
-              "$strokePart$boxPart"
+              "fontcolor=$txtHex:fontsize=$effFontSize:line_spacing=$lineGap:"
+              "x='$xExpr':y='$yExpr':$alphaPart:"
+              "$strokePart$shadowPart$boxPart"
               "enable='between(t,${txt.startSec},${txt.endSec})'[$nextV]",
             );
             vLabel = nextV;
