@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import '../models/editor_models.dart';
 import '../services/ffmpeg_service.dart';
 import 'color_picker_dialog.dart';
+import 'properties_panel.dart';
 
 class TimelinePanel extends StatefulWidget {
   final List<VideoClipItem> clips;
@@ -2373,6 +2374,43 @@ class _TimelinePanelState extends State<TimelinePanel> {
     );
   }
 
+  /// Renders clickable yellow diamond markers (◆) directly on Timeline clips/layers for active Keyframes
+  List<Widget> _buildKeyframeDiamonds({
+    required String itemId,
+    required double blockStartSec,
+    required double blockWidthPx,
+    required double pps,
+  }) {
+    final kfs = EffectsStore.of(itemId).keyframes;
+    if (kfs.isEmpty) return const [];
+    final markers = <Widget>[];
+    for (final kf in kfs) {
+      final relPx = (kf.timeSec - blockStartSec) * pps;
+      if (relPx < -4 || relPx > blockWidthPx + 4) continue;
+      final clampedLeft = (relPx - 5.5).clamp(2.0, math.max(2.0, blockWidthPx - 13.0));
+      markers.add(
+        Positioned(
+          left: clampedLeft,
+          bottom: 1,
+          child: Tooltip(
+            message: 'Keyframe @ ${kf.timeSec.toStringAsFixed(1)}s (Click to jump)',
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => widget.onSeek(kf.timeSec),
+              child: const Icon(
+                Icons.diamond_rounded,
+                size: 11,
+                color: Color(0xFFFACC15),
+                shadows: [Shadow(color: Colors.black, blurRadius: 3)],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    return markers;
+  }
+
   Widget _buildVideoClipBlock(
     BuildContext context,
     VideoClipItem clip,
@@ -2457,8 +2495,11 @@ class _TimelinePanelState extends State<TimelinePanel> {
                 width: isSelected ? 1.4 : 0.8,
               ),
             ),
-            child: Row(
+            child: Stack(
+              fit: StackFit.expand,
               children: [
+                Row(
+                  children: [
                 if (widthPx >= 40 && !isLocked)
                   MouseRegion(
                     cursor: SystemMouseCursors.resizeLeftRight,
@@ -2531,6 +2572,14 @@ class _TimelinePanelState extends State<TimelinePanel> {
                       ),
                     ),
                   ),
+              ],
+            ),
+                ..._buildKeyframeDiamonds(
+                  itemId: clip.id,
+                  blockStartSec: clip.startSec,
+                  blockWidthPx: widthPx.clamp(22.0, timelineWidth),
+                  pps: pps,
+                ),
               ],
             ),
           ),
@@ -3082,6 +3131,12 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                 ),
                               ),
                           ],
+                        ),
+                        ..._buildKeyframeDiamonds(
+                          itemId: layer.id,
+                          blockStartSec: layer.startSec,
+                          blockWidthPx: widthPx.clamp(22.0, timelineWidth),
+                          pps: pps,
                         ),
                       ],
                     ),
