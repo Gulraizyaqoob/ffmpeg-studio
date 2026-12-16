@@ -150,6 +150,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
   static const double _maxTrackHeight = 68.0;
   static const double _trackHeaderWidth = 58.0;
   static const double _rulerHeight = 24.0;
+  static const double _markerLaneHeight = 16.0;
 
   final ScrollController _horizontalCtrl = ScrollController();
   final ScrollController _verticalCtrl = ScrollController();
@@ -167,7 +168,11 @@ class _TimelinePanelState extends State<TimelinePanel> {
 
   // Smooth 60fps Playhead Scrubbing state
   double? _scrubSec;
+  bool _isRulerScrubbing = false;
   bool _wasPlayingBeforeScrub = false;
+
+  double get _topRulerTotalHeight =>
+      _rulerHeight + (widget.markers.isNotEmpty ? _markerLaneHeight : 0.0);
 
   final Set<String> _lockedTracks = {};
 
@@ -554,7 +559,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final nextClips = <String>{};
     final nextLayers = <String>{};
 
-    const capTop = _rulerHeight;
+    final capTop = _topRulerTotalHeight;
     final capBottom = capTop + _captionTrackHeight;
     for (final cap in widget.captions) {
       final itemRect = Rect.fromLTRB(
@@ -1862,6 +1867,36 @@ class _TimelinePanelState extends State<TimelinePanel> {
                               width: _trackHeaderWidth,
                               child: Column(
                                 children: [
+                                  if (widget.markers.isNotEmpty)
+                                    Container(
+                                      height: _markerLaneHeight,
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 5),
+                                      alignment: Alignment.centerLeft,
+                                      decoration: BoxDecoration(
+                                        color: th.bgHeader,
+                                        border: Border(
+                                          right: BorderSide(color: th.border),
+                                          bottom: BorderSide(color: th.border),
+                                        ),
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          const Icon(Icons.bookmark_rounded,
+                                              size: 10,
+                                              color: Color(0xFF22C55E)),
+                                          const SizedBox(width: 3),
+                                          Text(
+                                            'M (${widget.markers.length})',
+                                            style: const TextStyle(
+                                              fontSize: 8.5,
+                                              fontWeight: FontWeight.bold,
+                                              color: Color(0xFF22C55E),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
                                   Container(
                                     height: _rulerHeight,
                                     alignment: Alignment.center,
@@ -1999,7 +2034,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                       behavior: HitTestBehavior.opaque,
                                       onPanStart: (d) {
                                         if (_isTrackpadPanZooming) return;
-                                        if (d.localPosition.dy < _rulerHeight) {
+                                        if (d.localPosition.dy < _topRulerTotalHeight) {
                                           return;
                                         }
                                         setState(() {
@@ -2046,7 +2081,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                         child: Stack(
                                           children: [
                                             Positioned.fill(
-                                              top: _rulerHeight,
+                                              top: _topRulerTotalHeight,
                                               child: IgnorePointer(
                                                 child: CustomPaint(
                                                   painter: _TimelineGridPainter(
@@ -2061,126 +2096,206 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                               crossAxisAlignment:
                                                   CrossAxisAlignment.start,
                                               children: [
-                                                GestureDetector(
-                                                  behavior:
-                                                      HitTestBehavior.opaque,
-                                                  onTapDown: (d) {
-                                                    _clearMultiSelection();
-                                                    widget.onSeek(
-                                                        d.localPosition.dx /
-                                                            pps);
-                                                  },
-                                                  onSecondaryTapUp: (d) async {
-                                                    if (widget.onAddMarker ==
-                                                            null ||
-                                                        widget.isProcessing) {
-                                                      return;
-                                                    }
-                                                    final clickSec =
-                                                        (d.localPosition.dx /
-                                                                pps)
-                                                            .clamp(
-                                                                0.0,
-                                                                widget
-                                                                    .totalSec)
-                                                            .toDouble();
-                                                    final choice =
-                                                        await showMenu<String>(
-                                                      context: context,
-                                                      color: const Color(
-                                                          0xFF151E32),
-                                                      position: RelativeRect
-                                                          .fromLTRB(
-                                                        d.globalPosition.dx,
-                                                        d.globalPosition.dy,
-                                                        d.globalPosition.dx + 1,
-                                                        d.globalPosition.dy + 1,
+                                                if (widget.markers.isNotEmpty)
+                                                  Listener(
+                                                    behavior:
+                                                        HitTestBehavior.opaque,
+                                                    onPointerDown: (e) {
+                                                      if ((e.buttons &
+                                                              kPrimaryMouseButton) ==
+                                                          0) {
+                                                        return;
+                                                      }
+                                                      _clearMultiSelection();
+                                                      final s =
+                                                          (e.localPosition.dx /
+                                                                  pps)
+                                                              .clamp(
+                                                                  0.0,
+                                                                  widget
+                                                                      .totalSec)
+                                                              .toDouble();
+                                                      widget.onSeek(s);
+                                                    },
+                                                    child: Container(
+                                                      height: _markerLaneHeight,
+                                                      width: timelineWidth,
+                                                      decoration: BoxDecoration(
+                                                        color: th.bgHeader,
+                                                        border: Border(
+                                                          bottom: BorderSide(
+                                                              color: th.border),
+                                                        ),
                                                       ),
-                                                      items: [
-                                                        PopupMenuItem(
-                                                          value: 'add_marker',
-                                                          child: Row(
-                                                            children: [
-                                                              const Icon(
-                                                                  Icons
-                                                                      .bookmark_add_rounded,
-                                                                  size: 15,
-                                                                  color: Color(
-                                                                      0xFF22C55E)),
-                                                              const SizedBox(
-                                                                  width: 8),
-                                                              Text(
-                                                                'Add Marker Here (${_formatShortTime(Duration(milliseconds: (clickSec * 1000).round()))})',
-                                                                style:
-                                                                    const TextStyle(
+                                                    ),
+                                                  ),
+                                                MouseRegion(
+                                                  cursor: SystemMouseCursors
+                                                      .resizeLeftRight,
+                                                  child: Listener(
+                                                    behavior:
+                                                        HitTestBehavior.opaque,
+                                                    onPointerDown: (e) {
+                                                      if ((e.buttons &
+                                                              kPrimaryMouseButton) ==
+                                                          0) {
+                                                        return;
+                                                      }
+                                                      _clearMultiSelection();
+                                                      _wasPlayingBeforeScrub =
+                                                          widget.isPlaying;
+                                                      if (widget.isPlaying) {
+                                                        widget.onPlayPause();
+                                                      }
+                                                      final s =
+                                                          (e.localPosition.dx /
+                                                                  pps)
+                                                              .clamp(
+                                                                  0.0,
+                                                                  widget
+                                                                      .totalSec)
+                                                              .toDouble();
+                                                      setState(() {
+                                                        _isRulerScrubbing =
+                                                            true;
+                                                        _scrubSec = s;
+                                                      });
+                                                      widget.onSeek(s);
+                                                    },
+                                                    onPointerMove: (e) {
+                                                      if (!_isRulerScrubbing ||
+                                                          (e.buttons &
+                                                                  kPrimaryMouseButton) ==
+                                                              0) {
+                                                        return;
+                                                      }
+                                                      final s =
+                                                          (e.localPosition.dx /
+                                                                  pps)
+                                                              .clamp(
+                                                                  0.0,
+                                                                  widget
+                                                                      .totalSec)
+                                                              .toDouble();
+                                                      setState(() {
+                                                        _scrubSec = s;
+                                                      });
+                                                      widget.onSeek(s);
+                                                    },
+                                                    onPointerUp: (_) {
+                                                      if (!_isRulerScrubbing) {
+                                                        return;
+                                                      }
+                                                      setState(() {
+                                                        _isRulerScrubbing =
+                                                            false;
+                                                        _scrubSec = null;
+                                                      });
+                                                      if (_wasPlayingBeforeScrub) {
+                                                        _wasPlayingBeforeScrub =
+                                                            false;
+                                                        widget.onPlayPause();
+                                                      }
+                                                    },
+                                                    onPointerCancel: (_) {
+                                                      if (!_isRulerScrubbing) {
+                                                        return;
+                                                      }
+                                                      setState(() {
+                                                        _isRulerScrubbing =
+                                                            false;
+                                                        _scrubSec = null;
+                                                      });
+                                                    },
+                                                    child: GestureDetector(
+                                                      behavior: HitTestBehavior
+                                                          .translucent,
+                                                      onSecondaryTapUp:
+                                                          (d) async {
+                                                        if (widget
+                                                                    .onAddMarker ==
+                                                                null ||
+                                                            widget
+                                                                .isProcessing) {
+                                                          return;
+                                                        }
+                                                        final clickSec =
+                                                            (d.localPosition
+                                                                        .dx /
+                                                                    pps)
+                                                                .clamp(
+                                                                    0.0,
+                                                                    widget
+                                                                        .totalSec)
+                                                                .toDouble();
+                                                        final choice =
+                                                            await showMenu<
+                                                                String>(
+                                                          context: context,
+                                                          color: th.bgPanel,
+                                                          position: RelativeRect
+                                                              .fromLTRB(
+                                                            d.globalPosition.dx,
+                                                            d.globalPosition.dy,
+                                                            d.globalPosition
+                                                                    .dx +
+                                                                1,
+                                                            d.globalPosition
+                                                                    .dy +
+                                                                1,
+                                                          ),
+                                                          items: [
+                                                            PopupMenuItem(
+                                                              value:
+                                                                  'add_marker',
+                                                              child: Row(
+                                                                children: [
+                                                                  const Icon(
+                                                                      Icons
+                                                                          .bookmark_add_rounded,
+                                                                      size: 15,
+                                                                      color: Color(
+                                                                          0xFF22C55E)),
+                                                                  const SizedBox(
+                                                                      width: 8),
+                                                                  Text(
+                                                                    'Add Marker Here (${_formatShortTime(Duration(milliseconds: (clickSec * 1000).round()))})',
+                                                                    style: const TextStyle(
                                                                         fontSize:
                                                                             12),
+                                                                  ),
+                                                                ],
                                                               ),
-                                                            ],
+                                                            ),
+                                                          ],
+                                                        );
+                                                        if (choice ==
+                                                            'add_marker') {
+                                                          widget.onAddMarker!(
+                                                              clickSec);
+                                                        }
+                                                      },
+                                                      child: Container(
+                                                        height: _rulerHeight,
+                                                        width: timelineWidth,
+                                                        decoration:
+                                                            BoxDecoration(
+                                                          color: th.bgInput,
+                                                          border: Border(
+                                                              bottom: BorderSide(
+                                                                  color: th
+                                                                      .border)),
+                                                        ),
+                                                        child: CustomPaint(
+                                                          painter:
+                                                              _TimeRulerPainter(
+                                                            pixelsPerSecond:
+                                                                pps,
+                                                            totalSeconds:
+                                                                widget.totalSec +
+                                                                    30,
                                                           ),
                                                         ),
-                                                      ],
-                                                    );
-                                                    if (choice ==
-                                                        'add_marker') {
-                                                      widget.onAddMarker!(
-                                                          clickSec);
-                                                    }
-                                                  },
-                                                  onHorizontalDragStart: (d) {
-                                                    _wasPlayingBeforeScrub =
-                                                        widget.isPlaying;
-                                                    if (widget.isPlaying) {
-                                                      widget.onPlayPause();
-                                                    }
-                                                    final s =
-                                                        (d.localPosition.dx /
-                                                                pps)
-                                                            .clamp(
-                                                                0.0,
-                                                                widget
-                                                                    .totalSec);
-                                                    setState(
-                                                        () => _scrubSec = s);
-                                                    widget.onSeek(s);
-                                                  },
-                                                  onHorizontalDragUpdate: (d) {
-                                                    final s =
-                                                        (d.localPosition.dx /
-                                                                pps)
-                                                            .clamp(
-                                                                0.0,
-                                                                widget
-                                                                    .totalSec);
-                                                    setState(
-                                                        () => _scrubSec = s);
-                                                    widget.onSeek(s);
-                                                  },
-                                                  onHorizontalDragEnd: (_) {
-                                                    setState(
-                                                        () => _scrubSec = null);
-                                                    if (_wasPlayingBeforeScrub) {
-                                                      _wasPlayingBeforeScrub =
-                                                          false;
-                                                      widget.onPlayPause();
-                                                    }
-                                                  },
-                                                  child: Container(
-                                                    height: _rulerHeight,
-                                                    width: timelineWidth,
-                                                    decoration: BoxDecoration(
-                                                      color: th.bgInput,
-                                                      border: Border(
-                                                          bottom: BorderSide(
-                                                              color: th.border)),
-                                                    ),
-                                                    child: CustomPaint(
-                                                      painter:
-                                                          _TimeRulerPainter(
-                                                        pixelsPerSecond: pps,
-                                                        totalSeconds:
-                                                            widget.totalSec +
-                                                                30,
                                                       ),
                                                     ),
                                                   ),
@@ -2273,13 +2388,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                 }),
                                               ],
                                             ),
-                                            // TIMELINE MARKER GUIDE LINES + INTERACTIVE COLORED PINS ON RULER
+                                            // TIMELINE MARKER GUIDE LINES + DEDICATED MARKER LANE PINS (NEVER OVERLAPS PLAYHEAD!)
                                             for (final mk in widget.markers) ...[
                                               Positioned(
                                                 left: (mk.timeSec * pps)
                                                     .clamp(0.0, timelineWidth)
                                                     .toDouble(),
-                                                top: _rulerHeight,
+                                                top: _markerLaneHeight,
                                                 bottom: 0,
                                                 child: IgnorePointer(
                                                   child: Container(
@@ -2288,27 +2403,27 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                             mk.colorHex,
                                                             fallback: const Color(
                                                                 0xFF22C55E))
-                                                        .withAlpha(105),
+                                                        .withAlpha(95),
                                                   ),
                                                 ),
                                               ),
                                               Positioned(
-                                                left: ((mk.timeSec * pps) - 6.0)
+                                                left: ((mk.timeSec * pps) - 7.0)
                                                     .clamp(
                                                         0.0,
                                                         math.max(
                                                             0.0,
                                                             timelineWidth -
-                                                                12.0))
+                                                                14.0))
                                                     .toDouble(),
-                                                top: 11,
-                                                width: 12,
-                                                height: _rulerHeight - 11,
+                                                top: 1,
+                                                width: 14,
+                                                height: _markerLaneHeight - 2,
                                                 child: Tooltip(
                                                   message:
                                                       '${mk.label} (${mk.formattedTime})'
                                                       '${mk.note.trim().isNotEmpty ? "\n${mk.note.trim()}" : ""}'
-                                                      '\nClick: Jump • Double-Click / Right-Click: Edit • Shift+Drag: Move Marker',
+                                                      '\nClick: Jump • Double-Click / Right-Click: Edit • Drag: Move Marker',
                                                   child: MouseRegion(
                                                     cursor: SystemMouseCursors
                                                         .click,
@@ -2325,22 +2440,6 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                               context,
                                                               d.globalPosition,
                                                               mk),
-                                                      onHorizontalDragStart:
-                                                          (_) {
-                                                        if (HardwareKeyboard
-                                                            .instance
-                                                            .isShiftPressed) {
-                                                          return;
-                                                        }
-                                                        _wasPlayingBeforeScrub =
-                                                            widget.isPlaying;
-                                                        if (widget.isPlaying) {
-                                                          widget.onPlayPause();
-                                                        }
-                                                        setState(() =>
-                                                            _scrubSec =
-                                                                currentSec);
-                                                      },
                                                       onHorizontalDragUpdate:
                                                           (d) {
                                                         if (_isTrackpadPanZooming ||
@@ -2348,52 +2447,18 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                                 .isProcessing) {
                                                           return;
                                                         }
-                                                        // Shift+Drag moves the Marker; normal drag ALWAYS scrubs Playhead freely!
-                                                        if (HardwareKeyboard
-                                                            .instance
-                                                            .isShiftPressed) {
-                                                          final rawSec =
-                                                              mk.timeSec +
-                                                                  (d.delta.dx /
-                                                                      pps);
-                                                          mk.timeSec = rawSec
-                                                              .clamp(
-                                                                  0.0, 99999.0)
-                                                              .toDouble();
-                                                          widget
-                                                              .onLayerChanged();
-                                                        } else {
-                                                          final base =
-                                                              _scrubSec ??
-                                                                  currentSec;
-                                                          final nextSec = (base +
-                                                                  (d.delta.dx /
-                                                                      pps))
-                                                              .clamp(
-                                                                  0.0,
-                                                                  widget
-                                                                      .totalSec)
-                                                              .toDouble();
-                                                          setState(() =>
-                                                              _scrubSec =
-                                                                  nextSec);
-                                                          widget
-                                                              .onSeek(nextSec);
-                                                        }
+                                                        final rawSec =
+                                                            mk.timeSec +
+                                                                (d.delta.dx /
+                                                                    pps);
+                                                        mk.timeSec = rawSec
+                                                            .clamp(
+                                                                0.0, 99999.0)
+                                                            .toDouble();
+                                                        widget.onLayerChanged();
                                                       },
-                                                      onHorizontalDragEnd: (_) {
-                                                        _clearSnapLine();
-                                                        if (_scrubSec != null) {
-                                                          setState(() =>
-                                                              _scrubSec = null);
-                                                          if (_wasPlayingBeforeScrub) {
-                                                            _wasPlayingBeforeScrub =
-                                                                false;
-                                                            widget
-                                                                .onPlayPause();
-                                                          }
-                                                        }
-                                                      },
+                                                      onHorizontalDragEnd: (_) =>
+                                                          _clearSnapLine(),
                                                       child: CustomPaint(
                                                         painter:
                                                             _MarkerPinPainter(
@@ -2447,116 +2512,57 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                   ),
                                                 ),
                                               ),
-                                            // SMOOTH 60FPS PLAYHEAD
+                                            // ZERO-CONFLICT 60FPS PLAYHEAD (Visual Indicator; Ruler Listener handles all 1:1 scrubbing!)
                                             Positioned(
-                                              left: (playheadX - 10.0)
+                                              left: (playheadX - 7.0)
                                                   .clamp(0.0, timelineWidth)
                                                   .toDouble(),
-                                              top: 0,
+                                              top: widget.markers.isNotEmpty
+                                                  ? _markerLaneHeight
+                                                  : 0,
                                               bottom: 0,
-                                              width: 20,
-                                              child: Column(
-                                                children: [
-                                                  MouseRegion(
-                                                    cursor:
-                                                        SystemMouseCursors.grab,
-                                                    child: GestureDetector(
-                                                      behavior: HitTestBehavior
-                                                          .opaque,
-                                                      onHorizontalDragStart:
-                                                          (_) {
-                                                        _wasPlayingBeforeScrub =
-                                                            widget.isPlaying;
-                                                        if (widget.isPlaying) {
-                                                          widget.onPlayPause();
-                                                        }
-                                                        setState(() {
-                                                          _scrubSec =
-                                                              currentSec;
-                                                        });
-                                                      },
-                                                      onHorizontalDragUpdate:
-                                                          (d) {
-                                                        final base =
-                                                            _scrubSec ??
-                                                                currentSec;
-                                                        final nextSec = (base +
-                                                                (d.delta.dx /
-                                                                    pps))
-                                                            .clamp(
-                                                                0.0,
-                                                                widget
-                                                                    .totalSec);
-                                                        setState(() {
-                                                          _scrubSec = nextSec;
-                                                        });
-                                                        widget.onSeek(nextSec);
-                                                      },
-                                                      onHorizontalDragEnd: (_) {
-                                                        setState(() {
-                                                          _scrubSec = null;
-                                                        });
-                                                        if (_wasPlayingBeforeScrub) {
-                                                          _wasPlayingBeforeScrub =
-                                                              false;
-                                                          widget.onPlayPause();
-                                                        }
-                                                      },
-                                                      onHorizontalDragCancel:
-                                                          () {
-                                                        setState(() {
-                                                          _scrubSec = null;
-                                                        });
-                                                      },
-                                                      child: Container(
-                                                        width: 16,
-                                                        height: 15,
-                                                        alignment:
-                                                            Alignment.topCenter,
-                                                        child: Container(
-                                                          width: 12,
-                                                          height: 12,
-                                                          decoration:
-                                                              BoxDecoration(
-                                                            color: th.accent,
-                                                            boxShadow: [
-                                                              BoxShadow(
-                                                                color: th.accent
-                                                                    .withAlpha(
-                                                                        120),
-                                                                blurRadius: 6,
-                                                              ),
-                                                            ],
-                                                            borderRadius:
-                                                                BorderRadius
-                                                                    .only(
-                                                              topLeft:
-                                                                  Radius.circular(
-                                                                      2),
-                                                              topRight:
-                                                                  Radius.circular(
-                                                                      2),
-                                                              bottomLeft:
-                                                                  Radius.circular(
-                                                                      6),
-                                                              bottomRight:
-                                                                  Radius.circular(
-                                                                      6),
-                                                            ),
+                                              width: 14,
+                                              child: IgnorePointer(
+                                                child: Column(
+                                                  children: [
+                                                    Container(
+                                                      width: 12,
+                                                      height: 12,
+                                                      decoration: BoxDecoration(
+                                                        color: th.accent,
+                                                        boxShadow: [
+                                                          BoxShadow(
+                                                            color: th.accent
+                                                                .withAlpha(130),
+                                                            blurRadius: 6,
                                                           ),
+                                                        ],
+                                                        borderRadius:
+                                                            const BorderRadius
+                                                                .only(
+                                                          topLeft:
+                                                              Radius.circular(
+                                                                  2),
+                                                          topRight:
+                                                              Radius.circular(
+                                                                  2),
+                                                          bottomLeft:
+                                                              Radius.circular(
+                                                                  6),
+                                                          bottomRight:
+                                                              Radius.circular(
+                                                                  6),
                                                         ),
                                                       ),
                                                     ),
-                                                  ),
-                                                  Expanded(
-                                                    child: IgnorePointer(
+                                                    Expanded(
                                                       child: Container(
-                                                        width: 1.6,
+                                                        width: 1.8,
                                                         color: th.accent,
                                                       ),
                                                     ),
-                                                  ),
-                                                ],
+                                                  ],
+                                                ),
                                               ),
                                             ),
                                           ],
