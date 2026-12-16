@@ -138,6 +138,10 @@ class PropertiesPanel extends StatefulWidget {
   final void Function(double sec)? onSeek;
   final void Function(TimelineLayer layer)? onRemoveImageBackground;
   final void Function(TimelineLayer layer)? onPickLayerCustomFont;
+  final VoidCallback? onPickCaptionFont;
+  final void Function(TimelineLayer layer)? onPickLayerFont;
+  final String? loadedCaptionFontFamily;
+  final String? Function(String layerId)? getLayerFontFamily;
   final void Function(TimelineLayer nestLayer)? onUnnestLayer;
   final void Function(TimelineLayer nestLayer, String childId)?
       onExtractFromNest;
@@ -167,6 +171,10 @@ class PropertiesPanel extends StatefulWidget {
     this.onSeek,
     this.onRemoveImageBackground,
     this.onPickLayerCustomFont,
+    this.onPickCaptionFont,
+    this.onPickLayerFont,
+    this.loadedCaptionFontFamily,
+    this.getLayerFontFamily,
     this.onUnnestLayer,
     this.onExtractFromNest,
   });
@@ -1550,6 +1558,80 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                 ),
               ],
               const SizedBox(height: 8),
+              InkWell(
+                onTap: widget.isProcessing
+                    ? null
+                    : () async {
+                        if (widget.onPickCaptionFont != null) {
+                          widget.onPickCaptionFont!();
+                        } else {
+                          final picked = await showStudioFontPickerDialog(
+                            context,
+                            currentFontName: style.fontPresetName,
+                            currentFontPath: style.customFontPath ??
+                                StudioFontManager.resolvePath(
+                                    style.fontPresetName),
+                            initialCategory: style.isRtl ? 'urdu' : 'all',
+                          );
+                          if (picked != null && picked.localPath != null) {
+                            style.fontPresetName = picked.name;
+                            style.customFontPath = picked.localPath;
+                            widget.onChanged();
+                          }
+                        }
+                      },
+                borderRadius: BorderRadius.circular(6),
+                child: Container(
+                  height: 32,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  decoration: BoxDecoration(
+                    color: StudioTheme.current.bgInput,
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: StudioTheme.current.border),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(Icons.font_download_rounded,
+                          size: 13.5, color: StudioTheme.current.accentSoft),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: Text(
+                          style.customFontPath != null
+                              ? StudioFontManager.displayNameForPath(
+                                  style.customFontPath,
+                                  fallback: style.fontPresetName,
+                                )
+                              : style.fontPresetName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontFamily: widget.loadedCaptionFontFamily,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 5, vertical: 1.5),
+                        decoration: BoxDecoration(
+                          color: StudioTheme.current.accent.withAlpha(30),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          '${StudioFontManager.allFonts.length} Fonts',
+                          style: TextStyle(
+                            fontSize: 8.5,
+                            fontWeight: FontWeight.bold,
+                            color: StudioTheme.current.accentSoft,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
               Row(
                 children: [
                   Expanded(
@@ -1652,16 +1734,12 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
 
   /// Premiere Pro Essential Graphics-Style Text Typography & Appearance Cards
   Widget _buildPremiereTextCards(TimelineLayer layer, LayerStyle style) {
-    // Resolve dropdown value for Font Family
-    String currentFontKey = 'Arial';
-    bool isCustomTtf = true;
-    for (final entry in FFmpegService.windowsFonts.entries) {
-      if (entry.value.toLowerCase() == layer.fontPath.toLowerCase()) {
-        currentFontKey = entry.key;
-        isCustomTtf = false;
-        break;
-      }
-    }
+    final currentFontLabel = StudioFontManager.displayNameForPath(
+      layer.fontPath,
+      fallback: p.basenameWithoutExtension(layer.fontPath),
+    );
+    final currentLayerFontFam = widget.getLayerFontFamily?.call(layer.id) ??
+        StudioFontManager.cachedFamilyForPath(layer.fontPath);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1708,54 +1786,79 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
               ),
               const SizedBox(height: 8),
 
-              // Font Family Selector + Custom TTF Picker
+              // 100+ Searchable Font Picker Button + Custom TTF Picker
               Row(
                 children: [
                   Expanded(
-                    child: DropdownButtonFormField<String>(
-                      value: currentFontKey,
-                      isDense: true,
-                      isExpanded: true,
-                      dropdownColor: const Color(0xFF0F172A),
-                      style: const TextStyle(fontSize: 11.5, color: Colors.white),
-                      decoration: const InputDecoration(labelText: 'Font Family'),
-                      items: FFmpegService.windowsFonts.keys
-                          .map((f) => DropdownMenuItem(
-                                value: f,
-                                child: Text(f, overflow: TextOverflow.ellipsis),
-                              ))
-                          .toList(),
-                      onChanged: widget.isProcessing
+                    child: InkWell(
+                      onTap: widget.isProcessing
                           ? null
-                          : (v) {
-                              if (v == null) return;
-                              final path = FFmpegService.windowsFonts[v];
-                              if (path != null) {
-                                layer.fontPath = path;
-                                widget.onChanged();
+                          : () async {
+                              if (widget.onPickLayerFont != null) {
+                                widget.onPickLayerFont!(layer);
+                              } else {
+                                final picked = await showStudioFontPickerDialog(
+                                  context,
+                                  currentFontName: currentFontLabel,
+                                  currentFontPath: layer.fontPath,
+                                  initialCategory: style.isRtl ? 'urdu' : 'all',
+                                );
+                                if (picked != null &&
+                                    picked.localPath != null) {
+                                  layer.fontPath = picked.localPath!;
+                                  await StudioFontManager.loadFontFamily(
+                                      picked.localPath);
+                                  widget.onChanged();
+                                }
                               }
                             },
+                      borderRadius: BorderRadius.circular(6),
+                      child: Container(
+                        height: 32,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        decoration: BoxDecoration(
+                          color: StudioTheme.current.bgInput,
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: StudioTheme.current.border),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(Icons.font_download_rounded,
+                                size: 13.5,
+                                color: StudioTheme.current.accentSoft),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                currentFontLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontFamily: currentLayerFontFam,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                            const Icon(Icons.arrow_drop_down_rounded,
+                                size: 16, color: Colors.white60),
+                          ],
+                        ),
+                      ),
                     ),
                   ),
                   if (widget.onPickLayerCustomFont != null) ...[
                     const SizedBox(width: 6),
                     Tooltip(
-                      message: isCustomTtf
-                          ? 'Custom Font: ${p.basename(layer.fontPath)}'
-                          : 'Load Custom .TTF / .OTF Font (e.g. Jameel Noori)',
-                      child: OutlinedButton.icon(
+                      message:
+                          'Load Custom .TTF / .OTF Font (e.g. Jameel Noori)',
+                      child: OutlinedButton(
                         onPressed: widget.isProcessing
                             ? null
                             : () => widget.onPickLayerCustomFont!(layer),
-                        icon: const Icon(Icons.font_download_rounded, size: 13),
-                        label: Text(
-                          isCustomTtf
-                              ? p.basenameWithoutExtension(layer.fontPath)
-                              : 'TTF',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 10),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
                         ),
+                        child: const Text('TTF', style: TextStyle(fontSize: 10)),
                       ),
                     ),
                   ],
