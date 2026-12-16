@@ -306,13 +306,14 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     required int currentIndex,
     required void Function(int) onSelect,
   }) {
+    final th = StudioTheme.current;
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.all(3),
+      padding: const EdgeInsets.all(2.5),
       decoration: BoxDecoration(
-        color: const Color(0xFF090E1A),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: Colors.white.withAlpha(18)),
+        color: th.bgInput,
+        borderRadius: BorderRadius.circular(7),
+        border: Border.all(color: th.border),
       ),
       child: Row(
         children: [
@@ -320,28 +321,32 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
             Expanded(
               child: InkWell(
                 onTap: () => onSelect(t.index),
-                borderRadius: BorderRadius.circular(6),
+                borderRadius: BorderRadius.circular(5),
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 140),
-                  padding: const EdgeInsets.symmetric(vertical: 5.5, horizontal: 4),
+                  padding:
+                      const EdgeInsets.symmetric(vertical: 5, horizontal: 4),
                   decoration: BoxDecoration(
-                    gradient: currentIndex == t.index
-                        ? const LinearGradient(
-                            colors: [Color(0xFF06B6D4), Color(0xFF7C3AED)],
-                          )
-                        : null,
-                    color: currentIndex == t.index ? null : Colors.transparent,
-                    borderRadius: BorderRadius.circular(6),
+                    color: currentIndex == t.index
+                        ? th.accent.withAlpha(34)
+                        : Colors.transparent,
+                    borderRadius: BorderRadius.circular(5),
+                    border: Border.all(
+                      color: currentIndex == t.index
+                          ? th.accent.withAlpha(115)
+                          : Colors.transparent,
+                      width: 0.9,
+                    ),
                   ),
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
                       Icon(
                         t.icon,
-                        size: 12.5,
+                        size: 12,
                         color: currentIndex == t.index
-                            ? Colors.white
-                            : Colors.white60,
+                            ? th.accentSoft
+                            : th.textMuted,
                       ),
                       const SizedBox(width: 4),
                       Text(
@@ -349,22 +354,20 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                         style: TextStyle(
                           fontSize: 10.5,
                           fontWeight: currentIndex == t.index
-                              ? FontWeight.bold
+                              ? FontWeight.w600
                               : FontWeight.w500,
                           color: currentIndex == t.index
-                              ? Colors.white
-                              : Colors.white60,
+                              ? th.textPrimary
+                              : th.textMuted,
                         ),
                       ),
                       if (t.hasBadge) ...[
                         const SizedBox(width: 4),
                         Container(
-                          width: 6,
-                          height: 6,
+                          width: 5.5,
+                          height: 5.5,
                           decoration: BoxDecoration(
-                            color: currentIndex == t.index
-                                ? const Color(0xFFFACC15)
-                                : const Color(0xFF22C55E),
+                            color: th.accent,
                             shape: BoxShape.circle,
                           ),
                         ),
@@ -391,13 +394,14 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     bool defaultOpen = true,
   }) {
     final open = _isExpanded(cardKey, defaultOpen: defaultOpen);
+    final th = StudioTheme.current;
     return Container(
       margin: const EdgeInsets.only(bottom: 7),
       decoration: BoxDecoration(
-        color: const Color(0xFF0F172A),
-        borderRadius: BorderRadius.circular(9),
+        color: th.bgSurface,
+        borderRadius: BorderRadius.circular(8),
         border: Border.all(
-          color: isActive ? accent.withAlpha(95) : Colors.white.withAlpha(16),
+          color: isActive ? th.accent.withAlpha(80) : th.border,
         ),
       ),
       child: Column(
@@ -406,22 +410,19 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
           InkWell(
             onTap: () => _toggleCard(cardKey, defaultOpen: defaultOpen),
             borderRadius: BorderRadius.vertical(
-              top: const Radius.circular(9),
-              bottom: Radius.circular(open ? 0 : 9),
+              top: const Radius.circular(8),
+              bottom: Radius.circular(open ? 0 : 8),
             ),
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
               decoration: BoxDecoration(
-                color: open
-                    ? const Color(0xFF131D33)
-                    : const Color(0xFF0F172A),
+                color: open ? th.bgHeader : th.bgSurface,
                 borderRadius: BorderRadius.vertical(
-                  top: const Radius.circular(9),
-                  bottom: Radius.circular(open ? 0 : 9),
+                  top: const Radius.circular(8),
+                  bottom: Radius.circular(open ? 0 : 8),
                 ),
                 border: open
-                    ? Border(
-                        bottom: BorderSide(color: Colors.white.withAlpha(14)))
+                    ? Border(bottom: BorderSide(color: th.border))
                     : null,
               ),
               child: Row(
@@ -627,7 +628,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     );
   }
 
-  /// Premiere Pro-style Compact Toggle Icon/Text Button (Bold, Italic, All Caps, Align, etc.)
+  /// Premiere Pro-style Compact Toggle Icon/Text Button (shrink-wraps tightly, never stretches!)
   Widget _styleToggleBtn({
     required String tooltip,
     required bool active,
@@ -636,44 +637,57 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     IconData? icon,
     String? text,
     TextStyle? textStyle,
+    double? width,
     Color activeColor = const Color(0xFF06B6D4),
   }) {
+    final content = child ??
+        (icon != null
+            ? Icon(
+                icon,
+                size: 14,
+                color: active ? Colors.white : Colors.white70,
+              )
+            : Text(
+                text ?? '',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: (textStyle ??
+                        const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ))
+                    .copyWith(
+                  color: active ? Colors.white : Colors.white70,
+                ),
+              ));
+
     return Tooltip(
       message: tooltip,
       child: InkWell(
         onTap: widget.isProcessing ? null : onTap,
         borderRadius: BorderRadius.circular(5),
         child: Container(
-          height: 27,
-          constraints: const BoxConstraints(minWidth: 28),
-          padding: const EdgeInsets.symmetric(horizontal: 6),
-          alignment: Alignment.center,
+          height: 26,
+          width: width,
+          constraints: const BoxConstraints(minWidth: 26),
+          padding: EdgeInsets.symmetric(horizontal: width != null ? 0 : 7),
           decoration: BoxDecoration(
-            color: active ? activeColor.withAlpha(48) : const Color(0xFF151E32),
+            color: active
+                ? StudioTheme.current.accent.withAlpha(36)
+                : StudioTheme.current.bgInput,
             borderRadius: BorderRadius.circular(5),
             border: Border.all(
-              color: active ? activeColor : Colors.white.withAlpha(22),
-              width: active ? 1.3 : 1.0,
+              color: active
+                  ? StudioTheme.current.accent.withAlpha(150)
+                  : StudioTheme.current.border,
+              width: active ? 1.1 : 0.85,
             ),
           ),
-          child: child ??
-              (icon != null
-                  ? Icon(
-                      icon,
-                      size: 14,
-                      color: active ? Colors.white : Colors.white70,
-                    )
-                  : Text(
-                      text ?? '',
-                      style: (textStyle ??
-                              const TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
-                              ))
-                          .copyWith(
-                        color: active ? Colors.white : Colors.white70,
-                      ),
-                    )),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [content],
+          ),
         ),
       ),
     );
@@ -737,12 +751,12 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
       margin: const EdgeInsets.only(top: 4),
       padding: const EdgeInsets.all(7),
       decoration: BoxDecoration(
-        color: const Color(0xFF0A1020),
+        color: StudioTheme.current.bgInput,
         borderRadius: BorderRadius.circular(7),
         border: Border.all(
           color: fx.keyframes.isNotEmpty
               ? const Color(0xFFFACC15).withAlpha(90)
-              : Colors.white.withAlpha(14),
+              : StudioTheme.current.border,
         ),
       ),
       child: Column(
@@ -2595,7 +2609,8 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                       'rectangle',
                       'circle',
                       'rounded_box',
-                      'line'
+                      'line',
+                      'fullscreen'
                     ].contains(layer.content)
                         ? layer.content
                         : 'rectangle',
@@ -2610,6 +2625,9 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                           child: Text('Rounded Callout Box')),
                       DropdownMenuItem(
                           value: 'line', child: Text('Accent Divider Line')),
+                      DropdownMenuItem(
+                          value: 'fullscreen',
+                          child: Text('Full Screen Overlay (100%)')),
                     ],
                     onChanged: widget.isProcessing
                         ? null
@@ -2620,8 +2638,15 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                               'circle': 'Circle Shape',
                               'rounded_box': 'Rounded Box',
                               'line': 'Accent Line',
+                              'fullscreen': 'Full Screen Overlay',
                             };
                             layer.name = names[layer.content] ?? 'Shape';
+                            if (layer.content == 'fullscreen') {
+                              layer.size = 1080;
+                              layer.xPos = 0.5;
+                              layer.yPos = 0.5;
+                              style.scale = 1.0;
+                            }
                             widget.onChanged();
                           },
                   ),
@@ -2651,17 +2676,69 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                     },
                   ),
                   _sliderRow(
-                    label: 'Shape Size',
+                    label: 'Shape Size (1080 = Full Screen)',
                     valueText: '${layer.size} px',
                     value: layer.size.toDouble(),
-                    defaultValue: 160.0,
-                    min: 30,
-                    max: 600,
+                    defaultValue: 260.0,
+                    min: 20,
+                    max: 1920,
+                    editMin: 10,
+                    editMax: 4000,
                     activeColor: Colors.amberAccent,
                     onChangedVal: (v) {
                       layer.size = v.round();
                       widget.onChanged();
                     },
+                  ),
+                  const SizedBox(height: 4),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: widget.isProcessing
+                              ? null
+                              : () {
+                                  layer.size = layer.content == 'circle'
+                                      ? 2200
+                                      : 1080;
+                                  layer.xPos = 0.5;
+                                  layer.yPos = 0.5;
+                                  layer.position = 'center';
+                                  style.scale = 1.0;
+                                  widget.onChanged();
+                                },
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: const Color(0xFF06B6D4),
+                            side: BorderSide(
+                                color: const Color(0xFF06B6D4).withAlpha(130)),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 5),
+                          ),
+                          icon: const Icon(Icons.fit_screen_rounded, size: 13.5),
+                          label: const Text(
+                            'Fill Full Screen',
+                            style: TextStyle(
+                                fontSize: 10, fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      OutlinedButton(
+                        onPressed: widget.isProcessing
+                            ? null
+                            : () {
+                                layer.size = 260;
+                                style.scale = 1.0;
+                                widget.onChanged();
+                              },
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 9, vertical: 5),
+                        ),
+                        child: const Text('Reset',
+                            style: TextStyle(fontSize: 10)),
+                      ),
+                    ],
                   ),
                   const Divider(height: 14, color: Colors.white12),
                   StudioCompactToggle(
@@ -2778,150 +2855,192 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  // 6 Premiere-style Quick Frame Alignment Buttons
+                  // Sleek Single-Row Frame Alignment Bar (Horizontal + Vertical Icons)
                   Row(
                     children: [
-                      const Text('Align',
-                          style:
-                              TextStyle(fontSize: 10, color: Colors.white60)),
-                      const SizedBox(width: 8),
+                      const SizedBox(
+                        width: 54,
+                        child: Text('Align',
+                            style:
+                                TextStyle(fontSize: 10, color: Colors.white60)),
+                      ),
                       Expanded(
-                        child: Wrap(
-                          spacing: 4,
-                          runSpacing: 4,
-                          children: [
-                            _styleToggleBtn(
-                              tooltip: 'Align Left Edge',
-                              active: (layer.xPos - 0.12).abs() < 0.02,
-                              icon: Icons.align_horizontal_left_rounded,
-                              onTap: () {
-                                layer.xPos = 0.12;
-                                layer.position = 'custom';
-                                layerSyncKf();
-                                widget.onChanged();
-                              },
-                            ),
-                            _styleToggleBtn(
-                              tooltip: 'Center Horizontally (X = 50%)',
-                              active: (layer.xPos - 0.5).abs() < 0.02,
-                              icon: Icons.align_horizontal_center_rounded,
-                              onTap: () {
-                                layer.xPos = 0.5;
-                                layer.position = 'custom';
-                                layerSyncKf();
-                                widget.onChanged();
-                              },
-                            ),
-                            _styleToggleBtn(
-                              tooltip: 'Align Right Edge',
-                              active: (layer.xPos - 0.88).abs() < 0.02,
-                              icon: Icons.align_horizontal_right_rounded,
-                              onTap: () {
-                                layer.xPos = 0.88;
-                                layer.position = 'custom';
-                                layerSyncKf();
-                                widget.onChanged();
-                              },
-                            ),
-                            _styleToggleBtn(
-                              tooltip: 'Align Top Edge',
-                              active: (layer.yPos - 0.14).abs() < 0.02,
-                              icon: Icons.align_vertical_top_rounded,
-                              onTap: () {
-                                layer.yPos = 0.14;
-                                layer.position = 'custom';
-                                layerSyncKf();
-                                widget.onChanged();
-                              },
-                            ),
-                            _styleToggleBtn(
-                              tooltip: 'Center Vertically (Y = 50%)',
-                              active: (layer.yPos - 0.5).abs() < 0.02,
-                              icon: Icons.align_vertical_center_rounded,
-                              onTap: () {
-                                layer.yPos = 0.5;
-                                layer.position = 'custom';
-                                layerSyncKf();
-                                widget.onChanged();
-                              },
-                            ),
-                            _styleToggleBtn(
-                              tooltip: 'Align Bottom Edge',
-                              active: (layer.yPos - 0.86).abs() < 0.02,
-                              icon: Icons.align_vertical_bottom_rounded,
-                              onTap: () {
-                                layer.yPos = 0.86;
-                                layer.position = 'custom';
-                                layerSyncKf();
-                                widget.onChanged();
-                              },
-                            ),
-                          ],
+                        child: Container(
+                          padding: const EdgeInsets.all(2.5),
+                          decoration: BoxDecoration(
+                            color: StudioTheme.current.bgInput,
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: StudioTheme.current.border),
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: _styleToggleBtn(
+                                  tooltip: 'Align Left Edge',
+                                  active: (layer.xPos - 0.12).abs() < 0.02,
+                                  icon: Icons.align_horizontal_left_rounded,
+                                  onTap: () {
+                                    layer.xPos = 0.12;
+                                    layer.position = 'custom';
+                                    layerSyncKf();
+                                    widget.onChanged();
+                                  },
+                                ),
+                              ),
+                              const SizedBox(width: 2.5),
+                              Expanded(
+                                child: _styleToggleBtn(
+                                  tooltip: 'Center Horizontally (X = 50%)',
+                                  active: (layer.xPos - 0.5).abs() < 0.02,
+                                  icon: Icons.align_horizontal_center_rounded,
+                                  onTap: () {
+                                    layer.xPos = 0.5;
+                                    layer.position = 'custom';
+                                    layerSyncKf();
+                                    widget.onChanged();
+                                  },
+                                ),
+                              ),
+                              const SizedBox(width: 2.5),
+                              Expanded(
+                                child: _styleToggleBtn(
+                                  tooltip: 'Align Right Edge',
+                                  active: (layer.xPos - 0.88).abs() < 0.02,
+                                  icon: Icons.align_horizontal_right_rounded,
+                                  onTap: () {
+                                    layer.xPos = 0.88;
+                                    layer.position = 'custom';
+                                    layerSyncKf();
+                                    widget.onChanged();
+                                  },
+                                ),
+                              ),
+                              Container(
+                                width: 1,
+                                height: 16,
+                                margin:
+                                    const EdgeInsets.symmetric(horizontal: 4),
+                                color: Colors.white.withAlpha(24),
+                              ),
+                              Expanded(
+                                child: _styleToggleBtn(
+                                  tooltip: 'Align Top Edge',
+                                  active: (layer.yPos - 0.14).abs() < 0.02,
+                                  icon: Icons.align_vertical_top_rounded,
+                                  onTap: () {
+                                    layer.yPos = 0.14;
+                                    layer.position = 'custom';
+                                    layerSyncKf();
+                                    widget.onChanged();
+                                  },
+                                ),
+                              ),
+                              const SizedBox(width: 2.5),
+                              Expanded(
+                                child: _styleToggleBtn(
+                                  tooltip: 'Center Vertically (Y = 50%)',
+                                  active: (layer.yPos - 0.5).abs() < 0.02,
+                                  icon: Icons.align_vertical_center_rounded,
+                                  onTap: () {
+                                    layer.yPos = 0.5;
+                                    layer.position = 'custom';
+                                    layerSyncKf();
+                                    widget.onChanged();
+                                  },
+                                ),
+                              ),
+                              const SizedBox(width: 2.5),
+                              Expanded(
+                                child: _styleToggleBtn(
+                                  tooltip: 'Align Bottom Edge',
+                                  active: (layer.yPos - 0.86).abs() < 0.02,
+                                  icon: Icons.align_vertical_bottom_rounded,
+                                  onTap: () {
+                                    layer.yPos = 0.86;
+                                    layer.position = 'custom';
+                                    layerSyncKf();
+                                    widget.onChanged();
+                                  },
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ],
                   ),
                   const SizedBox(height: 6),
 
-                  // Quick Off-Screen Positioning Pills (for Slide-In / Slide-Out Keyframe Animations!)
+                  // Sleek Single-Row Off-Screen Slide Presets (Left | Right | Top | Bottom)
                   Row(
                     children: [
-                      const Text('Off-Screen',
-                          style:
-                              TextStyle(fontSize: 9.5, color: Colors.white54)),
-                      const SizedBox(width: 6),
+                      const SizedBox(
+                        width: 54,
+                        child: Text('Slide Out',
+                            style: TextStyle(
+                                fontSize: 9.5, color: Colors.white54)),
+                      ),
                       Expanded(
-                        child: Wrap(
-                          spacing: 4,
-                          runSpacing: 4,
+                        child: Row(
                           children: [
-                            _styleToggleBtn(
-                              tooltip: 'Move Outside Left (-35%)',
-                              active: layer.xPos < 0.0,
-                              text: '← Left',
-                              textStyle: const TextStyle(fontSize: 9),
-                              onTap: () {
-                                layer.xPos = -0.35;
-                                layer.position = 'custom';
-                                layerSyncKf();
-                                widget.onChanged();
-                              },
+                            Expanded(
+                              child: _styleToggleBtn(
+                                tooltip: 'Move Outside Left (-35%)',
+                                active: layer.xPos < 0.0,
+                                text: '← L',
+                                textStyle: const TextStyle(fontSize: 9.5),
+                                onTap: () {
+                                  layer.xPos = -0.35;
+                                  layer.position = 'custom';
+                                  layerSyncKf();
+                                  widget.onChanged();
+                                },
+                              ),
                             ),
-                            _styleToggleBtn(
-                              tooltip: 'Move Outside Right (135%)',
-                              active: layer.xPos > 1.0,
-                              text: 'Right →',
-                              textStyle: const TextStyle(fontSize: 9),
-                              onTap: () {
-                                layer.xPos = 1.35;
-                                layer.position = 'custom';
-                                layerSyncKf();
-                                widget.onChanged();
-                              },
+                            const SizedBox(width: 3),
+                            Expanded(
+                              child: _styleToggleBtn(
+                                tooltip: 'Move Outside Right (135%)',
+                                active: layer.xPos > 1.0,
+                                text: 'R →',
+                                textStyle: const TextStyle(fontSize: 9.5),
+                                onTap: () {
+                                  layer.xPos = 1.35;
+                                  layer.position = 'custom';
+                                  layerSyncKf();
+                                  widget.onChanged();
+                                },
+                              ),
                             ),
-                            _styleToggleBtn(
-                              tooltip: 'Move Outside Top (-35%)',
-                              active: layer.yPos < 0.0,
-                              text: '↑ Top',
-                              textStyle: const TextStyle(fontSize: 9),
-                              onTap: () {
-                                layer.yPos = -0.35;
-                                layer.position = 'custom';
-                                layerSyncKf();
-                                widget.onChanged();
-                              },
+                            const SizedBox(width: 3),
+                            Expanded(
+                              child: _styleToggleBtn(
+                                tooltip: 'Move Outside Top (-35%)',
+                                active: layer.yPos < 0.0,
+                                text: '↑ T',
+                                textStyle: const TextStyle(fontSize: 9.5),
+                                onTap: () {
+                                  layer.yPos = -0.35;
+                                  layer.position = 'custom';
+                                  layerSyncKf();
+                                  widget.onChanged();
+                                },
+                              ),
                             ),
-                            _styleToggleBtn(
-                              tooltip: 'Move Outside Bottom (135%)',
-                              active: layer.yPos > 1.0,
-                              text: '↓ Bottom',
-                              textStyle: const TextStyle(fontSize: 9),
-                              onTap: () {
-                                layer.yPos = 1.35;
-                                layer.position = 'custom';
-                                layerSyncKf();
-                                widget.onChanged();
-                              },
+                            const SizedBox(width: 3),
+                            Expanded(
+                              child: _styleToggleBtn(
+                                tooltip: 'Move Outside Bottom (135%)',
+                                active: layer.yPos > 1.0,
+                                text: '↓ B',
+                                textStyle: const TextStyle(fontSize: 9.5),
+                                onTap: () {
+                                  layer.yPos = 1.35;
+                                  layer.position = 'custom';
+                                  layerSyncKf();
+                                  widget.onChanged();
+                                },
+                              ),
                             ),
                           ],
                         ),
@@ -3736,12 +3855,12 @@ class _EditableValueBadgeState extends State<_EditableValueBadge> {
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
             decoration: BoxDecoration(
-              color: const Color(0xFF090E1A),
+              color: StudioTheme.current.bgInput,
               borderRadius: BorderRadius.circular(4),
               border: Border.all(
                 color: widget.isModified
-                    ? widget.activeColor.withAlpha(135)
-                    : Colors.white.withAlpha(24),
+                    ? StudioTheme.current.accent.withAlpha(135)
+                    : StudioTheme.current.border,
               ),
             ),
             child: Text(
