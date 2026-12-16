@@ -16,6 +16,7 @@ class TimelinePanel extends StatefulWidget {
   final List<CaptionItem> captions;
   final String? selectedCaptionId;
   final bool captionTrackVisible;
+  final List<TimelineMarker> markers;
   final String? previewPath;
   final Duration currentPos;
   final Duration totalDur;
@@ -68,6 +69,11 @@ class TimelinePanel extends StatefulWidget {
   final VoidCallback onSaveProject;
   final VoidCallback onLoadProject;
   final void Function(bool val) onToggleAutoDucking;
+  final void Function(double timeSec)? onAddMarker;
+  final void Function(TimelineMarker marker)? onEditMarker;
+  final void Function(TimelineMarker marker)? onDeleteMarker;
+  final void Function(List<String> preselectedLayerIds)? onNestLayers;
+  final void Function(int nestLayerIdx)? onUnnestLayer;
 
   const TimelinePanel({
     super.key,
@@ -79,6 +85,7 @@ class TimelinePanel extends StatefulWidget {
     this.captions = const [],
     this.selectedCaptionId,
     this.captionTrackVisible = true,
+    this.markers = const [],
     required this.previewPath,
     required this.currentPos,
     required this.totalDur,
@@ -125,6 +132,11 @@ class TimelinePanel extends StatefulWidget {
     required this.onSaveProject,
     required this.onLoadProject,
     required this.onToggleAutoDucking,
+    this.onAddMarker,
+    this.onEditMarker,
+    this.onDeleteMarker,
+    this.onNestLayers,
+    this.onUnnestLayer,
   });
 
   @override
@@ -447,6 +459,10 @@ class _TimelinePanelState extends State<TimelinePanel> {
       if (cap.id == ignoreId) continue;
       candidates.add(cap.startSec);
       candidates.add(cap.endSec);
+    }
+    for (final mk in widget.markers) {
+      if (mk.id == ignoreId) continue;
+      candidates.add(mk.timeSec);
     }
 
     double? best;
@@ -901,6 +917,38 @@ class _TimelinePanelState extends State<TimelinePanel> {
         globalPos.dy + 1,
       ),
       items: [
+        if (layer.type == 'nest' && widget.onUnnestLayer != null)
+          const PopupMenuItem(
+            value: 'unnest',
+            child: Row(children: [
+              Icon(Icons.unfold_more_rounded,
+                  size: 15, color: Color(0xFF10B981)),
+              SizedBox(width: 8),
+              Text('Un-Nest (Expand Layers)',
+                  style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFF10B981))),
+            ]),
+          ),
+        if (widget.onNestLayers != null &&
+            _multiSelectedLayerIds.length >= 2 &&
+            _multiSelectedLayerIds.contains(layer.id))
+          PopupMenuItem(
+            value: 'nest_selected',
+            child: Row(children: [
+              const Icon(Icons.folder_copy_rounded,
+                  size: 15, color: Color(0xFF10B981)),
+              const SizedBox(width: 8),
+              Text(
+                'Nest ${_multiSelectedLayerIds.length} Selected Layers',
+                style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFF10B981)),
+              ),
+            ]),
+          ),
         const PopupMenuItem(
           value: 'move_up',
           child: Row(children: [
@@ -960,7 +1008,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
         ),
       ],
     );
-    if (choice == 'move_up') {
+    if (choice == 'unnest') {
+      widget.onUnnestLayer?.call(idx);
+    } else if (choice == 'nest_selected') {
+      final ids = _multiSelectedLayerIds.toList();
+      _clearMultiSelection();
+      widget.onNestLayers?.call(ids);
+    } else if (choice == 'move_up') {
       _moveLayerVertical(idx, -1);
     } else if (choice == 'move_down') {
       _moveLayerVertical(idx, 1);
@@ -971,6 +1025,62 @@ class _TimelinePanelState extends State<TimelinePanel> {
       widget.onToggleVisibility(idx);
     } else if (choice == 'delete') {
       widget.onDeleteLayer(idx);
+    }
+  }
+
+  Future<void> _showMarkerContextMenu(
+    BuildContext context,
+    Offset globalPos,
+    TimelineMarker marker,
+  ) async {
+    final choice = await showMenu<String>(
+      context: context,
+      color: const Color(0xFF151E32),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: Colors.white.withAlpha(28)),
+      ),
+      position: RelativeRect.fromLTRB(
+        globalPos.dx,
+        globalPos.dy,
+        globalPos.dx + 1,
+        globalPos.dy + 1,
+      ),
+      items: [
+        const PopupMenuItem(
+          value: 'jump',
+          child: Row(children: [
+            Icon(Icons.play_arrow_rounded, size: 15, color: Color(0xFF06B6D4)),
+            SizedBox(width: 8),
+            Text('Jump Playhead to Marker', style: TextStyle(fontSize: 12)),
+          ]),
+        ),
+        const PopupMenuItem(
+          value: 'edit',
+          child: Row(children: [
+            Icon(Icons.edit_note_rounded, size: 15, color: Color(0xFFFACC15)),
+            SizedBox(width: 8),
+            Text('Edit Note / Color / Time', style: TextStyle(fontSize: 12)),
+          ]),
+        ),
+        const PopupMenuDivider(),
+        const PopupMenuItem(
+          value: 'delete',
+          child: Row(children: [
+            Icon(Icons.delete_outline_rounded, size: 15, color: Colors.redAccent),
+            SizedBox(width: 8),
+            Text('Delete Marker',
+                style: TextStyle(fontSize: 12, color: Colors.redAccent)),
+          ]),
+        ),
+      ],
+    );
+    if (choice == 'jump') {
+      widget.onSeek(marker.timeSec);
+    } else if (choice == 'edit') {
+      widget.onEditMarker?.call(marker);
+    } else if (choice == 'delete') {
+      widget.onDeleteMarker?.call(marker);
     }
   }
 
@@ -1221,6 +1331,175 @@ class _TimelinePanelState extends State<TimelinePanel> {
                               ),
                             ),
                           ),
+                          if (widget.onNestLayers != null) ...[
+                            const SizedBox(width: 5),
+                            Tooltip(
+                              message:
+                                  'Nest Multiple Layers into 1 Clean Track (Save Timeline Space)',
+                              child: InkWell(
+                                onTap: widget.isProcessing
+                                    ? null
+                                    : () {
+                                        final pre =
+                                            _multiSelectedLayerIds.toList();
+                                        _clearMultiSelection();
+                                        widget.onNestLayers!(pre);
+                                      },
+                                borderRadius: BorderRadius.circular(4),
+                                child: Container(
+                                  height: 20,
+                                  padding:
+                                      const EdgeInsets.symmetric(horizontal: 6),
+                                  decoration: BoxDecoration(
+                                    color:
+                                        const Color(0xFF10B981).withAlpha(28),
+                                    borderRadius: BorderRadius.circular(4),
+                                    border: Border.all(
+                                        color: const Color(0xFF10B981)
+                                            .withAlpha(140)),
+                                  ),
+                                  child: const Row(
+                                    children: [
+                                      Icon(Icons.folder_copy_rounded,
+                                          size: 11.5,
+                                          color: Color(0xFF10B981)),
+                                      SizedBox(width: 3),
+                                      Text('Nest',
+                                          style: TextStyle(
+                                              fontSize: 10.5,
+                                              fontWeight: FontWeight.w600,
+                                              color: Color(0xFF10B981))),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                          if (widget.onAddMarker != null) ...[
+                            const SizedBox(width: 5),
+                            Tooltip(
+                              message:
+                                  'Add Colored Marker with Note at Current Playhead',
+                              child: InkWell(
+                                onTap: widget.isProcessing
+                                    ? null
+                                    : () => widget.onAddMarker!(currentSec),
+                                borderRadius: BorderRadius.circular(4),
+                                child: Container(
+                                  height: 20,
+                                  padding:
+                                      const EdgeInsets.symmetric(horizontal: 6),
+                                  decoration: BoxDecoration(
+                                    color:
+                                        const Color(0xFF22C55E).withAlpha(26),
+                                    borderRadius: BorderRadius.circular(4),
+                                    border: Border.all(
+                                        color: const Color(0xFF22C55E)
+                                            .withAlpha(135)),
+                                  ),
+                                  child: const Row(
+                                    children: [
+                                      Icon(Icons.bookmark_add_rounded,
+                                          size: 12, color: Color(0xFF22C55E)),
+                                      SizedBox(width: 3),
+                                      Text('+ Marker',
+                                          style: TextStyle(
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.w600,
+                                              color: Color(0xFF22C55E))),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                            if (widget.markers.isNotEmpty) ...[
+                              const SizedBox(width: 4),
+                              PopupMenuButton<String>(
+                                tooltip:
+                                    'View / Jump to All Markers (${widget.markers.length})',
+                                color: const Color(0xFF151E32),
+                                onSelected: (val) {
+                                  for (final m in widget.markers) {
+                                    if (m.id == val) {
+                                      widget.onSeek(m.timeSec);
+                                      break;
+                                    }
+                                  }
+                                },
+                                itemBuilder: (_) => [
+                                  for (final m in widget.markers)
+                                    PopupMenuItem(
+                                      value: m.id,
+                                      child: Row(
+                                        children: [
+                                          Container(
+                                            width: 9,
+                                            height: 9,
+                                            decoration: BoxDecoration(
+                                              color: ColorUtils.parseColor(
+                                                  m.colorHex,
+                                                  fallback:
+                                                      const Color(0xFF22C55E)),
+                                              shape: BoxShape.circle,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 7),
+                                          Text(
+                                            m.formattedTime,
+                                            style: const TextStyle(
+                                              fontSize: 10.5,
+                                              fontFamily: 'Consolas',
+                                              color: Color(0xFF06B6D4),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 7),
+                                          Expanded(
+                                            child: Text(
+                                              m.note.trim().isNotEmpty
+                                                  ? '${m.label} — ${m.note.trim()}'
+                                                  : m.label,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style:
+                                                  const TextStyle(fontSize: 11),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                ],
+                                child: Container(
+                                  height: 20,
+                                  padding:
+                                      const EdgeInsets.symmetric(horizontal: 5),
+                                  decoration: BoxDecoration(
+                                    color: Colors.white.withAlpha(10),
+                                    borderRadius: BorderRadius.circular(4),
+                                    border: Border.all(
+                                        color: const Color(0xFF22C55E)
+                                            .withAlpha(90)),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Text(
+                                        '${widget.markers.length}',
+                                        style: const TextStyle(
+                                          fontSize: 9.5,
+                                          fontWeight: FontWeight.bold,
+                                          fontFamily: 'Consolas',
+                                          color: Color(0xFF22C55E),
+                                        ),
+                                      ),
+                                      const Icon(
+                                          Icons.arrow_drop_down_rounded,
+                                          size: 13,
+                                          color: Colors.white70),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
                           const SizedBox(width: 5),
                           Tooltip(
                             message: 'Magnetic Snap',
@@ -1318,6 +1597,35 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                           fontSize: 10,
                                           fontWeight: FontWeight.bold,
                                           color: Color(0xFF06B6D4))),
+                                  if (_multiSelectedLayerIds.length >= 2 &&
+                                      widget.onNestLayers != null) ...[
+                                    const SizedBox(width: 5),
+                                    Tooltip(
+                                      message:
+                                          'Nest ${_multiSelectedLayerIds.length} Selected Layers',
+                                      child: InkWell(
+                                        onTap: () {
+                                          final ids =
+                                              _multiSelectedLayerIds.toList();
+                                          _clearMultiSelection();
+                                          widget.onNestLayers!(ids);
+                                        },
+                                        child: const Row(
+                                          children: [
+                                            Icon(Icons.folder_copy_rounded,
+                                                size: 12,
+                                                color: Color(0xFF10B981)),
+                                            SizedBox(width: 2),
+                                            Text('Nest',
+                                                style: TextStyle(
+                                                    fontSize: 9.5,
+                                                    fontWeight: FontWeight.bold,
+                                                    color: Color(0xFF10B981))),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                   const SizedBox(width: 4),
                                   InkWell(
                                     onTap: _deleteMultiSelected,
@@ -1533,11 +1841,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                         layer.id == widget.selectedLayerId ||
                                             _multiSelectedLayerIds
                                                 .contains(layer.id);
-                                    final color = layer.type == 'text'
-                                        ? const Color(0xFFA855F7)
-                                        : layer.type == 'shape'
-                                            ? Colors.amberAccent
-                                            : const Color(0xFF06B6D4);
+                                    final color = layer.type == 'nest'
+                                        ? const Color(0xFF10B981)
+                                        : layer.type == 'text'
+                                            ? const Color(0xFFA855F7)
+                                            : layer.type == 'shape'
+                                                ? Colors.amberAccent
+                                                : const Color(0xFF06B6D4);
                                     return _buildSlimHeaderCell(
                                       tag: tag,
                                       color: color,
@@ -1694,6 +2004,63 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                         d.localPosition.dx /
                                                             pps);
                                                   },
+                                                  onSecondaryTapUp: (d) async {
+                                                    if (widget.onAddMarker ==
+                                                            null ||
+                                                        widget.isProcessing) {
+                                                      return;
+                                                    }
+                                                    final clickSec =
+                                                        (d.localPosition.dx /
+                                                                pps)
+                                                            .clamp(
+                                                                0.0,
+                                                                widget
+                                                                    .totalSec)
+                                                            .toDouble();
+                                                    final choice =
+                                                        await showMenu<String>(
+                                                      context: context,
+                                                      color: const Color(
+                                                          0xFF151E32),
+                                                      position: RelativeRect
+                                                          .fromLTRB(
+                                                        d.globalPosition.dx,
+                                                        d.globalPosition.dy,
+                                                        d.globalPosition.dx + 1,
+                                                        d.globalPosition.dy + 1,
+                                                      ),
+                                                      items: [
+                                                        PopupMenuItem(
+                                                          value: 'add_marker',
+                                                          child: Row(
+                                                            children: [
+                                                              const Icon(
+                                                                  Icons
+                                                                      .bookmark_add_rounded,
+                                                                  size: 15,
+                                                                  color: Color(
+                                                                      0xFF22C55E)),
+                                                              const SizedBox(
+                                                                  width: 8),
+                                                              Text(
+                                                                'Add Marker Here (${_formatShortTime(Duration(milliseconds: (clickSec * 1000).round()))})',
+                                                                style:
+                                                                    const TextStyle(
+                                                                        fontSize:
+                                                                            12),
+                                                              ),
+                                                            ],
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    );
+                                                    if (choice ==
+                                                        'add_marker') {
+                                                      widget.onAddMarker!(
+                                                          clickSec);
+                                                    }
+                                                  },
                                                   onHorizontalDragStart: (d) {
                                                     _wasPlayingBeforeScrub =
                                                         widget.isPlaying;
@@ -1844,6 +2211,95 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                 }),
                                               ],
                                             ),
+                                            // TIMELINE MARKER GUIDE LINES + INTERACTIVE COLORED PINS ON RULER
+                                            for (final mk in widget.markers) ...[
+                                              Positioned(
+                                                left: (mk.timeSec * pps)
+                                                    .clamp(0.0, timelineWidth)
+                                                    .toDouble(),
+                                                top: _rulerHeight,
+                                                bottom: 0,
+                                                child: IgnorePointer(
+                                                  child: Container(
+                                                    width: 1.1,
+                                                    color: ColorUtils.parseColor(
+                                                            mk.colorHex,
+                                                            fallback: const Color(
+                                                                0xFF22C55E))
+                                                        .withAlpha(105),
+                                                  ),
+                                                ),
+                                              ),
+                                              Positioned(
+                                                left: ((mk.timeSec * pps) - 7.0)
+                                                    .clamp(
+                                                        0.0,
+                                                        math.max(
+                                                            0.0,
+                                                            timelineWidth -
+                                                                14.0))
+                                                    .toDouble(),
+                                                top: 1,
+                                                width: 14,
+                                                height: _rulerHeight - 2,
+                                                child: Tooltip(
+                                                  message:
+                                                      '${mk.label} (${mk.formattedTime})'
+                                                      '${mk.note.trim().isNotEmpty ? "\n${mk.note.trim()}" : ""}'
+                                                      '\nClick: Jump • Double-Click / Right-Click: Edit Note & Color',
+                                                  child: MouseRegion(
+                                                    cursor: SystemMouseCursors
+                                                        .click,
+                                                    child: GestureDetector(
+                                                      behavior: HitTestBehavior
+                                                          .opaque,
+                                                      onTap: () => widget
+                                                          .onSeek(mk.timeSec),
+                                                      onDoubleTap: () => widget
+                                                          .onEditMarker
+                                                          ?.call(mk),
+                                                      onSecondaryTapUp: (d) =>
+                                                          _showMarkerContextMenu(
+                                                              context,
+                                                              d.globalPosition,
+                                                              mk),
+                                                      onHorizontalDragUpdate:
+                                                          (d) {
+                                                        if (_isTrackpadPanZooming ||
+                                                            widget
+                                                                .isProcessing) {
+                                                          return;
+                                                        }
+                                                        final rawSec =
+                                                            mk.timeSec +
+                                                                (d.delta.dx /
+                                                                    pps);
+                                                        mk.timeSec = _snapTime(
+                                                            rawSec,
+                                                            ignoreId: mk.id);
+                                                        widget.onLayerChanged();
+                                                      },
+                                                      onHorizontalDragEnd: (_) =>
+                                                          _clearSnapLine(),
+                                                      child: CustomPaint(
+                                                        painter:
+                                                            _MarkerPinPainter(
+                                                          color: ColorUtils
+                                                              .parseColor(
+                                                                  mk.colorHex,
+                                                                  fallback:
+                                                                      const Color(
+                                                                          0xFF22C55E)),
+                                                          hasNote: mk.note
+                                                              .trim()
+                                                              .isNotEmpty,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
                                             if (_activeSnapLineX != null)
                                               Positioned(
                                                 left: _activeSnapLineX!,
@@ -2971,13 +3427,17 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final leftPx = layer.startSec * pps;
     final widthPx =
         ((layer.endSec - layer.startSec).clamp(0.5, 99999.0)) * pps;
-    final baseColor = layer.type == 'text'
-        ? const Color(0xFFA855F7)
-        : layer.type == 'shape'
-            ? ColorUtils.parseColor(layer.color, fallback: Colors.amberAccent)
-            : layer.type == 'image'
-                ? const Color(0xFF06B6D4)
-                : Colors.greenAccent;
+    final isNest = layer.type == 'nest';
+    final baseColor = isNest
+        ? const Color(0xFF10B981)
+        : layer.type == 'text'
+            ? const Color(0xFFA855F7)
+            : layer.type == 'shape'
+                ? ColorUtils.parseColor(layer.color,
+                    fallback: Colors.amberAccent)
+                : layer.type == 'image'
+                    ? const Color(0xFF06B6D4)
+                    : Colors.greenAccent;
 
     return Container(
       height: trackHeight,
@@ -2999,9 +3459,21 @@ class _TimelinePanelState extends State<TimelinePanel> {
                   : SystemMouseCursors.grab,
               child: GestureDetector(
                 onTap: () {
-                  _clearMultiSelection();
-                  widget.onSelectLayer(layer);
+                  if (HardwareKeyboard.instance.isShiftPressed ||
+                      HardwareKeyboard.instance.isControlPressed) {
+                    setState(() {
+                      if (isMultiSelected) {
+                        _multiSelectedLayerIds.remove(layer.id);
+                      } else {
+                        _multiSelectedLayerIds.add(layer.id);
+                      }
+                    });
+                  } else {
+                    _clearMultiSelection();
+                    widget.onSelectLayer(layer);
+                  }
                 },
+                onDoubleTap: isNest ? () => widget.onSelectLayer(layer) : null,
                 onSecondaryTapUp: (d) =>
                     _showLayerContextMenu(context, d.globalPosition, idx, layer),
                 // 2D Drag: Horizontal (Time) + Vertical (Move V2 <-> V3 / A1 <-> A2 <-> A3 <-> A4)
@@ -3010,11 +3482,16 @@ class _TimelinePanelState extends State<TimelinePanel> {
                   if (_isTrackpadPanZooming || isLocked) return;
                   if (details.delta.dx.abs() > 0.01) {
                     final deltaSec = details.delta.dx / pps;
-                    final duration = layer.endSec - layer.startSec;
                     final snappedStart = _snapTime(layer.startSec + deltaSec,
                         ignoreId: layer.id);
-                    layer.startSec = snappedStart;
-                    layer.endSec = snappedStart + duration;
+                    final actualDelta = snappedStart - layer.startSec;
+                    if (isNest) {
+                      layer.shiftTiming(actualDelta);
+                    } else {
+                      final duration = layer.endSec - layer.startSec;
+                      layer.startSec = snappedStart;
+                      layer.endSec = snappedStart + duration;
+                    }
                     widget.onLayerChanged();
                   }
                   _verticalDragAccum += details.delta.dy;
@@ -3091,14 +3568,23 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                 ),
                               ),
                             const SizedBox(width: 4),
+                            if (isNest) ...[
+                              const Icon(Icons.folder_copy_rounded,
+                                  size: 11, color: Colors.white),
+                              const SizedBox(width: 4),
+                            ],
                             Expanded(
                               child: Text(
-                                layer.name,
+                                isNest
+                                    ? '${layer.name} (${layer.nestedChildren.length} layers)'
+                                    : layer.name,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
                                   fontSize: 9.5,
-                                  fontWeight: FontWeight.w500,
+                                  fontWeight: isNest
+                                      ? FontWeight.bold
+                                      : FontWeight.w500,
                                   color: layer.isVisible
                                       ? Colors.white
                                       : Colors.white38,
@@ -3284,4 +3770,45 @@ class _WaveformPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _WaveformPainter oldDelegate) =>
       oldDelegate.seed != seed || oldDelegate.color != color;
+}
+
+
+class _MarkerPinPainter extends CustomPainter {
+  final Color color;
+  final bool hasNote;
+
+  _MarkerPinPainter({required this.color, required this.hasNote});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    final path = Path()
+      ..moveTo(2, 1)
+      ..lineTo(w - 2, 1)
+      ..lineTo(w - 2, h * 0.58)
+      ..lineTo(w * 0.5, h - 1)
+      ..lineTo(2, h * 0.58)
+      ..close();
+
+    final fillPaint = Paint()
+      ..color = color
+      ..style = PaintingStyle.fill;
+    final borderPaint = Paint()
+      ..color = Colors.black.withAlpha(200)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.0;
+
+    canvas.drawPath(path, fillPaint);
+    canvas.drawPath(path, borderPaint);
+
+    if (hasNote) {
+      final dotPaint = Paint()..color = Colors.black.withAlpha(190);
+      canvas.drawCircle(Offset(w * 0.5, h * 0.34), 1.8, dotPaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _MarkerPinPainter oldDelegate) =>
+      oldDelegate.color != color || oldDelegate.hasNote != hasNote;
 }
