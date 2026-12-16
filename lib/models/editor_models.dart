@@ -120,54 +120,151 @@ class VideoClipItem {
 }
 
 class LayerStyle {
+  double scale;
   double rotation;
   double opacity;
   double fadeInSec;
   double fadeOutSec;
+  double anchorX;
+  double anchorY;
 
-  // Shape & Text Stroke Controls
+  // Premiere Pro Text Formatting & Typography
+  bool isItalic;
+  bool isUnderline;
+  bool isRtl;
+  String verticalAlign; // 'top', 'middle', 'bottom'
+
+  // Appearance: Fill, Stroke, Background Box, Drop Shadow
+  bool hasFill;
   bool hasStroke;
   String strokeColor; // #RRGGBB
   double strokeWidth; // px
+  bool hasBackground;
+  String bgColor; // #RRGGBB
+  double bgPaddingH;
+  double bgPaddingV;
+  double bgCornerRadius;
+  bool hasShadow;
+  String shadowColor; // #RRGGBB
+  double shadowBlur;
+  double shadowOffsetX;
+  double shadowOffsetY;
+  double shadowOpacity;
 
   LayerStyle({
+    this.scale = 1.0,
     this.rotation = 0.0,
     this.opacity = 1.0,
     this.fadeInSec = 0.0,
     this.fadeOutSec = 0.0,
+    this.anchorX = 0.0,
+    this.anchorY = 0.0,
+    this.isItalic = false,
+    this.isUnderline = false,
+    this.isRtl = false,
+    this.verticalAlign = 'middle',
+    this.hasFill = true,
     this.hasStroke = false,
-    this.strokeColor = '#FFFFFF',
+    this.strokeColor = '#000000',
     this.strokeWidth = 3.0,
+    this.hasBackground = true,
+    this.bgColor = '#000000',
+    this.bgPaddingH = 12.0,
+    this.bgPaddingV = 6.0,
+    this.bgCornerRadius = 6.0,
+    this.hasShadow = false,
+    this.shadowColor = '#000000',
+    this.shadowBlur = 6.0,
+    this.shadowOffsetX = 3.0,
+    this.shadowOffsetY = 3.0,
+    this.shadowOpacity = 0.75,
   });
 
   LayerStyle copy() => LayerStyle(
+        scale: scale,
         rotation: rotation,
         opacity: opacity,
         fadeInSec: fadeInSec,
         fadeOutSec: fadeOutSec,
+        anchorX: anchorX,
+        anchorY: anchorY,
+        isItalic: isItalic,
+        isUnderline: isUnderline,
+        isRtl: isRtl,
+        verticalAlign: verticalAlign,
+        hasFill: hasFill,
         hasStroke: hasStroke,
         strokeColor: strokeColor,
         strokeWidth: strokeWidth,
+        hasBackground: hasBackground,
+        bgColor: bgColor,
+        bgPaddingH: bgPaddingH,
+        bgPaddingV: bgPaddingV,
+        bgCornerRadius: bgCornerRadius,
+        hasShadow: hasShadow,
+        shadowColor: shadowColor,
+        shadowBlur: shadowBlur,
+        shadowOffsetX: shadowOffsetX,
+        shadowOffsetY: shadowOffsetY,
+        shadowOpacity: shadowOpacity,
       );
 
   JsonMap toJson() => {
+        'scale': scale,
         'rotation': rotation,
         'opacity': opacity,
         'fadeInSec': fadeInSec,
         'fadeOutSec': fadeOutSec,
+        'anchorX': anchorX,
+        'anchorY': anchorY,
+        'isItalic': isItalic,
+        'isUnderline': isUnderline,
+        'isRtl': isRtl,
+        'verticalAlign': verticalAlign,
+        'hasFill': hasFill,
         'hasStroke': hasStroke,
         'strokeColor': strokeColor,
         'strokeWidth': strokeWidth,
+        'hasBackground': hasBackground,
+        'bgColor': bgColor,
+        'bgPaddingH': bgPaddingH,
+        'bgPaddingV': bgPaddingV,
+        'bgCornerRadius': bgCornerRadius,
+        'hasShadow': hasShadow,
+        'shadowColor': shadowColor,
+        'shadowBlur': shadowBlur,
+        'shadowOffsetX': shadowOffsetX,
+        'shadowOffsetY': shadowOffsetY,
+        'shadowOpacity': shadowOpacity,
       };
 
   factory LayerStyle.fromJson(JsonMap j) => LayerStyle(
+        scale: (j['scale'] ?? 1.0).toDouble(),
         rotation: (j['rotation'] ?? 0.0).toDouble(),
         opacity: (j['opacity'] ?? 1.0).toDouble(),
         fadeInSec: (j['fadeInSec'] ?? 0.0).toDouble(),
         fadeOutSec: (j['fadeOutSec'] ?? 0.0).toDouble(),
+        anchorX: (j['anchorX'] ?? 0.0).toDouble(),
+        anchorY: (j['anchorY'] ?? 0.0).toDouble(),
+        isItalic: j['isItalic'] ?? false,
+        isUnderline: j['isUnderline'] ?? false,
+        isRtl: j['isRtl'] ?? false,
+        verticalAlign: j['verticalAlign'] ?? 'middle',
+        hasFill: j['hasFill'] ?? true,
         hasStroke: j['hasStroke'] ?? false,
-        strokeColor: j['strokeColor'] ?? '#FFFFFF',
+        strokeColor: j['strokeColor'] ?? '#000000',
         strokeWidth: (j['strokeWidth'] ?? 3.0).toDouble(),
+        hasBackground: j['hasBackground'] ?? true,
+        bgColor: j['bgColor'] ?? '#000000',
+        bgPaddingH: (j['bgPaddingH'] ?? 12.0).toDouble(),
+        bgPaddingV: (j['bgPaddingV'] ?? 6.0).toDouble(),
+        bgCornerRadius: (j['bgCornerRadius'] ?? 6.0).toDouble(),
+        hasShadow: j['hasShadow'] ?? false,
+        shadowColor: j['shadowColor'] ?? '#000000',
+        shadowBlur: (j['shadowBlur'] ?? 6.0).toDouble(),
+        shadowOffsetX: (j['shadowOffsetX'] ?? 3.0).toDouble(),
+        shadowOffsetY: (j['shadowOffsetY'] ?? 3.0).toDouble(),
+        shadowOpacity: (j['shadowOpacity'] ?? 0.75).toDouble(),
       );
 }
 
