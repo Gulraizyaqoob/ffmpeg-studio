@@ -435,20 +435,26 @@ class AiToolsService {
 
       if (hasGemini) {
         onProgress?.call(
-            'Gemini AI listening to audio & correcting words...', 0.93);
+            'Gemini Audio Sync-Lock: processing chunks...', 0.90);
         final audioStatus = await _transcribeAudioWithGemini(
           tempWavPath,
           finalSrtPath,
           languageCode: language,
+          onProgress: (msg, pVal) {
+            onProgress?.call(msg, (0.90 + pVal * 0.08).clamp(0.90, 0.98));
+          },
         );
         if (!audioStatus.startsWith('Gemini Error')) {
           lastCaptionReport = audioStatus;
           geminiNote = ' ($audioStatus)';
         } else {
-          onProgress?.call('Gemini audio fallback -> text proofread...', 0.95);
+          onProgress?.call('Gemini Sync-Lock fallback -> text proofread...', 0.94);
           final textStatus = await _proofreadSrtWithGemini(
             finalSrtPath,
             toRomanUrdu: isRomanUrdu,
+            onProgress: (msg, pVal) {
+              onProgress?.call(msg, (0.94 + pVal * 0.05).clamp(0.94, 0.99));
+            },
           );
           if (!textStatus.startsWith('Gemini Error')) {
             lastCaptionReport = textStatus;
@@ -733,6 +739,9 @@ class AiToolsService {
           videoPath,
           tempSrtPath,
           languageCode: languageCode,
+          onProgress: (msg, pVal) {
+            onProgress?.call(msg, (0.15 + pVal * 0.78).clamp(0.15, 0.93));
+          },
         );
         if (_cancelRequested) {
           return (
@@ -782,6 +791,9 @@ class AiToolsService {
       final textStatus = await _proofreadSrtWithGemini(
         tempSrtPath,
         toRomanUrdu: isRomanUrdu,
+        onProgress: (msg, pVal) {
+          onProgress?.call(msg, (0.55 + pVal * 0.42).clamp(0.55, 0.97));
+        },
       );
 
       if (_cancelRequested) {
@@ -905,11 +917,93 @@ class AiToolsService {
     return parsed;
   }
 
-  /// Sends compressed audio (~32kbps MP3) + Whisper timestamps to Gemini Flash (with model cascade + JSON output)
+  /// Validates that Gemini returned an EXACT 1-to-1 line match without merging/shifting slots.
+  static bool _isStrictSyncMatch(
+    Map<int, String> map,
+    List<CaptionItem> batch,
+  ) {
+    if (map.length != batch.length) return false;
+    int suspiciousDrifts = 0;
+    int origTotalWords = 0;
+    int newTotalWords = 0;
+
+    for (int i = 0; i < batch.length; i++) {
+      final fixed = map[i + 1]?.trim() ?? '';
+      if (fixed.isEmpty) return false;
+
+      final origWords = batch[i]
+          .text
+          .replaceAll('\n', ' ')
+          .trim()
+          .split(RegExp(r'\s+'))
+          .where((w) => w.isNotEmpty)
+          .length;
+      final newWords = fixed
+          .replaceAll('\n', ' ')
+          .trim()
+          .split(RegExp(r'\s+'))
+          .where((w) => w.isNotEmpty)
+          .length;
+
+      origTotalWords += origWords;
+      newTotalWords += newWords;
+
+      // Flag severe per-slot word-count jump (classic sign of merged/shifted subtitles)
+      if (origWords >= 3 && (newWords > origWords * 3 + 2)) {
+        suspiciousDrifts++;
+      }
+    }
+
+    if (origTotalWords >= 8) {
+      final ratio = newTotalWords / origTotalWords;
+      if (ratio < 0.35 || ratio > 2.6) return false;
+    }
+
+    if (batch.length >= 4 && suspiciousDrifts > (batch.length * 0.35).ceil()) {
+      return false;
+    }
+    return true;
+  }
+
+  /// Splits captions into small Sync-Lock windows (max 12 lines OR max 35 seconds per audio slice)
+  /// so Gemini Flash / Flash-Lite NEVER merges lines or shifts timestamps!
+  static List<List<CaptionItem>> _buildSyncLockChunks(
+    List<CaptionItem> captions, {
+    int maxLinesPerChunk = 12,
+    double maxSecondsPerChunk = 35.0,
+  }) {
+    final chunks = <List<CaptionItem>>[];
+    if (captions.isEmpty) return chunks;
+
+    var current = <CaptionItem>[];
+    for (final cap in captions) {
+      if (current.isEmpty) {
+        current.add(cap);
+        continue;
+      }
+      final spanSec = cap.endSec - current.first.startSec;
+      if (current.length >= maxLinesPerChunk || spanSec > maxSecondsPerChunk) {
+        chunks.add(current);
+        current = <CaptionItem>[cap];
+      } else {
+        current.add(cap);
+      }
+    }
+    if (current.isNotEmpty) {
+      chunks.add(current);
+    }
+    return chunks;
+  }
+
+  /// Strict Sync-Lock Chunked Audio Transcription with Gemini Flash:
+  /// - Slices audio into short 30-35s / <=12-slot windows (sample-accurate PCM WAV seeking)
+  /// - Enforces EXACT N/N slot count + word-drift guard so timestamps NEVER shift
+  /// - Automatically falls back per-chunk to 1-to-1 text proofreading (never drops whole video!)
   static Future<String> _transcribeAudioWithGemini(
     String wavPath,
     String srtPath, {
     required String languageCode,
+    void Function(String msg, double progress)? onProgress,
   }) async {
     final key = geminiApiKey.trim();
     if (key.isEmpty) return 'Gemini Error: Empty API Key';
@@ -917,133 +1011,255 @@ class AiToolsService {
     final captions = await loadCaptionsFromSrt(srtPath);
     if (captions.isEmpty) return 'No captions';
 
-    final tempMp3 = p.join(
-      Directory.systemTemp.path,
-      'ff_gemini_audio_${DateTime.now().microsecondsSinceEpoch}.mp3',
-    );
+    final isRomanUrdu = languageCode == 'ur-roman';
+    final langName = supportedLanguages[languageCode] ?? 'the spoken language';
+    final workDir = await Directory.systemTemp.createTemp('ff_gemini_sync_');
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 25);
 
     try {
-      final compRes = await Process.run(FFmpegService.ffmpegPath, [
-        '-y',
-        '-i',
-        wavPath,
-        '-vn',
-        '-ac',
-        '1',
-        '-ar',
-        '16000',
-        '-b:a',
-        '32k',
-        tempMp3,
-      ]);
-      if (compRes.exitCode != 0 || !File(tempMp3).existsSync()) {
-        return 'Gemini Error: Audio compression failed';
+      // Ensure we have a fast, sample-accurate 16kHz mono PCM WAV for instant chunk slicing
+      String sourceWav = wavPath;
+      if (!wavPath.toLowerCase().endsWith('.wav')) {
+        final normWav = p.join(workDir.path, 'full_16k.wav');
+        final normRes = await Process.run(FFmpegService.ffmpegPath, [
+          '-y',
+          '-i',
+          wavPath,
+          '-vn',
+          '-ac',
+          '1',
+          '-ar',
+          '16000',
+          '-c:a',
+          'pcm_s16le',
+          normWav,
+        ]);
+        if (normRes.exitCode != 0 || !File(normWav).existsSync()) {
+          return 'Gemini Error: Audio extraction failed';
+        }
+        sourceWav = normWav;
       }
 
-      final audioBytes = await File(tempMp3).readAsBytes();
-      if (audioBytes.length > 14 * 1024 * 1024) {
-        return 'Gemini Error: Audio too long for inline upload';
-      }
+      final chunks = _buildSyncLockChunks(
+        captions,
+        maxLinesPerChunk: 12,
+        maxSecondsPerChunk: 35.0,
+      );
 
-      final base64Audio = base64Encode(audioBytes);
-      final isRomanUrdu = languageCode == 'ur-roman';
-      final langName = supportedLanguages[languageCode] ?? 'the spoken language';
-
-      final slotList = [
-        for (int i = 0; i < captions.length; i++)
-          '${i + 1} [${captions[i].startSec.toStringAsFixed(2)}s-${captions[i].endSec.toStringAsFixed(2)}s]: ${captions[i].text.replaceAll('\n', ' ').trim()}'
-      ].join('\n');
-
-      final instruction = isRomanUrdu
-          ? 'You are an expert Pakistani Roman Urdu subtitle transcriber.\n'
-              'Listen carefully to the attached audio track. Below are ${captions.length} numbered subtitle time slots with rough speech-to-text drafts that may contain misheard words or wrong spellings.\n'
-              'Transcribe what the speaker ACTUALLY says in each time slot into 100% accurate, natural Pakistani Roman Urdu.\n\n'
-              '$_romanUrduStyleGuide\n\n'
-              'OUTPUT FORMAT:\n'
-              '- Trust the AUDIO over the rough draft whenever the draft misheard a word.\n'
-              '- Return a valid JSON array with EXACTLY ${captions.length} objects in order: [{"id": 1, "text": "..."}, ...].\n'
-              '- Do NOT include timestamps inside "text".\n\n'
-              'SLOTS:\n$slotList'
-          : 'You are an expert multilingual subtitle transcriber.\n'
-              'Listen carefully to the attached audio track (language: $langName). Below are ${captions.length} numbered subtitle time slots with rough speech-to-text drafts.\n'
-              'Transcribe what the speaker ACTUALLY says in each time slot in its original spoken language and script.\n'
-              'Rules:\n'
-              '1. Trust the AUDIO over the rough draft whenever a word was misheard.\n'
-              '2. Do NOT translate into another language.\n'
-              '3. Return a valid JSON array with EXACTLY ${captions.length} objects: [{"id": 1, "text": "..."}, ...].\n\n'
-              'SLOTS:\n$slotList';
-
-      String lastError = 'No response';
       final models = await _resolveGeminiModels(client, key);
+      String? preferredModel;
+      String? usedModel;
+      String lastError = 'No response';
+      int audioSyncedLines = 0;
+      int textFallbackLines = 0;
+      int processedLines = 0;
 
-      for (final model in models) {
+      for (int cIdx = 0; cIdx < chunks.length; cIdx++) {
         if (_cancelRequested) return 'Gemini Error: Cancelled';
-        try {
-          final resp = await _postGeminiJson(
-            client: client,
-            model: model,
-            apiKey: key,
-            payload: {
-              'contents': [
-                {
-                  'parts': [
-                    {
-                      'inline_data': {
-                        'mime_type': 'audio/mp3',
-                        'data': base64Audio,
-                      }
+        final batch = chunks[cIdx];
+
+        if (cIdx > 0) {
+          await Future.delayed(const Duration(milliseconds: 400));
+        }
+
+        onProgress?.call(
+          'Gemini Sync-Lock: chunk ${cIdx + 1}/${chunks.length} ($processedLines/${captions.length} lines)...',
+          (cIdx / chunks.length).clamp(0.05, 0.95),
+        );
+
+        final chunkStart = math.max(0.0, batch.first.startSec - 0.35);
+        final chunkEnd = batch.last.endSec + 0.35;
+        final chunkDur = (chunkEnd - chunkStart).clamp(0.5, 90.0);
+        final chunkMp3 = p.join(workDir.path, 'chunk_$cIdx.mp3');
+
+        final sliceRes = await Process.run(FFmpegService.ffmpegPath, [
+          '-y',
+          '-ss',
+          chunkStart.toStringAsFixed(3),
+          '-i',
+          sourceWav,
+          '-t',
+          chunkDur.toStringAsFixed(3),
+          '-vn',
+          '-ac',
+          '1',
+          '-ar',
+          '16000',
+          '-b:a',
+          '32k',
+          chunkMp3,
+        ]);
+
+        bool chunkSolvedByAudio = false;
+        bool invalidKeyHit = false;
+
+        if (sliceRes.exitCode == 0 && File(chunkMp3).existsSync()) {
+          final audioBytes = await File(chunkMp3).readAsBytes();
+          if (audioBytes.isNotEmpty && audioBytes.length <= 10 * 1024 * 1024) {
+            final base64Audio = base64Encode(audioBytes);
+
+            final slotList = [
+              for (int i = 0; i < batch.length; i++)
+                '${i + 1} [${math.max(0.0, batch[i].startSec - chunkStart).toStringAsFixed(2)}s-${math.max(0.0, batch[i].endSec - chunkStart).toStringAsFixed(2)}s]: ${batch[i].text.replaceAll('\n', ' ').trim()}'
+            ].join('\n');
+
+            final syncLockRules =
+                'STRICT SYNC-LOCK RULES (CRITICAL — DO NOT VIOLATE):\n'
+                '- There are EXACTLY ${batch.length} numbered slots (IDs 1 through ${batch.length}).\n'
+                '- NEVER merge two slots into one and NEVER split or move words across slot boundaries.\n'
+                '- Slot #k MUST contain ONLY the words spoken during slot #k (matching the timing and boundary of draft #k).\n'
+                '- Use the attached audio ONLY to correct misheard words, broken English loanwords, and spelling inside each exact slot.\n'
+                '- Return a JSON array of EXACTLY ${batch.length} objects: [{"id": 1, "text": "..."}, ..., {"id": ${batch.length}, "text": "..."}].\n'
+                '- Do NOT include timestamps inside "text".';
+
+            final instruction = isRomanUrdu
+                ? 'You are an expert Pakistani Roman Urdu subtitle editor.\n'
+                    'Listen carefully to this short audio clip and correct the ${batch.length} rough Whisper subtitle slots below into 100% accurate, natural Pakistani Roman Urdu (keeping spoken English words in proper English spelling).\n\n'
+                    '$_romanUrduStyleGuide\n\n'
+                    '$syncLockRules\n\n'
+                    'SLOTS:\n$slotList'
+                : 'You are an expert multilingual subtitle editor (language: $langName).\n'
+                    'Listen carefully to this short audio clip and correct the ${batch.length} rough Whisper subtitle slots below in their original spoken language and script (do NOT translate).\n\n'
+                    '$syncLockRules\n\n'
+                    'SLOTS:\n$slotList';
+
+            final modelOrder = <String>[
+              if (preferredModel != null) preferredModel,
+              for (final m in models)
+                if (m != preferredModel) m,
+            ];
+
+            for (final model in modelOrder) {
+              if (_cancelRequested) return 'Gemini Error: Cancelled';
+              for (int attempt = 0; attempt < 2; attempt++) {
+                try {
+                  final resp = await _postGeminiJson(
+                    client: client,
+                    model: model,
+                    apiKey: key,
+                    payload: {
+                      'contents': [
+                        {
+                          'parts': [
+                            {
+                              'inline_data': {
+                                'mime_type': 'audio/mp3',
+                                'data': base64Audio,
+                              }
+                            },
+                            {'text': instruction},
+                          ]
+                        }
+                      ],
+                      'generationConfig': {
+                        'temperature': 0.05,
+                        'maxOutputTokens': 4096,
+                        'responseMimeType': 'application/json',
+                      },
                     },
-                    {'text': instruction},
-                  ]
+                    timeout: const Duration(seconds: 60),
+                  );
+
+                  if (resp.statusCode == 429 && attempt == 0) {
+                    await Future.delayed(const Duration(milliseconds: 1600));
+                    continue;
+                  }
+
+                  if (resp.statusCode != 200) {
+                    final detail =
+                        _formatGeminiHttpError(resp.statusCode, resp.body);
+                    lastError = '$model ($detail)';
+                    if (resp.statusCode == 400 &&
+                        detail.toLowerCase().contains('api key')) {
+                      invalidKeyHit = true;
+                    }
+                    break;
+                  }
+
+                  final decoded = jsonDecode(resp.body);
+                  final text = _extractGeminiText(decoded);
+                  if (text == null || text.isEmpty) {
+                    lastError = '$model (Empty AI reply)';
+                    break;
+                  }
+
+                  final map = _parseGeminiIndexedLines(text, batch.length);
+                  if (_isStrictSyncMatch(map, batch)) {
+                    for (int j = 0; j < batch.length; j++) {
+                      final fixed = map[j + 1]!.trim();
+                      batch[j].text = isRomanUrdu
+                          ? _finalizeRomanUrduLine(fixed)
+                          : fixed;
+                    }
+                    preferredModel = model;
+                    usedModel = model;
+                    audioSyncedLines += batch.length;
+                    chunkSolvedByAudio = true;
+                    break;
+                  }
+
+                  lastError =
+                      '$model (Sync-Lock rejected ${map.length}/${batch.length} mismatch)';
+                  break;
+                } catch (e) {
+                  lastError = '$model ($e)';
+                  break;
                 }
-              ],
-              'generationConfig': {
-                'temperature': 0.1,
-                'maxOutputTokens': 8192,
-                'responseMimeType': 'application/json',
-              },
-            },
-            timeout: const Duration(seconds: 90),
-          );
-          if (resp.statusCode != 200) {
-            final detail = _formatGeminiHttpError(resp.statusCode, resp.body);
-            lastError = '$model ($detail)';
-            if (resp.statusCode == 400 &&
-                detail.toLowerCase().contains('api key')) {
-              break;
+              }
+
+              if (chunkSolvedByAudio || invalidKeyHit) break;
             }
-            continue;
           }
+        }
 
-          final decoded = jsonDecode(resp.body);
-          final text = _extractGeminiText(decoded);
-          if (text == null || text.isEmpty) {
-            lastError = '$model (Empty AI reply)';
-            continue;
-          }
+        if (invalidKeyHit) {
+          return 'Gemini Error: $lastError';
+        }
 
-          final map = _parseGeminiIndexedLines(text, captions.length);
-          if (map.isNotEmpty) {
-            int updatedCount = 0;
-            for (int i = 0; i < captions.length; i++) {
-              final fixed = map[i + 1];
-              if (fixed != null && fixed.isNotEmpty) {
-                captions[i].text = isRomanUrdu
-                    ? _finalizeRomanUrduLine(fixed)
-                    : fixed;
-                updatedCount++;
+        // Per-chunk 1-to-1 text fallback (preserves exact timestamps if audio chunk had mismatch/rate-limit)
+        if (!chunkSolvedByAudio && !_cancelRequested) {
+          final rawLines =
+              batch.map((c) => c.text.replaceAll('\n', ' ').trim()).toList();
+          final textRes = await _fetchGeminiProofreadBatch(
+            rawLines,
+            toRomanUrdu: isRomanUrdu,
+          );
+          if (textRes.lines != null && textRes.lines!.length == batch.length) {
+            usedModel ??= textRes.model;
+            for (int j = 0; j < batch.length; j++) {
+              final fixed = textRes.lines![j].trim();
+              if (fixed.isNotEmpty) {
+                batch[j].text =
+                    isRomanUrdu ? _finalizeRomanUrduLine(fixed) : fixed;
+                textFallbackLines++;
               } else if (isRomanUrdu) {
-                captions[i].text = _finalizeRomanUrduLine(captions[i].text);
+                batch[j].text = _finalizeRomanUrduLine(batch[j].text);
               }
             }
-            await saveCaptionsToSrt(srtPath, captions);
-            return 'Gemini Audio ($model): $updatedCount/${captions.length} lines';
+          } else if (isRomanUrdu) {
+            for (int j = 0; j < batch.length; j++) {
+              batch[j].text = _finalizeRomanUrduLine(batch[j].text);
+            }
+            if (textRes.error != null) lastError = textRes.error!;
           }
-          lastError = '$model (Could not parse AI JSON)';
-        } catch (e) {
-          lastError = '$model ($e)';
         }
+
+        processedLines += batch.length;
+      }
+
+      final totalSynced = audioSyncedLines + textFallbackLines;
+      if (totalSynced > 0) {
+        await saveCaptionsToSrt(srtPath, captions);
+        final modeTag = textFallbackLines == 0
+            ? 'Gemini Audio Sync-Lock'
+            : (audioSyncedLines > 0
+                ? 'Gemini Sync-Lock ($audioSyncedLines audio + $textFallbackLines text)'
+                : 'Gemini Text Sync-Lock');
+        onProgress?.call(
+          'Synced $totalSynced/${captions.length} lines!',
+          1.0,
+        );
+        return '$modeTag (${usedModel ?? "gemini"}): $totalSynced/${captions.length} lines';
       }
 
       return 'Gemini Error: $lastError';
@@ -1052,7 +1268,7 @@ class AiToolsService {
     } finally {
       client.close(force: true);
       try {
-        if (File(tempMp3).existsSync()) File(tempMp3).deleteSync();
+        if (workDir.existsSync()) workDir.deleteSync(recursive: true);
       } catch (_) {}
     }
   }
@@ -2700,6 +2916,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
   static Future<String> _proofreadSrtWithGemini(
     String srtPath, {
     bool toRomanUrdu = false,
+    void Function(String msg, double progress)? onProgress,
   }) async {
     final captions = await loadCaptionsFromSrt(srtPath);
     if (captions.isEmpty) return 'No captions';
@@ -2707,13 +2924,19 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     int updatedCount = 0;
     String? lastError;
     String usedModel = 'gemini';
-    const batchSize = 40;
+    const batchSize = 20;
+    final totalBatches = (captions.length / batchSize).ceil();
 
     for (int i = 0; i < captions.length; i += batchSize) {
       if (_cancelRequested) break;
+      final batchNum = (i ~/ batchSize) + 1;
       if (i > 0) {
         await Future.delayed(const Duration(milliseconds: 350));
       }
+      onProgress?.call(
+        'Gemini Text Sync-Lock: batch $batchNum/$totalBatches...',
+        (i / captions.length).clamp(0.05, 0.95),
+      );
       final end = (i + batchSize).clamp(0, captions.length);
       final batch = captions.sublist(i, end);
       final rawLines =
@@ -2742,7 +2965,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
 
     if (updatedCount > 0) {
       await saveCaptionsToSrt(srtPath, captions);
-      return 'Gemini AI ($usedModel): $updatedCount/${captions.length} lines';
+      return 'Gemini AI Sync-Lock ($usedModel): $updatedCount/${captions.length} lines';
     }
     return 'Gemini Error: ${lastError ?? "No response"}';
   }
@@ -2761,16 +2984,20 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
         for (int i = 0; i < lines.length; i++) '${i + 1}: ${lines[i]}'
       ].join('\n');
 
+      final syncRules =
+          'STRICT 1-TO-1 LINE LOCK (CRITICAL):\n'
+          '- NEVER merge two lines into one and NEVER move words from line #k to line #k-1 or #k+1.\n'
+          '- Return a valid JSON array with EXACTLY ${lines.length} objects in order: [{"id": 1, "text": "..."}, ..., {"id": ${lines.length}, "text": "..."}].';
+
       final prompt = toRomanUrdu
           ? 'You are an expert Pakistani Urdu & Roman Urdu subtitle editor.\n'
-              'Read ALL ${lines.length} lines together for full context, fix any Whisper speech-to-text errors, and convert EVERY line into 100% accurate, natural Pakistani Roman Urdu.\n\n'
+              'Read ALL ${lines.length} lines together for context, fix any Whisper speech-to-text errors, and convert EVERY single line 1-to-1 into natural Pakistani Roman Urdu (keeping English words in proper English spelling).\n\n'
               '$_romanUrduStyleGuide\n\n'
-              'OUTPUT FORMAT:\n'
-              'Return a valid JSON array with EXACTLY ${lines.length} objects in order: [{"id": 1, "text": "..."}, ...].\n\n'
+              '$syncRules\n\n'
               'INPUT LINES:\n$numberedInput'
           : 'You are an expert multilingual subtitle proofreader.\n'
-              'Fix ONLY spelling, punctuation, spacing, and obvious speech-to-text errors in the exact same language and script.\n'
-              'Return a valid JSON array with EXACTLY ${lines.length} objects in order: [{"id": 1, "text": "..."}, ...].\n\n'
+              'Fix ONLY spelling, punctuation, spacing, and obvious speech-to-text errors in the exact same language and script.\n\n'
+              '$syncRules\n\n'
               'INPUT LINES:\n$numberedInput';
 
       String lastErr = 'No response';
@@ -2794,8 +3021,8 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
                 }
               ],
               'generationConfig': {
-                'temperature': 0.1,
-                'maxOutputTokens': 8192,
+                'temperature': 0.05,
+                'maxOutputTokens': 4096,
                 'responseMimeType': 'application/json',
               },
             },
@@ -2819,17 +3046,24 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
           }
 
           final map = _parseGeminiIndexedLines(text, lines.length);
-          if (map.isNotEmpty) {
-            final result = List<String>.from(lines);
+          // Strict 1-to-1 count guard: accept ONLY if every single ID 1..N is present and non-empty
+          bool exactMatch = map.length == lines.length;
+          if (exactMatch) {
             for (int i = 0; i < lines.length; i++) {
-              final fixed = map[i + 1];
-              if (fixed != null && fixed.isNotEmpty) {
-                result[i] = fixed;
+              if ((map[i + 1]?.trim() ?? '').isEmpty) {
+                exactMatch = false;
+                break;
               }
             }
+          }
+          if (exactMatch) {
+            final result = [
+              for (int i = 0; i < lines.length; i++) map[i + 1]!.trim()
+            ];
             return (lines: result, error: null, model: model);
           }
-          lastErr = '$model Parse failed';
+          lastErr =
+              '$model (Line-Lock rejected ${map.length}/${lines.length} mismatch)';
         } catch (e) {
           lastErr = '$model: $e';
         }
@@ -2841,17 +3075,175 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     }
   }
 
-  /// Converts Urdu SRT lines using our curated 4,352-word + 214-phrase Pakistani Roman Urdu engine directly.
-  /// (No longer hijacked by Google Translate dt=rm which produced awkward IPA like "mīṉ" -> "min"!)
+  /// Converts Urdu SRT lines using our 4,700+ word Pakistani Roman Urdu + English-in-Urdu engine,
+  /// PLUS a Zero-Key Smart English Loanword Auto-Detector for any unseen English words written in Urdu script!
   static Future<void> _convertSrtToRomanUrdu(String srtPath) async {
     final captions = await loadCaptionsFromSrt(srtPath);
     if (captions.isEmpty) return;
 
+    // Pass 1: Collect unique Urdu-script words not yet in our curated dictionary
+    final unknownUrduWords = <String>{};
     for (final cap in captions) {
-      cap.text = _finalizeRomanUrduLine(cap.text);
+      if (RegExp(r'[\u0600-\u06FF]').hasMatch(cap.text)) {
+        _urduToRoman(cap.text, outUnknownWords: unknownUrduWords);
+      }
+    }
+
+    // Pass 2: If internet is available, auto-detect which unknown Urdu-script words are actually English loanwords
+    // (e.g. "انٹر" -> "enter", "اٹیک" -> "attack", "پراٹیکٹ" -> "protect") via consonant-skeleton phonetic matching!
+    Map<String, String> detectedEnglish = const {};
+    if (unknownUrduWords.isNotEmpty) {
+      detectedEnglish =
+          await _detectOnlineEnglishLoanwords(unknownUrduWords.toList());
+    }
+
+    // Pass 3: Convert all captions cleanly with detected English words preserved in real English spelling
+    for (final cap in captions) {
+      cap.text = _finalizeRomanUrduLine(
+        cap.text,
+        extraEnglishMap: detectedEnglish,
+      );
     }
 
     await saveCaptionsToSrt(srtPath, captions);
+  }
+
+  static String _consonantSkeleton(String s) {
+    var out = s.toLowerCase().replaceAll(RegExp(r'[^a-z]'), '');
+    out = out
+        .replaceAll('ph', 'f')
+        .replaceAll('ck', 'k')
+        .replaceAll('qu', 'k')
+        .replaceAll('x', 'ks')
+        .replaceFirst(RegExp(r'^ps'), 's')
+        .replaceFirst(RegExp(r'^kn'), 'n')
+        .replaceFirst(RegExp(r'^wr'), 'r')
+        .replaceAll('ch', 'c')
+        .replaceAll('sh', 's')
+        .replaceAll('th', 't')
+        .replaceAll('gh', 'g')
+        .replaceAll(RegExp(r'c(?=[eiy])'), 's')
+        .replaceAll('c', 'k')
+        .replaceAll('q', 'k')
+        .replaceAll('z', 's')
+        .replaceAll('v', 'w')
+        .replaceAll(RegExp(r'g(?=[eiy])'), 'j')
+        .replaceAll(RegExp(r'[aeiouhyw]'), '');
+    return out.replaceAllMapped(RegExp(r'(.)\1+'), (m) => m.group(1)!);
+  }
+
+  static int _levenshtein(String a, String b) {
+    if (a == b) return 0;
+    if (a.isEmpty) return b.length;
+    if (b.isEmpty) return a.length;
+    var prev = List<int>.generate(b.length + 1, (j) => j);
+    for (int i = 1; i <= a.length; i++) {
+      final curr = List<int>.filled(b.length + 1, 0);
+      curr[0] = i;
+      for (int j = 1; j <= b.length; j++) {
+        final cost = a.codeUnitAt(i - 1) == b.codeUnitAt(j - 1) ? 0 : 1;
+        curr[j] = math.min(
+          math.min(curr[j - 1] + 1, prev[j] + 1),
+          prev[j - 1] + cost,
+        );
+      }
+      prev = curr;
+    }
+    return prev[b.length];
+  }
+
+  static bool _isPhoneticEnglishLoanword(
+    String romanPhonetic,
+    String englishCandidate,
+  ) {
+    var en = englishCandidate.trim();
+    if (en.toLowerCase().startsWith('to ')) {
+      en = en.substring(3).trim();
+    }
+    if (!RegExp(r'^[A-Za-z][A-Za-z\-]{2,}$').hasMatch(en)) return false;
+    final sk1 = _consonantSkeleton(romanPhonetic);
+    final sk2 = _consonantSkeleton(en);
+    if (sk1.length < 2 || sk2.length < 2) return false;
+    if (sk1[0] != sk2[0]) return false;
+    if (sk1 == sk2) return true;
+    final dist = _levenshtein(sk1, sk2);
+    final maxLen = math.max(sk1.length, sk2.length);
+    return (1.0 - (dist / maxLen)) >= 0.74;
+  }
+
+  /// Zero-Key Online English Loanword Auto-Detector:
+  /// Checks unknown Urdu-script words in batches and replaces ONLY genuine English loanwords
+  /// (whose English translation sounds acoustically identical to the Urdu pronunciation),
+  /// while leaving all native Urdu words untouched in Pakistani Roman Urdu!
+  static Future<Map<String, String>> _detectOnlineEnglishLoanwords(
+    List<String> unknownUrduWords,
+  ) async {
+    final result = <String, String>{};
+    if (unknownUrduWords.isEmpty) return result;
+
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+    const batchSize = 35;
+
+    try {
+      for (int i = 0; i < unknownUrduWords.length; i += batchSize) {
+        if (_cancelRequested) break;
+        final batch = unknownUrduWords.sublist(
+          i,
+          (i + batchSize).clamp(0, unknownUrduWords.length),
+        );
+        try {
+          final uri = Uri.https('translate.googleapis.com', '/translate_a/single', {
+            'client': 'gtx',
+            'sl': 'ur',
+            'tl': 'en',
+            'dt': 't',
+            'q': batch.join('\n'),
+          });
+          final req = await client.getUrl(uri);
+          req.headers.set('User-Agent', 'Mozilla/5.0');
+          final res = await req.close().timeout(const Duration(seconds: 8));
+          if (res.statusCode != 200) continue;
+
+          final body = await res.transform(utf8.decoder).join();
+          final decoded = jsonDecode(body);
+          if (decoded is! List || decoded.isEmpty || decoded[0] is! List) {
+            continue;
+          }
+
+          final translatedBuf = StringBuffer();
+          for (final seg in decoded[0] as List) {
+            if (seg is List && seg.isNotEmpty && seg[0] is String) {
+              translatedBuf.write(seg[0] as String);
+            }
+          }
+
+          final translatedLines = translatedBuf
+              .toString()
+              .replaceAll('\r\n', '\n')
+              .split('\n');
+          if (translatedLines.length != batch.length) continue;
+
+          for (int j = 0; j < batch.length; j++) {
+            final urduWord = batch[j];
+            var enWord = translatedLines[j].trim();
+            if (enWord.toLowerCase().startsWith('to ')) {
+              enWord = enWord.substring(3).trim();
+            }
+            if (enWord.isEmpty) continue;
+            final phonetic = _urduToRoman(urduWord);
+            if (_isPhoneticEnglishLoanword(phonetic, enWord)) {
+              result[urduWord] = enWord.toLowerCase();
+            }
+          }
+        } catch (_) {
+          // Offline or blocked -> gracefully keep offline dictionary + phonetic output
+          break;
+        }
+      }
+    } finally {
+      client.close(force: true);
+    }
+    return result;
   }
 
   static Future<List<String>?> _fetchOnlineRomanUrduBatch(
@@ -2902,13 +3294,16 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
 
   /// Cleans Unicode diacritics (e.g. from Google dt=rm), converts any leftover Urdu script,
   /// and normalizes academic transliterations into natural Pakistani Roman Urdu spelling.
-  static String _finalizeRomanUrduLine(String input) {
+  static String _finalizeRomanUrduLine(
+    String input, {
+    Map<String, String>? extraEnglishMap,
+  }) {
     if (input.trim().isEmpty) return input;
     String s = input;
 
     // 1. Convert any remaining Urdu / Arabic script characters first
     if (RegExp(r'[\u0600-\u06FF]').hasMatch(s)) {
-      s = _urduToRoman(s);
+      s = _urduToRoman(s, extraEnglishMap: extraEnglishMap);
     }
 
     // 2. Strip Unicode diacritics produced by academic romanizers (Google dt=rm etc.)
@@ -2977,6 +3372,9 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       'istimal': 'istemal', 'malum': 'maloom', 'taqriban': 'taqreeban',
       'yaqinan': 'yaqeenan', 'halanki': 'halanke', 'balki': 'balke',
       'taki': 'taake', 'varna': 'warna', 'filhal': 'filhaal',
+      'antr': 'enter', 'antar': 'enter', 'atect': 'attack', 'ateek': 'attack',
+      'ataik': 'attack', 'atreekt': 'attract', 'deefans': 'defense',
+      'saikalooji': 'psychology', 'kanfeedans': 'confidence',
     };
 
     s = s.replaceAllMapped(RegExp(r'\b[A-Za-z][A-Za-z\-]*\b'), (m) {
@@ -2994,8 +3392,12 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
   }
 
   /// High-Accuracy Offline Pakistani Urdu -> Roman Urdu Engine
-  /// (214 multi-word phrases + 4352 curated single words + suffix stemmer + smart phonetic vowel engine)
-  static String _urduToRoman(String input) {
+  /// (220+ multi-word phrases + 4,700+ curated Urdu & English-in-Urdu words + suffix stemmer + smart phonetic engine)
+  static String _urduToRoman(
+    String input, {
+    Map<String, String>? extraEnglishMap,
+    Set<String>? outUnknownWords,
+  }) {
     const phraseMap = <String, String>{
       'کوئی مسئلہ نہیں': 'koi masla nahi', 'زیادہ سے زیادہ': 'zyada se zyada', 'ایچ ٹی ایم ایل': 'HTML',
       'وعلیکم السلام': 'Walaikum Assalam', 'کوئی بات نہیں': 'koi baat nahi', 'السلام علیکم': 'Assalam o Alaikum',
@@ -3069,6 +3471,9 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       'کر دو': 'kar do', 'کر لو': 'kar lo', 'ان پٹ': 'input',
       'ان ڈو': 'undo', 'ری ڈو': 'redo', 'ٹی وی': 'TV',
       'سی وی': 'CV',
+      'ری ایکٹ': 'react', 'ری ایکشن': 'reaction', 'ریلیشن شپ': 'relationship', 'بی رول': 'B-roll',
+      'پلیٹ فارم': 'platform', 'یو آر ایل': 'URL', 'ری نیم': 'rename', 'آف کورس': 'of course',
+      'سی ٹی آر': 'CTR',
     };
 
     const wordMap = <String, String>{
@@ -4160,6 +4565,160 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       'گھٹانے': 'ghatane', 'جلانے': 'jalane', 'بجھانے': 'bujhane', 'پھینکنے': 'phenkne',
       'کھینچنے': 'kheenchne', 'دبانے': 'dabane', 'موڑنے': 'morne', 'پلٹنے': 'palatne',
       'لوٹنے': 'lautne', 'چپکنے': 'chipakne', 'اٹکنے': 'atakne', 'مسکرانے': 'muskurane',
+      'انٹر': 'enter', 'اٹیک': 'attack', 'اٹیکٹ': 'attack', 'اٹیکس': 'attacks',
+      'اٹریکٹ': 'attract', 'اٹریکشن': 'attraction', 'ڈیفنس': 'defense', 'ڈیفینڈ': 'defend',
+      'اسٹارٹ': 'start', 'سٹارٹ': 'start', 'اسٹاپ': 'stop', 'سٹاپ': 'stop',
+      'ریڈی': 'ready', 'ویٹ': 'wait', 'ٹرائی': 'try', 'یوز': 'use',
+      'یوزر': 'user', 'یوزرز': 'users', 'فائنڈ': 'find', 'ریلی': 'really',
+      'ایکچولی': 'actually', 'ایکچوئلی': 'actually', 'بیسکلی': 'basically', 'اوبویسلی': 'obviously',
+      'ڈیفینیٹلی': 'definitely', 'ڈیفینٹلی': 'definitely', 'ایگزیکٹلی': 'exactly', 'سیریسلی': 'seriously',
+      'سیریس': 'serious', 'اونسٹلی': 'honestly', 'نارملی': 'normally', 'جنرلی': 'generally',
+      'جنرل': 'general', 'اسپیشلی': 'especially', 'اسپیشل': 'special', 'سپیشل': 'special',
+      'پراپرلی': 'properly', 'پراپر': 'proper', 'کلیئرلی': 'clearly', 'کلیئر': 'clear',
+      'سمپلی': 'simply', 'ایزیلی': 'easily', 'کوئیکلی': 'quickly', 'فائنلی': 'finally',
+      'سڈنلی': 'suddenly', 'ڈائریکٹلی': 'directly', 'ڈائریکٹ': 'direct', 'انڈائریکٹ': 'indirect',
+      'انڈائریکٹلی': 'indirectly', 'آلریڈی': 'already', 'الویز': 'always', 'نیور': 'never',
+      'ایوری': 'every', 'ویری': 'very', 'جسٹ': 'just', 'اونلی': 'only',
+      'ایون': 'even', 'اسٹل': 'still', 'اگین': 'again', 'نیکسٹ': 'next',
+      'لاسٹ': 'last', 'فرسٹ': 'first', 'تھرڈ': 'third', 'فورتھ': 'fourth',
+      'موو': 'move', 'موومنٹ': 'movement', 'ہٹ': 'hit', 'شاک': 'shock',
+      'بلاک': 'block', 'بلوک': 'block', 'کریٹ': 'create', 'کریئٹ': 'create',
+      'بریک': 'break', 'ہولڈ': 'hold', 'کیپ': 'keep', 'ٹیک': 'take',
+      'نیڈ': 'need', 'وانٹ': 'want', 'تھنک': 'think', 'فیلنگ': 'feeling',
+      'فیلنگز': 'feelings', 'انڈرسٹینڈ': 'understand', 'ایکسپلین': 'explain', 'ریڈ': 'read',
+      'رائٹ': 'write', 'اسپیک': 'speak', 'سپیک': 'speak', 'کال': 'call',
+      'سینڈ': 'send', 'ریسیو': 'receive', 'کنیکٹ': 'connect', 'کنکشن': 'connection',
+      'کونیکٹ': 'connect', 'اپلائی': 'apply', 'چوز': 'choose', 'ریمو': 'remove',
+      'ریموو': 'remove', 'ریسیٹ': 'reset', 'ریپلائی': 'reply', 'ریپیٹ': 'repeat',
+      'کینسل': 'cancel', 'کنفرم': 'confirm', 'اپگریڈ': 'upgrade', 'لانچ': 'launch',
+      'اسکپ': 'skip', 'سکپ': 'skip', 'جمپ': 'jump', 'پاز': 'pause',
+      'ریزیوم': 'resume', 'فائٹ': 'fight', 'فائٹر': 'fighter', 'لوز': 'lose',
+      'ہنٹ': 'hunt', 'چیس': 'chase', 'اسکین': 'scan', 'لاک': 'lock',
+      'انلاک': 'unlock', 'پریس': 'press', 'ٹیپ': 'tap', 'سوائپ': 'swipe',
+      'فٹ': 'fit', 'پرنٹ': 'print', 'ریئیکٹ': 'react', 'ریئیکشن': 'reaction',
+      'پروٹیکٹ': 'protect', 'پروٹیکشن': 'protection', 'ریسپیکٹ': 'respect', 'ایکسپیکٹ': 'expect',
+      'ایکسپیکٹیشن': 'expectation', 'ریجیکٹ': 'reject', 'ایکسیپٹ': 'accept', 'افیکٹ': 'affect',
+      'ایمپیکٹ': 'impact', 'کانٹیکٹ': 'contact', 'کنٹیکٹ': 'contact', 'کانٹیکسٹ': 'context',
+      'کونٹیکسٹ': 'context', 'آبجیکٹ': 'object', 'کریکٹ': 'correct', 'انکریکٹ': 'incorrect',
+      'پرفیکٹلی': 'perfectly', 'ایگزیکٹ': 'exact', 'ایگزامپل': 'example', 'اینالائز': 'analyze',
+      'اینالیسس': 'analysis', 'اسٹریٹیجی': 'strategy', 'پریکٹیکل': 'practical', 'تھیوری': 'theory',
+      'لوجک': 'logic', 'لوجیکل': 'logical', 'میتھ': 'math', 'مائنڈ': 'mind',
+      'مائنڈسیٹ': 'mindset', 'برین': 'brain', 'تھاٹ': 'thought', 'تھاٹس': 'thoughts',
+      'ایموشن': 'emotion', 'ایموشنز': 'emotions', 'ایموشنل': 'emotional', 'مینٹل': 'mental',
+      'مینٹلی': 'mentally', 'فزیکل': 'physical', 'فزیکلی': 'physically', 'سائیکالوجی': 'psychology',
+      'سائیکالوجیکل': 'psychological', 'ٹراما': 'trauma', 'اینگزائٹی': 'anxiety', 'ڈپریشن': 'depression',
+      'اسٹریس': 'stress', 'سٹریس': 'stress', 'پینک': 'panic', 'ریلیکس': 'relax',
+      'ریلیکسڈ': 'relaxed', 'کانفیڈنس': 'confidence', 'کونفیڈنس': 'confidence', 'کانفیڈنٹ': 'confident',
+      'انرجی': 'energy', 'پازیٹو': 'positive', 'پوزیٹو': 'positive', 'نیگیٹو': 'negative',
+      'ٹاکسک': 'toxic', 'ہیلدی': 'healthy', 'انہیلدی': 'unhealthy', 'موتیویشن': 'motivation',
+      'موٹیویشن': 'motivation', 'موٹیویٹ': 'motivate', 'انسپائر': 'inspire', 'انسپائریشن': 'inspiration',
+      'ہیپینس': 'happiness', 'ہیپی': 'happy', 'سیڈ': 'sad', 'اینگری': 'angry',
+      'شاکڈ': 'shocked', 'سرپرائزڈ': 'surprised', 'کنفیوز': 'confuse', 'کنفیوزڈ': 'confused',
+      'کنفیوژن': 'confusion', 'فرسٹریٹ': 'frustrate', 'فرسٹریشن': 'frustration', 'ڈسپوائنٹ': 'disappoint',
+      'پراؤڈ': 'proud', 'ایگو': 'ego', 'ایٹیٹیوڈ': 'attitude', 'بیہیویئر': 'behavior',
+      'ہیبیٹ': 'habit', 'ہیبٹ': 'habit', 'ہیبٹس': 'habits', 'پرسیپشن': 'perception',
+      'پرسپیکٹو': 'perspective', 'پرسنل': 'personal', 'پرسنلی': 'personally', 'پرسنالٹی': 'personality',
+      'ریلیشن': 'relation', 'ریلیشنشپ': 'relationship', 'پارٹنر': 'partner', 'فرینڈ': 'friend',
+      'فرینڈز': 'friends', 'فرینڈشپ': 'friendship', 'فیملی': 'family', 'پیرنٹس': 'parents',
+      'کپل': 'couple', 'سوسائٹی': 'society', 'سوشل': 'social', 'کمیونٹی': 'community',
+      'کلچر': 'culture', 'ویلیو': 'value', 'ویلیوز': 'values', 'ٹرسٹ': 'trust',
+      'لویل': 'loyal', 'لوئلٹی': 'loyalty', 'اونیسٹ': 'honest', 'کیئر': 'care',
+      'کیئرنگ': 'caring', 'اگنور': 'ignore', 'ایوائڈ': 'avoid', 'ہینڈل': 'handle',
+      'مینج': 'manage', 'مینجمنٹ': 'management', 'پریپیئر': 'prepare', 'پریپریشن': 'preparation',
+      'ڈیسائیڈ': 'decide', 'ڈسیژن': 'decision', 'ڈیسیژن': 'decision', 'چوائس': 'choice',
+      'ریزن': 'reason', 'ریزنز': 'reasons', 'سچویشن': 'situation', 'سچوئیشن': 'situation',
+      'کنڈیشن': 'condition', 'کنڈیشنز': 'conditions', 'پرابلمز': 'problems', 'سولیوشن': 'solution',
+      'سلوشن': 'solution', 'رزلٹس': 'results', 'چانسز': 'chances', 'اوپرچونٹی': 'opportunity',
+      'اپورچونٹی': 'opportunity', 'سکسس': 'success', 'سکسسفل': 'successful', 'فیلئر': 'failure',
+      'گروتھ': 'growth', 'گرو': 'grow', 'امپروو': 'improve', 'امپروومنٹ': 'improvement',
+      'پرفارم': 'perform', 'اچیو': 'achieve', 'اچیومنٹ': 'achievement', 'لیولز': 'levels',
+      'لیول': 'level', 'ریئل': 'real', 'ریئلٹی': 'reality', 'فیک': 'fake',
+      'ٹرو': 'true', 'فالس': 'false', 'راونگ': 'wrong', 'گڈ': 'good',
+      'بیڈ': 'bad', 'بیسٹ': 'best', 'بیٹر': 'better', 'ورسٹ': 'worst',
+      'گریٹ': 'great', 'آسم': 'awesome', 'امیزنگ': 'amazing', 'انکریڈیبل': 'incredible',
+      'انٹرسٹنگ': 'interesting', 'امپورٹنٹ': 'important', 'امپارٹنٹ': 'important', 'موسٹ': 'most',
+      'نیسری': 'necessary', 'پوسیبل': 'possible', 'امپوسیبل': 'impossible', 'ڈیفیکلٹ': 'difficult',
+      'ٹف': 'tough', 'اسٹرانگ': 'strong', 'سٹرانگ': 'strong', 'ویک': 'weak',
+      'پاورفل': 'powerful', 'ڈینجرس': 'dangerous', 'سیف': 'safe', 'سیفٹی': 'safety',
+      'سیکیور': 'secure', 'سیکیورٹی': 'security', 'سیکورٹی': 'security', 'پرائیویسی': 'privacy',
+      'ڈفرنٹ': 'different', 'ڈفرنس': 'difference', 'سیم': 'same', 'سمیلر': 'similar',
+      'یونیک': 'unique', 'کامن': 'common', 'ریئر': 'rare', 'لیٹسٹ': 'latest',
+      'نیو': 'new', 'اولڈ': 'old', 'باٹم': 'bottom', 'مڈل': 'middle',
+      'سینٹر': 'center', 'سنٹر': 'center', 'لیفٹ': 'left', 'سائیڈ': 'side',
+      'فرنٹ': 'front', 'بیک': 'back', 'انسائیڈ': 'inside', 'آؤٹسائیڈ': 'outside',
+      'راؤنڈ': 'round', 'اسٹریٹ': 'straight', 'اسٹوریز': 'stories', 'لائف': 'life',
+      'لائیف': 'life', 'ڈے': 'day', 'نائٹ': 'night', 'مارننگ': 'morning',
+      'ایوننگ': 'evening', 'منٹس': 'minutes', 'سیکنڈز': 'seconds', 'آورز': 'hours',
+      'فیوچر': 'future', 'پاسٹ': 'past', 'پریزنٹ': 'present', 'مومنٹ': 'moment',
+      'آئز': 'eyes', 'باڈی': 'body', 'لینگویج': 'language', 'اسپیچ': 'speech',
+      'ورڈ': 'word', 'ورڈز': 'words', 'سینٹینس': 'sentence', 'میننگ': 'meaning',
+      'ٹون': 'tone', 'سائلنس': 'silence', 'سائلنٹ': 'silent', 'لاؤڈ': 'loud',
+      'کوئیٹ': 'quiet', 'سین': 'scene', 'سینز': 'scenes', 'شاٹ': 'shot',
+      'شاٹس': 'shots', 'اینگل': 'angle', 'اینگلز': 'angles', 'لائٹنگ': 'lighting',
+      'فوٹیج': 'footage', 'پروڈکشن': 'production', 'اسپیکٹ': 'aspect', 'انٹرفیس': 'interface',
+      'ڈیشبورڈ': 'dashboard', 'ویجٹ': 'widget', 'کمپوننٹ': 'component', 'فنکشن': 'function',
+      'پروسیس': 'process', 'پلیٹفارم': 'platform', 'ویبسائٹ': 'website', 'براؤز': 'browse',
+      'سرورز': 'servers', 'اسپیڈ': 'speed', 'ڈسپلے': 'display', 'اسکرینز': 'screens',
+      'کیز': 'keys', 'کلکس': 'clicks', 'وائرس': 'virus', 'ہیک': 'hack',
+      'ہیکر': 'hacker', 'پروٹوکول': 'protocol', 'کوڈنگ': 'coding', 'پروگرامنگ': 'programming',
+      'ڈیولپر': 'developer', 'ڈویلپر': 'developer', 'انجینئرنگ': 'engineering', 'ڈیزائنر': 'designer',
+      'کریئیٹر': 'creator', 'انفلوئنسر': 'influencer', 'فریلانسر': 'freelancer', 'ایجنسی': 'agency',
+      'اسٹارٹاپ': 'startup', 'انویسٹ': 'invest', 'انویسٹمنٹ': 'investment', 'انکم': 'income',
+      'پیسو': 'passive', 'ایکٹو': 'active', 'فنانس': 'finance', 'فنانشل': 'financial',
+      'ٹرانزیکشن': 'transaction', 'ایکسپرٹ': 'expert', 'بگنر': 'beginner', 'ایڈوانسڈ': 'advanced',
+      'کورسز': 'courses', 'کلاسز': 'classes', 'اسٹوڈنٹ': 'student', 'اسٹوڈنٹس': 'students',
+      'ٹیچر': 'teacher', 'پروفیسر': 'professor', 'ایگزام': 'exam', 'ایگزامز': 'exams',
+      'اسٹڈی': 'study', 'ریسرچ': 'research', 'پراجیکٹ': 'project', 'پراجیکٹس': 'projects',
+      'اسائنمنٹ': 'assignment', 'پریزنٹیشن': 'presentation', 'اسپانسرشپ': 'sponsorship', 'برانڈز': 'brands',
+      'ڈیزائنز': 'designs', 'لوگوز': 'logos', 'پوسٹرز': 'posters', 'بینرز': 'banners',
+      'فلائرز': 'flyers', 'تھمبنیل': 'thumbnail', 'تھمبنیلز': 'thumbnails', 'سبٹائٹل': 'subtitle',
+      'سبٹائٹلز': 'subtitles', 'کیپشننگ': 'captioning', 'ٹرانسکرپشن': 'transcription', 'آٹومیٹک': 'automatic',
+      'آٹومیشن': 'automation', 'آرٹیفیشل': 'artificial', 'انٹیلیجنس': 'intelligence', 'الگورتھمز': 'algorithms',
+      'نیورل': 'neural', 'ماڈلز': 'models', 'ٹولکٹ': 'toolkit', 'کمانڈز': 'commands',
+      'شارٹکٹس': 'shortcuts', 'پریسیٹس': 'presets', 'ٹیمپلیٹس': 'templates', 'فلٹرز': 'filters',
+      'ٹرانزیشنز': 'transitions', 'اینیمیشنز': 'animations', 'کیفریم': 'keyframe', 'کیفریمز': 'keyframes',
+      'ٹائمنگ': 'timing', 'سنک': 'sync', 'فریکوئنسی': 'frequency', 'ایمپلیفائی': 'amplify',
+      'ایکسپورٹنگ': 'exporting', 'امپورٹنگ': 'importing', 'ڈاؤنلوڈنگ': 'downloading', 'اپلوڈنگ': 'uploading',
+      'انسٹالنگ': 'installing', 'اپڈیٹنگ': 'updating', 'لوڈنگ': 'loading', 'پروسیسنگ': 'processing',
+      'کنورٹ': 'convert', 'کنورٹر': 'converter', 'کمپریشن': 'compression', 'ایڈیٹڈ': 'edited',
+      'اسپلیٹ': 'split', 'ڈپلیکیٹ': 'duplicate', 'سرچنگ': 'searching', 'فلٹرنگ': 'filtering',
+      'سورٹ': 'sort', 'گروپنگ': 'grouping', 'فولڈنگ': 'folding', 'بین': 'bin',
+      'بینز': 'bins', 'ویلکم': 'welcome', 'تھینکس': 'thanks', 'ایشو': 'issue',
+      'ایشوز': 'issues', 'ایڈوائس': 'advice', 'اوپینین': 'opinion', 'کوسچن': 'question',
+      'کوسچنز': 'questions', 'آنسر': 'answer', 'آنسرز': 'answers', 'فیکٹ': 'fact',
+      'فیکٹس': 'facts', 'ٹروتھ': 'truth', 'سیکرٹ': 'secret', 'سیکرٹس': 'secrets',
+      'مسٹری': 'mystery', 'کلو': 'clue', 'ایویڈنس': 'evidence', 'پروف': 'proof',
+      'کیس': 'case', 'کیسز': 'cases', 'انویسٹیگیشن': 'investigation', 'ڈیٹیکٹو': 'detective',
+      'آفیسر': 'officer', 'کرائم': 'crime', 'مرڈر': 'murder', 'سسپیکٹ': 'suspect',
+      'وکٹم': 'victim', 'وٹنس': 'witness', 'کورٹ': 'court', 'رول': 'rule',
+      'رولز': 'rules', 'پالیسی': 'policy', 'پرمیشن': 'permission', 'اکسس': 'access',
+      'ایکسس': 'access', 'لمٹ': 'limit', 'لمٹس': 'limits', 'کوٹہ': 'quota',
+      'کاسٹ': 'cost', 'چارج': 'charge', 'چارجز': 'charges', 'بلنگ': 'billing',
+      'انوائسز': 'invoices', 'پیمنٹس': 'payments', 'کینسلیشن': 'cancellation', 'ڈیٹیل': 'detail',
+      'ڈیٹیلز': 'details', 'انفارمیشن': 'information', 'انفو': 'info', 'نوٹیفیکیشن': 'notification',
+      'الرٹ': 'alert', 'میسجز': 'messages', 'کالز': 'calls', 'چیٹس': 'chats',
+      'گروپس': 'groups', 'پوسٹس': 'posts', 'لائکس': 'likes', 'شیئرز': 'shares',
+      'لنکس': 'links', 'بائیو': 'bio', 'ہیشٹیگ': 'hashtag', 'ہیشٹیگز': 'hashtags',
+      'ٹرینڈز': 'trends', 'نیچ': 'niche', 'اسکرپٹس': 'scripts', 'ہکس': 'hooks',
+      'انٹروز': 'intros', 'آؤٹروز': 'outros', 'ریٹینشن': 'retention', 'چیلنجز': 'challenges',
+      'سولیوشنز': 'solutions', 'ایکسپیرینسز': 'experiences', 'فوکسڈ': 'focused', 'ڈسٹرکٹ': 'distract',
+      'ڈسٹریکٹ': 'distract', 'ڈسٹریکشن': 'distraction', 'پروڈکٹیو': 'productive', 'پروڈکٹیوٹی': 'productivity',
+      'ایفیشینٹ': 'efficient', 'پروفیشنلی': 'professionally', 'کوالیفائیڈ': 'qualified', 'سکلڈ': 'skilled',
+      'ٹیلنٹڈ': 'talented', 'کریئیٹو': 'creative', 'کریئیٹیوٹی': 'creativity', 'اسمارٹلی': 'smartly',
+      'فاسٹر': 'faster', 'ایزیئر': 'easier', 'ہائیر': 'higher', 'لوئر': 'lower',
+      'بگر': 'bigger', 'سمالر': 'smaller', 'لانگر': 'longer', 'شارٹر': 'shorter',
+      'سٹرانگر': 'stronger', 'انکلوڈ': 'include', 'انکلوڈنگ': 'including', 'ایکسکلوڈ': 'exclude',
+      'کمپلیٹ': 'complete', 'کمپلیٹلی': 'completely', 'ٹوٹل': 'total', 'ٹوٹلی': 'totally',
+      'ایبسولیوٹلی': 'absolutely', 'ایگزامپلز': 'examples', 'سٹیپ': 'step', 'سٹیپس': 'steps',
+      'سٹیج': 'stage', 'فیز': 'phase', 'راؤنڈز': 'rounds', 'میچز': 'matches',
+      'پلیئرز': 'players', 'ٹیمز': 'teams', 'ونر': 'winner', 'لوزر': 'loser',
+      'چیمپئن': 'champion', 'اسکورز': 'scores', 'رینک': 'rank', 'رینکنگ': 'ranking',
+      'پرائز': 'prize', 'بونسز': 'bonuses', 'گفٹس': 'gifts', 'آئٹم': 'item',
+      'آئٹمز': 'items', 'اسٹاک': 'stock', 'سٹاک': 'stock', 'سائز': 'size',
+      'سائزز': 'sizes', 'فٹنگ': 'fitting', 'مٹیریل': 'material', 'لیدر': 'leather',
+      'کاٹن': 'cotton', 'ڈینم': 'denim', 'اسٹچنگ': 'stitching', 'زپر': 'zipper',
+      'پاکٹ': 'pocket', 'کالر': 'collar', 'سلیوز': 'sleeves', 'فنش': 'finish',
+      'فنشنگ': 'finishing', 'پیکنگ': 'packing', 'ڈیلیور': 'deliver', 'شپ': 'ship',
     };
 
     const digraphMap = <String, String>{
@@ -4341,6 +4900,10 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
           return '$prefix${wordMap[core]}$suffix';
         }
 
+        if (extraEnglishMap != null && extraEnglishMap.containsKey(core)) {
+          return '$prefix${extraEnglishMap[core]}$suffix';
+        }
+
         const suffixes = [
           ('وں', 'on'),
           ('یں', 'ein'),
@@ -4357,6 +4920,10 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
               return '$prefix${wordMap[stem]}$sufRom$suffix';
             }
           }
+        }
+
+        if (outUnknownWords != null && core.length >= 3) {
+          outUnknownWords.add(core);
         }
 
         return '$prefix${phoneticTransliterate(core)}$suffix';
