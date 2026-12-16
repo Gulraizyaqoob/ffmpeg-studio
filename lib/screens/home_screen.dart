@@ -4584,32 +4584,49 @@ class _HomeScreenState extends State<HomeScreen>
 
   Widget _buildLiveAnimatedCaptionOverlay(CaptionItem cap) {
     final style = _captionStyle;
+    final tpl = style.animationTemplate;
     final elapsed = (_currentSec - cap.startSec).clamp(0.0, 999.0);
     final remaining = (cap.endSec - _currentSec).clamp(0.0, 999.0);
+    final dur = (cap.endSec - cap.startSec).clamp(0.1, 9999.0);
 
-    if (style.animationTemplate == 'karaoke') {
+    final baseCol =
+        ColorUtils.parseColor(style.textColorHex, fallback: Colors.white);
+    final hiCol = ColorUtils.parseColor(style.karaokeHighlightColorHex,
+        fallback: const Color(0xFF06B6D4));
+    final strokeCol =
+        ColorUtils.parseColor(style.strokeColorHex, fallback: Colors.black);
+    final bgColor = ColorUtils.parseColor(style.bgColorHex,
+            fallback: Colors.black)
+        .withOpacity(style.bgOpacity.clamp(0.0, 1.0));
+    final alignY = (style.yPosition * 2.0 - 1.0).clamp(-0.9, 0.94);
+
+    // 1. Word-by-Word Animations (karaoke, word_pop, word_box, word_glow, word_reveal, word_underline)
+    const wordTemplates = {
+      'karaoke',
+      'word_pop',
+      'word_box',
+      'word_glow',
+      'word_reveal',
+      'word_underline',
+    };
+    if (wordTemplates.contains(tpl)) {
       final words = cap.text
           .replaceAll('\n', ' ')
           .trim()
           .split(RegExp(r'\s+'))
           .where((w) => w.isNotEmpty)
           .toList();
-      final dur = (cap.endSec - cap.startSec).clamp(0.1, 9999.0);
       final ratio = (elapsed / dur).clamp(0.0, 0.999);
       final activeIdx = words.isEmpty
           ? 0
           : (ratio * words.length).floor().clamp(0, words.length - 1);
-      final baseCol =
-          ColorUtils.parseColor(style.textColorHex, fallback: Colors.white);
-      final hiCol = ColorUtils.parseColor(style.karaokeHighlightColorHex,
-          fallback: const Color(0xFF06B6D4));
-      final strokeCol =
-          ColorUtils.parseColor(style.strokeColorHex, fallback: Colors.black);
-      final fSize = (style.fontSize * 0.75).clamp(14.0, 40.0);
+      final fSize = (style.fontSize * 0.74).clamp(13.0, 40.0);
+      final visibleWords = tpl == 'word_reveal'
+          ? words.sublist(0, (activeIdx + 1).clamp(0, words.length))
+          : words;
 
       return Align(
-        alignment:
-            Alignment(0.0, (style.yPosition * 2.0 - 1.0).clamp(-0.9, 0.94)),
+        alignment: Alignment(0.0, alignY),
         child: GestureDetector(
           onTap: () => _selectCaption(cap),
           child: Container(
@@ -4617,37 +4634,101 @@ class _HomeScreenState extends State<HomeScreen>
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             decoration: style.hasBackgroundBox && style.bgOpacity > 0.04
                 ? BoxDecoration(
-                    color: ColorUtils.parseColor(style.bgColorHex,
-                            fallback: Colors.black)
-                        .withOpacity(style.bgOpacity.clamp(0.0, 1.0)),
+                    color: bgColor,
                     borderRadius: BorderRadius.circular(8),
+                    border: cap.id == _selectedCaptionId
+                        ? Border.all(
+                            color: const Color(0xFFFACC15), width: 1.5)
+                        : null,
                   )
                 : null,
             child: Wrap(
               alignment: WrapAlignment.center,
+              crossAxisAlignment: WrapCrossAlignment.center,
               spacing: 6,
               runSpacing: 4,
               textDirection:
                   style.isRtl ? TextDirection.rtl : TextDirection.ltr,
               children: [
-                for (int i = 0; i < words.length; i++)
-                  Transform.scale(
-                    scale: i == activeIdx ? 1.08 : 1.0,
-                    child: _buildStrokedText(
-                      text: words[i],
+                for (int i = 0; i < visibleWords.length; i++)
+                  () {
+                    final isActive = i == activeIdx;
+                    final isSpoken = i <= activeIdx;
+                    double wScale = 1.0;
+                    Color fillCol = baseCol;
+                    bool underline = false;
+                    List<Shadow>? shadows;
+                    BoxDecoration? wordBoxDeco;
+
+                    switch (tpl) {
+                      case 'word_pop':
+                        fillCol = isActive ? hiCol : baseCol;
+                        wScale = isActive ? 1.18 : 1.0;
+                        break;
+                      case 'word_box':
+                        fillCol = isActive ? Colors.white : baseCol;
+                        wScale = isActive ? 1.07 : 1.0;
+                        if (isActive) {
+                          wordBoxDeco = BoxDecoration(
+                            color: hiCol,
+                            borderRadius: BorderRadius.circular(6),
+                          );
+                        }
+                        break;
+                      case 'word_glow':
+                        fillCol = isActive ? hiCol : baseCol;
+                        wScale = isActive ? 1.12 : 1.0;
+                        if (isActive) {
+                          shadows = [
+                            Shadow(color: hiCol, blurRadius: 14),
+                            Shadow(color: hiCol.withAlpha(200), blurRadius: 24),
+                          ];
+                        }
+                        break;
+                      case 'word_reveal':
+                        fillCol = hiCol;
+                        wScale = isActive ? 1.06 : 1.0;
+                        break;
+                      case 'word_underline':
+                        fillCol = isActive ? hiCol : baseCol;
+                        underline = isActive;
+                        wScale = isActive ? 1.06 : 1.0;
+                        break;
+                      case 'karaoke':
+                      default:
+                        fillCol = isSpoken ? hiCol : baseCol;
+                        wScale = isActive ? 1.08 : 1.0;
+                        break;
+                    }
+
+                    Widget wordWidget = _buildStrokedText(
+                      text: visibleWords[i],
                       textAlign: TextAlign.center,
                       textDirection:
                           style.isRtl ? TextDirection.rtl : TextDirection.ltr,
                       fontSize: fSize,
-                      fillColor: i <= activeIdx ? hiCol : baseCol,
-                      isBold: true,
+                      fillColor: fillCol,
+                      isBold: style.isBold || tpl == 'word_pop',
+                      isUnderline: underline,
                       lineHeight: 1.25,
                       hasStroke: style.hasStroke,
                       strokeColor: strokeCol,
                       strokeWidth: style.strokeWidth,
+                      shadows: shadows,
                       fontFamily: _loadedCaptionFontFamily,
-                    ),
-                  ),
+                    );
+
+                    if (wordBoxDeco != null) {
+                      wordWidget = Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6, vertical: 1.5),
+                        decoration: wordBoxDeco,
+                        child: wordWidget,
+                      );
+                    }
+
+                    return Transform.scale(scale: wScale, child: wordWidget);
+                  }(),
               ],
             ),
           ),
@@ -4655,29 +4736,141 @@ class _HomeScreenState extends State<HomeScreen>
       );
     }
 
-    double scale = 1.0;
+    // 2. Standard / Motion / Bounce / Cinematic / Glitch / Typewriter Styles
+    String displayText = cap.text;
+    double scaleX = 1.0;
+    double scaleY = 1.0;
+    double dx = 0.0;
     double dy = 0.0;
+    double rotDeg = 0.0;
     double opacity = 1.0;
+    double blurSigma = 0.0;
+    double letterSpacing = 0.0;
+    List<Shadow>? textShadows;
 
-    switch (style.animationTemplate) {
+    switch (tpl) {
+      case 'typewriter':
+        final hasRtl = style.isRtl ||
+            RegExp(r'[\u0600-\u06FF\u0750-\u077F]').hasMatch(cap.text);
+        if (hasRtl) {
+          final words = cap.text
+              .replaceAll('\n', ' ')
+              .trim()
+              .split(RegExp(r'\s+'))
+              .where((w) => w.isNotEmpty)
+              .toList();
+          if (words.isNotEmpty) {
+            final count = ((elapsed / (dur * 0.85)).clamp(0.0, 1.0) * words.length)
+                .ceil()
+                .clamp(1, words.length);
+            displayText = words.sublist(0, count).join(' ');
+          }
+        } else {
+          final chars =
+              cap.text.runes.map((r) => String.fromCharCode(r)).toList();
+          if (chars.isNotEmpty) {
+            final typeDur = math.min(dur * 0.85, math.max(0.25, chars.length * 0.045));
+            final count = ((elapsed / typeDur).clamp(0.0, 1.0) * chars.length)
+                .ceil()
+                .clamp(1, chars.length);
+            displayText = chars.sublist(0, count).join();
+          }
+        }
+        break;
       case 'pop_up':
         if (elapsed < 0.11) {
           final t = elapsed / 0.11;
-          scale = 0.65 + (1.12 - 0.65) * t;
+          scaleX = scaleY = 0.65 + (1.12 - 0.65) * t;
         } else if (elapsed < 0.20) {
           final t = (elapsed - 0.11) / 0.09;
-          scale = 1.12 - 0.12 * t;
+          scaleX = scaleY = 1.12 - 0.12 * t;
+        }
+        break;
+      case 'elastic_bounce':
+        if (elapsed < 0.11) {
+          final t = elapsed / 0.11;
+          scaleX = scaleY = 0.45 + (1.18 - 0.45) * t;
+        } else if (elapsed < 0.19) {
+          final t = (elapsed - 0.11) / 0.08;
+          scaleX = scaleY = 1.18 - (1.18 - 0.93) * t;
+        } else if (elapsed < 0.26) {
+          final t = (elapsed - 0.19) / 0.07;
+          scaleX = scaleY = 0.93 + (1.05 - 0.93) * t;
+        } else if (elapsed < 0.32) {
+          final t = (elapsed - 0.26) / 0.06;
+          scaleX = scaleY = 1.05 - 0.05 * t;
         }
         break;
       case 'zoom_in':
         final t = (elapsed / 0.22).clamp(0.0, 1.0);
-        scale = 0.82 + 0.18 * t;
+        scaleX = scaleY = 0.82 + 0.18 * t;
         opacity = (elapsed / 0.12).clamp(0.0, 1.0);
+        break;
+      case 'zoom_out_punch':
+        if (elapsed < 0.18) {
+          final t = elapsed / 0.18;
+          scaleX = scaleY = 1.38 - (1.38 - 0.97) * t;
+        } else if (elapsed < 0.25) {
+          final t = (elapsed - 0.18) / 0.07;
+          scaleX = scaleY = 0.97 + 0.03 * t;
+        }
+        opacity = (elapsed / 0.07).clamp(0.0, 1.0);
+        break;
+      case 'heartbeat_pulse':
+        final wave = math.sin(elapsed * 8.0).abs();
+        scaleX = scaleY = 1.0 + 0.07 * wave;
+        break;
+      case 'stretch_pop':
+        if (elapsed < 0.13) {
+          final t = elapsed / 0.13;
+          scaleX = 1.45 - (1.45 - 0.94) * t;
+          scaleY = 0.62 + (1.08 - 0.62) * t;
+        } else if (elapsed < 0.23) {
+          final t = (elapsed - 0.13) / 0.10;
+          scaleX = 0.94 + 0.06 * t;
+          scaleY = 1.08 - 0.08 * t;
+        }
         break;
       case 'slide_up':
         final t = (elapsed / 0.18).clamp(0.0, 1.0);
-        dy = 22.0 * (1.0 - t);
+        dy = 26.0 * (1.0 - t);
         opacity = (elapsed / 0.14).clamp(0.0, 1.0);
+        break;
+      case 'slide_down':
+        final t = (elapsed / 0.18).clamp(0.0, 1.0);
+        dy = -26.0 * (1.0 - t);
+        opacity = (elapsed / 0.14).clamp(0.0, 1.0);
+        break;
+      case 'slide_left':
+        final t = (elapsed / 0.20).clamp(0.0, 1.0);
+        dx = -54.0 * (1.0 - t);
+        opacity = (elapsed / 0.14).clamp(0.0, 1.0);
+        break;
+      case 'slide_right':
+        final t = (elapsed / 0.20).clamp(0.0, 1.0);
+        dx = 54.0 * (1.0 - t);
+        opacity = (elapsed / 0.14).clamp(0.0, 1.0);
+        break;
+      case 'tilt_swing':
+        if (elapsed < 0.14) {
+          final t = elapsed / 0.14;
+          rotDeg = -8.0 + 11.0 * t;
+          scaleX = scaleY = 0.80 + 0.25 * t;
+        } else if (elapsed < 0.24) {
+          final t = (elapsed - 0.14) / 0.10;
+          rotDeg = 3.0 * (1.0 - t);
+          scaleX = scaleY = 1.05 - 0.05 * t;
+        }
+        break;
+      case 'flip_in':
+        if (elapsed < 0.17) {
+          final t = elapsed / 0.17;
+          scaleY = 0.10 + (1.08 - 0.10) * t;
+        } else if (elapsed < 0.25) {
+          final t = (elapsed - 0.17) / 0.08;
+          scaleY = 1.08 - 0.08 * t;
+        }
+        opacity = (elapsed / 0.08).clamp(0.0, 1.0);
         break;
       case 'fade':
         final inOp = (elapsed / 0.22).clamp(0.0, 1.0);
@@ -4686,62 +4879,116 @@ class _HomeScreenState extends State<HomeScreen>
         break;
       case 'highlight_pill':
         final t = (elapsed / 0.13).clamp(0.0, 1.0);
-        scale = 0.92 + 0.08 * t;
+        scaleX = scaleY = 0.92 + 0.08 * t;
+        break;
+      case 'blur_focus':
+        final t = (elapsed / 0.26).clamp(0.0, 1.0);
+        blurSigma = 7.0 * (1.0 - t);
+        scaleX = scaleY = 1.10 - 0.10 * t;
+        opacity = (elapsed / 0.14).clamp(0.0, 1.0);
+        break;
+      case 'neon_glow':
+        final t = (elapsed / 0.18).clamp(0.0, 1.0);
+        scaleX = scaleY = 0.95 + 0.05 * t;
+        opacity = math.min((elapsed / 0.12).clamp(0.0, 1.0),
+            (remaining / 0.12).clamp(0.0, 1.0));
+        textShadows = [
+          Shadow(color: hiCol, blurRadius: 12),
+          Shadow(color: hiCol.withAlpha(210), blurRadius: 24),
+        ];
+        break;
+      case 'cinematic_spread':
+        final t = (elapsed / 0.28).clamp(0.0, 1.0);
+        letterSpacing = style.isRtl ? 0.0 : (7.5 * (1.0 - t));
+        opacity = math.min((elapsed / 0.18).clamp(0.0, 1.0),
+            (remaining / 0.15).clamp(0.0, 1.0));
+        break;
+      case 'glitch_flicker':
+        if (elapsed < 0.16) {
+          final step = (elapsed * 30).floor();
+          dx = step.isEven ? 3.5 : -3.5;
+          dy = step % 3 == 0 ? -1.5 : 1.5;
+          opacity = step % 2 == 0 ? 0.65 : 1.0;
+          textShadows = [
+            Shadow(color: hiCol, offset: const Offset(3, 0), blurRadius: 2),
+            const Shadow(
+                color: Colors.pinkAccent,
+                offset: Offset(-3, 0),
+                blurRadius: 2),
+          ];
+        }
+        break;
+      case 'shake_impact':
+        if (elapsed < 0.18) {
+          final decay = 1.0 - (elapsed / 0.18);
+          dx = math.sin(elapsed * 55.0) * 6.5 * decay;
+          rotDeg = math.sin(elapsed * 55.0) * 3.5 * decay;
+          scaleX = scaleY = 1.0 + 0.12 * decay;
+        }
         break;
     }
 
-    final showBox = (style.hasBackgroundBox ||
-            style.animationTemplate == 'highlight_pill') &&
+    final showBox = (style.hasBackgroundBox || tpl == 'highlight_pill') &&
         style.bgOpacity > 0.04;
-    final bgColor = ColorUtils.parseColor(style.bgColorHex,
-            fallback: Colors.black)
-        .withOpacity(style.bgOpacity.clamp(0.0, 1.0));
-    final textColor =
-        ColorUtils.parseColor(style.textColorHex, fallback: Colors.yellow);
-    final strokeColor =
-        ColorUtils.parseColor(style.strokeColorHex, fallback: Colors.black);
-    final isPill = style.animationTemplate == 'highlight_pill';
+    final isPill = tpl == 'highlight_pill';
+
+    Widget captionBox = Container(
+      margin: const EdgeInsets.symmetric(horizontal: 18),
+      padding: EdgeInsets.symmetric(
+        horizontal: isPill ? 16 : 10,
+        vertical: isPill ? 7 : 4,
+      ),
+      decoration: showBox
+          ? BoxDecoration(
+              color: bgColor,
+              borderRadius: BorderRadius.circular(isPill ? 24 : 8),
+              border: cap.id == _selectedCaptionId
+                  ? Border.all(color: const Color(0xFFFACC15), width: 1.5)
+                  : null,
+            )
+          : null,
+      child: _buildStrokedText(
+        text: displayText,
+        textAlign: TextAlign.center,
+        textDirection: style.isRtl ? TextDirection.rtl : TextDirection.ltr,
+        fontSize: (style.fontSize * 0.72).clamp(13.0, 38.0),
+        fillColor: baseCol,
+        isBold: style.isBold,
+        letterSpacing: letterSpacing,
+        lineHeight: 1.35,
+        hasStroke: style.hasStroke,
+        strokeColor: strokeCol,
+        strokeWidth: style.strokeWidth,
+        shadows: textShadows,
+        fontFamily: _loadedCaptionFontFamily,
+      ),
+    );
+
+    if (blurSigma > 0.15) {
+      captionBox = ImageFiltered(
+        imageFilter: ui.ImageFilter.blur(
+          sigmaX: blurSigma,
+          sigmaY: blurSigma,
+          tileMode: TileMode.decal,
+        ),
+        child: captionBox,
+      );
+    }
 
     return Align(
-      alignment: Alignment(0.0, (style.yPosition * 2.0 - 1.0).clamp(-0.9, 0.94)),
+      alignment: Alignment(0.0, alignY),
       child: GestureDetector(
         onTap: () => _selectCaption(cap),
         child: Opacity(
           opacity: opacity.clamp(0.0, 1.0),
           child: Transform.translate(
-            offset: Offset(0, dy),
-            child: Transform.scale(
-              scale: scale,
-              child: Container(
-                margin: const EdgeInsets.symmetric(horizontal: 18),
-                padding: EdgeInsets.symmetric(
-                  horizontal: isPill ? 16 : 10,
-                  vertical: isPill ? 7 : 4,
-                ),
-                decoration: showBox
-                    ? BoxDecoration(
-                        color: bgColor,
-                        borderRadius: BorderRadius.circular(isPill ? 24 : 8),
-                        border: cap.id == _selectedCaptionId
-                            ? Border.all(
-                                color: const Color(0xFFFACC15), width: 1.5)
-                            : null,
-                      )
-                    : null,
-                child: _buildStrokedText(
-                  text: cap.text,
-                  textAlign: TextAlign.center,
-                  textDirection:
-                      style.isRtl ? TextDirection.rtl : TextDirection.ltr,
-                  fontSize: (style.fontSize * 0.72).clamp(13.0, 38.0),
-                  fillColor: textColor,
-                  isBold: style.isBold,
-                  lineHeight: 1.35,
-                  hasStroke: style.hasStroke,
-                  strokeColor: strokeColor,
-                  strokeWidth: style.strokeWidth,
-                  fontFamily: _loadedCaptionFontFamily,
-                ),
+            offset: Offset(dx, dy),
+            child: Transform.rotate(
+              angle: rotDeg * math.pi / 180.0,
+              child: Transform(
+                alignment: Alignment.center,
+                transform: Matrix4.diagonal3Values(scaleX, scaleY, 1.0),
+                child: captionBox,
               ),
             ),
           ),
@@ -9270,10 +9517,10 @@ class _HomeScreenState extends State<HomeScreen>
                     : (v) => setState(
                         () => _captionStyle.animationTemplate = v ?? 'karaoke'),
               ),
-              if (_captionStyle.animationTemplate == 'karaoke') ...[
+              if (_captionStyle.usesHighlightColor) ...[
                 const SizedBox(height: 6),
                 StudioColorSwatchButton(
-                  label: 'Karaoke Highlight Color',
+                  label: 'Highlight / Accent Color',
                   color: ColorUtils.parseColor(
                       _captionStyle.karaokeHighlightColorHex,
                       fallback: const Color(0xFF06B6D4)),
