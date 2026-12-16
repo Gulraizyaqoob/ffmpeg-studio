@@ -1,4 +1,154 @@
+import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
+
+/// Pro Desktop NLE Theme Palette (Obsidian Pro, Premiere Graphite, Midnight Neon)
+class StudioThemePalette {
+  final String id;
+  final String name;
+  final String subtitle;
+  final Color bgBase;
+  final Color bgPanel;
+  final Color bgSurface;
+  final Color bgHeader;
+  final Color bgInput;
+  final Color stageBg;
+  final Color border;
+  final Color borderStrong;
+  final Color accent;
+  final Color accentSoft;
+  final Color accentAlt;
+  final Color textPrimary;
+  final Color textMuted;
+
+  const StudioThemePalette({
+    required this.id,
+    required this.name,
+    required this.subtitle,
+    required this.bgBase,
+    required this.bgPanel,
+    required this.bgSurface,
+    required this.bgHeader,
+    required this.bgInput,
+    required this.stageBg,
+    required this.border,
+    required this.borderStrong,
+    required this.accent,
+    required this.accentSoft,
+    required this.accentAlt,
+    required this.textPrimary,
+    required this.textMuted,
+  });
+}
+
+/// Global Theme Manager shared across HomeScreen, Resources, Properties & Timeline
+class StudioTheme {
+  static const StudioThemePalette obsidianPro = StudioThemePalette(
+    id: 'obsidian',
+    name: 'Obsidian Pro',
+    subtitle: 'CapCut / DaVinci matte black + crisp cyan',
+    bgBase: Color(0xFF090B10),
+    bgPanel: Color(0xFF11141C),
+    bgSurface: Color(0xFF171C27),
+    bgHeader: Color(0xFF0E1118),
+    bgInput: Color(0xFF0C0F15),
+    stageBg: Color(0xFF05070B),
+    border: Color(0x14FFFFFF),
+    borderStrong: Color(0x26FFFFFF),
+    accent: Color(0xFF06B6D4),
+    accentSoft: Color(0xFF22D3EE),
+    accentAlt: Color(0xFF8B5CF6),
+    textPrimary: Color(0xFFF1F5F9),
+    textMuted: Color(0xFF8A94A6),
+  );
+
+  static const StudioThemePalette premiereGraphite = StudioThemePalette(
+    id: 'graphite',
+    name: 'Premiere Graphite',
+    subtitle: 'Soft studio charcoal + cobalt blue (eye-comfort)',
+    bgBase: Color(0xFF121316),
+    bgPanel: Color(0xFF1B1D22),
+    bgSurface: Color(0xFF23262D),
+    bgHeader: Color(0xFF181A1F),
+    bgInput: Color(0xFF14161A),
+    stageBg: Color(0xFF0C0D10),
+    border: Color(0x16FFFFFF),
+    borderStrong: Color(0x29FFFFFF),
+    accent: Color(0xFF3B82F6),
+    accentSoft: Color(0xFF60A5FA),
+    accentAlt: Color(0xFF818CF8),
+    textPrimary: Color(0xFFF3F4F6),
+    textMuted: Color(0xFF9CA3AF),
+  );
+
+  static const StudioThemePalette midnightNeon = StudioThemePalette(
+    id: 'midnight',
+    name: 'Midnight Neon',
+    subtitle: 'Deep slate navy + cyan & violet studio glow',
+    bgBase: Color(0xFF070B14),
+    bgPanel: Color(0xFF0F172A),
+    bgSurface: Color(0xFF151F35),
+    bgHeader: Color(0xFF0D1425),
+    bgInput: Color(0xFF0A101F),
+    stageBg: Color(0xFF04070E),
+    border: Color(0x16FFFFFF),
+    borderStrong: Color(0x2AFFFFFF),
+    accent: Color(0xFF06B6D4),
+    accentSoft: Color(0xFF22D3EE),
+    accentAlt: Color(0xFFA855F7),
+    textPrimary: Color(0xFFFFFFFF),
+    textMuted: Color(0xFF94A3B8),
+  );
+
+  static const List<StudioThemePalette> all = [
+    obsidianPro,
+    premiereGraphite,
+    midnightNeon,
+  ];
+
+  static StudioThemePalette current = obsidianPro;
+  static bool _loaded = false;
+
+  static String get _prefsPath {
+    final appData = Platform.environment['LOCALAPPDATA'] ??
+        p.dirname(Platform.resolvedExecutable);
+    final dir = p.join(appData, 'FFmpegStudioPro');
+    Directory(dir).createSync(recursive: true);
+    return p.join(dir, 'ui_theme.json');
+  }
+
+  static void load() {
+    if (_loaded) return;
+    _loaded = true;
+    try {
+      final f = File(_prefsPath);
+      if (!f.existsSync()) return;
+      final decoded = jsonDecode(f.readAsStringSync());
+      if (decoded is Map && decoded['themeId'] is String) {
+        final id = decoded['themeId'] as String;
+        for (final t in all) {
+          if (t.id == id) {
+            current = t;
+            break;
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  static void setTheme(String id) {
+    for (final t in all) {
+      if (t.id == id) {
+        current = t;
+        break;
+      }
+    }
+    try {
+      File(_prefsPath).writeAsStringSync(jsonEncode({'themeId': current.id}));
+    } catch (_) {}
+  }
+}
 
 /// Unified color conversion & parsing helper used across Preview, Inspector & FFmpeg Export
 class ColorUtils {
@@ -73,7 +223,7 @@ class ColorUtils {
   }
 }
 
-/// Sleek, desktop-pro compact Toggle Switch (replaces oversized Material 3 switches)
+/// Sleek, desktop-pro compact Toggle Switch (adapts automatically to StudioTheme)
 class StudioCompactToggle extends StatelessWidget {
   final String label;
   final String? subtitle;
@@ -97,6 +247,9 @@ class StudioCompactToggle extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final canTap = enabled && onChanged != null;
+    final th = StudioTheme.current;
+    final effActive =
+        activeColor == const Color(0xFF06B6D4) ? th.accent : activeColor;
 
     final togglePill = AnimatedContainer(
       duration: const Duration(milliseconds: 150),
@@ -106,23 +259,15 @@ class StudioCompactToggle extends StatelessWidget {
       padding: const EdgeInsets.all(2),
       decoration: BoxDecoration(
         color: value
-            ? activeColor.withAlpha(canTap ? 215 : 110)
-            : const Color(0xFF1E293B),
+            ? effActive.withAlpha(canTap ? 225 : 110)
+            : Colors.white.withAlpha(22),
         borderRadius: BorderRadius.circular(10),
         border: Border.all(
           color: value
-              ? activeColor.withAlpha(canTap ? 255 : 130)
-              : Colors.white.withAlpha(34),
+              ? effActive.withAlpha(canTap ? 255 : 130)
+              : Colors.white.withAlpha(30),
           width: 0.9,
         ),
-        boxShadow: value && canTap
-            ? [
-                BoxShadow(
-                  color: activeColor.withAlpha(75),
-                  blurRadius: 6,
-                ),
-              ]
-            : null,
       ),
       child: AnimatedAlign(
         duration: const Duration(milliseconds: 150),
@@ -154,7 +299,7 @@ class StudioCompactToggle extends StatelessWidget {
                   fontSize: 10.5,
                   fontWeight:
                       subtitle != null ? FontWeight.w600 : FontWeight.w500,
-                  color: canTap ? Colors.white.withAlpha(225) : Colors.white38,
+                  color: canTap ? th.textPrimary : Colors.white38,
                 ),
               ),
               if (subtitle != null && subtitle!.isNotEmpty) ...[
@@ -163,7 +308,7 @@ class StudioCompactToggle extends StatelessWidget {
                   subtitle!,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 9, color: Colors.white54),
+                  style: TextStyle(fontSize: 9, color: th.textMuted),
                 ),
               ],
             ],
@@ -184,14 +329,10 @@ class StudioCompactToggle extends StatelessWidget {
                 height: 29,
                 padding: const EdgeInsets.symmetric(horizontal: 8),
                 decoration: BoxDecoration(
-                  color: value
-                      ? activeColor.withAlpha(18)
-                      : const Color(0xFF0A101F),
+                  color: value ? effActive.withAlpha(16) : th.bgInput,
                   borderRadius: BorderRadius.circular(6),
                   border: Border.all(
-                    color: value
-                        ? activeColor.withAlpha(95)
-                        : Colors.white.withAlpha(18),
+                    color: value ? effActive.withAlpha(90) : th.border,
                   ),
                 ),
                 child: rowContent,
@@ -234,6 +375,7 @@ class _StudioColorSwatchButtonState extends State<StudioColorSwatchButton> {
   @override
   Widget build(BuildContext context) {
     final hex = ColorUtils.toHex(widget.color);
+    final th = StudioTheme.current;
     return MouseRegion(
       cursor:
           widget.enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
@@ -257,14 +399,12 @@ class _StudioColorSwatchButtonState extends State<StudioColorSwatchButton> {
           height: 30,
           padding: const EdgeInsets.symmetric(horizontal: 7),
           decoration: BoxDecoration(
-            color: _hovering && widget.enabled
-                ? const Color(0xFF131D33)
-                : const Color(0xFF0A101F),
+            color: _hovering && widget.enabled ? th.bgSurface : th.bgInput,
             borderRadius: BorderRadius.circular(6),
             border: Border.all(
               color: _hovering && widget.enabled
-                  ? const Color(0xFF06B6D4).withAlpha(160)
-                  : Colors.white.withAlpha(22),
+                  ? th.accent.withAlpha(160)
+                  : th.border,
             ),
           ),
           child: Row(
@@ -276,15 +416,9 @@ class _StudioColorSwatchButtonState extends State<StudioColorSwatchButton> {
                   color: widget.color,
                   borderRadius: BorderRadius.circular(4),
                   border: Border.all(
-                    color: Colors.white.withAlpha(170),
+                    color: Colors.white.withAlpha(160),
                     width: 1,
                   ),
-                  boxShadow: [
-                    BoxShadow(
-                      color: widget.color.withAlpha(70),
-                      blurRadius: 4,
-                    ),
-                  ],
                 ),
               ),
               const SizedBox(width: 7),
@@ -296,9 +430,7 @@ class _StudioColorSwatchButtonState extends State<StudioColorSwatchButton> {
                   style: TextStyle(
                     fontSize: 10.5,
                     fontWeight: FontWeight.w500,
-                    color: widget.enabled
-                        ? Colors.white.withAlpha(220)
-                        : Colors.white38,
+                    color: widget.enabled ? th.textPrimary : Colors.white38,
                   ),
                 ),
               ),
@@ -315,7 +447,7 @@ class _StudioColorSwatchButtonState extends State<StudioColorSwatchButton> {
                   style: TextStyle(
                     fontSize: 8.5,
                     fontFamily: 'Consolas',
-                    color: widget.enabled ? Colors.white60 : Colors.white30,
+                    color: widget.enabled ? th.textMuted : Colors.white30,
                   ),
                 ),
               ),
@@ -324,7 +456,7 @@ class _StudioColorSwatchButtonState extends State<StudioColorSwatchButton> {
                 Icons.colorize_rounded,
                 size: 12,
                 color: widget.enabled
-                    ? const Color(0xFF06B6D4).withAlpha(_hovering ? 255 : 170)
+                    ? th.accent.withAlpha(_hovering ? 255 : 160)
                     : Colors.white24,
               ),
             ],
@@ -343,6 +475,7 @@ Future<Color?> showStudioColorPickerDialog(
 }) async {
   HSVColor hsv = HSVColor.fromColor(initialColor);
   final hexCtrl = TextEditingController(text: ColorUtils.toHex(initialColor));
+  final th = StudioTheme.current;
 
   const presets = <Color>[
     Color(0xFFFFFFFF),
@@ -375,10 +508,10 @@ Future<Color?> showStudioColorPickerDialog(
         }
 
         return AlertDialog(
-          backgroundColor: const Color(0xFF111829),
+          backgroundColor: th.bgPanel,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(12),
-            side: BorderSide(color: Colors.white.withAlpha(24)),
+            side: BorderSide(color: th.borderStrong),
           ),
           title: Row(
             children: [
@@ -407,7 +540,6 @@ Future<Color?> showStudioColorPickerDialog(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // Live Preview Bar + Hex Input
                 Row(
                   children: [
                     Container(
@@ -433,7 +565,7 @@ Future<Color?> showStudioColorPickerDialog(
                           decoration: InputDecoration(
                             isDense: true,
                             filled: true,
-                            fillColor: const Color(0xFF0A101F),
+                            fillColor: th.bgInput,
                             contentPadding: const EdgeInsets.symmetric(
                                 horizontal: 8, vertical: 6),
                             labelText: 'Hex (#RRGGBB)',
@@ -458,8 +590,6 @@ Future<Color?> showStudioColorPickerDialog(
                   ],
                 ),
                 const SizedBox(height: 12),
-
-                // Quick Swatches Grid
                 Wrap(
                   spacing: 6,
                   runSpacing: 6,
@@ -477,7 +607,7 @@ Future<Color?> showStudioColorPickerDialog(
                             border: Border.all(
                               color: ColorUtils.toHex(c) ==
                                       ColorUtils.toHex(current)
-                                  ? const Color(0xFF06B6D4)
+                                  ? th.accent
                                   : Colors.white30,
                               width: ColorUtils.toHex(c) ==
                                       ColorUtils.toHex(current)
@@ -490,18 +620,16 @@ Future<Color?> showStudioColorPickerDialog(
                   ],
                 ),
                 const SizedBox(height: 12),
-
-                // Hue Slider
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text('Hue',
-                        style: TextStyle(fontSize: 10, color: Colors.white60)),
+                    Text('Hue',
+                        style: TextStyle(fontSize: 10, color: th.textMuted)),
                     Text('${hsv.hue.round()}°',
-                        style: const TextStyle(
+                        style: TextStyle(
                             fontSize: 10,
                             fontFamily: 'Consolas',
-                            color: Color(0xFF06B6D4))),
+                            color: th.accent)),
                   ],
                 ),
                 SliderTheme(
@@ -519,18 +647,16 @@ Future<Color?> showStudioColorPickerDialog(
                     onChanged: (v) => updateFromHsv(hsv.withHue(v)),
                   ),
                 ),
-
-                // Saturation Slider
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text('Saturation',
-                        style: TextStyle(fontSize: 10, color: Colors.white60)),
+                    Text('Saturation',
+                        style: TextStyle(fontSize: 10, color: th.textMuted)),
                     Text('${(hsv.saturation * 100).round()}%',
-                        style: const TextStyle(
+                        style: TextStyle(
                             fontSize: 10,
                             fontFamily: 'Consolas',
-                            color: Color(0xFF06B6D4))),
+                            color: th.accent)),
                   ],
                 ),
                 SliderTheme(
@@ -548,18 +674,16 @@ Future<Color?> showStudioColorPickerDialog(
                     onChanged: (v) => updateFromHsv(hsv.withSaturation(v)),
                   ),
                 ),
-
-                // Brightness Slider
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text('Brightness',
-                        style: TextStyle(fontSize: 10, color: Colors.white60)),
+                    Text('Brightness',
+                        style: TextStyle(fontSize: 10, color: th.textMuted)),
                     Text('${(hsv.value * 100).round()}%',
-                        style: const TextStyle(
+                        style: TextStyle(
                             fontSize: 10,
                             fontFamily: 'Consolas',
-                            color: Color(0xFF06B6D4))),
+                            color: th.accent)),
                   ],
                 ),
                 SliderTheme(
@@ -588,7 +712,7 @@ Future<Color?> showStudioColorPickerDialog(
             ElevatedButton(
               onPressed: () => Navigator.pop(ctx, current),
               style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF06B6D4),
+                backgroundColor: th.accent,
                 foregroundColor: Colors.black,
               ),
               child: const Text('Apply Color',
