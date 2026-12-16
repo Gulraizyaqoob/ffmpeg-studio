@@ -236,6 +236,8 @@ class _HomeScreenState extends State<HomeScreen>
   int _sequenceCounter = 1;
   String _videoResolutionBadge = '';
   bool _isPlaying = false;
+  DateTime _seekLockUntil = DateTime.fromMillisecondsSinceEpoch(0);
+  Timer? _virtualPlayTimer;
   double _volume = 100.0;
   double _lastVolume = 100.0;
   double _pixelsPerSecond = 24.0;
@@ -469,6 +471,8 @@ class _HomeScreenState extends State<HomeScreen>
 
     _posSub = _player.stream.position.listen((pos) {
       if (!mounted) return;
+      if (DateTime.now().isBefore(_seekLockUntil)) return;
+      if (_virtualPlayTimer != null && _virtualPlayTimer!.isActive) return;
       if (_isPlaying) {
         setState(() => _currentPos = pos);
       }
@@ -477,7 +481,13 @@ class _HomeScreenState extends State<HomeScreen>
       if (mounted && dur.inMilliseconds > 0) setState(() => _totalDur = dur);
     });
     _playSub = _player.stream.playing.listen((playing) {
-      if (mounted) setState(() => _isPlaying = playing);
+      if (!mounted) return;
+      if (!playing &&
+          _virtualPlayTimer != null &&
+          _virtualPlayTimer!.isActive) {
+        return;
+      }
+      setState(() => _isPlaying = playing);
     });
   }
 
@@ -485,6 +495,7 @@ class _HomeScreenState extends State<HomeScreen>
   void dispose() {
     AiToolsService.cancelActiveTask();
     _spinCtrl.dispose();
+    _virtualPlayTimer?.cancel();
     _posSub?.cancel();
     _durSub?.cancel();
     _playSub?.cancel();
@@ -3390,7 +3401,69 @@ class _HomeScreenState extends State<HomeScreen>
     await _player.setVolume(_volume);
   }
 
+  void _stopVirtualPlayback() {
+    _virtualPlayTimer?.cancel();
+    _virtualPlayTimer = null;
+  }
+
+  double get _playableTimelineEndSec {
+    double maxEnd = _totalDur.inMilliseconds / 1000.0;
+    for (final c in _clips) {
+      if (c.endSec > maxEnd) maxEnd = c.endSec;
+    }
+    for (final l in _layers) {
+      if (l.type != 'empty_video' &&
+          l.type != 'empty_audio' &&
+          l.endSec > maxEnd) {
+        maxEnd = l.endSec;
+      }
+    }
+    for (final cap in _captions) {
+      if (cap.endSec > maxEnd) maxEnd = cap.endSec;
+    }
+    return math.max(maxEnd, 5.0);
+  }
+
+  void _startVirtualPlayback() {
+    _stopVirtualPlayback();
+    final endSec = _playableTimelineEndSec;
+    if (_currentSec >= endSec - 0.05) {
+      setState(() => _currentPos = Duration.zero);
+    }
+    setState(() => _isPlaying = true);
+    _virtualPlayTimer =
+        Timer.periodic(const Duration(milliseconds: 33), (timer) {
+      if (!mounted || !_isPlaying) {
+        timer.cancel();
+        return;
+      }
+      final nextMs = _currentPos.inMilliseconds + 33;
+      final maxMs = (endSec * 1000).round();
+      if (nextMs >= maxMs) {
+        timer.cancel();
+        _virtualPlayTimer = null;
+        _player.pause();
+        setState(() {
+          _currentPos = Duration(milliseconds: maxMs);
+          _isPlaying = false;
+        });
+      } else {
+        setState(() {
+          _currentPos = Duration(milliseconds: nextMs);
+        });
+      }
+    });
+  }
+
   Future<void> _togglePlayPause() async {
+    if (_isPlaying) {
+      _stopVirtualPlayback();
+      _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 250));
+      setState(() => _isPlaying = false);
+      await _player.pause();
+      return;
+    }
+
     String? targetPath = _previewPath ?? _activePreviewClip?.path;
     if (targetPath == null) {
       for (final l in _layers) {
@@ -3408,13 +3481,24 @@ class _HomeScreenState extends State<HomeScreen>
       return;
     }
 
-    if (_player.state.completed) {
-      await _player.seek(Duration.zero);
-      await _player.play();
+    final playerMaxSec =
+        (_totalDur.inMilliseconds / 1000.0).clamp(0.1, 99999.0);
+    final playableEnd = _playableTimelineEndSec;
+
+    if (playableEnd > playerMaxSec + 0.35 || _currentSec >= playerMaxSec - 0.1) {
+      _startVirtualPlayback();
+      if (_currentSec < playerMaxSec - 0.1) {
+        await _player.seek(_currentPos);
+        await _player.play();
+      }
       return;
     }
 
-    await _player.playOrPause();
+    if (_player.state.completed) {
+      await _player.seek(Duration.zero);
+      setState(() => _currentPos = Duration.zero);
+    }
+    await _player.play();
   }
 
   Future<void> _seekToSeconds(double sec) async {
@@ -3422,6 +3506,7 @@ class _HomeScreenState extends State<HomeScreen>
         (_totalDur.inMilliseconds / 1000.0).clamp(0.1, 99999.0);
     final timelineMaxSec = math.max(_totalSec, playerMaxSec);
     final clamped = sec.clamp(0.0, timelineMaxSec).toDouble();
+    _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 300));
     if (mounted) {
       setState(() {
         _currentPos = Duration(milliseconds: (clamped * 1000).round());
