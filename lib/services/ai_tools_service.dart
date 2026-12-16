@@ -474,7 +474,98 @@ class AiToolsService {
     }
   }
 
-  /// Sends compressed audio (~32kbps MP3) + Whisper timestamps to Gemini 2.5 Flash
+  static const List<String> _geminiModelCascade = [
+    'gemini-2.5-flash',
+    'gemini-2.0-flash',
+    'gemini-2.5-flash-lite',
+  ];
+
+  static const String _romanUrduStyleGuide =
+      'PAKISTANI ROMAN URDU STYLE RULES (FOLLOW STRICTLY):\n'
+      '- Use ONLY clean standard ASCII English letters (A-Z, a-z, 0-9, basic punctuation). NEVER use Urdu/Arabic script and NEVER use diacritics/accents (NO ā, ī, ū, ē, ō, ḍ, ṭ, ṛ, ṉ, ñ, ḥ, ṣ, ẓ).\n'
+      '- Write natural, fluent everyday Pakistani Roman Urdu exactly like native Pakistani speakers write on YouTube & WhatsApp:\n'
+      '  Examples: "mein" (for میں), "hai / hain", "nahi", "bohot", "kyunke", "lekin", "aur", "yeh", "woh", "kya", "kaise", "kyun", "kahan", "aap", "hum", "tum", "dosto", "yaar", "baat", "kaam", "waqt", "samajh", "dekho", "suno", "batao", "karna", "karta", "karte", "hota", "raha", "chahiye", "bilkul", "zaroor", "mushkil", "asaan", "masla", "tareeqa", "behtar", "behtareen", "zyada", "thora", "sab", "kuch", "abhi", "pehle", "baad", "saath", "shukriya", "Assalam o Alaikum", "InshaAllah", "MashaAllah", "Alhamdulillah".\n'
+      '- Keep English loanwords and tech terms in proper standard English spelling: video, channel, subscribe, comment, like, share, mobile, computer, software, internet, timeline, marker, screen, keyboard, settings, export, update, problem, perfect, spelling, actually, basically, system, project.\n'
+      '- Read the entire conversation context across all lines to fix any misheard speech-to-text words accurately.';
+
+  /// Parses Gemini reply cleanly whether returned as JSON array, JSON object, `id|||text`, or `1. text`
+  static Map<int, String> _parseGeminiIndexedLines(String rawText, int maxCount) {
+    final parsed = <int, String>{};
+    String cleaned = rawText.trim();
+
+    // Strip markdown code fences if present
+    final fenceMatch =
+        RegExp(r'^```(?:json|text)?\s*([\s\S]*?)\s*```$').firstMatch(cleaned);
+    if (fenceMatch != null) {
+      cleaned = fenceMatch.group(1)!.trim();
+    }
+
+    // 1. Try JSON parsing first (strict responseMimeType: application/json)
+    try {
+      final decoded = jsonDecode(cleaned);
+      List<dynamic>? list;
+      if (decoded is List) {
+        list = decoded;
+      } else if (decoded is Map) {
+        for (final v in decoded.values) {
+          if (v is List) {
+            list = v;
+            break;
+          }
+        }
+        // Also support {"1": "line one", "2": "line two"}
+        if (list == null) {
+          for (final entry in decoded.entries) {
+            final numKey = int.tryParse(entry.key.toString().trim());
+            final valStr = entry.value?.toString().trim() ?? '';
+            if (numKey != null &&
+                numKey >= 1 &&
+                numKey <= maxCount &&
+                valStr.isNotEmpty) {
+              parsed[numKey] = valStr;
+            }
+          }
+        }
+      }
+
+      if (list != null) {
+        for (int i = 0; i < list.length; i++) {
+          final item = list[i];
+          if (item is Map) {
+            final idRaw = item['id'] ?? item['index'] ?? item['line'] ?? (i + 1);
+            final id = int.tryParse(idRaw.toString().trim()) ?? (i + 1);
+            final txt = (item['text'] ?? item['caption'] ?? item['line_text'] ?? '')
+                .toString()
+                .trim();
+            if (id >= 1 && id <= maxCount && txt.isNotEmpty) {
+              parsed[id] = txt;
+            }
+          } else if (item is String && item.trim().isNotEmpty && (i + 1) <= maxCount) {
+            parsed[i + 1] = item.trim();
+          }
+        }
+      }
+      if (parsed.isNotEmpty) return parsed;
+    } catch (_) {}
+
+    // 2. Fallback: parse `number|||text`, `number | text`, or `number. text`
+    final lineRx = RegExp(r'^\s*\*{0,2}(\d+)\*{0,2}\s*(?:\|\|\||\||\.|:|\))\s*(.+)$');
+    for (final raw in cleaned.split('\n')) {
+      final t = raw.trim();
+      if (t.isEmpty) continue;
+      final m = lineRx.firstMatch(t);
+      if (m != null) {
+        final id = int.tryParse(m.group(1)!);
+        final txt = m.group(2)!.trim();
+        if (id != null && id >= 1 && id <= maxCount && txt.isNotEmpty) {
+          parsed[id] = txt;
+        }
+      }
+    }
+    return parsed;
+  }
+
+  /// Sends compressed audio (~32kbps MP3) + Whisper timestamps to Gemini Flash (with model cascade + JSON output)
   static Future<String> _transcribeAudioWithGemini(
     String wavPath,
     String srtPath, {
@@ -487,7 +578,7 @@ class AiToolsService {
     if (captions.isEmpty) return 'No captions';
 
     final tempMp3 = '$wavPath.gemini.mp3';
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 25);
 
     try {
       final compRes = await Process.run(FFmpegService.ffmpegPath, [
@@ -517,93 +608,108 @@ class AiToolsService {
 
       final slotList = [
         for (int i = 0; i < captions.length; i++)
-          '${i + 1}|${captions[i].startSec.toStringAsFixed(2)}s-${captions[i].endSec.toStringAsFixed(2)}s|${captions[i].text.replaceAll('\n', ' ').trim()}'
+          '${i + 1} [${captions[i].startSec.toStringAsFixed(2)}s-${captions[i].endSec.toStringAsFixed(2)}s]: ${captions[i].text.replaceAll('\n', ' ').trim()}'
       ].join('\n');
 
       final instruction = isRomanUrdu
-          ? 'Listen carefully to the attached audio track. Below are ${captions.length} numbered subtitle time slots with rough speech-to-text drafts that may contain misheard words.\n'
-              'Transcribe what the speaker ACTUALLY says in each time slot into natural, accurate Roman Urdu (English alphabet, e.g. "Assalam o Alaikum dosto, aaj ki video mein").\n'
-              'Rules:\n'
-              '1. Trust the AUDIO over the rough draft whenever the draft misheard a word.\n'
-              '2. Keep the exact same ${captions.length} line numbers.\n'
-              '3. Return ONLY lines in the exact format: number|||roman urdu text\n'
-              'No markdown, no timestamps, no extra commentary.\n\n$slotList'
-          : 'Listen carefully to the attached audio track (language: $langName). Below are ${captions.length} numbered subtitle time slots with rough speech-to-text drafts that may contain misheard words.\n'
+          ? 'You are an expert Pakistani Roman Urdu subtitle transcriber.\n'
+              'Listen carefully to the attached audio track. Below are ${captions.length} numbered subtitle time slots with rough speech-to-text drafts that may contain misheard words or wrong spellings.\n'
+              'Transcribe what the speaker ACTUALLY says in each time slot into 100% accurate, natural Pakistani Roman Urdu.\n\n'
+              '$_romanUrduStyleGuide\n\n'
+              'OUTPUT FORMAT:\n'
+              '- Trust the AUDIO over the rough draft whenever the draft misheard a word.\n'
+              '- Return a valid JSON array with EXACTLY ${captions.length} objects in order: [{"id": 1, "text": "..."}, ...].\n'
+              '- Do NOT include timestamps inside "text".\n\n'
+              'SLOTS:\n$slotList'
+          : 'You are an expert multilingual subtitle transcriber.\n'
+              'Listen carefully to the attached audio track (language: $langName). Below are ${captions.length} numbered subtitle time slots with rough speech-to-text drafts.\n'
               'Transcribe what the speaker ACTUALLY says in each time slot in its original spoken language and script.\n'
               'Rules:\n'
-              '1. Trust the AUDIO over the rough draft whenever the draft misheard a word.\n'
+              '1. Trust the AUDIO over the rough draft whenever a word was misheard.\n'
               '2. Do NOT translate into another language.\n'
-              '3. Keep the exact same ${captions.length} line numbers.\n'
-              '4. Return ONLY lines in the exact format: number|||accurate spoken text\n'
-              'No markdown, no timestamps, no extra commentary.\n\n$slotList';
+              '3. Return a valid JSON array with EXACTLY ${captions.length} objects: [{"id": 1, "text": "..."}, ...].\n\n'
+              'SLOTS:\n$slotList';
 
-      final uri = Uri.https(
-        'generativelanguage.googleapis.com',
-        '/v1beta/models/gemini-2.5-flash:generateContent',
-        {'key': key},
-      );
+      String lastError = 'No response';
 
-      final req = await client.postUrl(uri);
-      req.headers.contentType = ContentType.json;
-      req.write(jsonEncode({
-        'contents': [
-          {
-            'parts': [
-              {
-                'inline_data': {
-                  'mime_type': 'audio/mp3',
-                  'data': base64Audio,
-                }
-              },
-              {'text': instruction},
-            ]
-          }
-        ],
-        'generationConfig': {
-          'temperature': 0.1,
-        },
-      }));
-
-      final res = await req.close().timeout(const Duration(seconds: 60));
-      final body = await res.transform(utf8.decoder).join();
-      if (res.statusCode != 200) {
-        String detail = 'HTTP ${res.statusCode}';
+      for (final model in _geminiModelCascade) {
+        if (_cancelRequested) return 'Gemini Error: Cancelled';
         try {
-          final errJson = jsonDecode(body);
-          final msg = errJson['error']?['message'];
-          if (msg is String && msg.isNotEmpty) {
-            detail = 'HTTP ${res.statusCode}: ${msg.split('\n').first}';
+          final uri = Uri.https(
+            'generativelanguage.googleapis.com',
+            '/v1beta/models/$model:generateContent',
+            {'key': key},
+          );
+
+          final req = await client.postUrl(uri);
+          req.headers.contentType = ContentType.json;
+          req.write(jsonEncode({
+            'contents': [
+              {
+                'parts': [
+                  {
+                    'inline_data': {
+                      'mime_type': 'audio/mp3',
+                      'data': base64Audio,
+                    }
+                  },
+                  {'text': instruction},
+                ]
+              }
+            ],
+            'generationConfig': {
+              'temperature': 0.1,
+              'responseMimeType': 'application/json',
+            },
+          }));
+
+          final res = await req.close().timeout(const Duration(seconds: 75));
+          final body = await res.transform(utf8.decoder).join();
+          if (res.statusCode != 200) {
+            String detail = 'HTTP ${res.statusCode}';
+            try {
+              final errJson = jsonDecode(body);
+              final msg = errJson['error']?['message'];
+              if (msg is String && msg.isNotEmpty) {
+                detail = 'HTTP ${res.statusCode}: ${msg.split('\n').first}';
+              }
+            } catch (_) {}
+            lastError = '$model ($detail)';
+            continue;
           }
-        } catch (_) {}
-        return 'Gemini Error: $detail';
-      }
 
-      final decoded = jsonDecode(body);
-      final text = decoded['candidates']?[0]?['content']?['parts']?[0]?['text'];
-      if (text is! String || text.trim().isEmpty) {
-        return 'Gemini Error: Empty AI reply';
-      }
+          final decoded = jsonDecode(body);
+          final text =
+              decoded['candidates']?[0]?['content']?['parts']?[0]?['text'];
+          if (text is! String || text.trim().isEmpty) {
+            lastError = '$model (Empty AI reply)';
+            continue;
+          }
 
-      int updatedCount = 0;
-      for (final raw in text.trim().split('\n')) {
-        final idx = raw.indexOf('|||');
-        if (idx <= 0) continue;
-        final lineNum = int.tryParse(raw.substring(0, idx).trim());
-        final fixedText = raw.substring(idx + 3).trim();
-        if (lineNum != null &&
-            lineNum >= 1 &&
-            lineNum <= captions.length &&
-            fixedText.isNotEmpty) {
-          captions[lineNum - 1].text = fixedText;
-          updatedCount++;
+          final map = _parseGeminiIndexedLines(text, captions.length);
+          if (map.isNotEmpty) {
+            int updatedCount = 0;
+            for (int i = 0; i < captions.length; i++) {
+              final fixed = map[i + 1];
+              if (fixed != null && fixed.isNotEmpty) {
+                captions[i].text = isRomanUrdu
+                    ? _finalizeRomanUrduLine(fixed)
+                    : fixed;
+                updatedCount++;
+              } else if (isRomanUrdu) {
+                captions[i].text = _finalizeRomanUrduLine(captions[i].text);
+              }
+            }
+            await saveCaptionsToSrt(srtPath, captions);
+            return 'Gemini Audio ($model): $updatedCount/${captions.length} lines';
+          }
+          lastError = '$model (Could not parse AI JSON)';
+        } catch (e) {
+          lastError = '$model ($e)';
         }
       }
 
-      if (updatedCount > 0) {
-        await saveCaptionsToSrt(srtPath, captions);
-        return 'Gemini Audio AI: $updatedCount/${captions.length} lines transcribed';
-      }
-      return 'Gemini Error: Could not parse AI lines';
+      return 'Gemini Error: $lastError';
     } catch (e) {
       return 'Gemini Error: $e';
     } finally {
@@ -2263,7 +2369,8 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
 
     int updatedCount = 0;
     String? lastError;
-    const batchSize = 15;
+    String usedModel = 'gemini';
+    const batchSize = 25;
 
     for (int i = 0; i < captions.length; i += batchSize) {
       if (_cancelRequested) break;
@@ -2277,11 +2384,15 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
         toRomanUrdu: toRomanUrdu,
       );
       if (res.lines != null && res.lines!.length == batch.length) {
+        usedModel = res.model ?? usedModel;
         for (int j = 0; j < batch.length; j++) {
           final cleaned = res.lines![j].trim();
           if (cleaned.isNotEmpty) {
-            batch[j].text = cleaned;
+            batch[j].text =
+                toRomanUrdu ? _finalizeRomanUrduLine(cleaned) : cleaned;
             updatedCount++;
+          } else if (toRomanUrdu) {
+            batch[j].text = _finalizeRomanUrduLine(batch[j].text);
           }
         }
       } else if (res.error != null) {
@@ -2291,84 +2402,99 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
 
     if (updatedCount > 0) {
       await saveCaptionsToSrt(srtPath, captions);
-      return 'Gemini AI: $updatedCount/${captions.length} lines updated';
+      return 'Gemini AI ($usedModel): $updatedCount/${captions.length} lines';
     }
     return 'Gemini Error: ${lastError ?? "No response"}';
   }
 
-  static Future<({List<String>? lines, String? error})>
+  static Future<({List<String>? lines, String? error, String? model})>
       _fetchGeminiProofreadBatch(
     List<String> lines, {
     bool toRomanUrdu = false,
   }) async {
     final key = geminiApiKey.trim();
-    if (key.isEmpty) return (lines: null, error: 'Empty API Key');
+    if (key.isEmpty) return (lines: null, error: 'Empty API Key', model: null);
 
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
     try {
-      final uri = Uri.https(
-        'generativelanguage.googleapis.com',
-        '/v1beta/models/gemini-2.5-flash:generateContent',
-        {'key': key},
-      );
-
       final numberedInput = [
-        for (int i = 0; i < lines.length; i++) '${i + 1}|||${lines[i]}'
+        for (int i = 0; i < lines.length; i++) '${i + 1}: ${lines[i]}'
       ].join('\n');
 
       final prompt = toRomanUrdu
-          ? 'You are an expert Urdu and Roman Urdu subtitle proofreader. '
-              'Fix any speech-to-text errors based on context and convert EVERY line '
-              'into natural, accurate Roman Urdu. Keep the exact same number of lines (${lines.length}), '
-              'and return ONLY the corrected lines in the exact format "number|||roman urdu text".\n\n$numberedInput'
-          : 'You are an expert multilingual subtitle proofreader. Fix ONLY spelling, '
-              'punctuation, spacing, and obvious speech-to-text errors in that exact same language. '
-              'Keep the exact same number of lines (${lines.length}), and return ONLY '
-              'the corrected lines in the exact format "number|||corrected text".\n\n$numberedInput';
+          ? 'You are an expert Pakistani Urdu & Roman Urdu subtitle editor.\n'
+              'Read ALL ${lines.length} lines together for full context, fix any Whisper speech-to-text errors, and convert EVERY line into 100% accurate, natural Pakistani Roman Urdu.\n\n'
+              '$_romanUrduStyleGuide\n\n'
+              'OUTPUT FORMAT:\n'
+              'Return a valid JSON array with EXACTLY ${lines.length} objects in order: [{"id": 1, "text": "..."}, ...].\n\n'
+              'INPUT LINES:\n$numberedInput'
+          : 'You are an expert multilingual subtitle proofreader.\n'
+              'Fix ONLY spelling, punctuation, spacing, and obvious speech-to-text errors in the exact same language and script.\n'
+              'Return a valid JSON array with EXACTLY ${lines.length} objects in order: [{"id": 1, "text": "..."}, ...].\n\n'
+              'INPUT LINES:\n$numberedInput';
 
-      final req = await client.postUrl(uri);
-      req.headers.contentType = ContentType.json;
-      req.write(jsonEncode({
-        'contents': [
-          {
-            'parts': [
-              {'text': prompt}
-            ]
+      String lastErr = 'No response';
+
+      for (final model in _geminiModelCascade) {
+        if (_cancelRequested) {
+          return (lines: null, error: 'Cancelled', model: null);
+        }
+        try {
+          final uri = Uri.https(
+            'generativelanguage.googleapis.com',
+            '/v1beta/models/$model:generateContent',
+            {'key': key},
+          );
+
+          final req = await client.postUrl(uri);
+          req.headers.contentType = ContentType.json;
+          req.write(jsonEncode({
+            'contents': [
+              {
+                'parts': [
+                  {'text': prompt}
+                ]
+              }
+            ],
+            'generationConfig': {
+              'temperature': 0.1,
+              'responseMimeType': 'application/json',
+            },
+          }));
+
+          final res = await req.close().timeout(const Duration(seconds: 35));
+          final body = await res.transform(utf8.decoder).join();
+          if (res.statusCode != 200) {
+            lastErr = '$model HTTP ${res.statusCode}';
+            continue;
           }
-        ],
-        'generationConfig': {
-          'temperature': 0.1,
-        },
-      }));
 
-      final res = await req.close().timeout(const Duration(seconds: 25));
-      final body = await res.transform(utf8.decoder).join();
-      if (res.statusCode != 200) {
-        return (lines: null, error: 'HTTP ${res.statusCode}');
-      }
+          final decoded = jsonDecode(body);
+          final text =
+              decoded['candidates']?[0]?['content']?['parts']?[0]?['text'];
+          if (text is! String || text.trim().isEmpty) {
+            lastErr = '$model Empty reply';
+            continue;
+          }
 
-      final decoded = jsonDecode(body);
-      final text = decoded['candidates']?[0]?['content']?['parts']?[0]?['text'];
-      if (text is! String || text.trim().isEmpty) {
-        return (lines: null, error: 'Empty AI reply');
-      }
-
-      final result = List<String>.from(lines);
-      for (final raw in text.trim().split('\n')) {
-        final idx = raw.indexOf('|||');
-        if (idx <= 0) continue;
-        final lineNum = int.tryParse(raw.substring(0, idx).trim());
-        final fixedText = raw.substring(idx + 3).trim();
-        if (lineNum != null &&
-            lineNum >= 1 &&
-            lineNum <= lines.length &&
-            fixedText.isNotEmpty) {
-          result[lineNum - 1] = fixedText;
+          final map = _parseGeminiIndexedLines(text, lines.length);
+          if (map.isNotEmpty) {
+            final result = List<String>.from(lines);
+            for (int i = 0; i < lines.length; i++) {
+              final fixed = map[i + 1];
+              if (fixed != null && fixed.isNotEmpty) {
+                result[i] = fixed;
+              }
+            }
+            return (lines: result, error: null, model: model);
+          }
+          lastErr = '$model Parse failed';
+        } catch (e) {
+          lastErr = '$model: $e';
         }
       }
-      return (lines: result, error: null);
-    } catch (e) {
-      return (lines: null, error: e.toString());
+
+      return (lines: null, error: lastErr, model: null);
     } finally {
       client.close(force: true);
     }
@@ -2390,12 +2516,13 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       if (onlineLines != null && onlineLines.length == batch.length) {
         for (int j = 0; j < batch.length; j++) {
           final cleaned = onlineLines[j].trim();
-          batch[j].text =
-              cleaned.isNotEmpty ? cleaned : _urduToRoman(batch[j].text);
+          batch[j].text = cleaned.isNotEmpty
+              ? _finalizeRomanUrduLine(cleaned)
+              : _finalizeRomanUrduLine(batch[j].text);
         }
       } else {
         for (final cap in batch) {
-          cap.text = _urduToRoman(cap.text);
+          cap.text = _finalizeRomanUrduLine(cap.text);
         }
       }
     }
@@ -2449,77 +2576,1466 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     }
   }
 
+  /// Cleans Unicode diacritics (e.g. from Google dt=rm), converts any leftover Urdu script,
+  /// and normalizes academic transliterations into natural Pakistani Roman Urdu spelling.
+  static String _finalizeRomanUrduLine(String input) {
+    if (input.trim().isEmpty) return input;
+    String s = input;
+
+    // 1. Convert any remaining Urdu / Arabic script characters first
+    if (RegExp(r'[\u0600-\u06FF]').hasMatch(s)) {
+      s = _urduToRoman(s);
+    }
+
+    // 2. Strip Unicode diacritics produced by academic romanizers (Google dt=rm etc.)
+    const diacriticMap = <String, String>{
+      'ā': 'a', 'Ā': 'A', 'á': 'a', 'à': 'a', 'â': 'a', 'ã': 'a', 'ä': 'a',
+      'ī': 'i', 'Ī': 'I', 'í': 'i', 'ì': 'i', 'î': 'i', 'ï': 'i',
+      'ū': 'u', 'Ū': 'U', 'ú': 'u', 'ù': 'u', 'û': 'u', 'ü': 'u',
+      'ē': 'e', 'Ē': 'E', 'é': 'e', 'è': 'e', 'ê': 'e', 'ë': 'e',
+      'ō': 'o', 'Ō': 'O', 'ó': 'o', 'ò': 'o', 'ô': 'o', 'õ': 'o', 'ö': 'o',
+      'ḍ': 'd', 'Ḍ': 'D', 'ṭ': 't', 'Ṭ': 'T', 'ṛ': 'r', 'Ṛ': 'R',
+      'ṉ': 'n', 'ñ': 'n', 'ṅ': 'n', 'ṇ': 'n', 'Ñ': 'N',
+      'ṣ': 's', 'Ṣ': 'S', 'ś': 'sh', 'Ś': 'Sh', 'š': 'sh',
+      'ẓ': 'z', 'Ẓ': 'Z', 'ž': 'zh',
+      'ḥ': 'h', 'Ḥ': 'H', 'ḫ': 'kh', 'ḵ': 'k', 'ġ': 'g', 'ğ': 'g',
+      '‘': '', '’': "'", 'ʻ': '', 'ʾ': '', 'ʿ': '',
+    };
+    final sb = StringBuffer();
+    for (int i = 0; i < s.length; i++) {
+      final ch = s[i];
+      sb.write(diacriticMap[ch] ?? ch);
+    }
+    s = sb.toString();
+
+    // 3. Normalize common awkward Google-Translate romanizations to natural Pakistani Roman Urdu
+    const romanFixes = <String, String>{
+      'nahin': 'nahi', 'naheen': 'nahi', 'kyonki': 'kyunke',
+      'kyunki': 'kyunke', 'kyon': 'kyun', 'bahut': 'bohot',
+      'bahot': 'bohot', 'accha': 'achha', 'achchha': 'achha',
+      'achi': 'achhi', 'ache': 'achhe', 'vidiyo': 'video',
+      'veediyo': 'video', 'vidiyoz': 'videos', 'cainal': 'channel',
+      'chainal': 'channel', 'sabsakraib': 'subscribe', 'sabskraib': 'subscribe',
+      'kament': 'comment', 'kaments': 'comments', 'laik': 'like',
+      'sheyar': 'share', 'mobail': 'mobile', 'kampyutar': 'computer',
+      'intarnet': 'internet', 'saaftveyar': 'software', 'taimlain': 'timeline',
+      'skrin': 'screen', 'parfekt': 'perfect', 'prablam': 'problem',
+      'setings': 'settings', 'apdet': 'update', 'yutyub': 'YouTube',
+      'gugal': 'Google', 'jeminai': 'Gemini', 'flatar': 'Flutter',
+      'githab': 'GitHub', 'shukriyaa': 'shukriya', 'assalam-o-alaikum': 'Assalam o Alaikum',
+      'as-salamu': 'Assalam', 'alaykum': 'Alaikum', 'vaqt': 'waqt',
+      'vah': 'woh', 'yah': 'yeh', 'vahan': 'wahan',
+      'vapis': 'wapis', 'vapas': 'wapis', 'sath': 'saath',
+      'bat': 'baat', 'kam': 'kaam', 'nam': 'naam',
+      'aj': 'aaj', 'ap': 'aap', 'ham': 'hum',
+      'kuchh': 'kuch', 'zyadah': 'zyada', 'ziyada': 'zyada',
+      'thoda': 'thora', 'thodi': 'thori', 'thode': 'thore',
+      'bada': 'bara', 'badi': 'bari', 'bade': 'bare',
+      'tarika': 'tareeqa', 'tareeka': 'tareeqa', 'masala': 'masla',
+      'behatar': 'behtar', 'behatarin': 'behtareen', 'khubsurat': 'khoobsurat',
+      'zaruri': 'zaroori', 'zarur': 'zaroor', 'shuruu': 'shuru',
+      'khatm': 'khatam', 'duniyaa': 'duniya', 'samaj': 'samajh',
+      'chahie': 'chahiye', 'dostoo': 'dosto', 'bhaai': 'bhai',
+      'yaaar': 'yaar', 'fir': 'phir', 'siraf': 'sirf',
+      'bilakul': 'bilkul', 'mushakil': 'mushkil', 'asan': 'asaan',
+      'aasaan': 'asaan', 'pehale': 'pehle', 'pahle': 'pehle',
+      'pahla': 'pehla', 'dusra': 'doosra', 'dusri': 'doosri',
+      'dusre': 'doosre', 'tisra': 'teesra', 'akhiri': 'aakhri',
+      'aakhiri': 'aakhri', 'piche': 'peeche', 'peechhe': 'peeche',
+      'age': 'aage', 'oopar': 'upar', 'niche': 'neeche',
+      'neechhe': 'neeche', 'ek': 'aik', 'hazar': 'hazaar',
+      'karor': 'crore', 'vaise': 'waise', 'unhen': 'unhein',
+      'inhen': 'inhein', 'hamen': 'hamein', 'tumhen': 'tumhein',
+      'yahi': 'yehi', 'vahi': 'wohi', 'barish': 'baarish',
+      'pani': 'paani', 'awaz': 'aawaz', 'tasvir': 'tasveer',
+      'zindgi': 'zindagi', 'dostii': 'dosti', 'kamyabii': 'kamyabi',
+      'pareshaan': 'pareshan', 'intezar': 'intezaar', 'istamal': 'istemal',
+      'istimal': 'istemal', 'malum': 'maloom', 'taqriban': 'taqreeban',
+      'yaqinan': 'yaqeenan', 'halanki': 'halanke', 'balki': 'balke',
+      'taki': 'taake', 'varna': 'warna', 'filhal': 'filhaal',
+    };
+
+    s = s.replaceAllMapped(RegExp(r'\b[A-Za-z][A-Za-z\-]*\b'), (m) {
+      final word = m.group(0)!;
+      final lower = word.toLowerCase();
+      final rep = romanFixes[lower];
+      if (rep == null) return word;
+      if (word[0] == word[0].toUpperCase() && rep[0] == rep[0].toLowerCase()) {
+        return rep[0].toUpperCase() + rep.substring(1);
+      }
+      return rep;
+    });
+
+    return s.replaceAll(RegExp(r'\s{2,}'), ' ').trim();
+  }
+
+  /// High-Accuracy Offline Pakistani Urdu -> Roman Urdu Engine
+  /// (214 multi-word phrases + 4352 curated single words + suffix stemmer + smart phonetic vowel engine)
   static String _urduToRoman(String input) {
-    const wordMap = {
-      'السلام': 'Assalam', 'علیکم': 'Alaikum', 'اور': 'aur', 'ہے': 'hai',
-      'ہیں': 'hain', 'تھا': 'tha', 'تھی': 'thi', 'تھے': 'the', 'کو': 'ko',
-      'کا': 'ka', 'کی': 'ki', 'کے': 'ke', 'میں': 'mein', 'پر': 'par',
-      'سے': 'se', 'نے': 'ne', 'یہ': 'yeh', 'وہ': 'woh', 'اس': 'is',
-      'ان': 'un', 'ہم': 'hum', 'آپ': 'aap', 'تم': 'tum', 'نہیں': 'nahi',
-      'بھی': 'bhi', 'تو': 'to', 'اب': 'ab', 'جب': 'jab', 'تب': 'tab',
-      'کیا': 'kya', 'کیوں': 'kyun', 'کیسے': 'kaise', 'کب': 'kab',
-      'کہاں': 'kahan', 'بہت': 'bohot', 'اچھا': 'achha', 'ویڈیو': 'video',
-      'چینل': 'channel', 'دوستو': 'dosto', 'آج': 'aaj', 'بات': 'baat',
-      'کرنا': 'karna', 'کرتے': 'karte', 'ہو': 'ho', 'ہوں': 'hoon',
-      'سبسکرائب': 'subscribe', 'لائک': 'like', 'شیئر': 'share', 'کمنٹ': 'comment',
-      'مطلب': 'matlab', 'لیکن': 'lekin', 'مگر': 'magar', 'اگر': 'agar',
-      'کیونکہ': 'kyunke', 'پاکستان': 'Pakistan', 'دنیا': 'duniya', 'لوگ': 'log',
-      'وقت': 'waqt', 'کام': 'kaam', 'نام': 'naam', 'صرف': 'sirf', 'سب': 'sab',
-      'کچھ': 'kuch', 'تاکہ': 'taake', 'پہلے': 'pehle', 'بعد': 'baad',
-      'ساتھ': 'saath', 'پاس': 'paas', 'ہوتا': 'hota', 'ہوتی': 'hoti',
-      'رہا': 'raha', 'رہی': 'rahi', 'رہے': 'rahe', 'گیا': 'gaya', 'گئی': 'gayi',
+    const phraseMap = <String, String>{
+      'کوئی مسئلہ نہیں': 'koi masla nahi', 'زیادہ سے زیادہ': 'zyada se zyada', 'ایچ ٹی ایم ایل': 'HTML',
+      'وعلیکم السلام': 'Walaikum Assalam', 'کوئی بات نہیں': 'koi baat nahi', 'السلام علیکم': 'Assalam o Alaikum',
+      'پراپرٹی پینل': 'property panel', 'بین الاقوامی': 'bain-ul-aqwami', 'پی ٹی سی ایل': 'PTCL',
+      'ان شاء اللہ': 'InshaAllah', 'ما شاء اللہ': 'MashaAllah', 'اس کے علاوہ': 'is ke ilawa',
+      'آہستہ آہستہ': 'ahista ahista', 'یوٹیوب چینل': 'YouTube channel', 'پاور پوائنٹ': 'PowerPoint',
+      'گوگل ڈرائیو': 'Google Drive', 'گرین اسکرین': 'green screen', 'سرمایہ کاری': 'sarmayakari',
+      'ایم پی تھری': 'MP3', 'اطمینان بخش': 'itminan bakhsh', 'سبحان اللہ': 'SubhanAllah',
+      'بیک گراؤنڈ': 'background', 'ہوم اسکرین': 'home screen', 'اسمارٹ فون': 'smartphone',
+      'اس سے پہلے': 'is se pehle', 'اسی وجہ سے': 'isi wajah se', 'ہو جائے گا': 'ho jayega',
+      'ہو جائے گی': 'ho jayegi', 'موبائل فون': 'mobile phone', 'بلو اسکرین': 'blue screen',
+      'اسلام آباد': 'Islamabad', 'فری لانسنگ': 'freelancing', 'ایف پی ایس': 'FPS',
+      'سی ایس ایس': 'CSS', 'ایم پی فور': 'MP4', 'بھائی چارہ': 'bhaichara',
+      'حیرت انگیز': 'hairat-angez', 'امن و امان': 'aman-o-amaan', 'حوصلہ افزا': 'hausla afza',
+      'ہائی لائٹس': 'highlights', 'اسکرین شاٹ': 'screenshot', 'ایپلی کیشن': 'application',
+      'پورٹ فولیو': 'portfolio', 'الحمد للہ': 'Alhamdulillah', 'جزاک اللہ': 'JazakAllah',
+      'اللہ حافظ': 'Allah Hafiz', 'اے پی آئی': 'API', 'ٹائم لائن': 'timeline',
+      'ہوم سکرین': 'home screen', 'سب ٹائٹلز': 'subtitles', 'وائس اوور': 'voiceover',
+      'سافٹ ویئر': 'software', 'وائی فائی': 'Wi-Fi', 'رومن اردو': 'Roman Urdu',
+      'اس کے بعد': 'is ke baad', 'اس کی وجہ': 'is ki wajah', 'تھوڑی دیر': 'thori der',
+      'دوسری بار': 'doosri baar', 'بہت شکریہ': 'bohot shukriya', 'ساتھ ساتھ': 'saath saath',
+      'جلدی جلدی': 'jaldi jaldi', 'آ جائے گا': 'aa jayega', 'آ جائے گی': 'aa jayegi',
+      'بیل آئیکن': 'bell icon', 'پلے اسٹور': 'Play Store', 'فل اسکرین': 'full screen',
+      'فیصل آباد': 'Faisalabad', 'اے ٹی ایم': 'ATM', 'فری لانسر': 'freelancer',
+      'کرایہ دار': 'kirayedar', 'یو پی ایس': 'UPS', 'یو ایس بی': 'USB',
+      'سی پی ایم': 'CPM', 'آر پی ایم': 'RPM', 'ایس آر ٹی': 'SRT',
+      'پی این جی': 'PNG', 'پی ڈی ایف': 'PDF', 'فائدہ مند': 'faidamand',
+      'تجربہ کار': 'tajurbakar', 'قابل قبول': 'qabil-e-qubool', 'صاف ستھرا': 'saaf suthra',
+      'ٹیلی ویژن': 'television', 'دیکھ بھال': 'dekh-bhaal', 'نظم و ضبط': 'nazm-o-zabt',
+      'خوش اخلاق': 'khush ikhlaq', 'پریشان کن': 'pareshan kun', 'تھمب نیلز': 'thumbnails',
+      'سکرین شاٹ': 'screenshot', 'ایزی پیسہ': 'EasyPaisa', 'ٹرائی پوڈ': 'tripod',
+      'سافٹ باکس': 'softbox', 'ٹائم ٹیبل': 'timetable', 'ایس ای او': 'SEO',
+      'خدا حافظ': 'Khuda Hafiz', 'بسم اللہ': 'Bismillah', 'فی الحال': 'filhaal',
+      'شارٹ کٹس': 'shortcuts', 'تھمب نیل': 'thumbnail', 'سب ٹائٹل': 'subtitle',
+      'واٹس ایپ': 'WhatsApp', 'کم سے کم': 'kam se kam', 'پہلی بار': 'pehli baar',
+      'آخری بار': 'aakhri baar', 'تھینک یو': 'thank you', 'مکمل طور': 'mukammal taur',
+      'واچ ٹائم': 'watch time', 'ڈاؤن لوڈ': 'download', 'ویب سائٹ': 'website',
+      'ڈیٹا بیس': 'database', 'رشتہ دار': 'rishtedar', 'ذمہ داری': 'zimmedari',
+      'جے پی جی': 'JPG', 'اے پی کے': 'APK', 'لا محدود': 'la-mehdood',
+      'نقصان دہ': 'nuqsandeh', 'تسلی بخش': 'tasalli-bakhsh', 'ہفتہ وار': 'haftawar',
+      'جان بوجھ': 'jaan boojh', 'بھول چوک': 'bhool chook', 'خوش مزاج': 'khush mizaj',
+      'مایوس کن': 'mayoos kun', 'حیران کن': 'hairan kun', 'عبرت ناک': 'ibratnaak',
+      'تکلیف دہ': 'takleefdeh', 'خوش آئند': 'khush aaind', 'ٹیلی نار': 'Telenor',
+      'رنگ لائٹ': 'ring light', 'پلے ہیڈ': 'playhead', 'کی بورڈ': 'keyboard',
+      'شارٹ کٹ': 'shortcut', 'لیپ ٹاپ': 'laptop', 'اسی طرح': 'isi tarah',
+      'کسی طرح': 'kisi tarah', 'کچھ دیر': 'kuch der', 'ایک بار': 'aik baar',
+      'بہر حال': 'beharhaal', 'خاص طور': 'khaas taur', 'عام طور': 'aam taur',
+      'آپس میں': 'aapas mein', 'بار بار': 'baar baar', 'الگ الگ': 'alag alag',
+      'چلا گیا': 'chala gaya', 'چلی گئی': 'chali gayi', 'چلے گئے': 'chale gaye',
+      'لاگ آؤٹ': 'log out', 'سائن ان': 'sign in', 'سائن اپ': 'sign up',
+      'نیٹ ورک': 'network', 'آن لائن': 'online', 'ذمہ دار': 'zimmedar',
+      'بات چیت': 'baat cheet', 'آئی فون': 'iPhone', 'سام سنگ': 'Samsung',
+      'پری سیٹ': 'preset', 'کی فریم': 'keyframe', 'ان میوٹ': 'unmute',
+      'ورک فلو': 'workflow', 'آرام دہ': 'aaramdeh', 'صحت مند': 'sehatmand',
+      'موم بتی': 'mombatti', 'ہائی وے': 'highway', 'جاز کیش': 'JazzCash',
+      'سادہ پے': 'SadaPay', 'کی ورڈز': 'keywords', 'ہیش ٹیگ': 'hashtag',
+      'کیش بیک': 'cashback', 'آن ٹائم': 'on time', 'فیس بک': 'Facebook',
+      'ٹک ٹاک': 'TikTok', 'کس طرح': 'kis tarah', 'جس طرح': 'jis tarah',
+      'اس طرح': 'is tarah', 'ہر طرح': 'har tarah', 'ہر روز': 'har roz',
+      'ہر بار': 'har baar', 'ملے گا': 'milega', 'ملے گی': 'milegi',
+      'پڑے گا': 'parega', 'پڑے گی': 'paregi', 'ہو گیا': 'ho gaya',
+      'ہو گئی': 'ho gayi', 'ہو گئے': 'ho gaye', 'اپ لوڈ': 'upload',
+      'لاگ ان': 'log in', 'بیک اپ': 'backup', 'میک بک': 'MacBook',
+      'ایچ پی': 'HP', 'ای میل': 'email', 'جی میل': 'Gmail',
+      'آؤٹ پٹ': 'output', 'پاپ اپ': 'popup', 'جے ایس': 'JS',
+      'کیپ کٹ': 'CapCut', 'پلگ ان': 'plugin', 'ایچ ڈی': 'HD',
+      'فور کے': '4K', 'ان گنت': 'anginat', 'نرم دل': 'naram dil',
+      'میک اپ': 'makeup', 'سیٹ اپ': 'setup', 'کی ورڈ': 'keyword',
+      'موک اپ': 'mockup', 'گٹ ہب': 'GitHub', 'ہر دن': 'har din',
+      'سو مچ': 'so much', 'دے دو': 'de do', 'لے لو': 'le lo',
+      'کر دو': 'kar do', 'کر لو': 'kar lo', 'ان پٹ': 'input',
+      'ان ڈو': 'undo', 'ری ڈو': 'redo', 'ٹی وی': 'TV',
+      'سی وی': 'CV',
     };
 
-    const digraphMap = {
+    const wordMap = <String, String>{
+      'السلام': 'Assalam', 'علیکم': 'Alaikum', 'وعلیکم': 'Walaikum', 'انشاءاللہ': 'InshaAllah',
+      'انشااللہ': 'InshaAllah', 'ماشاءاللہ': 'MashaAllah', 'الحمدللہ': 'Alhamdulillah', 'سبحان': 'Subhan',
+      'اللہ': 'Allah', 'خدا': 'Khuda', 'حافظ': 'Hafiz', 'بسم': 'Bismillah',
+      'آمین': 'Ameen', 'بھائی': 'bhai', 'بھائیو': 'bhaiyo', 'بھائیوں': 'bhaiyon',
+      'بہن': 'behan', 'بہنوں': 'behnon', 'دوست': 'dost', 'دوستو': 'dosto',
+      'دوستوں': 'doston', 'یار': 'yaar', 'یارو': 'yaaro', 'شکریہ': 'shukriya',
+      'مہربانی': 'meherbani', 'معاف': 'maaf', 'معذرت': 'maazrat', 'خوش': 'khush',
+      'خوشی': 'khushi', 'آمدید': 'aamdeed', 'سلام': 'salam', 'اور': 'aur',
+      'ہے': 'hai', 'ہیں': 'hain', 'ہو': 'ho', 'ہوں': 'hoon',
+      'تھا': 'tha', 'تھی': 'thi', 'تھے': 'the', 'تھیں': 'thin',
+      'کو': 'ko', 'کا': 'ka', 'کی': 'ki', 'کے': 'ke',
+      'میں': 'mein', 'پر': 'par', 'پہ': 'pe', 'پے': 'pe',
+      'سے': 'se', 'نے': 'ne', 'یہ': 'yeh', 'وہ': 'woh',
+      'اس': 'is', 'ان': 'un', 'اسے': 'ise', 'انہیں': 'unhein',
+      'انھیں': 'unhein', 'اسکا': 'iska', 'اسکی': 'iski', 'اسکے': 'iske',
+      'انکا': 'unka', 'انکی': 'unki', 'انکے': 'unke', 'میرا': 'mera',
+      'میری': 'meri', 'میرے': 'mere', 'مجھے': 'mujhe', 'مجھ': 'mujh',
+      'ہم': 'hum', 'ہمارا': 'hamara', 'ہماری': 'hamari', 'ہمارے': 'hamare',
+      'ہمیں': 'hamein', 'آپ': 'aap', 'آپکا': 'aapka', 'آپکی': 'aapki',
+      'آپکے': 'aapke', 'آپکو': 'aapko', 'تم': 'tum', 'تمہارا': 'tumhara',
+      'تمہاری': 'tumhari', 'تمہارے': 'tumhare', 'تمہیں': 'tumhein', 'تجھے': 'tujhe',
+      'تیرا': 'tera', 'تیری': 'teri', 'تیرے': 'tere', 'اپنا': 'apna',
+      'اپنی': 'apni', 'اپنے': 'apne', 'خود': 'khud', 'نہیں': 'nahi',
+      'نہ': 'na', 'نا': 'na', 'مت': 'mat', 'بھی': 'bhi',
+      'تو': 'to', 'اب': 'ab', 'ابھی': 'abhi', 'جب': 'jab',
+      'تب': 'tab', 'تک': 'tak', 'پھر': 'phir', 'یا': 'ya',
+      'کہ': 'ke', 'جو': 'jo', 'جس': 'jis', 'جن': 'jin',
+      'جسے': 'jise', 'جنہیں': 'jinhein', 'جہاں': 'jahan', 'جیسے': 'jaise',
+      'جیسا': 'jaisa', 'جیسی': 'jaisi', 'ویسے': 'waise', 'ویسا': 'waisa',
+      'ویسی': 'waisi', 'ایسے': 'aise', 'ایسا': 'aisa', 'ایسی': 'aisi',
+      'اسی': 'isi', 'وہی': 'wohi', 'یہی': 'yehi', 'یہاں': 'yahan',
+      'وہاں': 'wahan', 'ادھر': 'idhar', 'کیا': 'kya', 'کیوں': 'kyun',
+      'کیسے': 'kaise', 'کیسا': 'kaisa', 'کیسی': 'kaisi', 'کب': 'kab',
+      'کہاں': 'kahan', 'کون': 'kaun', 'کونسا': 'kaunsa', 'کونسی': 'kaunsi',
+      'کونسے': 'kaunse', 'کتنا': 'kitna', 'کتنی': 'kitni', 'کتنے': 'kitne',
+      'کس': 'kis', 'کسی': 'kisi', 'کوئی': 'koi', 'کچھ': 'kuch',
+      'سب': 'sab', 'سارا': 'saara', 'ساری': 'saari', 'سارے': 'saare',
+      'ہر': 'har', 'صرف': 'sirf', 'بس': 'bas', 'بالکل': 'bilkul',
+      'لیکن': 'lekin', 'مگر': 'magar', 'اگر': 'agar', 'کیونکہ': 'kyunke',
+      'تاکہ': 'taake', 'ورنہ': 'warna', 'حالانکہ': 'halanke', 'بلکہ': 'balke',
+      'یعنی': 'yaani', 'مثلا': 'maslan', 'شاید': 'shayad', 'ضرور': 'zaroor',
+      'ضروری': 'zaroori', 'لازمی': 'lazmi', 'واقعی': 'waqai', 'دراصل': 'darasal',
+      'اصلی': 'asli', 'نقلی': 'naqli', 'فلحال': 'filhaal', 'فورا': 'foran',
+      'اچانک': 'achanak', 'ہمیشہ': 'hamesha', 'کبھی': 'kabhi', 'اکثر': 'aksar',
+      'دوبارہ': 'dobara', 'مزید': 'mazeed', 'پہلے': 'pehle', 'پہلا': 'pehla',
+      'پہلی': 'pehli', 'بعد': 'baad', 'ساتھ': 'saath', 'پاس': 'paas',
+      'بغیر': 'baghair', 'علاوہ': 'ilawa', 'لیے': 'liye', 'لئے': 'liye',
+      'بجائے': 'bajaye', 'ذریعے': 'zariye', 'طرف': 'taraf', 'طرح': 'tarah',
+      'بارے': 'baare', 'اندر': 'andar', 'باہر': 'bahar', 'اوپر': 'upar',
+      'نیچے': 'neeche', 'آگے': 'aage', 'پیچھے': 'peeche', 'سامنے': 'samne',
+      'درمیان': 'darmiyan', 'بیچ': 'beech', 'قریب': 'qareeb', 'دور': 'door',
+      'واپس': 'wapis', 'سیدھا': 'seedha', 'الٹا': 'ulta', 'ہاں': 'haan',
+      'جی': 'ji', 'ٹھیک': 'theek', 'صحیح': 'sahi', 'غلط': 'ghalat',
+      'سچ': 'sach', 'جھوٹ': 'jhooth', 'البتہ': 'albatta', 'چنانچہ': 'chunanche',
+      'لہذا': 'lehaza', 'باوجود': 'bawajood', 'مطابق': 'mutabiq', 'خلاف': 'khilaf',
+      'بابت': 'babat', 'تقریبا': 'taqreeban', 'یقینا': 'yaqeenan', 'کر': 'kar',
+      'کرنا': 'karna', 'کرتا': 'karta', 'کرتی': 'karti', 'کرتے': 'karte',
+      'کرو': 'karo', 'کریں': 'karein', 'کرے': 'kare', 'کروں': 'karoon',
+      'کرکے': 'karke', 'کرنے': 'karne', 'کرنی': 'karni', 'کئے': 'kiye',
+      'کیے': 'kiye', 'ہونا': 'hona', 'ہوتا': 'hota', 'ہوتی': 'hoti',
+      'ہوتے': 'hote', 'ہونے': 'hone', 'ہوا': 'hua', 'ہوئی': 'hui',
+      'ہوئے': 'hue', 'ہوگا': 'hoga', 'ہوگی': 'hogi', 'ہونگے': 'honge',
+      'ہوگیا': 'ho gaya', 'ہوگئی': 'ho gayi', 'ہوگئے': 'ho gaye', 'جا': 'ja',
+      'جانا': 'jana', 'جاتا': 'jata', 'جاتی': 'jati', 'جاتے': 'jate',
+      'جانے': 'jane', 'جاؤ': 'jao', 'جائیں': 'jayein', 'جائے': 'jaye',
+      'جاؤں': 'jaoon', 'گیا': 'gaya', 'گئی': 'gayi', 'گئے': 'gaye',
+      'آ': 'aa', 'آنا': 'aana', 'آتا': 'aata', 'آتی': 'aati',
+      'آتے': 'aate', 'آنے': 'aane', 'آؤ': 'aao', 'آئیں': 'aayein',
+      'آئے': 'aaye', 'آیا': 'aaya', 'آئی': 'aayi', 'رہ': 'reh',
+      'رہنا': 'rehna', 'رہتا': 'rehta', 'رہتی': 'rehti', 'رہتے': 'rehte',
+      'رہا': 'raha', 'رہی': 'rahi', 'رہے': 'rahe', 'رہو': 'raho',
+      'دیکھ': 'dekh', 'دیکھنا': 'dekhna', 'دیکھتا': 'dekhta', 'دیکھتی': 'dekhti',
+      'دیکھتے': 'dekhte', 'دیکھو': 'dekho', 'دیکھیں': 'dekhein', 'دیکھا': 'dekha',
+      'دیکھی': 'dekhi', 'دیکھے': 'dekhe', 'دکھا': 'dikha', 'دکھانا': 'dikhana',
+      'دکھاتا': 'dikhata', 'دکھاؤ': 'dikhao', 'دکھایا': 'dikhaya', 'دکھائیں': 'dikhaein',
+      'بتا': 'bata', 'بتانا': 'batana', 'بتاتا': 'batata', 'بتاتی': 'batati',
+      'بتاتے': 'batate', 'بتاؤ': 'batao', 'بتائیں': 'batayein', 'بتایا': 'bataya',
+      'بتائی': 'batayi', 'بتاؤں': 'bataoon', 'سمجھ': 'samajh', 'سمجھنا': 'samajhna',
+      'سمجھتا': 'samajhta', 'سمجھتی': 'samajhti', 'سمجھتے': 'samajhte', 'سمجھو': 'samjho',
+      'سمجھا': 'samjha', 'سمجھی': 'samjhi', 'سمجھانا': 'samjhana', 'سمجھایا': 'samjhaya',
+      'چاہیے': 'chahiye', 'چاہئے': 'chahiye', 'چاہتا': 'chahta', 'چاہتی': 'chahti',
+      'چاہتے': 'chahte', 'چاہو': 'chaho', 'چاہیں': 'chahein', 'چاہا': 'chaha',
+      'مل': 'mil', 'ملنا': 'milna', 'ملتا': 'milta', 'ملتی': 'milti',
+      'ملتے': 'milte', 'ملا': 'mila', 'ملی': 'mili', 'ملے': 'mile',
+      'لو': 'lo', 'لینا': 'lena', 'لیتا': 'leta', 'لیتی': 'leti',
+      'لیتے': 'lete', 'لیا': 'liya', 'لی': 'li', 'لیں': 'lein',
+      'لوں': 'loon', 'دو': 'do', 'دینا': 'dena', 'دیتا': 'deta',
+      'دیتی': 'deti', 'دیتے': 'dete', 'دیا': 'diya', 'دی': 'di',
+      'دیں': 'dein', 'دوں': 'doon', 'رکھ': 'rakh', 'رکھنا': 'rakhna',
+      'رکھتا': 'rakhta', 'رکھتی': 'rakhti', 'رکھتے': 'rakhte', 'رکھو': 'rakho',
+      'رکھا': 'rakha', 'رکھی': 'rakhi', 'بنا': 'bana', 'بنانا': 'banana',
+      'بناتا': 'banata', 'بناتی': 'banati', 'بناتے': 'banate', 'بناؤ': 'banao',
+      'بنائیں': 'banayein', 'بنایا': 'banaya', 'بنائی': 'banayi', 'بن': 'ban',
+      'بننا': 'banna', 'بنتا': 'banta', 'بنتی': 'banti', 'بنتے': 'bante',
+      'لگ': 'lag', 'لگنا': 'lagna', 'لگتا': 'lagta', 'لگتی': 'lagti',
+      'لگتے': 'lagte', 'لگا': 'laga', 'لگی': 'lagi', 'لگے': 'lage',
+      'لگانا': 'lagana', 'لگاتا': 'lagata', 'لگاؤ': 'lagao', 'لگایا': 'lagaya',
+      'لگائی': 'lagayi', 'چل': 'chal', 'چلنا': 'chalna', 'چلتا': 'chalta',
+      'چلتی': 'chalti', 'چلتے': 'chalte', 'چلا': 'chala', 'چلی': 'chali',
+      'چلو': 'chalo', 'چلانا': 'chalana', 'چلائیں': 'chalayein', 'بول': 'bol',
+      'بولنا': 'bolna', 'بولتا': 'bolta', 'بولتی': 'bolti', 'بولتے': 'bolte',
+      'بولو': 'bolo', 'بولا': 'bola', 'بولی': 'boli', 'بولیں': 'bolein',
+      'سن': 'sun', 'سننا': 'sunna', 'سنتا': 'sunta', 'سنتی': 'sunti',
+      'سنتے': 'sunte', 'سنو': 'suno', 'سنا': 'suna', 'سنی': 'suni',
+      'سنائیں': 'sunayein', 'لکھ': 'likh', 'لکھنا': 'likhna', 'لکھتا': 'likhta',
+      'لکھتی': 'likhti', 'لکھتے': 'likhte', 'لکھو': 'likho', 'لکھا': 'likha',
+      'لکھی': 'likhi', 'لکھیں': 'likhein', 'پڑھ': 'parh', 'پڑھنا': 'parhna',
+      'پڑھتا': 'parhta', 'پڑھتی': 'parhti', 'پڑھتے': 'parhte', 'پڑھو': 'parho',
+      'پڑھا': 'parha', 'پڑھی': 'parhi', 'پڑ': 'par', 'پڑتا': 'parta',
+      'پڑتی': 'parti', 'پڑتے': 'parte', 'پڑے': 'pare', 'پڑا': 'para',
+      'پڑی': 'pari', 'سیکھ': 'seekh', 'سیکھنا': 'seekhna', 'سیکھتا': 'seekhta',
+      'سیکھو': 'seekho', 'سیکھا': 'seekha', 'سیکھیں': 'seekhein', 'سکھانا': 'sikhana',
+      'سکھایا': 'sikhaya', 'سکتے': 'sakte', 'سکتا': 'sakta', 'سکتی': 'sakti',
+      'سکیں': 'sakein', 'سکا': 'saka', 'سکی': 'saki', 'سوچ': 'soch',
+      'سوچنا': 'sochna', 'سوچتا': 'sochta', 'سوچتی': 'sochti', 'سوچتے': 'sochte',
+      'سوچو': 'socho', 'سوچا': 'socha', 'سوچیں': 'sochein', 'پوچھ': 'puch',
+      'پوچھنا': 'puchna', 'پوچھتا': 'puchta', 'پوچھو': 'pucho', 'پوچھا': 'pucha',
+      'پوچھیں': 'puchein', 'رک': 'ruk', 'رکنا': 'rukna', 'رکتا': 'rukta',
+      'رکو': 'ruko', 'رکا': 'ruka', 'روک': 'rok', 'روکنا': 'rokna',
+      'روکو': 'roko', 'نکل': 'nikal', 'نکلنا': 'nikalna', 'نکلتا': 'nikalta',
+      'نکلا': 'nikla', 'نکال': 'nikaal', 'نکالنا': 'nikaalna', 'نکالو': 'nikaalo',
+      'نکالا': 'nikaala', 'ڈال': 'daal', 'ڈالنا': 'daalna', 'ڈالتا': 'daalta',
+      'ڈالو': 'daalo', 'ڈالا': 'daala', 'ڈالیں': 'daalein', 'کھول': 'khol',
+      'کھولنا': 'kholna', 'کھولو': 'kholo', 'کھولا': 'khola', 'کھلا': 'khula',
+      'کھلی': 'khuli', 'بند': 'band', 'شروع': 'shuru', 'ختم': 'khatam',
+      'بھیج': 'bhej', 'بھیجنا': 'bhejna', 'بھیجو': 'bhejo', 'بھیجا': 'bheja',
+      'بھیجیں': 'bhejein', 'پکڑ': 'pakar', 'پکڑنا': 'pakarna', 'پکڑو': 'pakro',
+      'پکڑا': 'pakra', 'چھوڑ': 'chhor', 'چھوڑنا': 'chhorna', 'چھوڑو': 'chhoro',
+      'چھوڑا': 'chhora', 'بدل': 'badal', 'بدلنا': 'badalna', 'بدلتا': 'badalta',
+      'بدلا': 'badla', 'تبدیل': 'tabdeel', 'تبدیلی': 'tabdeeli', 'اٹک': 'atak',
+      'اٹکنا': 'atakna', 'اٹکا': 'atka', 'چپک': 'chipak', 'چپکنا': 'chipakna',
+      'کہہ': 'keh', 'کہنا': 'kehna', 'کہتا': 'kehta', 'کہتی': 'kehti',
+      'کہتے': 'kehte', 'کہا': 'kaha', 'کہو': 'kaho', 'کہیں': 'kahein',
+      'جانتا': 'jaanta', 'جانتی': 'jaanti', 'جانتے': 'jaante', 'جاننا': 'jaanna',
+      'جاناں': 'jaanan', 'پتا': 'pata', 'پتہ': 'pata', 'معلوم': 'maloom',
+      'استعمال': 'istemal', 'کوشش': 'koshish', 'انتظار': 'intezaar', 'شامل': 'shamil',
+      'تلاش': 'talash', 'پسند': 'pasand', 'نفرت': 'nafrat', 'محبت': 'mohabbat',
+      'پیار': 'pyar', 'یاد': 'yaad', 'بھول': 'bhool', 'بھولنا': 'bhoolna',
+      'بچ': 'bach', 'بچنا': 'bachna', 'بچانا': 'bachana', 'ہٹا': 'hata',
+      'ہٹانا': 'hatana', 'ہٹاؤ': 'hatao', 'ہٹایا': 'hataya', 'جوڑ': 'jor',
+      'جوڑنا': 'jorna', 'کاٹ': 'kaat', 'کاٹنا': 'kaatna', 'دبا': 'daba',
+      'دبانا': 'dabana', 'دباؤ': 'dabao', 'کھینچ': 'kheench', 'کھینچنا': 'kheenchna',
+      'بڑھ': 'barh', 'بڑھنا': 'barhna', 'بڑھانا': 'barhana', 'گھٹانا': 'ghatana',
+      'پہنچ': 'pohanch', 'پہنچنا': 'pohanchna', 'پہنچا': 'pohancha', 'بیٹھ': 'baith',
+      'بیٹھنا': 'baithna', 'بیٹھو': 'baitho', 'بیٹھا': 'baitha', 'اٹھ': 'uth',
+      'اٹھنا': 'uthna', 'اٹھا': 'utha', 'اٹھانا': 'uthana', 'سونا': 'sona',
+      'جاگنا': 'jaagna', 'کھا': 'kha', 'کھانا': 'khana', 'کھاتا': 'khata',
+      'کھاؤ': 'khao', 'پی': 'pi', 'پینا': 'peena', 'پیتا': 'peeta',
+      'لا': 'la', 'لانا': 'lana', 'لایا': 'laya', 'لاؤ': 'lao',
+      'بھر': 'bhar', 'بھرنا': 'bharna', 'مر': 'mar', 'مرنا': 'marna',
+      'جینا': 'jeena', 'ہنسنا': 'hansna', 'رونا': 'rona', 'لڑنا': 'larna',
+      'جیتنا': 'jeetna', 'ہارنا': 'haarna', 'ماننا': 'maanna', 'مان': 'maan',
+      'مانو': 'maano', 'بہت': 'bohot', 'زیادہ': 'zyada', 'تھوڑا': 'thora',
+      'تھوڑی': 'thori', 'تھوڑے': 'thore', 'کم': 'kam', 'بڑا': 'bara',
+      'بڑی': 'bari', 'بڑے': 'bare', 'چھوٹا': 'chhota', 'چھوٹی': 'chhoti',
+      'چھوٹے': 'chhote', 'نیا': 'naya', 'نئی': 'nayi', 'نئے': 'naye',
+      'پرانا': 'purana', 'پرانی': 'purani', 'پرانے': 'purane', 'اچھا': 'achha',
+      'اچھی': 'achhi', 'اچھے': 'achhe', 'برا': 'bura', 'بری': 'buri',
+      'برے': 'bure', 'خراب': 'kharab', 'بہتر': 'behtar', 'بہترین': 'behtareen',
+      'زبردست': 'zabardast', 'شاندار': 'shandar', 'کمال': 'kamal', 'خوبصورت': 'khoobsurat',
+      'پیارا': 'pyara', 'پیاری': 'pyari', 'پیارے': 'pyare', 'مشکل': 'mushkil',
+      'آسان': 'asaan', 'آسانی': 'aasani', 'تیز': 'tez', 'آہستہ': 'ahista',
+      'جلدی': 'jaldi', 'جلد': 'jald', 'دیر': 'der', 'پورا': 'poora',
+      'پوری': 'poori', 'پورے': 'poore', 'آدھا': 'aadha', 'آدھی': 'aadhi',
+      'الگ': 'alag', 'خاص': 'khaas', 'عام': 'aam', 'مکمل': 'mukammal',
+      'سادہ': 'sada', 'صاف': 'saaf', 'گہرا': 'gehra', 'ہلکا': 'halka',
+      'بھاری': 'bhari', 'گرم': 'garam', 'ٹھنڈا': 'thanda', 'میٹھا': 'meetha',
+      'تازہ': 'taza', 'خالی': 'khali', 'بھرا': 'bhara', 'تیار': 'tayyar',
+      'مفت': 'muft', 'سستا': 'sasta', 'مہنگا': 'mehnga', 'پریشان': 'pareshan',
+      'حیران': 'hairan', 'مضبوط': 'mazboot', 'کمزور': 'kamzor', 'لمبا': 'lamba',
+      'لمبی': 'lambi', 'اونچا': 'ooncha', 'نیچا': 'neecha', 'سخت': 'sakht',
+      'نرم': 'naram', 'پتلا': 'patla', 'موٹا': 'mota', 'سفید': 'safed',
+      'کالا': 'kaala', 'کالی': 'kaali', 'لال': 'laal', 'نیلا': 'neela',
+      'ہرا': 'hara', 'سبز': 'sabz', 'پیلا': 'peela', 'ایک': 'aik',
+      'تین': 'teen', 'چار': 'chaar', 'پانچ': 'paanch', 'چھ': 'chhe',
+      'سات': 'saat', 'آٹھ': 'aath', 'نو': 'nau', 'دس': 'das',
+      'گیارہ': 'gyarah', 'بارہ': 'barah', 'تیرہ': 'terah', 'چودہ': 'chaudah',
+      'پندرہ': 'pandrah', 'سولہ': 'solah', 'سترہ': 'satrah', 'اٹھارہ': 'atharah',
+      'انیس': 'unnees', 'بیس': 'bees', 'پچیس': 'pachees', 'تیس': 'tees',
+      'چالیس': 'chalees', 'پچاس': 'pachaas', 'ساٹھ': 'saath', 'ستر': 'sattar',
+      'نوے': 'nawwe', 'سو': 'sau', 'ہزار': 'hazaar', 'لاکھ': 'lakh',
+      'کروڑ': 'crore', 'دوسرا': 'doosra', 'دوسری': 'doosri', 'دوسرے': 'doosre',
+      'تیسرا': 'teesra', 'تیسری': 'teesri', 'چوتھا': 'chautha', 'پانچواں': 'paanchwan',
+      'آخری': 'aakhri', 'اگلا': 'agla', 'اگلی': 'agli', 'اگلے': 'agle',
+      'پچھلا': 'pichla', 'پچھلی': 'pichli', 'پچھلے': 'pichle', 'آج': 'aaj',
+      'کل': 'kal', 'پرسوں': 'parson', 'دن': 'din', 'رات': 'raat',
+      'صبح': 'subah', 'دوپہر': 'dopehar', 'شام': 'shaam', 'ہفتہ': 'hafta',
+      'ہفتے': 'hafte', 'مہینہ': 'mahina', 'مہینے': 'mahine', 'سال': 'saal',
+      'وقت': 'waqt', 'منٹ': 'minute', 'سیکنڈ': 'second', 'گھنٹہ': 'ghanta',
+      'گھنٹے': 'ghante', 'لمحہ': 'lamha', 'زمانہ': 'zamana', 'تاریخ': 'tareekh',
+      'بات': 'baat', 'باتیں': 'baatein', 'باتوں': 'baaton', 'کام': 'kaam',
+      'نام': 'naam', 'جگہ': 'jagah', 'چیز': 'cheez', 'چیزیں': 'cheezein',
+      'چیزوں': 'cheezon', 'طریقہ': 'tareeqa', 'طریقے': 'tareeqe', 'مسئلہ': 'masla',
+      'مسائل': 'masail', 'حل': 'hal', 'وجہ': 'wajah', 'مطلب': 'matlab',
+      'سوال': 'sawal', 'سوالات': 'sawalaat', 'جواب': 'jawab', 'خیال': 'khayal',
+      'یقین': 'yaqeen', 'امید': 'umeed', 'خواب': 'khwab', 'کہانی': 'kahani',
+      'کہانیاں': 'kahaniyan', 'خبر': 'khabar', 'خبریں': 'khabrein', 'معلومات': 'maloomat',
+      'تجربہ': 'tajurba', 'فائدہ': 'faida', 'فائدے': 'faide', 'نقصان': 'nuqsan',
+      'قیمت': 'qeemat', 'پیسہ': 'paisa', 'پیسے': 'paise', 'روپے': 'rupay',
+      'روپیہ': 'rupiya', 'دنیا': 'duniya', 'پاکستان': 'Pakistan', 'انڈیا': 'India',
+      'لاہور': 'Lahore', 'کراچی': 'Karachi', 'اسلام': 'Islam', 'آباد': 'abad',
+      'ملک': 'mulk', 'شہر': 'shehar', 'گاؤں': 'gaon', 'گھر': 'ghar',
+      'کمرہ': 'kamra', 'کمرے': 'kamre', 'سڑک': 'sarak', 'بازار': 'bazaar',
+      'دکان': 'dukaan', 'دفتر': 'daftar', 'سکول': 'school', 'اسکول': 'school',
+      'کالج': 'college', 'یونیورسٹی': 'university', 'کتاب': 'kitaab', 'کتابیں': 'kitaabein',
+      'لوگ': 'log', 'لوگوں': 'logon', 'انسان': 'insaan', 'آدمی': 'aadmi',
+      'عورت': 'aurat', 'لڑکا': 'larka', 'لڑکی': 'larki', 'بچہ': 'bacha',
+      'بچے': 'bache', 'بچوں': 'bachon', 'ماں': 'maa', 'باپ': 'baap',
+      'والد': 'walid', 'والدہ': 'walida', 'بیٹا': 'beta', 'بیٹی': 'beti',
+      'بیوی': 'biwi', 'شوہر': 'shohar', 'خاندان': 'khandan', 'دل': 'dil',
+      'دماغ': 'dimagh', 'سر': 'sar', 'آنکھ': 'aankh', 'آنکھیں': 'aankhein',
+      'ہاتھ': 'haath', 'پاؤں': 'paon', 'منہ': 'munh', 'کان': 'kaan',
+      'آواز': 'aawaz', 'پانی': 'paani', 'چائے': 'chai', 'روٹی': 'roti',
+      'موسم': 'mausam', 'بارش': 'baarish', 'دھوپ': 'dhoop', 'آگ': 'aag',
+      'زمین': 'zameen', 'آسمان': 'aasman', 'سورج': 'sooraj', 'چاند': 'chaand',
+      'تارے': 'taare', 'گاڑی': 'gaari', 'رنگ': 'rang', 'تصویر': 'tasveer',
+      'تصویریں': 'tasveerein', 'لفظ': 'lafz', 'الفاظ': 'alfaaz', 'جملہ': 'jumla',
+      'جملے': 'jumle', 'زبان': 'zuban', 'اردو': 'Urdu', 'انگلش': 'English',
+      'رومن': 'Roman', 'ہندی': 'Hindi', 'عربی': 'Arabic', 'پنجابی': 'Punjabi',
+      'نمبر': 'number', 'حصہ': 'hissa', 'حصے': 'hisse', 'شکل': 'shakal',
+      'زندگی': 'zindagi', 'موت': 'maut', 'صحت': 'sehat', 'بیماری': 'beemari',
+      'علاج': 'ilaaj', 'دوائی': 'dawai', 'محنت': 'mehnat', 'کامیابی': 'kamyabi',
+      'کامیاب': 'kamyab', 'ناکام': 'nakaam', 'امتحان': 'imtehan', 'نتیجہ': 'nateeja',
+      'فیصلہ': 'faisla', 'وعدہ': 'waada', 'عزت': 'izzat', 'شرم': 'sharam',
+      'غصہ': 'ghussa', 'ڈر': 'dar', 'خوف': 'khauf', 'سکون': 'sukoon',
+      'آرام': 'aaram', 'تکلیف': 'takleef', 'درد': 'dard', 'مدد': 'madad',
+      'سہارا': 'sahara', 'تعلق': 'taaluq', 'رشتہ': 'rishta', 'شادی': 'shaadi',
+      'دعوت': 'dawat', 'سفر': 'safar', 'راستہ': 'rasta', 'راستے': 'raste',
+      'منزل': 'manzil', 'شوق': 'shauq', 'عادت': 'aadat', 'قانون': 'qanoon',
+      'حکومت': 'hukoomat', 'سیاست': 'siyasat', 'کاروبار': 'karobar', 'نوکری': 'naukri',
+      'تنخواہ': 'tankhwah', 'ویڈیو': 'video', 'ویڈیوز': 'videos', 'چینل': 'channel',
+      'سبسکرائب': 'subscribe', 'لائک': 'like', 'شیئر': 'share', 'شئیر': 'share',
+      'کمنٹ': 'comment', 'کمنٹس': 'comments', 'بیل': 'bell', 'آئیکن': 'icon',
+      'تھمب': 'thumb', 'نیل': 'nail', 'ویوز': 'views', 'واچ': 'watch',
+      'ٹائم': 'time', 'موبائل': 'mobile', 'فون': 'phone', 'کمپیوٹر': 'computer',
+      'لیپ': 'lap', 'ٹاپ': 'top', 'سافٹ': 'soft', 'ویئر': 'ware',
+      'سافٹویئر': 'software', 'ایپ': 'app', 'ایپلیکیشن': 'application', 'انٹرنیٹ': 'internet',
+      'وائی': 'Wi', 'فائی': 'Fi', 'یوٹیوب': 'YouTube', 'گوگل': 'Google',
+      'جیمنائی': 'Gemini', 'فیس': 'Face', 'بک': 'book', 'واٹس': 'Whats',
+      'انسٹاگرام': 'Instagram', 'ٹک': 'Tik', 'ٹاک': 'Tok', 'گٹ': 'Git',
+      'ہب': 'Hub', 'فلٹر': 'Flutter', 'لائن': 'line', 'مارکر': 'marker',
+      'مارکرز': 'markers', 'پلے': 'play', 'ہیڈ': 'head', 'کیپشن': 'caption',
+      'کیپشنز': 'captions', 'ٹائٹل': 'title', 'آڈیو': 'audio', 'میوزک': 'music',
+      'ساؤنڈ': 'sound', 'وائس': 'voice', 'مائیک': 'mic', 'کیمرہ': 'camera',
+      'اسکرین': 'screen', 'سکرین': 'screen', 'ہوم': 'home', 'بٹن': 'button',
+      'کلک': 'click', 'ٹیکسٹ': 'text', 'فونٹ': 'font', 'کلر': 'color',
+      'ایڈیٹنگ': 'editing', 'ایڈیٹر': 'editor', 'پروجیکٹ': 'project', 'ایکسپورٹ': 'export',
+      'امپورٹ': 'import', 'ڈاؤن': 'down', 'لوڈ': 'load', 'اپ': 'up',
+      'اپڈیٹ': 'update', 'سیٹنگ': 'setting', 'سیٹنگز': 'settings', 'آپشن': 'option',
+      'آپشنز': 'options', 'فیچر': 'feature', 'فیچرز': 'features', 'پرفیکٹ': 'perfect',
+      'سپیلنگ': 'spelling', 'مسٹیک': 'mistake', 'مسٹیکس': 'mistakes', 'پرابلم': 'problem',
+      'رزلٹ': 'result', 'کوالٹی': 'quality', 'فائل': 'file', 'فولڈر': 'folder',
+      'سسٹم': 'system', 'پروفیشنل': 'professional', 'ڈیزائن': 'design', 'گرافک': 'graphic',
+      'فوٹوشاپ': 'Photoshop', 'پریمیئر': 'Premiere', 'پرو': 'Pro', 'شارٹ': 'short',
+      'کٹ': 'cut', 'بورڈ': 'board', 'کسٹم': 'custom', 'سروس': 'service',
+      'اے': 'A', 'ایم': 'M', 'کوڈ': 'code', 'بگ': 'bug',
+      'فکس': 'fix', 'لک': 'look', 'پالش': 'polish', 'سجیشن': 'suggestion',
+      'سجیشنز': 'suggestions', 'چینج': 'change', 'چینجز': 'changes', 'مینولی': 'manually',
+      'ایکشن': 'action', 'ریپوزیٹری': 'repository', 'پبلک': 'public', 'پرائیویٹ': 'private',
+      'انسٹال': 'install', 'رن': 'run', 'اٹیچ': 'attach', 'پراپرٹی': 'property',
+      'پینل': 'panel', 'تھینک': 'thank', 'یو': 'you', 'مچ': 'much',
+      'سٹل': 'still', 'پلیز': 'please', 'اوکے': 'okay', 'سوری': 'sorry',
+      'ہیلو': 'hello', 'ہائے': 'hi', 'بائے': 'bye', 'پرسنٹ': 'percent',
+      'فیصد': 'feesad', 'مور': 'more', 'اٹریکٹو': 'attractive', 'لنک': 'link',
+      'ویب': 'web', 'سائٹ': 'site', 'اکاؤنٹ': 'account', 'پاسورڈ': 'password',
+      'لاگ': 'log', 'آؤٹ': 'out', 'آن': 'on', 'آف': 'off',
+      'فری': 'free', 'آنلائن': 'online', 'آفلائن': 'offline', 'نیٹ': 'net',
+      'ورک': 'work', 'ڈیٹا': 'data', 'سپیڈ': 'speed', 'فاسٹ': 'fast',
+      'سلو': 'slow', 'لیئر': 'layer', 'لیئرز': 'layers', 'فریم': 'frame',
+      'کروما': 'chroma', 'بلر': 'blur', 'ماسک': 'mask', 'ایفیکٹ': 'effect',
+      'ایفیکٹس': 'effects', 'ٹیمپلیٹ': 'template', 'پریویو': 'preview', 'گراؤنڈ': 'ground',
+      'تھیم': 'theme', 'ڈارک': 'dark', 'لائٹ': 'light', 'موڈ': 'mode',
+      'وسپر': 'Whisper', 'ماڈل': 'model', 'ٹول': 'tool', 'ٹولز': 'tools',
+      'بہرکیف': 'beharkaif', 'تاہم': 'taham', 'چونکہ': 'chunkay', 'جبکہ': 'jabke',
+      'خواہ': 'khwah', 'بشرطیکہ': 'basharteka', 'سوائے': 'siwaye', 'بنیادی': 'bunyadi',
+      'لازما': 'lazman', 'عموما': 'umooman', 'خصوصا': 'khusoosan', 'قدرتی': 'qudrati',
+      'فطری': 'fitri', 'عارضی': 'aarzi', 'مستقل': 'mustaqil', 'مناسب': 'munasib',
+      'نامناسب': 'namunasib', 'ممکن': 'mumkin', 'ناممکن': 'namumkin', 'واضح': 'wazeh',
+      'مختصر': 'mukhtasar', 'تفصیل': 'tafseel', 'تفصیلی': 'tafseeli', 'ادھورا': 'adhoora',
+      'ادھوری': 'adhoori', 'برابر': 'barabar', 'مختلف': 'mukhtalif', 'یکساں': 'yaksan',
+      'اکٹھا': 'ikatha', 'اکٹھے': 'ikathe', 'علیحدہ': 'alehda', 'اکیلا': 'akela',
+      'اکیلی': 'akeli', 'اکیلے': 'akele', 'تنہا': 'tanha', 'تنہائی': 'tanhai',
+      'خاموش': 'khamosh', 'خاموشی': 'khamoshi', 'چپ': 'chup', 'شور': 'shor',
+      'ہنگامہ': 'hangama', 'تیزی': 'tezi', 'سست': 'sust', 'سستی': 'susti',
+      'چست': 'chust', 'ہوشیار': 'hoshiyar', 'بیوقوف': 'bewaqoof', 'بےوقوف': 'bewaqoof',
+      'عقل': 'aqal', 'عقلمند': 'aqalmand', 'سمجھدار': 'samajhdar', 'نادان': 'nadan',
+      'معصوم': 'masoom', 'چالاک': 'chalak', 'ایماندار': 'imandar', 'دیانتدار': 'diyanatdar',
+      'بےایمان': 'beimaan', 'سچا': 'sacha', 'سچی': 'sachi', 'سچے': 'sache',
+      'جھوٹا': 'jhootha', 'جھوٹی': 'jhoothi', 'مخلص': 'mukhlis', 'وفادار': 'wafadar',
+      'بےوفا': 'bewafa', 'مہربان': 'meherban', 'رحمدل': 'rehamdil', 'ظالم': 'zalim',
+      'بےرحم': 'bereham', 'بہادر': 'bahadur', 'بزدل': 'buzdil', 'ڈرپوک': 'darpok',
+      'نڈر': 'nidar', 'خوددار': 'khuddar', 'مغرور': 'maghroor', 'غرور': 'ghuroor',
+      'تکبر': 'takabbur', 'عاجزی': 'aajizi', 'عاجز': 'aajiz', 'صبر': 'sabar',
+      'شکر': 'shukar', 'حوصلہ': 'hausla', 'ہمت': 'himmat', 'جذبہ': 'jazba',
+      'جذبات': 'jazbaat', 'جذباتی': 'jazbati', 'احساس': 'ehsaas', 'احساسات': 'ehsaasaat',
+      'محسوس': 'mehsoos', 'توجہ': 'tawajjo', 'دھیان': 'dhyan', 'فکر': 'fikar',
+      'فکرمند': 'fikarmand', 'بےفکر': 'befikar', 'اطمینان': 'itminan', 'مطمئن': 'mutmain',
+      'بےچین': 'bechain', 'بےچینی': 'bechaini', 'اداس': 'udaas', 'اداسی': 'udaasi',
+      'غم': 'gham', 'غمگین': 'ghamgeen', 'دکھ': 'dukh', 'دکھی': 'dukhi',
+      'سکھ': 'sukh', 'چین': 'chain', 'پچھتاوا': 'pachtawa', 'افسوس': 'afsos',
+      'شرمندگی': 'sharmindagi', 'شرمندہ': 'sharminda', 'حسد': 'hasad', 'جلن': 'jalan',
+      'لالچ': 'lalach', 'لالچی': 'lalchi', 'قناعت': 'qanaat', 'سخاوت': 'sakhawat',
+      'سخی': 'sakhi', 'کنجوس': 'kanjoos', 'ناراض': 'naraz', 'ناراضگی': 'narazgi',
+      'راضی': 'razi', 'خفا': 'khafa', 'حیرت': 'hairat', 'عجیب': 'ajeeb',
+      'غریب': 'ghareeb', 'امیر': 'ameer', 'دولت': 'daulat', 'دولتمند': 'daulatmand',
+      'غربت': 'ghurbat', 'مجبور': 'majboor', 'مجبوری': 'majboori', 'آزاد': 'azaad',
+      'آزادی': 'azaadi', 'قید': 'qaid', 'قیدی': 'qaidi', 'غلام': 'ghulam',
+      'مالک': 'malik', 'نوکر': 'naukar', 'ملازم': 'mulazim', 'ملازمت': 'mulazimat',
+      'افسر': 'afsar', 'باس': 'boss', 'مجھکو': 'mujhko', 'تجھکو': 'tujhko',
+      'تمکو': 'tumko', 'ہمکو': 'humko', 'انکو': 'unko', 'اسکو': 'isko',
+      'جسکو': 'jisko', 'کسکو': 'kisko', 'مجھسے': 'mujhse', 'تمسے': 'tumse',
+      'انھوں': 'unhon', 'انہوں': 'unhon', 'جنہوں': 'jinhon', 'کسنے': 'kisne',
+      'جسنے': 'jisne', 'دونوں': 'donon', 'تینوں': 'teenon', 'چاروں': 'charon',
+      'پانچوں': 'panchon', 'سبھی': 'sabhi', 'کئی': 'kai', 'بعض': 'baaz',
+      'کافی': 'kaafi', 'بےشمار': 'beshumar', 'لاکھوں': 'lakhon', 'ہزاروں': 'hazaaron',
+      'سینکڑوں': 'sainkron', 'درجنوں': 'darjanon', 'گنا': 'guna', 'دگنا': 'dugna',
+      'تگنا': 'tigna', 'چوگنا': 'chauguna', 'ذرا': 'zara', 'آپس': 'aapas',
+      'باہمی': 'bahami', 'انفرادی': 'infiradi', 'اجتماعی': 'ijtimai', 'مجموعی': 'majmui',
+      'خرید': 'khareed', 'خریدنا': 'khareedna', 'خریدتا': 'khareedta', 'خریدتے': 'khareedte',
+      'خریدو': 'khareedo', 'خریدا': 'khareeda', 'خریدی': 'khareedi', 'خریدیں': 'khareedein',
+      'بیچنا': 'bechna', 'بیچتا': 'bechta', 'بیچتے': 'bechte', 'بیچو': 'becho',
+      'بیچا': 'becha', 'بیچی': 'bechi', 'بیچیں': 'bechein', 'کما': 'kama',
+      'کمانا': 'kamana', 'کماتا': 'kamata', 'کماتے': 'kamate', 'کماؤ': 'kamao',
+      'کمایا': 'kamaya', 'کمائی': 'kamai', 'کمائیں': 'kamayein', 'خرچ': 'kharch',
+      'خرچہ': 'kharcha', 'خرچے': 'kharche', 'بچت': 'bachat', 'بچا': 'bacha',
+      'بچایا': 'bachaya', 'بچاؤ': 'bachao', 'بچائیں': 'bachayein', 'پڑھانا': 'parhana',
+      'پڑھاتا': 'parhata', 'پڑھاتے': 'parhate', 'پڑھائی': 'parhai', 'پڑھیں': 'parhein',
+      'سکھا': 'sikha', 'سکھاتا': 'sikhata', 'سکھاؤ': 'sikhao', 'سکھائیں': 'sikhayein',
+      'پکا': 'paka', 'پکانا': 'pakana', 'پکاتا': 'pakata', 'پکاتی': 'pakati',
+      'پکاؤ': 'pakao', 'پکایا': 'pakaya', 'پکائی': 'pakayi', 'دھو': 'dho',
+      'دھونا': 'dhona', 'دھوتا': 'dhota', 'دھویا': 'dhoya', 'دھوئی': 'dhoyi',
+      'توڑ': 'tor', 'توڑنا': 'torna', 'توڑتا': 'torta', 'توڑو': 'toro',
+      'توڑا': 'tora', 'توڑی': 'tori', 'ٹوٹ': 'toot', 'ٹوٹنا': 'tootna',
+      'ٹوٹا': 'toota', 'ٹوٹی': 'tooti', 'ٹوٹے': 'toote', 'جڑ': 'jur',
+      'جڑنا': 'jurna', 'جڑا': 'jura', 'جڑی': 'juri', 'جڑے': 'jure',
+      'جوڑا': 'jora', 'جوڑی': 'jori', 'مار': 'maar', 'مارنا': 'marna',
+      'مارتا': 'maarta', 'مارو': 'maaro', 'مارا': 'maara', 'ماری': 'maari',
+      'مرا': 'mara', 'مری': 'mari', 'مرے': 'mare', 'گر': 'gir',
+      'گرنا': 'girna', 'گرتا': 'girta', 'گرا': 'gira', 'گری': 'giri',
+      'گرے': 'gire', 'گرانا': 'girana', 'گرایا': 'giraya', 'اڑ': 'ur',
+      'اڑنا': 'urna', 'اڑتا': 'urta', 'اڑا': 'ura', 'اڑانا': 'urana',
+      'اڑایا': 'uraya', 'تیر': 'tair', 'تیرنا': 'tairna', 'دوڑ': 'daur',
+      'دوڑنا': 'daurna', 'دوڑتا': 'daurta', 'دوڑا': 'daura', 'بھاگ': 'bhaag',
+      'بھاگنا': 'bhaagna', 'بھاگتا': 'bhaagta', 'بھاگا': 'bhaaga', 'بھاگی': 'bhaagi',
+      'بھاگو': 'bhaago', 'بھگانا': 'bhagana', 'گھوم': 'ghoom', 'گھومنا': 'ghoomna',
+      'گھومتا': 'ghoomta', 'گھوما': 'ghooma', 'گھمانا': 'ghumana', 'گھمایا': 'ghumaya',
+      'گھماؤ': 'ghumao', 'پھرنا': 'phirna', 'پھرتا': 'phirta', 'ٹھہر': 'thehar',
+      'ٹھہرنا': 'theharna', 'ٹھہرو': 'thehro', 'ٹھہرا': 'thehra', 'رکی': 'ruki',
+      'رکے': 'ruke', 'روکا': 'roka', 'روکی': 'roki', 'روکیں': 'rokein',
+      'جاگ': 'jaag', 'جاگتا': 'jaagta', 'جاگا': 'jaaga', 'جاگو': 'jaago',
+      'جگانا': 'jagana', 'جگایا': 'jagaya', 'سوتا': 'sota', 'سوتی': 'soti',
+      'سوتے': 'sote', 'سویا': 'soya', 'سوئی': 'soyi', 'سوئے': 'soye',
+      'سوؤ': 'soo', 'سلانا': 'sulana', 'لیٹ': 'lait', 'لیٹنا': 'laitna',
+      'لیٹا': 'laita', 'لیٹی': 'laiti', 'اٹھی': 'uthi', 'اٹھے': 'uthe',
+      'اٹھو': 'utho', 'اٹھایا': 'uthaya', 'اٹھاؤ': 'uthao', 'اٹھائیں': 'uthayein',
+      'بیٹھی': 'baithi', 'بیٹھے': 'baithe', 'بیٹھیں': 'baithein', 'بٹھانا': 'bithana',
+      'بٹھایا': 'bithaya', 'چلاتا': 'chalata', 'چلاتی': 'chalati', 'چلاتے': 'chalate',
+      'چلایا': 'chalaya', 'چلائی': 'chalayi', 'چلاؤ': 'chalao', 'موڑ': 'mor',
+      'موڑنا': 'morna', 'موڑا': 'mora', 'مڑ': 'mur', 'مڑنا': 'murna',
+      'مڑا': 'mura', 'پلٹ': 'palat', 'پلٹنا': 'palatna', 'پلٹا': 'palta',
+      'لوٹ': 'laut', 'لوٹنا': 'lautna', 'لوٹا': 'lauta', 'لوٹانا': 'lautana',
+      'لوٹایا': 'lautaya', 'پہنچی': 'pohanchi', 'پہنچے': 'pohanche', 'پہنچیں': 'pohanchein',
+      'پہنچانا': 'pohanchana', 'پہنچایا': 'pohanchaya', 'بھجوا': 'bhijwa', 'بھجوانا': 'bhijwana',
+      'بھجوایا': 'bhijwaya', 'منگوا': 'mangwa', 'منگوانا': 'mangwana', 'منگوایا': 'mangwaya',
+      'مانگ': 'maang', 'مانگنا': 'maangna', 'مانگتا': 'maangta', 'مانگا': 'maanga',
+      'مانگو': 'maango', 'بنوا': 'banwa', 'بنوانا': 'banwana', 'بنوایا': 'banwaya',
+      'کروا': 'karwa', 'کروانا': 'karwana', 'کروایا': 'karwaya', 'کرواؤ': 'karwao',
+      'کروائیں': 'karwayein', 'دلوا': 'dilwa', 'دلوانا': 'dilwana', 'دلوایا': 'dilwaya',
+      'پلا': 'pila', 'پلانا': 'pilana', 'پلایا': 'pilaya', 'کھلانا': 'khilana',
+      'کھلایا': 'khilaya', 'کھایا': 'khaya', 'کھائی': 'khayi', 'کھائے': 'khaye',
+      'کھائیں': 'khayein', 'پیا': 'piya', 'پیو': 'piyo', 'پئیں': 'piyein',
+      'ہنسا': 'hansa', 'ہنسی': 'hansi', 'ہنستے': 'hanste', 'ہنسانا': 'hansana',
+      'رویا': 'roya', 'روئی': 'royi', 'روتے': 'rote', 'رولانا': 'rulana',
+      'رلایا': 'rulaya', 'مسکرا': 'muskura', 'مسکرانا': 'muskurana', 'مسکرایا': 'muskuraya',
+      'مسکراہٹ': 'muskurahat', 'شرما': 'sharma', 'شرمانا': 'sharmana', 'گھبرا': 'ghabra',
+      'گھبرانا': 'ghabrana', 'گھبرایا': 'ghabraya', 'گھبراہٹ': 'ghabrahat', 'پچھتا': 'pachta',
+      'پچھتانا': 'pachtana', 'ترس': 'taras', 'ترسنا': 'tarasna', 'تڑپ': 'tarap',
+      'تڑپنا': 'tarapna', 'چیخ': 'cheekh', 'چیخنا': 'cheekhna', 'چیخا': 'cheekha',
+      'کانپ': 'kaanp', 'کانپنا': 'kaanpna', 'ڈوب': 'doob', 'ڈوبنا': 'doobna',
+      'ڈوبا': 'dooba', 'ڈبونا': 'dubona', 'چڑھ': 'charh', 'چڑھنا': 'charhna',
+      'چڑھا': 'charha', 'چڑھانا': 'charhana', 'اتر': 'utar', 'اترنا': 'utarna',
+      'اترا': 'utra', 'اتار': 'utaar', 'اتارنا': 'utaarna', 'اتارا': 'utaara',
+      'گھس': 'ghus', 'گھسنا': 'ghusna', 'گھسا': 'ghusa', 'پھیل': 'phail',
+      'پھیلنا': 'phailna', 'پھیلا': 'phaila', 'پھیلانا': 'phailana', 'پھیلایا': 'phailaya',
+      'سمیٹ': 'samait', 'سمیٹنا': 'samaitna', 'سمیٹا': 'samaita', 'لپیٹ': 'lapait',
+      'لپیٹنا': 'lapaitna', 'لپیٹا': 'lapaita', 'چھپا': 'chhupa', 'چھپانا': 'chhupana',
+      'چھپایا': 'chhupaya', 'چھپنا': 'chhupna', 'چھپاؤ': 'chhupao', 'ڈھونڈ': 'dhoond',
+      'ڈھونڈنا': 'dhoondna', 'ڈھونڈتا': 'dhoondta', 'ڈھونڈو': 'dhoondo', 'ڈھونڈا': 'dhoonda',
+      'ڈھونڈیں': 'dhoondein', 'کھو': 'kho', 'کھونا': 'khona', 'کھویا': 'khoya',
+      'کھوئی': 'khoyi', 'پا': 'pa', 'پانا': 'pana', 'پاتا': 'pata',
+      'پایا': 'paya', 'پائی': 'payi', 'پائیں': 'payein', 'چن': 'chun',
+      'چننا': 'chunna', 'چنا': 'chuna', 'چنیں': 'chunein', 'تول': 'tol',
+      'تولنا': 'tolna', 'ناپ': 'naap', 'ناپنا': 'naapna', 'گن': 'gin',
+      'گننا': 'ginna', 'گنتی': 'ginti', 'بانٹ': 'baant', 'بانٹنا': 'baantna',
+      'بانٹا': 'baanta', 'سنبھال': 'sambhal', 'سنبھالنا': 'sambhalna', 'سنبھالا': 'sambhala',
+      'سنبھل': 'sambhal', 'سنبھلنا': 'sambhalna', 'آزما': 'aazma', 'آزمانا': 'aazmana',
+      'آزمایا': 'aazmaya', 'آزمائش': 'aazmaish', 'اپنانا': 'apnana', 'اپنایا': 'apnaya',
+      'نبھا': 'nibha', 'نبھانا': 'nibhana', 'نبھایا': 'nibhaya', 'مٹا': 'mita',
+      'مٹانا': 'mitana', 'مٹایا': 'mitaya', 'مٹنا': 'mitna', 'لٹک': 'latak',
+      'لٹکنا': 'latakna', 'لٹکانا': 'latkana', 'دھکیل': 'dhakel', 'دھکیلنا': 'dhakelna',
+      'دھکا': 'dhakka', 'پھینک': 'phenk', 'پھینکنا': 'phenkna', 'پھینکا': 'phenka',
+      'پھینکو': 'phenko', 'جھک': 'jhuk', 'جھکنا': 'jhukna', 'جھکا': 'jhuka',
+      'جھکانا': 'jhukana', 'بکھر': 'bikhar', 'بکھرنا': 'bikharna', 'بکھرا': 'bikhra',
+      'نکھر': 'nikhar', 'نکھرنا': 'nikharna', 'بگڑ': 'bigar', 'بگڑنا': 'bigarna',
+      'بگڑا': 'bigra', 'بگاڑنا': 'bigarna', 'سدھر': 'sudhar', 'سدھرنا': 'sudharna',
+      'سدھار': 'sudhaar', 'سدھارنا': 'sudhaarna', 'پگھل': 'pighal', 'پگھلنا': 'pighalna',
+      'پگھلا': 'pighla', 'جم': 'jam', 'جمنا': 'jamna', 'جما': 'jama',
+      'جمانا': 'jamana', 'ابل': 'ubal', 'ابلنا': 'ubalna', 'ابالنا': 'ubaalna',
+      'ابالا': 'ubaala', 'جل': 'jal', 'جلنا': 'jalna', 'جلا': 'jala',
+      'جلانا': 'jalana', 'جلایا': 'jalaya', 'بجھ': 'bujh', 'بجھنا': 'bujhna',
+      'بجھانا': 'bujhana', 'بجھایا': 'bujhaya', 'چمک': 'chamak', 'چمکنا': 'chamakna',
+      'چمکتا': 'chamakta', 'چمکانا': 'chamkana', 'برس': 'baras', 'برسنا': 'barasna',
+      'برسا': 'barsa', 'بہہ': 'beh', 'بہنا': 'behna', 'بہتا': 'behta',
+      'تھم': 'tham', 'تھمنا': 'thamna', 'تھما': 'thama', 'تھامنا': 'thaamna',
+      'گزر': 'guzar', 'گزرنا': 'guzarna', 'گزرتا': 'guzarta', 'گزرا': 'guzra',
+      'گزری': 'guzri', 'گزرے': 'guzre', 'گزارنا': 'guzarna', 'گزارا': 'guzara',
+      'بیت': 'beet', 'بیتنا': 'beetna', 'بیتا': 'beeta', 'بیتی': 'beeti',
+      'بیتے': 'beete', 'جھگڑا': 'jhagra', 'جھگڑنا': 'jhagarna', 'لڑائی': 'larai',
+      'لڑتا': 'larta', 'لڑا': 'lara', 'جیت': 'jeet', 'جیتا': 'jeeta',
+      'جیتی': 'jeeti', 'جیتے': 'jeete', 'ہار': 'haar', 'ہارا': 'haara',
+      'ہاری': 'haari', 'ہارے': 'haare', 'الجھ': 'ulajh', 'الجھنا': 'ulajhna',
+      'الجھن': 'uljhan', 'سلجھ': 'sulajh', 'سلجھنا': 'sulajhna', 'سلجھانا': 'suljhana',
+      'پھنس': 'phans', 'پھنسنا': 'phansna', 'پھنسا': 'phansa', 'پھنسانا': 'phansana',
+      'پھٹ': 'phat', 'پھٹنا': 'phatna', 'پھٹا': 'phata', 'پھاڑنا': 'phaarna',
+      'چبھنا': 'chubhna', 'کاٹا': 'kaata', 'کاٹی': 'kaati', 'کاٹو': 'kaato',
+      'کٹنا': 'katna', 'کٹا': 'kata', 'کٹی': 'kati', 'دبایا': 'dabaya',
+      'دب': 'dab', 'دبنا': 'dabna', 'کھینچا': 'kheencha', 'کھینچو': 'kheencho',
+      'کھنچنا': 'khinchna', 'بڑھا': 'barha', 'بڑھی': 'barhi', 'بڑھے': 'barhe',
+      'بڑھایا': 'barhaaya', 'بڑھاؤ': 'barhao', 'گھٹ': 'ghat', 'گھٹنا': 'ghatna',
+      'گھٹا': 'ghata', 'کمتر': 'kamtar', 'لگوانا': 'lagwana', 'لگوایا': 'lagwaya',
+      'پکڑی': 'pakri', 'پکڑے': 'pakre', 'چھوڑی': 'chhori', 'چھوڑے': 'chhore',
+      'چھوڑیں': 'chhorein', 'چھوٹ': 'chhoot', 'چھوٹنا': 'chhootna', 'چٹکی': 'chutki',
+      'چکھ': 'chakh', 'چکھنا': 'chakhna', 'چکھا': 'chakha', 'سونگھنا': 'soonghna',
+      'چھو': 'chhoo', 'چھونا': 'chhoona', 'چھوا': 'chhooa', 'تاکنا': 'taakna',
+      'گھورنا': 'ghoorna', 'جھانکنا': 'jhaankna', 'ٹکرانا': 'takrana', 'ٹکر': 'takkar',
+      'سنایا': 'sunaya', 'سناؤ': 'sunao', 'مٹ': 'mit', 'چپکا': 'chipka',
+      'چپکانا': 'chipkana', 'اٹکی': 'atki', 'اٹکے': 'atke', 'اٹکتا': 'atakta',
+      'چلے': 'chale', 'چلیں': 'chalein', 'بنے': 'bane', 'بنی': 'bani',
+      'بنیں': 'banein', 'پہن': 'pehan', 'پہننا': 'pehanna', 'پہنتا': 'pehanta',
+      'پہنا': 'pehna', 'پہنی': 'pehni', 'پہنو': 'pehno', 'پہنانا': 'pehnana',
+      'سجا': 'saja', 'سجانا': 'sajana', 'سجایا': 'sajaya', 'سجاوٹ': 'sajawat',
+      'بجنا': 'bajna', 'بجانا': 'bajana', 'بجایا': 'bajaya', 'گانا': 'gaana',
+      'گانے': 'gaane', 'گاتا': 'gaata', 'گایا': 'gaaya', 'ناچ': 'naach',
+      'ناچنا': 'naachna', 'کھیل': 'khel', 'کھیلنا': 'khelna', 'کھیلتا': 'khelta',
+      'کھیلتے': 'khelte', 'کھیلو': 'khelo', 'کھیلا': 'khela', 'کھیلیں': 'khelein',
+      'کھلاڑی': 'khiladi', 'لائی': 'layi', 'لائے': 'laye', 'لائیں': 'layein',
+      'بھری': 'bhari', 'بھرے': 'bhare', 'بھرو': 'bharo', 'بھولے': 'bhoole',
+      'بھولا': 'bhoola', 'بھولی': 'bhooli', 'بھولیں': 'bhoolein', 'بھلانا': 'bhulana',
+      'مانا': 'maana', 'مانی': 'maani', 'مانے': 'maane', 'مانیں': 'maanein',
+      'منانا': 'manana', 'منایا': 'manaya', 'بھروسہ': 'bharosa', 'اعتبار': 'aitbaar',
+      'شک': 'shak', 'شبہ': 'shuba', 'دھوکہ': 'dhoka', 'دھوکا': 'dhoka',
+      'فریب': 'fareb', 'سازش': 'saazish', 'الزام': 'ilzaam', 'معافی': 'maafi',
+      'سزا': 'saza', 'جزا': 'jaza', 'انعام': 'inaam', 'تحفہ': 'tohfa',
+      'تحفے': 'tohfe', 'صدقہ': 'sadqa', 'خیرات': 'khairaat', 'زکوۃ': 'zakaat',
+      'دعا': 'dua', 'دعائیں': 'duayein', 'بددعا': 'baddua', 'نماز': 'namaz',
+      'روزہ': 'roza', 'روزے': 'roze', 'حج': 'hajj', 'عمرہ': 'umrah',
+      'قرآن': 'Quran', 'حدیث': 'Hadees', 'سنت': 'Sunnat', 'مسجد': 'masjid',
+      'اذان': 'azaan', 'وضو': 'wuzu', 'تلاوت': 'tilawat', 'ذکر': 'zikar',
+      'توبہ': 'tauba', 'استغفار': 'istighfar', 'جنت': 'jannat', 'جہنم': 'jahannam',
+      'دوزخ': 'dozakh', 'قیامت': 'qayamat', 'آخرت': 'aakhirat', 'ثواب': 'sawab',
+      'گناہ': 'gunah', 'نیکی': 'neki', 'بدی': 'badi', 'حلال': 'halal',
+      'حرام': 'haram', 'جائز': 'jaiz', 'ناجائز': 'najaiz', 'فرض': 'farz',
+      'واجب': 'wajib', 'مکروہ': 'makrooh', 'رمضان': 'Ramzan', 'عید': 'Eid',
+      'جمعہ': 'Jummah', 'برکت': 'barkat', 'رحمت': 'rehmat', 'مغفرت': 'maghfirat',
+      'ہدایت': 'hidayat', 'ایمان': 'imaan', 'تقوی': 'taqwa', 'توکل': 'tawakkul',
+      'نصیب': 'naseeb', 'مقدر': 'muqaddar', 'قسمت': 'qismat', 'تقدیر': 'taqdeer',
+      'رزق': 'rizq', 'شفا': 'shifa', 'عافیت': 'aafiyat', 'نعمت': 'naimat',
+      'امی': 'ammi', 'ابو': 'abbu', 'ابا': 'abba', 'بابا': 'baba',
+      'ماما': 'mama', 'دادا': 'dada', 'دادی': 'dadi', 'نانا': 'nana',
+      'نانی': 'nani', 'چچا': 'chacha', 'چچی': 'chachi', 'تایا': 'taya',
+      'تائی': 'tai', 'ماموں': 'mamoon', 'ممانی': 'mumani', 'خالہ': 'khala',
+      'خالو': 'khalu', 'پھوپھو': 'phupho', 'پھوپھا': 'phupha', 'بہنوئی': 'behnoi',
+      'بھابھی': 'bhabhi', 'دیور': 'dewar', 'نند': 'nand', 'سسر': 'susar',
+      'ساس': 'saas', 'داماد': 'damad', 'بہو': 'bahu', 'بھتیجا': 'bhatija',
+      'بھتیجی': 'bhatiji', 'بھانجا': 'bhanja', 'بھانجی': 'bhanji', 'کزن': 'cousin',
+      'رشتے': 'rishte', 'پڑوسی': 'parosi', 'محلہ': 'mohalla', 'مہمان': 'mehman',
+      'میزبان': 'mezban', 'استاد': 'ustaad', 'شاگرد': 'shagird', 'طالبعلم': 'talib-e-ilm',
+      'ڈاکٹر': 'doctor', 'نرس': 'nurse', 'مریض': 'mareez', 'وکیل': 'wakeel',
+      'جج': 'judge', 'پولیس': 'police', 'سپاہی': 'sipahi', 'فوج': 'fauj',
+      'فوجی': 'fauji', 'انجینئر': 'engineer', 'سائنسدان': 'sciencedan', 'تاجر': 'tajir',
+      'دکاندار': 'dukandar', 'گاہک': 'gahak', 'مزدور': 'mazdoor', 'کسان': 'kisan',
+      'ڈرائیور': 'driver', 'مسافر': 'musafir', 'شہری': 'shehri', 'دیہاتی': 'dehati',
+      'نوجوان': 'naujawan', 'جوان': 'jawan', 'جوانی': 'jawani', 'بوڑھا': 'boorha',
+      'بوڑھی': 'boorhi', 'بڑھاپا': 'burhapa', 'بچپن': 'bachpan', 'بزرگ': 'buzurg',
+      'مرد': 'mard', 'خاتون': 'khatoon', 'خواتین': 'khawateen', 'حضرات': 'hazraat',
+      'قوم': 'qaum', 'معاشرہ': 'muashra', 'عوام': 'awaam', 'لیڈر': 'leader',
+      'رہنما': 'rehnuma', 'وزیر': 'wazeer', 'بادشاہ': 'badshah', 'ملکہ': 'malika',
+      'شہزادہ': 'shehzada', 'شہزادی': 'shehzadi', 'چور': 'chor', 'ڈاکو': 'daku',
+      'مجرم': 'mujrim', 'دشمن': 'dushman', 'دشمنی': 'dushmani', 'دوستی': 'dosti',
+      'ساتھی': 'saathi', 'ہمسفر': 'humsafar', 'محبوب': 'mehboob', 'ناشتہ': 'nashta',
+      'لنچ': 'lunch', 'ڈنر': 'dinner', 'چاول': 'chawal', 'بریانی': 'biryani',
+      'پلاؤ': 'pulao', 'سالن': 'salan', 'دال': 'daal', 'سبزی': 'sabzi',
+      'سبزیاں': 'sabziyan', 'گوشت': 'gosht', 'مرغی': 'murghi', 'چکن': 'chicken',
+      'مٹن': 'mutton', 'بیف': 'beef', 'مچھلی': 'machli', 'انڈا': 'anda',
+      'انڈے': 'ande', 'دودھ': 'doodh', 'دہی': 'dahi', 'لسی': 'lassi',
+      'مکھن': 'makkhan', 'گھی': 'ghee', 'تیل': 'tail', 'آٹا': 'aata',
+      'میدہ': 'maida', 'سوجی': 'suji', 'بیسن': 'besan', 'چینی': 'cheeni',
+      'گڑ': 'gur', 'شہد': 'shehad', 'نمک': 'namak', 'مرچ': 'mirch',
+      'مصالحہ': 'masala', 'مصالحے': 'masale', 'ہلدی': 'haldi', 'دھنیا': 'dhaniya',
+      'پودینہ': 'podina', 'ادرک': 'adrak', 'لہسن': 'lehsan', 'پیاز': 'pyaz',
+      'ٹماٹر': 'tamatar', 'آلو': 'aalu', 'مٹر': 'matar', 'گوبھی': 'gobhi',
+      'بھنڈی': 'bhindi', 'کریلا': 'karela', 'کدو': 'kaddu', 'پالک': 'palak',
+      'گاجر': 'gajar', 'مولی': 'mooli', 'کھیرا': 'kheera', 'لیموں': 'leemun',
+      'پھل': 'phal', 'سیب': 'saib', 'کیلا': 'kela', 'آم': 'aam',
+      'انگور': 'angoor', 'انار': 'anaar', 'مالٹا': 'malta', 'کینو': 'kinnow',
+      'امرود': 'amrood', 'تربوز': 'tarbooz', 'خربوزہ': 'kharbooza', 'کھجور': 'khajoor',
+      'بادام': 'badaam', 'اخروٹ': 'akhrot', 'پستہ': 'pista', 'کاجو': 'kaju',
+      'کشمش': 'kishmish', 'مٹھائی': 'mithai', 'حلوہ': 'halwa', 'کھیر': 'kheer',
+      'کباب': 'kabab', 'تکہ': 'tikka', 'سموسہ': 'samosa', 'پکوڑا': 'pakora',
+      'چاٹ': 'chaat', 'پراٹھا': 'paratha', 'نان': 'naan', 'چپاتی': 'chapati',
+      'شربت': 'sharbat', 'جوس': 'juice', 'برف': 'baraf', 'بھوک': 'bhook',
+      'بھوکا': 'bhooka', 'پیاس': 'pyaas', 'پیاسا': 'pyaasa', 'ذائقہ': 'zaiqa',
+      'مزیدار': 'mazedar', 'مزے': 'maze', 'مزا': 'maza', 'مزہ': 'maza',
+      'کڑوا': 'karwa', 'کھٹا': 'khatta', 'پھیکا': 'pheeka', 'تیکھا': 'teekha',
+      'چٹپٹا': 'chatpata', 'کچن': 'kitchen', 'باورچی': 'bawarchi', 'چولہا': 'chulha',
+      'کوئلہ': 'koila', 'دھواں': 'dhuan', 'برتن': 'bartan', 'پلیٹ': 'plate',
+      'گلاس': 'glass', 'کپ': 'cup', 'چمچ': 'chammach', 'چھری': 'chhuri',
+      'کانٹا': 'kaanta', 'دیگچی': 'degchi', 'کڑاہی': 'karahi', 'توا': 'tawa',
+      'فریج': 'fridge', 'اوون': 'oven', 'دروازہ': 'darwaza', 'کھڑکی': 'khirki',
+      'دیوار': 'deewar', 'چھت': 'chhat', 'فرش': 'farsh', 'سیڑھی': 'seerhi',
+      'سیڑھیاں': 'seerhiyan', 'بستر': 'bistar', 'چارپائی': 'charpai', 'تکیہ': 'takiya',
+      'کمبل': 'kambal', 'رضائی': 'razai', 'چادر': 'chadar', 'میز': 'mez',
+      'کرسی': 'kursi', 'صوفہ': 'sofa', 'الماری': 'almari', 'آئینہ': 'aaina',
+      'پنکھا': 'pankha', 'اےسی': 'AC', 'بجلی': 'bijli', 'بلب': 'bulb',
+      'روشنی': 'roshni', 'اندھیرا': 'andhera', 'سایہ': 'saya', 'تالا': 'taala',
+      'چابی': 'chabi', 'صابن': 'sabun', 'تولیہ': 'toliya', 'کنگھی': 'kanghi',
+      'کپڑا': 'kapra', 'کپڑے': 'kapre', 'قمیض': 'qameez', 'شلوار': 'shalwar',
+      'پینٹ': 'pant', 'شرٹ': 'shirt', 'جیکٹ': 'jacket', 'کوٹ': 'coat',
+      'سوئٹر': 'sweater', 'شال': 'shawl', 'دوپٹہ': 'dupatta', 'ٹوپی': 'topi',
+      'جوتا': 'joota', 'جوتے': 'joote', 'چپل': 'chappal', 'موزے': 'moze',
+      'گھڑی': 'ghari', 'عینک': 'ainak', 'انگوٹھی': 'angoothi', 'چوڑیاں': 'chooriyan',
+      'جیب': 'jeb', 'بٹوہ': 'batua', 'بیگ': 'bag', 'بستہ': 'basta',
+      'جسم': 'jism', 'بال': 'baal', 'ماتھا': 'maatha', 'چہرہ': 'chehra',
+      'ناک': 'naak', 'گال': 'gaal', 'ہونٹ': 'hont', 'دانت': 'daant',
+      'ٹھوڑی': 'thori', 'داڑھی': 'daarhi', 'مونچھ': 'moonch', 'گردن': 'gardan',
+      'گلا': 'gala', 'کندھا': 'kandha', 'کندھے': 'kandhe', 'بازو': 'bazu',
+      'کہنی': 'kohni', 'کلائی': 'kalai', 'ہتھیلی': 'hatheli', 'انگلی': 'ungli',
+      'انگلیاں': 'ungliyan', 'انگوٹھا': 'angootha', 'ناخن': 'nakhun', 'سینہ': 'seena',
+      'چھاتی': 'chhaati', 'پیٹ': 'pait', 'کمر': 'kamar', 'پیٹھ': 'peeth',
+      'ٹانگ': 'taang', 'ٹانگیں': 'taangein', 'ایڑی': 'airi', 'خون': 'khoon',
+      'ہڈی': 'haddi', 'ہڈیاں': 'haddiyan', 'پٹھے': 'patthe', 'سانس': 'saans',
+      'نبض': 'nabz', 'بخار': 'bukhar', 'نزلہ': 'nazla', 'زکام': 'zukaam',
+      'کھانسی': 'khaansi', 'سردرد': 'sar dard', 'چکر': 'chakkar', 'تھکاوٹ': 'thakawat',
+      'تھکن': 'thakan', 'تھکا': 'thaka', 'کمزوری': 'kamzori', 'زخم': 'zakhm',
+      'زخمی': 'zakhmi', 'چوٹ': 'chot', 'سوجن': 'soojan', 'خارش': 'kharish',
+      'الرجی': 'allergy', 'شوگر': 'sugar', 'بلڈ': 'blood', 'پریشر': 'pressure',
+      'ہسپتال': 'haspataal', 'کلینک': 'clinic', 'میڈیکل': 'medical', 'دوا': 'dawa',
+      'گولی': 'goli', 'ٹیکہ': 'teeka', 'آپریشن': 'operation', 'ٹیسٹ': 'test',
+      'رپورٹ': 'report', 'نسخہ': 'nuskha', 'ورزش': 'warzish', 'سیر': 'sair',
+      'نیند': 'neend', 'تندرست': 'tandrust', 'تندرستی': 'tandrusti', 'بیمار': 'beemar',
+      'طبیعت': 'tabiyat', 'پیر': 'Peer', 'منگل': 'Mangal', 'بدھ': 'Budh',
+      'جمعرات': 'Jumerat', 'اتوار': 'Itwar', 'جنوری': 'January', 'فروری': 'February',
+      'مارچ': 'March', 'اپریل': 'April', 'مئی': 'May', 'جون': 'June',
+      'جولائی': 'July', 'اگست': 'August', 'ستمبر': 'September', 'اکتوبر': 'October',
+      'نومبر': 'November', 'دسمبر': 'December', 'گرمی': 'garmi', 'گرمیاں': 'garmiyan',
+      'سردی': 'sardi', 'سردیاں': 'sardiyan', 'بہار': 'bahar', 'خزاں': 'khizan',
+      'بادل': 'baadal', 'طوفان': 'toofan', 'آندھی': 'aandhi', 'دھند': 'dhund',
+      'اوس': 'os', 'سیلاب': 'sailab', 'زلزلہ': 'zalzala', 'پہاڑ': 'pahaar',
+      'پہاڑی': 'pahari', 'دریا': 'darya', 'سمندر': 'samandar', 'جھیل': 'jheel',
+      'نہر': 'nehar', 'ندیاں': 'nadiyan', 'جنگل': 'jangal', 'صحرا': 'sehra',
+      'ریگستان': 'registan', 'میدان': 'maidan', 'کھیت': 'khet', 'باغ': 'baagh',
+      'پارک': 'park', 'درخت': 'darakht', 'پودا': 'pauda', 'پودے': 'paude',
+      'پتے': 'patte', 'پھول': 'phool', 'کانٹے': 'kaante', 'گھاس': 'ghaas',
+      'مٹی': 'mitti', 'ریت': 'rait', 'پتھر': 'pathar', 'لوہا': 'loha',
+      'چاندی': 'chandi', 'تانبا': 'taamba', 'پیتل': 'peetal', 'لکڑی': 'lakri',
+      'کاغذ': 'kaghaz', 'شیشہ': 'sheesha', 'پلاسٹک': 'plastic', 'ربڑ': 'rubber',
+      'جانور': 'janwar', 'پرندہ': 'parinda', 'پرندے': 'parinde', 'کتا': 'kutta',
+      'بلی': 'billi', 'گائے': 'gaaye', 'بھینس': 'bhains', 'بکری': 'bakri',
+      'بھیڑ': 'bher', 'گھوڑا': 'ghora', 'گدھا': 'gadha', 'اونٹ': 'oont',
+      'شیر': 'sher', 'چیتا': 'cheeta', 'بھیڑیا': 'bheriya', 'لومڑی': 'lomri',
+      'ہاتھی': 'haathi', 'بندر': 'bandar', 'ہرن': 'hiran', 'خرگوش': 'khargosh',
+      'چوہا': 'chooha', 'سانپ': 'saanp', 'بچھو': 'bichhu', 'مچھر': 'machhar',
+      'مکھی': 'makhi', 'چیونٹی': 'cheonti', 'تتلی': 'titli', 'کوا': 'kawwa',
+      'کبوتر': 'kabootar', 'چڑیا': 'chiriya', 'طوطا': 'tota', 'عقاب': 'uqaab',
+      'بطخ': 'batakh', 'راولپنڈی': 'Rawalpindi', 'ملتان': 'Multan', 'پشاور': 'Peshawar',
+      'کوئٹہ': 'Quetta', 'گوجرانوالہ': 'Gujranwala', 'سیالکوٹ': 'Sialkot', 'سکھر': 'Sukkur',
+      'حیدرآباد': 'Hyderabad', 'بہاولپور': 'Bahawalpur', 'سرگودھا': 'Sargodha', 'کھاریاں': 'Kharian',
+      'گجرات': 'Gujrat', 'جہلم': 'Jhelum', 'کشمیر': 'Kashmir', 'پنجاب': 'Punjab',
+      'سندھ': 'Sindh', 'بلوچستان': 'Balochistan', 'دبئی': 'Dubai', 'سعودی': 'Saudi',
+      'مکہ': 'Makkah', 'مدینہ': 'Madinah', 'امریکہ': 'America', 'لندن': 'London',
+      'کینیڈا': 'Canada', 'آسٹریلیا': 'Australia', 'برطانیہ': 'UK', 'یورپ': 'Europe',
+      'ترکی': 'Turkey', 'جاپان': 'Japan', 'جرمنی': 'Germany', 'فرانس': 'France',
+      'اٹلی': 'Italy', 'کار': 'car', 'ٹرین': 'train', 'ریل': 'rail',
+      'جہاز': 'jahaaz', 'طیارہ': 'tayyara', 'کشتی': 'kashti', 'موٹرسائیکل': 'motorcycle',
+      'بائیک': 'bike', 'سائیکل': 'cycle', 'رکشہ': 'rikshaw', 'ٹیکسی': 'taxi',
+      'ٹرک': 'truck', 'وین': 'van', 'اسٹیشن': 'station', 'ایئرپورٹ': 'airport',
+      'بندرگاہ': 'bandargah', 'پل': 'pul', 'چوک': 'chowk', 'گلی': 'gali',
+      'ٹریفک': 'traffic', 'سگنل': 'signal', 'پٹرول': 'petrol', 'ڈیزل': 'diesel',
+      'گیس': 'gas', 'کرایہ': 'kiraya', 'ٹکٹ': 'ticket', 'پاسپورٹ': 'passport',
+      'ویزا': 'visa', 'ہوٹل': 'hotel', 'ریسٹورنٹ': 'restaurant', 'بینک': 'bank',
+      'ڈاکخانہ': 'dakkhana', 'تھانہ': 'thana', 'عدالت': 'adalat', 'جیل': 'jail',
+      'علاقہ': 'ilaqa', 'ضلع': 'zila', 'تحصیل': 'tehsil', 'صوبہ': 'sooba',
+      'سرحد': 'sarhad', 'نقشہ': 'naqsha', 'بینکنگ': 'banking', 'رقم': 'raqam',
+      'ادائیگی': 'adaigi', 'وصولی': 'wasooli', 'قرض': 'qarz', 'قرضہ': 'qarza',
+      'ادھار': 'udhaar', 'نقد': 'naqad', 'منافع': 'munafa', 'گھاٹا': 'ghaata',
+      'بجٹ': 'budget', 'ٹیکس': 'tax', 'بل': 'bill', 'رسید': 'raseed',
+      'انوائس': 'invoice', 'چیک': 'check', 'حساب': 'hisaab', 'کھاتہ': 'khata',
+      'سرمایہ': 'sarmaya', 'تجارت': 'tijarat', 'برآمد': 'baramad', 'درآمد': 'daramad',
+      'فیکٹری': 'factory', 'کارخانہ': 'karkhana', 'کمپنی': 'company', 'ادارہ': 'idara',
+      'تنظیم': 'tanzeem', 'ٹیم': 'team', 'ممبر': 'member', 'کلائنٹ': 'client',
+      'کسٹمر': 'customer', 'آرڈر': 'order', 'ڈیلیوری': 'delivery', 'پروڈکٹ': 'product',
+      'مارکیٹ': 'market', 'مارکیٹنگ': 'marketing', 'اشتہار': 'ishtehar', 'برانڈ': 'brand',
+      'لوگو': 'logo', 'ڈسکاؤنٹ': 'discount', 'آفر': 'offer', 'سیل': 'sale',
+      'بزنس': 'business', 'پیمنٹ': 'payment', 'ڈالر': 'dollar', 'ریال': 'riyal',
+      'درہم': 'dirham', 'پاؤنڈ': 'pound', 'یورو': 'euro', 'سکہ': 'sikka',
+      'نوٹ': 'note', 'جائیداد': 'jaidad', 'پلاٹ': 'plot', 'مکان': 'makaan',
+      'فلیٹ': 'flat', 'معاہدہ': 'muahida', 'شرائط': 'sharait', 'شرط': 'shart',
+      'گارنٹی': 'guarantee', 'وارنٹی': 'warranty', 'ذمہ': 'zimma', 'حق': 'haq',
+      'حقوق': 'huqooq', 'انصاف': 'insaaf', 'ظلم': 'zulm', 'تعلیم': 'taleem',
+      'علم': 'ilm', 'سبق': 'sabaq', 'کلاس': 'class', 'کورس': 'course',
+      'لیکچر': 'lecture', 'نوٹس': 'notes', 'قلم': 'qalam', 'پنسل': 'pencil',
+      'کاپی': 'copy', 'رجسٹر': 'register', 'ڈگری': 'degree', 'سرٹیفکیٹ': 'certificate',
+      'نمبرات': 'numbraat', 'فیل': 'fail', 'پرچہ': 'parcha', 'پیپر': 'paper',
+      'مضمون': 'mazmoon', 'ریاضی': 'riyazi', 'سائنس': 'science', 'جغرافیہ': 'jughrafiya',
+      'ادب': 'adab', 'شاعری': 'shairi', 'شعر': 'sher', 'غزل': 'ghazal',
+      'نظم': 'nazm', 'ناول': 'novel', 'افسانہ': 'afsana', 'تحریر': 'tehreer',
+      'مقالہ': 'maqala', 'تحقیق': 'tehqiq', 'مشق': 'mashq', 'تربیت': 'tarbiyat',
+      'مہارت': 'maharat', 'ہنر': 'hunar', 'صلاحیت': 'salahiyat', 'قابلیت': 'qabiliyat',
+      'ذہین': 'zaheen', 'ذہانت': 'zahanat', 'تخلیق': 'takhleeq', 'جدت': 'jiddat',
+      'راز': 'raaz', 'سچائی': 'sachai', 'حقیقت': 'haqeeqat', 'افواہ': 'afwah',
+      'جاسوس': 'jasoos', 'تفتیش': 'tafteesh', 'ثبوت': 'suboot', 'گواہ': 'gawah',
+      'گواہی': 'gawahi', 'بیان': 'bayan', 'شکایت': 'shikayat', 'درخواست': 'darkhwast',
+      'مقدمہ': 'muqadma', 'سماعت': 'samaat', 'گرفتار': 'giriftar', 'گرفتاری': 'giriftari',
+      'رہائی': 'rehai', 'قتل': 'qatal', 'قاتل': 'qatil', 'حادثہ': 'haadsa',
+      'واقعہ': 'waqia', 'واقعات': 'waqiaat', 'منظر': 'manzar', 'مناظر': 'manazir',
+      'ماحول': 'mahaul', 'حالات': 'haalaat', 'صورتحال': 'soorat-e-haal', 'موقف': 'mauqif',
+      'رائے': 'raaye', 'مشورہ': 'mashwara', 'تجویز': 'tajweez', 'منصوبہ': 'mansooba',
+      'پلان': 'plan', 'مقصد': 'maqsad', 'ہدف': 'hadaf', 'ناکامی': 'nakami',
+      'ترقی': 'taraqqi', 'زوال': 'zawal', 'انقلاب': 'inqilab', 'تحریک': 'tehreek',
+      'جدوجہد': 'jaddojehad', 'قربانی': 'qurbani', 'خدمت': 'khidmat', 'تحفظ': 'tahaffuz',
+      'خطرہ': 'khatra', 'خطرناک': 'khatarnak', 'محفوظ': 'mehfooz', 'غیرمحفوظ': 'ghair-mehfooz',
+      'احتیاط': 'ehtiyat', 'لاپرواہی': 'laparwahi', 'غفلت': 'ghaflat', 'ذہن': 'zehan',
+      'ذہنی': 'zehni', 'نفسیات': 'nafsiyaat', 'نفسیاتی': 'nafsiyati', 'شخصیت': 'shakhsiyat',
+      'کردار': 'kirdar', 'رویہ': 'rawayya', 'سلوک': 'sulook', 'انداز': 'andaaz',
+      'لہجہ': 'lehja', 'اشارہ': 'ishara', 'اشارے': 'ishare', 'آنسو': 'aansu',
+      'آہ': 'aah', 'دھڑکن': 'dharkan', 'یادیں': 'yaadein', 'یادگار': 'yaadgar',
+      'ماضی': 'maazi', 'حال': 'haal', 'مستقبل': 'mustaqbil', 'امکان': 'imkaan',
+      'توقع': 'tawaqqo', 'مایوسی': 'mayoosi', 'مایوس': 'mayoos', 'پرعزم': 'pur-azm',
+      'عزم': 'azm', 'ارادہ': 'irada', 'ارادے': 'irade', 'خواہش': 'khwahish',
+      'خواہشات': 'khwahishaat', 'تمنا': 'tamanna', 'آرزو': 'aarzoo', 'حسرت': 'hasrat',
+      'شوقین': 'shauqeen', 'دیوانہ': 'deewana', 'پاگل': 'pagal', 'مجنوں': 'majnoon',
+      'عاشق': 'aashiq', 'عشق': 'ishq', 'چاہت': 'chahat', 'الفت': 'ulfat',
+      'انس': 'uns', 'نفسی': 'nafsi', 'تناؤ': 'tanao', 'تسلی': 'tasalli',
+      'دلاسہ': 'dilasa', 'ہمدردی': 'hamdardi', 'ہمدرد': 'hamdard', 'تعریف': 'tareef',
+      'تنقید': 'tanqeed', 'توہین': 'tauheen', 'مذاق': 'mazaq', 'لطیفہ': 'lateefa',
+      'چٹکلہ': 'chutkula', 'طنز': 'tanz', 'غیبت': 'gheebat', 'چغلی': 'chughli',
+      'تہمت': 'tohmat', 'بہانہ': 'bahana', 'بہانے': 'bahane', 'موقع': 'mauqa',
+      'مواقع': 'mawaqe', 'چانس': 'chance', 'رسک': 'risk', 'جھٹکا': 'jhatka',
+      'صدمہ': 'sadma', 'عبرت': 'ibrat', 'نصیحت': 'naseehat', 'ہدایات': 'hidayat',
+      'اصول': 'usool', 'ضابطہ': 'zabta', 'ترتیب': 'tarteeb', 'توازن': 'tawazun',
+      'معیار': 'miyaar', 'درجہ': 'darja', 'مقام': 'muqam', 'مرتبہ': 'martaba',
+      'شہرت': 'shohrat', 'مشہور': 'mashhoor', 'معروف': 'maroof', 'گمنام': 'gumnaam',
+      'انجان': 'anjaan', 'اجنبی': 'ajnabi', 'سولر': 'solar', 'بیٹری': 'battery',
+      'انورٹر': 'inverter', 'واٹ': 'watt', 'وولٹ': 'volt', 'ایمپئر': 'ampere',
+      'چارجر': 'charger', 'چارجنگ': 'charging', 'کیبل': 'cable', 'تار': 'taar',
+      'سوئچ': 'switch', 'پاور': 'power', 'پروسیسر': 'processor', 'ریم': 'RAM',
+      'ہارڈ': 'hard', 'ڈسک': 'disk', 'اسٹوریج': 'storage', 'میموری': 'memory',
+      'گرافکس': 'graphics', 'کارڈ': 'card', 'ماؤس': 'mouse', 'بلوٹوتھ': 'Bluetooth',
+      'ٹچ': 'touch', 'پیڈ': 'pad', 'مانیٹر': 'monitor', 'اسپیکر': 'speaker',
+      'ہیڈفون': 'headphone', 'مائیکروفون': 'microphone', 'ونڈوز': 'Windows', 'میک': 'Mac',
+      'اینڈرائیڈ': 'Android', 'ایپل': 'Apple', 'ڈیل': 'Dell', 'ایسر': 'Acer',
+      'لینووو': 'Lenovo', 'براؤزر': 'browser', 'کروم': 'Chrome', 'سرور': 'server',
+      'کلاؤڈ': 'cloud', 'میسج': 'message', 'چیٹ': 'chat', 'گروپ': 'group',
+      'اسٹیٹس': 'status', 'اسٹوری': 'story', 'ریلز': 'Reels', 'شارٹس': 'Shorts',
+      'پوسٹ': 'post', 'پروفائل': 'profile', 'فالو': 'follow', 'فالوورز': 'followers',
+      'سبسکرائبرز': 'subscribers', 'ویورز': 'viewers', 'آڈینس': 'audience', 'مونیٹائزیشن': 'monetization',
+      'ارننگ': 'earning', 'ریونیو': 'revenue', 'کلپس': 'clips', 'کلپ': 'clip',
+      'ٹریک': 'track', 'ٹریکس': 'tracks', 'سیکوئنس': 'sequence', 'رینڈر': 'render',
+      'رینڈرنگ': 'rendering', 'انکوڈنگ': 'encoding', 'کمپریس': 'compress', 'ریزولوشن': 'resolution',
+      'ریشو': 'ratio', 'فریمرٹ': 'framerate', 'پریسیٹ': 'preset', 'ٹرانزیشن': 'transition',
+      'اینیمیشن': 'animation', 'کروماکی': 'chroma key', 'اوپیسٹی': 'opacity', 'اسکیل': 'scale',
+      'روٹیشن': 'rotation', 'پوزیشن': 'position', 'الائن': 'align', 'اسٹروک': 'stroke',
+      'شیڈو': 'shadow', 'بارڈر': 'border', 'گریڈینٹ': 'gradient', 'کینوس': 'canvas',
+      'زوم': 'zoom', 'کراپ': 'crop', 'ٹرم': 'trim', 'سپلیٹ': 'split',
+      'مرج': 'merge', 'میوٹ': 'mute', 'والیوم': 'volume', 'فیڈ': 'fade',
+      'نوائز': 'noise', 'ایکو': 'echo', 'ڈکنگ': 'ducking', 'سنیپ': 'snap',
+      'نیسٹ': 'nest', 'سیو': 'save', 'اوپن': 'open', 'کلوز': 'close',
+      'ڈیلیٹ': 'delete', 'پیسٹ': 'paste', 'سلیکٹ': 'select', 'سرچ': 'search',
+      'ریپلیس': 'replace', 'ڈریگ': 'drag', 'ڈراپ': 'drop', 'ہوور': 'hover',
+      'اسکرول': 'scroll', 'سلائیڈر': 'slider', 'ٹوگل': 'toggle', 'ڈائیلاگ': 'dialog',
+      'مینو': 'menu', 'ٹیب': 'tab', 'ٹیبز': 'tabs', 'ہیڈر': 'header',
+      'فوٹر': 'footer', 'سائیڈبار': 'sidebar', 'ٹولبار': 'toolbar', 'پروگریس': 'progress',
+      'ایرر': 'error', 'وارننگ': 'warning', 'کریش': 'crash', 'فریز': 'freeze',
+      'لیگ': 'lag', 'اسمووتھ': 'smooth', 'سموتھ': 'smooth', 'ورژن': 'version',
+      'ریلیز': 'release', 'کمٹ': 'commit', 'پش': 'push', 'برانچ': 'branch',
+      'اسکرپٹ': 'script', 'سکرپٹ': 'script', 'کمانڈ': 'command', 'ٹرمینل': 'terminal',
+      'پائتھن': 'Python', 'ڈارٹ': 'Dart', 'جاوا': 'Java', 'جیسن': 'JSON',
+      'ایمولیٹر': 'emulator', 'ڈاونچی': 'DaVinci', 'ایڈوبی': 'Adobe', 'السٹریٹر': 'Illustrator',
+      'افیکٹس': 'effects', 'ایکسٹینشن': 'extension', 'لائبریری': 'library', 'پیکج': 'package',
+      'ماڈیول': 'module', 'پرامپٹ': 'prompt', 'جنریٹ': 'generate', 'ٹرانسکرائب': 'transcribe',
+      'پروفریڈ': 'proofread', 'کراوکے': 'karaoke', 'کیراوکے': 'karaoke', 'ڈاؤنلوڈ': 'download',
+      'اپلوڈ': 'upload', 'ریکارڈ': 'record', 'ریکارڈنگ': 'recording', 'اسٹریم': 'stream',
+      'اسٹریمنگ': 'streaming', 'لائیو': 'live', 'آٹو': 'auto', 'مینول': 'manual',
+      'ڈیفالٹ': 'default', 'کسٹمائز': 'customize', 'پریمیم': 'premium', 'ماڈرن': 'modern',
+      'کلین': 'clean', 'سمپل': 'simple', 'ایڈوانس': 'advance', 'بیسک': 'basic',
+      'اسٹائل': 'style', 'لےآؤٹ': 'layout', 'کونٹینٹ': 'content', 'کریئٹر': 'creator',
+      'بلاگ': 'blog', 'ویلاگ': 'vlog', 'پوڈکاسٹ': 'podcast', 'انٹرویو': 'interview',
+      'ریویو': 'review', 'ٹیوٹوریل': 'tutorial', 'گائیڈ': 'guide', 'ٹپس': 'tips',
+      'ٹرکس': 'tricks', 'ہیکس': 'hacks', 'انٹرو': 'intro', 'آؤٹرو': 'outro',
+      'ہک': 'hook', 'ایڈیٹ': 'edit', 'فوٹو': 'photo', 'امیج': 'image',
+      'پکچر': 'picture', 'گیم': 'game', 'گیمنگ': 'gaming', 'کرکٹ': 'cricket',
+      'میچ': 'match', 'ٹورنامنٹ': 'tournament', 'ورلڈ': 'world', 'اسکور': 'score',
+      'وکٹ': 'wicket', 'اوور': 'over', 'چھکا': 'chhakka', 'چوکا': 'chauka',
+      'فٹبال': 'football', 'ہاکی': 'hockey', 'بیڈمنٹن': 'badminton', 'ٹینس': 'tennis',
+      'آغاز': 'aaghaz', 'انجام': 'anjaam', 'اختتام': 'ikhtitaam', 'ابتدا': 'ibtida',
+      'ابتدائی': 'ibtidai', 'انتہا': 'inteha', 'انتہائی': 'intehai', 'حد': 'had',
+      'حدود': 'hudood', 'بےحد': 'behad', 'محدود': 'mehdood', 'وسیع': 'wasee',
+      'تنگ': 'tang', 'کشادہ': 'kushada', 'بندش': 'bandish', 'رکاوٹ': 'rukawat',
+      'رکاوٹیں': 'rukawatein', 'تکمیل': 'takmeel', 'ناقص': 'naqis', 'بہتری': 'behtari',
+      'اصلاح': 'islaah', 'نقص': 'nuqs', 'خامی': 'khami', 'خامیاں': 'khamiyan',
+      'خوبی': 'khoobi', 'خوبیاں': 'khoobiyan', 'فرق': 'farq', 'موازنہ': 'muwazna',
+      'مقابلہ': 'muqabla', 'برتری': 'bartari', 'کمتری': 'kamtari', 'اہم': 'ahem',
+      'اہمیت': 'ahmiyat', 'غیرضروری': 'ghair-zaroori', 'بیکار': 'bekaar', 'فضول': 'fuzool',
+      'مفید': 'mufeed', 'کارآمد': 'kaar-aamad', 'قیمتی': 'qeemti', 'انمول': 'anmol',
+      'نایاب': 'nayab', 'دستیاب': 'dastiyab', 'موجود': 'maujood', 'موجودہ': 'maujooda',
+      'غائب': 'ghayab', 'لاپتہ': 'lapata', 'ظاہر': 'zahir', 'پوشیدہ': 'posheeda',
+      'خفیہ': 'khufiya', 'کھلم': 'khullam', 'اعلان': 'elaan', 'دعوی': 'daawa',
+      'وعدے': 'waade', 'اقرار': 'iqrar', 'انکار': 'inkaar', 'اجازت': 'ijazat',
+      'ممانعت': 'mumaniat', 'حکم': 'hukum', 'احکام': 'ahkaam', 'فرمان': 'farman',
+      'پیغام': 'paigham', 'پیغامات': 'paighamaat', 'خط': 'khat', 'خطوط': 'khutoot',
+      'اطلاع': 'ittila', 'تاکید': 'takeed', 'تنبیہ': 'tanbeeh', 'انتباہ': 'intibah',
+      'خبردار': 'khabardar', 'ہوش': 'hosh', 'بےہوش': 'behosh', 'بیدار': 'bedar',
+      'غافل': 'ghafil', 'حاضر': 'hazir', 'غیرحاضر': 'ghair-hazir', 'حاضری': 'hazri',
+      'چھٹی': 'chhutti', 'چھٹیاں': 'chhuttiyan', 'تعطیل': 'taateel', 'مصروف': 'masroof',
+      'مصروفیت': 'masroofiyat', 'فارغ': 'farigh', 'فرصت': 'fursat', 'جلدبازی': 'jaldbazi',
+      'تسلسل': 'tasalsul', 'مسلسل': 'musalsal', 'لگاتار': 'lagatar', 'وقفہ': 'waqfa',
+      'توقف': 'tawaqquf', 'رفتار': 'raftaar', 'سمت': 'simt', 'مشرق': 'mashriq',
+      'مغرب': 'maghrib', 'شمال': 'shumaal', 'جنوب': 'junoob', 'دائیں': 'dayein',
+      'بائیں': 'bayein', 'کنارہ': 'kinara', 'کونا': 'kona', 'مرکز': 'markaz',
+      'مرکزی': 'markazi', 'اطراف': 'atraaf', 'اردگرد': 'ird-gird', 'نزدیک': 'nazdeek',
+      'فاصلہ': 'faasla', 'اونچائی': 'oonchai', 'گہرائی': 'gehrai', 'لمبائی': 'lambai',
+      'چوڑائی': 'chaurai', 'وزن': 'wazan', 'حجم': 'hajam', 'مقدار': 'miqdar',
+      'تعداد': 'taadad', 'اوسط': 'ausat', 'مجموعہ': 'majmua', 'باقی': 'baqi',
+      'بقیہ': 'baqiya', 'اضافی': 'izafi', 'اضافہ': 'izafa', 'کمی': 'kami',
+      'زیادتی': 'zyadti', 'کثرت': 'kasrat', 'قلت': 'qillat', 'اکثریت': 'aksariyat',
+      'اقلیت': 'aqalliyat', 'ٹکڑا': 'tukra', 'ٹکڑے': 'tukre', 'ذرہ': 'zarra',
+      'قطرہ': 'qatra', 'بوند': 'boond', 'ڈھیر': 'dher', 'ہجوم': 'hujoom',
+      'رش': 'rush', 'میلہ': 'mela', 'تقریب': 'taqreeb', 'محفل': 'mehfil',
+      'جلسہ': 'jalsa', 'اجلاس': 'ijlaas', 'ملاقات': 'mulaqat', 'گفتگو': 'guftagu',
+      'مکالمہ': 'mukalma', 'بحث': 'behas', 'مباحثہ': 'mubahisa', 'تقریر': 'taqreer',
+      'خطاب': 'khitaab', 'بیانیہ': 'bayaniya', 'تبصرہ': 'tabsira', 'تجزیہ': 'tajziya',
+      'خلاصہ': 'khulasa', 'نکتہ': 'nukta', 'نکات': 'nikaat', 'پہلو': 'pehlu',
+      'زاویہ': 'zawiya', 'نظریہ': 'nazariya', 'فلسفہ': 'falsafa', 'منطق': 'mantiq',
+      'دلیل': 'daleel', 'دلائل': 'dalail', 'توجیہہ': 'taujeeh', 'وضاحت': 'wazahat',
+      'مثال': 'misaal', 'مثالیں': 'misaalein', 'نمونہ': 'namoona', 'علامت': 'alaamat',
+      'نشان': 'nishan', 'نشانی': 'nishani', 'پہچان': 'pehchan', 'شناخت': 'shanakht',
+      'تعارف': 'taaruf', 'تفصیلات': 'tafseelaat', 'جائزہ': 'jaiza', 'معائنہ': 'muaina',
+      'چیکنگ': 'checking', 'تصدیق': 'tasdeeq', 'تردید': 'tardeed', 'حمایت': 'himayat',
+      'مخالفت': 'mukhalifat', 'مخالف': 'mukhalif', 'حامی': 'haami', 'اتفاق': 'ittefaq',
+      'اختلاف': 'ikhtilaf', 'تعاون': 'taawun', 'مداخلت': 'mudakhilat', 'شرکت': 'shirkat',
+      'شریک': 'shareek', 'شراکت': 'shirakat', 'تقسیم': 'taqseem', 'اتحاد': 'ittehad',
+      'یکجہتی': 'yakjehti', 'امن': 'aman', 'جنگ': 'jang', 'لڑاکا': 'laraka',
+      'ہتھیار': 'hathiyar', 'بندوق': 'bandooq', 'تلوار': 'talwar', 'ڈھال': 'dhaal',
+      'فتح': 'fatah', 'شکست': 'shikast', 'صلح': 'sulah', 'دوستانہ': 'dostana',
+      'انسانیت': 'insaniyat', 'اخلاق': 'ikhlaq', 'اخلاقی': 'ikhlaqi', 'اخلاقیات': 'ikhlaqiyaat',
+      'تہذیب': 'tehzeeb', 'ثقافت': 'saqafat', 'روایت': 'riwayat', 'روایات': 'riwayaat',
+      'رسم': 'rasam', 'رسومات': 'rasoomaat', 'احترام': 'ehteraam', 'بدتمیز': 'badtameez',
+      'بدتمیزی': 'badtameezi', 'تمیز': 'tameez', 'شائستہ': 'shaista', 'سلیقہ': 'saleeqa',
+      'صفائی': 'safai', 'گندگی': 'gandagi', 'گندا': 'ganda', 'گندی': 'gandi',
+      'میلا': 'maila', 'اجلا': 'ujla', 'ستھرا': 'suthra', 'خوشبو': 'khushboo',
+      'بدبو': 'badboo', 'مہک': 'mehak', 'عطر': 'atar', 'پرفیوم': 'perfume',
+      'رنگین': 'rangeen', 'بےرنگ': 'berang', 'چمکدار': 'chamakdar', 'مدھم': 'maddham',
+      'روشن': 'roshan', 'تاریک': 'tareek', 'شفاف': 'shaffaf', 'دھندلا': 'dhundla',
+      'سیدھی': 'seedhi', 'سیدھے': 'seedhe', 'ٹیڑھا': 'terha', 'ٹیڑھی': 'terhi',
+      'گول': 'gol', 'چوکور': 'chaukor', 'تکون': 'tikon', 'نوکیلا': 'nokeela',
+      'ہموار': 'hamwar', 'ناہموار': 'nahamwar', 'کھردرا': 'khurdura', 'ملائم': 'mulaim',
+      'چکنا': 'chikna', 'گیلا': 'geela', 'گیلی': 'geeli', 'سوکھا': 'sookha',
+      'خشک': 'khushk', 'نم': 'nam', 'نمی': 'nami', 'تازگی': 'tazgi',
+      'باسی': 'baasi', 'کچا': 'kacha', 'کچی': 'kachi', 'پکی': 'pakki',
+      'پکے': 'pakke', 'پختہ': 'pukhta', 'خام': 'khaam', 'خالص': 'khalis',
+      'ملاوٹ': 'milawat', 'اصل': 'asal', 'نقل': 'naqal', 'جعلی': 'jaali',
+      'سستے': 'saste', 'مہنگی': 'mehngi', 'مہنگے': 'mehngay', 'مہنگائی': 'mehngai',
+      'ارزاں': 'arzaan', 'روزی': 'rozi', 'روزگار': 'rozgar', 'بےروزگار': 'berozgar',
+      'بےروزگاری': 'berozgari', 'مشن': 'mission', 'وژن': 'vision', 'اسکل': 'skill',
+      'اسکلز': 'skills', 'سکل': 'skill', 'سکلز': 'skills', 'ٹیلنٹ': 'talent',
+      'پیشن': 'passion', 'فوکس': 'focus', 'محنتی': 'mehnati', 'کاہل': 'kahil',
+      'نکما': 'nikamma', 'قابل': 'qabil', 'نااہل': 'na-ahal', 'اہل': 'ahal',
+      'ماہر': 'mahir', 'اناری': 'anaari', 'نوآموز': 'nau-aamoz', 'جدید': 'jadeed',
+      'قدیم': 'qadeem', 'سابقہ': 'sabiqa', 'آئندہ': 'aainda', 'گزشتہ': 'guzishta',
+      'حالیہ': 'haaliya', 'فوری': 'fauri', 'ہنگامی': 'hangami', 'ایمرجنسی': 'emergency',
+      'ضرورت': 'zaroorat', 'ضروریات': 'zarooriyaat', 'حاجت': 'hajat', 'طلب': 'talab',
+      'رسد': 'rasad', 'کمیابی': 'kamyabi', 'فراوانی': 'farawani', 'بھرپور': 'bharpoor',
+      'ناکافی': 'nakaafi', 'خاطر': 'khatir', 'خاطرخواہ': 'khatirkhwah', 'منظور': 'manzoor',
+      'منظوری': 'manzoori', 'نامنظور': 'namanzoor', 'رد': 'rad', 'قبول': 'qubool',
+      'مقبول': 'maqbool', 'مقبولیت': 'maqbooliyat', 'پسندیدہ': 'pasandeeda', 'ناپسند': 'napasand',
+      'ناگوار': 'nagawar', 'خوشگوار': 'khushgawar', 'دلچسپ': 'dilchasp', 'دلچسپی': 'dilchaspi',
+      'بورنگ': 'boring', 'بوریت': 'boriyat', 'لاجواب': 'lajawab', 'بےمثال': 'bemisaal',
+      'بےنظیر': 'benazeer', 'عمدہ': 'umda', 'اعلی': 'aala', 'ادنی': 'adna',
+      'گھٹیا': 'ghatiya', 'بےکار': 'bekaar', 'معمولی': 'mamooli', 'غیرمعمولی': 'ghair-mamooli',
+      'زبردستی': 'zabardasti', 'مرضی': 'marzi', 'اختیار': 'ikhtiyar', 'خودمختار': 'khudmukhtar',
+      'پابند': 'paband', 'پابندی': 'pabandi', 'آزادانہ': 'azadana', 'کھل': 'khul',
+      'آسانیاں': 'aasaniyan', 'مشکلات': 'mushkilaat', 'مصیبت': 'museebat', 'مصیبتیں': 'museebatein',
+      'پریشانی': 'pareshani', 'پریشانیاں': 'pareshaniyan', 'دشواری': 'dushwari', 'تکالیف': 'takaleef',
+      'آفت': 'aafat', 'بلا': 'bala', 'نجات': 'nijaat', 'چھٹکارا': 'chhutkara',
+      'ریلیف': 'relief', 'سہولت': 'sahulat', 'سہولیات': 'sahuliyat', 'آسائش': 'aasaish',
+      'پرسکون': 'pursukoon', 'خوشحال': 'khushhaal', 'خوشحالی': 'khushhaali', 'بدحال': 'badhaal',
+      'بدحالی': 'badhaali', 'تباہ': 'tabah', 'تباہی': 'tabahi', 'برباد': 'barbaad',
+      'بربادی': 'barbaadi', 'آبادی': 'aabadi', 'ویران': 'weeran', 'ویرانی': 'weerani',
+      'سنسان': 'sunsaan', 'رونق': 'raunaq', 'دمک': 'damak', 'مکانات': 'makanaat',
+      'عمارت': 'imarat', 'عمارتیں': 'imaratein', 'منزلیں': 'manzilein', 'بنیاد': 'bunyad',
+      'بنیادیں': 'bunyadein', 'ڈھانچہ': 'dhaancha', 'نقش': 'naqsh', 'خاکہ': 'khaka',
+      'تعمیر': 'tameer', 'مرمت': 'marammat', 'تخریب': 'takhreeb', 'مضبوطی': 'mazbooti',
+      'پائیدار': 'paidaar', 'ناپائیدار': 'napaidaar', 'وزنی': 'wazni', 'ہلکی': 'halki',
+      'ہلکے': 'halke', 'گہری': 'gehri', 'گہرے': 'gehre', 'سادی': 'saadi',
+      'سادے': 'saade', 'سادگی': 'saadgi', 'رنگت': 'rangat', 'صورت': 'soorat',
+      'سیرت': 'seerat', 'حسن': 'husn', 'حسین': 'haseen', 'جمال': 'jamaal',
+      'خوبصورتی': 'khoobsurti', 'بدصورت': 'badsoorat', 'قد': 'qad', 'قامت': 'qaamat',
+      'دبلا': 'dubla', 'پتلی': 'patli', 'موٹی': 'moti', 'موٹے': 'mote',
+      'توانا': 'tawana', 'طاقت': 'taqat', 'طاقتور': 'taqatwar', 'قوت': 'quwwat',
+      'زور': 'zor', 'اعتماد': 'aitemaad', 'خوداعتمادی': 'khud-aitemaadi', 'جرات': 'jurrat',
+      'دلیر': 'diler', 'دلیری': 'dileri', 'خوفزدہ': 'khaufzada', 'دہشت': 'dehshat',
+      'حیرانی': 'hairani', 'تعجب': 'taajjub', 'شکوہ': 'shikwa', 'گلہ': 'gila',
+      'نرمی': 'narmi', 'سختی': 'sakhti', 'گرمائش': 'garmaish', 'ٹھنڈک': 'thandak',
+      'ٹھنڈ': 'thand', 'تپش': 'tapish', 'ہوائیں': 'hawayein', 'جھونکا': 'jhonka',
+      'لہریں': 'lehrein', 'لہر': 'lehar', 'ساحل': 'sahil', 'جزیرہ': 'jazeera',
+      'وادی': 'waadi', 'چوٹی': 'choti', 'ڈھلان': 'dhalaan', 'غار': 'ghaar',
+      'کنواں': 'kuwan', 'چشمہ': 'chashma', 'آبشار': 'aabshar', 'باغیچہ': 'bagheecha',
+      'کیاری': 'kiyari', 'بیج': 'beej', 'جڑیں': 'jarein', 'تنا': 'tana',
+      'شاخ': 'shaakh', 'شاخیں': 'shaakhein', 'کلی': 'kali', 'کلیاں': 'kaliyan',
+      'فصل': 'fasal', 'فصلیں': 'faslein', 'گندم': 'gandum', 'مکئی': 'makai',
+      'کپاس': 'kapaas', 'سرسوں': 'sarson', 'چراغ': 'chiragh', 'شمع': 'shama',
+      'شعلہ': 'shola', 'چنگاری': 'chingari', 'راکھ': 'raakh', 'انگارہ': 'angara',
+      'بھاپ': 'bhaap', 'دھندلی': 'dhundli', 'چمکیلا': 'chamkeela', 'سنہری': 'sunehri',
+      'بھورا': 'bhoora', 'گلابی': 'gulabi', 'جامنی': 'jaamni', 'نارنجی': 'narangi',
+      'آسمانی': 'aasmani', 'سرمئی': 'surmai', 'فیروزی': 'firozi', 'کتھئی': 'kathai',
+      'سیاہ': 'siyah', 'سفیدی': 'safedi', 'سرخ': 'surkh', 'زرد': 'zard',
+      'نیلی': 'neeli', 'ہری': 'hari', 'پیلی': 'peeli', 'چوتھائی': 'chauthai',
+      'تہائی': 'tihai', 'پونے': 'paune', 'سوا': 'sawa', 'ڈیڑھ': 'derh',
+      'ڈھائی': 'dhai', 'ساڑھے': 'saarhe', 'صفر': 'sifar', 'اکائی': 'ikai',
+      'دہائی': 'dahai', 'سینکڑا': 'sainkra', 'ارب': 'arab', 'کھرب': 'kharab',
+      'بےانتہا': 'be-inteha', 'گھنٹوں': 'ghanton', 'منٹوں': 'minton', 'سیکنڈوں': 'secondon',
+      'دنوں': 'dinon', 'راتوں': 'raaton', 'ہفتوں': 'hafton', 'مہینوں': 'mahinon',
+      'سالوں': 'saalon', 'صدی': 'sadi', 'صدیاں': 'sadiyan', 'عصر': 'asar',
+      'سحر': 'sehar', 'فجر': 'fajr', 'ظہر': 'zuhr', 'عشاء': 'isha',
+      'تہجد': 'tahajjud', 'نفل': 'nafal', 'سجدہ': 'sajda', 'رکوع': 'ruku',
+      'قیام': 'qiyam', 'تشہد': 'tashahhud', 'تسبیح': 'tasbeeh', 'درود': 'durood',
+      'آیت': 'aayat', 'آیات': 'aayaat', 'سورہ': 'surah', 'سورت': 'soorat',
+      'پارہ': 'para', 'مسئلے': 'masle', 'فتوی': 'fatwa', 'عالم': 'aalim',
+      'علماء': 'ulama', 'امام': 'imam', 'قاری': 'qari', 'مؤذن': 'moazzin',
+      'مفتی': 'mufti', 'ولی': 'wali', 'نبی': 'nabi', 'رسول': 'rasool',
+      'صحابی': 'sahabi', 'صحابہ': 'sahaba', 'فرشتہ': 'farishta', 'فرشتے': 'farishte',
+      'شیطان': 'shaitan', 'جنات': 'jinnaat', 'جادو': 'jaadu', 'جادوگر': 'jadugar',
+      'تعویذ': 'taweez', 'نظر': 'nazar', 'نظریں': 'nazrein', 'نگاہ': 'nigaah',
+      'نگاہیں': 'nigaahein', 'جھلک': 'jhalak', 'تصور': 'tasawwur', 'خیالات': 'khayalaat',
+      'وہمی': 'wehmi', 'وہم': 'weham', 'گمان': 'gumaan', 'اندیشہ': 'andesha',
+      'خدشہ': 'khadsha', 'خدشات': 'khadshaat', 'خطرات': 'khatraat', 'حفاظت': 'hifazat',
+      'سلامتی': 'salamati', 'سکونت': 'sukoonat', 'رہائش': 'rehaish', 'مقامات': 'muqamaat',
+      'جگہیں': 'jagahein', 'کونے': 'kone', 'کنارے': 'kinare', 'دروازے': 'darwaze',
+      'کھڑکیاں': 'khirkiyan', 'دیواریں': 'deewarein', 'چھتیں': 'chhatein', 'سڑکیں': 'sarkein',
+      'گلیاں': 'galiyan', 'بازاروں': 'bazaaron', 'دکانیں': 'dukaanein', 'دکانوں': 'dukaanon',
+      'شہروں': 'shehron', 'ملکوں': 'mulkon', 'ممالک': 'mumalik', 'اقوام': 'aqwaam',
+      'زبانیں': 'zubaanein', 'کتابوں': 'kitaabon', 'صفحہ': 'safha', 'صفحات': 'safhaat',
+      'سطر': 'satar', 'باب': 'baab', 'عنوان': 'unwaan', 'موضوع': 'mauzoo',
+      'موضوعات': 'mauzooaat', 'نقطہ': 'nuqta', 'دائرہ': 'daira', 'لکیر': 'lakeer',
+      'لکیریں': 'lakeerein', 'تصاویر': 'tasaweer', 'خاکے': 'khake', 'رنگوں': 'rangon',
+      'آوازیں': 'aawazein', 'تال': 'taal', 'دھن': 'dhun', 'موسیقی': 'moseeqi',
+      'ساز': 'saaz', 'ڈھول': 'dhol', 'بانسری': 'bansuri', 'گٹار': 'guitar',
+      'پیانو': 'piano', 'نغمہ': 'naghma', 'ترانہ': 'tarana', 'فلم': 'film',
+      'فلمیں': 'filmein', 'ڈرامہ': 'drama', 'ڈرامے': 'drame', 'قسط': 'qist',
+      'اقساط': 'iqsaat', 'سیزن': 'season', 'کرداروں': 'kirdaron', 'اداکار': 'adakaar',
+      'اداکارہ': 'adakara', 'اداکاری': 'adakari', 'ہدایتکار': 'hidayatkar', 'مصنف': 'musannif',
+      'شاعر': 'shair', 'صحافی': 'sahafi', 'اینکر': 'anchor', 'رپورٹر': 'reporter',
+      'اخبار': 'akhbaar', 'اخبارات': 'akhbaraat', 'رسالہ': 'risala', 'میگزین': 'magazine',
+      'خبروں': 'khabron', 'بلیٹن': 'bulletin', 'نشریات': 'nashriyaat', 'ریڈیو': 'radio',
+      'سینما': 'cinema', 'تھیٹر': 'theater', 'اسٹیج': 'stage', 'پرفارمنس': 'performance',
+      'پروگرام': 'program', 'شو': 'show', 'ایونٹ': 'event', 'کانفرنس': 'conference',
+      'سیمینار': 'seminar', 'ورکشاپ': 'workshop', 'میٹنگ': 'meeting', 'مذاکرات': 'muzakraat',
+      'جملوں': 'jumlon', 'الفاظوں': 'alfaazon', 'معنی': 'maani', 'مفہوم': 'mafhoom',
+      'تشریح': 'tashreeh', 'ترجمہ': 'tarjuma', 'تلفظ': 'talaffuz', 'لہجے': 'lehje',
+      'املا': 'imla', 'گرامر': 'grammar', 'قواعد': 'qawaid', 'لغت': 'lughat',
+      'ڈکشنری': 'dictionary', 'جستجو': 'justuju', 'کھوج': 'khoj', 'دریافت': 'daryaft',
+      'ایجاد': 'ijaad', 'ایجادات': 'ijaadaat', 'ٹیکنالوجی': 'technology', 'سائنسی': 'sainsi',
+      'مشین': 'machine', 'مشینیں': 'machinein', 'مشینری': 'machinery', 'آلہ': 'aala',
+      'آلات': 'aalaat', 'پرزہ': 'purza', 'پرزے': 'purze', 'انجن': 'engine',
+      'موٹر': 'motor', 'پمپ': 'pump', 'جنریٹر': 'generator', 'میٹر': 'meter',
+      'سینسر': 'sensor', 'سرکٹ': 'circuit', 'روبوٹ': 'robot', 'ڈرون': 'drone',
+      'سیٹلائٹ': 'satellite', 'خلا': 'khala', 'سیارہ': 'sayyara', 'سیارے': 'sayyare',
+      'کہکشاں': 'kehkashan', 'کائنات': 'kainaat', 'مخلوق': 'makhlooq', 'مخلوقات': 'makhlooqaat',
+      'قدرت': 'qudrat', 'ماحولیات': 'mahauliyaat', 'آلودگی': 'aaloodgi', 'شجرکاری': 'shajarkari',
+      'توانائی': 'tawanai', 'ایندھن': 'eendhan', 'کوئلے': 'koile', 'معدنیات': 'madaniyaat',
+      'وسائل': 'wasail', 'ذرائع': 'zaraye', 'ذریعہ': 'zariya', 'واسطہ': 'wasta',
+      'تعلقات': 'taaluqaat', 'رابطہ': 'rabta', 'رابطے': 'rabte', 'مواصلات': 'muwasilaat',
+      'وابستہ': 'wabasta', 'منسلک': 'munsalik', 'معاون': 'muawin', 'معاونت': 'muawanat',
+      'دسترس': 'dastaras', 'رسائی': 'rasai', 'اندراج': 'indiraaj', 'رجسٹریشن': 'registration',
+      'تصدیقی': 'tasdeeqi', 'اختیارات': 'ikhtiyaraat', 'فرائض': 'faraiz', 'جوابدہ': 'jawabdeh',
+      'احتساب': 'ehtisaab', 'کرپشن': 'corruption', 'رشوت': 'rishwat', 'سفارش': 'sifarish',
+      'میرٹ': 'merit', 'شفافیت': 'shaffafiyat', 'ترجیح': 'tarjeeh', 'ترجیحات': 'tarjeehaat',
+      'انتخاب': 'intikhab', 'انتخابات': 'intikhabaat', 'ووٹ': 'vote', 'امیدوار': 'umeedwar',
+      'پارٹی': 'party', 'جماعت': 'jamaat', 'اسمبلی': 'assembly', 'پارلیمنٹ': 'parliament',
+      'آئین': 'aaeen', 'قوانین': 'qawaneen', 'عدلیہ': 'adliya', 'انتظامیہ': 'intizamiya',
+      'محکمہ': 'mehkama', 'وزارت': 'wizarat', 'سفارتخانہ': 'sifaratkhana', 'معیشت': 'maeeshat',
+      'معاشی': 'maashi', 'مالی': 'maali', 'مالیاتی': 'maliyati', 'کاروباری': 'karobari',
+      'صنعت': 'sanaat', 'صنعتی': 'sanaati', 'زراعت': 'zaraat', 'زرعی': 'zarai',
+      'تجاری': 'tijari', 'عالمی': 'aalmi', 'قومی': 'qaumi', 'مقامی': 'muqami',
+      'دیہی': 'dehi', 'سرکاری': 'sarkari', 'نجی': 'niji', 'عوامی': 'awaami',
+      'فلاحی': 'falahi', 'خیراتی': 'khairati', 'رضاکار': 'razakar', 'سماجی': 'samaji',
+      'سیاسی': 'siyasi', 'مذہبی': 'mazhabi', 'دینی': 'deeni', 'دنیاوی': 'duniyawi',
+      'روحانی': 'roohani', 'جسمانی': 'jismani', 'عقلی': 'aqli', 'قلبی': 'qalbi',
+      'اندرونی': 'androoni', 'بیرونی': 'berooni', 'اوپری': 'oopari', 'نچلا': 'nichla',
+      'نچلی': 'nichli', 'درمیانی': 'darmiyani', 'حتمی': 'hatmi', 'فائنل': 'final',
+      'روزانہ': 'rozana', 'ماہانہ': 'mahana', 'سالانہ': 'salana', 'بروقت': 'barwaqt',
+      'بےوقت': 'bewaqt', 'ناگہانی': 'nagahani', 'متوقع': 'mutawaqqe', 'غیرمتوقع': 'ghair-mutawaqqe',
+      'یقینی': 'yaqeeni', 'غیریقینی': 'ghair-yaqeeni', 'مشکوک': 'mashkook', 'مستند': 'mustanad',
+      'غیرمستند': 'ghair-mustanad', 'معتبر': 'motabar', 'بےبنیاد': 'bebunyad', 'کھری': 'khari',
+      'کھرا': 'khara', 'دھلا': 'dhula', 'سنوارا': 'sanwara', 'خوشنما': 'khushnuma',
+      'دلکش': 'dilkash', 'جاذب': 'jazib', 'پروقار': 'purwaqar', 'متاثر': 'mutasir',
+      'متاثرکن': 'mutasirkun', 'اثر': 'asar', 'اثرات': 'asraat', 'تاثر': 'taassur',
+      'تاثرات': 'taassuraat', 'ردعمل': 'radd-e-amal', 'نتائج': 'nataij', 'ثمر': 'samar',
+      'محصول': 'mehsool', 'پیداوار': 'paidawar', 'کھپت': 'khapat', 'لاگت': 'laagat',
+      'مزدوری': 'mazdoori', 'اجرت': 'ujrat', 'آمدنی': 'aamdani', 'آمدن': 'aamdan',
+      'اخراجات': 'ikhrajaat', 'بقایا': 'baqaya', 'قسطیں': 'qistein', 'سود': 'sood',
+      'کیش': 'cash', 'ٹرانسفر': 'transfer', 'بیلنس': 'balance', 'اکاؤنٹس': 'accounts',
+      'ریکارڈز': 'records', 'انٹری': 'entry', 'فہرست': 'fehrist', 'لسٹ': 'list',
+      'چارٹ': 'chart', 'گراف': 'graph', 'ٹیبل': 'table', 'کالم': 'column',
+      'قطار': 'qatar', 'خانہ': 'khana', 'ڈبہ': 'dabba', 'ڈبے': 'dabbe',
+      'پیکٹ': 'packet', 'بوتل': 'botal', 'بوتلیں': 'botlein', 'تھیلا': 'thaila',
+      'تھیلی': 'thaili', 'بوری': 'bori', 'رستہ': 'rasta', 'پگڈنڈی': 'pagdandi',
+      'شاہراہ': 'shahrah', 'موٹروے': 'motorway', 'ٹھکانہ': 'thikana', 'روانگی': 'rawangi',
+      'آمد': 'aamad', 'واپسی': 'wapsi', 'رخصت': 'rukhsat', 'الوداع': 'alvida',
+      'خیرمقدم': 'khair-maqdam', 'استقبال': 'istiqbal', 'میزبانی': 'mezbani', 'تواضع': 'tawazo',
+      'محبتیں': 'mohabbatein', 'چاہتیں': 'chahatein', 'نیک': 'nek', 'صالح': 'saleh',
+      'پارسائی': 'parsai', 'پرہیزگار': 'parhezgar', 'متقی': 'muttaqi', 'خداوند': 'khudawand',
+      'پروردگار': 'parwardigar', 'خالق': 'khaliq', 'رازق': 'raziq', 'رحیم': 'Raheem',
+      'رحمان': 'Rahman', 'کریم': 'Kareem', 'غفور': 'Ghafoor', 'ودود': 'Wadood',
+      'شکرگزار': 'shukarguzar', 'ناشکرا': 'nashukra', 'احسان': 'ehsaan', 'احسانمند': 'ehsaanmand',
+      'ممنون': 'mamnoon', 'مشکور': 'mashkoor', 'نوازش': 'nawazish', 'کرم': 'karam',
+      'عنایت': 'inayat', 'لطف': 'lutf', 'شفقت': 'shafqat', 'پرورش': 'parwarish',
+      'نگرانی': 'nigrani', 'چوکس': 'chaukas', 'تیاریاں': 'tayyariyan', 'انتظام': 'intizam',
+      'انتظامات': 'intizamaat', 'بندوبست': 'bandobast', 'سہولتیں': 'sahulatein', 'مناسبت': 'munasibat',
+      'ضرورتیں': 'zarooratein', 'خواہشیں': 'khwahishein', 'امیدیں': 'umeedein', 'خوابوں': 'khwabon',
+      'تعبیر': 'tabeer', 'حقیقتیں': 'haqeeqatein', 'سچائیاں': 'sachaiyan', 'کہانیوں': 'kahaniyon',
+      'قصہ': 'qissa', 'قصے': 'qisse', 'داستان': 'dastaan', 'تذکرہ': 'tazkira',
+      'حوالہ': 'hawala', 'ثبوتوں': 'subooton', 'نشانیاں': 'nishaniyan', 'علامات': 'alaamaat',
+      'تجربات': 'tajurbaat', 'مشاہدہ': 'mushahida', 'مشاہدات': 'mushahidaat', 'نتیجے': 'nateeje',
+      'فیصلے': 'faisle', 'اقدام': 'iqdaam', 'اقدامات': 'iqdaamaat', 'قدم': 'qadam',
+      'قدموں': 'qadmon', 'چال': 'chaal', 'تبدیلیاں': 'tabdeeliyan', 'بہترا': 'behtar',
+      'بہتریں': 'behtareen', 'کمزوریاں': 'kamzoriyan', 'طاقتیں': 'taqatein', 'جدھر': 'jidhar',
+      'کدھر': 'kidhar', 'تدھر': 'tidhar', 'جتنا': 'jitna', 'جتنی': 'jitni',
+      'جتنے': 'jitne', 'اتنا': 'itna', 'اتنی': 'itni', 'اتنے': 'itne',
+      'یوں': 'yun', 'توں': 'tun', 'کیونکر': 'kyunkar', 'جوں': 'jun',
+      'ہوئیں': 'huin', 'گئیں': 'gayin', 'رہیں': 'rahein', 'ملیں': 'milein',
+      'سنیں': 'sunein', 'سمجھیں': 'samjhein', 'رکھیں': 'rakhein', 'رہوں': 'rahoon',
+      'چلوں': 'chaloon', 'دیکھوں': 'dekhoon', 'سنوں': 'sunoon', 'بولوں': 'boloon',
+      'لکھوں': 'likhoon', 'پڑھوں': 'parhoon', 'سمجھوں': 'samjhoon', 'بناؤں': 'banaoon',
+      'لگاؤں': 'lagaoon', 'دکھاؤں': 'dikhaoon', 'آؤں': 'aaoon', 'کھاؤں': 'khaoon',
+      'پیوں': 'piyoon', 'سوؤں': 'sooon', 'بیٹھوں': 'baithoon', 'اٹھوں': 'uthoon',
+      'رکھوں': 'rakhoon', 'چھوڑوں': 'chhoroon', 'پکڑوں': 'pakroon', 'بھیجوں': 'bhejoon',
+      'ڈھونڈوں': 'dhoondoon', 'مانوں': 'maanoon', 'جانوں': 'jaanoon', 'پہچانوں': 'pehchanoon',
+      'پہچاننا': 'pehchanna', 'پہچانتا': 'pehchanta', 'پہچانا': 'pehchana', 'پہچانی': 'pehchani',
+      'بھولتا': 'bhoolta', 'سمجھاتے': 'samjhate', 'سمجھاتی': 'samjhati', 'دکھاتے': 'dikhate',
+      'دکھاتی': 'dikhati', 'بنواتے': 'banwate', 'کرواتے': 'karwate', 'ہٹاتے': 'hatate',
+      'مٹاتے': 'mitate', 'بچاتے': 'bachate', 'پھیلاتے': 'phailate', 'سکھاتے': 'sikhate',
+      'کھاتے': 'khate', 'پیتے': 'peete', 'جاگتے': 'jaagte', 'بیٹھتے': 'baithte',
+      'اٹھتے': 'uthte', 'بھاگتے': 'bhaagte', 'دوڑتے': 'daurte', 'گھومتے': 'ghoomte',
+      'مسکراتے': 'muskurate', 'پوچھتے': 'puchte', 'ڈھونڈتے': 'dhoondte', 'مانتے': 'maante',
+      'پہچانتے': 'pehchante', 'بدلتے': 'badalte', 'نکلتے': 'nikalte', 'پہنچتے': 'pohanchte',
+      'گزرتے': 'guzarte', 'چھوڑتے': 'chhorte', 'پکڑتے': 'pakarte', 'بھیجتے': 'bhejte',
+      'ڈالتے': 'daalte', 'کھولتے': 'kholte', 'توڑتے': 'torte', 'جوڑتے': 'jorte',
+      'کاٹتے': 'kaatte', 'مارتے': 'maarte', 'گرتے': 'girte', 'اڑتے': 'urte',
+      'چڑھتے': 'charhte', 'اترتے': 'utarte', 'سیکھتے': 'seekhte', 'پکاتے': 'pakate',
+      'دھوتے': 'dhote', 'پہنتے': 'pehante', 'مانگتے': 'maangte', 'بانٹتے': 'baantte',
+      'سمیٹتے': 'samaitte', 'پھینکتے': 'phenkte', 'کھینچتے': 'kheenchte', 'دباتے': 'dabate',
+      'بڑھاتے': 'barhate', 'گھٹاتے': 'ghatate', 'سنبھالتے': 'sambhalte', 'نبھاتے': 'nibhate',
+      'اپناتے': 'apnate', 'آزماتے': 'aazmate', 'چمکاتے': 'chamkate', 'جلاتے': 'jalate',
+      'بجھاتے': 'bujhate', 'ابالتے': 'ubaalte', 'جماتے': 'jamate', 'پگھلاتے': 'pighlate',
+      'سلجھاتے': 'suljhate', 'الجھاتے': 'uljhate', 'پھنساتے': 'phansate', 'بکھیرتے': 'bikhairte',
+      'سنوارتے': 'sanwarte', 'بگاڑتے': 'bigarte', 'سدھارتے': 'sudhaarte', 'جوابات': 'jawabaat',
+      'امتحانات': 'imtehanaat', 'کوششیں': 'koshishein', 'کامیابیاں': 'kamyabiyan', 'ناکامیاب': 'nakamyab',
+      'مسکراہٹیں': 'muskurahatein', 'حکمت': 'hikmat', 'دانائی': 'danai', 'دوراندیشی': 'door-andeshi',
+      'فراست': 'firasat', 'بصیرت': 'baseerat', 'شعور': 'shaoor', 'آگاہی': 'aagahi',
+      'آگاہ': 'aagah', 'واقف': 'waqif', 'ناواقف': 'nawaqif', 'انجانے': 'anjaane',
+      'غلطی': 'ghalti', 'غلطیاں': 'ghaltiyan', 'کوتاہی': 'kotahi', 'قصور': 'qusoor',
+      'بےقصور': 'bequsoor', 'گنہگار': 'gunahgar', 'معصومیت': 'masoomiyat', 'سزاوار': 'sazawar',
+      'مستحق': 'mustahiq', 'حقدار': 'haqdar', 'وارث': 'waris', 'وراثت': 'wirasat',
+      'جائیدادیں': 'jaidadein', 'املاک': 'amlaak', 'ملکیت': 'milkiyat', 'قبضہ': 'qabza',
+      'دخل': 'dakhal', 'کنٹرول': 'control', 'تسلط': 'tasallut', 'غلبہ': 'ghalba',
+      'اثرورسوخ': 'asar-o-rasookh', 'دبدبہ': 'dabdaba', 'رعب': 'roab', 'ہیبت': 'haibat',
+      'وقار': 'waqar', 'شان': 'shaan', 'شوکت': 'shaukat', 'عظمت': 'azmat',
+      'عظیم': 'azeem', 'بلند': 'buland', 'بلندی': 'bulandi', 'پستی': 'pasti',
+      'پست': 'past', 'عروج': 'urooj', 'نشیب': 'nasheb', 'فراز': 'faraz',
+      'انقلابات': 'inqilabaat', 'تاریخی': 'tareekhi', 'یادگاری': 'yaadgari', 'نازک': 'nazuk',
+      'حساس': 'hassaas', 'محتاط': 'mohtaat', 'سنجیدہ': 'sanjeeda', 'سنجیدگی': 'sanjeedgi',
+      'غیرسنجیدہ': 'ghair-sanjeeda', 'شوخ': 'shokh', 'چنچل': 'chanchal', 'شرارتی': 'shararti',
+      'شرارت': 'shararat', 'قہقہہ': 'qehqaha', 'قہقہے': 'qehqahe', 'خاموشیاں': 'khamoshiyan',
+      'سناٹا': 'sannata', 'گہماگہمی': 'gehma-gehmi', 'ہلچل': 'halchal', 'بھگدڑ': 'bhagdar',
+      'افراتفری': 'afra-tafri', 'انتشار': 'intishar', 'بدنظمی': 'badnazmi', 'ڈسپلن': 'discipline',
+      'قاعدہ': 'qaida', 'ضابطے': 'zabte', 'آداب': 'aadaab', 'طرز': 'tarz',
+      'سلیقے': 'saleeqe', 'قرینہ': 'qareena', 'نفاست': 'nafasat', 'باریکی': 'bareeki',
+      'باریک': 'bareek', 'اونچی': 'oonchi', 'نیچی': 'neechi', 'چوڑی': 'chauri',
+      'چوڑا': 'chaura', 'دھیمی': 'dheemi', 'دھیما': 'dheema', 'تیزتر': 'tez-tar',
+      'سختگیر': 'sakhtgeer', 'بداخلاق': 'bad-ikhlaq', 'ملنسار': 'milansaar', 'چڑچڑا': 'chirchira',
+      'غصیلا': 'ghuseela', 'صبرآزما': 'sabar-aazma', 'شرمناک': 'sharmnak', 'افسوسناک': 'afsosnak',
+      'المناک': 'alamnak', 'دردناک': 'dardnak', 'خوفناک': 'khaufnak', 'ہولناک': 'haulnak',
+      'مبارک': 'mubarak', 'مبارکباد': 'mubarakbaad', 'تہنیت': 'tehniyat', 'تعزیت': 'taziyat',
+      'فاتحہ': 'fatiha', 'جنازہ': 'janaza', 'قبر': 'qabar', 'قبرستان': 'qabristan',
+      'کفن': 'kafan', 'تدفین': 'tadfeen', 'وفات': 'wafaat', 'انتقال': 'intiqaal',
+      'پیدائش': 'paidaish', 'ولادت': 'wiladat', 'سالگرہ': 'saalgirah', 'تہوار': 'tehwaar',
+      'جشن': 'jashn', 'خوشیاں': 'khushiyan', 'مبارکیں': 'mubarakein', 'تحائف': 'tahaif',
+      'مٹھائیاں': 'mithaiyan', 'پکوان': 'pakwaan', 'دسترخوان': 'dastarkhwan', 'ضیافت': 'ziyafat',
+      'ولیمہ': 'walima', 'نکاح': 'nikah', 'رخصتی': 'rukhsati', 'مہندی': 'mehndi',
+      'بارات': 'baraat', 'دلہا': 'dulha', 'دلہن': 'dulhan', 'زیور': 'zewar',
+      'زیورات': 'zewaraat', 'ہیرا': 'heera', 'ہیرے': 'heere', 'موتی': 'moti',
+      'یاقوت': 'yaqoot', 'زمرد': 'zamurrad', 'نگینہ': 'nageena', 'بالی': 'baali',
+      'بالیاں': 'baaliyan', 'جھمکے': 'jhumke', 'پائل': 'payal', 'گجرا': 'gajra',
+      'سنگھار': 'singhaar', 'سیلفی': 'selfie', 'البم': 'album', 'گیلری': 'gallery',
+      'کیمرے': 'camere', 'لینز': 'lens', 'فلیش': 'flash', 'برائٹنس': 'brightness',
+      'کنٹراسٹ': 'contrast', 'سیچوریشن': 'saturation', 'شیڈوز': 'shadows', 'ایڈیٹرز': 'editors',
+      'آڈیوز': 'audios', 'کلرز': 'colors', 'فونٹس': 'fonts', 'اسٹائلز': 'styles',
+      'تھیمز': 'themes', 'بٹنز': 'buttons', 'آئیکنز': 'icons', 'پینلز': 'panels',
+      'فائلیں': 'filein', 'فولڈرز': 'folders', 'پروجیکٹس': 'projects', 'اپڈیٹس': 'updates',
+      'ورژنز': 'versions', 'ریکارڈر': 'recorder', 'پلیئر': 'player', 'اسپیکرز': 'speakers',
+      'ہیڈفونز': 'headphones', 'کیم': 'cam', 'سافٹویئرز': 'softwares', 'براڈبینڈ': 'broadband',
+      'فائبر': 'fiber', 'سم': 'SIM', 'پیکجز': 'packages', 'نیاپے': 'NayaPay',
+      'جاز': 'Jazz', 'زونگ': 'Zong', 'یوفون': 'Ufone', 'واپڈا': 'WAPDA',
+      'بلز': 'bills', 'لوڈشیڈنگ': 'load shedding', 'انورٹرز': 'inverters', 'بیٹریاں': 'batteriyan',
+      'پنکھے': 'pankhe', 'لائٹیں': 'lightein', 'تاریں': 'taarein', 'ساکٹ': 'socket',
+      'پلگ': 'plug', 'ایڈاپٹر': 'adapter', 'چارجرز': 'chargers', 'ریموٹ': 'remote',
+      'اسکرینیں': 'screenein', 'پرنٹر': 'printer', 'اسکینر': 'scanner', 'اسٹوڈیو': 'studio',
+      'ڈیسک': 'desk', 'چیئر': 'chair', 'روم': 'room', 'آفس': 'office',
+      'جاب': 'job', 'ٹاسک': 'task', 'ٹاسکس': 'tasks', 'گولز': 'goals',
+      'ٹارگٹ': 'target', 'ڈیڈلائن': 'deadline', 'شیڈول': 'schedule', 'روٹین': 'routine',
+      'پریکٹس': 'practice', 'ٹریننگ': 'training', 'ورکنگ': 'working', 'لرننگ': 'learning',
+      'ارننگز': 'earnings', 'نالج': 'knowledge', 'ایکسپیرینس': 'experience', 'آئیڈیا': 'idea',
+      'آئیڈیاز': 'ideas', 'کونسیپٹ': 'concept', 'اسٹریٹجی': 'strategy', 'پراسس': 'process',
+      'سسٹمز': 'systems', 'میتھڈ': 'method', 'ٹیکنیک': 'technique', 'ٹیکنیکس': 'techniques',
+      'اسٹیپ': 'step', 'اسٹیپس': 'steps', 'پوائنٹ': 'point', 'پوائنٹس': 'points',
+      'ٹاپک': 'topic', 'ٹاپکس': 'topics', 'سبجیکٹ': 'subject', 'چیپٹر': 'chapter',
+      'سیکشن': 'section', 'پارٹ': 'part', 'پارٹس': 'parts', 'سیریز': 'series',
+      'ایپیسوڈ': 'episode', 'سیکول': 'sequel', 'ٹریلر': 'trailer', 'ٹیزر': 'teaser',
+      'پرومو': 'promo', 'ایڈ': 'ad', 'ایڈز': 'ads', 'اسپانسر': 'sponsor',
+      'کولیب': 'collab', 'چیلنج': 'challenge', 'ٹرینڈ': 'trend', 'ٹرینڈنگ': 'trending',
+      'وائرل': 'viral', 'ریچ': 'reach', 'امپریشن': 'impression', 'امپریشنز': 'impressions',
+      'انگیجمنٹ': 'engagement', 'الگورتھم': 'algorithm', 'ٹیگ': 'tag', 'ٹیگز': 'tags',
+      'ڈسکرپشن': 'description', 'بینر': 'banner', 'پوسٹر': 'poster', 'فلائر': 'flyer',
+      'کارڈز': 'cards', 'پیکجنگ': 'packaging', 'لیبل': 'label', 'پروٹوٹائپ': 'prototype',
+      'بریف': 'brief', 'کلائنٹس': 'clients', 'ریویژن': 'revision', 'فیڈبیک': 'feedback',
+      'ریزیومے': 'resume', 'انٹرویوز': 'interviews', 'سلیکشن': 'selection', 'آفرز': 'offers',
+      'بجٹس': 'budgets', 'ریٹ': 'rate', 'ریٹس': 'rates', 'پرائس': 'price',
+      'پرائسنگ': 'pricing', 'کوسٹ': 'cost', 'پرافٹ': 'profit', 'لاس': 'loss',
+      'سروسز': 'services', 'پروڈکٹس': 'products', 'شاپ': 'shop', 'اسٹور': 'store',
+      'برینڈ': 'brand', 'برینڈنگ': 'branding', 'کسٹمرز': 'customers', 'سیلز': 'sales',
+      'آرڈرز': 'orders', 'شپنگ': 'shipping', 'پارسل': 'parcel', 'کورئیر': 'courier',
+      'ٹریکنگ': 'tracking', 'ریٹرن': 'return', 'ریفنڈ': 'refund', 'ریویوز': 'reviews',
+      'ریٹنگ': 'rating', 'اسٹار': 'star', 'اسٹارز': 'stars', 'سپورٹ': 'support',
+      'ہیلپ': 'help', 'اوریجنل': 'original', 'لوکل': 'local', 'امپورٹڈ': 'imported',
+      'ٹیسٹنگ': 'testing', 'ڈیمو': 'demo', 'ٹرائل': 'trial', 'پیک': 'pack',
+      'بنڈل': 'bundle', 'ڈیلز': 'deals', 'کوپن': 'coupon', 'واؤچر': 'voucher',
+      'بونس': 'bonus', 'ریوارڈ': 'reward', 'گفٹ': 'gift', 'سرپرائز': 'surprise',
+      'پیکیج': 'package', 'سبسکرپشن': 'subscription', 'منتھلی': 'monthly', 'ایئرلی': 'yearly',
+      'ویکلی': 'weekly', 'ڈیلی': 'daily', 'ٹائملی': 'timely', 'ارلی': 'early',
+      'کوئک': 'quick', 'ایزی': 'easy', 'سمارٹ': 'smart', 'الٹرا': 'ultra',
+      'میکس': 'max', 'پلس': 'plus', 'منی': 'mini', 'نارمل': 'normal',
+      'اسٹینڈرڈ': 'standard', 'ہائی': 'high', 'میڈیم': 'medium', 'اسمال': 'small',
+      'لارج': 'large', 'ایکسٹرا': 'extra', 'فل': 'full', 'ہاف': 'half',
+      'سنگل': 'single', 'ڈبل': 'double', 'ٹرپل': 'triple', 'ملٹی': 'multi',
+      'آل': 'all', 'زیرو': 'zero', 'ون': 'one', 'ٹو': 'two',
+      'تھری': 'three', 'فور': 'four', 'فائیو': 'five', 'سکس': 'six',
+      'سیون': 'seven', 'ایٹ': 'eight', 'نائن': 'nine', 'ٹین': 'ten',
+      'ہنڈریڈ': 'hundred', 'تھاؤزنڈ': 'thousand', 'ملین': 'million', 'بلین': 'billion',
+      'گا': 'ga', 'گی': 'gi', 'گے': 'ge', 'گیں': 'gin',
+      'چکا': 'chuka', 'چکی': 'chuki', 'چکے': 'chuke', 'چکیں': 'chukein',
+      'سکو': 'sako', 'سکے': 'sake', 'پائے': 'paye', 'پاؤ': 'pao',
+      'رہنے': 'rehne', 'لگنے': 'lagne', 'بننے': 'banne', 'پڑنے': 'parne',
+      'دینے': 'dene', 'لینے': 'lene', 'ملنے': 'milne', 'چلنے': 'chalne',
+      'رکھنے': 'rakhne', 'دیکھنے': 'dekhne', 'سننے': 'sunne', 'بولنے': 'bolne',
+      'لکھنے': 'likhne', 'پڑھنے': 'parhne', 'سمجھنے': 'samajhne', 'بتانے': 'batane',
+      'بنانے': 'banane', 'لگانے': 'lagane', 'دکھانے': 'dikhane', 'چلانے': 'chalane',
+      'سیکھنے': 'seekhne', 'خریدنے': 'khareedne', 'بیچنے': 'bechne', 'کمانے': 'kamane',
+      'بچانے': 'bachane', 'ہٹانے': 'hatane', 'مٹانے': 'mitane', 'بدلنے': 'badalne',
+      'کھولنے': 'kholne', 'توڑنے': 'torne', 'جوڑنے': 'jorne', 'کاٹنے': 'kaatne',
+      'مارنے': 'marne', 'بھیجنے': 'bhejne', 'ڈالنے': 'daalne', 'نکالنے': 'nikaalne',
+      'پہنچنے': 'pohanchne', 'گزرنے': 'guzarne', 'چھوڑنے': 'chhorne', 'پکڑنے': 'pakarne',
+      'ڈھونڈنے': 'dhoondne', 'سوچنے': 'sochne', 'پوچھنے': 'puchne', 'جاننے': 'jaanne',
+      'ماننے': 'maanne', 'پہچاننے': 'pehchanne', 'کروانے': 'karwane', 'بنوانے': 'banwane',
+      'منگوانے': 'mangwane', 'بھجوانے': 'bhijwane', 'سکھانے': 'sikhane', 'پڑھانے': 'parhane',
+      'سمجھانے': 'samjhane', 'پکانے': 'pakane', 'دھونے': 'dhone', 'پہننے': 'pehanne',
+      'کھیلنے': 'khelne', 'ہنسنے': 'hansne', 'رونے': 'rone', 'سونے': 'sone',
+      'جاگنے': 'jaagne', 'بیٹھنے': 'baithne', 'اٹھنے': 'uthne', 'بھاگنے': 'bhaagne',
+      'دوڑنے': 'daurne', 'گھومنے': 'ghoomne', 'رکنے': 'rukne', 'روکنے': 'rokne',
+      'کھانے': 'khane', 'پینے': 'peene', 'لانے': 'lane', 'بھرنے': 'bharne',
+      'مرنے': 'marne', 'جینے': 'jeene', 'لڑنے': 'larne', 'جیتنے': 'jeetne',
+      'ہارنے': 'haarne', 'بھولنے': 'bhoolne', 'بچنے': 'bachne', 'گرنے': 'girne',
+      'اڑنے': 'urne', 'چڑھنے': 'charhne', 'اترنے': 'utarne', 'پھیلنے': 'phailne',
+      'سمیٹنے': 'samaitne', 'چھپانے': 'chhupane', 'بانٹنے': 'baantne', 'سنبھالنے': 'sambhalne',
+      'آزمانے': 'aazmane', 'اپنانے': 'apnane', 'نبھانے': 'nibhane', 'بڑھانے': 'barhaane',
+      'گھٹانے': 'ghatane', 'جلانے': 'jalane', 'بجھانے': 'bujhane', 'پھینکنے': 'phenkne',
+      'کھینچنے': 'kheenchne', 'دبانے': 'dabane', 'موڑنے': 'morne', 'پلٹنے': 'palatne',
+      'لوٹنے': 'lautne', 'چپکنے': 'chipakne', 'اٹکنے': 'atakne', 'مسکرانے': 'muskurane',
+    };
+
+    const digraphMap = <String, String>{
       'بھ': 'bh', 'پھ': 'ph', 'تھ': 'th', 'ٹھ': 'th', 'جھ': 'jh',
-      'چھ': 'chh', 'دھ': 'dh', 'ڈھ': 'dh', 'کھ': 'kh', 'گھ': 'gh',
+      'چھ': 'chh', 'دھ': 'dh', 'ڈھ': 'dh', 'ڑھ': 'rh', 'کھ': 'kh',
+      'گھ': 'gh', 'لھ': 'lh', 'مھ': 'mh', 'نھ': 'nh',
     };
 
-    const charMap = {
-      'آ': 'aa', 'ا': 'a', 'أ': 'a', 'ب': 'b', 'پ': 'p', 'ت': 't', 'ٹ': 't',
-      'ث': 's', 'ج': 'j', 'چ': 'ch', 'ح': 'h', 'خ': 'kh', 'د': 'd', 'ڈ': 'd',
-      'ذ': 'z', 'ر': 'r', 'ڑ': 'r', 'ز': 'z', 'ژ': 'zh', 'س': 's', 'ش': 'sh',
-      'ص': 's', 'ض': 'z', 'ط': 't', 'ظ': 'z', 'ع': 'a', 'غ': 'gh', 'ف': 'f',
-      'ق': 'q', 'ک': 'k', 'گ': 'g', 'ل': 'l', 'م': 'm', 'ن': 'n', 'ں': 'n',
-      'و': 'o', 'ہ': 'h', 'ھ': 'h', 'ء': '', 'ی': 'i', 'ے': 'e', '؟': '?',
-      '۔': '.', '،': ',',
+    const charMap = <String, String>{
+      'آ': 'aa', 'ا': 'a', 'أ': 'a', 'إ': 'i', 'ب': 'b', 'پ': 'p', 'ت': 't',
+      'ٹ': 't', 'ث': 's', 'ج': 'j', 'چ': 'ch', 'ح': 'h', 'خ': 'kh', 'د': 'd',
+      'ڈ': 'd', 'ذ': 'z', 'ر': 'r', 'ڑ': 'r', 'ز': 'z', 'ژ': 'zh', 'س': 's',
+      'ش': 'sh', 'ص': 's', 'ض': 'z', 'ط': 't', 'ظ': 'z', 'ع': 'a', 'غ': 'gh',
+      'ف': 'f', 'ق': 'q', 'ک': 'k', 'ك': 'k', 'گ': 'g', 'ل': 'l', 'م': 'm',
+      'ن': 'n', 'ں': 'n', 'و': 'o', 'ؤ': 'o', 'ہ': 'h', 'ھ': 'h', 'ه': 'h',
+      'ۃ': 'a', 'ء': '', 'ئ': 'i', 'ی': 'i', 'ي': 'i', 'ے': 'e',
+      '؟': '?', '۔': '.', '،': ',', '؛': ';',
     };
+
+    const urduVowels = {'آ', 'ا', 'أ', 'إ', 'و', 'ؤ', 'ی', 'ي', 'ے', 'ئ', 'ع'};
+
+    String normalizeUrdu(String w) {
+      return w
+          .replaceAll(RegExp(r'[\u064B-\u065F\u0670\u0640]'), '')
+          .replaceAll('ك', 'ک')
+          .replaceAll('ي', 'ی')
+          .replaceAll('ى', 'ی')
+          .replaceAll('ة', 'ہ')
+          .replaceAll('ه', 'ہ')
+          .replaceAll('۔', '.')
+          .replaceAll('،', ',')
+          .replaceAll('؟', '?')
+          .replaceAll('؛', ';');
+    }
+
+    String phoneticTransliterate(String core) {
+      final buf = StringBuffer();
+      int consRun = 0;
+
+      for (int i = 0; i < core.length; i++) {
+        final ch = core[i];
+        final isFirst = i == 0;
+        final isLast = i == core.length - 1;
+        final next = !isLast ? core[i + 1] : '';
+        final prev = !isFirst ? core[i - 1] : '';
+
+        if (!isLast) {
+          final pair = core.substring(i, i + 2);
+          if (digraphMap.containsKey(pair)) {
+            if (consRun >= 1) {
+              buf.write('a');
+              consRun = 0;
+            }
+            buf.write(digraphMap[pair]);
+            consRun++;
+            i++;
+            continue;
+          }
+        }
+
+        if (ch == 'ی') {
+          if (isFirst || prev == 'ا' || prev == 'آ' || prev == 'و') {
+            buf.write('y');
+            consRun = 0;
+          } else if (next == 'ا' || next == 'و' || next == 'ے') {
+            buf.write('y');
+            consRun = 0;
+          } else {
+            buf.write(isLast ? 'i' : 'ee');
+            consRun = 0;
+          }
+          continue;
+        }
+
+        if (ch == 'و') {
+          if (isFirst || prev == 'ا' || prev == 'آ') {
+            buf.write('w');
+            consRun = 0;
+          } else if (next == 'ا' || next == 'ی' || next == 'ے') {
+            buf.write('w');
+            consRun = 0;
+          } else {
+            buf.write(isLast ? 'o' : 'oo');
+            consRun = 0;
+          }
+          continue;
+        }
+
+        if (ch == 'ہ') {
+          if (isLast && core.length > 2 && !urduVowels.contains(prev)) {
+            buf.write('a');
+            consRun = 0;
+          } else {
+            if (consRun >= 2) {
+              buf.write('a');
+              consRun = 0;
+            }
+            buf.write('h');
+            consRun++;
+          }
+          continue;
+        }
+
+        if (ch == 'ع') {
+          if (isFirst) {
+            buf.write('a');
+          } else if (prev == 'و') {
+            // e.g. شروع -> shuru
+          } else if (isLast) {
+            buf.write('a');
+          } else if (!urduVowels.contains(next)) {
+            buf.write('a');
+          }
+          consRun = 0;
+          continue;
+        }
+
+        if (ch == 'ں') {
+          buf.write('n');
+          consRun = 0;
+          continue;
+        }
+
+        if (urduVowels.contains(ch)) {
+          buf.write(charMap[ch] ?? ch);
+          consRun = 0;
+          continue;
+        }
+
+        if (consRun >= 1 && !isLast && !urduVowels.contains(next)) {
+          final remain = core.length - i;
+          if (remain >= 2) {
+            buf.write('a');
+            consRun = 0;
+          }
+        }
+        buf.write(charMap[ch] ?? ch);
+        consRun++;
+      }
+
+      return buf
+          .toString()
+          .replaceAll('ooo', 'oo')
+          .replaceAll('eee', 'ee')
+          .replaceAll('aaa', 'aa');
+    }
 
     final punctRx = RegExp(r'^([^\w\u0600-\u06FF]*)(.*?)([^\w\u0600-\u06FF]*)$');
 
-    return input.split('\n').map((line) {
+    return input.split('\n').map((rawLine) {
+      String line = normalizeUrdu(rawLine);
+
+      // 1. Multi-word phrase pre-pass (longest phrases matched first!)
+      if (RegExp(r'[\u0600-\u06FF]').hasMatch(line)) {
+        for (final entry in phraseMap.entries) {
+          if (line.contains(entry.key)) {
+            line = line.replaceAll(entry.key, entry.value);
+          }
+        }
+      }
+
+      // 2. Single-word dictionary + suffix stemmer + phonetic fallback
       return line.split(RegExp(r'\s+')).map((rawWord) {
         if (rawWord.isEmpty) return '';
+        if (!RegExp(r'[\u0600-\u06FF]').hasMatch(rawWord)) {
+          return rawWord;
+        }
+
         final m = punctRx.firstMatch(rawWord);
         final prefix = m?.group(1) ?? '';
         final core = m?.group(2) ?? rawWord;
         final suffix = (m?.group(3) ?? '')
             .replaceAll('۔', '.')
             .replaceAll('،', ',')
-            .replaceAll('؟', '?');
+            .replaceAll('؟', '?')
+            .replaceAll('؛', ';');
 
         if (wordMap.containsKey(core)) {
           return '$prefix${wordMap[core]}$suffix';
         }
 
-        final buf = StringBuffer();
-        for (int i = 0; i < core.length; i++) {
-          if (i + 1 < core.length) {
-            final pair = core.substring(i, i + 2);
-            if (digraphMap.containsKey(pair)) {
-              buf.write(digraphMap[pair]);
-              i++;
-              continue;
+        const suffixes = [
+          ('وں', 'on'),
+          ('یں', 'ein'),
+          ('یاں', 'iyan'),
+          ('دار', 'dar'),
+          ('کار', 'kar'),
+          ('گی', 'gi'),
+          ('پن', 'pan'),
+        ];
+        for (final (sufUrdu, sufRom) in suffixes) {
+          if (core.length > sufUrdu.length + 1 && core.endsWith(sufUrdu)) {
+            final stem = core.substring(0, core.length - sufUrdu.length);
+            if (wordMap.containsKey(stem)) {
+              return '$prefix${wordMap[stem]}$sufRom$suffix';
             }
           }
-          final ch = core[i];
-          if (ch == 'و' && i == 0) {
-            buf.write('w');
-          } else {
-            buf.write(charMap[ch] ?? ch);
-          }
         }
-        return '$prefix$buf$suffix';
+
+        return '$prefix${phoneticTransliterate(core)}$suffix';
       }).join(' ');
     }).join('\n');
   }
