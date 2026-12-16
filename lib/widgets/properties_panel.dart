@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
 import '../services/ffmpeg_service.dart';
 import 'color_picker_dialog.dart';
@@ -49,6 +51,9 @@ class AdvancedEffectsData {
   double chromaBlend; // 0.00 to 0.40
   bool chromaDespill;
 
+  // Keyframe Easing Curve: 'linear', 'ease_in', 'ease_out', 'ease_in_out'
+  String easing;
+
   final List<KeyframePoint> keyframes;
 
   AdvancedEffectsData({
@@ -66,6 +71,7 @@ class AdvancedEffectsData {
     this.chromaSimilarity = 0.25,
     this.chromaBlend = 0.10,
     this.chromaDespill = true,
+    this.easing = 'ease_in_out',
     List<KeyframePoint>? keyframes,
   }) : keyframes = keyframes ?? [];
 
@@ -91,6 +97,7 @@ class AdvancedEffectsData {
     chromaSimilarity = 0.25;
     chromaBlend = 0.10;
     chromaDespill = true;
+    easing = 'ease_in_out';
     keyframes.clear();
   }
 }
@@ -130,6 +137,7 @@ class PropertiesPanel extends StatefulWidget {
   final void Function(String shapeType)? onAddShape;
   final void Function(double sec)? onSeek;
   final void Function(TimelineLayer layer)? onRemoveImageBackground;
+  final void Function(TimelineLayer layer)? onPickLayerCustomFont;
 
   const PropertiesPanel({
     super.key,
@@ -155,6 +163,7 @@ class PropertiesPanel extends StatefulWidget {
     this.onAddShape,
     this.onSeek,
     this.onRemoveImageBackground,
+    this.onPickLayerCustomFont,
   });
 
   @override
@@ -177,9 +186,11 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     'mask': true,
     'blend': false,
     'blur': false,
+    'text_typography': true,
+    'text_appearance': true,
     'layer_style': true,
     'layer_transform': true,
-    'layer_timing': true,
+    'layer_timing': false,
     'cap_block': true,
     'cap_style': true,
   };
@@ -219,7 +230,34 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
   }
 
   bool _hasKeyframeAtCurrent(AdvancedEffectsData fx) {
-    return fx.keyframes.any((k) => (k.timeSec - widget.currentSec).abs() < 0.06);
+    return fx.keyframes
+        .any((k) => (k.timeSec - widget.currentSec).abs() < 0.08);
+  }
+
+  /// Auto-updates existing keyframe at current playhead when user drags a slider (Premiere Pro behavior!)
+  void _syncKeyframeIfActive({
+    required AdvancedEffectsData fx,
+    required double scale,
+    required double rotation,
+    required double xPos,
+    required double yPos,
+    required double opacity,
+  }) {
+    final t = double.parse(widget.currentSec.toStringAsFixed(2));
+    final idx = fx.keyframes.indexWhere((k) => (k.timeSec - t).abs() < 0.08);
+    if (idx == -1) return;
+    fx.keyframes[idx] = KeyframePoint(
+      timeSec: fx.keyframes[idx].timeSec,
+      scale: scale,
+      rotation: rotation,
+      xPos: xPos,
+      yPos: yPos,
+      opacity: opacity,
+      blur: fx.blurStrength,
+      maskSize: fx.maskSize,
+      maskX: fx.maskX,
+      maskY: fx.maskY,
+    );
   }
 
   void _toggleOrAddKeyframe({
@@ -229,31 +267,19 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     required double xPos,
     required double yPos,
     required double opacity,
-    bool allowRemoveIfIdentical = true,
+    bool allowRemoveIfExists = true,
   }) {
     final t = double.parse(widget.currentSec.toStringAsFixed(2));
     final existingIdx =
-        fx.keyframes.indexWhere((k) => (k.timeSec - t).abs() < 0.06);
+        fx.keyframes.indexWhere((k) => (k.timeSec - t).abs() < 0.08);
 
-    if (existingIdx != -1 && allowRemoveIfIdentical) {
-      final k = fx.keyframes[existingIdx];
-      final same = (k.scale - scale).abs() < 0.005 &&
-          (k.rotation - rotation).abs() < 0.5 &&
-          (k.xPos - xPos).abs() < 0.005 &&
-          (k.yPos - yPos).abs() < 0.005 &&
-          (k.opacity - opacity).abs() < 0.005 &&
-          (k.blur - fx.blurStrength).abs() < 0.1 &&
-          (k.maskSize - fx.maskSize).abs() < 0.005 &&
-          (k.maskX - fx.maskX).abs() < 0.005 &&
-          (k.maskY - fx.maskY).abs() < 0.005;
-      if (same) {
-        fx.keyframes.removeAt(existingIdx);
-        widget.onChanged();
-        return;
-      }
+    if (existingIdx != -1 && allowRemoveIfExists) {
+      fx.keyframes.removeAt(existingIdx);
+      widget.onChanged();
+      return;
     }
 
-    fx.keyframes.removeWhere((k) => (k.timeSec - t).abs() < 0.06);
+    fx.keyframes.removeWhere((k) => (k.timeSec - t).abs() < 0.08);
     fx.keyframes.add(KeyframePoint(
       timeSec: t,
       scale: scale,
@@ -276,7 +302,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     required void Function(int) onSelect,
   }) {
     return Container(
-      margin: const EdgeInsets.only(bottom: 9),
+      margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
         color: const Color(0xFF090E1A),
@@ -292,7 +318,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                 borderRadius: BorderRadius.circular(6),
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 140),
-                  padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+                  padding: const EdgeInsets.symmetric(vertical: 5.5, horizontal: 4),
                   decoration: BoxDecoration(
                     gradient: currentIndex == t.index
                         ? const LinearGradient(
@@ -361,7 +387,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
   }) {
     final open = _isExpanded(cardKey, defaultOpen: defaultOpen);
     return Container(
-      margin: const EdgeInsets.only(bottom: 8),
+      margin: const EdgeInsets.only(bottom: 7),
       decoration: BoxDecoration(
         color: const Color(0xFF0F172A),
         borderRadius: BorderRadius.circular(9),
@@ -379,7 +405,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
               bottom: Radius.circular(open ? 0 : 9),
             ),
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7.5),
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
               decoration: BoxDecoration(
                 color: open
                     ? const Color(0xFF131D33)
@@ -476,13 +502,16 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     );
   }
 
-  /// Pro Slider Row with inline Value Badge + Per-Property Reset (↺) + Keyframe Diamond (◇ / ◆)
+  /// Pro Slider Row with Click-to-Type Exact Value Badge + Reset (↺) + Keyframe Diamond (◇ / ◆)
   Widget _sliderRow({
     required String label,
     required String valueText,
     required double value,
     required double min,
     required double max,
+    double? editMin,
+    double? editMax,
+    double? editScale,
     int? divisions,
     double? defaultValue,
     VoidCallback? onReset,
@@ -494,6 +523,8 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     final safeVal = value.clamp(min, max);
     final isModified = defaultValue != null &&
         (value - defaultValue).abs() > ((max - min) * 0.003).clamp(0.005, 0.5);
+    final resolvedScale =
+        editScale ?? (valueText.trim().endsWith('%') ? 100.0 : 1.0);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -508,26 +539,16 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                 style: const TextStyle(fontSize: 10.5, color: Colors.white70),
               ),
             ),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
-              decoration: BoxDecoration(
-                color: const Color(0xFF090E1A),
-                borderRadius: BorderRadius.circular(4),
-                border: Border.all(
-                  color: isModified
-                      ? activeColor.withAlpha(110)
-                      : Colors.white.withAlpha(16),
-                ),
-              ),
-              child: Text(
-                valueText,
-                style: TextStyle(
-                  fontSize: 10,
-                  fontFamily: 'Consolas',
-                  fontWeight: FontWeight.bold,
-                  color: activeColor,
-                ),
-              ),
+            _EditableValueBadge(
+              value: value,
+              valueText: valueText,
+              editMin: editMin ?? min,
+              editMax: editMax ?? max,
+              editScale: resolvedScale,
+              activeColor: activeColor,
+              isModified: isModified,
+              enabled: !widget.isProcessing,
+              onSubmitted: onChangedVal,
             ),
             if (onReset != null || defaultValue != null) ...[
               const SizedBox(width: 4),
@@ -559,7 +580,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
               const SizedBox(width: 2),
               Tooltip(
                 message: (keyframeActive ?? false)
-                    ? 'Update / Remove Keyframe at ${widget.currentSec.toStringAsFixed(1)}s'
+                    ? 'Remove Keyframe at ${widget.currentSec.toStringAsFixed(1)}s'
                     : 'Add Keyframe at ${widget.currentSec.toStringAsFixed(1)}s',
                 child: InkWell(
                   onTap: widget.isProcessing ? null : onKeyframeTap,
@@ -570,7 +591,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                       (keyframeActive ?? false)
                           ? Icons.diamond_rounded
                           : Icons.diamond_outlined,
-                      size: 13,
+                      size: 13.5,
                       color: (keyframeActive ?? false)
                           ? const Color(0xFFFACC15)
                           : Colors.white38,
@@ -598,6 +619,58 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
           ),
         ),
       ],
+    );
+  }
+
+  /// Premiere Pro-style Compact Toggle Icon/Text Button (Bold, Italic, All Caps, Align, etc.)
+  Widget _styleToggleBtn({
+    required String tooltip,
+    required bool active,
+    required VoidCallback? onTap,
+    Widget? child,
+    IconData? icon,
+    String? text,
+    TextStyle? textStyle,
+    Color activeColor = const Color(0xFF06B6D4),
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        onTap: widget.isProcessing ? null : onTap,
+        borderRadius: BorderRadius.circular(5),
+        child: Container(
+          height: 27,
+          constraints: const BoxConstraints(minWidth: 28),
+          padding: const EdgeInsets.symmetric(horizontal: 6),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: active ? activeColor.withAlpha(48) : const Color(0xFF151E32),
+            borderRadius: BorderRadius.circular(5),
+            border: Border.all(
+              color: active ? activeColor : Colors.white.withAlpha(22),
+              width: active ? 1.3 : 1.0,
+            ),
+          ),
+          child: child ??
+              (icon != null
+                  ? Icon(
+                      icon,
+                      size: 14,
+                      color: active ? Colors.white : Colors.white70,
+                    )
+                  : Text(
+                      text ?? '',
+                      style: (textStyle ??
+                              const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                              ))
+                          .copyWith(
+                        color: active ? Colors.white : Colors.white70,
+                      ),
+                    )),
+        ),
+      ),
     );
   }
 
@@ -649,6 +722,208 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     );
   }
 
+  /// Inline Keyframe Control Strip (Works directly inside Align & Transform AND Effects Tab)
+  Widget _buildKeyframeStrip({
+    required AdvancedEffectsData fx,
+    required bool hasKfNow,
+    required VoidCallback onAddOrUpdate,
+  }) {
+    return Container(
+      margin: const EdgeInsets.only(top: 4),
+      padding: const EdgeInsets.all(7),
+      decoration: BoxDecoration(
+        color: const Color(0xFF0A1020),
+        borderRadius: BorderRadius.circular(7),
+        border: Border.all(
+          color: fx.keyframes.isNotEmpty
+              ? const Color(0xFFFACC15).withAlpha(90)
+              : Colors.white.withAlpha(14),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.diamond_rounded,
+                  size: 12, color: Color(0xFFFACC15)),
+              const SizedBox(width: 4),
+              Expanded(
+                child: Text(
+                  fx.keyframes.isEmpty
+                      ? 'Keyframes (Off — Click ◇ to Animate)'
+                      : 'Keyframes (${fx.keyframes.length} active)',
+                  style: TextStyle(
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.bold,
+                    color: fx.keyframes.isNotEmpty
+                        ? const Color(0xFFFACC15)
+                        : Colors.white54,
+                  ),
+                ),
+              ),
+              InkWell(
+                onTap: widget.isProcessing ? null : onAddOrUpdate,
+                borderRadius: BorderRadius.circular(4),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFACC15).withAlpha(34),
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(
+                        color: const Color(0xFFFACC15).withAlpha(140)),
+                  ),
+                  child: Text(
+                    hasKfNow
+                        ? 'Update (${widget.currentSec.toStringAsFixed(1)}s)'
+                        : '+ Keyframe (${widget.currentSec.toStringAsFixed(1)}s)',
+                    style: const TextStyle(
+                      fontSize: 9,
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFFFACC15),
+                    ),
+                  ),
+                ),
+              ),
+              if (fx.keyframes.isNotEmpty) ...[
+                const SizedBox(width: 4),
+                Tooltip(
+                  message: 'Clear all keyframes',
+                  child: InkWell(
+                    onTap: widget.isProcessing
+                        ? null
+                        : () {
+                            fx.keyframes.clear();
+                            widget.onChanged();
+                          },
+                    child: const Icon(Icons.delete_sweep_rounded,
+                        size: 14, color: Colors.redAccent),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          // Smooth Animation Curve Selector: Linear | Ease In | Ease Out | Ease In-Out
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              const Text(
+                'Curve:',
+                style: TextStyle(fontSize: 9.5, color: Colors.white54),
+              ),
+              const SizedBox(width: 5),
+              Expanded(
+                child: Row(
+                  children: [
+                    for (final opt in const [
+                      (key: 'linear', label: 'Linear', tip: 'Constant steady speed'),
+                      (key: 'ease_in', label: 'Ease In', tip: 'Starts slow, speeds up smoothly'),
+                      (key: 'ease_out', label: 'Ease Out', tip: 'Starts fast, lands softly (Premiere/CapCut style)'),
+                      (key: 'ease_in_out', label: 'In-Out', tip: 'Smooth start & soft stop (S-Curve)'),
+                    ])
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 3),
+                          child: Tooltip(
+                            message: opt.tip,
+                            child: InkWell(
+                              onTap: widget.isProcessing
+                                  ? null
+                                  : () {
+                                      fx.easing = opt.key;
+                                      widget.onChanged();
+                                    },
+                              borderRadius: BorderRadius.circular(4),
+                              child: Container(
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 3.5),
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: fx.easing == opt.key
+                                      ? const Color(0xFF06B6D4).withAlpha(55)
+                                      : const Color(0xFF151E32),
+                                  borderRadius: BorderRadius.circular(4),
+                                  border: Border.all(
+                                    color: fx.easing == opt.key
+                                        ? const Color(0xFF06B6D4)
+                                        : Colors.white.withAlpha(20),
+                                    width: fx.easing == opt.key ? 1.2 : 0.8,
+                                  ),
+                                ),
+                                child: Text(
+                                  opt.label,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 8.5,
+                                    fontWeight: fx.easing == opt.key
+                                        ? FontWeight.bold
+                                        : FontWeight.w500,
+                                    color: fx.easing == opt.key
+                                        ? Colors.white
+                                        : Colors.white60,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (fx.keyframes.isEmpty)
+            const Padding(
+              padding: EdgeInsets.only(top: 5),
+              child: Text(
+                'Tip: Click any number badge to type exact values (e.g. -50 or 100), then add 2 keyframes & pick Ease Out / In-Out!',
+                style: TextStyle(fontSize: 9, color: Colors.white45),
+              ),
+            )
+          else ...[
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 4,
+              runSpacing: 4,
+              children: [
+                for (int i = 0; i < fx.keyframes.length; i++)
+                  InputChip(
+                    visualDensity: VisualDensity.compact,
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    avatar: const Icon(Icons.diamond_rounded,
+                        size: 11, color: Color(0xFFFACC15)),
+                    label: Text(
+                      '${fx.keyframes[i].timeSec.toStringAsFixed(1)}s',
+                      style: const TextStyle(
+                          fontSize: 9.5, fontFamily: 'Consolas'),
+                    ),
+                    backgroundColor:
+                        (fx.keyframes[i].timeSec - widget.currentSec).abs() <
+                                0.08
+                            ? const Color(0xFFFACC15).withAlpha(36)
+                            : const Color(0xFF151E32),
+                    onPressed: widget.onSeek != null
+                        ? () => widget.onSeek!(fx.keyframes[i].timeSec)
+                        : null,
+                    deleteIcon: const Icon(Icons.close_rounded, size: 11),
+                    onDeleted: widget.isProcessing
+                        ? null
+                        : () {
+                            fx.keyframes.removeAt(i);
+                            widget.onChanged();
+                          },
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   /// Reusable Effects Tab: Keyframes, Chroma Key, Mask & Mask Keyframes, Blending Mode & Blur
   Widget _buildEffectsTabContent({
     required String itemId,
@@ -662,6 +937,25 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     final hasKfNow = _hasKeyframeAtCurrent(fx);
 
     void kfAction() => _toggleOrAddKeyframe(
+          fx: fx,
+          scale: scale,
+          rotation: rotation,
+          xPos: xPos,
+          yPos: yPos,
+          opacity: opacity,
+        );
+
+    void kfForceAdd() => _toggleOrAddKeyframe(
+          fx: fx,
+          scale: scale,
+          rotation: rotation,
+          xPos: xPos,
+          yPos: yPos,
+          opacity: opacity,
+          allowRemoveIfExists: false,
+        );
+
+    void syncKf() => _syncKeyframeIfActive(
           fx: fx,
           scale: scale,
           rotation: rotation,
@@ -685,90 +979,10 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
             fx.keyframes.clear();
             widget.onChanged();
           },
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: ElevatedButton.icon(
-                      onPressed: widget.isProcessing
-                          ? null
-                          : () => _toggleOrAddKeyframe(
-                                fx: fx,
-                                scale: scale,
-                                rotation: rotation,
-                                xPos: xPos,
-                                yPos: yPos,
-                                opacity: opacity,
-                                allowRemoveIfIdentical: false,
-                              ),
-                      icon: const Icon(Icons.diamond_rounded, size: 13),
-                      label: Text(
-                        hasKfNow
-                            ? 'Update Keyframe (${widget.currentSec.toStringAsFixed(1)}s)'
-                            : '+ Add Keyframe (${widget.currentSec.toStringAsFixed(1)}s)',
-                        style: const TextStyle(fontSize: 10.5),
-                      ),
-                    ),
-                  ),
-                  if (fx.keyframes.isNotEmpty) ...[
-                    const SizedBox(width: 6),
-                    OutlinedButton(
-                      onPressed: widget.isProcessing
-                          ? null
-                          : () {
-                              fx.keyframes.clear();
-                              widget.onChanged();
-                            },
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: Colors.redAccent,
-                        side: BorderSide(color: Colors.redAccent.withAlpha(90)),
-                      ),
-                      child: const Text('Clear', style: TextStyle(fontSize: 10)),
-                    ),
-                  ],
-                ],
-              ),
-              if (fx.keyframes.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.only(top: 6),
-                  child: Text(
-                    'Tap the diamond (◇) on any slider or click "+ Add Keyframe" to animate Scale, Position, Rotation, Opacity, Blur & Mask (Size & Position).',
-                    style: TextStyle(fontSize: 10, color: Colors.white54),
-                  ),
-                )
-              else ...[
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 5,
-                  runSpacing: 5,
-                  children: [
-                    for (int i = 0; i < fx.keyframes.length; i++)
-                      InputChip(
-                        avatar: const Icon(Icons.diamond_rounded,
-                            size: 12, color: Color(0xFFFACC15)),
-                        label: Text(
-                          '${fx.keyframes[i].timeSec.toStringAsFixed(1)}s',
-                          style: const TextStyle(
-                              fontSize: 10, fontFamily: 'Consolas'),
-                        ),
-                        backgroundColor: const Color(0xFF151E32),
-                        onPressed: widget.onSeek != null
-                            ? () => widget.onSeek!(fx.keyframes[i].timeSec)
-                            : null,
-                        deleteIcon: const Icon(Icons.close_rounded, size: 12),
-                        onDeleted: widget.isProcessing
-                            ? null
-                            : () {
-                                fx.keyframes.removeAt(i);
-                                widget.onChanged();
-                              },
-                      ),
-                  ],
-                ),
-              ],
-            ],
+          child: _buildKeyframeStrip(
+            fx: fx,
+            hasKfNow: hasKfNow,
+            onAddOrUpdate: kfForceAdd,
           ),
         ),
 
@@ -953,6 +1167,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                   activeColor: const Color(0xFF06B6D4),
                   onChangedVal: (v) {
                     fx.maskSize = v;
+                    syncKf();
                     widget.onChanged();
                   },
                 ),
@@ -970,6 +1185,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                     activeColor: const Color(0xFFFACC15),
                     onChangedVal: (v) {
                       fx.maskX = v;
+                      syncKf();
                       widget.onChanged();
                     },
                   ),
@@ -986,6 +1202,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                     activeColor: const Color(0xFFFACC15),
                     onChangedVal: (v) {
                       fx.maskY = v;
+                      syncKf();
                       widget.onChanged();
                     },
                   ),
@@ -1020,17 +1237,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                 ),
                 const SizedBox(height: 4),
                 OutlinedButton.icon(
-                  onPressed: widget.isProcessing
-                      ? null
-                      : () => _toggleOrAddKeyframe(
-                            fx: fx,
-                            scale: scale,
-                            rotation: rotation,
-                            xPos: xPos,
-                            yPos: yPos,
-                            opacity: opacity,
-                            allowRemoveIfIdentical: false,
-                          ),
+                  onPressed: widget.isProcessing ? null : kfForceAdd,
                   style: OutlinedButton.styleFrom(
                     foregroundColor: const Color(0xFFFACC15),
                     side: BorderSide(
@@ -1100,6 +1307,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
           defaultOpen: false,
           onResetCard: () {
             fx.blurStrength = 0.0;
+            syncKf();
             widget.onChanged();
           },
           child: Column(
@@ -1139,6 +1347,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                 activeColor: Colors.lightBlueAccent,
                 onChangedVal: (v) {
                   fx.blurStrength = v;
+                  syncKf();
                   widget.onChanged();
                 },
               ),
@@ -1180,7 +1389,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               const Text(
-                'Click any Video (V1), Audio (A1), Caption (C1), Text, or Shape block on the timeline to inspect & edit its properties.',
+                'Click any Video (V1), Audio (A1), Caption (C1), Text, Image, or Shape block on the timeline to edit its properties & keyframes.',
                 style:
                     TextStyle(fontSize: 11.5, color: Colors.white60, height: 1.4),
               ),
@@ -1448,7 +1657,626 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     );
   }
 
-  /// Overlay Layer Inspector (Shape, Text, Image, Video V2+, Audio)
+  /// Premiere Pro Essential Graphics-Style Text Typography & Appearance Cards
+  Widget _buildPremiereTextCards(TimelineLayer layer, LayerStyle style) {
+    // Resolve dropdown value for Font Family
+    String currentFontKey = 'Arial';
+    bool isCustomTtf = true;
+    for (final entry in FFmpegService.windowsFonts.entries) {
+      if (entry.value.toLowerCase() == layer.fontPath.toLowerCase()) {
+        currentFontKey = entry.key;
+        isCustomTtf = false;
+        break;
+      }
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 1. PREMIERE PRO "TEXT" SECTION (Font, Weight, Style Toggles, Size, Alignment, RTL, Spacing)
+        _collapsibleCard(
+          cardKey: 'text_typography',
+          title: 'Text',
+          icon: Icons.text_fields_rounded,
+          accent: const Color(0xFF06B6D4),
+          isActive: true,
+          onResetCard: () {
+            layer.size = 48;
+            layer.align = 'center';
+            layer.textCase = 'normal';
+            layer.letterSpacing = 0.0;
+            layer.lineSpacing = 1.2;
+            layer.isBold = true;
+            style.isItalic = false;
+            style.isUnderline = false;
+            style.isRtl = false;
+            style.verticalAlign = 'middle';
+            widget.onChanged();
+          },
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Text Content Input
+              TextField(
+                controller: widget.textController,
+                maxLines: 2,
+                textDirection:
+                    style.isRtl ? TextDirection.rtl : TextDirection.ltr,
+                style: const TextStyle(fontSize: 12, color: Colors.white),
+                decoration: const InputDecoration(
+                  labelText: 'Text Content',
+                  isDense: true,
+                ),
+                onChanged: (v) {
+                  layer.content = v;
+                  layer.name = v.trim().isEmpty ? 'Text' : v.trim();
+                  widget.onChanged();
+                },
+              ),
+              const SizedBox(height: 8),
+
+              // Font Family Selector + Custom TTF Picker
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: currentFontKey,
+                      isDense: true,
+                      isExpanded: true,
+                      dropdownColor: const Color(0xFF0F172A),
+                      style: const TextStyle(fontSize: 11.5, color: Colors.white),
+                      decoration: const InputDecoration(labelText: 'Font Family'),
+                      items: FFmpegService.windowsFonts.keys
+                          .map((f) => DropdownMenuItem(
+                                value: f,
+                                child: Text(f, overflow: TextOverflow.ellipsis),
+                              ))
+                          .toList(),
+                      onChanged: widget.isProcessing
+                          ? null
+                          : (v) {
+                              if (v == null) return;
+                              final path = FFmpegService.windowsFonts[v];
+                              if (path != null) {
+                                layer.fontPath = path;
+                                widget.onChanged();
+                              }
+                            },
+                    ),
+                  ),
+                  if (widget.onPickLayerCustomFont != null) ...[
+                    const SizedBox(width: 6),
+                    Tooltip(
+                      message: isCustomTtf
+                          ? 'Custom Font: ${p.basename(layer.fontPath)}'
+                          : 'Load Custom .TTF / .OTF Font (e.g. Jameel Noori)',
+                      child: OutlinedButton.icon(
+                        onPressed: widget.isProcessing
+                            ? null
+                            : () => widget.onPickLayerCustomFont!(layer),
+                        icon: const Icon(Icons.font_download_rounded, size: 13),
+                        label: Text(
+                          isCustomTtf
+                              ? p.basenameWithoutExtension(layer.fontPath)
+                              : 'TTF',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 10),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 8),
+
+              // Style Toggle Strip: Bold (T) | Italic (I) | ALL CAPS (TT) | Title (Tt) | lower (tt) | Underline (U)
+              Wrap(
+                spacing: 4,
+                runSpacing: 4,
+                children: [
+                  _styleToggleBtn(
+                    tooltip: 'Faux Bold',
+                    active: layer.isBold,
+                    text: 'B',
+                    textStyle: const TextStyle(
+                        fontSize: 12, fontWeight: FontWeight.w900),
+                    onTap: () {
+                      layer.isBold = !layer.isBold;
+                      widget.onChanged();
+                    },
+                  ),
+                  _styleToggleBtn(
+                    tooltip: 'Faux Italic',
+                    active: style.isItalic,
+                    text: 'I',
+                    textStyle: const TextStyle(
+                      fontSize: 12,
+                      fontStyle: FontStyle.italic,
+                      fontWeight: FontWeight.w700,
+                    ),
+                    onTap: () {
+                      style.isItalic = !style.isItalic;
+                      widget.onChanged();
+                    },
+                  ),
+                  _styleToggleBtn(
+                    tooltip: 'All Caps (CAPS LOCK)',
+                    active: layer.textCase == 'upper',
+                    text: 'TT',
+                    textStyle: const TextStyle(
+                        fontSize: 11, fontWeight: FontWeight.bold),
+                    onTap: () {
+                      layer.textCase =
+                          layer.textCase == 'upper' ? 'normal' : 'upper';
+                      widget.onChanged();
+                    },
+                  ),
+                  _styleToggleBtn(
+                    tooltip: 'Title Case (Small Caps Style)',
+                    active: layer.textCase == 'title',
+                    text: 'Tt',
+                    textStyle: const TextStyle(
+                        fontSize: 11, fontWeight: FontWeight.w600),
+                    onTap: () {
+                      layer.textCase =
+                          layer.textCase == 'title' ? 'normal' : 'title';
+                      widget.onChanged();
+                    },
+                  ),
+                  _styleToggleBtn(
+                    tooltip: 'Lowercase',
+                    active: layer.textCase == 'lower',
+                    text: 'tt',
+                    textStyle: const TextStyle(fontSize: 11),
+                    onTap: () {
+                      layer.textCase =
+                          layer.textCase == 'lower' ? 'normal' : 'lower';
+                      widget.onChanged();
+                    },
+                  ),
+                  _styleToggleBtn(
+                    tooltip: 'Underline',
+                    active: style.isUnderline,
+                    text: 'U',
+                    textStyle: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.bold,
+                      decoration: TextDecoration.underline,
+                    ),
+                    onTap: () {
+                      style.isUnderline = !style.isUnderline;
+                      widget.onChanged();
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+
+              // Font Size Slider (type up to 500 px!)
+              _sliderRow(
+                label: 'Font Size',
+                valueText: '${layer.size} px',
+                value: layer.size.toDouble(),
+                defaultValue: 48.0,
+                min: 12,
+                max: 220,
+                editMin: 8,
+                editMax: 500,
+                onChangedVal: (v) {
+                  layer.size = v.round();
+                  widget.onChanged();
+                },
+              ),
+              const SizedBox(height: 4),
+
+              // Text Alignment (Left / Center / Right) + Vertical Align + RTL/LTR Paragraph Direction
+              Row(
+                children: [
+                  _styleToggleBtn(
+                    tooltip: 'Align Text Left',
+                    active: layer.align == 'left',
+                    icon: Icons.format_align_left_rounded,
+                    onTap: () {
+                      layer.align = 'left';
+                      widget.onChanged();
+                    },
+                  ),
+                  const SizedBox(width: 4),
+                  _styleToggleBtn(
+                    tooltip: 'Align Text Center',
+                    active: layer.align == 'center',
+                    icon: Icons.format_align_center_rounded,
+                    onTap: () {
+                      layer.align = 'center';
+                      widget.onChanged();
+                    },
+                  ),
+                  const SizedBox(width: 4),
+                  _styleToggleBtn(
+                    tooltip: 'Align Text Right',
+                    active: layer.align == 'right',
+                    icon: Icons.format_align_right_rounded,
+                    onTap: () {
+                      layer.align = 'right';
+                      widget.onChanged();
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                  _styleToggleBtn(
+                    tooltip: 'Left-to-Right (English)',
+                    active: !style.isRtl,
+                    text: 'LTR',
+                    textStyle: const TextStyle(
+                        fontSize: 9.5, fontWeight: FontWeight.bold),
+                    onTap: () {
+                      style.isRtl = false;
+                      widget.onChanged();
+                    },
+                  ),
+                  const SizedBox(width: 4),
+                  _styleToggleBtn(
+                    tooltip: 'Right-to-Left (Urdu / Arabic)',
+                    active: style.isRtl,
+                    activeColor: const Color(0xFFFACC15),
+                    text: 'RTL',
+                    textStyle: const TextStyle(
+                        fontSize: 9.5, fontWeight: FontWeight.bold),
+                    onTap: () {
+                      style.isRtl = true;
+                      widget.onChanged();
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+
+              // Tracking (Letter Spacing) & Leading (Line Spacing)
+              _sliderRow(
+                label: 'Letter Spacing (Tracking)',
+                valueText: layer.letterSpacing.toStringAsFixed(1),
+                value: layer.letterSpacing,
+                defaultValue: 0.0,
+                min: -2.0,
+                max: 20.0,
+                divisions: 44,
+                activeColor: const Color(0xFF06B6D4),
+                onChangedVal: (v) {
+                  layer.letterSpacing = v;
+                  widget.onChanged();
+                },
+              ),
+              _sliderRow(
+                label: 'Line Spacing (Leading)',
+                valueText: '${layer.lineSpacing.toStringAsFixed(2)}x',
+                value: layer.lineSpacing,
+                defaultValue: 1.2,
+                min: 0.8,
+                max: 2.5,
+                divisions: 34,
+                activeColor: const Color(0xFFA855F7),
+                onChangedVal: (v) {
+                  layer.lineSpacing = v;
+                  widget.onChanged();
+                },
+              ),
+            ],
+          ),
+        ),
+
+        // 2. PREMIERE PRO "APPEARANCE" SECTION (Fill, Stroke, Background + Padding, Drop Shadow)
+        _collapsibleCard(
+          cardKey: 'text_appearance',
+          title: 'Appearance',
+          icon: Icons.palette_rounded,
+          accent: const Color(0xFFA855F7),
+          isActive: style.hasStroke ||
+              (style.hasBackground && layer.bgOpacity > 0.02) ||
+              style.hasShadow,
+          onResetCard: () {
+            style.hasFill = true;
+            layer.color = '#FFFFFF';
+            style.hasStroke = false;
+            style.strokeColor = '#000000';
+            style.strokeWidth = 3.0;
+            style.hasBackground = true;
+            style.bgColor = '#000000';
+            layer.bgOpacity = 0.55;
+            style.bgPaddingH = 12.0;
+            style.bgPaddingV = 6.0;
+            style.bgCornerRadius = 6.0;
+            style.hasShadow = false;
+            style.shadowColor = '#000000';
+            style.shadowBlur = 6.0;
+            style.shadowOffsetX = 3.0;
+            style.shadowOffsetY = 3.0;
+            style.shadowOpacity = 0.75;
+            widget.onChanged();
+          },
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // FILL
+              Row(
+                children: [
+                  SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: Checkbox(
+                      value: style.hasFill,
+                      activeColor: const Color(0xFF06B6D4),
+                      onChanged: widget.isProcessing
+                          ? null
+                          : (v) {
+                              style.hasFill = v ?? true;
+                              widget.onChanged();
+                            },
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: StudioColorSwatchButton(
+                      label: 'Fill Color',
+                      color: ColorUtils.parseColor(layer.color),
+                      enabled: !widget.isProcessing && style.hasFill,
+                      onColorPicked: (c) {
+                        layer.color = ColorUtils.toHex(c);
+                        widget.onChanged();
+                      },
+                    ),
+                  ),
+                ],
+              ),
+              const Divider(height: 14, color: Colors.white12),
+
+              // STROKE
+              Row(
+                children: [
+                  SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: Checkbox(
+                      value: style.hasStroke,
+                      activeColor: const Color(0xFF06B6D4),
+                      onChanged: widget.isProcessing
+                          ? null
+                          : (v) {
+                              style.hasStroke = v ?? false;
+                              widget.onChanged();
+                            },
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: StudioColorSwatchButton(
+                      label: 'Stroke Color',
+                      color: ColorUtils.parseColor(style.strokeColor,
+                          fallback: Colors.black),
+                      enabled: !widget.isProcessing && style.hasStroke,
+                      onColorPicked: (c) {
+                        style.strokeColor = ColorUtils.toHex(c);
+                        widget.onChanged();
+                      },
+                    ),
+                  ),
+                ],
+              ),
+              if (style.hasStroke) ...[
+                const SizedBox(height: 6),
+                _sliderRow(
+                  label: 'Stroke Width',
+                  valueText: '${style.strokeWidth.toStringAsFixed(1)} px',
+                  value: style.strokeWidth,
+                  defaultValue: 3.0,
+                  min: 0.5,
+                  max: 20.0,
+                  divisions: 39,
+                  activeColor: const Color(0xFFA855F7),
+                  onChangedVal: (v) {
+                    style.strokeWidth = v;
+                    widget.onChanged();
+                  },
+                ),
+              ],
+              const Divider(height: 14, color: Colors.white12),
+
+              // BACKGROUND BOX + PADDING + CORNER RADIUS
+              Row(
+                children: [
+                  SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: Checkbox(
+                      value: style.hasBackground && layer.bgOpacity > 0.01,
+                      activeColor: const Color(0xFF06B6D4),
+                      onChanged: widget.isProcessing
+                          ? null
+                          : (v) {
+                              final enable = v ?? false;
+                              style.hasBackground = enable;
+                              if (enable && layer.bgOpacity <= 0.02) {
+                                layer.bgOpacity = 0.65;
+                              } else if (!enable) {
+                                layer.bgOpacity = 0.0;
+                              }
+                              widget.onChanged();
+                            },
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: StudioColorSwatchButton(
+                      label: 'Background Box',
+                      color: ColorUtils.parseColor(style.bgColor,
+                          fallback: Colors.black),
+                      enabled: !widget.isProcessing &&
+                          style.hasBackground &&
+                          layer.bgOpacity > 0.01,
+                      onColorPicked: (c) {
+                        style.bgColor = ColorUtils.toHex(c);
+                        widget.onChanged();
+                      },
+                    ),
+                  ),
+                ],
+              ),
+              if (style.hasBackground && layer.bgOpacity > 0.01) ...[
+                const SizedBox(height: 6),
+                _sliderRow(
+                  label: 'Background Opacity',
+                  valueText: '${(layer.bgOpacity * 100).round()}%',
+                  value: layer.bgOpacity,
+                  defaultValue: 0.55,
+                  min: 0.05,
+                  max: 1.0,
+                  divisions: 19,
+                  activeColor: const Color(0xFF06B6D4),
+                  onChangedVal: (v) {
+                    layer.bgOpacity = v;
+                    widget.onChanged();
+                  },
+                ),
+                _sliderRow(
+                  label: 'Padding Left / Right',
+                  valueText: '${style.bgPaddingH.round()} px',
+                  value: style.bgPaddingH,
+                  defaultValue: 12.0,
+                  min: 0.0,
+                  max: 60.0,
+                  divisions: 60,
+                  activeColor: const Color(0xFF06B6D4),
+                  onChangedVal: (v) {
+                    style.bgPaddingH = v;
+                    widget.onChanged();
+                  },
+                ),
+                _sliderRow(
+                  label: 'Padding Top / Bottom',
+                  valueText: '${style.bgPaddingV.round()} px',
+                  value: style.bgPaddingV,
+                  defaultValue: 6.0,
+                  min: 0.0,
+                  max: 40.0,
+                  divisions: 40,
+                  activeColor: const Color(0xFF06B6D4),
+                  onChangedVal: (v) {
+                    style.bgPaddingV = v;
+                    widget.onChanged();
+                  },
+                ),
+                _sliderRow(
+                  label: 'Corner Radius',
+                  valueText: '${style.bgCornerRadius.round()} px',
+                  value: style.bgCornerRadius,
+                  defaultValue: 6.0,
+                  min: 0.0,
+                  max: 36.0,
+                  divisions: 36,
+                  activeColor: const Color(0xFFA855F7),
+                  onChangedVal: (v) {
+                    style.bgCornerRadius = v;
+                    widget.onChanged();
+                  },
+                ),
+              ],
+              const Divider(height: 14, color: Colors.white12),
+
+              // DROP SHADOW
+              Row(
+                children: [
+                  SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: Checkbox(
+                      value: style.hasShadow,
+                      activeColor: const Color(0xFF06B6D4),
+                      onChanged: widget.isProcessing
+                          ? null
+                          : (v) {
+                              style.hasShadow = v ?? false;
+                              widget.onChanged();
+                            },
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: StudioColorSwatchButton(
+                      label: 'Drop Shadow',
+                      color: ColorUtils.parseColor(style.shadowColor,
+                          fallback: Colors.black),
+                      enabled: !widget.isProcessing && style.hasShadow,
+                      onColorPicked: (c) {
+                        style.shadowColor = ColorUtils.toHex(c);
+                        widget.onChanged();
+                      },
+                    ),
+                  ),
+                ],
+              ),
+              if (style.hasShadow) ...[
+                const SizedBox(height: 6),
+                _sliderRow(
+                  label: 'Shadow Opacity',
+                  valueText: '${(style.shadowOpacity * 100).round()}%',
+                  value: style.shadowOpacity,
+                  defaultValue: 0.75,
+                  min: 0.1,
+                  max: 1.0,
+                  divisions: 18,
+                  onChangedVal: (v) {
+                    style.shadowOpacity = v;
+                    widget.onChanged();
+                  },
+                ),
+                _sliderRow(
+                  label: 'Shadow Blur',
+                  valueText: '${style.shadowBlur.toStringAsFixed(1)} px',
+                  value: style.shadowBlur,
+                  defaultValue: 6.0,
+                  min: 0.0,
+                  max: 30.0,
+                  divisions: 30,
+                  activeColor: const Color(0xFFA855F7),
+                  onChangedVal: (v) {
+                    style.shadowBlur = v;
+                    widget.onChanged();
+                  },
+                ),
+                _sliderRow(
+                  label: 'Shadow Distance X',
+                  valueText: '${style.shadowOffsetX.round()} px',
+                  value: style.shadowOffsetX,
+                  defaultValue: 3.0,
+                  min: -30.0,
+                  max: 30.0,
+                  divisions: 60,
+                  onChangedVal: (v) {
+                    style.shadowOffsetX = v;
+                    widget.onChanged();
+                  },
+                ),
+                _sliderRow(
+                  label: 'Shadow Distance Y',
+                  valueText: '${style.shadowOffsetY.round()} px',
+                  value: style.shadowOffsetY,
+                  defaultValue: 3.0,
+                  min: -30.0,
+                  max: 30.0,
+                  divisions: 60,
+                  onChangedVal: (v) {
+                    style.shadowOffsetY = v;
+                    widget.onChanged();
+                  },
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Overlay Layer Inspector (Text, Shape, Image, Video V2+, Audio)
   Widget _buildLayerInspector(
     BuildContext context,
     TimelineLayer layer,
@@ -1461,9 +2289,28 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     final fx = EffectsStore.of(layer.id);
     final hasKfNow = _hasKeyframeAtCurrent(fx);
 
-    void layerKfAction() => _toggleOrAddKeyframe(
+    void layerKfToggle() => _toggleOrAddKeyframe(
           fx: fx,
-          scale: 1.0,
+          scale: style.scale,
+          rotation: style.rotation,
+          xPos: layer.xPos,
+          yPos: layer.yPos,
+          opacity: style.opacity,
+        );
+
+    void layerKfForceAdd() => _toggleOrAddKeyframe(
+          fx: fx,
+          scale: style.scale,
+          rotation: style.rotation,
+          xPos: layer.xPos,
+          yPos: layer.yPos,
+          opacity: style.opacity,
+          allowRemoveIfExists: false,
+        );
+
+    void layerSyncKf() => _syncKeyframeIfActive(
+          fx: fx,
+          scale: style.scale,
           rotation: style.rotation,
           xPos: layer.xPos,
           yPos: layer.yPos,
@@ -1473,6 +2320,80 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        // PREMIERE-STYLE LAYER HEADER STRIP (Visibility Eye + Type Icon + Layer Name)
+        Container(
+          margin: const EdgeInsets.only(bottom: 7),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+          decoration: BoxDecoration(
+            color: const Color(0xFF0F172A),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: Colors.white.withAlpha(18)),
+          ),
+          child: Row(
+            children: [
+              Tooltip(
+                message: layer.isVisible ? 'Hide Layer' : 'Show Layer',
+                child: InkWell(
+                  onTap: widget.isProcessing
+                      ? null
+                      : () {
+                          layer.isVisible = !layer.isVisible;
+                          widget.onChanged();
+                        },
+                  child: Icon(
+                    layer.isVisible
+                        ? Icons.visibility_rounded
+                        : Icons.visibility_off_rounded,
+                    size: 15,
+                    color: layer.isVisible
+                        ? const Color(0xFF06B6D4)
+                        : Colors.white30,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Icon(
+                isText
+                    ? Icons.title_rounded
+                    : isShape
+                        ? Icons.category_rounded
+                        : isAudio
+                            ? Icons.audiotrack_rounded
+                            : Icons.image_rounded,
+                size: 14,
+                color: isText
+                    ? const Color(0xFFA855F7)
+                    : isShape
+                        ? Colors.amberAccent
+                        : isAudio
+                            ? Colors.greenAccent
+                            : const Color(0xFF06B6D4),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  layer.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+              Tooltip(
+                message: 'Delete Layer (Backspace)',
+                child: InkWell(
+                  onTap: widget.isProcessing ? null : widget.onDeleteLayer,
+                  child: const Icon(Icons.delete_outline_rounded,
+                      size: 15, color: Colors.redAccent),
+                ),
+              ),
+            ],
+          ),
+        ),
+
         if (!isAudio)
           _subTabBar(
             currentIndex: _layerSubTab,
@@ -1496,13 +2417,15 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
         if (!isAudio && _layerSubTab == 1)
           _buildEffectsTabContent(
             itemId: layer.id,
-            scale: 1.0,
+            scale: style.scale,
             rotation: style.rotation,
             xPos: layer.xPos,
             yPos: layer.yPos,
             opacity: style.opacity,
           )
         else ...[
+          if (isText) _buildPremiereTextCards(layer, style),
+
           if (isShape)
             _collapsibleCard(
               cardKey: 'layer_style',
@@ -1633,108 +2556,6 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
               ),
             ),
 
-          if (isText)
-            _collapsibleCard(
-              cardKey: 'layer_style',
-              title: 'Text Layer Style & Stroke',
-              icon: Icons.title_rounded,
-              accent: const Color(0xFFA855F7),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  TextField(
-                    controller: widget.textController,
-                    maxLines: 2,
-                    decoration:
-                        const InputDecoration(labelText: 'Text Content'),
-                    onChanged: (v) {
-                      layer.content = v;
-                      layer.name = v.isEmpty ? 'Text' : v;
-                      widget.onChanged();
-                    },
-                  ),
-                  const SizedBox(height: 8),
-                  StudioColorSwatchButton(
-                    label: 'Text Color',
-                    color: ColorUtils.parseColor(layer.color),
-                    enabled: !widget.isProcessing,
-                    onColorPicked: (c) {
-                      layer.color = ColorUtils.toHex(c);
-                      widget.onChanged();
-                    },
-                  ),
-                  const SizedBox(height: 8),
-                  _sliderRow(
-                    label: 'Font Size',
-                    valueText: '${layer.size} px',
-                    value: layer.size.toDouble(),
-                    defaultValue: 48.0,
-                    min: 16,
-                    max: 140,
-                    onChangedVal: (v) {
-                      layer.size = v.round();
-                      widget.onChanged();
-                    },
-                  ),
-                  _sliderRow(
-                    label: 'Background Box Opacity',
-                    valueText: '${(layer.bgOpacity * 100).round()}%',
-                    value: layer.bgOpacity,
-                    defaultValue: 0.55,
-                    min: 0.0,
-                    max: 1.0,
-                    divisions: 20,
-                    activeColor: const Color(0xFFA855F7),
-                    onChangedVal: (v) {
-                      layer.bgOpacity = v;
-                      widget.onChanged();
-                    },
-                  ),
-                  SwitchListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('Text Stroke / Outline',
-                        style: TextStyle(fontSize: 11.5)),
-                    value: style.hasStroke,
-                    activeColor: const Color(0xFF06B6D4),
-                    onChanged: widget.isProcessing
-                        ? null
-                        : (v) {
-                            style.hasStroke = v;
-                            widget.onChanged();
-                          },
-                  ),
-                  if (style.hasStroke) ...[
-                    StudioColorSwatchButton(
-                      label: 'Stroke Color',
-                      color: ColorUtils.parseColor(style.strokeColor,
-                          fallback: Colors.black),
-                      enabled: !widget.isProcessing,
-                      onColorPicked: (c) {
-                        style.strokeColor = ColorUtils.toHex(c);
-                        widget.onChanged();
-                      },
-                    ),
-                    const SizedBox(height: 6),
-                    _sliderRow(
-                      label: 'Stroke Width',
-                      valueText: '${style.strokeWidth.toStringAsFixed(1)} px',
-                      value: style.strokeWidth,
-                      defaultValue: 2.0,
-                      min: 1.0,
-                      max: 12.0,
-                      divisions: 22,
-                      activeColor: const Color(0xFFA855F7),
-                      onChangedVal: (v) {
-                        style.strokeWidth = v;
-                        widget.onChanged();
-                      },
-                    ),
-                  ],
-                ],
-              ),
-            ),
-
           if (layer.type == 'image')
             _collapsibleCard(
               cardKey: 'layer_style',
@@ -1776,73 +2597,265 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
               ),
             ),
 
+          // 3. PREMIERE PRO "ALIGN AND TRANSFORM" CARD (Quick Align + Off-Screen X/Y + Scale + Rotation + Opacity + Keyframes)
           if (!isAudio)
             _collapsibleCard(
               cardKey: 'layer_transform',
-              title: 'Transform & Position',
+              title: 'Align and Transform',
               icon: Icons.open_with_rounded,
+              accent: const Color(0xFF06B6D4),
               isActive: (layer.xPos - 0.5).abs() > 0.01 ||
                   (layer.yPos - 0.5).abs() > 0.01 ||
+                  (style.scale - 1.0).abs() > 0.01 ||
                   style.rotation.abs() > 0.5 ||
-                  style.opacity < 0.99,
+                  style.opacity < 0.99 ||
+                  fx.keyframes.isNotEmpty,
+              badgeText:
+                  fx.keyframes.isNotEmpty ? '◆ ${fx.keyframes.length}' : null,
               onResetCard: () {
                 layer.xPos = 0.5;
                 layer.yPos = 0.5;
                 layer.position = 'center';
+                style.scale = 1.0;
                 style.rotation = 0.0;
                 style.opacity = 1.0;
+                style.anchorX = 0.0;
+                style.anchorY = 0.0;
+                layerSyncKf();
                 widget.onChanged();
               },
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  // 6 Premiere-style Quick Frame Alignment Buttons
+                  Row(
+                    children: [
+                      const Text('Align',
+                          style:
+                              TextStyle(fontSize: 10, color: Colors.white60)),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Wrap(
+                          spacing: 4,
+                          runSpacing: 4,
+                          children: [
+                            _styleToggleBtn(
+                              tooltip: 'Align Left Edge',
+                              active: (layer.xPos - 0.12).abs() < 0.02,
+                              icon: Icons.align_horizontal_left_rounded,
+                              onTap: () {
+                                layer.xPos = 0.12;
+                                layer.position = 'custom';
+                                layerSyncKf();
+                                widget.onChanged();
+                              },
+                            ),
+                            _styleToggleBtn(
+                              tooltip: 'Center Horizontally (X = 50%)',
+                              active: (layer.xPos - 0.5).abs() < 0.02,
+                              icon: Icons.align_horizontal_center_rounded,
+                              onTap: () {
+                                layer.xPos = 0.5;
+                                layer.position = 'custom';
+                                layerSyncKf();
+                                widget.onChanged();
+                              },
+                            ),
+                            _styleToggleBtn(
+                              tooltip: 'Align Right Edge',
+                              active: (layer.xPos - 0.88).abs() < 0.02,
+                              icon: Icons.align_horizontal_right_rounded,
+                              onTap: () {
+                                layer.xPos = 0.88;
+                                layer.position = 'custom';
+                                layerSyncKf();
+                                widget.onChanged();
+                              },
+                            ),
+                            _styleToggleBtn(
+                              tooltip: 'Align Top Edge',
+                              active: (layer.yPos - 0.14).abs() < 0.02,
+                              icon: Icons.align_vertical_top_rounded,
+                              onTap: () {
+                                layer.yPos = 0.14;
+                                layer.position = 'custom';
+                                layerSyncKf();
+                                widget.onChanged();
+                              },
+                            ),
+                            _styleToggleBtn(
+                              tooltip: 'Center Vertically (Y = 50%)',
+                              active: (layer.yPos - 0.5).abs() < 0.02,
+                              icon: Icons.align_vertical_center_rounded,
+                              onTap: () {
+                                layer.yPos = 0.5;
+                                layer.position = 'custom';
+                                layerSyncKf();
+                                widget.onChanged();
+                              },
+                            ),
+                            _styleToggleBtn(
+                              tooltip: 'Align Bottom Edge',
+                              active: (layer.yPos - 0.86).abs() < 0.02,
+                              icon: Icons.align_vertical_bottom_rounded,
+                              onTap: () {
+                                layer.yPos = 0.86;
+                                layer.position = 'custom';
+                                layerSyncKf();
+                                widget.onChanged();
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+
+                  // Quick Off-Screen Positioning Pills (for Slide-In / Slide-Out Keyframe Animations!)
+                  Row(
+                    children: [
+                      const Text('Off-Screen',
+                          style:
+                              TextStyle(fontSize: 9.5, color: Colors.white54)),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Wrap(
+                          spacing: 4,
+                          runSpacing: 4,
+                          children: [
+                            _styleToggleBtn(
+                              tooltip: 'Move Outside Left (-35%)',
+                              active: layer.xPos < 0.0,
+                              text: '← Left',
+                              textStyle: const TextStyle(fontSize: 9),
+                              onTap: () {
+                                layer.xPos = -0.35;
+                                layer.position = 'custom';
+                                layerSyncKf();
+                                widget.onChanged();
+                              },
+                            ),
+                            _styleToggleBtn(
+                              tooltip: 'Move Outside Right (135%)',
+                              active: layer.xPos > 1.0,
+                              text: 'Right →',
+                              textStyle: const TextStyle(fontSize: 9),
+                              onTap: () {
+                                layer.xPos = 1.35;
+                                layer.position = 'custom';
+                                layerSyncKf();
+                                widget.onChanged();
+                              },
+                            ),
+                            _styleToggleBtn(
+                              tooltip: 'Move Outside Top (-35%)',
+                              active: layer.yPos < 0.0,
+                              text: '↑ Top',
+                              textStyle: const TextStyle(fontSize: 9),
+                              onTap: () {
+                                layer.yPos = -0.35;
+                                layer.position = 'custom';
+                                layerSyncKf();
+                                widget.onChanged();
+                              },
+                            ),
+                            _styleToggleBtn(
+                              tooltip: 'Move Outside Bottom (135%)',
+                              active: layer.yPos > 1.0,
+                              text: '↓ Bottom',
+                              textStyle: const TextStyle(fontSize: 9),
+                              onTap: () {
+                                layer.yPos = 1.35;
+                                layer.position = 'custom';
+                                layerSyncKf();
+                                widget.onChanged();
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+
+                  // Position X (-50% to +150% slider, type up to -200%..300%!)
                   _sliderRow(
-                    label: 'Position X',
+                    label: 'Position X (Off-Screen OK)',
                     valueText: '${(layer.xPos * 100).round()}%',
                     value: layer.xPos,
                     defaultValue: 0.5,
-                    min: 0.0,
-                    max: 1.0,
+                    min: -0.5,
+                    max: 1.5,
+                    editMin: -2.0,
+                    editMax: 3.0,
                     keyframeActive: hasKfNow,
-                    onKeyframeTap: layerKfAction,
+                    onKeyframeTap: layerKfToggle,
                     onChangedVal: (v) {
                       layer.xPos = v;
                       layer.position = 'custom';
+                      layerSyncKf();
                       widget.onChanged();
                     },
                   ),
+                  // Position Y (-50% to +150% slider, type up to -200%..300%!)
                   _sliderRow(
-                    label: 'Position Y',
+                    label: 'Position Y (Off-Screen OK)',
                     valueText: '${(layer.yPos * 100).round()}%',
                     value: layer.yPos,
                     defaultValue: 0.5,
-                    min: 0.0,
-                    max: 1.0,
+                    min: -0.5,
+                    max: 1.5,
+                    editMin: -2.0,
+                    editMax: 3.0,
                     keyframeActive: hasKfNow,
-                    onKeyframeTap: layerKfAction,
+                    onKeyframeTap: layerKfToggle,
                     onChangedVal: (v) {
                       layer.yPos = v;
                       layer.position = 'custom';
+                      layerSyncKf();
                       widget.onChanged();
                     },
                   ),
+                  // Scale (10% to 400% slider, type up to 5%..1000%)
+                  _sliderRow(
+                    label: 'Scale',
+                    valueText: '${(style.scale * 100).round()}%',
+                    value: style.scale,
+                    defaultValue: 1.0,
+                    min: 0.1,
+                    max: 4.0,
+                    editMin: 0.05,
+                    editMax: 10.0,
+                    keyframeActive: hasKfNow,
+                    onKeyframeTap: layerKfToggle,
+                    activeColor: const Color(0xFF22C55E),
+                    onChangedVal: (v) {
+                      style.scale = v;
+                      layerSyncKf();
+                      widget.onChanged();
+                    },
+                  ),
+                  // Rotation (-360° to +360°)
                   _sliderRow(
                     label: 'Rotation',
                     valueText: '${style.rotation.round()}°',
                     value: style.rotation,
                     defaultValue: 0.0,
-                    min: -180.0,
-                    max: 180.0,
+                    min: -360.0,
+                    max: 360.0,
                     keyframeActive: hasKfNow,
-                    onKeyframeTap: layerKfAction,
+                    onKeyframeTap: layerKfToggle,
                     activeColor: const Color(0xFFA855F7),
                     onChangedVal: (v) {
                       style.rotation = v;
+                      layerSyncKf();
                       widget.onChanged();
                     },
                   ),
+                  // Opacity (0% to 100%)
                   _sliderRow(
-                    label: 'Overall Opacity',
+                    label: 'Opacity',
                     valueText: '${(style.opacity * 100).round()}%',
                     value: style.opacity,
                     defaultValue: 1.0,
@@ -1850,11 +2863,19 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                     max: 1.0,
                     divisions: 20,
                     keyframeActive: hasKfNow,
-                    onKeyframeTap: layerKfAction,
+                    onKeyframeTap: layerKfToggle,
                     onChangedVal: (v) {
                       style.opacity = v;
+                      layerSyncKf();
                       widget.onChanged();
                     },
+                  ),
+
+                  // Inline Keyframes Quick Bar right inside Align & Transform!
+                  _buildKeyframeStrip(
+                    fx: fx,
+                    hasKfNow: hasKfNow,
+                    onAddOrUpdate: layerKfForceAdd,
                   ),
                 ],
               ),
@@ -1867,6 +2888,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                 ? Icons.audiotrack_rounded
                 : Icons.schedule_rounded,
             accent: isAudio ? Colors.greenAccent : const Color(0xFF22D3EE),
+            defaultOpen: isAudio,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -1945,7 +2967,26 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     final fx = EffectsStore.of(clip.id);
     final hasKfNow = _hasKeyframeAtCurrent(fx);
 
-    void clipKfAction() => _toggleOrAddKeyframe(
+    void clipKfToggle() => _toggleOrAddKeyframe(
+          fx: fx,
+          scale: clip.scale,
+          rotation: clip.rotation,
+          xPos: clip.xPos,
+          yPos: clip.yPos,
+          opacity: clip.opacity,
+        );
+
+    void clipKfForceAdd() => _toggleOrAddKeyframe(
+          fx: fx,
+          scale: clip.scale,
+          rotation: clip.rotation,
+          xPos: clip.xPos,
+          yPos: clip.yPos,
+          opacity: clip.opacity,
+          allowRemoveIfExists: false,
+        );
+
+    void clipSyncKf() => _syncKeyframeIfActive(
           fx: fx,
           scale: clip.scale,
           rotation: clip.rotation,
@@ -2074,13 +3115,16 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
             title: 'Transform & Opacity',
             icon: Icons.transform_rounded,
             accent: const Color(0xFF06B6D4),
-            isActive: hasTransformChanges,
+            isActive: hasTransformChanges || fx.keyframes.isNotEmpty,
+            badgeText:
+                fx.keyframes.isNotEmpty ? '◆ ${fx.keyframes.length}' : null,
             onResetCard: () {
               clip.scale = 1.0;
               clip.rotation = 0.0;
               clip.xPos = 0.5;
               clip.yPos = 0.5;
               clip.opacity = 1.0;
+              clipSyncKf();
               widget.onChanged();
             },
             child: Column(
@@ -2094,9 +3138,10 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                   min: 0.25,
                   max: 3.0,
                   keyframeActive: hasKfNow,
-                  onKeyframeTap: clipKfAction,
+                  onKeyframeTap: clipKfToggle,
                   onChangedVal: (v) {
                     clip.scale = v;
+                    clipSyncKf();
                     widget.onChanged();
                   },
                 ),
@@ -2108,38 +3153,45 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                   min: -180.0,
                   max: 180.0,
                   keyframeActive: hasKfNow,
-                  onKeyframeTap: clipKfAction,
+                  onKeyframeTap: clipKfToggle,
                   activeColor: const Color(0xFFA855F7),
                   onChangedVal: (v) {
                     clip.rotation = v;
+                    clipSyncKf();
                     widget.onChanged();
                   },
                 ),
                 _sliderRow(
-                  label: 'Position X',
+                  label: 'Position X (Off-Screen OK)',
                   valueText: '${(clip.xPos * 100).round()}%',
                   value: clip.xPos,
                   defaultValue: 0.5,
-                  min: 0.0,
-                  max: 1.0,
+                  min: -0.5,
+                  max: 1.5,
+                  editMin: -2.0,
+                  editMax: 3.0,
                   keyframeActive: hasKfNow,
-                  onKeyframeTap: clipKfAction,
+                  onKeyframeTap: clipKfToggle,
                   onChangedVal: (v) {
                     clip.xPos = v;
+                    clipSyncKf();
                     widget.onChanged();
                   },
                 ),
                 _sliderRow(
-                  label: 'Position Y',
+                  label: 'Position Y (Off-Screen OK)',
                   valueText: '${(clip.yPos * 100).round()}%',
                   value: clip.yPos,
                   defaultValue: 0.5,
-                  min: 0.0,
-                  max: 1.0,
+                  min: -0.5,
+                  max: 1.5,
+                  editMin: -2.0,
+                  editMax: 3.0,
                   keyframeActive: hasKfNow,
-                  onKeyframeTap: clipKfAction,
+                  onKeyframeTap: clipKfToggle,
                   onChangedVal: (v) {
                     clip.yPos = v;
+                    clipSyncKf();
                     widget.onChanged();
                   },
                 ),
@@ -2152,11 +3204,17 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                   max: 1.0,
                   divisions: 20,
                   keyframeActive: hasKfNow,
-                  onKeyframeTap: clipKfAction,
+                  onKeyframeTap: clipKfToggle,
                   onChangedVal: (v) {
                     clip.opacity = v;
+                    clipSyncKf();
                     widget.onChanged();
                   },
+                ),
+                _buildKeyframeStrip(
+                  fx: fx,
+                  hasKfNow: hasKfNow,
+                  onAddOrUpdate: clipKfForceAdd,
                 ),
               ],
             ),
@@ -2347,6 +3405,209 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                   ),
           ),
       ],
+    );
+  }
+}
+
+
+/// Click-to-Type Inline Numeric Value Badge for Precision Property Entry (Premiere Pro style)
+class _EditableValueBadge extends StatefulWidget {
+  final double value;
+  final String valueText;
+  final double editMin;
+  final double editMax;
+  final double editScale;
+  final Color activeColor;
+  final bool isModified;
+  final bool enabled;
+  final void Function(double rawValue) onSubmitted;
+
+  const _EditableValueBadge({
+    required this.value,
+    required this.valueText,
+    required this.editMin,
+    required this.editMax,
+    required this.editScale,
+    required this.activeColor,
+    required this.isModified,
+    required this.enabled,
+    required this.onSubmitted,
+  });
+
+  @override
+  State<_EditableValueBadge> createState() => _EditableValueBadgeState();
+}
+
+class _EditableValueBadgeState extends State<_EditableValueBadge> {
+  bool _isEditing = false;
+  late final TextEditingController _ctrl = TextEditingController();
+  late final FocusNode _focusNode = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    _focusNode.addListener(_handleFocusChange);
+  }
+
+  @override
+  void dispose() {
+    _focusNode.removeListener(_handleFocusChange);
+    _focusNode.dispose();
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _handleFocusChange() {
+    if (!_focusNode.hasFocus && _isEditing) {
+      _commitEdit();
+    }
+  }
+
+  String _initialNumberText() {
+    final scaled = widget.value * widget.editScale;
+    if ((scaled - scaled.roundToDouble()).abs() < 0.005) {
+      return scaled.round().toString();
+    }
+    if (widget.valueText.contains('.')) {
+      final dotIdx = widget.valueText.indexOf('.');
+      int dec = 0;
+      for (int i = dotIdx + 1; i < widget.valueText.length; i++) {
+        final code = widget.valueText.codeUnitAt(i);
+        if (code >= 48 && code <= 57) {
+          dec++;
+        } else {
+          break;
+        }
+      }
+      return scaled.toStringAsFixed(dec.clamp(1, 2));
+    }
+    return scaled.toStringAsFixed(1);
+  }
+
+  void _startEdit() {
+    if (!widget.enabled) return;
+    final txt = _initialNumberText();
+    _ctrl.text = txt;
+    _ctrl.selection = TextSelection(baseOffset: 0, extentOffset: txt.length);
+    setState(() => _isEditing = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _isEditing) {
+        _focusNode.requestFocus();
+      }
+    });
+  }
+
+  void _cancelEdit() {
+    if (!mounted) return;
+    setState(() => _isEditing = false);
+  }
+
+  void _commitEdit() {
+    if (!_isEditing) return;
+    final cleaned = _ctrl.text
+        .trim()
+        .replaceAll('%', '')
+        .replaceAll('°', '')
+        .replaceAll('px', '')
+        .replaceAll('x', '')
+        .replaceAll('s', '')
+        .trim();
+    final parsed = double.tryParse(cleaned);
+    setState(() => _isEditing = false);
+    if (parsed != null) {
+      final raw = (parsed / widget.editScale)
+          .clamp(widget.editMin, widget.editMax)
+          .toDouble();
+      widget.onSubmitted(raw);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_isEditing) {
+      return Focus(
+        onKeyEvent: (node, event) {
+          if (event is KeyDownEvent &&
+              event.logicalKey == LogicalKeyboardKey.escape) {
+            _cancelEdit();
+            return KeyEventResult.handled;
+          }
+          return KeyEventResult.ignored;
+        },
+        child: SizedBox(
+          width: 62,
+          height: 22,
+          child: TextField(
+            controller: _ctrl,
+            focusNode: _focusNode,
+            autofocus: true,
+            textAlign: TextAlign.center,
+            keyboardType: const TextInputType.numberWithOptions(
+              signed: true,
+              decimal: true,
+            ),
+            style: TextStyle(
+              fontSize: 10.5,
+              fontFamily: 'Consolas',
+              fontWeight: FontWeight.bold,
+              color: widget.activeColor,
+            ),
+            decoration: InputDecoration(
+              isDense: true,
+              filled: true,
+              fillColor: const Color(0xFF060A14),
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(4),
+                borderSide: BorderSide(color: widget.activeColor, width: 1.3),
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(4),
+                borderSide: BorderSide(color: widget.activeColor, width: 1.3),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(4),
+                borderSide: BorderSide(color: widget.activeColor, width: 1.5),
+              ),
+            ),
+            onSubmitted: (_) => _commitEdit(),
+          ),
+        ),
+      );
+    }
+
+    return Tooltip(
+      message: 'Click to type exact value',
+      child: MouseRegion(
+        cursor: widget.enabled
+            ? SystemMouseCursors.text
+            : SystemMouseCursors.basic,
+        child: GestureDetector(
+          onTap: widget.enabled ? _startEdit : null,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+            decoration: BoxDecoration(
+              color: const Color(0xFF090E1A),
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(
+                color: widget.isModified
+                    ? widget.activeColor.withAlpha(135)
+                    : Colors.white.withAlpha(24),
+              ),
+            ),
+            child: Text(
+              widget.valueText,
+              style: TextStyle(
+                fontSize: 10,
+                fontFamily: 'Consolas',
+                fontWeight: FontWeight.bold,
+                color: widget.activeColor,
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
