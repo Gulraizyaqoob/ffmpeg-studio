@@ -1,68 +1,43 @@
 import 'package:flutter/material.dart';
 
-/// Shared color conversion helpers for UI, FFmpeg drawbox/drawtext, and ASS subtitles
+/// Unified color conversion & parsing helper used across Preview, Inspector & FFmpeg Export
 class ColorUtils {
+  static const Map<String, Color> _namedColors = {
+    'white': Color(0xFFFFFFFF),
+    'black': Color(0xFF000000),
+    'red': Color(0xFFEF4444),
+    'green': Color(0xFF22C55E),
+    'blue': Color(0xFF3B82F6),
+    'yellow': Color(0xFFFACC15),
+    'cyan': Color(0xFF06B6D4),
+    'purple': Color(0xFFA855F7),
+    'orange': Color(0xFFF97316),
+    'pink': Color(0xFFEC4899),
+    'grey': Color(0xFF94A3B8),
+    'gray': Color(0xFF94A3B8),
+    'transparent': Colors.transparent,
+  };
+
   static Color parseColor(String raw, {Color fallback = Colors.white}) {
-    final s = raw.trim().toLowerCase();
-    switch (s) {
-      case 'white':
-        return Colors.white;
-      case 'yellow':
-        return const Color(0xFFFFFF00);
-      case 'cyan':
-        return const Color(0xFF06B6D4);
-      case 'red':
-        return const Color(0xFFEF4444);
-      case 'green':
-        return const Color(0xFF22C55E);
-      case 'purple':
-        return const Color(0xFFA855F7);
-      case 'orange':
-        return const Color(0xFFF97316);
-      case 'blue':
-        return const Color(0xFF3B82F6);
-      case 'pink':
-        return const Color(0xFFEC4899);
-      case 'black':
-        return Colors.black;
+    final clean = raw.trim();
+    if (clean.isEmpty) return fallback;
+    final lower = clean.toLowerCase();
+    if (_namedColors.containsKey(lower)) {
+      return _namedColors[lower]!;
     }
-
-    // ASS format: &HAABBGGRR or &HBBGGRR
-    if (s.startsWith('&h')) {
-      final hex = s.substring(2).replaceAll('&', '');
-      if (hex.length == 8) {
-        final b = int.tryParse(hex.substring(2, 4), radix: 16);
-        final g = int.tryParse(hex.substring(4, 6), radix: 16);
-        final r = int.tryParse(hex.substring(6, 8), radix: 16);
-        if (r != null && g != null && b != null) {
-          return Color.fromARGB(255, r, g, b);
-        }
-      } else if (hex.length == 6) {
-        final b = int.tryParse(hex.substring(0, 2), radix: 16);
-        final g = int.tryParse(hex.substring(2, 4), radix: 16);
-        final r = int.tryParse(hex.substring(4, 6), radix: 16);
-        if (r != null && g != null && b != null) {
-          return Color.fromARGB(255, r, g, b);
-        }
-      }
-    }
-
-    // #RRGGBB, #AARRGGBB, or 0xRRGGBB
-    String clean = s;
-    if (clean.startsWith('#')) clean = clean.substring(1);
-    if (clean.startsWith('0x')) clean = clean.substring(2);
-    if (clean.length == 6) {
-      final val = int.tryParse('FF$clean', radix: 16);
+    String hex = clean;
+    if (hex.startsWith('#')) hex = hex.substring(1);
+    if (hex.startsWith('0x') || hex.startsWith('0X')) hex = hex.substring(2);
+    if (hex.length == 6) {
+      final val = int.tryParse('FF$hex', radix: 16);
       if (val != null) return Color(val);
-    } else if (clean.length == 8) {
-      final val = int.tryParse(clean, radix: 16);
+    } else if (hex.length == 8) {
+      final val = int.tryParse(hex, radix: 16);
       if (val != null) return Color(val);
     }
-
     return fallback;
   }
 
-  /// Standard #RRGGBB hex string
   static String toHex(Color c) {
     final r = c.red.toRadixString(16).padLeft(2, '0').toUpperCase();
     final g = c.green.toRadixString(16).padLeft(2, '0').toUpperCase();
@@ -70,7 +45,6 @@ class ColorUtils {
     return '#$r$g$b';
   }
 
-  /// FFmpeg 0xRRGGBB format (for drawbox, drawtext, color source)
   static String toFfmpegHex(Color c) {
     final r = c.red.toRadixString(16).padLeft(2, '0').toUpperCase();
     final g = c.green.toRadixString(16).padLeft(2, '0').toUpperCase();
@@ -78,7 +52,6 @@ class ColorUtils {
     return '0x$r$g$b';
   }
 
-  /// ASS &H00BBGGRR opaque color format
   static String toAssColor(Color c) {
     final r = c.red.toRadixString(16).padLeft(2, '0').toUpperCase();
     final g = c.green.toRadixString(16).padLeft(2, '0').toUpperCase();
@@ -86,42 +59,161 @@ class ColorUtils {
     return '&H00$b$g$r';
   }
 
-  /// ASS &HAABBGGRR color with opacity (0.0 transparent -> 1.0 opaque)
   static String toAssColorWithOpacity(Color c, double opacity) {
-    final clamped = opacity.clamp(0.0, 1.0);
-    final alphaHex = ((1.0 - clamped) * 255)
+    final invAlpha = ((1.0 - opacity.clamp(0.0, 1.0)) * 255)
         .round()
+        .clamp(0, 255)
         .toRadixString(16)
         .padLeft(2, '0')
         .toUpperCase();
     final r = c.red.toRadixString(16).padLeft(2, '0').toUpperCase();
     final g = c.green.toRadixString(16).padLeft(2, '0').toUpperCase();
     final b = c.blue.toRadixString(16).padLeft(2, '0').toUpperCase();
-    return '&H$alphaHex$b$g$r';
+    return '&H$invAlpha$b$g$r';
   }
 }
 
-/// Opens a full Premiere-style HSV spectrum rectangle color picker dialog
-Future<Color?> showStudioColorPicker(
-  BuildContext context, {
-  required Color initialColor,
-  String title = 'Select Color',
-}) {
-  return showDialog<Color>(
-    context: context,
-    builder: (_) => _StudioColorPickerDialog(
-      initialColor: initialColor,
-      title: title,
-    ),
-  );
+/// Sleek, desktop-pro compact Toggle Switch (replaces oversized Material 3 switches)
+class StudioCompactToggle extends StatelessWidget {
+  final String label;
+  final String? subtitle;
+  final bool value;
+  final Color activeColor;
+  final bool enabled;
+  final bool boxed;
+  final void Function(bool)? onChanged;
+
+  const StudioCompactToggle({
+    super.key,
+    required this.label,
+    this.subtitle,
+    required this.value,
+    this.activeColor = const Color(0xFF06B6D4),
+    this.enabled = true,
+    this.boxed = false,
+    required this.onChanged,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final canTap = enabled && onChanged != null;
+
+    final togglePill = AnimatedContainer(
+      duration: const Duration(milliseconds: 150),
+      curve: Curves.easeOutCubic,
+      width: 30,
+      height: 16,
+      padding: const EdgeInsets.all(2),
+      decoration: BoxDecoration(
+        color: value
+            ? activeColor.withAlpha(canTap ? 215 : 110)
+            : const Color(0xFF1E293B),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: value
+              ? activeColor.withAlpha(canTap ? 255 : 130)
+              : Colors.white.withAlpha(34),
+          width: 0.9,
+        ),
+        boxShadow: value && canTap
+            ? [
+                BoxShadow(
+                  color: activeColor.withAlpha(75),
+                  blurRadius: 6,
+                ),
+              ]
+            : null,
+      ),
+      child: AnimatedAlign(
+        duration: const Duration(milliseconds: 150),
+        curve: Curves.easeOutCubic,
+        alignment: value ? Alignment.centerRight : Alignment.centerLeft,
+        child: Container(
+          width: 11,
+          height: 11,
+          decoration: BoxDecoration(
+            color: value ? Colors.white : Colors.white60,
+            shape: BoxShape.circle,
+          ),
+        ),
+      ),
+    );
+
+    final rowContent = Row(
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight:
+                      subtitle != null ? FontWeight.w600 : FontWeight.w500,
+                  color: canTap ? Colors.white.withAlpha(225) : Colors.white38,
+                ),
+              ),
+              if (subtitle != null && subtitle!.isNotEmpty) ...[
+                const SizedBox(height: 1),
+                Text(
+                  subtitle!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 9, color: Colors.white54),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(width: 8),
+        togglePill,
+      ],
+    );
+
+    return MouseRegion(
+      cursor: canTap ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: canTap ? () => onChanged!(!value) : null,
+        child: boxed
+            ? Container(
+                height: 29,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                decoration: BoxDecoration(
+                  color: value
+                      ? activeColor.withAlpha(18)
+                      : const Color(0xFF0A101F),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(
+                    color: value
+                        ? activeColor.withAlpha(95)
+                        : Colors.white.withAlpha(18),
+                  ),
+                ),
+                child: rowContent,
+              )
+            : Padding(
+                padding: EdgeInsets.symmetric(
+                  vertical: subtitle != null ? 4.5 : 3.5,
+                  horizontal: 1,
+                ),
+                child: rowContent,
+              ),
+      ),
+    );
+  }
 }
 
-/// Compact clickable color swatch field that opens the full HSV Color Picker
-class StudioColorSwatchButton extends StatelessWidget {
+/// Sleek, compact desktop color swatch pill (30px height, crisp chip + label + mono hex)
+class StudioColorSwatchButton extends StatefulWidget {
   final String label;
   final Color color;
   final bool enabled;
-  final void Function(Color picked) onColorPicked;
+  final void Function(Color color) onColorPicked;
 
   const StudioColorSwatchButton({
     super.key,
@@ -132,392 +224,381 @@ class StudioColorSwatchButton extends StatelessWidget {
   });
 
   @override
+  State<StudioColorSwatchButton> createState() =>
+      _StudioColorSwatchButtonState();
+}
+
+class _StudioColorSwatchButtonState extends State<StudioColorSwatchButton> {
+  bool _hovering = false;
+
+  @override
   Widget build(BuildContext context) {
-    return InkWell(
-      onTap: !enabled
-          ? null
-          : () async {
-              final picked = await showStudioColorPicker(
-                context,
-                initialColor: color,
-                title: label,
-              );
-              if (picked != null) onColorPicked(picked);
-            },
-      borderRadius: BorderRadius.circular(8),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-        decoration: BoxDecoration(
-          color: const Color(0xFF0B1120),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: Colors.white.withAlpha(28)),
-        ),
-        child: Row(
-          children: [
-            Container(
-              width: 22,
-              height: 22,
-              decoration: BoxDecoration(
-                color: color,
-                borderRadius: BorderRadius.circular(5),
-                border: Border.all(color: Colors.white70, width: 1.2),
-              ),
+    final hex = ColorUtils.toHex(widget.color);
+    return MouseRegion(
+      cursor:
+          widget.enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      onEnter: (_) => setState(() => _hovering = true),
+      onExit: (_) => setState(() => _hovering = false),
+      child: GestureDetector(
+        onTap: !widget.enabled
+            ? null
+            : () async {
+                final picked = await showStudioColorPickerDialog(
+                  context,
+                  initialColor: widget.color,
+                  title: widget.label,
+                );
+                if (picked != null) {
+                  widget.onColorPicked(picked);
+                }
+              },
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          height: 30,
+          padding: const EdgeInsets.symmetric(horizontal: 7),
+          decoration: BoxDecoration(
+            color: _hovering && widget.enabled
+                ? const Color(0xFF131D33)
+                : const Color(0xFF0A101F),
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(
+              color: _hovering && widget.enabled
+                  ? const Color(0xFF06B6D4).withAlpha(160)
+                  : Colors.white.withAlpha(22),
             ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 10.5, color: Colors.white60),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 15,
+                height: 15,
+                decoration: BoxDecoration(
+                  color: widget.color,
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(
+                    color: Colors.white.withAlpha(170),
+                    width: 1,
                   ),
-                  Text(
-                    ColorUtils.toHex(color),
-                    style: const TextStyle(
-                      fontSize: 11.5,
-                      fontFamily: 'Consolas',
-                      fontWeight: FontWeight.bold,
-                      color: Colors.white,
+                  boxShadow: [
+                    BoxShadow(
+                      color: widget.color.withAlpha(70),
+                      blurRadius: 4,
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-            const Icon(Icons.colorize_rounded,
-                size: 15, color: Color(0xFF06B6D4)),
-          ],
+              const SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  widget.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w500,
+                    color: widget.enabled
+                        ? Colors.white.withAlpha(220)
+                        : Colors.white38,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 5),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 4.5, vertical: 1.5),
+                decoration: BoxDecoration(
+                  color: Colors.white.withAlpha(10),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Text(
+                  hex,
+                  style: TextStyle(
+                    fontSize: 8.5,
+                    fontFamily: 'Consolas',
+                    color: widget.enabled ? Colors.white60 : Colors.white30,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 4),
+              Icon(
+                Icons.colorize_rounded,
+                size: 12,
+                color: widget.enabled
+                    ? const Color(0xFF06B6D4).withAlpha(_hovering ? 255 : 170)
+                    : Colors.white24,
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
-class _StudioColorPickerDialog extends StatefulWidget {
-  final Color initialColor;
-  final String title;
+/// Modern Pro Color Picker Dialog with Curated Swatches, HSV Sliders & Exact Hex Input
+Future<Color?> showStudioColorPickerDialog(
+  BuildContext context, {
+  required Color initialColor,
+  String title = 'Pick Color',
+}) async {
+  HSVColor hsv = HSVColor.fromColor(initialColor);
+  final hexCtrl = TextEditingController(text: ColorUtils.toHex(initialColor));
 
-  const _StudioColorPickerDialog({
-    required this.initialColor,
-    required this.title,
-  });
-
-  @override
-  State<_StudioColorPickerDialog> createState() =>
-      _StudioColorPickerDialogState();
-}
-
-class _StudioColorPickerDialogState extends State<_StudioColorPickerDialog> {
-  late HSVColor _hsv;
-  late TextEditingController _hexCtrl;
-
-  static const List<Color> _quickSwatches = [
+  const presets = <Color>[
     Color(0xFFFFFFFF),
     Color(0xFF000000),
-    Color(0xFFFFFF00),
+    Color(0xFFFACC15),
     Color(0xFF06B6D4),
     Color(0xFFA855F7),
-    Color(0xFFEF4444),
     Color(0xFF22C55E),
+    Color(0xFFEF4444),
     Color(0xFFF97316),
-    Color(0xFF3B82F6),
     Color(0xFFEC4899),
-    Color(0xFFFACC15),
+    Color(0xFF3B82F6),
+    Color(0xFF10B981),
+    Color(0xFF0F172A),
+    Color(0xFF1E293B),
     Color(0xFF94A3B8),
   ];
 
-  @override
-  void initState() {
-    super.initState();
-    _hsv = HSVColor.fromColor(widget.initialColor);
-    _hexCtrl = TextEditingController(text: ColorUtils.toHex(widget.initialColor));
-  }
+  final result = await showDialog<Color?>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setDialogState) {
+        final current = hsv.toColor();
 
-  @override
-  void dispose() {
-    _hexCtrl.dispose();
-    super.dispose();
-  }
+        void updateFromHsv(HSVColor next) {
+          setDialogState(() {
+            hsv = next;
+            hexCtrl.text = ColorUtils.toHex(next.toColor());
+          });
+        }
 
-  void _updateHsv(HSVColor next) {
-    setState(() {
-      _hsv = next;
-      _hexCtrl.text = ColorUtils.toHex(next.toColor());
-    });
-  }
-
-  void _onHexSubmitted(String value) {
-    final parsed = ColorUtils.parseColor(value, fallback: _hsv.toColor());
-    setState(() {
-      _hsv = HSVColor.fromColor(parsed);
-      _hexCtrl.text = ColorUtils.toHex(parsed);
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final currentColor = _hsv.toColor();
-
-    return AlertDialog(
-      backgroundColor: const Color(0xFF151E32),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: BorderSide(color: Colors.white.withAlpha(25)),
-      ),
-      title: Row(
-        children: [
-          const Icon(Icons.palette_rounded, size: 18, color: Color(0xFF06B6D4)),
-          const SizedBox(width: 8),
-          Text(widget.title, style: const TextStyle(fontSize: 15)),
-        ],
-      ),
-      content: SizedBox(
-        width: 320,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // 1. 2D Saturation / Brightness Spectrum Rectangle
-            SizedBox(
-              height: 185,
-              child: LayoutBuilder(
-                builder: (ctx, box) {
-                  void handlePos(Offset local) {
-                    final s = (local.dx / box.maxWidth).clamp(0.0, 1.0);
-                    final v = (1.0 - (local.dy / box.maxHeight)).clamp(0.0, 1.0);
-                    _updateHsv(_hsv.withSaturation(s).withValue(v));
-                  }
-
-                  return GestureDetector(
-                    onPanDown: (d) => handlePos(d.localPosition),
-                    onPanUpdate: (d) => handlePos(d.localPosition),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(10),
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          CustomPaint(
-                            painter: _SvSpectrumPainter(hue: _hsv.hue),
-                          ),
-                          Positioned(
-                            left: (_hsv.saturation * box.maxWidth - 8)
-                                .clamp(0.0, box.maxWidth - 16),
-                            top: ((1.0 - _hsv.value) * box.maxHeight - 8)
-                                .clamp(0.0, box.maxHeight - 16),
-                            child: IgnorePointer(
-                              child: Container(
-                                width: 16,
-                                height: 16,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: currentColor,
-                                  border: Border.all(
-                                      color: Colors.white, width: 2.2),
-                                  boxShadow: const [
-                                    BoxShadow(
-                                      color: Colors.black54,
-                                      blurRadius: 4,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
+        return AlertDialog(
+          backgroundColor: const Color(0xFF111829),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: Colors.white.withAlpha(24)),
+          ),
+          title: Row(
+            children: [
+              Container(
+                width: 16,
+                height: 16,
+                decoration: BoxDecoration(
+                  color: current,
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: Colors.white70),
+                ),
               ),
-            ),
-            const SizedBox(height: 12),
-
-            // 2. Rainbow Hue Slider Bar
-            SizedBox(
-              height: 22,
-              child: LayoutBuilder(
-                builder: (ctx, box) {
-                  void handleHue(Offset local) {
-                    final h = ((local.dx / box.maxWidth) * 360.0)
-                        .clamp(0.0, 359.9);
-                    _updateHsv(_hsv.withHue(h));
-                  }
-
-                  return GestureDetector(
-                    onPanDown: (d) => handleHue(d.localPosition),
-                    onPanUpdate: (d) => handleHue(d.localPosition),
-                    child: Stack(
-                      alignment: Alignment.centerLeft,
-                      children: [
-                        Container(
-                          height: 14,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(7),
-                            gradient: const LinearGradient(
-                              colors: [
-                                Color(0xFFFF0000),
-                                Color(0xFFFFFF00),
-                                Color(0xFF00FF00),
-                                Color(0xFF00FFFF),
-                                Color(0xFF0000FF),
-                                Color(0xFFFF00FF),
-                                Color(0xFFFF0000),
-                              ],
-                            ),
-                          ),
-                        ),
-                        Positioned(
-                          left: ((_hsv.hue / 360.0) * box.maxWidth - 8)
-                              .clamp(0.0, box.maxWidth - 16),
-                          child: IgnorePointer(
-                            child: Container(
-                              width: 16,
-                              height: 16,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: HSVColor.fromAHSV(1, _hsv.hue, 1, 1)
-                                    .toColor(),
-                                border:
-                                    Border.all(color: Colors.white, width: 2),
-                                boxShadow: const [
-                                  BoxShadow(
-                                      color: Colors.black54, blurRadius: 3),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  );
-                },
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  title,
+                  style: const TextStyle(
+                      fontSize: 13, fontWeight: FontWeight.bold),
+                ),
               ),
-            ),
-            const SizedBox(height: 12),
-
-            // 3. Preview Comparison + Hex Code Input
-            Row(
+            ],
+          ),
+          content: SizedBox(
+            width: 310,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Container(
-                  width: 48,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: Colors.white30),
+                // Live Preview Bar + Hex Input
+                Row(
+                  children: [
+                    Container(
+                      width: 44,
+                      height: 30,
+                      decoration: BoxDecoration(
+                        color: current,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(color: Colors.white54),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: SizedBox(
+                        height: 30,
+                        child: TextField(
+                          controller: hexCtrl,
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontFamily: 'Consolas',
+                            color: Colors.white,
+                          ),
+                          decoration: InputDecoration(
+                            isDense: true,
+                            filled: true,
+                            fillColor: const Color(0xFF0A101F),
+                            contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 6),
+                            labelText: 'Hex (#RRGGBB)',
+                            labelStyle: const TextStyle(fontSize: 10),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                          ),
+                          onChanged: (v) {
+                            final t = v.trim();
+                            if (t.length == 7 && t.startsWith('#')) {
+                              final parsed = ColorUtils.parseColor(t,
+                                  fallback: current);
+                              setDialogState(() {
+                                hsv = HSVColor.fromColor(parsed);
+                              });
+                            }
+                          },
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+
+                // Quick Swatches Grid
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final c in presets)
+                      InkWell(
+                        onTap: () => updateFromHsv(HSVColor.fromColor(c)),
+                        borderRadius: BorderRadius.circular(5),
+                        child: Container(
+                          width: 24,
+                          height: 24,
+                          decoration: BoxDecoration(
+                            color: c,
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(
+                              color: ColorUtils.toHex(c) ==
+                                      ColorUtils.toHex(current)
+                                  ? const Color(0xFF06B6D4)
+                                  : Colors.white30,
+                              width: ColorUtils.toHex(c) ==
+                                      ColorUtils.toHex(current)
+                                  ? 2.0
+                                  : 1.0,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+
+                // Hue Slider
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Text('Hue',
+                        style: TextStyle(fontSize: 10, color: Colors.white60)),
+                    Text('${hsv.hue.round()}°',
+                        style: const TextStyle(
+                            fontSize: 10,
+                            fontFamily: 'Consolas',
+                            color: Color(0xFF06B6D4))),
+                  ],
+                ),
+                SliderTheme(
+                  data: const SliderThemeData(
+                    trackHeight: 3,
+                    thumbShape: RoundSliderThumbShape(enabledThumbRadius: 5),
+                    overlayShape: RoundSliderOverlayShape(overlayRadius: 9),
                   ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Container(
-                          decoration: BoxDecoration(
-                            color: widget.initialColor,
-                            borderRadius: const BorderRadius.horizontal(
-                                left: Radius.circular(7)),
-                          ),
-                        ),
-                      ),
-                      Expanded(
-                        child: Container(
-                          decoration: BoxDecoration(
-                            color: currentColor,
-                            borderRadius: const BorderRadius.horizontal(
-                                right: Radius.circular(7)),
-                          ),
-                        ),
-                      ),
-                    ],
+                  child: Slider(
+                    value: hsv.hue,
+                    min: 0,
+                    max: 360,
+                    activeColor: HSVColor.fromAHSV(1, hsv.hue, 1, 1).toColor(),
+                    inactiveColor: Colors.white12,
+                    onChanged: (v) => updateFromHsv(hsv.withHue(v)),
                   ),
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: TextField(
-                    controller: _hexCtrl,
-                    style: const TextStyle(
-                        fontSize: 12.5, fontFamily: 'Consolas'),
-                    decoration: const InputDecoration(
-                      labelText: 'Hex Color',
-                      isDense: true,
-                      contentPadding:
-                          EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                    ),
-                    onSubmitted: _onHexSubmitted,
+
+                // Saturation Slider
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Text('Saturation',
+                        style: TextStyle(fontSize: 10, color: Colors.white60)),
+                    Text('${(hsv.saturation * 100).round()}%',
+                        style: const TextStyle(
+                            fontSize: 10,
+                            fontFamily: 'Consolas',
+                            color: Color(0xFF06B6D4))),
+                  ],
+                ),
+                SliderTheme(
+                  data: const SliderThemeData(
+                    trackHeight: 3,
+                    thumbShape: RoundSliderThumbShape(enabledThumbRadius: 5),
+                    overlayShape: RoundSliderOverlayShape(overlayRadius: 9),
+                  ),
+                  child: Slider(
+                    value: hsv.saturation,
+                    min: 0,
+                    max: 1,
+                    activeColor: current,
+                    inactiveColor: Colors.white12,
+                    onChanged: (v) => updateFromHsv(hsv.withSaturation(v)),
+                  ),
+                ),
+
+                // Brightness Slider
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Text('Brightness',
+                        style: TextStyle(fontSize: 10, color: Colors.white60)),
+                    Text('${(hsv.value * 100).round()}%',
+                        style: const TextStyle(
+                            fontSize: 10,
+                            fontFamily: 'Consolas',
+                            color: Color(0xFF06B6D4))),
+                  ],
+                ),
+                SliderTheme(
+                  data: const SliderThemeData(
+                    trackHeight: 3,
+                    thumbShape: RoundSliderThumbShape(enabledThumbRadius: 5),
+                    overlayShape: RoundSliderOverlayShape(overlayRadius: 9),
+                  ),
+                  child: Slider(
+                    value: hsv.value,
+                    min: 0,
+                    max: 1,
+                    activeColor: Colors.white,
+                    inactiveColor: Colors.white12,
+                    onChanged: (v) => updateFromHsv(hsv.withValue(v)),
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 12),
-
-            // 4. Quick Studio Swatches
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: _quickSwatches.map((swatch) {
-                final selected =
-                    ColorUtils.toHex(swatch) == ColorUtils.toHex(currentColor);
-                return InkWell(
-                  onTap: () => _updateHsv(HSVColor.fromColor(swatch)),
-                  borderRadius: BorderRadius.circular(6),
-                  child: Container(
-                    width: 24,
-                    height: 24,
-                    decoration: BoxDecoration(
-                      color: swatch,
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(
-                        color: selected
-                            ? const Color(0xFF06B6D4)
-                            : Colors.white30,
-                        width: selected ? 2.2 : 1,
-                      ),
-                    ),
-                  ),
-                );
-              }).toList(),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, current),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF06B6D4),
+                foregroundColor: Colors.black,
+              ),
+              child: const Text('Apply Color',
+                  style: TextStyle(fontWeight: FontWeight.bold)),
             ),
           ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Cancel'),
-        ),
-        ElevatedButton(
-          onPressed: () => Navigator.pop(context, currentColor),
-          child: const Text('Apply Color'),
-        ),
-      ],
-    );
-  }
-}
+        );
+      },
+    ),
+  );
 
-class _SvSpectrumPainter extends CustomPainter {
-  final double hue;
-
-  _SvSpectrumPainter({required this.hue});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final rect = Offset.zero & size;
-    final pureHue = HSVColor.fromAHSV(1.0, hue, 1.0, 1.0).toColor();
-
-    final satGrad = LinearGradient(
-      colors: [Colors.white, pureHue],
-    );
-    canvas.drawRect(rect, Paint()..shader = satGrad.createShader(rect));
-
-    const valGrad = LinearGradient(
-      begin: Alignment.topCenter,
-      end: Alignment.bottomCenter,
-      colors: [Colors.transparent, Colors.black],
-    );
-    canvas.drawRect(rect, Paint()..shader = valGrad.createShader(rect));
-  }
-
-  @override
-  bool shouldRepaint(covariant _SvSpectrumPainter oldDelegate) =>
-      oldDelegate.hue != hue;
+  return result;
 }
