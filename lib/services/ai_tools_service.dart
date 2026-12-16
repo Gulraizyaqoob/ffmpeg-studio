@@ -13,6 +13,7 @@ class AiToolsService {
 
   static String geminiApiKey = Platform.environment['GEMINI_API_KEY'] ?? '';
   static bool enableGeminiProofread = false;
+  static String lastCaptionReport = '';
 
   static bool get isCancelRequested => _cancelRequested;
 
@@ -429,6 +430,7 @@ class AiToolsService {
       await _snapCaptionsToSpeech(tempWavPath, finalSrtPath);
 
       String geminiNote = '';
+      lastCaptionReport = '';
       final hasGemini = enableGeminiProofread && geminiApiKey.trim().isNotEmpty;
 
       if (hasGemini) {
@@ -440,22 +442,35 @@ class AiToolsService {
           languageCode: language,
         );
         if (!audioStatus.startsWith('Gemini Error')) {
+          lastCaptionReport = audioStatus;
           geminiNote = ' ($audioStatus)';
         } else {
+          onProgress?.call('Gemini audio fallback -> text proofread...', 0.95);
           final textStatus = await _proofreadSrtWithGemini(
             finalSrtPath,
             toRomanUrdu: isRomanUrdu,
           );
-          geminiNote = ' ($textStatus)';
-          if (isRomanUrdu && textStatus.startsWith('Gemini Error')) {
-            await _convertSrtToRomanUrdu(finalSrtPath);
+          if (!textStatus.startsWith('Gemini Error')) {
+            lastCaptionReport = textStatus;
+            geminiNote = ' ($textStatus)';
+          } else {
+            lastCaptionReport = '$audioStatus | $textStatus';
+            geminiNote = ' ($textStatus)';
+            if (isRomanUrdu) {
+              await _convertSrtToRomanUrdu(finalSrtPath);
+            }
           }
         }
       } else if (isRomanUrdu) {
-        onProgress?.call('Converting captions to Roman Urdu...', 0.94);
+        onProgress?.call(
+            'Converting captions via 4,350+ Pakistani Roman Urdu dictionary...',
+            0.94);
         await _convertSrtToRomanUrdu(finalSrtPath);
         if (enableGeminiProofread) {
-          geminiNote = ' (Gemini skipped: Key empty)';
+          lastCaptionReport = 'Gemini skipped: API Key empty (used Offline Dictionary)';
+          geminiNote = ' ($lastCaptionReport)';
+        } else {
+          lastCaptionReport = 'Offline Roman Urdu Dictionary (4,350+ words)';
         }
       }
 
@@ -484,9 +499,107 @@ class AiToolsService {
       'PAKISTANI ROMAN URDU STYLE RULES (FOLLOW STRICTLY):\n'
       '- Use ONLY clean standard ASCII English letters (A-Z, a-z, 0-9, basic punctuation). NEVER use Urdu/Arabic script and NEVER use diacritics/accents (NO ā, ī, ū, ē, ō, ḍ, ṭ, ṛ, ṉ, ñ, ḥ, ṣ, ẓ).\n'
       '- Write natural, fluent everyday Pakistani Roman Urdu exactly like native Pakistani speakers write on YouTube & WhatsApp:\n'
-      '  Examples: "mein" (for میں), "hai / hain", "nahi", "bohot", "kyunke", "lekin", "aur", "yeh", "woh", "kya", "kaise", "kyun", "kahan", "aap", "hum", "tum", "dosto", "yaar", "baat", "kaam", "waqt", "samajh", "dekho", "suno", "batao", "karna", "karta", "karte", "hota", "raha", "chahiye", "bilkul", "zaroor", "mushkil", "asaan", "masla", "tareeqa", "behtar", "behtareen", "zyada", "thora", "sab", "kuch", "abhi", "pehle", "baad", "saath", "shukriya", "Assalam o Alaikum", "InshaAllah", "MashaAllah", "Alhamdulillah".\n'
+      '  Examples: "main" (for میں as I/in, NEVER write "min"), "hai / hain", "nahi", "bohot", "kyunke", "lekin", "aur", "yeh", "woh", "kya", "kaise", "kyun", "kahan", "aap", "hum", "tum", "dosto", "yaar", "baat", "kaam", "waqt", "samajh", "dekho", "suno", "batao", "karna", "karta", "karte", "hota", "raha", "chahiye", "bilkul", "zaroor", "mushkil", "asaan", "masla", "tareeqa", "behtar", "behtareen", "zyada", "thora", "sab", "kuch", "abhi", "pehle", "baad", "saath", "shukriya", "Assalam o Alaikum", "InshaAllah", "MashaAllah", "Alhamdulillah".\n'
       '- Keep English loanwords and tech terms in proper standard English spelling: video, channel, subscribe, comment, like, share, mobile, computer, software, internet, timeline, marker, screen, keyboard, settings, export, update, problem, perfect, spelling, actually, basically, system, project.\n'
       '- Read the entire conversation context across all lines to fix any misheard speech-to-text words accurately.';
+
+  /// Extracts final non-thought text from Gemini response (safe for Gemini 2.5 thinking models)
+  static String? _extractGeminiText(dynamic decoded) {
+    final parts = decoded?['candidates']?[0]?['content']?['parts'];
+    if (parts is! List) return null;
+    final buf = StringBuffer();
+    for (final part in parts) {
+      if (part is Map && part['thought'] != true && part['text'] is String) {
+        buf.write(part['text'] as String);
+      }
+    }
+    final out = buf.toString().trim();
+    return out.isNotEmpty ? out : null;
+  }
+
+  /// Sends UTF-8 encoded JSON safely to Gemini REST API (NEVER uses Latin-1 req.write!)
+  static Future<({int statusCode, String body})> _postGeminiJson({
+    required HttpClient client,
+    required String model,
+    required String apiKey,
+    required Map<String, dynamic> payload,
+    required Duration timeout,
+  }) async {
+    final uri = Uri.https(
+      'generativelanguage.googleapis.com',
+      '/v1beta/models/$model:generateContent',
+      {'key': apiKey},
+    );
+    final payloadBytes = utf8.encode(jsonEncode(payload));
+    final req = await client.postUrl(uri);
+    req.headers.contentType = ContentType('application', 'json', charset: 'utf-8');
+    req.headers.contentLength = payloadBytes.length;
+    req.add(payloadBytes);
+    final res = await req.close().timeout(timeout);
+    final body = await res.transform(utf8.decoder).join();
+    return (statusCode: res.statusCode, body: body);
+  }
+
+  /// 1-Click Gemini API Key Tester for Settings UI
+  static Future<({bool ok, String message})> testGeminiApiKey() async {
+    final key = geminiApiKey.trim();
+    if (key.isEmpty) {
+      return (ok: false, message: 'API Key empty hai. Pehle AIza... key paste karein.');
+    }
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+    String lastErr = 'No response';
+    try {
+      for (final model in _geminiModelCascade) {
+        try {
+          final genCfg = <String, dynamic>{
+            'temperature': 0.0,
+            'maxOutputTokens': 32,
+          };
+          if (model.startsWith('gemini-2.5')) {
+            genCfg['thinkingConfig'] = {'thinkingBudget': 0};
+          }
+          final resp = await _postGeminiJson(
+            client: client,
+            model: model,
+            apiKey: key,
+            payload: {
+              'contents': [
+                {
+                  'parts': [
+                    {'text': 'Convert to Pakistani Roman Urdu: میں آج ویڈیو بنا رہا ہوں'}
+                  ]
+                }
+              ],
+              'generationConfig': genCfg,
+            },
+            timeout: const Duration(seconds: 18),
+          );
+          if (resp.statusCode == 200) {
+            final decoded = jsonDecode(resp.body);
+            final reply = _extractGeminiText(decoded) ?? 'Connected';
+            return (
+              ok: true,
+              message: 'Gemini Working ($model)! Reply: ${reply.replaceAll('\n', ' ').trim()}',
+            );
+          }
+          String detail = 'HTTP ${resp.statusCode}';
+          try {
+            final errJson = jsonDecode(resp.body);
+            final msg = errJson['error']?['message'];
+            if (msg is String && msg.isNotEmpty) {
+              detail = 'HTTP ${resp.statusCode}: ${msg.split('\n').first}';
+            }
+          } catch (_) {}
+          lastErr = '$model ($detail)';
+        } catch (e) {
+          lastErr = '$model ($e)';
+        }
+      }
+      return (ok: false, message: 'Gemini Failed: $lastErr');
+    } finally {
+      client.close(force: true);
+    }
+  }
 
   /// Parses Gemini reply cleanly whether returned as JSON array, JSON object, `id|||text`, or `1. text`
   static Map<int, String> _parseGeminiIndexedLines(String rawText, int maxCount) {
@@ -635,53 +748,52 @@ class AiToolsService {
       for (final model in _geminiModelCascade) {
         if (_cancelRequested) return 'Gemini Error: Cancelled';
         try {
-          final uri = Uri.https(
-            'generativelanguage.googleapis.com',
-            '/v1beta/models/$model:generateContent',
-            {'key': key},
-          );
+          final genCfg = <String, dynamic>{
+            'temperature': 0.1,
+            'responseMimeType': 'application/json',
+          };
+          if (model.startsWith('gemini-2.5')) {
+            genCfg['thinkingConfig'] = {'thinkingBudget': 0};
+          }
 
-          final req = await client.postUrl(uri);
-          req.headers.contentType = ContentType.json;
-          req.write(jsonEncode({
-            'contents': [
-              {
-                'parts': [
-                  {
-                    'inline_data': {
-                      'mime_type': 'audio/mp3',
-                      'data': base64Audio,
-                    }
-                  },
-                  {'text': instruction},
-                ]
-              }
-            ],
-            'generationConfig': {
-              'temperature': 0.1,
-              'responseMimeType': 'application/json',
+          final resp = await _postGeminiJson(
+            client: client,
+            model: model,
+            apiKey: key,
+            payload: {
+              'contents': [
+                {
+                  'parts': [
+                    {
+                      'inline_data': {
+                        'mime_type': 'audio/mp3',
+                        'data': base64Audio,
+                      }
+                    },
+                    {'text': instruction},
+                  ]
+                }
+              ],
+              'generationConfig': genCfg,
             },
-          }));
-
-          final res = await req.close().timeout(const Duration(seconds: 75));
-          final body = await res.transform(utf8.decoder).join();
-          if (res.statusCode != 200) {
-            String detail = 'HTTP ${res.statusCode}';
+            timeout: const Duration(seconds: 80),
+          );
+          if (resp.statusCode != 200) {
+            String detail = 'HTTP ${resp.statusCode}';
             try {
-              final errJson = jsonDecode(body);
+              final errJson = jsonDecode(resp.body);
               final msg = errJson['error']?['message'];
               if (msg is String && msg.isNotEmpty) {
-                detail = 'HTTP ${res.statusCode}: ${msg.split('\n').first}';
+                detail = 'HTTP ${resp.statusCode}: ${msg.split('\n').first}';
               }
             } catch (_) {}
             lastError = '$model ($detail)';
             continue;
           }
 
-          final decoded = jsonDecode(body);
-          final text =
-              decoded['candidates']?[0]?['content']?['parts']?[0]?['text'];
-          if (text is! String || text.trim().isEmpty) {
+          final decoded = jsonDecode(resp.body);
+          final text = _extractGeminiText(decoded);
+          if (text == null || text.isEmpty) {
             lastError = '$model (Empty AI reply)';
             continue;
           }
@@ -2440,39 +2552,46 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
           return (lines: null, error: 'Cancelled', model: null);
         }
         try {
-          final uri = Uri.https(
-            'generativelanguage.googleapis.com',
-            '/v1beta/models/$model:generateContent',
-            {'key': key},
-          );
+          final genCfg = <String, dynamic>{
+            'temperature': 0.1,
+            'responseMimeType': 'application/json',
+          };
+          if (model.startsWith('gemini-2.5')) {
+            genCfg['thinkingConfig'] = {'thinkingBudget': 0};
+          }
 
-          final req = await client.postUrl(uri);
-          req.headers.contentType = ContentType.json;
-          req.write(jsonEncode({
-            'contents': [
-              {
-                'parts': [
-                  {'text': prompt}
-                ]
-              }
-            ],
-            'generationConfig': {
-              'temperature': 0.1,
-              'responseMimeType': 'application/json',
+          final resp = await _postGeminiJson(
+            client: client,
+            model: model,
+            apiKey: key,
+            payload: {
+              'contents': [
+                {
+                  'parts': [
+                    {'text': prompt}
+                  ]
+                }
+              ],
+              'generationConfig': genCfg,
             },
-          }));
-
-          final res = await req.close().timeout(const Duration(seconds: 35));
-          final body = await res.transform(utf8.decoder).join();
-          if (res.statusCode != 200) {
-            lastErr = '$model HTTP ${res.statusCode}';
+            timeout: const Duration(seconds: 40),
+          );
+          if (resp.statusCode != 200) {
+            String detail = 'HTTP ${resp.statusCode}';
+            try {
+              final errJson = jsonDecode(resp.body);
+              final msg = errJson['error']?['message'];
+              if (msg is String && msg.isNotEmpty) {
+                detail = 'HTTP ${resp.statusCode}: ${msg.split('\n').first}';
+              }
+            } catch (_) {}
+            lastErr = '$model ($detail)';
             continue;
           }
 
-          final decoded = jsonDecode(body);
-          final text =
-              decoded['candidates']?[0]?['content']?['parts']?[0]?['text'];
-          if (text is! String || text.trim().isEmpty) {
+          final decoded = jsonDecode(resp.body);
+          final text = _extractGeminiText(decoded);
+          if (text == null || text.isEmpty) {
             lastErr = '$model Empty reply';
             continue;
           }
@@ -2500,31 +2619,14 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     }
   }
 
+  /// Converts Urdu SRT lines using our curated 4,352-word + 214-phrase Pakistani Roman Urdu engine directly.
+  /// (No longer hijacked by Google Translate dt=rm which produced awkward IPA like "mīṉ" -> "min"!)
   static Future<void> _convertSrtToRomanUrdu(String srtPath) async {
     final captions = await loadCaptionsFromSrt(srtPath);
     if (captions.isEmpty) return;
 
-    const batchSize = 15;
-    for (int i = 0; i < captions.length; i += batchSize) {
-      final end = (i + batchSize).clamp(0, captions.length);
-      final batch = captions.sublist(i, end);
-      final rawLines = batch
-          .map((c) => c.text.replaceAll('\n', ' ').trim())
-          .toList();
-
-      final onlineLines = await _fetchOnlineRomanUrduBatch(rawLines);
-      if (onlineLines != null && onlineLines.length == batch.length) {
-        for (int j = 0; j < batch.length; j++) {
-          final cleaned = onlineLines[j].trim();
-          batch[j].text = cleaned.isNotEmpty
-              ? _finalizeRomanUrduLine(cleaned)
-              : _finalizeRomanUrduLine(batch[j].text);
-        }
-      } else {
-        for (final cap in batch) {
-          cap.text = _finalizeRomanUrduLine(cap.text);
-        }
-      }
+    for (final cap in captions) {
+      cap.text = _finalizeRomanUrduLine(cap.text);
     }
 
     await saveCaptionsToSrt(srtPath, captions);
@@ -2759,7 +2861,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       'ہے': 'hai', 'ہیں': 'hain', 'ہو': 'ho', 'ہوں': 'hoon',
       'تھا': 'tha', 'تھی': 'thi', 'تھے': 'the', 'تھیں': 'thin',
       'کو': 'ko', 'کا': 'ka', 'کی': 'ki', 'کے': 'ke',
-      'میں': 'mein', 'پر': 'par', 'پہ': 'pe', 'پے': 'pe',
+      'میں': 'main', 'پر': 'par', 'پہ': 'pe', 'پے': 'pe',
       'سے': 'se', 'نے': 'ne', 'یہ': 'yeh', 'وہ': 'woh',
       'اس': 'is', 'ان': 'un', 'اسے': 'ise', 'انہیں': 'unhein',
       'انھیں': 'unhein', 'اسکا': 'iska', 'اسکی': 'iski', 'اسکے': 'iske',
