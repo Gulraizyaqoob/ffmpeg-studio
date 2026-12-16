@@ -4260,9 +4260,12 @@ class _HomeScreenState extends State<HomeScreen>
               validLoaded.isNotEmpty ? validLoaded.first.id : null;
           _captionStyle.isVisible = true;
           _captionStyle.isRtl = (_whisperLang == 'ur' || _whisperLang == 'ar');
+          final reportSuffix = AiToolsService.lastCaptionReport.isNotEmpty
+              ? ' • ${AiToolsService.lastCaptionReport}'
+              : '';
           _statusMessage = keptOutside.isNotEmpty
-              ? 'Updated ${validLoaded.length} captions for "${activeClip.name}" (${keptOutside.length} other captions preserved!)'
-              : 'Added ${validLoaded.length} captions to C1 Track!';
+              ? 'Updated ${validLoaded.length} captions$reportSuffix'
+              : 'Added ${validLoaded.length} captions$reportSuffix';
           _showStatusCard = true;
         });
       }
@@ -9009,19 +9012,53 @@ class _HomeScreenState extends State<HomeScreen>
                 },
               ),
               if (_geminiProofread) ...[
-                TextField(
-                  controller: _geminiKeyController,
-                  obscureText: true,
-                  style: const TextStyle(fontSize: 11),
-                  decoration: const InputDecoration(
-                    labelText: 'Gemini Free API Key (AIza...)',
-                    prefixIcon: Icon(Icons.key_rounded,
-                        size: 14, color: Color(0xFF06B6D4)),
-                  ),
-                  onChanged: (v) {
-                    AiToolsService.geminiApiKey = v.trim();
-                    AiToolsService.saveGeminiSettings();
-                  },
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _geminiKeyController,
+                        obscureText: true,
+                        style: const TextStyle(fontSize: 11),
+                        decoration: const InputDecoration(
+                          labelText: 'Gemini Free API Key (AIza...)',
+                          prefixIcon: Icon(Icons.key_rounded,
+                              size: 14, color: Color(0xFF06B6D4)),
+                        ),
+                        onChanged: (v) {
+                          AiToolsService.geminiApiKey = v.trim();
+                          AiToolsService.saveGeminiSettings();
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Tooltip(
+                      message: 'Test Gemini API Key right now',
+                      child: OutlinedButton(
+                        onPressed: _isAnyBusy
+                            ? null
+                            : () async {
+                                AiToolsService.geminiApiKey =
+                                    _geminiKeyController.text.trim();
+                                AiToolsService.saveGeminiSettings();
+                                _setStatus('Testing Gemini API Key...');
+                                final res =
+                                    await AiToolsService.testGeminiApiKey();
+                                if (mounted) {
+                                  _setStatus(res.message);
+                                }
+                              },
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFF06B6D4),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 7),
+                          minimumSize: const Size(0, 32),
+                        ),
+                        child: const Text('Test',
+                            style: TextStyle(
+                                fontSize: 10, fontWeight: FontWeight.bold)),
+                      ),
+                    ),
+                  ],
                 ),
                 const SizedBox(height: 4),
               ],
