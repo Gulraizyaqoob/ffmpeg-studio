@@ -161,6 +161,18 @@ class ShortcutRegistry {
           shift: true,
         ),
         ShortcutBinding(
+          id: 'prev_marker',
+          label: 'Jump to Previous Marker',
+          category: 'Timeline',
+          keyId: LogicalKeyboardKey.bracketLeft.keyId,
+        ),
+        ShortcutBinding(
+          id: 'next_marker',
+          label: 'Jump to Next Marker',
+          category: 'Timeline',
+          keyId: LogicalKeyboardKey.bracketRight.keyId,
+        ),
+        ShortcutBinding(
           id: 'nest_layers',
           label: 'Nest Selected Layers',
           category: 'Timeline',
@@ -381,6 +393,8 @@ class ShortcutHandler extends StatefulWidget {
   final VoidCallback onToggleFullScreen;
   final VoidCallback onExitFullScreen;
   final VoidCallback? onAddMarker;
+  final VoidCallback? onPrevMarker;
+  final VoidCallback? onNextMarker;
   final VoidCallback? onNestLayers;
   final Widget child;
 
@@ -401,6 +415,8 @@ class ShortcutHandler extends StatefulWidget {
     required this.onToggleFullScreen,
     required this.onExitFullScreen,
     this.onAddMarker,
+    this.onPrevMarker,
+    this.onNextMarker,
     this.onNestLayers,
     required this.child,
   });
@@ -510,6 +526,12 @@ class _ShortcutHandlerState extends State<ShortcutHandler> {
             return true;
           case 'add_marker':
             widget.onAddMarker?.call();
+            return true;
+          case 'prev_marker':
+            widget.onPrevMarker?.call();
+            return true;
+          case 'next_marker':
+            widget.onNextMarker?.call();
             return true;
           case 'nest_layers':
             widget.onNestLayers?.call();
