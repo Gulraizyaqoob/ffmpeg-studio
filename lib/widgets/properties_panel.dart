@@ -306,14 +306,13 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     required int currentIndex,
     required void Function(int) onSelect,
   }) {
-    final th = StudioTheme.current;
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.all(2.5),
+      padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
-        color: th.bgInput,
-        borderRadius: BorderRadius.circular(7),
-        border: Border.all(color: th.border),
+        color: const Color(0xFF090E1A),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: Colors.white.withAlpha(18)),
       ),
       child: Row(
         children: [
@@ -321,32 +320,28 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
             Expanded(
               child: InkWell(
                 onTap: () => onSelect(t.index),
-                borderRadius: BorderRadius.circular(5),
+                borderRadius: BorderRadius.circular(6),
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 140),
-                  padding:
-                      const EdgeInsets.symmetric(vertical: 5, horizontal: 4),
+                  padding: const EdgeInsets.symmetric(vertical: 5.5, horizontal: 4),
                   decoration: BoxDecoration(
-                    color: currentIndex == t.index
-                        ? th.accent.withAlpha(34)
-                        : Colors.transparent,
-                    borderRadius: BorderRadius.circular(5),
-                    border: Border.all(
-                      color: currentIndex == t.index
-                          ? th.accent.withAlpha(115)
-                          : Colors.transparent,
-                      width: 0.9,
-                    ),
+                    gradient: currentIndex == t.index
+                        ? const LinearGradient(
+                            colors: [Color(0xFF06B6D4), Color(0xFF7C3AED)],
+                          )
+                        : null,
+                    color: currentIndex == t.index ? null : Colors.transparent,
+                    borderRadius: BorderRadius.circular(6),
                   ),
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
                       Icon(
                         t.icon,
-                        size: 12,
+                        size: 12.5,
                         color: currentIndex == t.index
-                            ? th.accentSoft
-                            : th.textMuted,
+                            ? Colors.white
+                            : Colors.white60,
                       ),
                       const SizedBox(width: 4),
                       Text(
@@ -354,20 +349,22 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                         style: TextStyle(
                           fontSize: 10.5,
                           fontWeight: currentIndex == t.index
-                              ? FontWeight.w600
+                              ? FontWeight.bold
                               : FontWeight.w500,
                           color: currentIndex == t.index
-                              ? th.textPrimary
-                              : th.textMuted,
+                              ? Colors.white
+                              : Colors.white60,
                         ),
                       ),
                       if (t.hasBadge) ...[
                         const SizedBox(width: 4),
                         Container(
-                          width: 5.5,
-                          height: 5.5,
+                          width: 6,
+                          height: 6,
                           decoration: BoxDecoration(
-                            color: th.accent,
+                            color: currentIndex == t.index
+                                ? const Color(0xFFFACC15)
+                                : const Color(0xFF22C55E),
                             shape: BoxShape.circle,
                           ),
                         ),
@@ -394,14 +391,13 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     bool defaultOpen = true,
   }) {
     final open = _isExpanded(cardKey, defaultOpen: defaultOpen);
-    final th = StudioTheme.current;
     return Container(
       margin: const EdgeInsets.only(bottom: 7),
       decoration: BoxDecoration(
-        color: th.bgSurface,
-        borderRadius: BorderRadius.circular(8),
+        color: const Color(0xFF0F172A),
+        borderRadius: BorderRadius.circular(9),
         border: Border.all(
-          color: isActive ? th.accent.withAlpha(80) : th.border,
+          color: isActive ? accent.withAlpha(95) : Colors.white.withAlpha(16),
         ),
       ),
       child: Column(
@@ -410,19 +406,22 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
           InkWell(
             onTap: () => _toggleCard(cardKey, defaultOpen: defaultOpen),
             borderRadius: BorderRadius.vertical(
-              top: const Radius.circular(8),
-              bottom: Radius.circular(open ? 0 : 8),
+              top: const Radius.circular(9),
+              bottom: Radius.circular(open ? 0 : 9),
             ),
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
               decoration: BoxDecoration(
-                color: open ? th.bgHeader : th.bgSurface,
+                color: open
+                    ? const Color(0xFF131D33)
+                    : const Color(0xFF0F172A),
                 borderRadius: BorderRadius.vertical(
-                  top: const Radius.circular(8),
-                  bottom: Radius.circular(open ? 0 : 8),
+                  top: const Radius.circular(9),
+                  bottom: Radius.circular(open ? 0 : 9),
                 ),
                 border: open
-                    ? Border(bottom: BorderSide(color: th.border))
+                    ? Border(
+                        bottom: BorderSide(color: Colors.white.withAlpha(14)))
                     : null,
               ),
               child: Row(
@@ -672,15 +671,11 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
           constraints: const BoxConstraints(minWidth: 26),
           padding: EdgeInsets.symmetric(horizontal: width != null ? 0 : 7),
           decoration: BoxDecoration(
-            color: active
-                ? StudioTheme.current.accent.withAlpha(36)
-                : StudioTheme.current.bgInput,
+            color: active ? activeColor.withAlpha(48) : const Color(0xFF0A101F),
             borderRadius: BorderRadius.circular(5),
             border: Border.all(
-              color: active
-                  ? StudioTheme.current.accent.withAlpha(150)
-                  : StudioTheme.current.border,
-              width: active ? 1.1 : 0.85,
+              color: active ? activeColor : Colors.white.withAlpha(22),
+              width: active ? 1.2 : 0.9,
             ),
           ),
           child: Row(
@@ -751,12 +746,12 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
       margin: const EdgeInsets.only(top: 4),
       padding: const EdgeInsets.all(7),
       decoration: BoxDecoration(
-        color: StudioTheme.current.bgInput,
+        color: const Color(0xFF0A1020),
         borderRadius: BorderRadius.circular(7),
         border: Border.all(
           color: fx.keyframes.isNotEmpty
               ? const Color(0xFFFACC15).withAlpha(90)
-              : StudioTheme.current.border,
+              : Colors.white.withAlpha(14),
         ),
       ),
       child: Column(
@@ -1541,10 +1536,10 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                         widget.onChanged();
                       },
               ),
-              if (style.animationTemplate == 'karaoke') ...[
+              if (style.usesHighlightColor) ...[
                 const SizedBox(height: 8),
                 StudioColorSwatchButton(
-                  label: 'Karaoke Highlight Color',
+                  label: 'Highlight / Accent Color',
                   color: ColorUtils.parseColor(style.karaokeHighlightColorHex,
                       fallback: const Color(0xFF06B6D4)),
                   enabled: !widget.isProcessing,
@@ -2868,9 +2863,10 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                         child: Container(
                           padding: const EdgeInsets.all(2.5),
                           decoration: BoxDecoration(
-                            color: StudioTheme.current.bgInput,
+                            color: const Color(0xFF080D1A),
                             borderRadius: BorderRadius.circular(6),
-                            border: Border.all(color: StudioTheme.current.border),
+                            border:
+                                Border.all(color: Colors.white.withAlpha(18)),
                           ),
                           child: Row(
                             children: [
@@ -3855,12 +3851,12 @@ class _EditableValueBadgeState extends State<_EditableValueBadge> {
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
             decoration: BoxDecoration(
-              color: StudioTheme.current.bgInput,
+              color: const Color(0xFF090E1A),
               borderRadius: BorderRadius.circular(4),
               border: Border.all(
                 color: widget.isModified
-                    ? StudioTheme.current.accent.withAlpha(135)
-                    : StudioTheme.current.border,
+                    ? widget.activeColor.withAlpha(135)
+                    : Colors.white.withAlpha(24),
               ),
             ),
             child: Text(
