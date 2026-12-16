@@ -685,6 +685,84 @@ class FFmpegService {
   /// Generates an animated .ASS subtitle file supporting ALL 6 animation templates
   /// (including CapCut Word-by-Word Karaoke), smooth rounded vector background boxes
   /// (fixes broken Urdu/Nastaleeq boxes), custom colors, stroke outline & RTL fonts
+  /// Formats integer centiseconds (1/100s) directly to ASS time `H:MM:SS.CC`
+  static String _formatCsToAssTime(int totalCs) {
+    final safe = totalCs.clamp(0, 3599999);
+    final hours = safe ~/ 360000;
+    final mins = (safe % 360000) ~/ 6000;
+    final secs = (safe % 6000) ~/ 100;
+    final cs = safe % 100;
+    return '$hours:'
+        '${mins.toString().padLeft(2, '0')}:'
+        '${secs.toString().padLeft(2, '0')}.'
+        '${cs.toString().padLeft(2, '0')}';
+  }
+
+  /// Strict De-Overlap & De-Duplicate Sanitizer for ASS Export:
+  /// Guarantees captions are strictly sorted, non-overlapping at centisecond precision,
+  /// and never emit duplicate back-to-back lines that flash twice in libass!
+  static List<({int startCs, int endCs, String text})> _sanitizeCaptionsForAss(
+    List<CaptionItem> captions,
+  ) {
+    final sorted = captions
+        .map((c) => (
+              startCs: (c.startSec.clamp(0.0, 35999.0) * 100).round(),
+              endCs: (c.endSec.clamp(0.0, 35999.0) * 100).round(),
+              text: c.text
+                  .trim()
+                  .replaceAll('{', '(')
+                  .replaceAll('}', ')')
+                  .replaceAll('\r\n', '\n'),
+            ))
+        .where((e) => e.text.isNotEmpty)
+        .toList()
+      ..sort((a, b) {
+        final cmp = a.startCs.compareTo(b.startCs);
+        return cmp != 0 ? cmp : a.endCs.compareTo(b.endCs);
+      });
+
+    final clean = <({int startCs, int endCs, String text})>[];
+    for (final item in sorted) {
+      int st = item.startCs;
+      int en = item.endCs > st + 4 ? item.endCs : st + 15;
+
+      if (clean.isNotEmpty) {
+        final prev = clean.last;
+        // Skip accidental near-duplicate identical text emitted back-to-back (< 250ms apart)
+        if (prev.text == item.text && (st - prev.endCs).abs() <= 25) {
+          clean[clean.length - 1] = (
+            startCs: prev.startCs,
+            endCs: math.max(prev.endCs, en),
+            text: prev.text,
+          );
+          continue;
+        }
+        // Strictly eliminate ANY overlap so libass NEVER draws two captions on the same frame
+        if (prev.endCs > st) {
+          if (st - prev.startCs >= 10) {
+            clean[clean.length - 1] = (
+              startCs: prev.startCs,
+              endCs: st,
+              text: prev.text,
+            );
+          } else {
+            st = prev.endCs;
+            if (en <= st + 4) en = st + 15;
+          }
+        }
+      }
+      if (en > st) {
+        clean.add((startCs: st, endCs: en, text: item.text));
+      }
+    }
+    return clean;
+  }
+
+  /// Generates an animated .ASS subtitle file supporting ALL 26 animation templates:
+  /// - Uses NATIVE Single-Dialogue ASS Karaoke (`KaraokeStyle` + `\k`) for Word-by-Word Karaoke
+  ///   so exported lines NEVER flicker, blink, or appear twice!
+  /// - Uses strict centisecond De-Overlap + Exact Boundary Lock for all other word animations
+  /// - Smooth rounded vector background boxes (fixes broken Urdu/Nastaleeq boxes), stroke & RTL
   static Future<String> generateAnimatedAssFile(
     List<CaptionItem> captions,
     CaptionTrackStyle style,
@@ -707,6 +785,7 @@ class FFmpegService {
     final bgCol = ColorUtils.parseColor(style.bgColorHex);
 
     final primaryAss = ColorUtils.toAssColor(primaryCol);
+    final hiAss = ColorUtils.toAssColor(hiCol);
     final strokeAss = ColorUtils.toAssColor(strokeCol);
     final bgAss = ColorUtils.toAssColorWithOpacity(bgCol, style.bgOpacity);
 
@@ -724,16 +803,14 @@ class FFmpegService {
     final yPx = (style.yPosition.clamp(0.10, 0.94) * playResY).round();
     final tpl = style.animationTemplate;
     final isPill = tpl == 'highlight_pill';
-    const wordAnimTemplates = {
-      'karaoke',
+    const sliceWordTemplates = {
       'word_pop',
       'word_box',
       'word_glow',
       'word_reveal',
       'word_underline',
-      'typewriter',
     };
-    final isWordAnim = wordAnimTemplates.contains(tpl);
+    final isSliceWordAnim = sliceWordTemplates.contains(tpl);
     final isGlowStyle = tpl == 'neon_glow' || tpl == 'word_glow';
     final drawBox =
         (style.hasBackgroundBox || isPill) && style.bgOpacity > 0.04;
@@ -846,6 +923,7 @@ class FFmpegService {
 
     final animInner = buildAnimInnerTag();
     final animTag = '{$animInner}';
+    final cleanCaps = _sanitizeCaptionsForAss(captions);
 
     final buf = StringBuffer();
     buf.writeln('[Script Info]');
@@ -872,21 +950,23 @@ class FFmpegService {
     buf.writeln(
         'Style: TextStyle,$fontName,$assFontSize,$primaryAss,&H000000FF,$strokeAss,&H80000000,$boldFlag,0,0,0,100,100,0,0,1,${assStroke.toStringAsFixed(1)},${style.hasStroke ? 1 : 2},5,60,60,40,1');
 
+    // Layer 2 (Native Karaoke): Single-Event Zero-Flicker Karaoke Style
+    // PrimaryColour = Highlighted/Spoken Color, SecondaryColour = Base/Unspoken Text Color
+    buf.writeln(
+        'Style: KaraokeStyle,$fontName,$assFontSize,$hiAss,$primaryAss,$strokeAss,&H80000000,$boldFlag,0,0,0,100,100,0,0,1,${assStroke.toStringAsFixed(1)},${style.hasStroke ? 1 : 2},5,60,60,40,1');
+
     buf.writeln();
     buf.writeln('[Events]');
     buf.writeln(
         'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text');
 
-    for (final cap in captions) {
-      final safeRaw = cap.text
-          .trim()
-          .replaceAll('{', '(')
-          .replaceAll('}', ')')
-          .replaceAll('\r\n', '\n');
-      if (safeRaw.isEmpty) continue;
-
-      final startStr = CaptionItem.formatSecToAssTime(cap.startSec);
-      final endStr = CaptionItem.formatSecToAssTime(cap.endSec);
+    for (final cap in cleanCaps) {
+      final safeRaw = cap.text;
+      final startCs = cap.startCs;
+      final endCs = cap.endCs;
+      final totalCs = (endCs - startCs).clamp(1, 3599999);
+      final startStr = _formatCsToAssTime(startCs);
+      final endStr = _formatCsToAssTime(endCs);
       final rtlPrefix = style.isRtl ? '\u200F' : '';
 
       // Layer 0: Continuous smooth rounded vector background box
@@ -899,24 +979,50 @@ class FFmpegService {
         );
       }
 
-      // Layer 1-2: Word-by-Word / Typewriter / Standard + Neon Glow Captions
-      if (tpl == 'typewriter') {
+      // Layer 2: NATIVE SINGLE-DIALOGUE KARAOKE (100% zero-flicker, zero double-lines!)
+      if (tpl == 'karaoke') {
+        final words = safeRaw
+            .replaceAll('\n', ' ')
+            .trim()
+            .split(RegExp(r'\s+'))
+            .where((w) => w.isNotEmpty)
+            .toList();
+        if (words.isEmpty) continue;
+
+        final kBuf = StringBuffer('{\\an5\\pos($centerX,$yPx)}$rtlPrefix');
+        int usedCs = 0;
+        for (int i = 0; i < words.length; i++) {
+          final nextUsedCs = (i == words.length - 1)
+              ? totalCs
+              : ((totalCs * (i + 1)) / words.length).round().clamp(usedCs + 1, totalCs);
+          final durCs = (nextUsedCs - usedCs).clamp(1, totalCs);
+          usedCs = nextUsedCs;
+          final sep = i == words.length - 1 ? '' : ' ';
+          kBuf.write('{\\k$durCs}${words[i]}$sep');
+        }
+        buf.writeln(
+          'Dialogue: 2,$startStr,$endStr,KaraokeStyle,,0,0,0,,$kBuf',
+        );
+      } else if (tpl == 'typewriter') {
         final hasRtl = style.isRtl || rtlRx.hasMatch(safeRaw);
         if (hasRtl) {
-          // For Urdu/Arabic RTL script, reveal word-by-word so cursive ligatures stay intact
           final words = safeRaw
               .replaceAll('\n', ' ')
               .trim()
               .split(RegExp(r'\s+'))
               .where((w) => w.isNotEmpty)
               .toList();
-          final dur = (cap.endSec - cap.startSec).clamp(0.1, 9999.0);
-          final step = dur / math.max(1, words.length);
+          if (words.isEmpty) continue;
+          int prevCs = startCs;
           for (int i = 0; i < words.length; i++) {
-            final sStart =
-                CaptionItem.formatSecToAssTime(cap.startSec + i * step);
-            final sEnd = CaptionItem.formatSecToAssTime(
-                i == words.length - 1 ? cap.endSec : cap.startSec + (i + 1) * step);
+            final nextCs = (i == words.length - 1)
+                ? endCs
+                : (startCs + ((totalCs * (i + 1)) / words.length).round())
+                    .clamp(prevCs + 1, endCs);
+            if (nextCs <= prevCs) continue;
+            final sStart = _formatCsToAssTime(prevCs);
+            final sEnd = _formatCsToAssTime(nextCs);
+            prevCs = nextCs;
             final shown = words.sublist(0, i + 1).join(' ');
             buf.writeln(
               'Dialogue: 2,$sStart,$sEnd,TextStyle,,0,0,0,,'
@@ -926,15 +1032,20 @@ class FFmpegService {
         } else {
           final flat = safeRaw.replaceAll('\n', ' ');
           final chars = flat.runes.map((r) => String.fromCharCode(r)).toList();
-          final dur = (cap.endSec - cap.startSec).clamp(0.1, 9999.0);
-          final typeDur = math.min(dur * 0.85, math.max(0.25, chars.length * 0.045));
+          if (chars.isEmpty) continue;
+          final typeCs = math.min((totalCs * 0.85).round(), math.max(25, chars.length * 4));
           final stepCount = chars.length.clamp(1, 48);
+          int prevCs = startCs;
           for (int k = 1; k <= stepCount; k++) {
             final charEnd = ((k / stepCount) * chars.length).ceil().clamp(1, chars.length);
-            final sStart = CaptionItem.formatSecToAssTime(
-                cap.startSec + ((k - 1) / stepCount) * typeDur);
-            final sEnd = CaptionItem.formatSecToAssTime(
-                k == stepCount ? cap.endSec : cap.startSec + (k / stepCount) * typeDur);
+            final nextCs = (k == stepCount)
+                ? endCs
+                : (startCs + ((typeCs * k) / stepCount).round())
+                    .clamp(prevCs + 1, endCs);
+            if (nextCs <= prevCs) continue;
+            final sStart = _formatCsToAssTime(prevCs);
+            final sEnd = _formatCsToAssTime(nextCs);
+            prevCs = nextCs;
             final shown = chars.sublist(0, charEnd).join();
             buf.writeln(
               'Dialogue: 2,$sStart,$sEnd,TextStyle,,0,0,0,,'
@@ -942,7 +1053,7 @@ class FFmpegService {
             );
           }
         }
-      } else if (isWordAnim) {
+      } else if (isSliceWordAnim) {
         final words = safeRaw
             .replaceAll('\n', ' ')
             .trim()
@@ -951,16 +1062,17 @@ class FFmpegService {
             .toList();
 
         if (words.isEmpty) continue;
-        final dur = (cap.endSec - cap.startSec).clamp(0.1, 9999.0);
-        final step = dur / words.length;
+        int prevCs = startCs;
 
         for (int i = 0; i < words.length; i++) {
-          final sliceStart = cap.startSec + (i * step);
-          final sliceEnd = (i == words.length - 1)
-              ? cap.endSec
-              : (cap.startSec + ((i + 1) * step));
-          final sStartStr = CaptionItem.formatSecToAssTime(sliceStart);
-          final sEndStr = CaptionItem.formatSecToAssTime(sliceEnd);
+          final nextCs = (i == words.length - 1)
+              ? endCs
+              : (startCs + ((totalCs * (i + 1)) / words.length).round())
+                  .clamp(prevCs + 1, endCs);
+          if (nextCs <= prevCs) continue;
+          final sStartStr = _formatCsToAssTime(prevCs);
+          final sEndStr = _formatCsToAssTime(nextCs);
+          prevCs = nextCs;
 
           String buildWordSliceLine() {
             final before = i > 0 ? words.sublist(0, i).join(' ') : '';
@@ -970,12 +1082,10 @@ class FFmpegService {
 
             switch (tpl) {
               case 'word_pop':
-                // Hormozi style: ONLY current active word pops big in highlight color!
                 final bStr = before.isEmpty ? '' : '{\\1c$baseBgr}$before ';
                 final aStr = after.isEmpty ? '' : ' {\\1c$baseBgr}$after';
                 return '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$bStr{\\1c$hiBgr\\fscx116\\fscy116\\t(0,110,\\fscx108\\fscy108)}$cur{\\fscx100\\fscy100}$aStr';
               case 'word_box':
-                // Active word gets bold colored highlight halo box + crisp white text
                 final bStr = before.isEmpty ? '' : '{\\1c$baseBgr}$before ';
                 final aStr = after.isEmpty ? '' : ' {\\1c$baseBgr}$after';
                 return '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$bStr{\\1c&HFFFFFF&\\3c$hiBgr\\bord9\\blur1\\fscx108\\fscy108}$cur{\\1c$baseBgr\\3c${_toAssInlineBgr(strokeCol)}\\bord${assStroke.toStringAsFixed(1)}\\blur0\\fscx100\\fscy100}$aStr';
@@ -987,15 +1097,10 @@ class FFmpegService {
                 final revealed = words.sublist(0, i + 1).join(' ');
                 return '{\\an5\\pos($centerX,$yPx)\\fscx92\\fscy92\\t(0,95,\\fscx103\\fscy103)\\t(95,160,\\fscx100\\fscy100)}$rtlPrefix{\\1c$hiBgr}$revealed';
               case 'word_underline':
+              default:
                 final bStr = before.isEmpty ? '' : '{\\1c$baseBgr\\u0}$before ';
                 final aStr = after.isEmpty ? '' : ' {\\1c$baseBgr\\u0}$after';
                 return '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$bStr{\\1c$hiBgr\\u1\\fscx106\\fscy106}$cur{\\u0\\fscx100\\fscy100}$aStr';
-              case 'karaoke':
-              default:
-                final spokenPart = words.sublist(0, i + 1).join(' ');
-                return after.isEmpty
-                    ? '{\\an5\\pos($centerX,$yPx)}$rtlPrefix{\\1c$hiBgr}$spokenPart'
-                    : '{\\an5\\pos($centerX,$yPx)}$rtlPrefix{\\1c$hiBgr}$spokenPart{\\1c$baseBgr} $after';
             }
           }
 
@@ -1006,17 +1111,14 @@ class FFmpegService {
       } else {
         final cleanText = safeRaw.replaceAll('\n', r'\N');
         if (isGlowStyle) {
-          // Layer 1: Soft Neon Glow Aura behind crisp text
           buf.writeln(
             'Dialogue: 1,$startStr,$endStr,GlowStyle,,0,0,0,,'
             '{$animInner\\1c$hiBgr\\3c$hiBgr\\bord10\\blur9\\1a&H75&\\3a&H55&}$rtlPrefix$cleanText',
           );
         } else if (tpl == 'glitch_flicker') {
-          // Brief cyan/accent chromatic ghost offset during first 160ms
-          final gEnd = CaptionItem.formatSecToAssTime(
-              math.min(cap.endSec, cap.startSec + 0.16));
+          final gEndStr = _formatCsToAssTime(math.min(endCs, startCs + 16));
           buf.writeln(
-            'Dialogue: 1,$startStr,$gEnd,GlowStyle,,0,0,0,,'
+            'Dialogue: 1,$startStr,$gEndStr,GlowStyle,,0,0,0,,'
             '{\\an5\\pos(${centerX + 5},${yPx - 2})\\1c$hiBgr\\bord0\\shad0\\1a&H55&}$rtlPrefix$cleanText',
           );
         }
