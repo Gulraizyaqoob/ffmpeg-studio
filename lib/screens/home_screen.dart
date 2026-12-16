@@ -427,7 +427,7 @@ class _HomeScreenState extends State<HomeScreen>
     if (_isAnyBusy) return;
     final initialCat = _captionStyle.isRtl
         ? 'urdu'
-        : (_whisperLang == 'hi' ? 'hindi' : 'all');
+        : (AiToolsService.isDevanagariLanguage(_whisperLang) ? 'hindi' : 'all');
     final picked = await showStudioFontPickerDialog(
       context,
       currentFontName: _captionStyle.fontPresetName,
@@ -449,6 +449,308 @@ class _HomeScreenState extends State<HomeScreen>
       _loadedCaptionFontFamily = fam;
       _statusMessage = 'Caption font: ${picked.name} (Live Preview Ready)';
     });
+  }
+
+  Future<void> _openLanguagePicker() async {
+    if (_isAnyBusy) return;
+    final th = StudioTheme.current;
+    final searchCtrl = TextEditingController();
+    String query = '';
+    String tab = 'popular'; // 'popular', 'regional', 'roman', 'all'
+
+    final picked = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final entries = AiToolsService.supportedLanguages.entries.toList();
+          final q = query.trim().toLowerCase();
+
+          final filtered = entries.where((e) {
+            if (q.isNotEmpty) {
+              return e.key.toLowerCase().contains(q) ||
+                  e.value.toLowerCase().contains(q);
+            }
+            if (tab == 'popular') {
+              return AiToolsService.popularLanguageCodes.contains(e.key);
+            }
+            if (tab == 'regional') {
+              return AiToolsService.regionalLanguageCodes.contains(e.key);
+            }
+            if (tab == 'roman') {
+              return AiToolsService.isRomanMode(e.key);
+            }
+            return true;
+          }).toList();
+
+          return AlertDialog(
+            backgroundColor: th.bgPanel,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: th.borderStrong),
+            ),
+            titlePadding: const EdgeInsets.fromLTRB(16, 13, 12, 8),
+            contentPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+            title: Row(
+              children: [
+                Icon(Icons.translate_rounded, size: 18, color: th.accent),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        'Caption Language (${entries.length} Modes)',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.bold,
+                          color: th.textPrimary,
+                        ),
+                      ),
+                      Text(
+                        'All 99 Whisper Languages + Saraiki, Pashto, Sindhi, Punjabi, Bengali, Marathi & Roman Modes',
+                        style: TextStyle(fontSize: 9.5, color: th.textMuted),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => Navigator.pop(ctx, null),
+                  icon: const Icon(Icons.close_rounded, size: 18),
+                ),
+              ],
+            ),
+            content: SizedBox(
+              width: 470,
+              height: 440,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SizedBox(
+                    height: 32,
+                    child: TextField(
+                      controller: searchCtrl,
+                      autofocus: true,
+                      style: const TextStyle(fontSize: 11.5, color: Colors.white),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        filled: true,
+                        fillColor: th.bgInput,
+                        hintText:
+                            'Search language (e.g. Saraiki, Pashto, Sindhi, Roman, Bengali, Japanese)...',
+                        hintStyle: const TextStyle(
+                            fontSize: 10.5, color: Colors.white38),
+                        prefixIcon: const Icon(Icons.search_rounded,
+                            size: 16, color: Colors.white54),
+                        suffixIcon: query.isNotEmpty
+                            ? IconButton(
+                                padding: EdgeInsets.zero,
+                                icon: const Icon(Icons.close_rounded, size: 15),
+                                onPressed: () {
+                                  searchCtrl.clear();
+                                  setDialogState(() => query = '');
+                                },
+                              )
+                            : null,
+                        contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 6),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(7),
+                          borderSide: BorderSide(color: th.border),
+                        ),
+                      ),
+                      onChanged: (v) => setDialogState(() => query = v),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      for (final opt in const [
+                        (id: 'popular', label: 'Popular'),
+                        (id: 'regional', label: 'Regional (South Asia)'),
+                        (id: 'roman', label: 'Roman (ABC)'),
+                        (id: 'all', label: 'All 99+'),
+                      ])
+                        Padding(
+                          padding: const EdgeInsets.only(right: 5),
+                          child: InkWell(
+                            onTap: () => setDialogState(() => tab = opt.id),
+                            borderRadius: BorderRadius.circular(6),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 9, vertical: 4.5),
+                              decoration: BoxDecoration(
+                                color: tab == opt.id
+                                    ? th.accent.withAlpha(36)
+                                    : th.bgInput,
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(
+                                  color: tab == opt.id ? th.accent : th.border,
+                                  width: tab == opt.id ? 1.2 : 0.9,
+                                ),
+                              ),
+                              child: Text(
+                                opt.label,
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: tab == opt.id
+                                      ? FontWeight.bold
+                                      : FontWeight.w500,
+                                  color: tab == opt.id
+                                      ? th.accentSoft
+                                      : th.textMuted,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: filtered.isEmpty
+                        ? Center(
+                            child: Text(
+                              'No language matches "$query"',
+                              style: TextStyle(
+                                  fontSize: 11.5, color: th.textMuted),
+                            ),
+                          )
+                        : ListView.builder(
+                            itemCount: filtered.length,
+                            itemBuilder: (c, i) {
+                              final item = filtered[i];
+                              final isSel = item.key == _whisperLang;
+                              final isRoman =
+                                  AiToolsService.isRomanMode(item.key);
+                              final isRtl =
+                                  AiToolsService.isRtlLanguage(item.key);
+                              return Container(
+                                margin: const EdgeInsets.only(bottom: 4),
+                                decoration: BoxDecoration(
+                                  color: isSel
+                                      ? th.accent.withAlpha(28)
+                                      : th.bgInput,
+                                  borderRadius: BorderRadius.circular(7),
+                                  border: Border.all(
+                                    color: isSel ? th.accent : th.border,
+                                    width: isSel ? 1.3 : 0.85,
+                                  ),
+                                ),
+                                child: InkWell(
+                                  onTap: () => Navigator.pop(ctx, item.key),
+                                  borderRadius: BorderRadius.circular(7),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 10, vertical: 7),
+                                    child: Row(
+                                      children: [
+                                        if (isSel) ...[
+                                          Icon(Icons.check_circle_rounded,
+                                              size: 13.5, color: th.accent),
+                                          const SizedBox(width: 6),
+                                        ],
+                                        Expanded(
+                                          child: Text(
+                                            item.value,
+                                            style: TextStyle(
+                                              fontSize: 11.5,
+                                              fontWeight: isSel
+                                                  ? FontWeight.bold
+                                                  : FontWeight.w500,
+                                              color: th.textPrimary,
+                                            ),
+                                          ),
+                                        ),
+                                        if (isRoman)
+                                          Container(
+                                            margin:
+                                                const EdgeInsets.only(right: 5),
+                                            padding: const EdgeInsets.symmetric(
+                                                horizontal: 5, vertical: 1),
+                                            decoration: BoxDecoration(
+                                              color: const Color(0xFF06B6D4)
+                                                  .withAlpha(32),
+                                              borderRadius:
+                                                  BorderRadius.circular(4),
+                                            ),
+                                            child: const Text(
+                                              'ROMAN',
+                                              style: TextStyle(
+                                                fontSize: 8,
+                                                fontWeight: FontWeight.bold,
+                                                color: Color(0xFF22D3EE),
+                                              ),
+                                            ),
+                                          ),
+                                        if (isRtl)
+                                          Container(
+                                            margin:
+                                                const EdgeInsets.only(right: 5),
+                                            padding: const EdgeInsets.symmetric(
+                                                horizontal: 5, vertical: 1),
+                                            decoration: BoxDecoration(
+                                              color: const Color(0xFF22C55E)
+                                                  .withAlpha(32),
+                                              borderRadius:
+                                                  BorderRadius.circular(4),
+                                            ),
+                                            child: const Text(
+                                              'RTL',
+                                              style: TextStyle(
+                                                fontSize: 8,
+                                                fontWeight: FontWeight.bold,
+                                                color: Color(0xFF4ADE80),
+                                              ),
+                                            ),
+                                          ),
+                                        Text(
+                                          item.key,
+                                          style: TextStyle(
+                                            fontSize: 9.5,
+                                            fontFamily: 'Consolas',
+                                            color: th.textMuted,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+
+    searchCtrl.dispose();
+    if (picked == null || !mounted) return;
+
+    setState(() {
+      _whisperLang = picked;
+      final isRtl = AiToolsService.isRtlLanguage(_whisperLang);
+      _captionStyle.isRtl = isRtl;
+      if (isRtl) {
+        final nastaliq = StudioFontManager.resolvePath('Noto Nastaliq Urdu');
+        _captionStyle.fontPresetName =
+            nastaliq != null ? 'Noto Nastaliq Urdu' : 'Tahoma (Urdu/Arabic)';
+        _captionStyle.customFontPath = nastaliq;
+      } else if (AiToolsService.isDevanagariLanguage(_whisperLang)) {
+        final dev = StudioFontManager.resolvePath('Noto Sans Devanagari Bold');
+        _captionStyle.fontPresetName =
+            dev != null ? 'Noto Sans Devanagari Bold' : 'Tahoma (Urdu/Arabic)';
+        _captionStyle.customFontPath = dev;
+      }
+      final label = AiToolsService.supportedLanguages[_whisperLang] ?? _whisperLang;
+      _statusMessage = 'Caption language: $label';
+    });
+    _syncCaptionFontPreview();
   }
 
   Future<void> _openTextFontPicker({TimelineLayer? targetLayer}) async {
@@ -634,16 +936,20 @@ class _HomeScreenState extends State<HomeScreen>
         final sliceDur = totalWeight > 0
             ? totalDur * (sliceWeight / totalWeight)
             : totalDur * (sliceWords.length / words.length);
-        final nextEnd =
+        final rawEnd =
             (endIdx == words.length) ? cap.endSec : (cursor + sliceDur);
+        final actualEnd = rawEnd > cursor + 0.04
+            ? rawEnd
+            : math.min(cap.endSec, cursor + 0.04);
+        final safeEnd = actualEnd > cursor ? actualEnd : (cursor + 0.02);
 
         out.add(CaptionItem(
           id: 'cap_${stamp}_${idx++}',
           startSec: cursor,
-          endSec: nextEnd > cursor + 0.05 ? nextEnd : cursor + 0.05,
+          endSec: safeEnd,
           text: sliceWords.join(' '),
         ));
-        cursor = nextEnd;
+        cursor = safeEnd;
       }
     }
     return out;
@@ -4593,7 +4899,7 @@ class _HomeScreenState extends State<HomeScreen>
           _selectedCaptionId =
               chunkedNew.isNotEmpty ? chunkedNew.first.id : null;
           _captionStyle.isVisible = true;
-          _captionStyle.isRtl = (_whisperLang == 'ur' || _whisperLang == 'ar');
+          _captionStyle.isRtl = AiToolsService.isRtlLanguage(_whisperLang);
           final reportSuffix = AiToolsService.lastCaptionReport.isNotEmpty
               ? ' • ${AiToolsService.lastCaptionReport}'
               : '';
@@ -4691,7 +4997,7 @@ class _HomeScreenState extends State<HomeScreen>
             _selectedCaptionId = _captions.first.id;
           }
           _captionStyle.isVisible = true;
-          _captionStyle.isRtl = (_whisperLang == 'ur' || _whisperLang == 'ar');
+          _captionStyle.isRtl = AiToolsService.isRtlLanguage(_whisperLang);
           _statusMessage = 'Fixed ${_captions.length} C1 captions • ${res.report}';
           _showStatusCard = true;
         });
@@ -4758,7 +5064,9 @@ class _HomeScreenState extends State<HomeScreen>
       );
       setState(() {
         _lastOutputPath = out;
-        _statusMessage = 'Burned animated captions: ${p.basename(out)}';
+        _captionStyle.isVisible = false;
+        _statusMessage =
+            'Burned animated captions: ${p.basename(out)} (C1 hidden so next export will not double-burn)';
         _showStatusCard = true;
       });
       await _addMediaToTimeline(out, autoPlay: true);
@@ -9609,46 +9917,61 @@ class _HomeScreenState extends State<HomeScreen>
               Row(
                 children: [
                   Expanded(
-                    child: DropdownButtonFormField<String>(
-                      value: _whisperLang,
-                      isDense: true,
-                      isExpanded: true,
-                      style:
-                          const TextStyle(fontSize: 11.5, color: Colors.white),
-                      decoration: const InputDecoration(labelText: 'Language'),
-                      items: AiToolsService.supportedLanguages.entries
-                          .map((e) => DropdownMenuItem(
-                              value: e.key,
-                              child: Text(e.value,
-                                  overflow: TextOverflow.ellipsis)))
-                          .toList(),
-                      onChanged: _isAnyBusy
-                          ? null
-                          : (v) {
-                              setState(() {
-                                _whisperLang = v ?? 'auto';
-                                final isRtl =
-                                    _whisperLang == 'ur' || _whisperLang == 'ar';
-                                _captionStyle.isRtl = isRtl;
-                                if (isRtl) {
-                                  // Auto-pick Noto Nastaliq Urdu if downloaded, else Tahoma
-                                  final nastaliq = StudioFontManager.resolvePath(
-                                      'Noto Nastaliq Urdu');
-                                  _captionStyle.fontPresetName = nastaliq != null
-                                      ? 'Noto Nastaliq Urdu'
-                                      : 'Tahoma (Urdu/Arabic)';
-                                  _captionStyle.customFontPath = nastaliq;
-                                } else if (_whisperLang == 'hi') {
-                                  final dev = StudioFontManager.resolvePath(
-                                      'Noto Sans Devanagari Bold');
-                                  _captionStyle.fontPresetName = dev != null
-                                      ? 'Noto Sans Devanagari Bold'
-                                      : 'Tahoma (Urdu/Arabic)';
-                                  _captionStyle.customFontPath = dev;
-                                }
-                              });
-                              _syncCaptionFontPreview();
-                            },
+                    child: Tooltip(
+                      message:
+                          'Search all 99 Whisper Languages + Saraiki, Pashto, Sindhi, Punjabi, Bengali, Marathi & Roman Modes',
+                      child: InkWell(
+                        onTap: _isAnyBusy ? null : _openLanguagePicker,
+                        borderRadius: BorderRadius.circular(6),
+                        child: Container(
+                          height: 36,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          decoration: BoxDecoration(
+                            color: StudioTheme.current.bgInput,
+                            borderRadius: BorderRadius.circular(6),
+                            border:
+                                Border.all(color: StudioTheme.current.border),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(Icons.translate_rounded,
+                                  size: 13.5,
+                                  color: StudioTheme.current.accentSoft),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  AiToolsService
+                                          .supportedLanguages[_whisperLang] ??
+                                      _whisperLang,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 4.5, vertical: 1),
+                                decoration: BoxDecoration(
+                                  color: StudioTheme.current.accent
+                                      .withAlpha(28),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Text(
+                                  '${AiToolsService.supportedLanguages.length}',
+                                  style: TextStyle(
+                                    fontSize: 8.5,
+                                    fontWeight: FontWeight.bold,
+                                    color: StudioTheme.current.accentSoft,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                   const SizedBox(width: 6),
