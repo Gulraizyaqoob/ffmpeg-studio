@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -90,6 +91,7 @@ class _SequenceData {
   Map<String, String> layerFontFamilies;
   String? selectedLayerId;
   List<CaptionItem> captions;
+  List<CaptionItem> rawCaptions;
   String? selectedCaptionId;
   CaptionTrackStyle captionStyle;
   List<TimelineMarker> markers;
@@ -119,6 +121,7 @@ class _SequenceData {
     Map<String, String>? layerFontFamilies,
     this.selectedLayerId,
     List<CaptionItem>? captions,
+    List<CaptionItem>? rawCaptions,
     this.selectedCaptionId,
     CaptionTrackStyle? captionStyle,
     List<TimelineMarker>? markers,
@@ -141,6 +144,7 @@ class _SequenceData {
         layerStyles = layerStyles ?? {},
         layerFontFamilies = layerFontFamilies ?? {},
         captions = captions ?? [],
+        rawCaptions = rawCaptions ?? [],
         captionStyle = captionStyle ?? CaptionTrackStyle(),
         markers = markers ?? [],
         undoStack = undoStack ?? [],
@@ -185,6 +189,8 @@ class _HomeScreenState extends State<HomeScreen>
 
   // Non-Destructive C1 Captions Track & Timeline Markers
   final List<CaptionItem> _captions = [];
+  final List<CaptionItem> _rawCaptions = [];
+  bool _isDownloadingFonts = false;
   String? _selectedCaptionId;
   int _captionListRev = 0;
   final List<TimelineMarker> _markers = [];
@@ -305,7 +311,7 @@ class _HomeScreenState extends State<HomeScreen>
 
   String? _replaceAudioPath;
 
-  bool get _isAnyBusy => _isProcessing || _isCaptioning;
+  bool get _isAnyBusy => _isProcessing || _isCaptioning || _isDownloadingFonts;
 
   double get _effectivePreviewRatio {
     switch (_aspectRatioMode) {
@@ -354,11 +360,45 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+  Future<void> _syncCaptionFontPreview() async {
+    final fPath = _captionStyle.customFontPath ??
+        StudioFontManager.resolvePath(_captionStyle.fontPresetName);
+    if (fPath == null || fPath.isEmpty) return;
+    final fam = await StudioFontManager.loadFontFamily(fPath);
+    if (mounted && fam != null) {
+      setState(() => _loadedCaptionFontFamily = fam);
+    }
+  }
+
+  Future<void> _syncTextFontPreview({TimelineLayer? layer}) async {
+    final fPath = layer?.fontPath ??
+        _customFontPath ??
+        StudioFontManager.resolvePath(_selectedFontName);
+    if (fPath == null || fPath.isEmpty) return;
+    final fam = await StudioFontManager.loadFontFamily(fPath);
+    if (mounted && fam != null) {
+      setState(() {
+        if (layer != null) {
+          _layerFontFamilies[layer.id] = fam;
+        } else {
+          _loadedTextFontFamily = fam;
+          final sel = _selectedLayer;
+          if (sel != null && sel.type == 'text') {
+            _layerFontFamilies[sel.id] = fam;
+          }
+        }
+      });
+    }
+  }
+
   Future<void> _loadCustomCaptionFont(String fontPath) async {
-    final fam = await _registerLocalFont(fontPath);
+    final fam = await StudioFontManager.loadFontFamily(fontPath) ??
+        await _registerLocalFont(fontPath);
     if (fam != null && mounted) {
       setState(() {
         _captionStyle.customFontPath = fontPath;
+        _captionStyle.fontPresetName =
+            StudioFontManager.displayNameForPath(fontPath);
         _loadedCaptionFontFamily = fam;
         _statusMessage = 'Caption font loaded: ${p.basename(fontPath)}';
       });
@@ -366,10 +406,12 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _loadCustomTextFont(String fontPath) async {
-    final fam = await _registerLocalFont(fontPath);
+    final fam = await StudioFontManager.loadFontFamily(fontPath) ??
+        await _registerLocalFont(fontPath);
     if (fam != null && mounted) {
       setState(() {
         _customFontPath = fontPath;
+        _selectedFontName = StudioFontManager.displayNameForPath(fontPath);
         _loadedTextFontFamily = fam;
         final sel = _selectedLayer;
         if (sel != null && sel.type == 'text') {
@@ -378,6 +420,269 @@ class _HomeScreenState extends State<HomeScreen>
         }
         _statusMessage = 'Text font loaded: ${p.basename(fontPath)}';
       });
+    }
+  }
+
+  Future<void> _openCaptionFontPicker() async {
+    if (_isAnyBusy) return;
+    final initialCat = _captionStyle.isRtl
+        ? 'urdu'
+        : (_whisperLang == 'hi' ? 'hindi' : 'all');
+    final picked = await showStudioFontPickerDialog(
+      context,
+      currentFontName: _captionStyle.fontPresetName,
+      currentFontPath: _captionStyle.customFontPath ??
+          StudioFontManager.resolvePath(_captionStyle.fontPresetName),
+      initialCategory: initialCat,
+      onPickCustomTtf: () => _pickSingleFile(
+        FileType.custom,
+        ['ttf', 'otf'],
+        (path) => _loadCustomCaptionFont(path),
+      ),
+    );
+    if (picked == null || picked.localPath == null) return;
+    final fam = await StudioFontManager.loadFontFamily(picked.localPath);
+    if (!mounted) return;
+    setState(() {
+      _captionStyle.fontPresetName = picked.name;
+      _captionStyle.customFontPath = picked.localPath;
+      _loadedCaptionFontFamily = fam;
+      _statusMessage = 'Caption font: ${picked.name} (Live Preview Ready)';
+    });
+  }
+
+  Future<void> _openTextFontPicker({TimelineLayer? targetLayer}) async {
+    if (_isProcessing) return;
+    final curPath = targetLayer?.fontPath ??
+        _customFontPath ??
+        StudioFontManager.resolvePath(_selectedFontName);
+    final curName = targetLayer != null
+        ? StudioFontManager.displayNameForPath(targetLayer.fontPath)
+        : _selectedFontName;
+    final picked = await showStudioFontPickerDialog(
+      context,
+      currentFontName: curName,
+      currentFontPath: curPath,
+      onPickCustomTtf: () => _pickSingleFile(
+        FileType.custom,
+        ['ttf', 'otf'],
+        (path) async {
+          if (targetLayer != null) {
+            final fam = await StudioFontManager.loadFontFamily(path) ??
+                await _registerLocalFont(path);
+            if (fam != null && mounted) {
+              setState(() {
+                targetLayer.fontPath = path;
+                _layerFontFamilies[targetLayer.id] = fam;
+                _statusMessage =
+                    'Font loaded for "${targetLayer.name}": ${p.basename(path)}';
+              });
+            }
+          } else {
+            await _loadCustomTextFont(path);
+          }
+        },
+      ),
+    );
+    if (picked == null || picked.localPath == null) return;
+    final fam = await StudioFontManager.loadFontFamily(picked.localPath);
+    if (!mounted) return;
+    setState(() {
+      if (targetLayer != null) {
+        targetLayer.fontPath = picked.localPath!;
+        if (fam != null) _layerFontFamilies[targetLayer.id] = fam;
+      } else {
+        _selectedFontName = picked.name;
+        _customFontPath = picked.localPath;
+        _loadedTextFontFamily = fam;
+        final sel = _selectedLayer;
+        if (sel != null && sel.type == 'text') {
+          sel.fontPath = picked.localPath!;
+          if (fam != null) _layerFontFamilies[sel.id] = fam;
+        }
+      }
+      _statusMessage = 'Text font: ${picked.name} (Live Preview Ready)';
+    });
+  }
+
+  Future<void> _handleDownloadProFontsFromTab() async {
+    if (_isDownloadingFonts) {
+      StudioFontManager.cancelFontDownload();
+      return;
+    }
+    setState(() {
+      _isDownloadingFonts = true;
+      _showStatusCard = true;
+      _progress = 0.04;
+      _statusMessage = 'Downloading Pro Font Pack (48 Fonts • ~15 MB)...';
+    });
+    _syncSpinner();
+
+    try {
+      final res = await StudioFontManager.downloadProFontPack(
+        onProgress: (done, total, curName) {
+          if (!mounted) return;
+          setState(() {
+            _progress = total > 0 ? (done / total).clamp(0.02, 0.99) : 0.2;
+            _statusMessage = 'Downloading Fonts ($done/$total): $curName';
+          });
+        },
+      );
+      if (!mounted) return;
+      setState(() {
+        _progress = 1.0;
+        _statusMessage = res.cancelled
+            ? 'Font download paused (${res.downloaded}/${res.total} installed)'
+            : 'Pro Font Pack Ready! (${res.downloaded}/${res.total} fonts installed offline)';
+        _showStatusCard = true;
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _isDownloadingFonts = false);
+        _syncSpinner();
+      }
+    }
+  }
+
+  /// Smartly builds sentence-level base captions from an imported or pre-chunked SRT
+  /// so post-generation Words/Line switching can BOTH expand (e.g. 2W -> 6W) and shrink (6W -> 1W)!
+  List<CaptionItem> _buildRawBaseCaptions(List<CaptionItem> source) {
+    if (source.isEmpty) return [];
+    final sorted = source.map((c) => c.copy()).toList()
+      ..sort((a, b) => a.startSec.compareTo(b.startSec));
+
+    final merged = <CaptionItem>[];
+    for (final cap in sorted) {
+      final cleanText = cap.text.replaceAll('\n', ' ').trim();
+      if (cleanText.isEmpty) continue;
+      if (merged.isEmpty) {
+        merged.add(CaptionItem(
+          id: 'raw_${merged.length}_${cap.startSec.round()}',
+          startSec: cap.startSec,
+          endSec: cap.endSec,
+          text: cleanText,
+        ));
+        continue;
+      }
+      final prev = merged.last;
+      final gap = cap.startSec - prev.endSec;
+      final combinedDur = cap.endSec - prev.startSec;
+      final prevEndsSentence =
+          RegExp(r'[\.\!\?؟۔]$').hasMatch(prev.text.trim());
+      final combinedWords =
+          '${prev.text} $cleanText'.split(RegExp(r'\s+')).length;
+
+      if (!prevEndsSentence &&
+          gap <= 0.35 &&
+          gap >= -0.15 &&
+          combinedDur <= 7.5 &&
+          combinedWords <= 14) {
+        prev.endSec = math.max(prev.endSec, cap.endSec);
+        prev.text = '${prev.text} $cleanText';
+      } else {
+        merged.add(CaptionItem(
+          id: 'raw_${merged.length}_${cap.startSec.round()}',
+          startSec: cap.startSec,
+          endSec: cap.endSec,
+          text: cleanText,
+        ));
+      }
+    }
+    return merged;
+  }
+
+  /// Lossless, character-weighted proportional re-chunker for Instant Live Words/Line switching!
+  /// maxWords == 0 -> Original full sentences; 1..6 -> exact words per caption block.
+  List<CaptionItem> _rechunkCaptionsList(
+    List<CaptionItem> baseList,
+    int maxWords,
+  ) {
+    if (baseList.isEmpty) return [];
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    final out = <CaptionItem>[];
+    int idx = 1;
+
+    for (final cap in baseList) {
+      final clean = cap.text.replaceAll('\n', ' ').trim();
+      if (clean.isEmpty) continue;
+      final words =
+          clean.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+      if (words.isEmpty) continue;
+
+      if (maxWords <= 0 || words.length <= maxWords) {
+        out.add(CaptionItem(
+          id: 'cap_${stamp}_${idx++}',
+          startSec: cap.startSec,
+          endSec: cap.endSec,
+          text: words.join(' '),
+        ));
+        continue;
+      }
+
+      final totalDur = (cap.endSec - cap.startSec).clamp(0.15, 9999.0);
+      final weights = [for (final w in words) (w.length + 1).toDouble()];
+      final totalWeight = weights.fold<double>(0.0, (sum, w) => sum + w);
+      double cursor = cap.startSec;
+
+      for (int i = 0; i < words.length; i += maxWords) {
+        final endIdx = (i + maxWords).clamp(0, words.length);
+        final sliceWords = words.sublist(i, endIdx);
+        double sliceWeight = 0.0;
+        for (int k = i; k < endIdx; k++) {
+          sliceWeight += weights[k];
+        }
+        final sliceDur = totalWeight > 0
+            ? totalDur * (sliceWeight / totalWeight)
+            : totalDur * (sliceWords.length / words.length);
+        final nextEnd =
+            (endIdx == words.length) ? cap.endSec : (cursor + sliceDur);
+
+        out.add(CaptionItem(
+          id: 'cap_${stamp}_${idx++}',
+          startSec: cursor,
+          endSec: nextEnd > cursor + 0.05 ? nextEnd : cursor + 0.05,
+          text: sliceWords.join(' '),
+        ));
+        cursor = nextEnd;
+      }
+    }
+    return out;
+  }
+
+  /// Live Post-Generation Words/Line Switcher (1W..6W or Original Full — ZERO re-transcription!)
+  void _applyLiveWordsPerLine(int newMaxWords) {
+    if (_isAnyBusy) return;
+    setState(() => _maxWordsPerCaption = newMaxWords);
+    if (_captions.isEmpty && _rawCaptions.isEmpty) return;
+
+    if (_rawCaptions.isEmpty && _captions.isNotEmpty) {
+      _rawCaptions.addAll(_buildRawBaseCaptions(_captions));
+    }
+
+    final rechunked = _rechunkCaptionsList(_rawCaptions, newMaxWords);
+    if (rechunked.isEmpty) return;
+
+    _pushHistory();
+    setState(() {
+      _captions
+        ..clear()
+        ..addAll(rechunked);
+      _captionListRev++;
+      if (_selectedCaptionId != null &&
+          !_captions.any((c) => c.id == _selectedCaptionId)) {
+        _selectedCaptionId = _captions.isNotEmpty ? _captions.first.id : null;
+      }
+      final label = newMaxWords == 0
+          ? 'Original (Full)'
+          : '$newMaxWords ${newMaxWords == 1 ? "Word" : "Words"}/Line';
+      _statusMessage =
+          'Updated C1 layout live -> $label (${_captions.length} blocks)';
+      _showStatusCard = true;
+    });
+
+    if (_activeSrtPath != null) {
+      AiToolsService.saveCaptionsToSrt(_activeSrtPath!, _captions)
+          .catchError((_) {});
     }
   }
 
@@ -465,7 +770,10 @@ class _HomeScreenState extends State<HomeScreen>
     super.initState();
     _sequences.add(_SequenceData(id: 'seq_1', name: 'Sequence 01'));
     StudioTheme.load();
+    StudioFontManager.init();
     ShortcutRegistry.load();
+    _syncCaptionFontPreview();
+    _syncTextFontPreview();
     AiToolsService.loadGeminiSettings();
     _geminiProofread = AiToolsService.enableGeminiProofread;
     _geminiKeyController.text = AiToolsService.geminiApiKey;
@@ -1194,6 +1502,7 @@ class _HomeScreenState extends State<HomeScreen>
       ..layerFontFamilies = Map<String, String>.from(_layerFontFamilies)
       ..selectedLayerId = _selectedLayerId
       ..captions = List<CaptionItem>.from(_captions)
+      ..rawCaptions = List<CaptionItem>.from(_rawCaptions)
       ..selectedCaptionId = _selectedCaptionId
       ..captionStyle = _captionStyle.copy()
       ..markers = List<TimelineMarker>.from(_markers)
@@ -1247,6 +1556,9 @@ class _HomeScreenState extends State<HomeScreen>
       _captions
         ..clear()
         ..addAll(next.captions);
+      _rawCaptions
+        ..clear()
+        ..addAll(next.rawCaptions);
       _selectedCaptionId = next.selectedCaptionId;
       _captionStyle = next.captionStyle.copy();
       _markers
@@ -1706,6 +2018,7 @@ class _HomeScreenState extends State<HomeScreen>
       _layerFontFamilies.clear();
       _selectedLayerId = null;
       _captions.clear();
+      _rawCaptions.clear();
       _selectedCaptionId = null;
       _markers.clear();
       _activeSrtPath = null;
@@ -2222,9 +2535,7 @@ class _HomeScreenState extends State<HomeScreen>
         _statusMessage = 'Project loaded: ${p.basename(projPath)}';
         _showStatusCard = true;
       });
-      if (_captionStyle.customFontPath != null) {
-        await _loadCustomCaptionFont(_captionStyle.customFontPath!);
-      }
+      await _syncCaptionFontPreview();
       if (_clips.isNotEmpty) {
         await _loadPreview(_clips.first.path, autoPlay: false);
       }
@@ -2280,7 +2591,8 @@ class _HomeScreenState extends State<HomeScreen>
   Future<void> _probeMediaPoolMetadata(_MediaPoolItem item) async {
     try {
       if (item.kind == 'srt') {
-        final raw = await File(item.path).readAsString();
+        final raw = const Utf8Decoder(allowMalformed: true)
+            .convert(await File(item.path).readAsBytes());
         final blocks = raw.trim().split(RegExp(r'\r?\n\s*\r?\n'));
         if (mounted) {
           setState(() => item.extraInfo = '${blocks.length} captions');
@@ -2928,9 +3240,13 @@ class _HomeScreenState extends State<HomeScreen>
     _pushHistory();
     setState(() {
       _activeSrtPath = srtPath;
+      _rawCaptions
+        ..clear()
+        ..addAll(_buildRawBaseCaptions(loaded));
       _captions
         ..clear()
         ..addAll(loaded);
+      _captionListRev++;
       _selectedCaptionId = _captions.first.id;
       _selectedClipId = null;
       _selectedLayerId = null;
@@ -4151,7 +4467,9 @@ class _HomeScreenState extends State<HomeScreen>
 
   void _handleCancelActiveAiTask() {
     AiToolsService.cancelActiveTask();
+    StudioFontManager.cancelFontDownload();
     setState(() {
+      _isDownloadingFonts = false;
       _isCaptioning = false;
       _isProcessing = false;
       _progress = 0.0;
@@ -4215,7 +4533,7 @@ class _HomeScreenState extends State<HomeScreen>
         language: _whisperLang,
         modelSize: _whisperModel,
         burnIntoVideo: false,
-        maxWordsPerCaption: _maxWordsPerCaption,
+        maxWordsPerCaption: 0,
         onProgress: (msg, prog) {
           if (mounted) {
             setState(() {
@@ -4240,13 +4558,26 @@ class _HomeScreenState extends State<HomeScreen>
         final validLoaded =
             loaded.where((c) => c.endSec > c.startSec + 0.05).toList();
 
+        final chunkedNew =
+            _rechunkCaptionsList(validLoaded, _maxWordsPerCaption);
+
         _pushHistory();
         setState(() {
           _activeSrtPath = srtPath;
           _lastOutputPath = srtPath;
 
-          // Non-destructive partial regeneration:
-          // Keep captions outside [clipStart, clipEnd] completely untouched!
+          // Non-destructive partial regeneration on both raw base & chunked C1 captions:
+          final keptRawOutside = _rawCaptions.where((existing) {
+            final mid = (existing.startSec + existing.endSec) / 2.0;
+            return mid < (clipStart - 0.05) || mid > (clipEnd + 0.05);
+          }).toList();
+
+          _rawCaptions
+            ..clear()
+            ..addAll(keptRawOutside)
+            ..addAll(validLoaded.map((c) => c.copy()))
+            ..sort((a, b) => a.startSec.compareTo(b.startSec));
+
           final keptOutside = _captions.where((existing) {
             final mid = (existing.startSec + existing.endSec) / 2.0;
             return mid < (clipStart - 0.05) || mid > (clipEnd + 0.05);
@@ -4255,21 +4586,24 @@ class _HomeScreenState extends State<HomeScreen>
           _captions
             ..clear()
             ..addAll(keptOutside)
-            ..addAll(validLoaded)
+            ..addAll(chunkedNew)
             ..sort((a, b) => a.startSec.compareTo(b.startSec));
+          _captionListRev++;
 
           _selectedCaptionId =
-              validLoaded.isNotEmpty ? validLoaded.first.id : null;
+              chunkedNew.isNotEmpty ? chunkedNew.first.id : null;
           _captionStyle.isVisible = true;
           _captionStyle.isRtl = (_whisperLang == 'ur' || _whisperLang == 'ar');
           final reportSuffix = AiToolsService.lastCaptionReport.isNotEmpty
               ? ' • ${AiToolsService.lastCaptionReport}'
               : '';
           _statusMessage = keptOutside.isNotEmpty
-              ? 'Updated ${validLoaded.length} captions$reportSuffix'
-              : 'Added ${validLoaded.length} captions$reportSuffix';
+              ? 'Updated ${chunkedNew.length} captions$reportSuffix'
+              : 'Added ${chunkedNew.length} captions$reportSuffix';
           _showStatusCard = true;
         });
+        await AiToolsService.saveCaptionsToSrt(srtPath, _captions);
+        await _syncCaptionFontPreview();
       }
     } catch (e) {
       if (mounted && !AiToolsService.isCancelRequested) {
@@ -4347,6 +4681,9 @@ class _HomeScreenState extends State<HomeScreen>
           _captions
             ..clear()
             ..addAll(res.captions);
+          _rawCaptions
+            ..clear()
+            ..addAll(_buildRawBaseCaptions(res.captions));
           _captionListRev++;
           if (prevSelectedIdx >= 0 && prevSelectedIdx < _captions.length) {
             _selectedCaptionId = _captions[prevSelectedIdx].id;
@@ -9070,32 +9407,61 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Widget _buildFontSelector() {
+    final th = StudioTheme.current;
+    final displayFont = _customFontPath != null
+        ? StudioFontManager.displayNameForPath(_customFontPath,
+            fallback: _selectedFontName)
+        : _selectedFontName;
     return Row(
       children: [
         Expanded(
-          child: DropdownButtonFormField<String>(
-            value: _selectedFontName,
-            isDense: true,
-            isExpanded: true,
-            style: const TextStyle(fontSize: 11.5, color: Colors.white),
-            decoration: const InputDecoration(labelText: 'Font Family'),
-            items: FFmpegService.windowsFonts.keys
-                .map((f) => DropdownMenuItem(
-                    value: f,
-                    child: Text(f, overflow: TextOverflow.ellipsis)))
-                .toList(),
-            onChanged: _isProcessing
-                ? null
-                : (v) => setState(() {
-                      _selectedFontName = v ?? 'Arial';
-                      _customFontPath = null;
-                      _loadedTextFontFamily = null;
-                      final sel = _selectedLayer;
-                      if (sel != null && sel.type == 'text') {
-                        sel.fontPath = _activeFontPath;
-                        _layerFontFamilies.remove(sel.id);
-                      }
-                    }),
+          child: InkWell(
+            onTap: _isProcessing ? null : () => _openTextFontPicker(),
+            borderRadius: BorderRadius.circular(6),
+            child: Container(
+              height: 32,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              decoration: BoxDecoration(
+                color: th.bgInput,
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: th.border),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.font_download_rounded,
+                      size: 13.5, color: th.accentSoft),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      displayFont,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontFamily: _loadedTextFontFamily,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                    decoration: BoxDecoration(
+                      color: th.accent.withAlpha(28),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Text(
+                      '${StudioFontManager.allFonts.length}+',
+                      style: TextStyle(
+                        fontSize: 8.5,
+                        fontWeight: FontWeight.bold,
+                        color: th.accentSoft,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
         ),
         const SizedBox(width: 6),
@@ -9104,13 +9470,8 @@ class _HomeScreenState extends State<HomeScreen>
               ? null
               : () => _pickSingleFile(FileType.custom, ['ttf', 'otf'],
                   (path) => _loadCustomTextFont(path)),
-          icon: const Icon(Icons.font_download_rounded, size: 12.5),
-          label: Text(
-            _customFontPath == null
-                ? 'TTF'
-                : p.basenameWithoutExtension(_customFontPath!),
-            style: const TextStyle(fontSize: 10),
-          ),
+          icon: const Icon(Icons.upload_file_rounded, size: 12.5),
+          label: const Text('TTF', style: TextStyle(fontSize: 10)),
         ),
       ],
     );
@@ -9176,16 +9537,22 @@ class _HomeScreenState extends State<HomeScreen>
             FileType.custom,
             ['ttf', 'otf'],
             (path) async {
-              final fam = await _registerLocalFont(path);
+              final fam = await StudioFontManager.loadFontFamily(path) ??
+                  await _registerLocalFont(path);
               if (fam != null && mounted) {
                 setState(() {
                   layer.fontPath = path;
                   _layerFontFamilies[layer.id] = fam;
-                  _statusMessage = 'Font loaded for "${layer.name}": ${p.basename(path)}';
+                  _statusMessage =
+                      'Font loaded for "${layer.name}": ${p.basename(path)}';
                 });
               }
             },
           ),
+          onPickCaptionFont: _openCaptionFontPicker,
+          onPickLayerFont: (layer) => _openTextFontPicker(targetLayer: layer),
+          loadedCaptionFontFamily: _loadedCaptionFontFamily,
+          getLayerFontFamily: (id) => _layerFontFamilies[id],
           onUnnestLayer: _unnestLayer,
           onExtractFromNest: _extractChildFromNest,
         );
@@ -9263,39 +9630,127 @@ class _HomeScreenState extends State<HomeScreen>
                                 final isRtl =
                                     _whisperLang == 'ur' || _whisperLang == 'ar';
                                 _captionStyle.isRtl = isRtl;
-                                if (isRtl || _whisperLang == 'hi') {
-                                  _captionStyle.fontPresetName =
-                                      'Tahoma (Urdu/Arabic)';
+                                if (isRtl) {
+                                  // Auto-pick Noto Nastaliq Urdu if downloaded, else Tahoma
+                                  final nastaliq = StudioFontManager.resolvePath(
+                                      'Noto Nastaliq Urdu');
+                                  _captionStyle.fontPresetName = nastaliq != null
+                                      ? 'Noto Nastaliq Urdu'
+                                      : 'Tahoma (Urdu/Arabic)';
+                                  _captionStyle.customFontPath = nastaliq;
+                                } else if (_whisperLang == 'hi') {
+                                  final dev = StudioFontManager.resolvePath(
+                                      'Noto Sans Devanagari Bold');
+                                  _captionStyle.fontPresetName = dev != null
+                                      ? 'Noto Sans Devanagari Bold'
+                                      : 'Tahoma (Urdu/Arabic)';
+                                  _captionStyle.customFontPath = dev;
                                 }
                               });
+                              _syncCaptionFontPreview();
                             },
                     ),
                   ),
                   const SizedBox(width: 6),
                   SizedBox(
-                    width: 96,
+                    width: 102,
                     child: DropdownButtonFormField<int>(
-                      value: _maxWordsPerCaption,
+                      value: const [0, 1, 2, 3, 4, 5, 6]
+                              .contains(_maxWordsPerCaption)
+                          ? _maxWordsPerCaption
+                          : 4,
                       isDense: true,
                       isExpanded: true,
                       style:
                           const TextStyle(fontSize: 11.5, color: Colors.white),
                       decoration: const InputDecoration(labelText: 'Words/Line'),
                       items: const [
+                        DropdownMenuItem(value: 1, child: Text('1 Word')),
                         DropdownMenuItem(value: 2, child: Text('2 Words')),
                         DropdownMenuItem(value: 3, child: Text('3 Words')),
                         DropdownMenuItem(value: 4, child: Text('4 Words')),
                         DropdownMenuItem(value: 5, child: Text('5 Words')),
                         DropdownMenuItem(value: 6, child: Text('6 Words')),
+                        DropdownMenuItem(value: 0, child: Text('Full Line')),
                       ],
                       onChanged: _isAnyBusy
                           ? null
-                          : (v) =>
-                              setState(() => _maxWordsPerCaption = v ?? 4),
+                          : (v) => _applyLiveWordsPerLine(v ?? 4),
                     ),
                   ),
                 ],
               ),
+              if (_captions.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    const Text(
+                      'Live Words:',
+                      style: TextStyle(fontSize: 9.5, color: Colors.white60),
+                    ),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: Row(
+                        children: [
+                          for (final opt in const [
+                            (val: 1, label: '1W'),
+                            (val: 2, label: '2W'),
+                            (val: 3, label: '3W'),
+                            (val: 4, label: '4W'),
+                            (val: 5, label: '5W'),
+                            (val: 6, label: '6W'),
+                            (val: 0, label: 'Full'),
+                          ])
+                            Expanded(
+                              child: Padding(
+                                padding: const EdgeInsets.only(right: 2.5),
+                                child: InkWell(
+                                  onTap: _isAnyBusy
+                                      ? null
+                                      : () => _applyLiveWordsPerLine(opt.val),
+                                  borderRadius: BorderRadius.circular(4),
+                                  child: Container(
+                                    padding:
+                                        const EdgeInsets.symmetric(vertical: 3.5),
+                                    alignment: Alignment.center,
+                                    decoration: BoxDecoration(
+                                      color: _maxWordsPerCaption == opt.val
+                                          ? StudioTheme.current.accent
+                                              .withAlpha(45)
+                                          : StudioTheme.current.bgInput,
+                                      borderRadius: BorderRadius.circular(4),
+                                      border: Border.all(
+                                        color: _maxWordsPerCaption == opt.val
+                                            ? StudioTheme.current.accent
+                                            : StudioTheme.current.border,
+                                        width: _maxWordsPerCaption == opt.val
+                                            ? 1.2
+                                            : 0.8,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      opt.label,
+                                      style: TextStyle(
+                                        fontSize: 8.5,
+                                        fontWeight:
+                                            _maxWordsPerCaption == opt.val
+                                                ? FontWeight.bold
+                                                : FontWeight.w500,
+                                        color: _maxWordsPerCaption == opt.val
+                                            ? StudioTheme.current.accentSoft
+                                            : Colors.white60,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ],
               const SizedBox(height: 7),
               DropdownButtonFormField<String>(
                 value: AiToolsService.whisperModels.containsKey(_whisperModel)
@@ -9536,55 +9991,117 @@ class _HomeScreenState extends State<HomeScreen>
               Row(
                 children: [
                   Expanded(
-                    child: DropdownButtonFormField<String>(
-                      value: FFmpegService.windowsFonts
-                              .containsKey(_captionStyle.fontPresetName)
-                          ? _captionStyle.fontPresetName
-                          : 'Tahoma (Urdu/Arabic)',
-                      isDense: true,
-                      isExpanded: true,
-                      style:
-                          const TextStyle(fontSize: 11.5, color: Colors.white),
-                      decoration: const InputDecoration(labelText: 'Font'),
-                      items: FFmpegService.windowsFonts.keys
-                          .map((name) => DropdownMenuItem(
-                              value: name,
-                              child: Text(name,
-                                  overflow: TextOverflow.ellipsis)))
-                          .toList(),
-                      onChanged: _isAnyBusy
-                          ? null
-                          : (v) => setState(() {
-                                _captionStyle.fontPresetName =
-                                    v ?? 'Tahoma (Urdu/Arabic)';
-                                _captionStyle.customFontPath = null;
-                                _loadedCaptionFontFamily = null;
-                              }),
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 115),
-                    child: OutlinedButton(
-                      onPressed: _isAnyBusy
-                          ? null
-                          : () => _pickSingleFile(
-                                FileType.custom,
-                                ['ttf', 'otf'],
-                                (path) => _loadCustomCaptionFont(path),
+                    child: Tooltip(
+                      message:
+                          'Open 100+ Categorized Fonts (Urdu Nastaleeq, Hindi, Reels, Cinematic & System)',
+                      child: InkWell(
+                        onTap: _isAnyBusy ? null : _openCaptionFontPicker,
+                        borderRadius: BorderRadius.circular(6),
+                        child: Container(
+                          height: 32,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          decoration: BoxDecoration(
+                            color: StudioTheme.current.bgInput,
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(
+                              color: StudioTheme.current.border,
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(Icons.font_download_rounded,
+                                  size: 13.5,
+                                  color: StudioTheme.current.accentSoft),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  _captionStyle.customFontPath != null
+                                      ? StudioFontManager.displayNameForPath(
+                                          _captionStyle.customFontPath,
+                                          fallback:
+                                              _captionStyle.fontPresetName,
+                                        )
+                                      : _captionStyle.fontPresetName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontFamily: _loadedCaptionFontFamily,
+                                    color: Colors.white,
+                                  ),
+                                ),
                               ),
-                      child: Text(
-                        _captionStyle.customFontPath == null
-                            ? 'TTF'
-                            : p.basenameWithoutExtension(
-                                _captionStyle.customFontPath!),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 5, vertical: 1.5),
+                                decoration: BoxDecoration(
+                                  color: StudioTheme.current.accent
+                                      .withAlpha(30),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Text(
+                                  '${StudioFontManager.allFonts.length} Fonts',
+                                  style: TextStyle(
+                                    fontSize: 8.5,
+                                    fontWeight: FontWeight.bold,
+                                    color: StudioTheme.current.accentSoft,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
                     ),
                   ),
+                  const SizedBox(width: 5),
+                  OutlinedButton(
+                    onPressed: _isAnyBusy
+                        ? null
+                        : () => _pickSingleFile(
+                              FileType.custom,
+                              ['ttf', 'otf'],
+                              (path) => _loadCustomCaptionFont(path),
+                            ),
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 9),
+                    ),
+                    child: const Text('TTF', style: TextStyle(fontSize: 10)),
+                  ),
                 ],
               ),
+              if (!StudioFontManager.isProPackFullyDownloaded ||
+                  _isDownloadingFonts) ...[
+                const SizedBox(height: 5),
+                OutlinedButton.icon(
+                  onPressed: _isAnyBusy && !_isDownloadingFonts
+                      ? null
+                      : _handleDownloadProFontsFromTab,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: _isDownloadingFonts
+                        ? Colors.redAccent
+                        : StudioTheme.current.accentSoft,
+                    side: BorderSide(
+                      color: (_isDownloadingFonts
+                              ? Colors.redAccent
+                              : StudioTheme.current.accent)
+                          .withAlpha(130),
+                    ),
+                  ),
+                  icon: Icon(
+                    _isDownloadingFonts
+                        ? Icons.stop_circle_rounded
+                        : Icons.cloud_download_rounded,
+                    size: 13.5,
+                  ),
+                  label: Text(
+                    _isDownloadingFonts
+                        ? 'Stop Font Download (${(_progress * 100).round()}%)'
+                        : 'Download Pro Font Pack (${StudioFontManager.proPackDownloadedCount}/${StudioFontManager.proPackTotalCount} • ~15 MB)',
+                    style: const TextStyle(fontSize: 10),
+                  ),
+                ),
+              ],
               const SizedBox(height: 6),
               Row(
                 children: [
