@@ -430,6 +430,11 @@ class AiToolsService {
       }
 
       await File(tempSrtPath).copy(finalSrtPath);
+      // Clean any broken UTF-8 bytes emitted by Whisper Small/Base on disk immediately
+      final sanitizedCaps = await loadCaptionsFromSrt(finalSrtPath);
+      if (sanitizedCaps.isNotEmpty) {
+        await saveCaptionsToSrt(finalSrtPath, sanitizedCaps);
+      }
 
       onProgress?.call('Aligning captions to speaker voice...', 0.88);
       await _snapCaptionsToSpeech(tempWavPath, finalSrtPath);
@@ -517,7 +522,7 @@ class AiToolsService {
       final req = await client.getUrl(uri);
       final res = await req.close().timeout(const Duration(seconds: 10));
       if (res.statusCode == 200) {
-        final body = await res.transform(utf8.decoder).join();
+        final body = await res.transform(const Utf8Decoder(allowMalformed: true)).join();
         final decoded = jsonDecode(body);
         final modelsList = decoded?['models'];
         if (modelsList is List) {
@@ -621,7 +626,7 @@ class AiToolsService {
     req.headers.contentLength = payloadBytes.length;
     req.add(payloadBytes);
     final res = await req.close().timeout(timeout);
-    final body = await res.transform(utf8.decoder).join();
+    final body = await res.transform(const Utf8Decoder(allowMalformed: true)).join();
     return (statusCode: res.statusCode, body: body);
   }
 
@@ -2738,10 +2743,46 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     }
   }
 
+  /// Reads SRT / text bytes safely even if whisper.cpp emits a broken multi-byte UTF-8 token
+  /// (common with Whisper Small/Base on Hindi/Urdu/noisy trailers) or Windows UTF-16 BOM files.
+  static Future<String> _readSrtSafeString(File file) async {
+    final bytes = await file.readAsBytes();
+    if (bytes.isEmpty) return '';
+
+    // Handle UTF-16 LE / BE BOM (e.g. Windows Notepad SRT exports)
+    if (bytes.length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
+      final units = <int>[];
+      for (int i = 2; i + 1 < bytes.length; i += 2) {
+        units.add(bytes[i] | (bytes[i + 1] << 8));
+      }
+      return String.fromCharCodes(units).replaceAll('\u0000', '');
+    }
+    if (bytes.length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF) {
+      final units = <int>[];
+      for (int i = 2; i + 1 < bytes.length; i += 2) {
+        units.add((bytes[i] << 8) | bytes[i + 1]);
+      }
+      return String.fromCharCodes(units).replaceAll('\u0000', '');
+    }
+
+    // Strip UTF-8 BOM if present
+    final slice = (bytes.length >= 3 &&
+            bytes[0] == 0xEF &&
+            bytes[1] == 0xBB &&
+            bytes[2] == 0xBF)
+        ? bytes.sublist(3)
+        : bytes;
+
+    return const Utf8Decoder(allowMalformed: true)
+        .convert(slice)
+        .replaceAll('\uFFFD', '')
+        .replaceAll('\u0000', '');
+  }
+
   static Future<List<CaptionItem>> loadCaptionsFromSrt(String srtPath) async {
     final file = File(srtPath);
     if (!file.existsSync()) return [];
-    final content = await file.readAsString(encoding: utf8);
+    final content = await _readSrtSafeString(file);
     final blocks =
         content.replaceAll('\r\n', '\n').trim().split(RegExp(r'\n\s*\n'));
     final items = <CaptionItem>[];
@@ -3259,7 +3300,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
           final res = await req.close().timeout(const Duration(seconds: 8));
           if (res.statusCode != 200) continue;
 
-          final body = await res.transform(utf8.decoder).join();
+          final body = await res.transform(const Utf8Decoder(allowMalformed: true)).join();
           final decoded = jsonDecode(body);
           if (decoded is! List || decoded.isEmpty || decoded[0] is! List) {
             continue;
@@ -3319,7 +3360,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       final res = await req.close().timeout(const Duration(seconds: 10));
       if (res.statusCode != 200) return null;
 
-      final body = await res.transform(utf8.decoder).join();
+      final body = await res.transform(const Utf8Decoder(allowMalformed: true)).join();
       final decoded = jsonDecode(body);
       if (decoded is! List || decoded.isEmpty || decoded[0] is! List) {
         return null;
