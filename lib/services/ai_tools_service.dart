@@ -71,19 +71,241 @@ class AiToolsService {
     } catch (_) {}
   }
 
+  /// All 99 Official Whisper Languages (+ Cantonese) + South Asian Regional & Roman Modes
   static const Map<String, String> supportedLanguages = {
-    'auto': 'Auto Detect',
+    // === PINNED POPULAR ===
+    'auto': 'Auto Detect (Whisper)',
     'ur': 'Urdu (اردو)',
     'ur-roman': 'Roman Urdu (ABC)',
-    'hi': 'Hindi (हिन्दी)',
     'en': 'English',
+    'hi': 'Hindi (हिन्दी)',
+    'hi-roman': 'Roman Hindi / Hinglish (ABC)',
     'ar': 'Arabic (العربية)',
+    'ar-roman': 'Roman Arabic / Arabizi (ABC)',
+
+    // === REGIONAL & ROMAN MODES (Whisper Timing + Gemini Regional AI) ===
+    'pa': 'Punjabi (پنجابی / ਪੰਜਾਬੀ)',
+    'pa-roman': 'Roman Punjabi (ABC)',
+    'skr': 'Saraiki (سرائیکی • AI Bridge)',
+    'skr-roman': 'Roman Saraiki (ABC)',
+    'ps': 'Pashto (پښتو)',
+    'ps-roman': 'Roman Pashto (ABC)',
+    'sd': 'Sindhi (سنڌي)',
+    'sd-roman': 'Roman Sindhi (ABC)',
+    'bal': 'Balochi (بلوچی • AI Bridge)',
+    'bal-roman': 'Roman Balochi (ABC)',
+    'hnd': 'Hindko / Pothohari (ہندکو • AI Bridge)',
+    'hnd-roman': 'Roman Hindko / Pothohari (ABC)',
+    'bn': 'Bengali (বাংলা)',
+    'bn-roman': 'Roman Bengali / Banglish (ABC)',
+    'mr': 'Marathi (मराठी)',
+    'mr-roman': 'Roman Marathi (ABC)',
+    'gu': 'Gujarati (ગુજરાતી)',
+    'gu-roman': 'Roman Gujarati (ABC)',
+    'fa': 'Persian / Farsi (فارسی)',
+    'fa-roman': 'Roman Persian / Finglish (ABC)',
+
+    // === ALL REMAINING OFFICIAL WHISPER LANGUAGES (99+ TOTAL) ===
+    'af': 'Afrikaans',
+    'sq': 'Albanian (Shqip)',
+    'am': 'Amharic (አማርኛ)',
+    'hy': 'Armenian (Հայերեն)',
+    'as': 'Assamese (অসমীয়া)',
+    'az': 'Azerbaijani (Azərbaycan)',
+    'ba': 'Bashkir (Башҡорт)',
+    'eu': 'Basque (Euskara)',
+    'be': 'Belarusian (Беларуская)',
+    'bs': 'Bosnian (Bosanski)',
+    'br': 'Breton (Brezhoneg)',
+    'bg': 'Bulgarian (Български)',
+    'yue': 'Cantonese (粵語)',
+    'ca': 'Catalan (Català)',
+    'zh': 'Chinese (中文)',
+    'hr': 'Croatian (Hrvatski)',
+    'cs': 'Czech (Čeština)',
+    'da': 'Danish (Dansk)',
+    'nl': 'Dutch (Nederlands)',
+    'et': 'Estonian (Eesti)',
+    'fo': 'Faroese (Føroyskt)',
+    'fi': 'Finnish (Suomi)',
+    'fr': 'French (Français)',
+    'gl': 'Galician (Galego)',
+    'ka': 'Georgian (ქართული)',
+    'de': 'German (Deutsch)',
+    'el': 'Greek (Ελληνικά)',
+    'ht': 'Haitian Creole (Kreyòl)',
+    'ha': 'Hausa',
+    'haw': 'Hawaiian (ʻŌlelo Hawaiʻi)',
+    'he': 'Hebrew (עברית)',
+    'hu': 'Hungarian (Magyar)',
+    'is': 'Icelandic (Íslenska)',
+    'id': 'Indonesian (Bahasa Indonesia)',
+    'it': 'Italian (Italiano)',
+    'ja': 'Japanese (日本語)',
+    'jw': 'Javanese (Basa Jawa)',
+    'kn': 'Kannada (ಕನ್ನಡ)',
+    'kk': 'Kazakh (Қазақша)',
+    'km': 'Khmer (ខ្មែរ)',
+    'ko': 'Korean (한국어)',
+    'lo': 'Lao (ລາວ)',
+    'la': 'Latin (Latina)',
+    'lv': 'Latvian (Latviešu)',
+    'ln': 'Lingala',
+    'lt': 'Lithuanian (Lietuvių)',
+    'lb': 'Luxembourgish (Lëtzebuergesch)',
+    'mk': 'Macedonian (Македонски)',
+    'mg': 'Malagasy',
+    'ms': 'Malay (Bahasa Melayu)',
+    'ml': 'Malayalam (മലയാളം)',
+    'mt': 'Maltese (Malti)',
+    'mi': 'Maori (Te Reo Māori)',
+    'mn': 'Mongolian (Монгол)',
+    'my': 'Myanmar / Burmese (မြန်မာ)',
+    'ne': 'Nepali (नेपाली)',
+    'no': 'Norwegian (Norsk)',
+    'nn': 'Norwegian Nynorsk',
+    'oc': 'Occitan',
+    'pl': 'Polish (Polski)',
+    'pt': 'Portuguese (Português)',
+    'ro': 'Romanian (Română)',
+    'ru': 'Russian (Русский)',
+    'sa': 'Sanskrit (संस्कृतम्)',
+    'sr': 'Serbian (Српски)',
+    'sn': 'Shona',
+    'si': 'Sinhala (සිංහල)',
+    'sk': 'Slovak (Slovenčina)',
+    'sl': 'Slovenian (Slovenščina)',
+    'so': 'Somali (Soomaali)',
+    'es': 'Spanish (Español)',
+    'su': 'Sundanese (Basa Sunda)',
+    'sw': 'Swahili (Kiswahili)',
+    'sv': 'Swedish (Svenska)',
+    'tl': 'Tagalog / Filipino',
+    'tg': 'Tajik (Тоҷикӣ)',
+    'ta': 'Tamil (தமிழ்)',
+    'tt': 'Tatar (Татарча)',
+    'te': 'Telugu (తెలుగు)',
+    'th': 'Thai (ไทย)',
+    'bo': 'Tibetan (བོད་ཡིག)',
     'tr': 'Turkish (Türkçe)',
-    'it': 'Italian',
-    'es': 'Spanish',
-    'fr': 'French',
-    'de': 'German',
+    'tk': 'Turkmen (Türkmençe)',
+    'uk': 'Ukrainian (Українська)',
+    'uz': 'Uzbek (Oʻzbek)',
+    'vi': 'Vietnamese (Tiếng Việt)',
+    'cy': 'Welsh (Cymraeg)',
+    'yi': 'Yiddish (ייִדיש)',
+    'yo': 'Yoruba (Yorùbá)',
   };
+
+  static const Set<String> popularLanguageCodes = {
+    'auto',
+    'ur',
+    'ur-roman',
+    'en',
+    'hi',
+    'hi-roman',
+    'pa',
+    'pa-roman',
+    'skr',
+    'skr-roman',
+    'ps',
+    'ps-roman',
+    'sd',
+    'sd-roman',
+    'bn',
+    'bn-roman',
+    'mr',
+    'mr-roman',
+    'ar',
+    'tr',
+  };
+
+  static const Set<String> regionalLanguageCodes = {
+    'ur',
+    'ur-roman',
+    'hi',
+    'hi-roman',
+    'pa',
+    'pa-roman',
+    'skr',
+    'skr-roman',
+    'ps',
+    'ps-roman',
+    'sd',
+    'sd-roman',
+    'bal',
+    'bal-roman',
+    'hnd',
+    'hnd-roman',
+    'bn',
+    'bn-roman',
+    'mr',
+    'mr-roman',
+    'gu',
+    'gu-roman',
+    'ta',
+    'te',
+    'ml',
+    'kn',
+    'ne',
+    'si',
+    'as',
+    'sa',
+    'fa',
+    'fa-roman',
+    'ar',
+    'ar-roman',
+  };
+
+  static const Set<String> _rtlLanguageCodes = {
+    'ur',
+    'ar',
+    'ps',
+    'sd',
+    'fa',
+    'he',
+    'yi',
+    'skr',
+    'bal',
+    'hnd',
+  };
+
+  static const Set<String> _devanagariLanguageCodes = {
+    'hi',
+    'mr',
+    'ne',
+    'sa',
+  };
+
+  static bool isRtlLanguage(String langCode) =>
+      _rtlLanguageCodes.contains(langCode);
+
+  static bool isDevanagariLanguage(String langCode) =>
+      _devanagariLanguageCodes.contains(langCode);
+
+  static bool isRomanMode(String langCode) => langCode.endsWith('-roman');
+
+  /// Maps ANY UI language code (including Regional AI Bridges & Roman modes)
+  /// to the exact ISO code accepted by whisper.cpp!
+  static String resolveWhisperLangCode(String langCode) {
+    final clean = langCode.trim().toLowerCase();
+    if (clean.isEmpty || clean == 'auto') return 'auto';
+    // Non-Whisper Pakistani regional languages route through Urdu ('ur') for accurate
+    // timing + Perso-Arabic phonetic draft, then Gemini Sync-Lock refines into native/Roman!
+    if (clean == 'skr' ||
+        clean == 'skr-roman' ||
+        clean == 'bal' ||
+        clean == 'bal-roman' ||
+        clean == 'hnd' ||
+        clean == 'hnd-roman') {
+      return 'ur';
+    }
+    if (clean.endsWith('-roman')) {
+      final base = clean.substring(0, clean.length - 6);
+      return base.isEmpty ? 'auto' : base;
+    }
+    return clean;
+  }
 
   static const Map<String, String> whisperModels = {
     'small': 'Small (~488 MB — Fast & Recommended)',
@@ -351,8 +573,8 @@ class AiToolsService {
         0.20,
       );
 
-      final isRomanUrdu = language == 'ur-roman';
-      final whisperLangArg = isRomanUrdu ? 'ur' : language;
+      final isRomanLang = isRomanMode(language);
+      final whisperLangArg = resolveWhisperLangCode(language);
 
       final wArgs = <String>[
         '-m',
@@ -444,12 +666,13 @@ class AiToolsService {
       final hasGemini = enableGeminiProofread && geminiApiKey.trim().isNotEmpty;
 
       if (hasGemini) {
+        final langLabel = supportedLanguages[language] ?? language;
         onProgress?.call(
-            'Gemini 1-to-1 Sync-Lock: fixing spelling without moving timestamps...',
+            'Gemini 1-to-1 Sync-Lock ($langLabel): refining without moving timestamps...',
             0.90);
         final textStatus = await _proofreadSrtWithGemini(
           finalSrtPath,
-          toRomanUrdu: isRomanUrdu,
+          languageCode: language,
           onProgress: (msg, pVal) {
             onProgress?.call(msg, (0.90 + pVal * 0.09).clamp(0.90, 0.99));
           },
@@ -460,20 +683,23 @@ class AiToolsService {
         } else {
           lastCaptionReport = textStatus;
           geminiNote = ' ($textStatus)';
-          if (isRomanUrdu) {
-            await _convertSrtToRomanUrdu(finalSrtPath);
+          if (isRomanLang) {
+            await _convertSrtToRomanLanguage(finalSrtPath, language);
           }
         }
-      } else if (isRomanUrdu) {
+      } else if (isRomanLang) {
+        final langLabel = supportedLanguages[language] ?? language;
         onProgress?.call(
-            'Converting captions via 4,350+ Pakistani Roman Urdu dictionary...',
+            'Converting captions offline -> $langLabel...',
             0.94);
-        await _convertSrtToRomanUrdu(finalSrtPath);
+        await _convertSrtToRomanLanguage(finalSrtPath, language);
         if (enableGeminiProofread) {
-          lastCaptionReport = 'Gemini skipped: API Key empty (used Offline Dictionary)';
+          lastCaptionReport = 'Gemini skipped: API Key empty (used Offline Romanizer)';
           geminiNote = ' ($lastCaptionReport)';
         } else {
-          lastCaptionReport = 'Offline Roman Urdu Dictionary (4,350+ words)';
+          lastCaptionReport = language == 'ur-roman'
+              ? 'Offline Roman Urdu Dictionary (4,700+ words)'
+              : 'Offline Romanizer ($langLabel — turn on Gemini for best regional accuracy)';
         }
       }
 
@@ -720,7 +946,7 @@ class AiToolsService {
       );
     }
 
-    final isRomanUrdu = languageCode == 'ur-roman';
+    final langLabel = supportedLanguages[languageCode] ?? languageCode;
     final tempDir = await Directory.systemTemp.createTemp('ff_fix_c1_');
     final tempSrtPath = p.join(tempDir.path, 'existing_c1.srt');
 
@@ -728,13 +954,13 @@ class AiToolsService {
       await saveCaptionsToSrt(tempSrtPath, existingCaptions);
 
       onProgress?.call(
-        'Gemini 1-to-1 Sync-Lock: fixing ${existingCaptions.length} C1 lines...',
+        'Gemini 1-to-1 Sync-Lock ($langLabel): fixing ${existingCaptions.length} C1 lines...',
         0.10,
       );
 
       final textStatus = await _proofreadSrtWithGemini(
         tempSrtPath,
-        toRomanUrdu: isRomanUrdu,
+        languageCode: languageCode,
         onProgress: (msg, pVal) {
           onProgress?.call(msg, (0.10 + pVal * 0.88).clamp(0.10, 0.98));
         },
@@ -1164,7 +1390,7 @@ class AiToolsService {
               batch.map((c) => c.text.replaceAll('\n', ' ').trim()).toList();
           final textRes = await _fetchGeminiProofreadBatch(
             rawLines,
-            toRomanUrdu: isRomanUrdu,
+            languageCode: languageCode,
           );
           if (textRes.lines != null && textRes.lines!.length == batch.length) {
             usedModel ??= textRes.model;
@@ -2893,7 +3119,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
 
   static Future<String> _proofreadSrtWithGemini(
     String srtPath, {
-    bool toRomanUrdu = false,
+    String languageCode = 'auto',
     void Function(String msg, double progress)? onProgress,
   }) async {
     final key = geminiApiKey.trim();
@@ -2902,6 +3128,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     final captions = await loadCaptionsFromSrt(srtPath);
     if (captions.isEmpty) return 'No captions';
 
+    final isRoman = isRomanMode(languageCode);
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
     _activeHttpClient = client;
 
@@ -2935,7 +3162,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
 
         final res = await _fetchGeminiProofreadBatch(
           rawLines,
-          toRomanUrdu: toRomanUrdu,
+          languageCode: languageCode,
           sharedClient: client,
           preResolvedModels: discoveredModels,
           skippedModels: skippedModels,
@@ -2948,20 +3175,22 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
           for (int j = 0; j < batch.length; j++) {
             final cleaned = res.lines![j].trim();
             if (cleaned.isNotEmpty) {
-              batch[j].text =
-                  toRomanUrdu ? _finalizeRomanUrduLine(cleaned) : cleaned;
+              batch[j].text = isRoman
+                  ? _finalizeRomanLineForLanguage(cleaned, languageCode)
+                  : cleaned;
               updatedCount++;
-            } else if (toRomanUrdu) {
-              batch[j].text = _finalizeRomanUrduLine(batch[j].text);
+            } else if (isRoman) {
+              batch[j].text =
+                  _finalizeRomanLineForLanguage(batch[j].text, languageCode);
             }
           }
         } else {
           if (res.error != null) lastError = res.error;
           if (res.fatalInvalidKey) break;
-          // Keep exact timestamps for this batch using offline dictionary if Roman Urdu
-          if (toRomanUrdu) {
+          if (isRoman) {
             for (int j = 0; j < batch.length; j++) {
-              batch[j].text = _finalizeRomanUrduLine(batch[j].text);
+              batch[j].text =
+                  _finalizeRomanLineForLanguage(batch[j].text, languageCode);
             }
           }
         }
@@ -2990,7 +3219,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
         bool fatalInvalidKey,
       })> _fetchGeminiProofreadBatch(
     List<String> lines, {
-    bool toRomanUrdu = false,
+    String languageCode = 'auto',
     HttpClient? sharedClient,
     List<String>? preResolvedModels,
     Set<String>? skippedModels,
@@ -3022,16 +3251,12 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
           '- Keep EVERY line #k containing ONLY the exact phrase from input line #k (just with clean spelling/romanization).\n'
           '- Return a JSON array with EXACTLY ${lines.length} objects in order: [{"id": 1, "text": "..."}, ..., {"id": ${lines.length}, "text": "..."}].';
 
-      final prompt = toRomanUrdu
-          ? 'You are an expert Pakistani Urdu & Roman Urdu subtitle editor.\n'
-              'Read ALL ${lines.length} lines together for context, fix Whisper spelling mistakes, convert Urdu script into natural Pakistani Roman Urdu, and restore any spoken English words (like enter, attack, video, channel, mindset, etc.) into proper English spelling — strictly 1-to-1 line by line.\n\n'
-              '$_romanUrduStyleGuide\n\n'
-              '$syncRules\n\n'
-              'INPUT LINES:\n$numberedInput'
-          : 'You are an expert multilingual subtitle proofreader.\n'
-              'Fix ONLY spelling, punctuation, spacing, and obvious speech-to-text errors in the exact same language and script, strictly 1-to-1 line by line.\n\n'
-              '$syncRules\n\n'
-              'INPUT LINES:\n$numberedInput';
+      final prompt = _buildGeminiLanguagePrompt(
+        languageCode: languageCode,
+        lineCount: lines.length,
+        syncRules: syncRules,
+        numberedInput: numberedInput,
+      );
 
       String lastErr = 'No response';
       final rawModels =
@@ -3169,6 +3394,219 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
         client.close(force: true);
       }
     }
+  }
+
+  /// Builds tailored 1-to-1 Gemini Sync-Lock prompts for ALL 99+ Whisper & Regional/Roman modes
+  static String _buildGeminiLanguagePrompt({
+    required String languageCode,
+    required int lineCount,
+    required String syncRules,
+    required String numberedInput,
+  }) {
+    final langLabel = supportedLanguages[languageCode] ?? languageCode;
+
+    if (languageCode == 'ur-roman') {
+      return 'You are an expert Pakistani Urdu & Roman Urdu subtitle editor.\n'
+          'Read ALL $lineCount lines together for context, fix Whisper spelling mistakes, convert Urdu script into natural Pakistani Roman Urdu, and restore any spoken English words (like enter, attack, video, channel, mindset, etc.) into proper English spelling — strictly 1-to-1 line by line.\n\n'
+          '$_romanUrduStyleGuide\n\n'
+          '$syncRules\n\n'
+          'INPUT LINES:\n$numberedInput';
+    }
+
+    const regionalRomanGuides = <String, String>{
+      'skr-roman':
+          'Target output: Natural Pakistani ROMAN SARAIKI (everyday WhatsApp/YouTube Latin script, NO diacritics). '
+          'Note: Whisper drafted the audio using Urdu phonetics — carefully reconstruct authentic Saraiki words (e.g., tsaan/tusan, asaan, maikun, tainkun, theesi, wanjna, kithaan, kyun, hik, bahaun, theek, gal, chalo) and keep spoken English words in standard English spelling.',
+      'ps-roman':
+          'Target output: Natural ROMAN PASHTO (everyday Pakistani/Afghan Latin script, NO diacritics). '
+          'Preserve authentic Pashto phrasing (e.g., sta, zama, tsanga, kha, na, da, pa, kho, warora, yara, deer, shukriya) and keep spoken English words in standard English spelling.',
+      'sd-roman':
+          'Target output: Natural ROMAN SINDHI (everyday Pakistani Latin script, NO diacritics). '
+          'Preserve authentic Sindhi phrasing (e.g., tawhan, asan, muhinjo, cha, aahe, na, theendo, sain, bhaau, dadho, mehrbani) and keep spoken English words in standard English spelling.',
+      'pa-roman':
+          'Target output: Natural ROMAN PUNJABI (everyday Pakistani/Indian Latin script, NO diacritics). '
+          'Preserve authentic Punjabi phrasing (e.g., tussi, assi, mainu, tenu, ki, kiven, honda, si, ae, yaar, paaji, veer, changa, wadiya, gal) and keep spoken English words in standard English spelling.',
+      'bal-roman':
+          'Target output: Natural ROMAN BALOCHI (clean ASCII Latin script, NO diacritics). '
+          'Note: Whisper drafted the audio using Urdu phonetics — reconstruct authentic Balochi words (e.g., man, tao, shuma, che, ast, na, waja, bras, baaz, wash) and keep English words in standard English.',
+      'hnd-roman':
+          'Target output: Natural ROMAN HINDKO / POTHOHARI (clean ASCII Latin script, NO diacritics). '
+          'Note: Whisper drafted the audio using Urdu phonetics — reconstruct authentic Hindko/Pothohari phrasing (e.g., tsaan, asaan, miki, tuki, kay, kis tarah, hosi, acha) and keep English words in standard English.',
+      'hi-roman':
+          'Target output: Natural ROMAN HINDI / HINGLISH (everyday Indian YouTube/Reels Latin script, NO diacritics). '
+          'Convert Devanagari/Urdu draft into crisp Hinglish (e.g., main, hai, nahi, bahut, kyunki, lekin, dekho, samjho, bhai, dosto) and keep spoken English words in proper English spelling.',
+      'bn-roman':
+          'Target output: Natural ROMAN BENGALI / BANGLISH (everyday YouTube/WhatsApp Latin script, NO diacritics). '
+          'Convert Bengali script into natural Banglish (e.g., ami, tumi, apni, ki, kemon, achen, bhalo, korbo, hobe, ekhon, shob, bondhu) and keep English words in standard English spelling.',
+      'mr-roman':
+          'Target output: Natural ROMAN MARATHI (everyday Latin script, NO diacritics). '
+          'Convert Marathi Devanagari into natural Roman Marathi (e.g., mi, tu, tumhi, kay, kasa, aahe, nahi, khup, chaan, bhau, mitranno) and keep English words in standard English spelling.',
+      'gu-roman':
+          'Target output: Natural ROMAN GUJARATI (everyday Latin script, NO diacritics). '
+          'Convert Gujarati script into natural Roman Gujarati (e.g., hu, tame, kem, cho, che, nathi, saras, bhai, mitra) and keep English words in standard English spelling.',
+      'ar-roman':
+          'Target output: Natural ROMAN ARABIC (clean readable Latin transliteration, NO complex diacritics). '
+          'Preserve spoken Arabic expressions naturally and keep English words in standard English.',
+      'fa-roman':
+          'Target output: Natural ROMAN PERSIAN / FINGLISH (everyday Latin script, NO diacritics, e.g., salam, chetori, kheili, khob, man, shoma, hast, nist).',
+    };
+
+    if (regionalRomanGuides.containsKey(languageCode)) {
+      return 'You are an expert native subtitle editor for $langLabel.\n'
+          'Read ALL $lineCount Whisper lines together for full context, fix misheard speech-to-text errors, and convert each line into clean, natural Romanized text (strictly ASCII A-Z, a-z, 0-9, basic punctuation — NEVER output native script or accented diacritics) — strictly 1-to-1 line by line.\n\n'
+          '${regionalRomanGuides[languageCode]}\n\n'
+          '$syncRules\n\n'
+          'INPUT LINES:\n$numberedInput';
+    }
+
+    const regionalNativeGuides = <String, String>{
+      'skr':
+          'The speaker is speaking SARAIKI. Whisper drafted the timing using Urdu script — carefully correct Urdu mishearings into authentic SARAIKI script (سرائیکی، e.g., تساں، اساں، میکوں، تیکوں، تھیسی، ونجݨ، کتھاں، ہک، ٻہوں، ڳالھ) without translating to English.',
+      'bal':
+          'The speaker is speaking BALOCHI. Whisper drafted the timing using Urdu script — carefully correct mishearings into authentic BALOCHI Perso-Arabic script (بلوچی) without translating.',
+      'hnd':
+          'The speaker is speaking HINDKO / POTHOHARI. Whisper drafted the timing using Urdu script — carefully correct mishearings into natural Hindko/Pothohari Urdu script without translating.',
+      'ps':
+          'The speaker is speaking PASHTO (پښتو). Fix Whisper speech-to-text errors into clean, natural Pashto script (پښتو) without translating.',
+      'sd':
+          'The speaker is speaking SINDHI (سنڌي). Fix Whisper speech-to-text errors into clean, natural Sindhi script (سنڌي) without translating.',
+      'pa':
+          'The speaker is speaking PUNJABI. Fix Whisper speech-to-text errors into clean, natural Punjabi in the same script used by the draft without translating.',
+      'bn':
+          'The speaker is speaking BENGALI (বাংলা). Fix Whisper speech-to-text errors into clean, natural Bengali script (বাংলা) without translating.',
+      'mr':
+          'The speaker is speaking MARATHI (मराठी). Fix Whisper speech-to-text errors into clean, natural Marathi Devanagari script (मराठी) without translating.',
+      'gu':
+          'The speaker is speaking GUJARATI (ગુજરાતી). Fix Whisper speech-to-text errors into clean, natural Gujarati script without translating.',
+    };
+
+    if (regionalNativeGuides.containsKey(languageCode)) {
+      return 'You are an expert native subtitle editor for $langLabel.\n'
+          '${regionalNativeGuides[languageCode]}\n\n'
+          '$syncRules\n\n'
+          'INPUT LINES:\n$numberedInput';
+    }
+
+    return 'You are an expert multilingual subtitle proofreader for $langLabel.\n'
+        'Fix ONLY spelling, punctuation, spacing, and obvious speech-to-text errors in the exact same language and script (do NOT translate), strictly 1-to-1 line by line.\n\n'
+        '$syncRules\n\n'
+        'INPUT LINES:\n$numberedInput';
+  }
+
+  /// Offline fallback romanizer for Devanagari (Hindi/Marathi), Bengali, Gurmukhi (Punjabi), Gujarati
+  static String _indicToRoman(String input) {
+    const devCons = <String, String>{
+      'क': 'k', 'ख': 'kh', 'ग': 'g', 'घ': 'gh', 'ङ': 'ng',
+      'च': 'ch', 'छ': 'chh', 'ज': 'j', 'झ': 'jh', 'ञ': 'ny',
+      'ट': 't', 'ठ': 'th', 'ड': 'd', 'ढ': 'dh', 'ण': 'n',
+      'त': 't', 'थ': 'th', 'द': 'd', 'ध': 'dh', 'न': 'n',
+      'प': 'p', 'फ': 'ph', 'ब': 'b', 'भ': 'bh', 'म': 'm',
+      'य': 'y', 'र': 'r', 'ल': 'l', 'ळ': 'l', 'व': 'v',
+      'श': 'sh', 'ष': 'sh', 'स': 's', 'ह': 'h',
+      'क़': 'q', 'ख़': 'kh', 'ग़': 'gh', 'ज़': 'z', 'ड़': 'r', 'ढ़': 'rh', 'फ़': 'f',
+      // Bengali consonants
+      'ক': 'k', 'খ': 'kh', 'গ': 'g', 'ঘ': 'gh', 'ঙ': 'ng',
+      'চ': 'ch', 'ছ': 'chh', 'জ': 'j', 'ঝ': 'jh', 'ঞ': 'n',
+      'ট': 't', 'ঠ': 'th', 'ড': 'd', 'ঢ': 'dh', 'ণ': 'n',
+      'ত': 't', 'থ': 'th', 'দ': 'd', 'ধ': 'dh', 'ন': 'n',
+      'প': 'p', 'ফ': 'ph', 'ব': 'b', 'ভ': 'bh', 'ম': 'm',
+      'য': 'j', 'র': 'r', 'ল': 'l', 'শ': 'sh', 'ষ': 'sh', 'স': 's', 'হ': 'h',
+      'ড়': 'r', 'ঢ়': 'rh', 'য়': 'y', 'ৎ': 't',
+      // Gurmukhi (Punjabi) consonants
+      'ਕ': 'k', 'ਖ': 'kh', 'ਗ': 'g', 'ਘ': 'gh', 'ਙ': 'ng',
+      'ਚ': 'ch', 'ਛ': 'chh', 'ਜ': 'j', 'ਝ': 'jh', 'ਞ': 'n',
+      'ਟ': 't', 'ਠ': 'th', 'ਡ': 'd', 'ਢ': 'dh', 'ਣ': 'n',
+      'ਤ': 't', 'ਥ': 'th', 'ਦ': 'd', 'ਧ': 'dh', 'ਨ': 'n',
+      'ਪ': 'p', 'ਫ': 'ph', 'ਬ': 'b', 'ਭ': 'bh', 'ਮ': 'm',
+      'ਯ': 'y', 'ਰ': 'r', 'ਲ': 'l', 'ਵ': 'v', 'ਸ਼': 'sh', 'ਸ': 's', 'ਹ': 'h', 'ੜ': 'r',
+      // Gujarati consonants
+      'ક': 'k', 'ખ': 'kh', 'ગ': 'g', 'ઘ': 'gh', 'ઙ': 'ng',
+      'ચ': 'ch', 'છ': 'chh', 'જ': 'j', 'ઝ': 'jh', 'ઞ': 'n',
+      'ટ': 't', 'ઠ': 'th', 'ડ': 'd', 'ઢ': 'dh', 'ણ': 'n',
+      'ત': 't', 'થ': 'th', 'દ': 'd', 'ધ': 'dh', 'ન': 'n',
+      'પ': 'p', 'ફ': 'ph', 'બ': 'b', 'ભ': 'bh', 'મ': 'm',
+      'ય': 'y', 'ર': 'r', 'લ': 'l', 'ળ': 'l', 'વ': 'v', 'શ': 'sh', 'ષ': 'sh', 'સ': 's', 'હ': 'h',
+    };
+    const vowels = <String, String>{
+      // Devanagari
+      'अ': 'a', 'आ': 'aa', 'इ': 'i', 'ई': 'ee', 'उ': 'u', 'ऊ': 'oo', 'ऋ': 'ri',
+      'ए': 'e', 'ऐ': 'ai', 'ओ': 'o', 'औ': 'au', 'ऑ': 'o', 'ॲ': 'a',
+      'ा': 'a', 'ि': 'i', 'ी': 'i', 'ु': 'u', 'ू': 'oo', 'ृ': 'ri',
+      'े': 'e', 'ै': 'ai', 'ो': 'o', 'ौ': 'au', 'ॉ': 'o', 'ँ': 'n', 'ं': 'n', 'ः': 'h',
+      '।': '.', '॥': '.',
+      // Bengali
+      'অ': 'o', 'আ': 'a', 'ই': 'i', 'ঈ': 'ee', 'উ': 'u', 'ঊ': 'oo', 'এ': 'e', 'ঐ': 'oi', 'ও': 'o', 'ঔ': 'ou',
+      'া': 'a', 'ি': 'i', 'ী': 'i', 'ু': 'u', 'ূ': 'u', 'ে': 'e', 'ৈ': 'oi', 'ো': 'o', 'ৌ': 'ou', 'ং': 'ng', 'ঁ': 'n', 'ঃ': 'h',
+      // Gurmukhi
+      'ਅ': 'a', 'ਆ': 'aa', 'ਇ': 'i', 'ਈ': 'ee', 'ਉ': 'u', 'ਊ': 'oo', 'ਏ': 'e', 'ਐ': 'ai', 'ਓ': 'o', 'ਔ': 'au',
+      'ਾ': 'a', 'ਿ': 'i', 'ੀ': 'i', 'ੁ': 'u', 'ੂ': 'oo', 'ੇ': 'e', 'ੈ': 'ai', 'ੋ': 'o', 'ੌ': 'au', 'ੰ': 'n', 'ਂ': 'n', 'ੱ': '',
+      // Gujarati
+      'અ': 'a', 'આ': 'aa', 'ઇ': 'i', 'ઈ': 'ee', 'ઉ': 'u', 'ઊ': 'oo', 'એ': 'e', 'ઐ': 'ai', 'ઓ': 'o', 'ઔ': 'au',
+      'ા': 'a', 'િ': 'i', 'ી': 'i', 'ુ': 'u', 'ૂ': 'oo', 'ે': 'e', 'ૈ': 'ai', 'ો': 'o', 'ૌ': 'au', 'ં': 'n', 'ઁ': 'n', 'ઃ': 'h',
+    };
+    const halants = {'्', '্', '੍', '્'};
+    const matras = {
+      'ा', 'ि', 'ी', 'ु', 'ू', 'ृ', 'े', 'ै', 'ो', 'ौ', 'ॉ',
+      'া', 'ি', 'ী', 'ু', 'ূ', 'ে', 'ৈ', 'ো', 'ৌ',
+      'ਾ', 'ਿ', 'ੀ', 'ੁ', 'ੂ', 'ੇ', 'ੈ', 'ੋ', 'ੌ',
+      'ા', 'િ', 'ી', 'ુ', 'ૂ', 'ે', 'ૈ', 'ો', 'ૌ',
+    };
+
+    final chars = input.runes.map((r) => String.fromCharCode(r)).toList();
+    final sb = StringBuffer();
+    for (int i = 0; i < chars.length; i++) {
+      final ch = chars[i];
+      if (halants.contains(ch) || ch == '़' || ch == '়' || ch == '਼' || ch == '઼') {
+        continue;
+      }
+      if (devCons.containsKey(ch)) {
+        sb.write(devCons[ch]);
+        final next = (i + 1 < chars.length) ? chars[i + 1] : '';
+        final isWordEnd = next.isEmpty || next == ' ' || next == '\n' || RegExp(r'[.,!?;:]').hasMatch(next);
+        if (!halants.contains(next) && !matras.contains(next) && !isWordEnd) {
+          sb.write('a');
+        }
+      } else if (vowels.containsKey(ch)) {
+        sb.write(vowels[ch]);
+      } else {
+        sb.write(ch);
+      }
+    }
+    return sb.toString().replaceAll(RegExp(r'\s{2,}'), ' ').trim();
+  }
+
+  static String _finalizeRomanLineForLanguage(String input, String languageCode) {
+    if (input.trim().isEmpty) return input;
+    if (languageCode == 'ur-roman') {
+      return _finalizeRomanUrduLine(input);
+    }
+    String out = input;
+    if (RegExp(r'[\u0900-\u0AFF]').hasMatch(out)) {
+      out = _indicToRoman(out);
+    }
+    if (RegExp(r'[\u0600-\u06FF]').hasMatch(out)) {
+      out = _finalizeRomanUrduLine(out);
+    } else {
+      // Strip academic diacritics cleanly even for Latin outputs
+      out = _finalizeRomanUrduLine(out);
+    }
+    return out;
+  }
+
+  static Future<void> _convertSrtToRomanLanguage(
+    String srtPath,
+    String languageCode,
+  ) async {
+    if (languageCode == 'ur-roman') {
+      await _convertSrtToRomanUrdu(srtPath);
+      return;
+    }
+    final captions = await loadCaptionsFromSrt(srtPath);
+    if (captions.isEmpty) return;
+    for (final cap in captions) {
+      cap.text = _finalizeRomanLineForLanguage(cap.text, languageCode);
+    }
+    await saveCaptionsToSrt(srtPath, captions);
   }
 
   /// Converts Urdu SRT lines using our 4,700+ word Pakistani Roman Urdu + English-in-Urdu engine,
@@ -4832,6 +5270,11 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       'ن': 'n', 'ں': 'n', 'و': 'o', 'ؤ': 'o', 'ہ': 'h', 'ھ': 'h', 'ه': 'h',
       'ۃ': 'a', 'ء': '', 'ئ': 'i', 'ی': 'i', 'ي': 'i', 'ے': 'e',
       '؟': '?', '۔': '.', '،': ',', '؛': ';',
+      // Pashto, Sindhi, Saraiki & Balochi extended Perso-Arabic characters
+      'ټ': 't', 'ډ': 'd', 'ړ': 'r', 'ڼ': 'n', 'ږ': 'zh', 'ښ': 'sh', 'ځ': 'dz', 'څ': 'ts',
+      'ې': 'e', 'ۍ': 'ai', 'ٻ': 'b', 'ڀ': 'bh', 'ٺ': 'th', 'ٿ': 'th',
+      'ڦ': 'ph', 'ڳ': 'g', 'ڱ': 'ng', 'ݨ': 'n', 'ڄ': 'j', 'ڇ': 'chh', 'ڌ': 'dh', 'ڏ': 'd',
+      'ڙ': 'r', 'ڪ': 'k', '۾': 'mein', 'ڻ': 'n', 'ڃ': 'ny',
     };
 
     const urduVowels = {'آ', 'ا', 'أ', 'إ', 'و', 'ؤ', 'ی', 'ي', 'ے', 'ئ', 'ع'};
