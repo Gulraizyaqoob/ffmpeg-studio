@@ -460,6 +460,7 @@ class _HomeScreenState extends State<HomeScreen>
   void initState() {
     super.initState();
     _sequences.add(_SequenceData(id: 'seq_1', name: 'Sequence 01'));
+    ShortcutRegistry.load();
     AiToolsService.loadGeminiSettings();
     _geminiProofread = AiToolsService.enableGeminiProofread;
     _geminiKeyController.text = AiToolsService.geminiApiKey;
@@ -1582,17 +1583,9 @@ class _HomeScreenState extends State<HomeScreen>
                   ],
                 ),
                 const SizedBox(height: 8),
-                SwitchListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text(
-                    'Include Default Black Video Track',
-                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
-                  ),
-                  subtitle: const Text(
-                    'Stretchable black canvas on V1 (drag edge to extend)',
-                    style: TextStyle(fontSize: 9.5, color: Colors.white54),
-                  ),
+                StudioCompactToggle(
+                  label: 'Include Default Black Video Track',
+                  subtitle: 'Stretchable black canvas on V1 (drag edge to extend)',
                   value: includeBlackVideo,
                   activeColor: const Color(0xFF06B6D4),
                   onChanged: (v) =>
@@ -1800,13 +1793,11 @@ class _HomeScreenState extends State<HomeScreen>
                   activeColor: const Color(0xFF06B6D4),
                   onChanged: (v) => setDialogState(() => durSec = v),
                 ),
-                SwitchListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Add Directly to Timeline (V1)',
-                      style: TextStyle(fontSize: 11)),
+                StudioCompactToggle(
+                  label: 'Add Directly to Timeline (V1)',
                   value: addToTimeline,
                   activeColor: const Color(0xFF06B6D4),
+                  boxed: true,
                   onChanged: (v) =>
                       setDialogState(() => addToTimeline = v),
                 ),
@@ -6441,9 +6432,14 @@ class _HomeScreenState extends State<HomeScreen>
         ),
       ),
       sliderTheme: base.sliderTheme.copyWith(
-        trackHeight: 2.5,
+        trackHeight: 2.4,
         thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 4.5),
         overlayShape: const RoundSliderOverlayShape(overlayRadius: 9),
+        inactiveTrackColor: Colors.white12,
+      ),
+      switchTheme: SwitchThemeData(
+        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        trackOutlineWidth: WidgetStateProperty.all(1.0),
       ),
     );
   }
@@ -6474,20 +6470,30 @@ class _HomeScreenState extends State<HomeScreen>
       onExitFullScreen: () {
         if (_isFullScreen) setState(() => _isFullScreen = false);
       },
+      onAddMarker: () {
+        if (!_isProcessing) _showMarkerDialog(atSec: _currentSec);
+      },
+      onNestLayers: () {
+        if (!_isProcessing) _showNestLayersDialog();
+      },
       child: Scaffold(
+        backgroundColor: const Color(0xFF080C15),
         appBar: _isFullScreen
             ? null
             : PreferredSize(
-                preferredSize: const Size.fromHeight(34),
+                preferredSize: const Size.fromHeight(36),
                 child: Container(
-                  height: 34,
+                  height: 36,
                   padding: const EdgeInsets.symmetric(horizontal: 10),
                   decoration: BoxDecoration(
                     gradient: const LinearGradient(
-                      colors: [Color(0xFF131B2E), Color(0xFF172238)],
+                      colors: [Color(0xFF0E1526), Color(0xFF141E34)],
                     ),
                     border: Border(
-                        bottom: BorderSide(color: Colors.white.withAlpha(18))),
+                      bottom: BorderSide(
+                        color: const Color(0xFF06B6D4).withAlpha(38),
+                      ),
+                    ),
                   ),
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.center,
@@ -6539,6 +6545,42 @@ class _HomeScreenState extends State<HomeScreen>
                           icon: const Icon(Icons.perm_media_rounded, size: 12),
                           label: const Text('Resources',
                               style: TextStyle(fontSize: 10.5)),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+
+                      // 1b. Editable Keyboard Shortcuts Manager Button (right next to Resources)
+                      Tooltip(
+                        message: 'View & Customize Keyboard Shortcuts',
+                        child: SizedBox(
+                          height: 24,
+                          child: OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: const Color(0xFFD8B4FE),
+                              backgroundColor:
+                                  const Color(0xFFA855F7).withAlpha(20),
+                              side: BorderSide(
+                                color: const Color(0xFFA855F7).withAlpha(115),
+                              ),
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 8),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(5),
+                              ),
+                            ),
+                            onPressed: () => showShortcutManagerDialog(
+                              context,
+                              onUpdated: () => setState(() {}),
+                            ),
+                            icon: const Icon(Icons.keyboard_rounded, size: 12.5),
+                            label: const Text(
+                              'Shortcuts',
+                              style: TextStyle(
+                                  fontSize: 10.5, fontWeight: FontWeight.w500),
+                            ),
+                          ),
                         ),
                       ),
 
@@ -6886,14 +6928,21 @@ class _HomeScreenState extends State<HomeScreen>
                                 decoration: BoxDecoration(
                                   color: _isDragging
                                       ? const Color(0xFF06B6D4).withAlpha(30)
-                                      : const Color(0xFF151E32),
+                                      : const Color(0xFF101727),
                                   borderRadius: BorderRadius.circular(10),
                                   border: Border.all(
                                     color: _isDragging
                                         ? const Color(0xFF06B6D4)
-                                        : Colors.white.withAlpha(18),
+                                        : Colors.white.withAlpha(22),
                                     width: _isDragging ? 2 : 1,
                                   ),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: Colors.black.withAlpha(70),
+                                      blurRadius: 10,
+                                      offset: const Offset(0, 2),
+                                    ),
+                                  ],
                                 ),
                                 child: !hasVideos && _previewPath == null
                                     ? Center(
@@ -7898,10 +7947,17 @@ class _HomeScreenState extends State<HomeScreen>
                                   margin:
                                       const EdgeInsets.fromLTRB(4, 8, 10, 2),
                                   decoration: BoxDecoration(
-                                    color: const Color(0xFF151E32),
+                                    color: const Color(0xFF101727),
                                     borderRadius: BorderRadius.circular(10),
                                     border: Border.all(
-                                        color: Colors.white.withAlpha(18)),
+                                        color: Colors.white.withAlpha(22)),
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: Colors.black.withAlpha(70),
+                                        blurRadius: 10,
+                                        offset: const Offset(0, 2),
+                                      ),
+                                    ],
                                   ),
                                   child: Column(
                                     children: [
@@ -8149,28 +8205,47 @@ class _HomeScreenState extends State<HomeScreen>
       child: InkWell(
         onTap: () => setState(() => _selectedTab = index),
         borderRadius: BorderRadius.circular(6),
-        child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 5),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
+          padding: const EdgeInsets.symmetric(vertical: 5.5),
           decoration: BoxDecoration(
             gradient: isSelected
                 ? const LinearGradient(
-                    colors: [Color(0xFF06B6D4), Color(0xFFA855F7)])
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [Color(0xFF06B6D4), Color(0xFF7C3AED)],
+                  )
                 : null,
-            color: isSelected ? null : const Color(0xFF0F172A),
+            color: isSelected ? null : const Color(0xFF0A101F),
             borderRadius: BorderRadius.circular(6),
+            border: Border.all(
+              color: isSelected
+                  ? Colors.white.withAlpha(45)
+                  : Colors.white.withAlpha(12),
+              width: 0.8,
+            ),
+            boxShadow: isSelected
+                ? [
+                    BoxShadow(
+                      color: const Color(0xFF06B6D4).withAlpha(55),
+                      blurRadius: 6,
+                    ),
+                  ]
+                : null,
           ),
           child: Column(
             children: [
               Icon(icon,
-                  size: 12, color: isSelected ? Colors.white : Colors.white54),
-              const SizedBox(height: 1.5),
+                  size: 12.5,
+                  color: isSelected ? Colors.white : Colors.white54),
+              const SizedBox(height: 2),
               Text(label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                      fontSize: 8,
+                      fontSize: 8.5,
                       fontWeight:
-                          isSelected ? FontWeight.bold : FontWeight.normal,
+                          isSelected ? FontWeight.bold : FontWeight.w500,
                       color: isSelected ? Colors.white : Colors.white60)),
             ],
           ),
@@ -8182,20 +8257,43 @@ class _HomeScreenState extends State<HomeScreen>
   Widget _buildToolCard(String title, Widget child,
       {Color accent = const Color(0xFF22D3EE)}) {
     return Container(
-      margin: const EdgeInsets.only(bottom: 7),
-      padding: const EdgeInsets.all(8),
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.fromLTRB(9, 8, 9, 9),
       decoration: BoxDecoration(
-        color: const Color(0xFF0F172A),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: Colors.white.withAlpha(14)),
+        color: const Color(0xFF0D1424),
+        borderRadius: BorderRadius.circular(9),
+        border: Border.all(color: Colors.white.withAlpha(18)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(title,
-              style: TextStyle(
-                  fontSize: 10.5, fontWeight: FontWeight.bold, color: accent)),
-          const SizedBox(height: 7),
+          Row(
+            children: [
+              Container(
+                width: 3,
+                height: 11,
+                decoration: BoxDecoration(
+                  color: accent,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.bold,
+                    letterSpacing: 0.15,
+                    color: accent,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
           child,
         ],
       ),
@@ -8493,28 +8591,19 @@ class _HomeScreenState extends State<HomeScreen>
                   ],
                 ),
               const SizedBox(height: 6),
-              SwitchListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                title: const Text(
-                  'Gemini AI Proofread (All Languages)',
-                  style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600),
-                ),
-                subtitle: const Text(
-                  'Fixes spelling & punctuation after Whisper',
-                  style: TextStyle(fontSize: 9.5, color: Colors.white54),
-                ),
+              StudioCompactToggle(
+                label: 'Gemini AI Proofread (All Languages)',
+                subtitle: 'Fixes spelling & punctuation after Whisper',
                 value: _geminiProofread,
                 activeColor: const Color(0xFF06B6D4),
-                onChanged: _isAnyBusy
-                    ? null
-                    : (v) {
-                        setState(() {
-                          _geminiProofread = v;
-                          AiToolsService.enableGeminiProofread = v;
-                        });
-                        AiToolsService.saveGeminiSettings();
-                      },
+                enabled: !_isAnyBusy,
+                onChanged: (v) {
+                  setState(() {
+                    _geminiProofread = v;
+                    AiToolsService.enableGeminiProofread = v;
+                  });
+                  AiToolsService.saveGeminiSettings();
+                },
               ),
               if (_geminiProofread) ...[
                 TextField(
@@ -8646,37 +8735,35 @@ class _HomeScreenState extends State<HomeScreen>
                   ),
                 ],
               ),
+              const SizedBox(height: 6),
               Row(
                 children: [
                   Expanded(
-                    child: SwitchListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Stroke',
-                          style: TextStyle(fontSize: 10.5)),
+                    child: StudioCompactToggle(
+                      label: 'Stroke',
                       value: _captionStyle.hasStroke,
                       activeColor: const Color(0xFF06B6D4),
-                      onChanged: _isAnyBusy
-                          ? null
-                          : (v) =>
-                              setState(() => _captionStyle.hasStroke = v),
+                      enabled: !_isAnyBusy,
+                      boxed: true,
+                      onChanged: (v) =>
+                          setState(() => _captionStyle.hasStroke = v),
                     ),
                   ),
+                  const SizedBox(width: 6),
                   Expanded(
-                    child: SwitchListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Urdu RTL',
-                          style: TextStyle(fontSize: 10.5)),
+                    child: StudioCompactToggle(
+                      label: 'Urdu RTL',
                       value: _captionStyle.isRtl,
                       activeColor: const Color(0xFFFACC15),
-                      onChanged: _isAnyBusy
-                          ? null
-                          : (v) => setState(() => _captionStyle.isRtl = v),
+                      enabled: !_isAnyBusy,
+                      boxed: true,
+                      onChanged: (v) =>
+                          setState(() => _captionStyle.isRtl = v),
                     ),
                   ),
                 ],
               ),
+              const SizedBox(height: 5),
               Row(
                 children: [
                   Expanded(
