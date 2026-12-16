@@ -92,6 +92,7 @@ class _SequenceData {
   List<CaptionItem> captions;
   String? selectedCaptionId;
   CaptionTrackStyle captionStyle;
+  List<TimelineMarker> markers;
   String? activeSrtPath;
   String aspectRatioMode;
   String aspectFitMode;
@@ -120,6 +121,7 @@ class _SequenceData {
     List<CaptionItem>? captions,
     this.selectedCaptionId,
     CaptionTrackStyle? captionStyle,
+    List<TimelineMarker>? markers,
     this.activeSrtPath,
     this.aspectRatioMode = 'auto',
     this.aspectFitMode = 'fit',
@@ -140,6 +142,7 @@ class _SequenceData {
         layerFontFamilies = layerFontFamilies ?? {},
         captions = captions ?? [],
         captionStyle = captionStyle ?? CaptionTrackStyle(),
+        markers = markers ?? [],
         undoStack = undoStack ?? [],
         redoStack = redoStack ?? [];
 }
@@ -179,9 +182,11 @@ class _HomeScreenState extends State<HomeScreen>
   final ScrollController _resourceVerticalScrollCtrl = ScrollController();
   final ScrollController _resourceHorizontalScrollCtrl = ScrollController();
 
-  // Non-Destructive C1 Captions Track
+  // Non-Destructive C1 Captions Track & Timeline Markers
   final List<CaptionItem> _captions = [];
   String? _selectedCaptionId;
+  final List<TimelineMarker> _markers = [];
+  int _nestCounter = 1;
   CaptionTrackStyle _captionStyle = CaptionTrackStyle();
   String? _activeSrtPath;
   String? _loadedCaptionFontFamily;
@@ -374,9 +379,8 @@ class _HomeScreenState extends State<HomeScreen>
 
   List<String> get _videoPaths => _clips.map((c) => c.path).toList();
 
-  List<TimelineLayer> get _exportableLayers => _layers
-      .where((l) => l.type != 'empty_video' && l.type != 'empty_audio')
-      .toList();
+  List<TimelineLayer> get _exportableLayers =>
+      TimelineLayer.flattenVisible(_layers);
 
   VideoClipItem? get _selectedClip {
     if (_selectedClipId == null) return null;
@@ -446,6 +450,9 @@ class _HomeScreenState extends State<HomeScreen>
     for (final cap in _captions) {
       if (cap.endSec > maxSec) maxSec = cap.endSec + 5;
     }
+    for (final mk in _markers) {
+      if (mk.timeSec > maxSec) maxSec = mk.timeSec + 5;
+    }
     return maxSec;
   }
 
@@ -497,6 +504,469 @@ class _HomeScreenState extends State<HomeScreen>
     setState(() {
       _statusMessage = msg;
       _showStatusCard = true;
+    });
+  }
+
+  /// Add or Edit a Colored Timeline Marker with Title & Detailed Note
+  Future<void> _showMarkerDialog({
+    TimelineMarker? existing,
+    double? atSec,
+  }) async {
+    final isEdit = existing != null;
+    final initialTime = existing?.timeSec ?? atSec ?? _currentSec;
+    final labelCtrl = TextEditingController(
+      text: existing?.label ?? 'Marker ${_markers.length + 1}',
+    );
+    final noteCtrl = TextEditingController(text: existing?.note ?? '');
+    final timeCtrl = TextEditingController(text: initialTime.toStringAsFixed(2));
+    String chosenHex = existing?.colorHex ?? '#22C55E';
+
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final previewCol = ColorUtils.parseColor(chosenHex,
+              fallback: const Color(0xFF22C55E));
+          return AlertDialog(
+            backgroundColor: const Color(0xFF151E32),
+            title: Row(
+              children: [
+                Icon(Icons.bookmark_rounded, size: 17, color: previewCol),
+                const SizedBox(width: 7),
+                Text(
+                  isEdit ? 'Edit Timeline Marker' : 'Add Timeline Marker',
+                  style: const TextStyle(fontSize: 13.5),
+                ),
+              ],
+            ),
+            content: SizedBox(
+              width: 360,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        flex: 3,
+                        child: TextField(
+                          controller: labelCtrl,
+                          autofocus: true,
+                          style: const TextStyle(fontSize: 12),
+                          decoration: const InputDecoration(
+                            labelText: 'Marker Name / Label',
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        flex: 2,
+                        child: TextField(
+                          controller: timeCtrl,
+                          keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true),
+                          style: const TextStyle(
+                              fontSize: 12, fontFamily: 'Consolas'),
+                          decoration: const InputDecoration(
+                            labelText: 'Time (sec)',
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: noteCtrl,
+                    maxLines: 3,
+                    style: const TextStyle(fontSize: 12),
+                    decoration: const InputDecoration(
+                      labelText: 'Note / Comment (Optional)',
+                      hintText: 'e.g. Cut here, add SFX, check audio...',
+                      alignLabelWithHint: true,
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Marker Color:',
+                    style: TextStyle(fontSize: 11, color: Colors.white70),
+                  ),
+                  const SizedBox(height: 7),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final entry in TimelineMarker.colorPresets.entries)
+                        Tooltip(
+                          message: entry.value,
+                          child: InkWell(
+                            onTap: () =>
+                                setDialogState(() => chosenHex = entry.key),
+                            borderRadius: BorderRadius.circular(14),
+                            child: Container(
+                              width: 26,
+                              height: 26,
+                              decoration: BoxDecoration(
+                                color: ColorUtils.parseColor(entry.key),
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: chosenHex == entry.key
+                                      ? Colors.white
+                                      : Colors.black54,
+                                  width: chosenHex == entry.key ? 2.5 : 1.0,
+                                ),
+                                boxShadow: chosenHex == entry.key
+                                    ? [
+                                        BoxShadow(
+                                          color: ColorUtils.parseColor(entry.key)
+                                              .withAlpha(140),
+                                          blurRadius: 7,
+                                        )
+                                      ]
+                                    : null,
+                              ),
+                              child: chosenHex == entry.key
+                                  ? const Icon(Icons.check_rounded,
+                                      size: 14, color: Colors.black)
+                                  : null,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              if (isEdit)
+                TextButton.icon(
+                  onPressed: () => Navigator.pop(ctx, 'delete'),
+                  style:
+                      TextButton.styleFrom(foregroundColor: Colors.redAccent),
+                  icon: const Icon(Icons.delete_outline_rounded, size: 15),
+                  label: const Text('Delete'),
+                ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, null),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton.icon(
+                onPressed: () => Navigator.pop(ctx, 'save'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: previewCol,
+                  foregroundColor: Colors.black,
+                ),
+                icon: const Icon(Icons.check_rounded, size: 14),
+                label: Text(isEdit ? 'Save Marker' : 'Add Marker'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (action == null) return;
+    if (action == 'delete' && existing != null) {
+      _deleteMarker(existing);
+      return;
+    }
+
+    final parsedTime =
+        (double.tryParse(timeCtrl.text.trim()) ?? initialTime)
+            .clamp(0.0, 99999.0)
+            .toDouble();
+    final cleanLabel = labelCtrl.text.trim().isEmpty
+        ? 'Marker'
+        : labelCtrl.text.trim();
+    final cleanNote = noteCtrl.text.trim();
+
+    _pushHistory();
+    setState(() {
+      if (isEdit) {
+        existing.label = cleanLabel;
+        existing.note = cleanNote;
+        existing.timeSec = parsedTime;
+        existing.colorHex = chosenHex;
+        _markers.sort((a, b) => a.timeSec.compareTo(b.timeSec));
+        _statusMessage = 'Updated marker "$cleanLabel" at ${existing.formattedTime}';
+      } else {
+        final mk = TimelineMarker(
+          id: 'mk_${DateTime.now().microsecondsSinceEpoch}',
+          timeSec: parsedTime,
+          label: cleanLabel,
+          note: cleanNote,
+          colorHex: chosenHex,
+        );
+        _markers.add(mk);
+        _markers.sort((a, b) => a.timeSec.compareTo(b.timeSec));
+        _statusMessage = 'Added marker "$cleanLabel" at ${mk.formattedTime}';
+      }
+      _showStatusCard = true;
+    });
+  }
+
+  void _deleteMarker(TimelineMarker marker) {
+    _pushHistory();
+    setState(() {
+      _markers.removeWhere((m) => m.id == marker.id);
+      _statusMessage = 'Deleted marker "${marker.label}"';
+    });
+  }
+
+  /// Opens Premiere Pro-style Nest Layers Dialog (group 2+ layers into 1 clean Nest block)
+  Future<void> _showNestLayersDialog({List<String>? preselectedIds}) async {
+    final eligible = _layers
+        .where((l) => l.type != 'empty_video' && l.type != 'empty_audio')
+        .toList();
+
+    if (eligible.length < 2) {
+      _setStatus('Add at least 2 layers on the timeline before creating a Nest.');
+      return;
+    }
+
+    final selectedIds = <String>{};
+    if (preselectedIds != null && preselectedIds.length >= 2) {
+      for (final id in preselectedIds) {
+        if (eligible.any((l) => l.id == id)) selectedIds.add(id);
+      }
+    }
+    if (selectedIds.length < 2) {
+      selectedIds.addAll(eligible.map((l) => l.id));
+    }
+
+    final nameCtrl = TextEditingController(
+      text: 'Nested Sequence ${_nestCounter.toString().padLeft(2, '0')}',
+    );
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFF151E32),
+          title: const Row(
+            children: [
+              Icon(Icons.folder_copy_rounded,
+                  size: 17, color: Color(0xFF10B981)),
+              SizedBox(width: 8),
+              Text('Nest Layers (Group into 1 Track)',
+                  style: TextStyle(fontSize: 13.5)),
+            ],
+          ),
+          content: SizedBox(
+            width: 370,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  controller: nameCtrl,
+                  autofocus: true,
+                  style: const TextStyle(fontSize: 12),
+                  decoration: const InputDecoration(
+                    labelText: 'Nested Sequence Name',
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Text(
+                      'Select layers to Nest (${selectedIds.length}/${eligible.length}):',
+                      style:
+                          const TextStyle(fontSize: 10.5, color: Colors.white70),
+                    ),
+                    const Spacer(),
+                    TextButton(
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        minimumSize: Size.zero,
+                      ),
+                      onPressed: () => setDialogState(() {
+                        selectedIds
+                          ..clear()
+                          ..addAll(eligible.map((l) => l.id));
+                      }),
+                      child:
+                          const Text('All', style: TextStyle(fontSize: 10.5)),
+                    ),
+                    TextButton(
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        minimumSize: Size.zero,
+                      ),
+                      onPressed: () =>
+                          setDialogState(() => selectedIds.clear()),
+                      child:
+                          const Text('None', style: TextStyle(fontSize: 10.5)),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 210),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0A1020),
+                      borderRadius: BorderRadius.circular(7),
+                      border: Border.all(color: Colors.white.withAlpha(18)),
+                    ),
+                    child: ListView(
+                      shrinkWrap: true,
+                      children: [
+                        for (final l in eligible)
+                          CheckboxListTile(
+                            dense: true,
+                            visualDensity: VisualDensity.compact,
+                            activeColor: const Color(0xFF10B981),
+                            value: selectedIds.contains(l.id),
+                            title: Text(
+                              l.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 11.5),
+                            ),
+                            subtitle: Text(
+                              '${l.type.toUpperCase()} • ${l.startSec.toStringAsFixed(1)}s – ${l.endSec.toStringAsFixed(1)}s',
+                              style: const TextStyle(
+                                  fontSize: 9,
+                                  fontFamily: 'Consolas',
+                                  color: Colors.white54),
+                            ),
+                            onChanged: (v) {
+                              setDialogState(() {
+                                if (v == true) {
+                                  selectedIds.add(l.id);
+                                } else {
+                                  selectedIds.remove(l.id);
+                                }
+                              });
+                            },
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton.icon(
+              onPressed: selectedIds.length < 2
+                  ? null
+                  : () => Navigator.pop(ctx, true),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF10B981),
+                foregroundColor: Colors.black,
+              ),
+              icon: const Icon(Icons.folder_copy_rounded, size: 14),
+              label: Text('Nest (${selectedIds.length} Layers)'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (confirmed != true || selectedIds.length < 2) return;
+
+    final children = <TimelineLayer>[];
+    int firstIdx = -1;
+    for (int i = 0; i < _layers.length; i++) {
+      if (selectedIds.contains(_layers[i].id)) {
+        if (firstIdx == -1) firstIdx = i;
+        children.add(_layers[i]);
+      }
+    }
+    if (children.length < 2) return;
+
+    double minStart = children.first.startSec;
+    double maxEnd = children.first.endSec;
+    for (final c in children) {
+      if (c.startSec < minStart) minStart = c.startSec;
+      if (c.endSec > maxEnd) maxEnd = c.endSec;
+    }
+
+    final nestName = nameCtrl.text.trim().isEmpty
+        ? 'Nested Sequence ${_nestCounter.toString().padLeft(2, '0')}'
+        : nameCtrl.text.trim();
+
+    final nestLayer = TimelineLayer(
+      id: 'nest_${DateTime.now().microsecondsSinceEpoch}',
+      type: 'nest',
+      name: nestName,
+      content: 'nest',
+      startSec: minStart,
+      endSec: math.max(maxEnd, minStart + 0.5),
+      nestedChildren: children,
+    );
+
+    _pushHistory();
+    setState(() {
+      _nestCounter++;
+      _layers.removeWhere((l) => selectedIds.contains(l.id));
+      final insertPos = firstIdx.clamp(0, _layers.length);
+      _layers.insert(insertPos, nestLayer);
+      _layerStyles[nestLayer.id] = LayerStyle();
+      _selectedLayerId = nestLayer.id;
+      _selectedClipId = null;
+      _selectedCaptionId = null;
+      _selectedTab = 0;
+      _statusMessage =
+          'Nested ${children.length} layers into "$nestName" (click Nest to manage or Un-Nest anytime)';
+      _showStatusCard = true;
+    });
+  }
+
+  /// Expands a Nested Sequence layer back into its original individual layers on the Timeline
+  void _unnestLayer(TimelineLayer nestLayer) {
+    final idx = _layers.indexWhere((l) => l.id == nestLayer.id);
+    if (idx == -1 || nestLayer.type != 'nest') return;
+    final restored = List<TimelineLayer>.from(nestLayer.nestedChildren);
+    _pushHistory();
+    setState(() {
+      _layers.removeAt(idx);
+      _layerStyles.remove(nestLayer.id);
+      _layers.insertAll(idx, restored);
+      _selectedLayerId = restored.isNotEmpty ? restored.first.id : null;
+      _statusMessage =
+          'Un-Nested "${nestLayer.name}" (${restored.length} layers expanded back to Timeline)';
+      _showStatusCard = true;
+    });
+  }
+
+  /// Extracts a single child layer out of a Nest back onto the main Timeline
+  void _extractChildFromNest(TimelineLayer nestLayer, String childId) {
+    final nestIdx = _layers.indexWhere((l) => l.id == nestLayer.id);
+    if (nestIdx == -1 || nestLayer.type != 'nest') return;
+    final childIdx =
+        nestLayer.nestedChildren.indexWhere((c) => c.id == childId);
+    if (childIdx == -1) return;
+
+    _pushHistory();
+    setState(() {
+      final extracted = nestLayer.nestedChildren.removeAt(childIdx);
+      _layers.insert(nestIdx + 1, extracted);
+      if (nestLayer.nestedChildren.isEmpty) {
+        _layers.removeAt(nestIdx);
+        _layerStyles.remove(nestLayer.id);
+        _selectedLayerId = extracted.id;
+      } else {
+        double minS = nestLayer.nestedChildren.first.startSec;
+        double maxE = nestLayer.nestedChildren.first.endSec;
+        for (final c in nestLayer.nestedChildren) {
+          if (c.startSec < minS) minS = c.startSec;
+          if (c.endSec > maxE) maxE = c.endSec;
+        }
+        nestLayer.startSec = minS;
+        nestLayer.endSec = math.max(maxE, minS + 0.5);
+      }
+      _statusMessage =
+          'Extracted "${extracted.name}" out of "${nestLayer.name}"';
     });
   }
 
@@ -671,6 +1141,7 @@ class _HomeScreenState extends State<HomeScreen>
       ..captions = List<CaptionItem>.from(_captions)
       ..selectedCaptionId = _selectedCaptionId
       ..captionStyle = _captionStyle.copy()
+      ..markers = List<TimelineMarker>.from(_markers)
       ..activeSrtPath = _activeSrtPath
       ..aspectRatioMode = _aspectRatioMode
       ..aspectFitMode = _aspectFitMode
@@ -723,6 +1194,9 @@ class _HomeScreenState extends State<HomeScreen>
         ..addAll(next.captions);
       _selectedCaptionId = next.selectedCaptionId;
       _captionStyle = next.captionStyle.copy();
+      _markers
+        ..clear()
+        ..addAll(next.markers);
       _activeSrtPath = next.activeSrtPath;
       _aspectRatioMode = next.aspectRatioMode;
       _aspectFitMode = next.aspectFitMode;
@@ -1193,6 +1667,7 @@ class _HomeScreenState extends State<HomeScreen>
       _selectedLayerId = null;
       _captions.clear();
       _selectedCaptionId = null;
+      _markers.clear();
       _activeSrtPath = null;
       _previewPath = null;
       _currentPos = Duration.zero;
@@ -1562,6 +2037,7 @@ class _HomeScreenState extends State<HomeScreen>
       layerStyles: _layerStyles.map((k, v) => MapEntry(k, v.copy())),
       captions: _captions.map((c) => c.copy()).toList(),
       captionStyle: _captionStyle.copy(),
+      markers: _markers.map((m) => m.copy()).toList(),
       brightness: _brightness,
       contrast: _contrast,
       saturation: _saturation,
@@ -1591,6 +2067,9 @@ class _HomeScreenState extends State<HomeScreen>
         ..clear()
         ..addAll(snap.captions.map((c) => c.copy()));
       _captionStyle = snap.captionStyle.copy();
+      _markers
+        ..clear()
+        ..addAll(snap.markers.map((m) => m.copy()));
       _brightness = snap.brightness;
       _contrast = snap.contrast;
       _saturation = snap.saturation;
@@ -1645,6 +2124,7 @@ class _HomeScreenState extends State<HomeScreen>
       layerStyles: _layerStyles,
       captions: _captions,
       captionStyle: _captionStyle,
+      markers: _markers,
       brightness: _brightness,
       contrast: _contrast,
       saturation: _saturation,
@@ -1673,6 +2153,8 @@ class _HomeScreenState extends State<HomeScreen>
       final loadedCaptions = loaded['captions'] as List<CaptionItem>? ?? [];
       final loadedCapStyle =
           loaded['captionStyle'] as CaptionTrackStyle? ?? CaptionTrackStyle();
+      final loadedMarkers =
+          loaded['markers'] as List<TimelineMarker>? ?? [];
 
       _pushHistory();
       setState(() {
@@ -1689,6 +2171,9 @@ class _HomeScreenState extends State<HomeScreen>
           ..clear()
           ..addAll(loadedCaptions);
         _captionStyle = loadedCapStyle;
+        _markers
+          ..clear()
+          ..addAll(loadedMarkers);
         _brightness = loaded['brightness'] as double;
         _contrast = loaded['contrast'] as double;
         _saturation = loaded['saturation'] as double;
@@ -6282,6 +6767,7 @@ class _HomeScreenState extends State<HomeScreen>
                                       _selectedLayerId = null;
                                       _captions.clear();
                                       _selectedCaptionId = null;
+                                      _markers.clear();
                                       _activeSrtPath = null;
                                       _previewPath = null;
                                       _videoResolutionBadge = '';
@@ -6924,15 +7410,10 @@ class _HomeScreenState extends State<HomeScreen>
                                                                     ],
                                                                   ),
                                                                 ),
-                                                              ..._layers
+                                                              ...TimelineLayer.flattenVisible(_layers)
                                                                   .where((l) =>
-                                                                      l.isVisible &&
                                                                       l.type !=
                                                                           'audio' &&
-                                                                      l.type !=
-                                                                          'empty_video' &&
-                                                                      l.type !=
-                                                                          'empty_audio' &&
                                                                       l.type !=
                                                                           'video' &&
                                                                       _currentSec >=
@@ -7533,6 +8014,7 @@ class _HomeScreenState extends State<HomeScreen>
                             captions: _captions,
                             selectedCaptionId: _selectedCaptionId,
                             captionTrackVisible: _captionStyle.isVisible,
+                            markers: _markers,
                             previewPath: _previewPath,
                             currentPos: _currentPos,
                             totalDur: _totalDur,
@@ -7632,6 +8114,18 @@ class _HomeScreenState extends State<HomeScreen>
                               _statusMessage =
                                   v ? 'Auto-Ducking ON' : 'Auto-Ducking OFF';
                             }),
+                            onAddMarker: (tSec) =>
+                                _showMarkerDialog(atSec: tSec),
+                            onEditMarker: (mk) =>
+                                _showMarkerDialog(existing: mk),
+                            onDeleteMarker: _deleteMarker,
+                            onNestLayers: (ids) =>
+                                _showNestLayersDialog(preselectedIds: ids),
+                            onUnnestLayer: (idx) {
+                              if (idx >= 0 && idx < _layers.length) {
+                                _unnestLayer(_layers[idx]);
+                              }
+                            },
                           ),
                               ),
                             ],
@@ -7825,6 +8319,8 @@ class _HomeScreenState extends State<HomeScreen>
               }
             },
           ),
+          onUnnestLayer: _unnestLayer,
+          onExtractFromNest: _extractChildFromNest,
         );
       case 1:
         return _buildTextAndCaptionsTab(hasVideos);
