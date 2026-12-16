@@ -154,16 +154,19 @@ class FFmpegService {
   static String gpuMode = 'cpu'; // 'cpu', 'nvenc', 'qsv'
   static bool _gpuAutoChecked = false;
 
-  static const Map<String, String> windowsFonts = {
-    'Arial': r'C:\Windows\Fonts\arial.ttf',
-    'Arial Bold': r'C:\Windows\Fonts\arialbd.ttf',
-    'Tahoma (Urdu/Arabic)': r'C:\Windows\Fonts\tahoma.ttf',
-    'Segoe UI': r'C:\Windows\Fonts\segoeui.ttf',
-    'Segoe UI Bold': r'C:\Windows\Fonts\segoeuib.ttf',
-    'Impact': r'C:\Windows\Fonts\impact.ttf',
-    'Times New Roman': r'C:\Windows\Fonts\times.ttf',
-    'Consolas': r'C:\Windows\Fonts\consola.ttf',
-  };
+  /// Dynamic map of ALL ready fonts (Downloaded Pro/Urdu/Hindi/Reels Pack + Windows System Fonts)
+  static Map<String, String> get windowsFonts =>
+      StudioFontManager.availableFontsMap;
+
+  static String? resolveCaptionFontPath(CaptionTrackStyle style) {
+    if (style.customFontPath != null &&
+        style.customFontPath!.isNotEmpty &&
+        File(style.customFontPath!).existsSync()) {
+      return style.customFontPath;
+    }
+    return StudioFontManager.resolvePath(style.fontPresetName) ??
+        style.effectiveFontPath;
+  }
 
   static const Map<String, ({double brightness, double contrast, double saturation})>
       colorPresets = {
@@ -690,7 +693,7 @@ class FFmpegService {
     int playResY = 1080,
   }) async {
     String fontName = 'Arial';
-    final fPath = style.effectiveFontPath;
+    final fPath = resolveCaptionFontPath(style);
     if (fPath != null && fPath.isNotEmpty && File(fPath).existsSync()) {
       fontName = extractFontFamilyName(fPath);
     }
@@ -1061,7 +1064,7 @@ class FFmpegService {
       final safeAss = tempAssPath.replaceAll('\\', '/').replaceAll(':', '\\:');
 
       String fontsDirParam = '';
-      final fPath = style.effectiveFontPath;
+      final fPath = resolveCaptionFontPath(style);
       if (fPath != null && fPath.isNotEmpty && File(fPath).existsSync()) {
         final fDir =
             p.dirname(fPath).replaceAll('\\', '/').replaceAll(':', '\\:');
@@ -1367,7 +1370,7 @@ class FFmpegService {
         playResY: playRes.playResY,
       );
 
-      final fPath = effStyle.effectiveFontPath;
+      final fPath = resolveCaptionFontPath(effStyle);
       if (fPath != null && fPath.isNotEmpty && File(fPath).existsSync()) {
         final fDir =
             p.dirname(fPath).replaceAll('\\', '/').replaceAll(':', '\\:');
