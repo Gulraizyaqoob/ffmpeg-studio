@@ -24,6 +24,11 @@ class _MediaPoolItem {
   final String name;
   final String kind; // video, audio, image, srt, black_video, sequence
   String binName;
+  double? durationSec;
+  String resolution;
+  double? fps;
+  int fileSizeBytes;
+  String extraInfo;
 
   _MediaPoolItem({
     required this.id,
@@ -31,7 +36,47 @@ class _MediaPoolItem {
     required this.name,
     required this.kind,
     required this.binName,
+    this.durationSec,
+    this.resolution = '',
+    this.fps,
+    this.fileSizeBytes = 0,
+    this.extraInfo = '',
   });
+
+  String get formattedDuration {
+    if (kind == 'image') return 'IMG';
+    if (kind == 'srt') return 'SRT';
+    if (durationSec == null) {
+      return kind == 'sequence' ? '00:00' : '--:--';
+    }
+    final totalSec = durationSec!.round().clamp(0, 359999);
+    final h = totalSec ~/ 3600;
+    final m = (totalSec % 3600) ~/ 60;
+    final s = totalSec % 60;
+    String two(int v) => v.toString().padLeft(2, '0');
+    return h > 0 ? '${two(h)}:${two(m)}:${two(s)}' : '${two(m)}:${two(s)}';
+  }
+
+  String get formattedSize {
+    if (fileSizeBytes <= 0) return '—';
+    if (fileSizeBytes < 1024) return '${fileSizeBytes}B';
+    if (fileSizeBytes < 1024 * 1024) {
+      return '${(fileSizeBytes / 1024).toStringAsFixed(0)} KB';
+    }
+    if (fileSizeBytes < 1024 * 1024 * 1024) {
+      return '${(fileSizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(fileSizeBytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  }
+
+  String get specsSummary {
+    final parts = <String>[];
+    if (resolution.isNotEmpty) parts.add(resolution);
+    if (fps != null && fps! > 0) parts.add('${fps!.round()}fps');
+    if (extraInfo.isNotEmpty) parts.add(extraInfo);
+    if (parts.isEmpty) return kind.toUpperCase();
+    return parts.join(' • ');
+  }
 }
 
 class _SequenceData {
@@ -117,10 +162,22 @@ class _HomeScreenState extends State<HomeScreen>
   final Map<String, String> _layerFontFamilies = {};
   String? _selectedLayerId;
 
-  // Isolated Project Media Pool (Resources Panel) & Bins
+  // Isolated Project Media Pool (Resources Panel) & Bins (Premiere Pro Style)
   final List<_MediaPoolItem> _mediaPool = [];
   final List<String> _bins = ['Main Bin'];
   String _activeBinFilter = 'ALL';
+  final TextEditingController _resourceSearchController =
+      TextEditingController();
+  String _resourceSearchQuery = '';
+  String _resourceKindFilter = 'all'; // all, video, audio, image, srt, sequence
+  String _resourceSortBy = 'name'; // name, duration, size, kind
+  bool _resourceSortAsc = true;
+  String _resourceViewMode = 'list'; // list, grid
+  double _resourceZoom = 0.35; // 0.0..1.0 scales row height or grid card size
+  String? _selectedResourceId;
+  double _resourcesPanelWidth = 315.0;
+  final ScrollController _resourceVerticalScrollCtrl = ScrollController();
+  final ScrollController _resourceHorizontalScrollCtrl = ScrollController();
 
   // Non-Destructive C1 Captions Track
   final List<CaptionItem> _captions = [];
@@ -429,6 +486,9 @@ class _HomeScreenState extends State<HomeScreen>
     _textController.dispose();
     _geminiKeyController.dispose();
     _wmTextController.dispose();
+    _resourceSearchController.dispose();
+    _resourceVerticalScrollCtrl.dispose();
+    _resourceHorizontalScrollCtrl.dispose();
     super.dispose();
   }
 
@@ -1142,9 +1202,13 @@ class _HomeScreenState extends State<HomeScreen>
       _mediaPool.add(_MediaPoolItem(
         id: 'pool_$newSeqId',
         path: 'sequence://$newSeqId',
-        name: '${result.name} (${result.ratio} • ${result.height}p)',
+        name: result.name,
         kind: 'sequence',
         binName: _activeBinFilter == 'ALL' ? _bins.first : _activeBinFilter,
+        durationSec: result.addBlack ? result.blackDur : 0.0,
+        resolution: '${w}×$h',
+        fps: result.fps.toDouble(),
+        extraInfo: result.ratio,
       ));
       _statusMessage =
           'Created & opened "${result.name}" (${w}x$h @ ${result.fps}fps) — previous sequence preserved!';
@@ -1345,6 +1409,10 @@ class _HomeScreenState extends State<HomeScreen>
 
       final targetBin =
           _activeBinFilter == 'ALL' ? _bins.first : _activeBinFilter;
+      int blkBytes = 0;
+      try {
+        blkBytes = File(path).lengthSync();
+      } catch (_) {}
       setState(() {
         _mediaPool.add(_MediaPoolItem(
           id: 'blk_${DateTime.now().microsecondsSinceEpoch}',
@@ -1352,6 +1420,11 @@ class _HomeScreenState extends State<HomeScreen>
           name: displayName,
           kind: 'black_video',
           binName: targetBin,
+          durationSec: initialDurationSec,
+          resolution: '${width}×$height',
+          fps: fps.toDouble(),
+          fileSizeBytes: blkBytes,
+          extraInfo: 'Stretchable',
         ));
       });
 
@@ -1657,18 +1730,100 @@ class _HomeScreenState extends State<HomeScreen>
                     ? 'black_video'
                     : 'video';
 
+    int fileBytes = 0;
+    try {
+      fileBytes = File(path).lengthSync();
+    } catch (_) {}
+
     final targetBin = _activeBinFilter == 'ALL' ? _bins.first : _activeBinFilter;
+    final newItem = _MediaPoolItem(
+      id: 'res_${DateTime.now().microsecondsSinceEpoch}_${_mediaPool.length}',
+      path: path,
+      name: p.basename(path),
+      kind: kind,
+      binName: targetBin,
+      fileSizeBytes: fileBytes,
+    );
     setState(() {
-      _mediaPool.add(_MediaPoolItem(
-        id: 'res_${DateTime.now().microsecondsSinceEpoch}_${_mediaPool.length}',
-        path: path,
-        name: p.basename(path),
-        kind: kind,
-        binName: targetBin,
-      ));
+      _mediaPool.add(newItem);
       _statusMessage =
           'Imported to Resources: ${p.basename(path)} (Drag to Timeline to use)';
     });
+    _probeMediaPoolMetadata(newItem);
+  }
+
+  /// Background non-blocking metadata probe (Duration, Resolution, FPS, Audio info)
+  Future<void> _probeMediaPoolMetadata(_MediaPoolItem item) async {
+    try {
+      if (item.kind == 'srt') {
+        final raw = await File(item.path).readAsString();
+        final blocks = raw.trim().split(RegExp(r'\r?\n\s*\r?\n'));
+        if (mounted) {
+          setState(() => item.extraInfo = '${blocks.length} captions');
+        }
+        return;
+      }
+      if (item.kind == 'sequence') return;
+
+      final res =
+          await Process.run(FFmpegService.ffmpegPath, ['-i', item.path]);
+      final err = res.stderr.toString();
+
+      double? durSec;
+      final durMatch =
+          RegExp(r'Duration:\s*(\d+):(\d+):(\d+\.\d+)').firstMatch(err);
+      if (durMatch != null && item.kind != 'image') {
+        durSec = int.parse(durMatch.group(1)!) * 3600 +
+            int.parse(durMatch.group(2)!) * 60 +
+            double.parse(durMatch.group(3)!);
+      }
+
+      String resolution = item.resolution;
+      final dimMatch =
+          RegExp(r'Video:.*?,\s*(\d{2,5})x(\d{2,5})').firstMatch(err);
+      if (dimMatch != null) {
+        int w = int.tryParse(dimMatch.group(1)!) ?? 0;
+        int h = int.tryParse(dimMatch.group(2)!) ?? 0;
+        if (w > 0 && h > 0) {
+          final isRot = RegExp(r'rotation of\s+-?(?:90|270)',
+                  caseSensitive: false)
+              .hasMatch(err);
+          if (isRot) {
+            final tmp = w;
+            w = h;
+            h = tmp;
+          }
+          resolution = '${w}×$h';
+        }
+      }
+
+      double? fps;
+      if (item.kind == 'video' || item.kind == 'black_video') {
+        final fpsMatch = RegExp(r'(\d+(?:\.\d+)?)\s*fps').firstMatch(err);
+        if (fpsMatch != null) {
+          final f = double.tryParse(fpsMatch.group(1)!);
+          if (f != null && f > 1 && f < 240) fps = f;
+        }
+      }
+
+      String extra = item.extraInfo;
+      if (item.kind == 'audio') {
+        final srMatch = RegExp(r'(\d{4,6})\s*Hz').firstMatch(err);
+        if (srMatch != null) {
+          final khz = (int.parse(srMatch.group(1)!) / 1000.0).toStringAsFixed(1);
+          extra = '$khz kHz';
+        }
+      }
+
+      if (mounted) {
+        setState(() {
+          if (durSec != null) item.durationSec = durSec;
+          if (resolution.isNotEmpty) item.resolution = resolution;
+          if (fps != null) item.fps = fps;
+          if (extra.isNotEmpty) item.extraInfo = extra;
+        });
+      }
+    } catch (_) {}
   }
 
   Future<void> _importAnyResource() async {
@@ -2444,7 +2599,7 @@ class _HomeScreenState extends State<HomeScreen>
         _textHasStroke = st.hasStroke;
         _textStrokeColor = st.strokeColor;
         _textStrokeWidth = st.strokeWidth;
-        _selectedTab = 1;
+        _selectedTab = 0;
       } else {
         _selectedTab = 0;
       }
@@ -2567,7 +2722,24 @@ class _HomeScreenState extends State<HomeScreen>
     return '${two(d.inHours)}:${two(d.inMinutes.remainder(60))}:${two(d.inSeconds.remainder(60))}';
   }
 
-  /// Interpolates Keyframes smoothly between two points at current playhead time
+  /// Applies Premiere/CapCut-style easing curve (linear, ease_in, ease_out, ease_in_out)
+  double _applyEasing(double p, String easing) {
+    final u = p.clamp(0.0, 1.0);
+    switch (easing) {
+      case 'ease_in':
+        return u * u * u;
+      case 'ease_out':
+        final inv = 1.0 - u;
+        return 1.0 - (inv * inv * inv);
+      case 'ease_in_out':
+        return u * u * (3.0 - 2.0 * u);
+      case 'linear':
+      default:
+        return u;
+    }
+  }
+
+  /// Interpolates Keyframes smoothly between two points using the selected Easing Curve
   KeyframePoint? _evalKeyframes(AdvancedEffectsData fx, double t) {
     if (fx.keyframes.isEmpty) return null;
     if (fx.keyframes.length == 1 || t <= fx.keyframes.first.timeSec) {
@@ -2581,8 +2753,9 @@ class _HomeScreenState extends State<HomeScreen>
       final b = fx.keyframes[i + 1];
       if (t >= a.timeSec && t <= b.timeSec) {
         final span = (b.timeSec - a.timeSec).clamp(0.001, 99999.0);
-        final p = ((t - a.timeSec) / span).clamp(0.0, 1.0);
-        double lerp(double v1, double v2) => v1 + (v2 - v1) * p;
+        final rawP = ((t - a.timeSec) / span).clamp(0.0, 1.0);
+        final e = _applyEasing(rawP, fx.easing);
+        double lerp(double v1, double v2) => v1 + (v2 - v1) * e;
         return KeyframePoint(
           timeSec: t,
           scale: lerp(a.scale, b.scale),
@@ -3620,25 +3793,37 @@ class _HomeScreenState extends State<HomeScreen>
     required double fontSize,
     required Color fillColor,
     required bool isBold,
+    bool isItalic = false,
+    bool isUnderline = false,
+    bool hasFill = true,
+    double letterSpacing = 0.0,
     required double lineHeight,
     required bool hasStroke,
     required Color strokeColor,
     required double strokeWidth,
+    List<Shadow>? shadows,
     String? fontFamily,
   }) {
     final baseStyle = TextStyle(
       fontSize: fontSize,
       fontWeight: isBold ? FontWeight.bold : FontWeight.normal,
+      fontStyle: isItalic ? FontStyle.italic : FontStyle.normal,
+      decoration: isUnderline ? TextDecoration.underline : TextDecoration.none,
+      decorationColor: fillColor,
+      letterSpacing: letterSpacing,
       height: lineHeight,
       fontFamily: fontFamily,
+      shadows: shadows,
     );
+
+    final effectiveFill = hasFill ? fillColor : Colors.transparent;
 
     if (!hasStroke || strokeWidth < 0.4) {
       return Text(
         text,
         textAlign: textAlign,
         textDirection: textDirection,
-        style: baseStyle.copyWith(color: fillColor),
+        style: baseStyle.copyWith(color: effectiveFill),
       );
     }
 
@@ -3657,12 +3842,13 @@ class _HomeScreenState extends State<HomeScreen>
               ..color = strokeColor,
           ),
         ),
-        Text(
-          text,
-          textAlign: textAlign,
-          textDirection: textDirection,
-          style: baseStyle.copyWith(color: fillColor),
-        ),
+        if (hasFill)
+          Text(
+            text,
+            textAlign: textAlign,
+            textDirection: textDirection,
+            style: baseStyle.copyWith(color: fillColor, shadows: const []),
+          ),
       ],
     );
   }
@@ -3835,27 +4021,217 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  /// Isolated Project Resources Bin: Nested Bins, Delete Bin, Double-Click to Import, Drag & Drop to Timeline
+  /// Returns Premiere Pro-style label color & icon for each media item kind
+  ({IconData icon, Color accent, Color labelBox}) _mediaItemVisuals(String kind) {
+    switch (kind) {
+      case 'sequence':
+        return (
+          icon: Icons.video_settings_rounded,
+          accent: const Color(0xFF22D3EE),
+          labelBox: const Color(0xFF84CC16),
+        );
+      case 'black_video':
+        return (
+          icon: Icons.crop_din_rounded,
+          accent: Colors.white70,
+          labelBox: const Color(0xFF64748B),
+        );
+      case 'video':
+        return (
+          icon: Icons.videocam_rounded,
+          accent: const Color(0xFF06B6D4),
+          labelBox: const Color(0xFF0EA5E9),
+        );
+      case 'audio':
+        return (
+          icon: Icons.audiotrack_rounded,
+          accent: Colors.greenAccent,
+          labelBox: const Color(0xFF10B981),
+        );
+      case 'image':
+        return (
+          icon: Icons.image_rounded,
+          accent: const Color(0xFFA855F7),
+          labelBox: const Color(0xFFA855F7),
+        );
+      default:
+        return (
+          icon: Icons.closed_caption_rounded,
+          accent: const Color(0xFFFACC15),
+          labelBox: const Color(0xFFEAB308),
+        );
+    }
+  }
+
+  void _toggleResourceSort(String column) {
+    setState(() {
+      if (_resourceSortBy == column) {
+        _resourceSortAsc = !_resourceSortAsc;
+      } else {
+        _resourceSortBy = column;
+        _resourceSortAsc = true;
+      }
+    });
+  }
+
+  Widget _resourceSortHeaderCell(
+    String label,
+    String sortKey, {
+    required double width,
+    Alignment align = Alignment.centerLeft,
+  }) {
+    final active = _resourceSortBy == sortKey;
+    return InkWell(
+      onTap: () => _toggleResourceSort(sortKey),
+      child: Container(
+        width: width,
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+        alignment: align,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 9.5,
+                  fontWeight: active ? FontWeight.bold : FontWeight.w600,
+                  color: active ? const Color(0xFF06B6D4) : Colors.white60,
+                ),
+              ),
+            ),
+            if (active) ...[
+              const SizedBox(width: 2),
+              Icon(
+                _resourceSortAsc
+                    ? Icons.arrow_upward_rounded
+                    : Icons.arrow_downward_rounded,
+                size: 10,
+                color: const Color(0xFF06B6D4),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _kindFilterPill(String key, String label, Color color) {
+    final active = _resourceKindFilter == key;
+    return InkWell(
+      onTap: () => setState(() => _resourceKindFilter = key),
+      borderRadius: BorderRadius.circular(4),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 2),
+        decoration: BoxDecoration(
+          color: active ? color.withAlpha(42) : Colors.transparent,
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(
+            color: active ? color : Colors.white.withAlpha(18),
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 8.5,
+            fontWeight: active ? FontWeight.bold : FontWeight.w500,
+            color: active ? color : Colors.white54,
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Premiere Pro-Inspired Project Resources Panel:
+  /// Search Bar, Clip Details (Duration, Resolution, FPS, File Size),
+  /// Sortable List View + Icon/Grid View, Horizontal & Vertical Scrollbars,
+  /// Zoom Slider, Nested Bins, + Sequence & + Black Video.
   Widget _buildProjectResourcesPanel() {
-    final visibleItems = _activeBinFilter == 'ALL'
-        ? _mediaPool
+    // 1. Filter by Bin
+    var visibleItems = _activeBinFilter == 'ALL'
+        ? List<_MediaPoolItem>.from(_mediaPool)
         : _mediaPool
             .where((m) =>
                 m.binName == _activeBinFilter ||
                 m.binName.startsWith('$_activeBinFilter/'))
             .toList();
 
+    // 2. Filter by Media Type
+    if (_resourceKindFilter != 'all') {
+      visibleItems = visibleItems.where((m) {
+        if (_resourceKindFilter == 'video') {
+          return m.kind == 'video' || m.kind == 'black_video';
+        }
+        return m.kind == _resourceKindFilter;
+      }).toList();
+    }
+
+    // 3. Filter by Search Query (matches Name, Kind, Resolution, Bin, Extra Info)
+    final q = _resourceSearchQuery.trim().toLowerCase();
+    if (q.isNotEmpty) {
+      visibleItems = visibleItems.where((m) {
+        return m.name.toLowerCase().contains(q) ||
+            m.kind.toLowerCase().contains(q) ||
+            m.resolution.toLowerCase().contains(q) ||
+            m.binName.toLowerCase().contains(q) ||
+            m.extraInfo.toLowerCase().contains(q);
+      }).toList();
+    }
+
+    // 4. Sort items
+    visibleItems.sort((a, b) {
+      int cmp;
+      switch (_resourceSortBy) {
+        case 'duration':
+          cmp = (a.durationSec ?? -1.0).compareTo(b.durationSec ?? -1.0);
+          break;
+        case 'size':
+          cmp = a.fileSizeBytes.compareTo(b.fileSizeBytes);
+          break;
+        case 'kind':
+          cmp = a.kind.compareTo(b.kind);
+          if (cmp == 0) cmp = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+          break;
+        case 'name':
+        default:
+          cmp = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+          break;
+      }
+      return _resourceSortAsc ? cmp : -cmp;
+    });
+
     final directSubBins = _activeBinFilter == 'ALL'
         ? <String>[]
         : _bins.where((b) {
             if (!b.startsWith('$_activeBinFilter/')) return false;
             final rest = b.substring(_activeBinFilter.length + 1);
-            return !rest.contains('/');
+            if (rest.contains('/')) return false;
+            if (q.isNotEmpty && !rest.toLowerCase().contains(q)) return false;
+            return true;
           }).toList();
 
+    _MediaPoolItem? selectedResItem;
+    if (_selectedResourceId != null) {
+      for (final m in _mediaPool) {
+        if (m.id == _selectedResourceId) {
+          selectedResItem = m;
+          break;
+        }
+      }
+    }
+
+    final isFiltering = q.isNotEmpty || _resourceKindFilter != 'all';
+    final countLabel = isFiltering
+        ? '${visibleItems.length}/${_mediaPool.length}'
+        : '${visibleItems.length} ${visibleItems.length == 1 ? "item" : "items"}';
+
+    final listTableWidth = math.max(_resourcesPanelWidth - 14.0, 480.0);
+
     return Container(
-      width: 290,
-      margin: const EdgeInsets.fromLTRB(10, 8, 4, 2),
+      width: _resourcesPanelWidth,
+      margin: const EdgeInsets.fromLTRB(10, 8, 0, 2),
       decoration: BoxDecoration(
         color: const Color(0xFF151E32),
         borderRadius: BorderRadius.circular(10),
@@ -3863,8 +4239,9 @@ class _HomeScreenState extends State<HomeScreen>
       ),
       child: Column(
         children: [
+          // TOP HEADER (Title + Bin + Import)
           Container(
-            padding: const EdgeInsets.fromLTRB(9, 7, 7, 7),
+            padding: const EdgeInsets.fromLTRB(9, 6, 7, 6),
             decoration: BoxDecoration(
               color: const Color(0xFF0F172A),
               borderRadius:
@@ -3885,23 +4262,15 @@ class _HomeScreenState extends State<HomeScreen>
                     style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
                   ),
                 ),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF06B6D4).withAlpha(35),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Text(
-                    '${_mediaPool.length}',
-                    style: const TextStyle(
-                      fontSize: 9.5,
-                      fontWeight: FontWeight.bold,
-                      color: Color(0xFF06B6D4),
-                    ),
+                Text(
+                  countLabel,
+                  style: const TextStyle(
+                    fontSize: 9.5,
+                    fontFamily: 'Consolas',
+                    color: Colors.white54,
                   ),
                 ),
-                const SizedBox(width: 4),
+                const SizedBox(width: 6),
                 Tooltip(
                   message: 'Create New Top-Level Bin',
                   child: InkWell(
@@ -3969,7 +4338,7 @@ class _HomeScreenState extends State<HomeScreen>
                 ],
                 const SizedBox(width: 4),
                 Tooltip(
-                  message: 'Import Media (or Double-Click anywhere below)',
+                  message: 'Import Media (or Double-Click empty area)',
                   child: InkWell(
                     onTap: _isProcessing ? null : _importAnyResource,
                     borderRadius: BorderRadius.circular(5),
@@ -3987,13 +4356,101 @@ class _HomeScreenState extends State<HomeScreen>
               ],
             ),
           ),
+
+          // PREMIERE-STYLE SEARCH BAR + QUICK TYPE FILTER
           Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+            padding: const EdgeInsets.fromLTRB(7, 5, 7, 5),
             decoration: BoxDecoration(
               color: const Color(0xFF0B1120),
               border: Border(
                   bottom: BorderSide(color: Colors.white.withAlpha(14))),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SizedBox(
+                  height: 26,
+                  child: TextField(
+                    controller: _resourceSearchController,
+                    style: const TextStyle(fontSize: 10.5, color: Colors.white),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      filled: true,
+                      fillColor: const Color(0xFF131D33),
+                      hintText: 'Search clips, resolution, type...',
+                      hintStyle: const TextStyle(
+                          fontSize: 10, color: Colors.white38),
+                      prefixIcon: const Icon(Icons.search_rounded,
+                          size: 14, color: Colors.white54),
+                      prefixIconConstraints:
+                          const BoxConstraints(minWidth: 26, minHeight: 24),
+                      suffixIcon: _resourceSearchQuery.isNotEmpty
+                          ? InkWell(
+                              onTap: () {
+                                _resourceSearchController.clear();
+                                setState(() => _resourceSearchQuery = '');
+                              },
+                              child: const Icon(Icons.close_rounded,
+                                  size: 13, color: Colors.white54),
+                            )
+                          : null,
+                      suffixIconConstraints:
+                          const BoxConstraints(minWidth: 24, minHeight: 24),
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 5),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(6),
+                        borderSide:
+                            BorderSide(color: Colors.white.withAlpha(22)),
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(6),
+                        borderSide:
+                            BorderSide(color: Colors.white.withAlpha(22)),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(6),
+                        borderSide: const BorderSide(
+                            color: Color(0xFF06B6D4), width: 1.2),
+                      ),
+                    ),
+                    onChanged: (v) => setState(() => _resourceSearchQuery = v),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      _kindFilterPill('all', 'All', const Color(0xFF06B6D4)),
+                      const SizedBox(width: 4),
+                      _kindFilterPill(
+                          'video', 'Video', const Color(0xFF0EA5E9)),
+                      const SizedBox(width: 4),
+                      _kindFilterPill('audio', 'Audio', Colors.greenAccent),
+                      const SizedBox(width: 4),
+                      _kindFilterPill(
+                          'image', 'Image', const Color(0xFFA855F7)),
+                      const SizedBox(width: 4),
+                      _kindFilterPill('srt', 'SRT', const Color(0xFFFACC15)),
+                      const SizedBox(width: 4),
+                      _kindFilterPill(
+                          'sequence', 'Seq', const Color(0xFF84CC16)),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          // BINS & NESTED BREADCRUMB STRIP
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+            decoration: BoxDecoration(
+              color: const Color(0xFF0D1425),
+              border: Border(
+                  bottom: BorderSide(color: Colors.white.withAlpha(12))),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -4011,7 +4468,7 @@ class _HomeScreenState extends State<HomeScreen>
                   ],
                 ),
                 if (_activeBinFilter != 'ALL') ...[
-                  const SizedBox(height: 5),
+                  const SizedBox(height: 4),
                   Row(
                     children: [
                       const Icon(Icons.folder_open_rounded,
@@ -4108,6 +4565,8 @@ class _HomeScreenState extends State<HomeScreen>
               ],
             ),
           ),
+
+          // QUICK IMPORT ROW
           Container(
             width: double.infinity,
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
@@ -4164,6 +4623,8 @@ class _HomeScreenState extends State<HomeScreen>
               ],
             ),
           ),
+
+          // MAIN MEDIA AREA: LIST VIEW (Sortable + Horizontal & Vertical Scroll) OR GRID VIEW
           Expanded(
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
@@ -4175,52 +4636,87 @@ class _HomeScreenState extends State<HomeScreen>
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Icon(Icons.folder_open_rounded,
-                                size: 24, color: Colors.white.withAlpha(55)),
+                            Icon(
+                              isFiltering
+                                  ? Icons.search_off_rounded
+                                  : Icons.folder_open_rounded,
+                              size: 24,
+                              color: Colors.white.withAlpha(55),
+                            ),
                             const SizedBox(height: 6),
-                            const Text(
-                              'Double-Click to Import Media',
+                            Text(
+                              isFiltering
+                                  ? 'No matching clips found'
+                                  : 'Double-Click to Import Media',
                               textAlign: TextAlign.center,
-                              style: TextStyle(
+                              style: const TextStyle(
                                   fontSize: 10.5,
                                   fontWeight: FontWeight.w600,
                                   color: Colors.white60),
                             ),
                             const SizedBox(height: 3),
-                            const Text(
-                              'Then Drag & Drop items onto Timeline',
+                            Text(
+                              isFiltering
+                                  ? 'Clear search or switch filter above'
+                                  : 'Then Drag & Drop items onto Timeline',
                               textAlign: TextAlign.center,
-                              style: TextStyle(
+                              style: const TextStyle(
                                   fontSize: 9, color: Colors.white38),
                             ),
                           ],
                         ),
                       ),
                     )
-                  : ListView(
-                      padding: const EdgeInsets.all(6),
-                      children: [
-                        for (final sb in directSubBins)
-                          _subBinFolderTile(sb),
-                        for (final item in visibleItems)
-                          _draggableMediaTile(item),
-                        const SizedBox(height: 16),
-                        const Center(
-                          child: Text(
-                            'Double-click empty area to import • Drag to Timeline',
-                            textAlign: TextAlign.center,
-                            style:
-                                TextStyle(fontSize: 8.5, color: Colors.white30),
-                          ),
-                        ),
-                      ],
-                    ),
+                  : _resourceViewMode == 'grid'
+                      ? _buildResourcesGridView(directSubBins, visibleItems)
+                      : _buildResourcesListView(
+                          directSubBins, visibleItems, listTableWidth),
             ),
           ),
-          // PREMIERE-STYLE BOTTOM ACTION BAR: + Sequence & + Black Video
+
+          // SELECTED CLIP FULL DETAILS STRIP
+          if (selectedResItem != null)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: const Color(0xFF0A1020),
+                border: Border(
+                  top: BorderSide(color: const Color(0xFF06B6D4).withAlpha(65)),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      color: _mediaItemVisuals(selectedResItem.kind).labelBox,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '${selectedResItem.name}  •  ${selectedResItem.formattedDuration}  •  ${selectedResItem.specsSummary}'
+                      '${selectedResItem.fileSizeBytes > 0 ? "  •  ${selectedResItem.formattedSize}" : ""}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 9,
+                        fontFamily: 'Consolas',
+                        color: Colors.white70,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+          // PREMIERE-STYLE BOTTOM TOOLBAR (View Toggle + Zoom Slider + Seq + Black Video + Delete)
           Container(
             width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+            padding: const EdgeInsets.fromLTRB(6, 4, 6, 5),
             decoration: BoxDecoration(
               color: const Color(0xFF0B1120),
               borderRadius:
@@ -4228,87 +4724,211 @@ class _HomeScreenState extends State<HomeScreen>
               border: Border(
                   top: BorderSide(color: Colors.white.withAlpha(18))),
             ),
-            child: Row(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                Expanded(
-                  child: Tooltip(
-                    message: 'Create New Sequence (Ratio, Resolution & FPS)',
-                    child: InkWell(
-                      onTap: _isProcessing ? null : _showNewSequenceDialog,
-                      borderRadius: BorderRadius.circular(5),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 6, vertical: 5),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF06B6D4).withAlpha(26),
-                          borderRadius: BorderRadius.circular(5),
-                          border: Border.all(
-                              color: const Color(0xFF06B6D4).withAlpha(115)),
-                        ),
-                        child: const Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(Icons.video_settings_rounded,
-                                size: 12, color: Color(0xFF06B6D4)),
-                            SizedBox(width: 4),
-                            Flexible(
-                              child: Text(
-                                '+ Sequence',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 9.5,
-                                  fontWeight: FontWeight.bold,
-                                  color: Color(0xFF06B6D4),
-                                ),
-                              ),
+                // Row 1: List/Grid View Toggle + Zoom Slider + Delete Selected
+                Row(
+                  children: [
+                    Tooltip(
+                      message: 'List View (Details & Columns)',
+                      child: InkWell(
+                        onTap: () =>
+                            setState(() => _resourceViewMode = 'list'),
+                        borderRadius: BorderRadius.circular(4),
+                        child: Container(
+                          padding: const EdgeInsets.all(3.5),
+                          decoration: BoxDecoration(
+                            color: _resourceViewMode == 'list'
+                                ? const Color(0xFF06B6D4).withAlpha(45)
+                                : Colors.transparent,
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(
+                              color: _resourceViewMode == 'list'
+                                  ? const Color(0xFF06B6D4)
+                                  : Colors.white12,
                             ),
-                          ],
+                          ),
+                          child: Icon(
+                            Icons.view_list_rounded,
+                            size: 13,
+                            color: _resourceViewMode == 'list'
+                                ? const Color(0xFF06B6D4)
+                                : Colors.white54,
+                          ),
                         ),
                       ),
                     ),
-                  ),
+                    const SizedBox(width: 4),
+                    Tooltip(
+                      message: 'Icon / Grid View (Thumbnails)',
+                      child: InkWell(
+                        onTap: () =>
+                            setState(() => _resourceViewMode = 'grid'),
+                        borderRadius: BorderRadius.circular(4),
+                        child: Container(
+                          padding: const EdgeInsets.all(3.5),
+                          decoration: BoxDecoration(
+                            color: _resourceViewMode == 'grid'
+                                ? const Color(0xFF06B6D4).withAlpha(45)
+                                : Colors.transparent,
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(
+                              color: _resourceViewMode == 'grid'
+                                  ? const Color(0xFF06B6D4)
+                                  : Colors.white12,
+                            ),
+                          ),
+                          child: Icon(
+                            Icons.grid_view_rounded,
+                            size: 13,
+                            color: _resourceViewMode == 'grid'
+                                ? const Color(0xFF06B6D4)
+                                : Colors.white54,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: SliderTheme(
+                        data: const SliderThemeData(
+                          trackHeight: 2.2,
+                          thumbShape:
+                              RoundSliderThumbShape(enabledThumbRadius: 4.5),
+                          overlayShape:
+                              RoundSliderOverlayShape(overlayRadius: 8),
+                        ),
+                        child: Slider(
+                          value: _resourceZoom,
+                          min: 0.0,
+                          max: 1.0,
+                          activeColor: const Color(0xFF06B6D4),
+                          inactiveColor: Colors.white12,
+                          onChanged: (v) => setState(() => _resourceZoom = v),
+                        ),
+                      ),
+                    ),
+                    Tooltip(
+                      message: selectedResItem != null
+                          ? 'Remove "${selectedResItem.name}" from Resources'
+                          : 'Select an item to remove',
+                      child: InkWell(
+                        onTap: (_isProcessing || selectedResItem == null)
+                            ? null
+                            : () {
+                                final targetId = selectedResItem!.id;
+                                setState(() {
+                                  _mediaPool
+                                      .removeWhere((m) => m.id == targetId);
+                                  _selectedResourceId = null;
+                                });
+                              },
+                        borderRadius: BorderRadius.circular(4),
+                        child: Padding(
+                          padding: const EdgeInsets.all(3),
+                          child: Icon(
+                            Icons.delete_outline_rounded,
+                            size: 14,
+                            color: selectedResItem != null
+                                ? Colors.redAccent
+                                : Colors.white24,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(width: 5),
-                Expanded(
-                  child: Tooltip(
-                    message:
-                        'Add Stretchable Black Video / Matte (Drag to any length)',
-                    child: InkWell(
-                      onTap: _isProcessing ? null : _showCreateBlackVideoDialog,
-                      borderRadius: BorderRadius.circular(5),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 6, vertical: 5),
-                        decoration: BoxDecoration(
-                          color: Colors.white.withAlpha(14),
+                const SizedBox(height: 4),
+                // Row 2: + Sequence & + Black Video
+                Row(
+                  children: [
+                    Expanded(
+                      child: Tooltip(
+                        message:
+                            'Create New Sequence (Ratio, Resolution & FPS)',
+                        child: InkWell(
+                          onTap:
+                              _isProcessing ? null : _showNewSequenceDialog,
                           borderRadius: BorderRadius.circular(5),
-                          border: Border.all(
-                              color: Colors.white.withAlpha(75)),
-                        ),
-                        child: const Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(Icons.crop_din_rounded,
-                                size: 12, color: Colors.white),
-                            SizedBox(width: 4),
-                            Flexible(
-                              child: Text(
-                                '+ Black Video',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 9.5,
-                                  fontWeight: FontWeight.bold,
-                                  color: Colors.white,
-                                ),
-                              ),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 6, vertical: 4.5),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF06B6D4).withAlpha(26),
+                              borderRadius: BorderRadius.circular(5),
+                              border: Border.all(
+                                  color:
+                                      const Color(0xFF06B6D4).withAlpha(115)),
                             ),
-                          ],
+                            child: const Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(Icons.video_settings_rounded,
+                                    size: 12, color: Color(0xFF06B6D4)),
+                                SizedBox(width: 4),
+                                Flexible(
+                                  child: Text(
+                                    '+ Sequence',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 9.5,
+                                      fontWeight: FontWeight.bold,
+                                      color: Color(0xFF06B6D4),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                         ),
                       ),
                     ),
-                  ),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: Tooltip(
+                        message:
+                            'Add Stretchable Black Video / Matte (Drag to any length)',
+                        child: InkWell(
+                          onTap: _isProcessing
+                              ? null
+                              : _showCreateBlackVideoDialog,
+                          borderRadius: BorderRadius.circular(5),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 6, vertical: 4.5),
+                            decoration: BoxDecoration(
+                              color: Colors.white.withAlpha(14),
+                              borderRadius: BorderRadius.circular(5),
+                              border: Border.all(
+                                  color: Colors.white.withAlpha(75)),
+                            ),
+                            child: const Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(Icons.crop_din_rounded,
+                                    size: 12, color: Colors.white),
+                                SizedBox(width: 4),
+                                Flexible(
+                                  child: Text(
+                                    '+ Black Video',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 9.5,
+                                      fontWeight: FontWeight.bold,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -4318,213 +4938,579 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  Widget _draggableMediaTile(_MediaPoolItem item) {
-    final icon = item.kind == 'sequence'
-        ? Icons.video_settings_rounded
-        : item.kind == 'black_video'
-            ? Icons.crop_din_rounded
-            : item.kind == 'video'
-                ? Icons.videocam_rounded
-                : item.kind == 'audio'
-                    ? Icons.audiotrack_rounded
-                    : item.kind == 'image'
-                        ? Icons.image_rounded
-                        : Icons.closed_caption_rounded;
-    final accent = item.kind == 'sequence'
-        ? const Color(0xFF22D3EE)
-        : item.kind == 'black_video'
-            ? Colors.white70
-            : item.kind == 'video'
-                ? const Color(0xFF06B6D4)
-                : item.kind == 'audio'
-                    ? Colors.greenAccent
-                    : item.kind == 'image'
-                        ? const Color(0xFFA855F7)
-                        : const Color(0xFFFACC15);
-
-    final tileContent = Container(
-      margin: const EdgeInsets.only(bottom: 4),
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
-      decoration: BoxDecoration(
-        color: const Color(0xFF0F172A),
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: Colors.white.withAlpha(14)),
-      ),
-      child: Row(
-        children: [
-          Icon(icon, size: 13.5, color: accent),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  item.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w500,
-                    color: Colors.white,
+  /// Premiere Pro-style Sortable Table List View with BOTH Horizontal & Vertical Scrollbars
+  Widget _buildResourcesListView(
+    List<String> directSubBins,
+    List<_MediaPoolItem> visibleItems,
+    double tableWidth,
+  ) {
+    final rowPadV = 4.0 + (_resourceZoom * 5.0);
+    return Scrollbar(
+      controller: _resourceHorizontalScrollCtrl,
+      thumbVisibility: true,
+      trackVisibility: true,
+      thickness: 6,
+      radius: const Radius.circular(4),
+      notificationPredicate: (n) => n.metrics.axis == Axis.horizontal,
+      child: SingleChildScrollView(
+        controller: _resourceHorizontalScrollCtrl,
+        scrollDirection: Axis.horizontal,
+        child: SizedBox(
+          width: tableWidth,
+          child: Column(
+            children: [
+              // Sticky Sortable Column Header Row
+              Container(
+                decoration: BoxDecoration(
+                  color: const Color(0xFF0A1020),
+                  border: Border(
+                    bottom: BorderSide(color: Colors.white.withAlpha(20)),
                   ),
                 ),
-                Text(
-                  '${item.kind.toUpperCase()} • ${item.binName}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 8.5, color: Colors.white54),
-                ),
-              ],
-            ),
-          ),
-          if (item.kind == 'image')
-            Tooltip(
-              message: 'Remove Background (1-Click AI)',
-              child: InkWell(
-                onTap: _isAnyBusy
-                    ? null
-                    : () => _handleRemoveImageBackground(item.path),
-                borderRadius: BorderRadius.circular(4),
-                child: Container(
-                  margin: const EdgeInsets.only(right: 3),
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 4, vertical: 1.5),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFA855F7).withAlpha(38),
-                    borderRadius: BorderRadius.circular(4),
-                    border: Border.all(
-                        color: const Color(0xFFA855F7).withAlpha(120)),
-                  ),
-                  child: const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.auto_fix_high_rounded,
-                          size: 10.5, color: Color(0xFFE9D5FF)),
-                      SizedBox(width: 2),
-                      Text(
-                        'NoBG',
-                        style: TextStyle(
-                          fontSize: 8,
-                          fontWeight: FontWeight.bold,
-                          color: Colors.white,
+                child: Row(
+                  children: [
+                    _resourceSortHeaderCell('Name', 'name', width: 176),
+                    _resourceSortHeaderCell('Duration', 'duration', width: 58),
+                    _resourceSortHeaderCell('Info / Specs', 'kind', width: 112),
+                    _resourceSortHeaderCell('Size', 'size', width: 54),
+                    const Expanded(
+                      child: Padding(
+                        padding:
+                            EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+                        child: Text(
+                          'Actions',
+                          textAlign: TextAlign.right,
+                          style: TextStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.white54,
+                          ),
                         ),
                       ),
+                    ),
+                  ],
+                ),
+              ),
+              // Vertically Scrollable Rows with Visible Scrollbar
+              Expanded(
+                child: Scrollbar(
+                  controller: _resourceVerticalScrollCtrl,
+                  thumbVisibility: true,
+                  thickness: 5,
+                  radius: const Radius.circular(4),
+                  child: ListView(
+                    controller: _resourceVerticalScrollCtrl,
+                    padding: const EdgeInsets.only(bottom: 14),
+                    children: [
+                      for (final sb in directSubBins)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(5, 4, 5, 0),
+                          child: _subBinFolderTile(sb),
+                        ),
+                      for (int i = 0; i < visibleItems.length; i++)
+                        _draggableMediaRow(visibleItems[i], i, rowPadV),
                     ],
                   ),
-                ),
-              ),
-            ),
-          if (item.kind == 'sequence')
-            Tooltip(
-              message: 'Open / Switch to this Sequence Tab',
-              child: InkWell(
-                onTap: _isAnyBusy
-                    ? null
-                    : () {
-                        final id = item.path.replaceFirst('sequence://', '');
-                        _openSequenceById(id);
-                      },
-                borderRadius: BorderRadius.circular(4),
-                child: Container(
-                  margin: const EdgeInsets.only(right: 3),
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 5, vertical: 1.5),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF06B6D4).withAlpha(32),
-                    borderRadius: BorderRadius.circular(4),
-                    border: Border.all(
-                        color: const Color(0xFF06B6D4).withAlpha(120)),
-                  ),
-                  child: const Text(
-                    'Open',
-                    style: TextStyle(
-                      fontSize: 8.5,
-                      fontWeight: FontWeight.bold,
-                      color: Color(0xFF06B6D4),
-                    ),
-                  ),
-                ),
-              ),
-            )
-          else
-            Tooltip(
-              message: 'Add to Timeline',
-              child: InkWell(
-                onTap: _isProcessing
-                    ? null
-                    : () => _addMediaToTimeline(item.path, autoPlay: false),
-                child: const Padding(
-                  padding: EdgeInsets.all(2),
-                  child: Icon(Icons.add_circle_outline_rounded,
-                      size: 13, color: Color(0xFF06B6D4)),
-                ),
-              ),
-            ),
-          if (_bins.length > 1)
-            PopupMenuButton<String>(
-              padding: EdgeInsets.zero,
-              tooltip: 'Move to Bin',
-              color: const Color(0xFF151E32),
-              icon: const Icon(Icons.drive_file_move_rounded,
-                  size: 12, color: Colors.amberAccent),
-              onSelected: (targetBin) =>
-                  setState(() => item.binName = targetBin),
-              itemBuilder: (_) => _bins
-                  .map((b) => PopupMenuItem(
-                        value: b,
-                        child: Text('Move to "$b"',
-                            style: const TextStyle(fontSize: 11)),
-                      ))
-                  .toList(),
-            ),
-          InkWell(
-            onTap: _isProcessing
-                ? null
-                : () => setState(
-                    () => _mediaPool.removeWhere((m) => m.id == item.id)),
-            child: const Padding(
-              padding: EdgeInsets.all(2),
-              child: Icon(Icons.close_rounded, size: 12, color: Colors.white38),
-            ),
-          ),
-        ],
-      ),
-    );
-
-    return Draggable<String>(
-      data: item.path,
-      feedback: Material(
-        color: Colors.transparent,
-        child: Container(
-          width: 195,
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          decoration: BoxDecoration(
-            color: const Color(0xFF0F172A).withAlpha(240),
-            borderRadius: BorderRadius.circular(7),
-            border: Border.all(color: accent, width: 1.4),
-            boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 10)],
-          ),
-          child: Row(
-            children: [
-              Icon(icon, size: 14, color: accent),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  item.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.white),
                 ),
               ),
             ],
           ),
         ),
       ),
-      childWhenDragging: Opacity(opacity: 0.4, child: tileContent),
-      child: tileContent,
+    );
+  }
+
+  /// Premiere Pro-style Grid / Icon Thumbnail View with Vertical Scrollbar
+  Widget _buildResourcesGridView(
+    List<String> directSubBins,
+    List<_MediaPoolItem> visibleItems,
+  ) {
+    final crossAxisCount = _resourceZoom > 0.65
+        ? 1
+        : (_resourcesPanelWidth > 410 && _resourceZoom < 0.35 ? 3 : 2);
+    final aspect = _resourceZoom > 0.65 ? 2.1 : 1.05;
+
+    return Scrollbar(
+      controller: _resourceVerticalScrollCtrl,
+      thumbVisibility: true,
+      thickness: 5,
+      radius: const Radius.circular(4),
+      child: CustomScrollView(
+        controller: _resourceVerticalScrollCtrl,
+        slivers: [
+          if (directSubBins.isNotEmpty)
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(6, 6, 6, 2),
+              sliver: SliverList(
+                delegate: SliverChildBuilderDelegate(
+                  (ctx, i) => _subBinFolderTile(directSubBins[i]),
+                  childCount: directSubBins.length,
+                ),
+              ),
+            ),
+          SliverPadding(
+            padding: const EdgeInsets.all(6),
+            sliver: SliverGrid(
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: crossAxisCount,
+                mainAxisSpacing: 6,
+                crossAxisSpacing: 6,
+                childAspectRatio: aspect,
+              ),
+              delegate: SliverChildBuilderDelegate(
+                (ctx, i) => _draggableMediaCard(visibleItems[i]),
+                childCount: visibleItems.length,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _draggableMediaRow(_MediaPoolItem item, int rowIndex, double padV) {
+    final vis = _mediaItemVisuals(item.kind);
+    final isSelected = _selectedResourceId == item.id;
+
+    final rowContent = GestureDetector(
+      onTap: () => setState(() => _selectedResourceId = item.id),
+      onDoubleTap: () {
+        if (item.kind == 'sequence') {
+          final id = item.path.replaceFirst('sequence://', '');
+          _openSequenceById(id);
+        } else if (!_isProcessing) {
+          _addMediaToTimeline(item.path, autoPlay: false);
+        }
+      },
+      child: Container(
+        padding: EdgeInsets.symmetric(horizontal: 5, vertical: padV),
+        decoration: BoxDecoration(
+          color: isSelected
+              ? const Color(0xFF06B6D4).withAlpha(36)
+              : (rowIndex.isEven
+                  ? const Color(0xFF0F172A)
+                  : const Color(0xFF121B2E)),
+          border: Border(
+            bottom: BorderSide(color: Colors.white.withAlpha(10)),
+            left: BorderSide(
+              color: isSelected ? const Color(0xFF06B6D4) : Colors.transparent,
+              width: 2.5,
+            ),
+          ),
+        ),
+        child: Row(
+          children: [
+            // 1. Color Label Box + Icon + Name (176px)
+            SizedBox(
+              width: 171,
+              child: Row(
+                children: [
+                  Container(
+                    width: 9,
+                    height: 9,
+                    decoration: BoxDecoration(
+                      color: vis.labelBox.withAlpha(210),
+                      borderRadius: BorderRadius.circular(2),
+                      border: Border.all(color: Colors.white24, width: 0.7),
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Icon(vis.icon, size: 13, color: vis.accent),
+                  const SizedBox(width: 5),
+                  Expanded(
+                    child: Tooltip(
+                      message:
+                          '${item.name}\n${item.formattedDuration} • ${item.specsSummary} • ${item.formattedSize}\nBin: ${item.binName}',
+                      child: Text(
+                        item.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight:
+                              isSelected ? FontWeight.bold : FontWeight.w500,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            // 2. Duration (58px)
+            SizedBox(
+              width: 58,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: Text(
+                  item.formattedDuration,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 9.5,
+                    fontFamily: 'Consolas',
+                    color: Colors.white70,
+                  ),
+                ),
+              ),
+            ),
+            // 3. Info / Specs (112px)
+            SizedBox(
+              width: 112,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: Text(
+                  item.specsSummary,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 9,
+                    color: Colors.white54,
+                  ),
+                ),
+              ),
+            ),
+            // 4. File Size (54px)
+            SizedBox(
+              width: 54,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: Text(
+                  item.formattedSize,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 9,
+                    fontFamily: 'Consolas',
+                    color: Colors.white54,
+                  ),
+                ),
+              ),
+            ),
+            // 5. Actions (NoBG / Open / Add / Move / Delete)
+            Expanded(
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  if (item.kind == 'image')
+                    Tooltip(
+                      message: 'Remove Background (HD AI)',
+                      child: InkWell(
+                        onTap: _isAnyBusy
+                            ? null
+                            : () => _handleRemoveImageBackground(item.path),
+                        borderRadius: BorderRadius.circular(4),
+                        child: Container(
+                          margin: const EdgeInsets.only(right: 3),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 4, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFA855F7).withAlpha(42),
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(
+                                color: const Color(0xFFA855F7).withAlpha(130)),
+                          ),
+                          child: const Text(
+                            'NoBG',
+                            style: TextStyle(
+                              fontSize: 8,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (item.kind == 'sequence')
+                    Tooltip(
+                      message: 'Open / Switch to this Sequence Tab',
+                      child: InkWell(
+                        onTap: _isAnyBusy
+                            ? null
+                            : () {
+                                final id =
+                                    item.path.replaceFirst('sequence://', '');
+                                _openSequenceById(id);
+                              },
+                        borderRadius: BorderRadius.circular(4),
+                        child: Container(
+                          margin: const EdgeInsets.only(right: 3),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 5, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF06B6D4).withAlpha(32),
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(
+                                color: const Color(0xFF06B6D4).withAlpha(120)),
+                          ),
+                          child: const Text(
+                            'Open',
+                            style: TextStyle(
+                              fontSize: 8,
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFF06B6D4),
+                            ),
+                          ),
+                        ),
+                      ),
+                    )
+                  else
+                    Tooltip(
+                      message: 'Add to Timeline',
+                      child: InkWell(
+                        onTap: _isProcessing
+                            ? null
+                            : () =>
+                                _addMediaToTimeline(item.path, autoPlay: false),
+                        child: const Padding(
+                          padding: EdgeInsets.all(2),
+                          child: Icon(Icons.add_circle_outline_rounded,
+                              size: 13, color: Color(0xFF06B6D4)),
+                        ),
+                      ),
+                    ),
+                  if (_bins.length > 1)
+                    PopupMenuButton<String>(
+                      padding: EdgeInsets.zero,
+                      tooltip: 'Move to Bin',
+                      color: const Color(0xFF151E32),
+                      icon: const Icon(Icons.drive_file_move_rounded,
+                          size: 12, color: Colors.amberAccent),
+                      onSelected: (targetBin) =>
+                          setState(() => item.binName = targetBin),
+                      itemBuilder: (_) => _bins
+                          .map((b) => PopupMenuItem(
+                                value: b,
+                                child: Text('Move to "$b"',
+                                    style: const TextStyle(fontSize: 11)),
+                              ))
+                          .toList(),
+                    ),
+                  InkWell(
+                    onTap: _isProcessing
+                        ? null
+                        : () => setState(() {
+                              _mediaPool.removeWhere((m) => m.id == item.id);
+                              if (_selectedResourceId == item.id) {
+                                _selectedResourceId = null;
+                              }
+                            }),
+                    child: const Padding(
+                      padding: EdgeInsets.all(2),
+                      child: Icon(Icons.close_rounded,
+                          size: 12, color: Colors.white38),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (item.kind == 'sequence') return rowContent;
+
+    return Draggable<String>(
+      data: item.path,
+      feedback: _dragFeedbackBadge(item, vis.icon, vis.accent),
+      childWhenDragging: Opacity(opacity: 0.35, child: rowContent),
+      child: rowContent,
+    );
+  }
+
+  Widget _draggableMediaCard(_MediaPoolItem item) {
+    final vis = _mediaItemVisuals(item.kind);
+    final isSelected = _selectedResourceId == item.id;
+    final canPreviewImage =
+        item.kind == 'image' && File(item.path).existsSync();
+
+    final cardContent = GestureDetector(
+      onTap: () => setState(() => _selectedResourceId = item.id),
+      onDoubleTap: () {
+        if (item.kind == 'sequence') {
+          final id = item.path.replaceFirst('sequence://', '');
+          _openSequenceById(id);
+        } else if (!_isProcessing) {
+          _addMediaToTimeline(item.path, autoPlay: false);
+        }
+      },
+      child: Container(
+        decoration: BoxDecoration(
+          color: const Color(0xFF0F172A),
+          borderRadius: BorderRadius.circular(7),
+          border: Border.all(
+            color: isSelected
+                ? const Color(0xFF06B6D4)
+                : Colors.white.withAlpha(18),
+            width: isSelected ? 1.5 : 1.0,
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(
+              child: ClipRRect(
+                borderRadius:
+                    const BorderRadius.vertical(top: Radius.circular(6)),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    if (canPreviewImage)
+                      Image.file(File(item.path), fit: BoxFit.cover)
+                    else
+                      Container(
+                        color: const Color(0xFF090E1A),
+                        alignment: Alignment.center,
+                        child: Icon(vis.icon, size: 26, color: vis.accent),
+                      ),
+                    // Top-left label dot
+                    Positioned(
+                      left: 5,
+                      top: 5,
+                      child: Container(
+                        width: 8,
+                        height: 8,
+                        decoration: BoxDecoration(
+                          color: vis.labelBox,
+                          borderRadius: BorderRadius.circular(2),
+                          border: Border.all(color: Colors.black54, width: 0.7),
+                        ),
+                      ),
+                    ),
+                    // Bottom-right duration / type badge
+                    Positioned(
+                      right: 4,
+                      bottom: 4,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 4.5, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withAlpha(190),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          item.formattedDuration,
+                          style: const TextStyle(
+                            fontSize: 8.5,
+                            fontFamily: 'Consolas',
+                            fontWeight: FontWeight.bold,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(6, 4, 5, 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    item.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 9.5,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white,
+                    ),
+                  ),
+                  const SizedBox(height: 1.5),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          item.specsSummary,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 8, color: Colors.white54),
+                        ),
+                      ),
+                      if (item.kind == 'image')
+                        InkWell(
+                          onTap: _isAnyBusy
+                              ? null
+                              : () => _handleRemoveImageBackground(item.path),
+                          child: Container(
+                            margin: const EdgeInsets.only(right: 3),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 3.5, vertical: 1),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFA855F7).withAlpha(45),
+                              borderRadius: BorderRadius.circular(3),
+                            ),
+                            child: const Text('NoBG',
+                                style: TextStyle(
+                                    fontSize: 7.5,
+                                    fontWeight: FontWeight.bold,
+                                    color: Colors.white)),
+                          ),
+                        ),
+                      if (item.kind != 'sequence')
+                        InkWell(
+                          onTap: _isProcessing
+                              ? null
+                              : () => _addMediaToTimeline(item.path,
+                                  autoPlay: false),
+                          child: const Icon(Icons.add_circle_outline_rounded,
+                              size: 12, color: Color(0xFF06B6D4)),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (item.kind == 'sequence') return cardContent;
+
+    return Draggable<String>(
+      data: item.path,
+      feedback: _dragFeedbackBadge(item, vis.icon, vis.accent),
+      childWhenDragging: Opacity(opacity: 0.35, child: cardContent),
+      child: cardContent,
+    );
+  }
+
+  Widget _dragFeedbackBadge(
+      _MediaPoolItem item, IconData icon, Color accent) {
+    return Material(
+      color: Colors.transparent,
+      child: Container(
+        width: 210,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: const Color(0xFF0F172A).withAlpha(240),
+          borderRadius: BorderRadius.circular(7),
+          border: Border.all(color: accent, width: 1.4),
+          boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 10)],
+        ),
+        child: Row(
+          children: [
+            Icon(icon, size: 14, color: accent),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                '${item.name} (${item.formattedDuration})',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -5373,8 +6359,37 @@ class _HomeScreenState extends State<HomeScreen>
                         child: Row(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            if (!_isFullScreen && _showResourcesPanel)
+                            if (!_isFullScreen && _showResourcesPanel) ...[
                               _buildProjectResourcesPanel(),
+                              MouseRegion(
+                                cursor: SystemMouseCursors.resizeLeftRight,
+                                child: GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onHorizontalDragUpdate: (d) {
+                                    setState(() {
+                                      _resourcesPanelWidth =
+                                          (_resourcesPanelWidth + d.delta.dx)
+                                              .clamp(250.0, 520.0);
+                                    });
+                                  },
+                                  child: Container(
+                                    width: 6,
+                                    margin:
+                                        const EdgeInsets.fromLTRB(0, 8, 0, 2),
+                                    alignment: Alignment.center,
+                                    color: Colors.transparent,
+                                    child: Container(
+                                      width: 2.2,
+                                      height: 36,
+                                      decoration: BoxDecoration(
+                                        color: Colors.white.withAlpha(45),
+                                        borderRadius: BorderRadius.circular(2),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
 
                             Expanded(
                               flex: 5,
@@ -5933,99 +6948,197 @@ class _HomeScreenState extends State<HomeScreen>
                                                                             layer
                                                                                 .id] ??
                                                                         LayerStyle();
+                                                                final lFx =
+                                                                    EffectsStore
+                                                                        .of(layer
+                                                                            .id);
+                                                                final lKf =
+                                                                    _evalKeyframes(
+                                                                        lFx,
+                                                                        _currentSec);
+
+                                                                final effX =
+                                                                    lKf?.xPos ??
+                                                                        layer
+                                                                            .xPos;
+                                                                final effY =
+                                                                    lKf?.yPos ??
+                                                                        layer
+                                                                            .yPos;
+                                                                final effScale =
+                                                                    lKf?.scale ??
+                                                                        lStyle
+                                                                            .scale;
+                                                                final effRot = lKf
+                                                                        ?.rotation ??
+                                                                    lStyle
+                                                                        .rotation;
+                                                                final effOpacity =
+                                                                    (lKf?.opacity ??
+                                                                            lStyle
+                                                                                .opacity)
+                                                                        .clamp(
+                                                                            0.0,
+                                                                            1.0);
+                                                                final effBlur =
+                                                                    lKf?.blur ??
+                                                                        lFx.blurStrength;
+                                                                final effMaskSize =
+                                                                    lKf?.maskSize ??
+                                                                        lFx.maskSize;
+                                                                final effMaskX =
+                                                                    lKf?.maskX ??
+                                                                        lFx.maskX;
+                                                                final effMaskY =
+                                                                    lKf?.maskY ??
+                                                                        lFx.maskY;
+
                                                                 final layerFontFam =
                                                                     _layerFontFamilies[
                                                                             layer
                                                                                 .id] ??
                                                                         _loadedTextFontFamily;
-                                                                return Align(
-                                                                  alignment: Alignment(
-                                                                      layer.xPos *
-                                                                              2 -
-                                                                          1,
-                                                                      layer.yPos *
-                                                                              2 -
-                                                                          1),
+                                                                final showBg =
+                                                                    lStyle.hasBackground &&
+                                                                        layer.bgOpacity >
+                                                                            0.02;
+                                                                final textShadows =
+                                                                    lStyle.hasShadow
+                                                                        ? [
+                                                                            Shadow(
+                                                                              color: ColorUtils.parseColor(lStyle.shadowColor, fallback: Colors.black).withOpacity(lStyle.shadowOpacity.clamp(0.0, 1.0)),
+                                                                              blurRadius: lStyle.shadowBlur,
+                                                                              offset: Offset(lStyle.shadowOffsetX, lStyle.shadowOffsetY),
+                                                                            ),
+                                                                          ]
+                                                                        : null;
+
+                                                                return Center(
                                                                   child:
-                                                                      Opacity(
-                                                                    opacity: lStyle
-                                                                        .opacity
-                                                                        .clamp(
-                                                                            0.0,
-                                                                            1.0),
-                                                                    child: Transform
-                                                                        .rotate(
-                                                                      angle: lStyle
-                                                                              .rotation *
-                                                                          math
-                                                                              .pi /
-                                                                          180.0,
-                                                                      child:
-                                                                          MouseRegion(
-                                                                        cursor:
-                                                                            SystemMouseCursors.move,
-                                                                        child:
-                                                                            GestureDetector(
-                                                                          onTap: () =>
-                                                                              _selectLayer(layer),
-                                                                          onPanStart: (_) =>
-                                                                              _selectLayer(layer),
-                                                                          onPanUpdate:
-                                                                              (details) {
-                                                                            setState(() {
-                                                                              layer.xPos = (layer.xPos + details.delta.dx / canvasW).clamp(0.0, 1.0);
-                                                                              layer.yPos = (layer.yPos + details.delta.dy / canvasH).clamp(0.0, 1.0);
-                                                                              layer.position = 'custom';
-                                                                            });
-                                                                          },
+                                                                      Transform
+                                                                          .translate(
+                                                                    offset:
+                                                                        Offset(
+                                                                      (effX -
+                                                                                  0.5) *
+                                                                              canvasW +
+                                                                          lStyle
+                                                                              .anchorX,
+                                                                      (effY -
+                                                                                  0.5) *
+                                                                              canvasH +
+                                                                          lStyle
+                                                                              .anchorY,
+                                                                    ),
+                                                                    child:
+                                                                        Opacity(
+                                                                      opacity:
+                                                                          effOpacity,
+                                                                      child: Transform
+                                                                          .rotate(
+                                                                        angle: effRot *
+                                                                            math.pi /
+                                                                            180.0,
+                                                                        child: Transform
+                                                                            .scale(
+                                                                          scale:
+                                                                              effScale,
                                                                           child:
-                                                                              Container(
-                                                                            padding: isSel
-                                                                                ? const EdgeInsets.all(2)
-                                                                                : EdgeInsets.zero,
-                                                                            decoration: isSel
-                                                                                ? BoxDecoration(
-                                                                                    border: Border.all(
-                                                                                      color: const Color(0xFF06B6D4),
-                                                                                      width: 1.5,
-                                                                                    ),
-                                                                                    borderRadius: BorderRadius.circular(6),
-                                                                                  )
-                                                                                : null,
-                                                                            child: layer.type == 'image'
-                                                                                ? Image.file(
-                                                                                    File(layer.content),
-                                                                                    width: (layer.size * 0.55).clamp(30.0, 260.0),
-                                                                                    fit: BoxFit.contain,
-                                                                                  )
-                                                                                : layer.type == 'shape'
-                                                                                    ? _buildShapePreviewWidget(layer, lStyle)
-                                                                                    : Container(
-                                                                                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                                                                                        decoration: layer.bgOpacity > 0.03
-                                                                                            ? BoxDecoration(
-                                                                                                color: Colors.black.withOpacity(layer.bgOpacity.clamp(0.0, 1.0)),
-                                                                                                borderRadius: BorderRadius.circular(5),
-                                                                                              )
-                                                                                            : null,
-                                                                                        child: _buildStrokedText(
-                                                                                          text: layer.formattedText,
-                                                                                          textAlign: layer.align == 'left'
-                                                                                              ? TextAlign.left
-                                                                                              : layer.align == 'right'
-                                                                                                  ? TextAlign.right
-                                                                                                  : TextAlign.center,
-                                                                                          textDirection: TextDirection.ltr,
-                                                                                          fontSize: (layer.size * 0.45).clamp(12.0, 52.0),
-                                                                                          fillColor: ColorUtils.parseColor(layer.color),
-                                                                                          isBold: layer.isBold,
-                                                                                          lineHeight: layer.lineSpacing,
-                                                                                          hasStroke: lStyle.hasStroke,
-                                                                                          strokeColor: ColorUtils.parseColor(lStyle.strokeColor, fallback: Colors.black),
-                                                                                          strokeWidth: lStyle.strokeWidth,
-                                                                                          fontFamily: layerFontFam,
-                                                                                        ),
-                                                                                      ),
+                                                                              _applyLiveEffects(
+                                                                            fx: lFx,
+                                                                            blurSigma:
+                                                                                effBlur,
+                                                                            maskSize:
+                                                                                effMaskSize,
+                                                                            maskX:
+                                                                                effMaskX,
+                                                                            maskY:
+                                                                                effMaskY,
+                                                                            child:
+                                                                                MouseRegion(
+                                                                              cursor: SystemMouseCursors.move,
+                                                                              child: GestureDetector(
+                                                                                onTap: () => _selectLayer(layer),
+                                                                                onPanStart: (_) => _selectLayer(layer),
+                                                                                onPanUpdate: (details) {
+                                                                                  setState(() {
+                                                                                    layer.xPos = (layer.xPos + details.delta.dx / canvasW).clamp(-2.0, 3.0);
+                                                                                    layer.yPos = (layer.yPos + details.delta.dy / canvasH).clamp(-2.0, 3.0);
+                                                                                    layer.position = 'custom';
+                                                                                    // If parked on an active keyframe, update it live!
+                                                                                    final kfIdx = lFx.keyframes.indexWhere((k) => (k.timeSec - _currentSec).abs() < 0.08);
+                                                                                    if (kfIdx != -1) {
+                                                                                      lFx.keyframes[kfIdx] = KeyframePoint(
+                                                                                        timeSec: lFx.keyframes[kfIdx].timeSec,
+                                                                                        scale: lStyle.scale,
+                                                                                        rotation: lStyle.rotation,
+                                                                                        xPos: layer.xPos,
+                                                                                        yPos: layer.yPos,
+                                                                                        opacity: lStyle.opacity,
+                                                                                        blur: lFx.blurStrength,
+                                                                                        maskSize: lFx.maskSize,
+                                                                                        maskX: lFx.maskX,
+                                                                                        maskY: lFx.maskY,
+                                                                                      );
+                                                                                    }
+                                                                                  });
+                                                                                },
+                                                                                child: Container(
+                                                                                  padding: isSel ? const EdgeInsets.all(2) : EdgeInsets.zero,
+                                                                                  decoration: isSel
+                                                                                      ? BoxDecoration(
+                                                                                          border: Border.all(
+                                                                                            color: const Color(0xFF06B6D4),
+                                                                                            width: 1.5,
+                                                                                          ),
+                                                                                          borderRadius: BorderRadius.circular(6),
+                                                                                        )
+                                                                                      : null,
+                                                                                  child: layer.type == 'image'
+                                                                                      ? Image.file(
+                                                                                          File(layer.content),
+                                                                                          width: (layer.size * 0.55).clamp(30.0, 260.0),
+                                                                                          fit: BoxFit.contain,
+                                                                                        )
+                                                                                      : layer.type == 'shape'
+                                                                                          ? _buildShapePreviewWidget(layer, lStyle)
+                                                                                          : Container(
+                                                                                              padding: EdgeInsets.symmetric(
+                                                                                                horizontal: (lStyle.bgPaddingH * 0.65).clamp(0.0, 48.0),
+                                                                                                vertical: (lStyle.bgPaddingV * 0.65).clamp(0.0, 32.0),
+                                                                                              ),
+                                                                                              decoration: showBg
+                                                                                                  ? BoxDecoration(
+                                                                                                      color: ColorUtils.parseColor(lStyle.bgColor, fallback: Colors.black).withOpacity(layer.bgOpacity.clamp(0.0, 1.0)),
+                                                                                                      borderRadius: BorderRadius.circular(lStyle.bgCornerRadius),
+                                                                                                    )
+                                                                                                  : null,
+                                                                                              child: _buildStrokedText(
+                                                                                                text: layer.formattedText,
+                                                                                                textAlign: layer.align == 'left'
+                                                                                                    ? TextAlign.left
+                                                                                                    : layer.align == 'right'
+                                                                                                        ? TextAlign.right
+                                                                                                        : TextAlign.center,
+                                                                                                textDirection: lStyle.isRtl ? TextDirection.rtl : TextDirection.ltr,
+                                                                                                fontSize: (layer.size * 0.45).clamp(10.0, 110.0),
+                                                                                                fillColor: ColorUtils.parseColor(layer.color),
+                                                                                                isBold: layer.isBold,
+                                                                                                isItalic: lStyle.isItalic,
+                                                                                                isUnderline: lStyle.isUnderline,
+                                                                                                hasFill: lStyle.hasFill,
+                                                                                                letterSpacing: layer.letterSpacing * 0.5,
+                                                                                                lineHeight: layer.lineSpacing,
+                                                                                                hasStroke: lStyle.hasStroke,
+                                                                                                strokeColor: ColorUtils.parseColor(lStyle.strokeColor, fallback: Colors.black),
+                                                                                                strokeWidth: lStyle.strokeWidth,
+                                                                                                shadows: textShadows,
+                                                                                                fontFamily: layerFontFam,
+                                                                                              ),
+                                                                                            ),
+                                                                                ),
+                                                                              ),
+                                                                            ),
                                                                           ),
                                                                         ),
                                                                       ),
@@ -6698,6 +7811,20 @@ class _HomeScreenState extends State<HomeScreen>
           onSeek: _seekToSeconds,
           onRemoveImageBackground: (layer) =>
               _handleRemoveImageBackground(layer.content, targetLayer: layer),
+          onPickLayerCustomFont: (layer) => _pickSingleFile(
+            FileType.custom,
+            ['ttf', 'otf'],
+            (path) async {
+              final fam = await _registerLocalFont(path);
+              if (fam != null && mounted) {
+                setState(() {
+                  layer.fontPath = path;
+                  _layerFontFamilies[layer.id] = fam;
+                  _statusMessage = 'Font loaded for "${layer.name}": ${p.basename(path)}';
+                });
+              }
+            },
+          ),
         );
       case 1:
         return _buildTextAndCaptionsTab(hasVideos);
