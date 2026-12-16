@@ -719,8 +719,19 @@ class FFmpegService {
     final boldFlag = style.isBold ? -1 : 0;
     final centerX = playResX ~/ 2;
     final yPx = (style.yPosition.clamp(0.10, 0.94) * playResY).round();
-    final isPill = style.animationTemplate == 'highlight_pill';
-    final isKaraoke = style.animationTemplate == 'karaoke';
+    final tpl = style.animationTemplate;
+    final isPill = tpl == 'highlight_pill';
+    const wordAnimTemplates = {
+      'karaoke',
+      'word_pop',
+      'word_box',
+      'word_glow',
+      'word_reveal',
+      'word_underline',
+      'typewriter',
+    };
+    final isWordAnim = wordAnimTemplates.contains(tpl);
+    final isGlowStyle = tpl == 'neon_glow' || tpl == 'word_glow';
     final drawBox =
         (style.hasBackgroundBox || isPill) && style.bgOpacity > 0.04;
 
@@ -775,19 +786,56 @@ class FFmpegService {
     }
 
     String buildAnimInnerTag() {
-      switch (style.animationTemplate) {
+      switch (tpl) {
         case 'pop_up':
           return r'\an5\pos(' '$centerX,$yPx' r')\fscx65\fscy65\t(0,110,\fscx112\fscy112)\t(110,200,\fscx100\fscy100)';
+        case 'elastic_bounce':
+          return r'\an5\pos(' '$centerX,$yPx' r')\fscx45\fscy45\t(0,110,\fscx118\fscy118)\t(110,190,\fscx93\fscy93)\t(190,260,\fscx105\fscy105)\t(260,320,\fscx100\fscy100)';
         case 'zoom_in':
           return r'\an5\pos(' '$centerX,$yPx' r')\fscx82\fscy82\t(0,220,\fscx100\fscy100)\fad(120,100)';
+        case 'zoom_out_punch':
+          return r'\an5\pos(' '$centerX,$yPx' r')\fscx138\fscy138\t(0,180,\fscx97\fscy97)\t(180,250,\fscx100\fscy100)\fad(70,80)';
+        case 'heartbeat_pulse':
+          return r'\an5\pos(' '$centerX,$yPx' r')\t(0,140,\fscx109\fscy109)\t(140,280,\fscx100\fscy100)\t(420,560,\fscx106\fscy106)\t(560,720,\fscx100\fscy100)';
+        case 'stretch_pop':
+          return r'\an5\pos(' '$centerX,$yPx' r')\fscx145\fscy62\t(0,130,\fscx94\fscy108)\t(130,230,\fscx100\fscy100)';
         case 'slide_up':
-          final startY = (yPx + 48).clamp(0, playResY);
+          final startY = (yPx + 54).clamp(0, playResY);
           return r'\an5\move(' '$centerX,$startY,$centerX,$yPx,0,180' r')\fad(140,100)';
+        case 'slide_down':
+          final startY = (yPx - 54).clamp(0, playResY);
+          return r'\an5\move(' '$centerX,$startY,$centerX,$yPx,0,180' r')\fad(140,100)';
+        case 'slide_left':
+          final startX = (centerX - 110).clamp(0, playResX);
+          return r'\an5\move(' '$startX,$yPx,$centerX,$yPx,0,200' r')\fad(140,100)';
+        case 'slide_right':
+          final startX = (centerX + 110).clamp(0, playResX);
+          return r'\an5\move(' '$startX,$yPx,$centerX,$yPx,0,200' r')\fad(140,100)';
+        case 'tilt_swing':
+          return r'\an5\pos(' '$centerX,$yPx' r')\frz-8\fscx80\fscy80\t(0,140,\frz3\fscx105\fscy105)\t(140,240,\frz0\fscx100\fscy100)';
+        case 'flip_in':
+          return r'\an5\pos(' '$centerX,$yPx' r')\fscy10\t(0,170,\fscy108)\t(170,250,\fscy100)\fad(80,80)';
         case 'fade':
           return r'\an5\pos(' '$centerX,$yPx' r')\fad(220,220)';
         case 'highlight_pill':
           return r'\an5\pos(' '$centerX,$yPx' r')\fscx92\fscy92\t(0,130,\fscx100\fscy100)';
+        case 'blur_focus':
+          return r'\an5\pos(' '$centerX,$yPx' r')\blur14\fscx110\fscy110\t(0,260,\blur0\fscx100\fscy100)\fad(140,120)';
+        case 'neon_glow':
+          return r'\an5\pos(' '$centerX,$yPx' r')\fscx95\fscy95\t(0,180,\fscx100\fscy100)\fad(120,120)';
+        case 'cinematic_spread':
+          return r'\an5\pos(' '$centerX,$yPx' r')\fsp16\t(0,280,\fsp1)\fad(180,150)';
+        case 'glitch_flicker':
+          return r'\an5\pos(' '$centerX,$yPx' r')\fscx106\fscy96\1a&H90&\t(0,45,\1a&H00&\fscx97\fscy103)\t(45,95,\1a&H70&\fscx104\fscy98)\t(95,150,\1a&H00&\fscx100\fscy100)';
+        case 'shake_impact':
+          return r'\an5\pos(' '$centerX,$yPx' r')\frz-4\fscx114\fscy114\t(0,55,\frz4\fscx106\fscy106)\t(55,110,\frz-2\fscx103\fscy103)\t(110,170,\frz0\fscx100\fscy100)';
         case 'karaoke':
+        case 'word_pop':
+        case 'word_box':
+        case 'word_glow':
+        case 'word_reveal':
+        case 'word_underline':
+        case 'typewriter':
         default:
           return r'\an5\pos(' '$centerX,$yPx' r')';
       }
@@ -813,7 +861,11 @@ class FFmpegService {
     buf.writeln(
         'Style: BoxDraw,Arial,20,$bgAss,&HFF000000,&HFF000000,&HFF000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1');
 
-    // Layer 1: Main Text with Optional Colored Stroke (BorderStyle=1)
+    // Layer 1: Optional Neon / Glow Halo Layer
+    buf.writeln(
+        'Style: GlowStyle,$fontName,$assFontSize,$primaryAss,&H000000FF,$primaryAss,&H00000000,$boldFlag,0,0,0,100,100,0,0,1,0,0,5,60,60,40,1');
+
+    // Layer 2: Main Crisp Text with Optional Colored Stroke (BorderStyle=1)
     buf.writeln(
         'Style: TextStyle,$fontName,$assFontSize,$primaryAss,&H000000FF,$strokeAss,&H80000000,$boldFlag,0,0,0,100,100,0,0,1,${assStroke.toStringAsFixed(1)},${style.hasStroke ? 1 : 2},5,60,60,40,1');
 
@@ -844,8 +896,50 @@ class FFmpegService {
         );
       }
 
-      // Layer 1: Word-by-Word Karaoke (CapCut Highlight) OR Standard Animated Caption
-      if (isKaraoke) {
+      // Layer 1-2: Word-by-Word / Typewriter / Standard + Neon Glow Captions
+      if (tpl == 'typewriter') {
+        final hasRtl = style.isRtl || rtlRx.hasMatch(safeRaw);
+        if (hasRtl) {
+          // For Urdu/Arabic RTL script, reveal word-by-word so cursive ligatures stay intact
+          final words = safeRaw
+              .replaceAll('\n', ' ')
+              .trim()
+              .split(RegExp(r'\s+'))
+              .where((w) => w.isNotEmpty)
+              .toList();
+          final dur = (cap.endSec - cap.startSec).clamp(0.1, 9999.0);
+          final step = dur / math.max(1, words.length);
+          for (int i = 0; i < words.length; i++) {
+            final sStart =
+                CaptionItem.formatSecToAssTime(cap.startSec + i * step);
+            final sEnd = CaptionItem.formatSecToAssTime(
+                i == words.length - 1 ? cap.endSec : cap.startSec + (i + 1) * step);
+            final shown = words.sublist(0, i + 1).join(' ');
+            buf.writeln(
+              'Dialogue: 2,$sStart,$sEnd,TextStyle,,0,0,0,,'
+              '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$shown',
+            );
+          }
+        } else {
+          final flat = safeRaw.replaceAll('\n', ' ');
+          final chars = flat.runes.map((r) => String.fromCharCode(r)).toList();
+          final dur = (cap.endSec - cap.startSec).clamp(0.1, 9999.0);
+          final typeDur = math.min(dur * 0.85, math.max(0.25, chars.length * 0.045));
+          final stepCount = chars.length.clamp(1, 48);
+          for (int k = 1; k <= stepCount; k++) {
+            final charEnd = ((k / stepCount) * chars.length).ceil().clamp(1, chars.length);
+            final sStart = CaptionItem.formatSecToAssTime(
+                cap.startSec + ((k - 1) / stepCount) * typeDur);
+            final sEnd = CaptionItem.formatSecToAssTime(
+                k == stepCount ? cap.endSec : cap.startSec + (k / stepCount) * typeDur);
+            final shown = chars.sublist(0, charEnd).join();
+            buf.writeln(
+              'Dialogue: 2,$sStart,$sEnd,TextStyle,,0,0,0,,'
+              '{\\an5\\pos($centerX,$yPx)}$shown',
+            );
+          }
+        }
+      } else if (isWordAnim) {
         final words = safeRaw
             .replaceAll('\n', ' ')
             .trim()
@@ -853,42 +947,78 @@ class FFmpegService {
             .where((w) => w.isNotEmpty)
             .toList();
 
-        if (words.length <= 1) {
-          final single = words.isEmpty ? safeRaw : words.first;
-          buf.writeln(
-            'Dialogue: 1,$startStr,$endStr,TextStyle,,0,0,0,,'
-            '{\\an5\\pos($centerX,$yPx)\\1c$hiBgr\\fscx92\\fscy92\\t(0,100,\\fscx106\\fscy106)\\t(100,180,\\fscx100\\fscy100)}'
-            '$rtlPrefix$single',
-          );
-        } else {
-          final dur = (cap.endSec - cap.startSec).clamp(0.1, 9999.0);
-          final step = dur / words.length;
+        if (words.isEmpty) continue;
+        final dur = (cap.endSec - cap.startSec).clamp(0.1, 9999.0);
+        final step = dur / words.length;
 
-          for (int i = 0; i < words.length; i++) {
-            final sliceStart = cap.startSec + (i * step);
-            final sliceEnd = (i == words.length - 1)
-                ? cap.endSec
-                : (cap.startSec + ((i + 1) * step));
-            final sStartStr = CaptionItem.formatSecToAssTime(sliceStart);
-            final sEndStr = CaptionItem.formatSecToAssTime(sliceEnd);
+        for (int i = 0; i < words.length; i++) {
+          final sliceStart = cap.startSec + (i * step);
+          final sliceEnd = (i == words.length - 1)
+              ? cap.endSec
+              : (cap.startSec + ((i + 1) * step));
+          final sStartStr = CaptionItem.formatSecToAssTime(sliceStart);
+          final sEndStr = CaptionItem.formatSecToAssTime(sliceEnd);
 
-            final spokenPart = words.sublist(0, i + 1).join(' ');
-            final restPart =
+          String buildWordSliceLine() {
+            final before = i > 0 ? words.sublist(0, i).join(' ') : '';
+            final cur = words[i];
+            final after =
                 (i + 1 < words.length) ? words.sublist(i + 1).join(' ') : '';
 
-            final highlightedLine = restPart.isEmpty
-                ? '{\\an5\\pos($centerX,$yPx)}$rtlPrefix{\\1c$hiBgr}$spokenPart'
-                : '{\\an5\\pos($centerX,$yPx)}$rtlPrefix{\\1c$hiBgr}$spokenPart{\\1c$baseBgr} $restPart';
-
-            buf.writeln(
-              'Dialogue: 1,$sStartStr,$sEndStr,TextStyle,,0,0,0,,$highlightedLine',
-            );
+            switch (tpl) {
+              case 'word_pop':
+                // Hormozi style: ONLY current active word pops big in highlight color!
+                final bStr = before.isEmpty ? '' : '{\\1c$baseBgr}$before ';
+                final aStr = after.isEmpty ? '' : ' {\\1c$baseBgr}$after';
+                return '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$bStr{\\1c$hiBgr\\fscx116\\fscy116\\t(0,110,\\fscx108\\fscy108)}$cur{\\fscx100\\fscy100}$aStr';
+              case 'word_box':
+                // Active word gets bold colored highlight halo box + crisp white text
+                final bStr = before.isEmpty ? '' : '{\\1c$baseBgr}$before ';
+                final aStr = after.isEmpty ? '' : ' {\\1c$baseBgr}$after';
+                return '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$bStr{\\1c&HFFFFFF&\\3c$hiBgr\\bord9\\blur1\\fscx108\\fscy108}$cur{\\1c$baseBgr\\3c${_toAssInlineBgr(strokeCol)}\\bord${assStroke.toStringAsFixed(1)}\\blur0\\fscx100\\fscy100}$aStr';
+              case 'word_glow':
+                final bStr = before.isEmpty ? '' : '{\\1c$baseBgr}$before ';
+                final aStr = after.isEmpty ? '' : ' {\\1c$baseBgr}$after';
+                return '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$bStr{\\1c$hiBgr\\3c$hiBgr\\bord7\\blur6\\fscx110\\fscy110}$cur{\\1c$baseBgr\\3c${_toAssInlineBgr(strokeCol)}\\bord${assStroke.toStringAsFixed(1)}\\blur0\\fscx100\\fscy100}$aStr';
+              case 'word_reveal':
+                final revealed = words.sublist(0, i + 1).join(' ');
+                return '{\\an5\\pos($centerX,$yPx)\\fscx92\\fscy92\\t(0,95,\\fscx103\\fscy103)\\t(95,160,\\fscx100\\fscy100)}$rtlPrefix{\\1c$hiBgr}$revealed';
+              case 'word_underline':
+                final bStr = before.isEmpty ? '' : '{\\1c$baseBgr\\u0}$before ';
+                final aStr = after.isEmpty ? '' : ' {\\1c$baseBgr\\u0}$after';
+                return '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$bStr{\\1c$hiBgr\\u1\\fscx106\\fscy106}$cur{\\u0\\fscx100\\fscy100}$aStr';
+              case 'karaoke':
+              default:
+                final spokenPart = words.sublist(0, i + 1).join(' ');
+                return after.isEmpty
+                    ? '{\\an5\\pos($centerX,$yPx)}$rtlPrefix{\\1c$hiBgr}$spokenPart'
+                    : '{\\an5\\pos($centerX,$yPx)}$rtlPrefix{\\1c$hiBgr}$spokenPart{\\1c$baseBgr} $after';
+            }
           }
+
+          buf.writeln(
+            'Dialogue: 2,$sStartStr,$sEndStr,TextStyle,,0,0,0,,${buildWordSliceLine()}',
+          );
         }
       } else {
         final cleanText = safeRaw.replaceAll('\n', r'\N');
+        if (isGlowStyle) {
+          // Layer 1: Soft Neon Glow Aura behind crisp text
+          buf.writeln(
+            'Dialogue: 1,$startStr,$endStr,GlowStyle,,0,0,0,,'
+            '{$animInner\\1c$hiBgr\\3c$hiBgr\\bord10\\blur9\\1a&H75&\\3a&H55&}$rtlPrefix$cleanText',
+          );
+        } else if (tpl == 'glitch_flicker') {
+          // Brief cyan/accent chromatic ghost offset during first 160ms
+          final gEnd = CaptionItem.formatSecToAssTime(
+              math.min(cap.endSec, cap.startSec + 0.16));
+          buf.writeln(
+            'Dialogue: 1,$startStr,$gEnd,GlowStyle,,0,0,0,,'
+            '{\\an5\\pos(${centerX + 5},${yPx - 2})\\1c$hiBgr\\bord0\\shad0\\1a&H55&}$rtlPrefix$cleanText',
+          );
+        }
         buf.writeln(
-          'Dialogue: 1,$startStr,$endStr,TextStyle,,0,0,0,,$animTag$rtlPrefix$cleanText',
+          'Dialogue: 2,$startStr,$endStr,TextStyle,,0,0,0,,$animTag$rtlPrefix$cleanText',
         );
       }
     }
@@ -1449,7 +1579,7 @@ class FFmpegService {
             final st = layerStyles?[shp.id] ?? LayerStyle();
             final nextV = 'v_shp$i';
             final kind = shp.content.toLowerCase();
-            final s = shp.size.clamp(30, 800);
+            final s = (shp.size * st.scale).round().clamp(20, 4000);
             final fillColor = ColorUtils.parseColor(shp.color);
             final fillHex = ColorUtils.toFfmpegHex(fillColor);
             final alpha = shp.bgOpacity.clamp(0.0, 1.0);
@@ -1460,7 +1590,27 @@ class FFmpegService {
             final strokeHex = ColorUtils.toFfmpegHex(strokeColor);
             final sw = st.strokeWidth.round().clamp(1, 30);
 
-            if (kind.contains('circle')) {
+            if (kind.contains('full')) {
+              if (hasStroke) {
+                final midV = 'v_shpm$i';
+                filters.add(
+                  "[$vLabel]drawbox="
+                  "x=0:y=0:w=iw:h=ih:color=$fillHex@${alpha.toStringAsFixed(2)}:t=fill:"
+                  "enable='between(t,${shp.startSec},${shp.endSec})'[$midV]",
+                );
+                filters.add(
+                  "[$midV]drawbox="
+                  "x=0:y=0:w=iw:h=ih:color=$strokeHex:t=$sw:"
+                  "enable='between(t,${shp.startSec},${shp.endSec})'[$nextV]",
+                );
+              } else {
+                filters.add(
+                  "[$vLabel]drawbox="
+                  "x=0:y=0:w=iw:h=ih:color=$fillHex@${alpha.toStringAsFixed(2)}:t=fill:"
+                  "enable='between(t,${shp.startSec},${shp.endSec})'[$nextV]",
+                );
+              }
+            } else if (kind.contains('circle')) {
               final srcTag = 'shp_c$i';
               final rOuter = s / 2.0;
               final rOuterSq = (rOuter * rOuter).round();
@@ -1494,7 +1644,7 @@ class FFmpegService {
               );
             } else if (kind.contains('round')) {
               final srcTag = 'shp_r$i';
-              final w = (s * 1.6).round();
+              final w = (s * 16 / 9).round();
               final h = s;
               const cr = 24;
               const crOuterSq = cr * cr;
@@ -1558,7 +1708,7 @@ class FFmpegService {
               }
             } else {
               // Default: Rectangle
-              final w = (s * 1.5).round();
+              final w = (s * 16 / 9).round();
               final h = s;
               if (hasStroke) {
                 final midV = 'v_shpm$i';
