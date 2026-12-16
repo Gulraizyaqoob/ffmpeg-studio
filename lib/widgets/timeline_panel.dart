@@ -2387,7 +2387,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
     for (final kf in kfs) {
       final relPx = (kf.timeSec - blockStartSec) * pps;
       if (relPx < -4 || relPx > blockWidthPx + 4) continue;
-      final clampedLeft = (relPx - 5.5).clamp(2.0, math.max(2.0, blockWidthPx - 13.0));
+      final clampedLeft = (relPx - 5.5).clamp(2.0, math.max(2.0, blockWidthPx - 13.0)).toDouble();
       markers.add(
         Positioned(
           left: clampedLeft,
@@ -2577,7 +2577,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                 ..._buildKeyframeDiamonds(
                   itemId: clip.id,
                   blockStartSec: clip.startSec,
-                  blockWidthPx: widthPx.clamp(22.0, timelineWidth),
+                  blockWidthPx: widthPx.clamp(22.0, timelineWidth).toDouble(),
                   pps: pps,
                 ),
               ],
@@ -3135,7 +3135,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                         ..._buildKeyframeDiamonds(
                           itemId: layer.id,
                           blockStartSec: layer.startSec,
-                          blockWidthPx: widthPx.clamp(22.0, timelineWidth),
+                          blockWidthPx: widthPx.clamp(22.0, timelineWidth).toDouble(),
                           pps: pps,
                         ),
                       ],
