@@ -138,6 +138,9 @@ class PropertiesPanel extends StatefulWidget {
   final void Function(double sec)? onSeek;
   final void Function(TimelineLayer layer)? onRemoveImageBackground;
   final void Function(TimelineLayer layer)? onPickLayerCustomFont;
+  final void Function(TimelineLayer nestLayer)? onUnnestLayer;
+  final void Function(TimelineLayer nestLayer, String childId)?
+      onExtractFromNest;
 
   const PropertiesPanel({
     super.key,
@@ -164,6 +167,8 @@ class PropertiesPanel extends StatefulWidget {
     this.onSeek,
     this.onRemoveImageBackground,
     this.onPickLayerCustomFont,
+    this.onUnnestLayer,
+    this.onExtractFromNest,
   });
 
   @override
@@ -880,7 +885,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
               padding: EdgeInsets.only(top: 5),
               child: Text(
                 'Tip: Click any number badge to type exact values (e.g. -50 or 100), then add 2 keyframes & pick Ease Out / In-Out!',
-                style: TextStyle(fontSize: 9, color: Colors.white45),
+                style: TextStyle(fontSize: 9, color: Colors.white54),
               ),
             )
           else ...[
@@ -2286,6 +2291,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     final isShape = layer.type == 'shape';
     final isText = layer.type == 'text';
     final isAudio = layer.type == 'audio';
+    final isNest = layer.type == 'nest';
     final fx = EffectsStore.of(layer.id);
     final hasKfNow = _hasKeyframeAtCurrent(fx);
 
@@ -2353,21 +2359,25 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
               ),
               const SizedBox(width: 8),
               Icon(
-                isText
-                    ? Icons.title_rounded
-                    : isShape
-                        ? Icons.category_rounded
-                        : isAudio
-                            ? Icons.audiotrack_rounded
-                            : Icons.image_rounded,
+                isNest
+                    ? Icons.folder_copy_rounded
+                    : isText
+                        ? Icons.title_rounded
+                        : isShape
+                            ? Icons.category_rounded
+                            : isAudio
+                                ? Icons.audiotrack_rounded
+                                : Icons.image_rounded,
                 size: 14,
-                color: isText
-                    ? const Color(0xFFA855F7)
-                    : isShape
-                        ? Colors.amberAccent
-                        : isAudio
-                            ? Colors.greenAccent
-                            : const Color(0xFF06B6D4),
+                color: isNest
+                    ? const Color(0xFF10B981)
+                    : isText
+                        ? const Color(0xFFA855F7)
+                        : isShape
+                            ? Colors.amberAccent
+                            : isAudio
+                                ? Colors.greenAccent
+                                : const Color(0xFF06B6D4),
               ),
               const SizedBox(width: 6),
               Expanded(
@@ -2394,7 +2404,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
           ),
         ),
 
-        if (!isAudio)
+        if (!isAudio && !isNest)
           _subTabBar(
             currentIndex: _layerSubTab,
             onSelect: (idx) => setState(() => _layerSubTab = idx),
@@ -2414,7 +2424,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
             ],
           ),
 
-        if (!isAudio && _layerSubTab == 1)
+        if (!isAudio && !isNest && _layerSubTab == 1)
           _buildEffectsTabContent(
             itemId: layer.id,
             scale: style.scale,
@@ -2424,6 +2434,172 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
             opacity: style.opacity,
           )
         else ...[
+          if (isNest)
+            _collapsibleCard(
+              cardKey: 'layer_style',
+              title: 'Nested Sequence (${layer.nestedChildren.length} Layers)',
+              icon: Icons.folder_copy_rounded,
+              accent: const Color(0xFF10B981),
+              isActive: true,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextFormField(
+                    key: ValueKey('nest_name_${layer.id}'),
+                    initialValue: layer.name,
+                    style: const TextStyle(fontSize: 12, color: Colors.white),
+                    decoration: const InputDecoration(
+                      labelText: 'Nest Name',
+                      isDense: true,
+                    ),
+                    onChanged: (v) {
+                      layer.name =
+                          v.trim().isEmpty ? 'Nested Sequence' : v.trim();
+                      widget.onChanged();
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Layers inside this Nest (drag Nest on timeline to move all together):',
+                    style: TextStyle(fontSize: 9.5, color: Colors.white60),
+                  ),
+                  const SizedBox(height: 6),
+                  if (layer.nestedChildren.isEmpty)
+                    const Text(
+                      'Empty Nest',
+                      style: TextStyle(fontSize: 10.5, color: Colors.white38),
+                    )
+                  else
+                    for (final child in layer.nestedChildren)
+                      Container(
+                        margin: const EdgeInsets.only(bottom: 4),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 7, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF0A1020),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(
+                            color: child.isVisible
+                                ? const Color(0xFF10B981).withAlpha(65)
+                                : Colors.white12,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            InkWell(
+                              onTap: widget.isProcessing
+                                  ? null
+                                  : () {
+                                      child.isVisible = !child.isVisible;
+                                      widget.onChanged();
+                                    },
+                              child: Icon(
+                                child.isVisible
+                                    ? Icons.visibility_rounded
+                                    : Icons.visibility_off_rounded,
+                                size: 13.5,
+                                color: child.isVisible
+                                    ? const Color(0xFF10B981)
+                                    : Colors.white30,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Icon(
+                              child.type == 'text'
+                                  ? Icons.title_rounded
+                                  : child.type == 'shape'
+                                      ? Icons.category_rounded
+                                      : child.type == 'audio'
+                                          ? Icons.audiotrack_rounded
+                                          : Icons.image_rounded,
+                              size: 12.5,
+                              color: Colors.white70,
+                            ),
+                            const SizedBox(width: 5),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    child.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: child.isVisible
+                                          ? Colors.white
+                                          : Colors.white38,
+                                    ),
+                                  ),
+                                  Text(
+                                    '${child.type.toUpperCase()} • ${child.startSec.toStringAsFixed(1)}s – ${child.endSec.toStringAsFixed(1)}s',
+                                    style: const TextStyle(
+                                      fontSize: 8.5,
+                                      fontFamily: 'Consolas',
+                                      color: Colors.white54,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (widget.onExtractFromNest != null)
+                              Tooltip(
+                                message: 'Extract this layer back to Timeline',
+                                child: InkWell(
+                                  onTap: widget.isProcessing
+                                      ? null
+                                      : () => widget.onExtractFromNest!(
+                                          layer, child.id),
+                                  borderRadius: BorderRadius.circular(4),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 5, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF06B6D4)
+                                          .withAlpha(28),
+                                      borderRadius: BorderRadius.circular(4),
+                                      border: Border.all(
+                                        color: const Color(0xFF06B6D4)
+                                            .withAlpha(110),
+                                      ),
+                                    ),
+                                    child: const Text(
+                                      'Out',
+                                      style: TextStyle(
+                                        fontSize: 8.5,
+                                        fontWeight: FontWeight.bold,
+                                        color: Color(0xFF06B6D4),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                  if (widget.onUnnestLayer != null) ...[
+                    const SizedBox(height: 8),
+                    ElevatedButton.icon(
+                      onPressed: widget.isProcessing
+                          ? null
+                          : () => widget.onUnnestLayer!(layer),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF10B981),
+                        foregroundColor: Colors.black,
+                      ),
+                      icon: const Icon(Icons.unfold_more_rounded, size: 15),
+                      label: const Text(
+                        'Un-Nest All (Expand Back to Timeline)',
+                        style: TextStyle(
+                            fontSize: 10.5, fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+
           if (isText) _buildPremiereTextCards(layer, style),
 
           if (isShape)
@@ -2598,7 +2774,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
             ),
 
           // 3. PREMIERE PRO "ALIGN AND TRANSFORM" CARD (Quick Align + Off-Screen X/Y + Scale + Rotation + Opacity + Keyframes)
-          if (!isAudio)
+          if (!isAudio && !isNest)
             _collapsibleCard(
               cardKey: 'layer_transform',
               title: 'Align and Transform',
