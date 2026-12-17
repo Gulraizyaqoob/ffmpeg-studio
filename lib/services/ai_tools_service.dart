@@ -84,7 +84,8 @@ class AiToolsService {
     'ar-roman': 'Roman Arabic / Arabizi (ABC)',
 
     // === REGIONAL & ROMAN MODES (Whisper Timing + Gemini Regional AI) ===
-    'pa': 'Punjabi (پنجابی / ਪੰਜਾਬੀ)',
+    'pa-pk': 'Punjabi — Pakistani (شاہ مکھی پنجابی)',
+    'pa': 'Punjabi — Indian (ਗੁਰਮੁਖੀ ਪੰਜਾਬੀ)',
     'pa-roman': 'Roman Punjabi (ABC)',
     'skr': 'Saraiki (سرائیکی • AI Bridge)',
     'skr-roman': 'Roman Saraiki (ABC)',
@@ -206,6 +207,7 @@ class AiToolsService {
     'en',
     'hi',
     'hi-roman',
+    'pa-pk',
     'pa',
     'pa-roman',
     'skr',
@@ -227,6 +229,7 @@ class AiToolsService {
     'ur-roman',
     'hi',
     'hi-roman',
+    'pa-pk',
     'pa',
     'pa-roman',
     'skr',
@@ -269,6 +272,7 @@ class AiToolsService {
     'fa',
     'he',
     'yi',
+    'pa-pk',
     'skr',
     'bal',
     'hnd',
@@ -287,6 +291,8 @@ class AiToolsService {
   static bool isDevanagariLanguage(String langCode) =>
       _devanagariLanguageCodes.contains(langCode);
 
+  static bool isGurmukhiLanguage(String langCode) => langCode == 'pa';
+
   static bool isRomanMode(String langCode) => langCode.endsWith('-roman');
 
   /// Maps ANY UI language code (including Regional AI Bridges & Roman modes)
@@ -297,7 +303,8 @@ class AiToolsService {
     // Route Pakistani regional languages & Roman Hindi/Hinglish ('hi-roman') through 'ur'
     // for rock-solid Hindustani timestamps (avoids Devanagari 3-byte token-limit drift in
     // whisper.cpp small/base, while native 'hi' still uses '-l hi' for Devanagari script).
-    if (clean == 'hi-roman' ||
+    if (clean == 'pa-pk' ||
+        clean == 'hi-roman' ||
         clean == 'skr' ||
         clean == 'skr-roman' ||
         clean == 'bal' ||
@@ -1151,6 +1158,8 @@ class AiToolsService {
         ? clean.substring(0, clean.length - 6)
         : clean;
     switch (base) {
+      case 'pa-pk':
+        return 'pa-Arab';
       case 'skr':
       case 'bal':
       case 'hnd':
@@ -1381,7 +1390,11 @@ class AiToolsService {
 
           final romanRule = isRoman
               ? '- Output MUST be in clean natural everyday Romanized ASCII letters (A-Z, a-z, 0-9, basic punctuation) for $targetLabel — NO native script and NO accented diacritics.\n'
-              : '- Output MUST be in authentic, natural native script for $targetLabel.\n';
+              : (targetLanguageCode == 'pa-pk'
+                  ? '- Output MUST be in authentic Pakistani SHAHMUKHI Punjabi script (Perso-Arabic letters like تسی کیویں او، ساڈا، ودھیا، گل) — NEVER output Indian Gurmukhi (ਪੰਜਾਬੀ).\n'
+                  : (targetLanguageCode == 'pa'
+                      ? '- Output MUST be in authentic Indian GURMUKHI Punjabi script (ਪੰਜਾਬੀ letters like ਤੁਸੀਂ ਕਿਵੇਂ ਹੋ, ਸਾਡਾ, ਵਧੀਆ, ਗੱਲ) — NEVER output Urdu/Shahmukhi script.\n'
+                      : '- Output MUST be in authentic, natural native script for $targetLabel.\n'));
 
           final prompt =
               'You are an expert professional subtitle translator.\n'
@@ -4075,14 +4088,14 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
           'Target output: Natural Pakistani ROMAN SARAIKI (100% pure ASCII A-Z/a-z Latin script — NEVER output ݙ, ݨ, ٻ, ڳ, ڄ or any Urdu/Arabic letters or diacritics). '
           'Note: Whisper drafted the audio using Urdu phonetics — carefully reconstruct authentic Saraiki words (e.g., tsaan/tusan, asaan, maikun, tainkun, theesi, wanjna, kithaan, kyun, hik, bahaun, theek, gal, chalo) and keep spoken English words in standard English spelling.',
       'ps-roman':
-          'Target output: Natural ROMAN PASHTO (everyday Pakistani/Afghan Latin script, NO diacritics). '
-          'Preserve authentic Pashto phrasing (e.g., sta, zama, tsanga, kha, na, da, pa, kho, warora, yara, deer, shukriya) and keep spoken English words in standard English spelling.',
+          'Target output: Natural ROMAN PASHTO (100% pure ASCII A-Z/a-z Latin script — NEVER output ښ, ځ, څ, ګ, ڼ, ډ, ټ, ړ, ږ, ې, ۍ or any Arabic/Pashto letters or diacritics). '
+          'Preserve authentic everyday Pakistani/Afghan Pashto phrasing (e.g., za, ta, sta, zama, mung, taso, tsanga, kha, deer, na, da, pa, ke, kho, warora, yara, raghlay, kawi, kray, manana, shukriya) and keep spoken English words in standard English spelling.',
       'sd-roman':
-          'Target output: Natural ROMAN SINDHI (everyday Pakistani Latin script, NO diacritics). '
-          'Preserve authentic Sindhi phrasing (e.g., tawhan, asan, muhinjo, cha, aahe, na, theendo, sain, bhaau, dadho, mehrbani) and keep spoken English words in standard English spelling.',
+          'Target output: Natural ROMAN SINDHI (100% pure ASCII A-Z/a-z Latin script — NEVER output ٻ, ڀ, ٿ, ٽ, ٺ, ڄ, ڃ, ڇ, ڌ, ڊ, ڏ, ڍ, ڙ, ڦ, ڪ, ڳ, ڱ, ڻ, ۽, ۾ or any Arabic/Sindhi letters or diacritics). '
+          'Preserve authentic everyday Sindhi phrasing (e.g., maan, toon, tawhan, asan, muhinjo, tuhinjo, cha, kiyan, kithe, aahe, aahin, naahe, theendo, diso, budho, sain, bhaau, dadho, sutho, mehrbani) and keep spoken English words in standard English spelling.',
       'pa-roman':
-          'Target output: Natural ROMAN PUNJABI (everyday Pakistani/Indian Latin script, NO diacritics). '
-          'Preserve authentic Punjabi phrasing (e.g., tussi, assi, mainu, tenu, ki, kiven, honda, si, ae, yaar, paaji, veer, changa, wadiya, gal) and keep spoken English words in standard English spelling.',
+          'Target output: Natural ROMAN PUNJABI (100% pure ASCII A-Z/a-z Latin script — NEVER output Shahmukhi/Urdu letters like ࣇ/ݨ or Gurmukhi letters or diacritics). '
+          'Preserve authentic everyday Pakistani/Indian Punjabi phrasing (e.g., tussi, assi, mainu, tenu, saanu, tuhanu, saada, tuhada, ki, kivein, kithe, vich, naal, utte, thalle, honda, si, ae, yaar, veer, paaji, changa, wadiya, sohna, wadda, gal, wekho, dasso) and keep spoken English words in standard English spelling.',
       'bal-roman':
           'Target output: Natural ROMAN BALOCHI (clean ASCII Latin script, NO diacritics). '
           'Note: Whisper drafted the audio using Urdu phonetics — reconstruct authentic Balochi words (e.g., man, tao, shuma, che, ast, na, waja, bras, baaz, wash) and keep English words in standard English.',
@@ -4133,8 +4146,10 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
           'The speaker is speaking PASHTO (پښتو). Fix Whisper speech-to-text errors into clean, natural Pashto script (پښتو) without translating.',
       'sd':
           'The speaker is speaking SINDHI (سنڌي). Fix Whisper speech-to-text errors into clean, natural Sindhi script (سنڌي) without translating.',
+      'pa-pk':
+          'The speaker is speaking PAKISTANI PUNJABI (Shahmukhi script). Whisper drafted the timing using Urdu script — carefully correct mishearings into authentic Pakistani SHAHMUKHI Punjabi script (پنجابی، e.g., تسی، اسیں، مینوں، تینوں، ساڈا، تہاڈا، کیویں، کتھے، ویکھو، دسو، چنگا، ودھیا، گل، پیا، سی، نال، وچ) — NEVER output Indian Gurmukhi (ਪੰਜਾਬੀ) and do NOT translate.',
       'pa':
-          'The speaker is speaking PUNJABI. Fix Whisper speech-to-text errors into clean, natural Punjabi in the same script used by the draft without translating.',
+          'The speaker is speaking INDIAN PUNJABI (Gurmukhi script). Fix Whisper speech-to-text errors into clean, authentic Indian GURMUKHI Punjabi script (ਪੰਜਾਬੀ، e.g., ਤੁਸੀਂ, ਅਸੀਂ, ਮੈਨੂੰ, ਤੈਨੂੰ, ਸਾਡਾ, ਤੁਹਾਡਾ, ਕਿਵੇਂ, ਕਿੱਥੇ, ਵੇਖੋ, ਦੱਸੋ, ਚੰਗਾ, ਵਧੀਆ, ਗੱਲ) — NEVER output Urdu/Shahmukhi script and do NOT translate.',
       'bn':
           'The speaker is speaking BENGALI (বাংলা). Fix Whisper speech-to-text errors into clean, natural Bengali script (বাংলা) without translating.',
       'mr':
@@ -4175,13 +4190,15 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       'প': 'p', 'ফ': 'ph', 'ব': 'b', 'ভ': 'bh', 'ম': 'm',
       'য': 'j', 'র': 'r', 'ল': 'l', 'শ': 'sh', 'ষ': 'sh', 'স': 's', 'হ': 'h',
       'ড়': 'r', 'ঢ়': 'rh', 'য়': 'y', 'ৎ': 't',
-      // Gurmukhi (Punjabi) consonants
-      'ਕ': 'k', 'ਖ': 'kh', 'ਗ': 'g', 'ਘ': 'gh', 'ਙ': 'ng',
-      'ਚ': 'ch', 'ਛ': 'chh', 'ਜ': 'j', 'ਝ': 'jh', 'ਞ': 'n',
+      // Gurmukhi (Punjabi) consonants (including Pair-Bindi nukta forms)
+      'ਕ': 'k', 'ਖ': 'kh', 'ਖ਼': 'kh', 'ਗ': 'g', 'ਗ਼': 'gh', 'ਘ': 'gh', 'ਙ': 'ng',
+      'ਚ': 'ch', 'ਛ': 'chh', 'ਜ': 'j', 'ਜ਼': 'z', 'ਝ': 'jh', 'ਞ': 'n',
       'ਟ': 't', 'ਠ': 'th', 'ਡ': 'd', 'ਢ': 'dh', 'ਣ': 'n',
       'ਤ': 't', 'ਥ': 'th', 'ਦ': 'd', 'ਧ': 'dh', 'ਨ': 'n',
-      'ਪ': 'p', 'ਫ': 'ph', 'ਬ': 'b', 'ਭ': 'bh', 'ਮ': 'm',
-      'ਯ': 'y', 'ਰ': 'r', 'ਲ': 'l', 'ਵ': 'v', 'ਸ਼': 'sh', 'ਸ': 's', 'ਹ': 'h', 'ੜ': 'r',
+      'ਪ': 'p', 'ਫ': 'ph', 'ਫ਼': 'f', 'ਬ': 'b', 'ਭ': 'bh', 'ਮ': 'm',
+      'ਯ': 'y', 'ਰ': 'r', 'ਲ': 'l', 'ਲ਼': 'l', 'ਵ': 'v', 'ਸ਼': 'sh', 'ਸ': 's', 'ਹ': 'h', 'ੜ': 'r',
+      // Gurmukhi standalone vowel carriers (Ura / Aira / Iri)
+      'ੳ': 'u', 'ੲ': 'i',
       // Gujarati consonants
       'ક': 'k', 'ખ': 'kh', 'ગ': 'g', 'ઘ': 'gh', 'ઙ': 'ng',
       'ચ': 'ch', 'છ': 'chh', 'જ': 'j', 'ઝ': 'jh', 'ઞ': 'n',
@@ -4236,23 +4253,54 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       'ா', 'ி', 'ீ', 'ு', 'ூ', 'ெ', 'ே', 'ை', 'ொ', 'ோ', 'ௌ',
     };
 
+    const nuktas = {'़', '়', '਼', '઼'};
     final chars = input.runes.map((r) => String.fromCharCode(r)).toList();
     final sb = StringBuffer();
+    bool doubleNextCons = false;
+
     for (int i = 0; i < chars.length; i++) {
       final ch = chars[i];
-      if (halants.contains(ch) || ch == '़' || ch == '়' || ch == '਼' || ch == '઼') {
+      if (halants.contains(ch) || nuktas.contains(ch)) {
         continue;
       }
-      if (devCons.containsKey(ch)) {
-        sb.write(devCons[ch]);
+      // Gurmukhi Addak (ੱ) doubles the immediately following consonant (e.g. ਅੱਜ -> ajj, ਗੱਲ -> gall)
+      if (ch == 'ੱ') {
+        doubleNextCons = true;
+        continue;
+      }
+
+      // Match 2-codepoint nukta consonant clusters first (e.g. ਸ਼, ਜ਼, ਫ਼, क़, ज़, ड़, ড়)
+      String key = ch;
+      int step = 0;
+      if (i + 1 < chars.length && nuktas.contains(chars[i + 1])) {
+        final pair = ch + chars[i + 1];
+        if (devCons.containsKey(pair)) {
+          key = pair;
+          step = 1;
+        }
+      }
+
+      if (devCons.containsKey(key)) {
+        final rom = devCons[key]!;
+        if (doubleNextCons && rom.isNotEmpty) {
+          sb.write(rom[0]);
+          doubleNextCons = false;
+        }
+        sb.write(rom);
+        i += step;
         final next = (i + 1 < chars.length) ? chars[i + 1] : '';
-        final isWordEnd = next.isEmpty || next == ' ' || next == '\n' || RegExp(r'[.,!?;:]').hasMatch(next);
+        final isWordEnd = next.isEmpty ||
+            next == ' ' ||
+            next == '\n' ||
+            RegExp(r'[.,!?;:]').hasMatch(next);
         if (!halants.contains(next) && !matras.contains(next) && !isWordEnd) {
           sb.write('a');
         }
       } else if (vowels.containsKey(ch)) {
+        doubleNextCons = false;
         sb.write(vowels[ch]);
       } else {
+        doubleNextCons = false;
         sb.write(ch);
       }
     }
@@ -4306,86 +4354,151 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       'ویڈیو': 'video', 'چینل': 'channel', 'سبسکرائب': 'subscribe',
     },
     'pa-roman': {
-      // Shahmukhi Punjabi
+      // Shahmukhi Punjabi (Pakistani everyday spoken & YouTube style)
       'تسی': 'tussi', 'تسیں': 'tussi', 'اسی': 'assi', 'اسیں': 'assi',
+      'میں': 'main', 'توں': 'tu', 'اوہ': 'oh', 'ایہہ': 'eh', 'ایہ': 'eh',
       'مینوں': 'mainu', 'تینوں': 'tenu', 'سانوں': 'saanu', 'تہانوں': 'tuhanu',
-      'اوہنوں': 'ohnu', 'تہاڈا': 'tuhada', 'تہاڈی': 'tuhadi', 'تہاڈے': 'tuhade',
-      'ساڈا': 'saada', 'ساڈی': 'saadi', 'ساڈے': 'saade', 'میرا': 'mera',
-      'کی': 'ki', 'کیویں': 'kivein', 'کتھے': 'kithe', 'کدوں': 'kadon',
-      'کیوں': 'kyun', 'کون': 'kaun', 'ہوندا': 'honda', 'ہوندی': 'hondi',
-      'ہوندے': 'honde', 'سی': 'si', 'سن': 'san', 'اے': 'ae', 'نے': 'ne',
-      'نہیں': 'nahi', 'نئی': 'nai', 'چنگا': 'changa', 'چنگی': 'changi',
-      'ودھیا': 'wadiya', 'بہت': 'bohot', 'بوہت': 'bohot', 'گل': 'gal',
-      'گلاں': 'gallan', 'ویر': 'veer', 'ویرا': 'veera', 'پاجی': 'paaji',
-      'پرا': 'phra', 'بھرا': 'bhra', 'یار': 'yaar', 'دوستو': 'dosto',
-      'ویکھ': 'wekh', 'ویکھو': 'wekho', 'دسو': 'dasso', 'دسیا': 'dassya',
-      'آکھیا': 'aakhya', 'کیتا': 'keeta', 'کیتی': 'keeti', 'کیتے': 'keete',
-      'کردے': 'karde', 'کردا': 'karda', 'کردی': 'kardi', 'پئے': 'paye',
-      'پیا': 'piya', 'پئی': 'payi', 'ہن': 'hun', 'اج': 'ajj', 'کل': 'kal',
-      'ایتھے': 'ethe', 'اوتھے': 'othe', 'کجھ': 'kujh', 'سارے': 'saare',
-      'اک': 'ikk', 'دو': 'do', 'تن': 'tinn', 'چار': 'chaar', 'پنج': 'panj',
-      'رب': 'Rabb', 'راکھا': 'rakha', 'شکریہ': 'shukriya', 'مبارک': 'mubarak',
+      'اوہنوں': 'ohnu', 'ایہنوں': 'ehnu', 'اوہناں': 'ohna', 'ایہناں': 'ehna',
+      'تہاڈا': 'tuhada', 'تہاڈی': 'tuhadi', 'تہاڈے': 'tuhade',
+      'ساڈا': 'saada', 'ساڈی': 'saadi', 'ساڈے': 'saade',
+      'میرا': 'mera', 'میری': 'meri', 'میرے': 'mere',
+      'تیرا': 'tera', 'تیری': 'teri', 'تیرے': 'tere',
+      'اوہدا': 'ohda', 'اوہدی': 'ohdi', 'اوہدے': 'ohde',
+      'ایہدا': 'ehda', 'ایہدی': 'ehdi', 'ایہدے': 'ehde',
+      'کی': 'ki', 'کیہ': 'ki', 'کیویں': 'kivein', 'کتھے': 'kithe', 'کدوں': 'kadon',
+      'کیوں': 'kyun', 'کون': 'kaun', 'کداں': 'kiddan', 'کدے': 'kade', 'کدی': 'kadi',
+      'ہوندا': 'honda', 'ہوندی': 'hondi', 'ہوندے': 'honde', 'ہویا': 'hoya', 'ہوئی': 'hoyi', 'ہوئے': 'hoye',
+      'سی': 'si', 'سن': 'san', 'اے': 'ae', 'نے': 'ne', 'وے': 've', 'نی': 'ni',
+      'نال': 'naal', 'وچ': 'vich', 'اتّے': 'utte', 'اتے': 'utte', 'تھلے': 'thalle',
+      'کول': 'kol', 'کولوں': 'kolon', 'لئی': 'layi', 'واسطے': 'waste', 'وی': 'vi', 'تے': 'te', 'جے': 'je',
+      'فیر': 'fer', 'بھاویں': 'bhawein', 'سگوں': 'sagon', 'انج': 'inj', 'اونج': 'unj',
+      'نہیں': 'nahi', 'نئی': 'nai', 'نا': 'na', 'ہاں': 'haan', 'جی': 'ji',
+      'چنگا': 'changa', 'چنگی': 'changi', 'چنگے': 'change', 'ودھیا': 'wadiya',
+      'سوہنا': 'sohna', 'سوہنی': 'sohni', 'سوہنے': 'sohne', 'ماڑا': 'maara', 'ماڑی': 'maari',
+      'وڈا': 'wadda', 'وڈی': 'waddi', 'وڈے': 'wadde', 'نکا': 'nikka', 'نکی': 'nikki', 'نکے': 'nikke',
+      'بہت': 'bohot', 'بوہت': 'bohot', 'بوہتا': 'bohta', 'تھوڑا': 'thora', 'ہور': 'hor',
+      'گل': 'gal', 'گلاں': 'gallan', 'ویر': 'veer', 'ویرا': 'veera', 'پاجی': 'paaji',
+      'پرا': 'phra', 'بھرا': 'bhra', 'بھراوا': 'bhrawa', 'یار': 'yaar', 'دوستو': 'dosto',
+      'سجن': 'sajjan', 'سجݨ': 'sajjan', 'متر': 'mittar', 'مترو': 'mitro',
+      'بےبے': 'bebe', 'پیو': 'peo', 'پتر': 'puttar', 'دھی': 'dhee', 'ویاہ': 'vyah',
+      'ویکھ': 'wekh', 'ویکھو': 'wekho', 'ویکھیا': 'wekhya', 'ویکھنا': 'wekhna',
+      'دس': 'das', 'دسو': 'dasso', 'دسیا': 'dassya', 'دسنا': 'dasna', 'دسدے': 'dasde',
+      'آکھ': 'aakh', 'آکھیا': 'aakhya', 'آکھنا': 'aakhna', 'آکھدے': 'aakhde',
+      'کیتا': 'keeta', 'کیتی': 'keeti', 'کیتے': 'keete', 'کرنا': 'karna', 'کرو': 'karo',
+      'کردے': 'karde', 'کردا': 'karda', 'کردی': 'kardi', 'پئے': 'paye', 'پیا': 'piya', 'پئی': 'payi',
+      'لگدا': 'lagda', 'لگدی': 'lagdi', 'لگدے': 'lagde', 'رہندا': 'rehnda', 'رہندی': 'rehndi', 'رہندے': 'rehnde',
+      'جاندا': 'jaanda', 'جاندی': 'jaandi', 'جاندے': 'jaande', 'آوندا': 'aunda', 'آندی': 'aundi', 'آندے': 'aunde',
+      'لیندا': 'lainda', 'دیندا': 'denda', 'سکدا': 'sakda', 'سکدی': 'sakdi', 'سکدے': 'sakde',
+      'چاہیدا': 'chahida', 'چاہیدی': 'chahidi', 'چاہیدے': 'chahide', 'بھل': 'bhul', 'بھلیا': 'bhulya',
+      'ہن': 'hun', 'ہݨ': 'hun', 'ہالے': 'haale', 'اج': 'ajj', 'کل': 'kal', 'پہلاں': 'pehlaan', 'مگروں': 'magron',
+      'ایتھے': 'ethe', 'اوتھے': 'othe', 'تھاں': 'thaan', 'پنڈ': 'pind', 'کم': 'kam',
+      'کجھ': 'kujh', 'سارے': 'saare', 'سارا': 'saara', 'ساری': 'saari', 'سب': 'sab', 'بس': 'bas',
+      'اک': 'ikk', 'دو': 'do', 'تن': 'tinn', 'چار': 'chaar', 'پنج': 'panj', 'چھ': 'chhe', 'ست': 'satt', 'اٹھ': 'atth',
+      'رب': 'Rabb', 'راکھا': 'rakha', 'شکریہ': 'shukriya', 'مبارک': 'mubarak', 'سلام': 'salam',
+      'پنجابی': 'Punjabi', 'پنجاب': 'Punjab', 'لاہور': 'Lahore', 'پاکستان': 'Pakistan',
+      'ویڈیو': 'video', 'چینل': 'channel', 'سبسکرائب': 'subscribe', 'لائک': 'like', 'شیئر': 'share', 'کمنٹ': 'comment',
       // Gurmukhi Punjabi
-      'ਤੁਸੀਂ': 'tussi', 'ਅਸੀਂ': 'assi', 'ਮੈਨੂੰ': 'mainu', 'ਤੈਨੂੰ': 'tenu',
-      'ਸਾਨੂੰ': 'saanu', 'ਤੁਹਾਨੂੰ': 'tuhanu', 'ਸਾਡਾ': 'saada', 'ਤੁਹਾਡਾ': 'tuhada',
-      'ਮੇਰਾ': 'mera', 'ਮੇਰੀ': 'meri', 'ਕੀ': 'ki', 'ਕਿਵੇਂ': 'kivein',
-      'ਕਿੱਥੇ': 'kithe', 'ਕਦੋਂ': 'kadon', 'ਕਿਉਂ': 'kyun', 'ਕੌਣ': 'kaun',
-      'ਹੈ': 'hai', 'ਹਨ': 'han', 'ਸੀ': 'si', 'ਨਹੀਂ': 'nahi', 'ਹਾਂ': 'haan',
-      'ਚੰਗਾ': 'changa', 'ਵਧੀਆ': 'wadiya', 'ਬਹੁਤ': 'bohot', 'ਗੱਲ': 'gal',
-      'ਵੀਰ': 'veer', 'ਭਾਜੀ': 'paaji', 'ਦੋਸਤੋ': 'dosto', 'ਵੇਖੋ': 'wekho',
-      'ਦੱਸੋ': 'dasso', 'ਹੁਣ': 'hun', 'ਅੱਜ': 'ajj', 'ਕੱਲ੍ਹ': 'kal',
-      'ਕੁਝ': 'kujh', 'ਸਾਰੇ': 'saare', 'ਇੱਕ': 'ikk', 'ਧੰਨਵਾદ': 'dhanwad',
-      'ਸਤ': 'sat', 'ਸ੍ਰੀ': 'sri', 'ਅਕਾਲ': 'akaal', 'ਵੀਡੀਓ': 'video',
+      'ਤੁਸੀਂ': 'tussi', 'ਅਸੀਂ': 'assi', 'ਮੈਂ': 'main', 'ਤੂੰ': 'tu', 'ਉਹ': 'oh', 'ਇਹ': 'eh',
+      'ਮੈਨੂੰ': 'mainu', 'ਤੈਨੂੰ': 'tenu', 'ਸਾਨੂੰ': 'saanu', 'ਤੁਹਾਨੂੰ': 'tuhanu', 'ਉਹਨੂੰ': 'ohnu',
+      'ਸਾਡਾ': 'saada', 'ਸਾਡੀ': 'saadi', 'ਸਾਡੇ': 'saade', 'ਤੁਹਾਡਾ': 'tuhada', 'ਤੁਹਾਡੀ': 'tuhadi', 'ਤੁਹਾਡੇ': 'tuhade',
+      'ਮੇਰਾ': 'mera', 'ਮੇਰੀ': 'meri', 'ਮੇਰੇ': 'mere', 'ਤੇਰਾ': 'tera', 'ਤੇਰੀ': 'teri', 'ਤੇਰੇ': 'tere',
+      'ਕੀ': 'ki', 'ਕਿਵੇਂ': 'kivein', 'ਕਿੱਥੇ': 'kithe', 'ਕਦੋਂ': 'kadon', 'ਕਿਉਂ': 'kyun', 'ਕੌਣ': 'kaun', 'ਕਿੱਦਾਂ': 'kiddan',
+      'ਹੈ': 'hai', 'ਹਨ': 'han', 'ਸੀ': 'si', 'ਸਨ': 'san', 'ਨਹੀਂ': 'nahi', 'ਹਾਂ': 'haan', 'ਜੀ': 'ji',
+      'ਨਾਲ': 'naal', 'ਵਿੱਚ': 'vich', 'ਤੋਂ': 'ton', 'ਉੱਤੇ': 'utte', 'ਥੱਲੇ': 'thalle', 'ਕੋਲ': 'kol', 'ਲਈ': 'layi', 'ਵੀ': 'vi', 'ਤੇ': 'te',
+      'ਚੰਗਾ': 'changa', 'ਚੰਗੀ': 'changi', 'ਵਧੀਆ': 'wadiya', 'ਸੋਹਣਾ': 'sohna', 'ਵੱਡਾ': 'wadda', 'ਨਿੱਕਾ': 'nikka',
+      'ਬਹੁਤ': 'bohot', 'ਥੋੜ੍ਹਾ': 'thora', 'ਹੋਰ': 'hor', 'ਗੱਲ': 'gal', 'ਗੱਲਾਂ': 'gallan',
+      'ਵੀਰ': 'veer', 'ਭਾਜੀ': 'paaji', 'ਭਰਾ': 'bhra', 'ਯਾਰ': 'yaar', 'ਦੋਸਤੋ': 'dosto', 'ਮਿੱਤਰੋ': 'mitro',
+      'ਵੇਖ': 'wekh', 'ਵੇਖੋ': 'wekho', 'ਵੇਖਿਆ': 'wekhya', 'ਦੱਸ': 'das', 'ਦੱਸੋ': 'dasso', 'ਦੱਸਿਆ': 'dassya',
+      'ਕੀਤਾ': 'keeta', 'ਕੀਤੀ': 'keeti', 'ਕੀਤੇ': 'keete', 'ਕਰਦੇ': 'karde', 'ਕਰਦਾ': 'karda', 'ਕਰਦੀ': 'kardi',
+      'ਹੁੰਦਾ': 'honda', 'ਹੁੰਦੀ': 'hondi', 'ਹੁੰਦੇ': 'honde', 'ਲੱਗਦਾ': 'lagda', 'ਚਾਹੀਦਾ': 'chahida',
+      'ਹੁਣ': 'hun', 'ਅੱਜ': 'ajj', 'ਕੱਲ੍ਹ': 'kal', 'ਇੱਥੇ': 'ethe', 'ਉੱਥੇ': 'othe', 'ਪਿੰਡ': 'pind', 'ਕੰਮ': 'kam',
+      'ਕੁਝ': 'kujh', 'ਸਾਰੇ': 'saare', 'ਸਭ': 'sabh', 'ਇੱਕ': 'ikk', 'ਦੋ': 'do', 'ਤਿੰਨ': 'tinn', 'ਚਾਰ': 'chaar', 'ਪੰਜ': 'panj',
+      'ਧੰਨਵਾਦ': 'dhanwad', 'ਸ਼ੁਕਰੀਆ': 'shukriya', 'ਰੱਬ': 'Rabb', 'ਰਾਖਾ': 'rakha',
+      'ਸਤ': 'sat', 'ਸ੍ਰੀ': 'sri', 'ਅਕਾਲ': 'akaal', 'ਪੰਜਾਬੀ': 'Punjabi', 'ਪੰਜਾਬ': 'Punjab',
+      'ਵੀਡੀਓ': 'video', 'ਚੈਨਲ': 'channel', 'ਸਬਸਕ੍ਰਾਈਬ': 'subscribe', 'ਲਾਈਕ': 'like', 'ਸ਼ੇਅਰ': 'share',
     },
     'ps-roman': {
-      'زه': 'za', 'ته': 'ta', 'هغه': 'hagha', 'موږ': 'mung', 'مونږ': 'mung',
+      'زه': 'za', 'ته': 'ta', 'هغه': 'hagha', 'هغوی': 'haghuy', 'موږ': 'mung', 'مونږ': 'mung',
       'تاسو': 'taso', 'تاسې': 'tase', 'زما': 'zama', 'ستا': 'sta',
-      'زموږ': 'zamung', 'ستاسو': 'staso', 'د': 'da', 'په': 'pa',
-      'کې': 'ke', 'له': 'la', 'سره': 'sara', 'لپاره': 'lapara',
-      'څه': 'tsa', 'څنګه': 'tsanga', 'چرته': 'charta', 'چیرته': 'cherta',
-      'ولې': 'wale', 'کله': 'kala', 'څوک': 'tsok', 'څومره': 'tsomra',
-      'ښه': 'kha', 'ډیر': 'deer', 'ډېر': 'deer', 'لږ': 'lag',
-      'نه': 'na', 'هو': 'ho', 'او': 'aw', 'خو': 'kho', 'که': 'ka',
-      'ځکه': 'zaka', 'چې': 'che', 'دا': 'da', 'دغه': 'dagha',
-      'دلته': 'dalta', 'هلته': 'halta', 'اوس': 'os', 'نن': 'nan',
-      'سبا': 'saba', 'پرون': 'paroon', 'هر': 'har', 'ټول': 'tol',
-      'یو': 'yaw', 'دوه': 'dwa', 'درې': 'dre', 'څلور': 'tsalor', 'پنځه': 'pinza',
-      'وروره': 'warora', 'ورور': 'waror', 'یاره': 'yara', 'ملګرو': 'malgaro',
+      'زموږ': 'zamung', 'زمونږ': 'zamung', 'ستاسو': 'staso', 'ستاسې': 'stase',
+      'د': 'da', 'په': 'pa', 'کې': 'ke', 'له': 'la', 'سره': 'sara', 'لپاره': 'lapara',
+      'تر': 'tar', 'باندې': 'bande', 'لاندې': 'lande', 'مخکې': 'makhke', 'وروسته': 'wrosta',
+      'دننه': 'danana', 'بهر': 'bahar', 'نږدې': 'nizde', 'لرې': 'lare', 'خوا': 'khwa',
+      'څه': 'tsa', 'څنګه': 'tsanga', 'چرته': 'charta', 'چیرته': 'cherta', 'چېرته': 'cherta',
+      'ولې': 'wale', 'کله': 'kala', 'څوک': 'tsok', 'څومره': 'tsomra', 'کوم': 'kom',
+      'ښه': 'kha', 'خوښ': 'khwakh', 'ډیر': 'deer', 'ډېر': 'deer', 'لږ': 'lag', 'زیات': 'zyat',
+      'نه': 'na', 'هو': 'ho', 'او': 'aw', 'خو': 'kho', 'که': 'ka', 'هم': 'ham', 'بیا': 'bya',
+      'ځکه': 'zaka', 'چې': 'che', 'دا': 'da', 'دغه': 'dagha', 'داسې': 'dase', 'هسې': 'hase',
+      'مګر': 'magar', 'لکه': 'laka', 'نو': 'no', 'بس': 'bas', 'فقط': 'faqat',
+      'دلته': 'dalta', 'هلته': 'halta', 'اوس': 'os', 'نن': 'nan', 'شپه': 'shpa', 'ورځ': 'wraz',
+      'سبا': 'saba', 'پرون': 'paroon', 'میاشت': 'myasht', 'کال': 'kaal', 'هر': 'har', 'ټول': 'tol',
+      'یو': 'yaw', 'یوه': 'yawa', 'دوه': 'dwa', 'درې': 'dre', 'څلور': 'tsalor', 'پنځه': 'pinza',
+      'شپږ': 'shpag', 'اووه': 'owa', 'اته': 'ata', 'نهه': 'naha', 'لس': 'las', 'سل': 'sal', 'زر': 'zar',
+      'وروره': 'warora', 'ورور': 'waror', 'خور': 'khor', 'مور': 'mor', 'پلار': 'plaar',
+      'زوی': 'zoy', 'لور': 'lur', 'مشر': 'mashar', 'کشر': 'kashar', 'سړی': 'saray', 'ښځه': 'khaza',
+      'ماشوم': 'mashoom', 'خلک': 'khalak', 'یاره': 'yara', 'ملګرو': 'malgaro',
       'ملګری': 'malgaray', 'دوستانو': 'dostano', 'مننه': 'manana',
       'شکریه': 'shukriya', 'مهرباني': 'meherbani', 'سلام': 'salam',
-      'ستړي': 'stari', 'مه': 'ma', 'شئ': 'she', 'پخیر': 'pakhair',
-      'راغلئ': 'raghlay', 'راشه': 'rasha', 'لاړ': 'lar', 'شه': 'sha',
-      'وګورئ': 'ogoray', 'وګوره': 'ogora', 'واورئ': 'wawray', 'ووایه': 'owaya',
-      'خبره': 'khabara', 'خبرې': 'khabare', 'کار': 'kaar', 'وخت': 'wakht',
-      'ژوند': 'zhwand', 'زړه': 'zra', 'کور': 'kor', 'پښتو': 'Pashto',
-      'پاکستان': 'Pakistan', 'ویډیو': 'video', 'چینل': 'channel',
-      'دی': 'day', 'ده': 'da', 'دي': 'di', 'یم': 'yam',
-      'وم': 'wam', 'وو': 'wo', 'وه': 'wa', 'کوي': 'kawi', 'کوم': 'kawam',
-      'کړه': 'kra', 'کړئ': 'kray', 'شی': 'shi', 'شوي': 'shawi',
+      'ستړي': 'stari', 'مه': 'ma', 'شئ': 'shay', 'پخیر': 'pakhair', 'پامان': 'paman', 'خدای': 'Khudai',
+      'راغلئ': 'raghlay', 'راغلم': 'raghlam', 'راغی': 'raghay', 'راشه': 'rasha',
+      'لاړ': 'lar', 'لاړم': 'laram', 'لاړو': 'laro', 'ځم': 'zam', 'ځي': 'zi', 'ځو': 'zu', 'ځان': 'zaan',
+      'شه': 'sha', 'شی': 'shi', 'شوی': 'shaway', 'شوي': 'shawi', 'شته': 'shta', 'نشته': 'nishta',
+      'وګورئ': 'ogoray', 'وګوره': 'ogora', 'ګورم': 'goram', 'ګوري': 'gori',
+      'واورئ': 'wawray', 'واوره': 'wawra', 'ووایه': 'owaya', 'وایي': 'wayi', 'وایم': 'wayam',
+      'غواړم': 'ghwaram', 'غواړي': 'ghwari', 'پوهیږم': 'pohegam', 'پوهیږې': 'pohege', 'پوهیږي': 'pohegi',
+      'خبره': 'khabara', 'خبرې': 'khabare', 'کار': 'kaar', 'وخت': 'wakht', 'نوم': 'noom', 'ژبه': 'zhaba',
+      'ژوند': 'zhwand', 'زړه': 'zra', 'مینه': 'meena', 'کور': 'kor', 'کلی': 'kalay', 'ښار': 'khaar',
+      'ستونزه': 'stoonza', 'مسئله': 'masla', 'حل': 'hal', 'طریقه': 'tareeqa', 'سمه': 'sama', 'غلط': 'ghalat',
+      'خوشحاله': 'khushhala', 'خفه': 'khafa', 'ګران': 'graan', 'اسانه': 'asana', 'مشکل': 'mushkil',
+      'لوی': 'loy', 'وړوکی': 'warokay', 'نوی': 'naway', 'زوړ': 'zor', 'پیسې': 'paise',
+      'اوبه': 'oba', 'ډوډۍ': 'dodai', 'چای': 'chai', 'کتاب': 'kitab', 'کیسه': 'kisa', 'دعا': 'dua',
+      'پښتو': 'Pashto', 'پښتون': 'Pashtun', 'پښتانه': 'Pashtana', 'پاکستان': 'Pakistan',
+      'پېښور': 'Peshawar', 'کابل': 'Kabul', 'کوټه': 'Quetta',
+      'ویډیو': 'video', 'چینل': 'channel', 'سبسکرائب': 'subscribe', 'لائیک': 'like', 'شئیر': 'share', 'کمنټ': 'comment',
+      'دی': 'day', 'ده': 'da', 'دي': 'di', 'یم': 'yam', 'یاست': 'yast',
+      'وم': 'wam', 'وو': 'wo', 'وه': 'wa', 'کول': 'kawal', 'کوي': 'kawi', 'کوو': 'kawo',
+      'کړه': 'kra', 'کړئ': 'kray', 'کړم': 'kram', 'کړی': 'karay', 'کړي': 'kari',
     },
     'sd-roman': {
-      'مان': 'maan', 'آئون': 'aaun', 'تون': 'toon', 'توهان': 'tawhan',
-      'اسان': 'asan', 'هو': 'hoo', 'هي': 'hee', 'اهي': 'uhe',
-      'منهنجو': 'muhinjo', 'منهنجي': 'muhinji', 'تنهنجو': 'tuhinjo',
-      'توهانجو': 'tawhanjo', 'اسانجو': 'asanjo', 'سندن': 'sandan',
-      'ڇا': 'cha', 'ڪيئن': 'kiyan', 'ڪٿي': 'kithe', 'ڪڏهن': 'kadhan',
-      'ڇو': 'cho', 'ڪير': 'ker', 'ڪيترو': 'ketro', 'آهي': 'aahe',
-      'آهن': 'aahin', 'آهيان': 'aahiyan', 'آهيو': 'aahiyo',
-      'هئي': 'huyi', 'هئا': 'huya', 'ناهي': 'naahe', 'نه': 'na',
-      'ها': 'haan', '۽': 'ain', 'ته': 'ta', 'جو': 'jo', 'جي': 'ji',
-      'جا': 'ja', 'کي': 'khe', '۾': 'mein', 'تي': 'te', 'کان': 'khan',
-      'سان': 'saan', 'لاءِ': 'laai', 'پر': 'par', 'جيڪڏهن': 'jekadhan',
-      'ٿيندو': 'theendo', 'ٿي': 'thee', 'ٿيو': 'thiyo', 'ڪيو': 'kayo',
-      'ڪريو': 'kariyo', 'ڪرڻ': 'karan', 'ڏسو': 'diso', 'ٻڌو': 'budho',
-      'ٻڌايو': 'budhayo', 'اچو': 'acho', 'وڃو': 'wanjo', 'هلو': 'halo',
-      'سائين': 'sain', 'ڀاءُ': 'bhaau', 'دوستو': 'dosto', 'يار': 'yaar',
-      'ڏاڍو': 'dadho', 'تمام': 'tamam', 'سٺو': 'sutho', 'سٺي': 'suthi',
-      'مٺو': 'mitho', 'ڀلي': 'bhali', 'ڪري': 'kare', 'آيا': 'aaya',
-      'مهرباني': 'mehrbani', 'شڪريا': 'shukriya', 'سلام': 'salam',
-      'ڳالهه': 'gaalh', 'ڪم': 'kam', 'وقت': 'waqt', 'اڄ': 'ajj',
-      'سڀاڻي': 'subhane', 'ڪالهه': 'kaalh', 'هتي': 'hite', 'اتي': 'ute',
-      'سڀ': 'sabh', 'ڪجهه': 'kujh', 'هڪ': 'hik', 'ٻه': 'ba', 'ٽي': 'te',
-      'سنڌي': 'Sindhi', 'سنڌ': 'Sindh', 'ويڊيو': 'video', 'چينل': 'channel',
+      'مان': 'maan', 'آئون': 'aaun', 'آءٌ': 'aaun', 'تون': 'toon', 'توهان': 'tawhan', 'اوهان': 'awhan',
+      'اسان': 'asan', 'هو': 'hoo', 'هوءَ': 'hua', 'هي': 'hee', 'اهي': 'uhe', 'اهو': 'uho', 'اها': 'uha',
+      'هن': 'hin', 'هنن': 'hinan', 'ان': 'un', 'انهن': 'unhan', 'تنهن': 'tinhin',
+      'منهنجو': 'muhinjo', 'منهنجي': 'muhinji', 'منهنجا': 'muhinja',
+      'تنهنجو': 'tuhinjo', 'تنهنجي': 'tuhinji', 'تنهنجا': 'tuhinja',
+      'توهانجو': 'tawhanjo', 'توهانجي': 'tawhanji', 'اسانجو': 'asanjo', 'اسانجي': 'asanji',
+      'سندس': 'sandas', 'سندن': 'sandan', 'پنهنجو': 'panhinjo', 'پنهنجي': 'panhinji', 'پنهنجا': 'panhinja',
+      'ڇا': 'cha', 'ڪيئن': 'kiyan', 'ڪٿي': 'kithe', 'ڪڏهن': 'kadhan', 'ڪهڙو': 'kehro', 'ڪهڙي': 'kehri',
+      'ڇو': 'cho', 'ڪير': 'ker', 'ڪيترو': 'ketro', 'ڪيترا': 'ketra', 'آهي': 'aahe',
+      'آهن': 'aahin', 'آهيان': 'aahiyan', 'آهيو': 'aahiyo', 'آهين': 'aaheen',
+      'هئي': 'huyi', 'هئا': 'huya', 'هوس': 'hus', 'ناهي': 'naahe', 'ناهين': 'naaheen', 'نه': 'na',
+      'ها': 'haan', 'هائو': 'haao', '۽': 'ain', 'ته': 'ta', 'جو': 'jo', 'جي': 'ji', 'جا': 'ja', 'جون': 'joon',
+      'کي': 'khe', '۾': 'mein', 'تي': 'te', 'کان': 'khan', 'وٽ': 'wat', 'سان': 'saan', 'لاءِ': 'laai', 'لاء': 'laai',
+      'پر': 'par', 'جيڪڏهن': 'jekadhan', 'ڇوڪر': 'chhokar', 'ڇوڪرو': 'chhokro', 'ڇوڪري': 'chhokri',
+      'تڏهن': 'tadhan', 'جڏهن': 'jadhan', 'به': 'ba', 'ئي': 'ee', 'صرف': 'sirf', 'بس': 'bas', 'وري': 'wari',
+      'ٿيندو': 'theendo', 'ٿيندي': 'theendi', 'ٿيندا': 'theenda', 'ٿي': 'thee', 'ٿيو': 'thiyo', 'ٿيا': 'thiya', 'ٿيڻ': 'theen',
+      'ڪيو': 'kayo', 'ڪئي': 'kayi', 'ڪيا': 'kaya', 'ڪريو': 'kariyo', 'ڪري': 'kare', 'ڪرڻ': 'karan', 'ڪندس': 'kandas',
+      'ڏس': 'dis', 'ڏسو': 'diso', 'ڏٺو': 'ditho', 'ڏسڻ': 'disan', 'ڏنو': 'dino', 'ڏيڻ': 'diyan',
+      'ٻڌ': 'budh', 'ٻڌو': 'budho', 'ٻڌايو': 'budhayo', 'ٻڌائڻ': 'budhayan',
+      'اچ': 'ach', 'اچو': 'acho', 'آيو': 'aayo', 'آئي': 'aayi', 'آيا': 'aaya', 'اچڻ': 'achan',
+      'وڃ': 'wanj', 'وڃو': 'wanjo', 'ويو': 'wayo', 'وئي': 'wayi', 'ويا': 'waya', 'وڃڻ': 'wanjan',
+      'هل': 'hal', 'هلو': 'halo', 'هليو': 'haliyo', 'سمجهه': 'samajh', 'سمجهو': 'samjho', 'سمجهڻ': 'samjhan',
+      'کائڻ': 'khain', 'پيئڻ': 'piyan', 'لکڻ': 'likhan', 'پڙهڻ': 'parhan', 'سکڻ': 'sikhan', 'کڻڻ': 'khanan',
+      'سگهجي': 'saghje', 'سگهو': 'sagho', 'گهرجي': 'ghurje', 'چيو': 'chayo', 'چون': 'chawan', 'چوندو': 'chawando',
+      'سائين': 'sain', 'ڀاءُ': 'bhaau', 'ڀاء': 'bhaau', 'ڀين': 'bhen', 'امڙ': 'amar', 'ابو': 'abu',
+      'دوستو': 'dosto', 'دوست': 'dost', 'يار': 'yaar', 'ماڻهو': 'maanhoo', 'ٻار': 'baar',
+      'ڏاڍو': 'dadho', 'ڏاڍي': 'dadhi', 'تمام': 'tamam', 'گهڻو': 'ghano', 'گهڻي': 'ghani', 'گهڻا': 'ghana',
+      'ٿورو': 'thoro', 'ٿوري': 'thori', 'سٺو': 'sutho', 'سٺي': 'suthi', 'سٺا': 'sutha', 'خراب': 'kharab',
+      'وڏو': 'wado', 'وڏي': 'wadi', 'ننڍو': 'nandho', 'ننڍي': 'nandhi', 'نئون': 'naon', 'پراڻو': 'purano',
+      'مٺو': 'mitho', 'مٺي': 'mithi', 'ڀلي': 'bhali', 'ڀليڪار': 'bhalikaar', 'خوش': 'khush',
+      'مهرباني': 'mehrbani', 'شڪريا': 'shukriya', 'شڪريو': 'shukriyo', 'سلام': 'salam',
+      'ڳالهه': 'gaalh', 'ڳالهيون': 'gaalhiyun', 'ڪم': 'kam', 'گهر': 'ghar', 'شهر': 'shehar', 'ڳوٺ': 'goth',
+      'وقت': 'waqt', 'ڏينهن': 'deenh', 'رات': 'raat', 'اڄ': 'ajj', 'سڀاڻي': 'subhane', 'ڪالهه': 'kaalh',
+      'هاڻي': 'haane', 'پهرين': 'pehrin', 'پوءِ': 'poe', 'پوء': 'poe', 'هتي': 'hite', 'اتي': 'ute',
+      'سڀ': 'sabh', 'سڀني': 'sabhni', 'ڪجهه': 'kujh', 'ڪو': 'ko', 'ڪا': 'ka', 'ڪي': 'ke', 'هر': 'har',
+      'هڪ': 'hik', 'ٻه': 'ba', 'ٽي': 'te', 'چار': 'chaar', 'پنج': 'panj', 'ڇهه': 'chhaha', 'ست': 'sat', 'اٺ': 'ath',
+      'دل': 'dil', 'پاڻي': 'paani', 'ماني': 'maani', 'چانهه': 'chaanh', 'پيسا': 'paisa', 'زندگي': 'zindagi',
+      'سنڌي': 'Sindhi', 'سنڌ': 'Sindh', 'ڪراچي': 'Karachi', 'حيدرآباد': 'Hyderabad', 'سکر': 'Sukkur',
+      'ويڊيو': 'video', 'چينل': 'channel', 'سبسڪرائب': 'subscribe', 'لائڪ': 'like', 'شيئر': 'share', 'ڪمينٽ': 'comment',
     },
     'hi-roman': {
       'मैं': 'main', 'तुम': 'tum', 'आप': 'aap', 'हम': 'hum',
@@ -4525,10 +4638,33 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     },
   };
 
+  static final Map<String, Map<String, String>> _normalizedRegionalDictCache = {};
+
+  static String _normalizeRegionalLookupKey(String s) {
+    return s
+        .replaceAll(
+            RegExp(r'[\u064B-\u065F\u0670\u0640\u200B-\u200F\u202A-\u202E\u2066-\u2069]'),
+            '')
+        .replaceAll('ي', 'ی')
+        .replaceAll('ى', 'ی')
+        .replaceAll('ك', 'ک')
+        .replaceAll('ه', 'ہ')
+        .replaceAll('ة', 'ہ');
+  }
+
   /// Applies curated regional common-word dictionary BEFORE phonetic transliteration
+  /// (with automatic Arabic/Urdu Unicode normalization so ي/ی, ه/ہ, ك/ک & diacritics ALWAYS match!)
   static String _applyRegionalCommonWords(String input, String languageCode) {
     final dict = _regionalCommonWordMaps[languageCode];
     if (dict == null || dict.isEmpty) return input;
+    final normDict = _normalizedRegionalDictCache.putIfAbsent(languageCode, () {
+      final map = <String, String>{};
+      dict.forEach((k, v) {
+        map[k] = v;
+        map.putIfAbsent(_normalizeRegionalLookupKey(k), () => v);
+      });
+      return map;
+    });
     final punctRx = RegExp(r'^([^\p{L}\p{M}\p{N}]*)(.*?)([^\p{L}\p{M}\p{N}]*)$', unicode: true);
     return input.split('\n').map((line) {
       return line.split(RegExp(r'\s+')).map((tok) {
@@ -4537,7 +4673,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
         final pre = m?.group(1) ?? '';
         final core = m?.group(2) ?? tok;
         final suf = m?.group(3) ?? '';
-        final rep = dict[core];
+        final rep = normDict[core] ?? normDict[_normalizeRegionalLookupKey(core)];
         if (rep != null) return '$pre$rep$suf';
         return tok;
       }).join(' ');
@@ -4583,16 +4719,22 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
   static String _finalizeRomanLineForLanguage(String input, String languageCode) {
     if (input.trim().isEmpty) return input;
     if (languageCode == 'ur-roman') {
-      return _finalizeRomanUrduLine(input);
+      return _finalizeRomanUrduLine(input, languageCode: 'ur-roman');
     }
     // 1. Apply curated regional common-word dictionary first (Saraiki, Punjabi, Pashto, Sindhi, Hindi, Bengali, Marathi, Gujarati, Telugu, Tamil)
     String out = _applyRegionalCommonWords(input, languageCode);
-    // 2. Fallback Indic/Dravidian phonetic romanizer for remaining unseen words
+    // 2. Fallback Indic/Dravidian phonetic romanizer for remaining unseen words (Gurmukhi, Devanagari, Bengali, Gujarati, Telugu, Tamil)
     if (RegExp(r'[\u0900-\u0D7F]').hasMatch(out)) {
       out = _indicToRoman(out);
     }
-    // 3. Fallback Perso-Arabic phonetic romanizer + diacritic cleaner
-    out = _finalizeRomanUrduLine(out);
+    // 3. Language-aware Perso-Arabic phonetic romanizer + diacritic cleaner + Zero-Leak ASCII safety net
+    //    (Only apply Urdu-specific romanFixes on Urdu/Hinglish so Sindhi "asan"/"kam" & Pashto/Punjabi words stay 100% authentic!)
+    final useUrduFixes = languageCode == 'hi-roman';
+    out = _finalizeRomanUrduLine(
+      out,
+      languageCode: languageCode,
+      applyUrduFixes: useUrduFixes,
+    );
     if (languageCode == 'hi-roman') {
       out = _applyHinglishStyleTweaks(out);
     }
@@ -4852,6 +4994,8 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
   static String _finalizeRomanUrduLine(
     String input, {
     Map<String, String>? extraEnglishMap,
+    String? languageCode,
+    bool applyUrduFixes = true,
   }) {
     if (input.trim().isEmpty) return input;
     String s = input;
@@ -4861,7 +5005,11 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     final fullPersoArabicRx = RegExp(
         r'[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]');
     if (fullPersoArabicRx.hasMatch(s)) {
-      s = _urduToRoman(s, extraEnglishMap: extraEnglishMap);
+      s = _urduToRoman(
+        s,
+        extraEnglishMap: extraEnglishMap,
+        languageCode: languageCode,
+      );
     }
     if (RegExp(r'[\u0900-\u0D7F]').hasMatch(s)) {
       s = _indicToRoman(s);
@@ -4938,16 +5086,18 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       'saikalooji': 'psychology', 'kanfeedans': 'confidence',
     };
 
-    s = s.replaceAllMapped(RegExp(r'\b[A-Za-z][A-Za-z\-]*\b'), (m) {
-      final word = m.group(0)!;
-      final lower = word.toLowerCase();
-      final rep = romanFixes[lower];
-      if (rep == null) return word;
-      if (word[0] == word[0].toUpperCase() && rep[0] == rep[0].toLowerCase()) {
-        return rep[0].toUpperCase() + rep.substring(1);
-      }
-      return rep;
-    });
+    if (applyUrduFixes) {
+      s = s.replaceAllMapped(RegExp(r'\b[A-Za-z][A-Za-z\-]*\b'), (m) {
+        final word = m.group(0)!;
+        final lower = word.toLowerCase();
+        final rep = romanFixes[lower];
+        if (rep == null) return word;
+        if (word[0] == word[0].toUpperCase() && rep[0] == rep[0].toLowerCase()) {
+          return rep[0].toUpperCase() + rep.substring(1);
+        }
+        return rep;
+      });
+    }
 
     // 4. Zero-Leak Roman Safety Net: strip any invisible bidi/joiner marks & any stray non-Latin script
     // characters so Urdu/Saraiki/Arabic alphabets can NEVER leak inside ABC Roman captions!
@@ -4966,6 +5116,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     String input, {
     Map<String, String>? extraEnglishMap,
     Set<String>? outUnknownWords,
+    String? languageCode,
   }) {
     const phraseMap = <String, String>{
       'کوئی مسئلہ نہیں': 'koi masla nahi', 'زیادہ سے زیادہ': 'zyada se zyada', 'ایچ ٹی ایم ایل': 'HTML',
@@ -6319,7 +6470,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       'ڵ': 'l', 'ڶ': 'l', 'ڷ': 'l', 'ڸ': 'l',
       'ې': 'e', 'ۍ': 'ai', 'ێ': 'e', 'ۑ': 'i',
       'ۆ': 'o', 'ۇ': 'u', 'ۈ': 'u', 'ۉ': 'u', 'ۊ': 'o', 'ۋ': 'v', 'ۄ': 'o', 'ۅ': 'o',
-      '۾': 'mein', 'ݐ': 'b', 'ݑ': 'b', 'ݒ': 'p', 'ݓ': 'p', 'ݔ': 'p', 'ݕ': 'p', 'ݖ': 'p',
+      '۽': 'ain', '۾': 'mein', 'ݐ': 'b', 'ݑ': 'b', 'ݒ': 'p', 'ݓ': 'p', 'ݔ': 'p', 'ݕ': 'p', 'ݖ': 'p',
       // Urdu / Persian / Arabic digits -> ASCII 0-9
       '۰': '0', '۱': '1', '۲': '2', '۳': '3', '۴': '4', '۵': '5', '۶': '6', '۷': '7', '۸': '8', '۹': '9',
       '٠': '0', '١': '1', '٢': '2', '٣': '3', '٤': '4', '٥': '5', '٦': '6', '٧': '7', '٨': '8', '٩': '9',
@@ -6360,18 +6511,56 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
         final next = !isLast ? core[i + 1] : '';
         final prev = !isFirst ? core[i - 1] : '';
 
+        // Language-specific Pashto & Sindhi phonetic refinements
+        if (languageCode == 'ps-roman') {
+          if (ch == 'ښ') {
+            if (consRun >= 1 && !isLast && !urduVowels.contains(next)) {
+              buf.write('a');
+              consRun = 0;
+            }
+            buf.write('kh');
+            consRun++;
+            continue;
+          }
+          if (ch == 'ئ' && isLast) {
+            buf.write('ay');
+            consRun = 0;
+            continue;
+          }
+        }
+
         if (!isLast) {
           final pair = core.substring(i, i + 2);
-          if (digraphMap.containsKey(pair)) {
+          // Sindhi writes aspirated jh/gh/lh/mh/nh with heh (ج+ہ, گ+ہ, ل+ہ, م+ہ, ن+ہ)
+          String? matchedDigraph = digraphMap[pair];
+          if (matchedDigraph == null && languageCode == 'sd-roman') {
+            const sindhiHehDigraphs = <String, String>{
+              'جہ': 'jh', 'گہ': 'gh', 'لہ': 'lh', 'مہ': 'mh', 'نہ': 'nh',
+              'رہ': 'rh', 'ڑہ': 'rh', 'ڙہ': 'rh', 'وہ': 'wh',
+            };
+            matchedDigraph = sindhiHehDigraphs[pair];
+          }
+          if (matchedDigraph != null) {
             if (consRun >= 1) {
               buf.write('a');
               consRun = 0;
             }
-            buf.write(digraphMap[pair]);
+            buf.write(matchedDigraph);
             consRun++;
             i++;
             continue;
           }
+        }
+
+        // In Sindhi script, ک (U+06A9) is aspirated 'kh' while ڪ (U+06AA) is 'k'
+        if (languageCode == 'sd-roman' && ch == 'ک') {
+          if (consRun >= 1 && !isLast && !urduVowels.contains(next)) {
+            buf.write('a');
+            consRun = 0;
+          }
+          buf.write('kh');
+          consRun++;
+          continue;
         }
 
         if (ch == 'ی') {
