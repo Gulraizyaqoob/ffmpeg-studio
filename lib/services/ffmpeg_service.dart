@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
+import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
 import '../widgets/color_picker_dialog.dart';
@@ -585,6 +587,539 @@ class FFmpegService {
     return (playResX: 1920, playResY: 1080);
   }
 
+  /// Probes exact source video pixel dimensions (respecting 90/270 rotation metadata)
+  static Future<({int width, int height})> _probeVideoPixelSize(
+      String inputPath) async {
+    try {
+      final res = await Process.run(ffmpegPath, ['-i', inputPath]);
+      final err = res.stderr.toString();
+      final m = RegExp(r'Video:.*?,\s*(\d{2,5})x(\d{2,5})').firstMatch(err);
+      if (m != null) {
+        final w = int.tryParse(m.group(1)!) ?? 1920;
+        final h = int.tryParse(m.group(2)!) ?? 1080;
+        if (w > 0 && h > 0) {
+          final isRotated =
+              RegExp(r'rotation of\s+-?(?:90|270)', caseSensitive: false)
+                  .hasMatch(err);
+          final effW = ((isRotated ? h : w) ~/ 2) * 2;
+          final effH = ((isRotated ? w : h) ~/ 2) * 2;
+          return (
+            width: effW.clamp(64, 7680),
+            height: effH.clamp(64, 7680),
+          );
+        }
+      }
+    } catch (_) {}
+    return (width: 1920, height: 1080);
+  }
+
+  static Future<({int width, int height})> _resolveOutputPixelSize(
+    String inputPath, {
+    int? targetHeight,
+    String aspectRatioMode = 'auto',
+  }) async {
+    final canvas = resolveTargetCanvas(targetHeight, aspectRatioMode);
+    if (canvas != null) return canvas;
+    final src = await _probeVideoPixelSize(inputPath);
+    if (targetHeight != null && targetHeight > 0 && src.height > 0) {
+      final h = (targetHeight ~/ 2) * 2;
+      final w = (((src.width * h) / src.height).round() ~/ 2) * 2;
+      return (width: w.clamp(64, 7680), height: h.clamp(64, 7680));
+    }
+    return src;
+  }
+
+  static final RegExp _captionEmojiRx = RegExp(
+    r'[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{1F1E6}-\u{1F1FF}](?:\uFE0F|\u200D[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]\uFE0F?)*',
+    unicode: true,
+  );
+
+  /// Renders ALL emoji-containing captions across C1/C2/C3 into 100% Full-Color RGBA PNGs
+  /// (using Windows native DirectWrite COLR/CPAL Segoe UI Emoji + exact track fonts, boxes,
+  /// strokes, shadows & word-by-word highlights) and builds a single FFmpeg concat demuxer stream!
+  static Future<({String concatPath, bool hasNonEmojiAssCaptions})?>
+      _buildColorEmojiOverlayConcat(
+    List<({String tag, List<CaptionItem> captions, CaptionTrackStyle style})>
+        tracks,
+    String tempDirPath, {
+    required int playResX,
+    required int playResY,
+  }) async {
+    try {
+      bool anyEmoji = false;
+      bool anyNonEmoji = false;
+
+      // Pre-load Flutter font families for each track that has emoji captions
+      final trackFontFamilies = <int, String?>{};
+      final slices = <({
+        int trackIdx,
+        int startCs,
+        int endCs,
+        String text,
+        CaptionTrackStyle style,
+        String? fontFamily,
+        int activeWordIdx,
+        String animTemplate,
+      })>[];
+
+      const wordAnimTemplates = {
+        'karaoke',
+        'word_pop',
+        'word_box',
+        'word_glow',
+        'word_reveal',
+        'word_underline',
+      };
+
+      for (int tIdx = 0; tIdx < tracks.length; tIdx++) {
+        final tr = tracks[tIdx];
+        if (!tr.style.isVisible || tr.captions.isEmpty) continue;
+        final cleanCaps = _sanitizeCaptionsForAss(tr.captions);
+
+        bool trackHasEmoji = false;
+        for (final c in cleanCaps) {
+          if (_captionEmojiRx.hasMatch(c.text)) {
+            anyEmoji = true;
+            trackHasEmoji = true;
+          } else {
+            anyNonEmoji = true;
+          }
+        }
+        if (!trackHasEmoji) continue;
+
+        final fPath = resolveCaptionFontPath(tr.style);
+        if (fPath != null && fPath.isNotEmpty && File(fPath).existsSync()) {
+          trackFontFamilies[tIdx] =
+              await StudioFontManager.loadFontFamily(fPath);
+        }
+
+        final tpl = tr.style.animationTemplate;
+        final isWordAnim = wordAnimTemplates.contains(tpl);
+
+        for (final cap in cleanCaps) {
+          if (!_captionEmojiRx.hasMatch(cap.text)) continue;
+          final totalCs = (cap.endCs - cap.startCs).clamp(1, 3599999);
+
+          if (isWordAnim) {
+            final words = cap.text
+                .replaceAll('\n', ' ')
+                .trim()
+                .split(RegExp(r'\s+'))
+                .where((w) => w.isNotEmpty)
+                .toList();
+            if (words.isEmpty) continue;
+            int prevCs = cap.startCs;
+            for (int wi = 0; wi < words.length; wi++) {
+              final nextCs = (wi == words.length - 1)
+                  ? cap.endCs
+                  : (cap.startCs + ((totalCs * (wi + 1)) / words.length).round())
+                      .clamp(prevCs + 1, cap.endCs);
+              if (nextCs <= prevCs) continue;
+              slices.add((
+                trackIdx: tIdx,
+                startCs: prevCs,
+                endCs: nextCs,
+                text: cap.text.replaceAll('\n', ' ').trim(),
+                style: tr.style,
+                fontFamily: trackFontFamilies[tIdx],
+                activeWordIdx: wi,
+                animTemplate: tpl,
+              ));
+              prevCs = nextCs;
+            }
+          } else {
+            slices.add((
+              trackIdx: tIdx,
+              startCs: cap.startCs,
+              endCs: cap.endCs,
+              text: cap.text,
+              style: tr.style,
+              fontFamily: trackFontFamilies[tIdx],
+              activeWordIdx: -1,
+              animTemplate: tpl,
+            ));
+          }
+        }
+      }
+
+      if (!anyEmoji || slices.isEmpty) return null;
+
+      final emojiDir = Directory(p.join(tempDirPath, 'color_emojis'));
+      emojiDir.createSync(recursive: true);
+
+      // 1. Render reusable fully transparent PNG (same playResX x playResY)
+      final emptyPngPath = p.join(emojiDir.path, 'empty.png');
+      {
+        final rec = ui.PictureRecorder();
+        final canvas = Canvas(
+          rec,
+          Rect.fromLTWH(0, 0, playResX.toDouble(), playResY.toDouble()),
+        );
+        canvas.drawRect(
+          Rect.fromLTWH(0, 0, playResX.toDouble(), playResY.toDouble()),
+          Paint()..color = const Color(0x00000000),
+        );
+        final pic = rec.endRecording();
+        final img = await pic.toImage(playResX, playResY);
+        final bd = await img.toByteData(format: ui.ImageByteFormat.png);
+        img.dispose();
+        pic.dispose();
+        if (bd == null) return null;
+        await File(emptyPngPath).writeAsBytes(bd.buffer.asUint8List());
+      }
+
+      // 2. Collect sorted sweep-line time boundaries (in centiseconds)
+      final boundarySet = <int>{0};
+      for (final s in slices) {
+        boundarySet.add(s.startCs);
+        boundarySet.add(s.endCs);
+      }
+      final boundaries = boundarySet.toList()..sort();
+
+      final frameCache = <String, String>{};
+      final concatBuf = StringBuffer();
+      int frameIdx = 0;
+
+      String ffConcatPath(String path) =>
+          path.replaceAll('\\', '/').replaceAll("'", "'\\''");
+
+      for (int i = 0; i < boundaries.length - 1; i++) {
+        final t0 = boundaries[i];
+        final t1 = boundaries[i + 1];
+        if (t1 <= t0) continue;
+        final midCs = (t0 + t1) ~/ 2;
+        final durSec = (t1 - t0) / 100.0;
+
+        final active = slices
+            .where((s) => s.startCs <= midCs && s.endCs > midCs)
+            .toList()
+          ..sort((a, b) => a.trackIdx.compareTo(b.trackIdx));
+
+        String pngPath;
+        if (active.isEmpty) {
+          pngPath = emptyPngPath;
+        } else {
+          final cacheKey = active
+              .map((a) => '${a.trackIdx}|${a.activeWordIdx}|${a.text}')
+              .join('||');
+          final cached = frameCache[cacheKey];
+          if (cached != null) {
+            pngPath = cached;
+          } else {
+            pngPath = p.join(emojiDir.path, 'emo_${frameIdx++}.png');
+            final ok = await _renderColorEmojiFramePng(
+              pngPath,
+              active,
+              playResX: playResX,
+              playResY: playResY,
+            );
+            if (!ok) return null;
+            frameCache[cacheKey] = pngPath;
+          }
+        }
+
+        concatBuf.writeln("file '${ffConcatPath(pngPath)}'");
+        concatBuf.writeln('duration ${durSec.toStringAsFixed(3)}');
+      }
+
+      // Trailing transparent frame + mandatory duplicate last line for FFmpeg concat demuxer
+      concatBuf.writeln("file '${ffConcatPath(emptyPngPath)}'");
+      concatBuf.writeln('duration 0.250');
+      concatBuf.writeln("file '${ffConcatPath(emptyPngPath)}'");
+
+      final concatPath = p.join(emojiDir.path, 'emoji_concat.txt');
+      await File(concatPath).writeAsString(concatBuf.toString(), encoding: utf8);
+      return (
+        concatPath: concatPath,
+        hasNonEmojiAssCaptions: anyNonEmoji,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Splits a string into alternating normal-text runs and emoji runs so stroke outlines
+  /// apply ONLY to letters while emojis render in 100% pure Windows Full Color!
+  static List<({String text, bool isEmoji})> _splitTextAndEmojiRuns(
+      String input) {
+    final runs = <({String text, bool isEmoji})>[];
+    int cursor = 0;
+    for (final m in _captionEmojiRx.allMatches(input)) {
+      if (m.start > cursor) {
+        runs.add((text: input.substring(cursor, m.start), isEmoji: false));
+      }
+      runs.add((text: m.group(0)!, isEmoji: true));
+      cursor = m.end;
+    }
+    if (cursor < input.length) {
+      runs.add((text: input.substring(cursor), isEmoji: false));
+    }
+    return runs;
+  }
+
+  /// Paints one transparent PNG frame containing all active Full-Color Emoji captions
+  static Future<bool> _renderColorEmojiFramePng(
+    String outPngPath,
+    List<({
+      int trackIdx,
+      int startCs,
+      int endCs,
+      String text,
+      CaptionTrackStyle style,
+      String? fontFamily,
+      int activeWordIdx,
+      String animTemplate,
+    })> activeSlices, {
+    required int playResX,
+    required int playResY,
+  }) async {
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(
+      recorder,
+      Rect.fromLTWH(0, 0, playResX.toDouble(), playResY.toDouble()),
+    );
+    final shortRef = math.min(playResX, playResY) / 1080.0;
+
+    for (final item in activeSlices) {
+      final style = item.style;
+      final fontSizePx =
+          (style.fontSize * 2.15 * shortRef).clamp(16.0, 420.0).toDouble();
+      final maxTextW =
+          (playResX * 0.86).clamp(320.0, playResX - 48.0).toDouble();
+      final textDir = style.isRtl ? TextDirection.rtl : TextDirection.ltr;
+
+      final primaryCol = ColorUtils.parseColor(style.textColorHex);
+      final hiHex = style.karaokeHighlightColorHex.trim().isEmpty
+          ? '#06B6D4'
+          : style.karaokeHighlightColorHex;
+      final hiCol = ColorUtils.parseColor(hiHex);
+      final strokeCol = ColorUtils.parseColor(style.strokeColorHex);
+      final bgCol = ColorUtils.parseColor(style.bgColorHex);
+      final shadowCol = ColorUtils.parseColor(style.shadowColorHex);
+
+      final strokeW = style.hasStroke
+          ? (style.strokeWidth * 3.2 * shortRef).clamp(1.2, 40.0).toDouble()
+          : 0.0;
+      final dropShadows = style.hasShadow
+          ? <Shadow>[
+              Shadow(
+                color: shadowCol.withAlpha(
+                    (style.shadowOpacity.clamp(0.0, 1.0) * 255).round()),
+                blurRadius:
+                    (style.shadowBlur * 2.0 * shortRef).clamp(0.0, 48.0),
+                offset: Offset(
+                  (style.shadowDistance * 2.0 * shortRef).clamp(0.0, 32.0),
+                  (style.shadowDistance * 2.0 * shortRef).clamp(0.0, 32.0),
+                ),
+              ),
+            ]
+          : null;
+
+      List<InlineSpan> buildSpans({required bool strokePass}) {
+        final spans = <InlineSpan>[];
+        final fw = style.isBold ? FontWeight.bold : FontWeight.normal;
+        final fs = style.isItalic ? FontStyle.italic : FontStyle.normal;
+        final lineH = style.isRtl ? 1.40 : 1.25;
+
+        void emitSegment(
+          String segText, {
+          required Color fillCol,
+          bool underline = false,
+          bool wordBoxBg = false,
+          bool wordGlow = false,
+        }) {
+          for (final run in _splitTextAndEmojiRuns(segText)) {
+            if (run.isEmoji) {
+              // On stroke pass, keep emoji transparent so text layout matches 100% without dark strokes on emoji!
+              spans.add(TextSpan(
+                text: run.text,
+                style: TextStyle(
+                  fontSize: fontSizePx * 1.04,
+                  fontFamily: 'Segoe UI Emoji',
+                  height: lineH,
+                  color: strokePass ? const Color(0x00000000) : null,
+                  shadows: strokePass ? null : dropShadows,
+                ),
+              ));
+            } else {
+              if (strokePass) {
+                spans.add(TextSpan(
+                  text: run.text,
+                  style: TextStyle(
+                    fontSize: fontSizePx,
+                    fontWeight: fw,
+                    fontStyle: fs,
+                    height: lineH,
+                    fontFamily: item.fontFamily,
+                    fontFamilyFallback: const [
+                      'Nirmala UI',
+                      'Tahoma',
+                      'Arial',
+                    ],
+                    foreground: Paint()
+                      ..style = PaintingStyle.stroke
+                      ..strokeWidth = strokeW
+                      ..strokeJoin = StrokeJoin.round
+                      ..color = strokeCol,
+                  ),
+                ));
+              } else {
+                final segShadows = <Shadow>[
+                  if (dropShadows != null) ...dropShadows,
+                  if (wordGlow) ...[
+                    Shadow(color: hiCol, blurRadius: 18 * shortRef),
+                    Shadow(
+                        color: hiCol.withAlpha(200), blurRadius: 34 * shortRef),
+                  ],
+                ];
+                spans.add(TextSpan(
+                  text: run.text,
+                  style: TextStyle(
+                    fontSize: fontSizePx,
+                    fontWeight: fw,
+                    fontStyle: fs,
+                    height: lineH,
+                    fontFamily: item.fontFamily,
+                    fontFamilyFallback: const [
+                      'Nirmala UI',
+                      'Tahoma',
+                      'Arial',
+                    ],
+                    color: fillCol,
+                    decoration: underline
+                        ? TextDecoration.underline
+                        : TextDecoration.none,
+                    decorationColor: fillCol,
+                    background: wordBoxBg ? (Paint()..color = hiCol) : null,
+                    shadows: segShadows.isEmpty ? null : segShadows,
+                  ),
+                ));
+              }
+            }
+          }
+        }
+
+        if (item.activeWordIdx >= 0) {
+          final words = item.text
+              .split(RegExp(r'\s+'))
+              .where((w) => w.isNotEmpty)
+              .toList();
+          final tpl = item.animTemplate;
+          final limit = tpl == 'word_reveal'
+              ? (item.activeWordIdx + 1).clamp(0, words.length)
+              : words.length;
+          for (int wi = 0; wi < limit; wi++) {
+            final isActive = wi == item.activeWordIdx;
+            final isSpoken = wi <= item.activeWordIdx;
+            Color wCol = primaryCol;
+            bool under = false;
+            bool boxBg = false;
+            bool glow = false;
+
+            switch (tpl) {
+              case 'karaoke':
+                wCol = isSpoken ? hiCol : primaryCol;
+                break;
+              case 'word_pop':
+                wCol = isActive ? hiCol : primaryCol;
+                break;
+              case 'word_box':
+                wCol = isActive ? Colors.white : primaryCol;
+                boxBg = isActive;
+                break;
+              case 'word_glow':
+                wCol = isActive ? hiCol : primaryCol;
+                glow = isActive;
+                break;
+              case 'word_reveal':
+                wCol = hiCol;
+                break;
+              case 'word_underline':
+                wCol = isActive ? hiCol : primaryCol;
+                under = isActive;
+                break;
+            }
+            emitSegment(
+              words[wi],
+              fillCol: wCol,
+              underline: under,
+              wordBoxBg: boxBg,
+              wordGlow: glow,
+            );
+            if (wi < limit - 1) {
+              spans.add(TextSpan(
+                text: ' ',
+                style: TextStyle(fontSize: fontSizePx, height: lineH),
+              ));
+            }
+          }
+        } else {
+          emitSegment(
+            item.text,
+            fillCol: primaryCol,
+            wordGlow: item.animTemplate == 'neon_glow',
+          );
+        }
+        return spans;
+      }
+
+      final fillPainter = TextPainter(
+        text: TextSpan(children: buildSpans(strokePass: false)),
+        textAlign: TextAlign.center,
+        textDirection: textDir,
+      )..layout(maxWidth: maxTextW);
+
+      final centerX = style.xPosition.clamp(-2.0, 3.0) * playResX;
+      final centerY = style.yPosition.clamp(-2.0, 3.0) * playResY;
+      final topLeft = Offset(
+        centerX - fillPainter.width / 2.0,
+        centerY - fillPainter.height / 2.0,
+      );
+
+      // 1. Optional Rounded / Pill Background Box
+      if (style.hasBackgroundBox && style.bgOpacity > 0.02) {
+        final isPill = item.animTemplate == 'highlight_pill';
+        final padX = fontSizePx * (isPill ? 0.58 : 0.40);
+        final padY = fontSizePx * (isPill ? 0.24 : 0.18);
+        final boxRect = Rect.fromLTWH(
+          topLeft.dx - padX,
+          topLeft.dy - padY,
+          fillPainter.width + padX * 2,
+          fillPainter.height + padY * 2,
+        );
+        final radius = isPill ? (boxRect.height / 2.0) : (18.0 * shortRef);
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(boxRect, Radius.circular(radius)),
+          Paint()
+            ..color = bgCol.withAlpha(
+                (style.bgOpacity.clamp(0.0, 1.0) * 255).round()),
+        );
+      }
+
+      // 2. Stroke Outline Pass (letters only — emojis stay transparent on this pass)
+      if (style.hasStroke && strokeW >= 0.6) {
+        final strokePainter = TextPainter(
+          text: TextSpan(children: buildSpans(strokePass: true)),
+          textAlign: TextAlign.center,
+          textDirection: textDir,
+        )..layout(maxWidth: maxTextW);
+        strokePainter.paint(canvas, topLeft);
+      }
+
+      // 3. Crisp Fill + 100% Full-Color Emoji Pass
+      fillPainter.paint(canvas, topLeft);
+    }
+
+    final pic = recorder.endRecording();
+    final img = await pic.toImage(playResX, playResY);
+    final bd = await img.toByteData(format: ui.ImageByteFormat.png);
+    img.dispose();
+    pic.dispose();
+    if (bd == null) return false;
+    await File(outPngPath).writeAsBytes(bd.buffer.asUint8List());
+    return true;
+  }
+
   static String _toAssInlineBgr(dynamic color) {
     final b = (color.blue as int).toRadixString(16).padLeft(2, '0').toUpperCase();
     final g = (color.green as int).toRadixString(16).padLeft(2, '0').toUpperCase();
@@ -817,6 +1352,7 @@ class FFmpegService {
     String outputAssPath, {
     int playResX = 1920,
     int playResY = 1080,
+    bool skipEmojiCaptions = false,
   }) async {
     final rtlRx =
         RegExp(r'[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]');
@@ -1000,12 +1536,29 @@ class FFmpegService {
         }
       }
 
+      // Ensures emojis inside burned captions NEVER turn into missing-glyph boxes (□)
+      // when using Urdu/English fonts (Montserrat, Nastaliq, etc.) in Windows libass!
+      final assEmojiRx = RegExp(
+        r'[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{1F1E6}-\u{1F1FF}](?:\uFE0F|\u200D[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]\uFE0F?)*',
+        unicode: true,
+      );
+      String styleAssEmojis(String text) {
+        if (!assEmojiRx.hasMatch(text)) return text;
+        return text.replaceAllMapped(
+          assEmojiRx,
+          (m) => '{\\fnSegoe UI Emoji}${m.group(0)}{\\fn$fontName}',
+        );
+      }
+
       final animInner = buildAnimInnerTag();
       final animTag = '{$animInner$shadowBlurTag}';
       final cleanCaps = _sanitizeCaptionsForAss(track.captions);
 
       for (final cap in cleanCaps) {
         final safeRaw = cap.text;
+        if (skipEmojiCaptions && assEmojiRx.hasMatch(safeRaw)) {
+          continue;
+        }
         final startCs = cap.startCs;
         final endCs = cap.endCs;
         final totalCs = (endCs - startCs).clamp(1, 3599999);
@@ -1042,7 +1595,7 @@ class FFmpegService {
             final durCs = (nextUsedCs - usedCs).clamp(1, totalCs);
             usedCs = nextUsedCs;
             final sep = i == words.length - 1 ? '' : ' ';
-            kBuf.write('{\\k$durCs}${words[i]}$sep');
+            kBuf.write('{\\k$durCs}${styleAssEmojis(words[i])}$sep');
           }
           eventsBuf.writeln(
             'Dialogue: ${layerBase + 2},$startStr,$endStr,KaraokeStyle_$suffix,,0,0,0,,$kBuf',
@@ -1070,7 +1623,7 @@ class FFmpegService {
               final shown = words.sublist(0, i + 1).join(' ');
               eventsBuf.writeln(
                 'Dialogue: ${layerBase + 2},$sStart,$sEnd,TextStyle_$suffix,,0,0,0,,'
-                '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$shown',
+                '{\\an5\\pos($centerX,$yPx)}$rtlPrefix${styleAssEmojis(shown)}',
               );
             }
           } else {
@@ -1096,7 +1649,7 @@ class FFmpegService {
               final shown = chars.sublist(0, charEnd).join();
               eventsBuf.writeln(
                 'Dialogue: ${layerBase + 2},$sStart,$sEnd,TextStyle_$suffix,,0,0,0,,'
-                '{\\an5\\pos($centerX,$yPx)}$shown',
+                '{\\an5\\pos($centerX,$yPx)}${styleAssEmojis(shown)}',
               );
             }
           }
@@ -1121,10 +1674,11 @@ class FFmpegService {
             prevCs = nextCs;
 
             String buildWordSliceLine() {
-              final before = i > 0 ? words.sublist(0, i).join(' ') : '';
-              final cur = words[i];
+              final before =
+                  i > 0 ? styleAssEmojis(words.sublist(0, i).join(' ')) : '';
+              final cur = styleAssEmojis(words[i]);
               final after = (i + 1 < words.length)
-                  ? words.sublist(i + 1).join(' ')
+                  ? styleAssEmojis(words.sublist(i + 1).join(' '))
                   : '';
               switch (tpl) {
                 case 'word_pop':
@@ -1140,7 +1694,8 @@ class FFmpegService {
                   final aStr = after.isEmpty ? '' : ' {\\1c$baseBgr}$after';
                   return '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$bStr{\\1c$hiBgr\\3c$hiBgr\\bord7\\blur6\\fscx110\\fscy110}$cur{\\1c$baseBgr\\3c${_toAssInlineBgr(strokeCol)}\\bord${assStroke.toStringAsFixed(1)}\\blur0\\fscx100\\fscy100}$aStr';
                 case 'word_reveal':
-                  final revealed = words.sublist(0, i + 1).join(' ');
+                  final revealed =
+                      styleAssEmojis(words.sublist(0, i + 1).join(' '));
                   return '{\\an5\\pos($centerX,$yPx)\\fscx92\\fscy92\\t(0,95,\\fscx103\\fscy103)\\t(95,160,\\fscx100\\fscy100)}$rtlPrefix{\\1c$hiBgr}$revealed';
                 case 'word_underline':
                 default:
@@ -1157,7 +1712,7 @@ class FFmpegService {
             );
           }
         } else {
-          final cleanText = safeRaw.replaceAll('\n', r'\N');
+          final cleanText = styleAssEmojis(safeRaw.replaceAll('\n', r'\N'));
           if (isGlowStyle) {
             eventsBuf.writeln(
               'Dialogue: ${layerBase + 1},$startStr,$endStr,GlowStyle_$suffix,,0,0,0,,'
@@ -1237,23 +1792,42 @@ class FFmpegService {
             if (t.captions.isNotEmpty && t.style.isVisible)
               (tag: t.id, captions: t.captions, style: t.style),
       ];
-      await generateMultiTrackAnimatedAssFile(
+      final colorEmojiOverlay = await _buildColorEmojiOverlayConcat(
         allTracks,
-        tempAssPath,
+        tempDir.path,
         playResX: playRes.playResX,
         playResY: playRes.playResY,
       );
+      final useAss = colorEmojiOverlay == null ||
+          colorEmojiOverlay.hasNonEmojiAssCaptions;
+
+      if (useAss) {
+        await generateMultiTrackAnimatedAssFile(
+          allTracks,
+          tempAssPath,
+          playResX: playRes.playResX,
+          playResY: playRes.playResY,
+          skipEmojiCaptions: colorEmojiOverlay != null,
+        );
+      }
       final safeAss = tempAssPath.replaceAll('\\', '/').replaceAll(':', '\\:');
-      final fontsDirParam = await _prepareMultiTrackFontsDir(
-        allTracks.map((t) => t.style).toList(),
-        tempDir.path,
-      );
+      final fontsDirParam = useAss
+          ? await _prepareMultiTrackFontsDir(
+              allTracks.map((t) => t.style).toList(),
+              tempDir.path,
+            )
+          : '';
 
       final canvas = resolveTargetCanvas(targetHeight, aspectRatioMode);
+      final outPx = await _resolveOutputPixelSize(
+        inputPath,
+        targetHeight: targetHeight,
+        aspectRatioMode: aspectRatioMode,
+      );
 
       await _runWithGpuFallback(
         (activeGpu) {
-          if (canvas == null) {
+          if (canvas == null && colorEmojiOverlay == null) {
             return [
               '-y',
               '-i',
@@ -1266,24 +1840,51 @@ class FFmpegService {
               out,
             ];
           }
-          final fc = <String>[
-            ...buildAspectRatioFilters(
-              '0:v',
+          final fc = <String>[];
+          String vLbl = '0:v';
+          if (canvas != null) {
+            fc.addAll(buildAspectRatioFilters(
+              vLbl,
               'v_ar',
               width: canvas.width,
               height: canvas.height,
               fitMode: aspectFitMode,
-            ),
-            "[v_ar]ass='$safeAss'$fontsDirParam[v_out]",
-          ];
+            ));
+            vLbl = 'v_ar';
+          }
+          if (useAss) {
+            fc.add("[$vLbl]ass='$safeAss'$fontsDirParam[v_ass]");
+            vLbl = 'v_ass';
+          }
+          if (colorEmojiOverlay != null) {
+            final needScale = outPx.width != playRes.playResX ||
+                outPx.height != playRes.playResY;
+            fc.add(
+              needScale
+                  ? '[1:v]scale=${outPx.width}:${outPx.height}:flags=bilinear,format=rgba[emo_s]'
+                  : '[1:v]format=rgba[emo_s]',
+            );
+            fc.add(
+              '[$vLbl][emo_s]overlay=0:0:eof_action=pass:shortest=0:format=auto[v_emo]',
+            );
+            vLbl = 'v_emo';
+          }
           return [
             '-y',
             '-i',
             inputPath,
+            if (colorEmojiOverlay != null) ...[
+              '-f',
+              'concat',
+              '-safe',
+              '0',
+              '-i',
+              colorEmojiOverlay.concatPath,
+            ],
             '-filter_complex',
             fc.join(';'),
             '-map',
-            '[v_out]',
+            '[$vLbl]',
             '-map',
             '0:a?',
             ..._videoEncodeArgs(activeGpu, 20),
@@ -1548,25 +2149,47 @@ class FFmpegService {
     Directory? tempAssDir;
     String? tempAssPath;
     String fontsDirParam = '';
+    ({String concatPath, bool hasNonEmojiAssCaptions})? colorEmojiOverlay;
+    ({int playResX, int playResY})? captionPlayRes;
+    ({int width, int height})? outPxSize;
 
     if (hasCaptions) {
       final playRes = await _probeAssPlayRes(
         baseVideo,
         aspectRatioMode: aspectRatioMode,
       );
+      captionPlayRes = playRes;
       tempAssDir = await Directory.systemTemp.createTemp('ff_tl_ass_');
-      tempAssPath = p.join(tempAssDir.path, 'captions.ass');
-      await generateMultiTrackAnimatedAssFile(
+      colorEmojiOverlay = await _buildColorEmojiOverlayConcat(
         allCaptionTracks,
-        tempAssPath,
+        tempAssDir.path,
         playResX: playRes.playResX,
         playResY: playRes.playResY,
       );
+      if (colorEmojiOverlay != null) {
+        outPxSize = await _resolveOutputPixelSize(
+          baseVideo,
+          targetHeight: targetHeight,
+          aspectRatioMode: aspectRatioMode,
+        );
+      }
+      final useAss = colorEmojiOverlay == null ||
+          colorEmojiOverlay.hasNonEmojiAssCaptions;
+      if (useAss) {
+        tempAssPath = p.join(tempAssDir.path, 'captions.ass');
+        await generateMultiTrackAnimatedAssFile(
+          allCaptionTracks,
+          tempAssPath,
+          playResX: playRes.playResX,
+          playResY: playRes.playResY,
+          skipEmojiCaptions: colorEmojiOverlay != null,
+        );
 
-      fontsDirParam = await _prepareMultiTrackFontsDir(
-        allCaptionTracks.map((t) => t.style).toList(),
-        tempAssDir.path,
-      );
+        fontsDirParam = await _prepareMultiTrackFontsDir(
+          allCaptionTracks.map((t) => t.style).toList(),
+          tempAssDir.path,
+        );
+      }
     }
 
     try {
@@ -1591,6 +2214,19 @@ class FFmpegService {
           }
           for (final aud in audioLayers) {
             args.addAll(['-i', aud.content]);
+          }
+          final int? emojiInputIdx = colorEmojiOverlay != null
+              ? (1 + imageLayers.length + audioLayers.length)
+              : null;
+          if (colorEmojiOverlay != null) {
+            args.addAll([
+              '-f',
+              'concat',
+              '-safe',
+              '0',
+              '-i',
+              colorEmojiOverlay.concatPath,
+            ]);
           }
 
           final filters = <String>[];
@@ -1990,12 +2626,28 @@ class FFmpegService {
             vLabel = nextV;
           }
 
-          // 4. Non-Destructive C1 Animated Captions Track
+          // 4. Non-Destructive Multi-Track Animated Captions (ASS + 100% Full-Color Emoji PNG Overlay)
           if (hasCaptions && tempAssPath != null) {
             final safeAss =
                 tempAssPath.replaceAll('\\', '/').replaceAll(':', '\\:');
             filters.add("[$vLabel]ass='$safeAss'$fontsDirParam[v_cap]");
             vLabel = 'v_cap';
+          }
+          if (colorEmojiOverlay != null &&
+              emojiInputIdx != null &&
+              captionPlayRes != null &&
+              outPxSize != null) {
+            final needScale = outPxSize.width != captionPlayRes.playResX ||
+                outPxSize.height != captionPlayRes.playResY;
+            filters.add(
+              needScale
+                  ? '[$emojiInputIdx:v]scale=${outPxSize.width}:${outPxSize.height}:flags=bilinear,format=rgba[emo_s]'
+                  : '[$emojiInputIdx:v]format=rgba[emo_s]',
+            );
+            filters.add(
+              '[$vLabel][emo_s]overlay=0:0:eof_action=pass:shortest=0:format=auto[v_emo]',
+            );
+            vLabel = 'v_emo';
           }
 
           // 5. Audio Mixing + Optional Auto-Ducking
