@@ -2280,7 +2280,8 @@ class _HomeScreenState extends State<HomeScreen>
     required int totalBlocks,
   }) {
     final hasQuery = _capFindController.text.isNotEmpty;
-    final matches = hasQuery ? _findCaptionMatches() : const [];
+    final List<({String trackId, CaptionItem cap, int count})> matches =
+        hasQuery ? _findCaptionMatches() : const [];
     final totalOccurrences = matches.fold<int>(0, (s, m) => s + m.count);
     final dir = editStyle.isRtl ? TextDirection.rtl : TextDirection.ltr;
 
