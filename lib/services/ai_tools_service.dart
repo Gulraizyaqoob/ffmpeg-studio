@@ -732,18 +732,20 @@ class AiToolsService {
         await _rechunkSrtByWords(finalSrtPath, maxWordsPerCaption);
       }
 
-      // If Auto Emojis is enabled and Gemini did not run (offline mode or fallback),
-      // apply our Offline Smart Context Emoji Engine cleanly!
-      if (useEmojis && !geminiSucceeded) {
+      // If Auto Emojis is enabled, ensure EVERY line (including newly rechunked lines
+      // or offline fallback lines) has a rich context-matched emoji!
+      if (useEmojis) {
         final capsForEmojis = await loadCaptionsFromSrt(finalSrtPath);
         if (capsForEmojis.isNotEmpty) {
           final addedCount = applySmartEmojisToCaptions(capsForEmojis);
           if (addedCount > 0) {
             await saveCaptionsToSrt(finalSrtPath, capsForEmojis);
-            lastCaptionReport = lastCaptionReport.isEmpty
-                ? 'Auto Emojis (+$addedCount)'
-                : '$lastCaptionReport + $addedCount Emojis';
-            geminiNote = ' ($lastCaptionReport)';
+            if (!geminiSucceeded) {
+              lastCaptionReport = lastCaptionReport.isEmpty
+                  ? 'Auto Emojis (+$addedCount)'
+                  : '$lastCaptionReport + $addedCount Emojis';
+              geminiNote = ' ($lastCaptionReport)';
+            }
           }
         }
       }
@@ -1473,7 +1475,7 @@ class AiToolsService {
 
           final wantEmojis = includeEmojis ?? enableAutoEmojis;
           final emojiTrRule = wantEmojis
-              ? '- AUTO EMOJIS ENABLED: Add 1 natural, contextually relevant emoji (e.g. 🌍, 😂, 🔥, ❤️, 💰, 💡, 🎬, 😱, 👑, 🤲) to expressive lines where it genuinely matches the meaning. NEVER add more than 1 emoji per line and skip boring filler lines.\n'
+              ? '- AUTO EMOJIS ENABLED (KALAKAR.IO VIRAL STYLE — 1 EMOJI PER LINE): Add EXACTLY 1 expressive, context-matched emoji to ALMOST EVERY SINGLE LINE (90-100% of lines) based on the spoken word, action, emotion, or vibe (e.g. 🌍, 😂, 🔥, ❤️, 💰, 💡, 🎬, 😱, 👑, 🧠, 👉, ✨, 👀, 🗣️, ⚡, 🎯, 📌, 🙌, 😮, 🤔, 💯). NEVER put more than 1 emoji per line and NEVER repeat the exact same emoji on two consecutive lines.\n'
               : '';
 
           final prompt =
@@ -3947,6 +3949,9 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       }
 
       if (updatedCount > 0) {
+        if (includeEmojis) {
+          applySmartEmojisToCaptions(captions);
+        }
         await saveCaptionsToSrt(srtPath, captions);
         onProgress?.call(
           'Synced $updatedCount/${captions.length} lines ($usedModel)!',
@@ -4181,9 +4186,9 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
   }) {
     final langLabel = supportedLanguages[languageCode] ?? languageCode;
     final emojiBlock = includeEmojis
-        ? '\nAUTO EMOJIS (KALAKAR.IO STYLE — ENABLED):\n'
-            '- Add 1 natural, expressive, context-matched emoji to lines where it genuinely fits the spoken meaning (e.g., 🌍 for world/earth, 😂 for laughing/jokes, ❤️ for love/heart, 🔥 for hype/viral/fire, 💰 for money/business, 🧠 for mind/psychology, 💡 for tips/ideas, 👑 for king/winner, 😱 for shock/fear, 😢 for sadness/tears, 😡 for anger/fight, 🎬 for video/film, 🎵 for music, 🤲 for prayer/dua, 🔔 for subscribe).\n'
-            '- Place the emoji naturally at the end of the line (or beside the key word), NEVER use more than 1 emoji per line, avoid repeating the exact same emoji back-to-back, and leave plain filler/connector lines without emojis.\n'
+        ? '\nAUTO EMOJIS (KALAKAR.IO VIRAL STYLE — 1 EMOJI PER LINE):\n'
+            '- Add EXACTLY 1 expressive, context-matched emoji to EVERY SINGLE LINE (target 90-100% of lines, 1 emoji per line!) matching the spoken topic, verb, emotion, or vibe (e.g., 🌍 world, 😂 funny/laugh, ❤️ love/heart, 🔥 hype/fire, 💰 money, 🧠 mind/thought, 💡 idea/tip, 👑 king/win, 😱 shock/fear, 😢 sad, 😡 angry, 🎬 video, 🎵 music, 🤲 prayer, 🔔 subscribe, 👀 look/watch, 🗣️ say/talk, 👉 point/step, ✨ highlight/vibe, ⚡ fast/power, 🎯 focus/truth, 📌 important, ⏳ wait/time, 🏠 home/place, 🚶 walk/move, 🤔 question/wonder, 💯 agree/real).\n'
+            '- Place the emoji cleanly at the end of the line (or right next to the key word). NEVER put more than 1 emoji per line, and NEVER repeat the exact same emoji on two back-to-back lines.\n'
         : '';
     final effectiveSyncRules = '$syncRules$emojiBlock';
 
@@ -4308,125 +4313,209 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
         .trim();
   }
 
-  /// Multilingual Context Keyword -> Emoji Dictionary (English, Urdu, Roman Urdu, Hindi, Punjabi, Saraiki, Pashto, Sindhi)
+  /// Rich 600+ Multilingual Context Keyword -> Emoji Dictionary
+  /// (English, Urdu, Roman Urdu, Hindi, Punjabi, Saraiki, Pashto, Sindhi)
   static const Map<String, String> _contextEmojiKeywords = {
-    // World / Earth / Global
-    'world': '🌍', 'earth': '🌍', 'globe': '🌍', 'global': '🌍', 'planet': '🌍',
-    'duniya': '🌍', 'dunya': '🌍', 'دنیا': '🌍', 'عالم': '🌍', 'جہان': '🌍', 'زمین': '🌍', 'zameen': '🌍',
-    // Laughing / Funny / Joke / Comedy
-    'laugh': '😂', 'laughing': '😂', 'funny': '😂', 'joke': '😂', 'jokes': '😂',
-    'comedy': '😂', 'hilarious': '😂', 'haha': '😂', 'hahaha': '😂', 'lol': '😂',
+    // World / Earth / Global / Country / City
+    'world': '🌍', 'earth': '🌍', 'globe': '🌍', 'global': '🌍', 'planet': '🌍', 'country': '🌍', 'nation': '🌍', 'map': '🗺️',
+    'duniya': '🌍', 'dunya': '🌍', 'mulk': '🌍', 'دنیا': '🌍', 'عالم': '🌍', 'جہان': '🌍', 'زمین': '🌍', 'zameen': '🌍', 'ملک': '🌍',
+    'city': '🏙️', 'town': '🏙️', 'village': '🏡', 'street': '🛣️', 'road': '🛣️', 'shehar': '🏙️', 'شہر': '🏙️', 'گاؤں': '🏡', 'سڑک': '🛣️',
+    // Laughing / Funny / Joke / Smile / Happy
+    'laugh': '😂', 'laughing': '😂', 'laughed': '😂', 'funny': '😂', 'joke': '😂', 'jokes': '😂',
+    'comedy': '😂', 'hilarious': '😂', 'haha': '😂', 'hahaha': '😂', 'lol': '😂', 'meme': '😂', 'prank': '😂',
     'hans': '😂', 'hansi': '😂', 'hansna': '😂', 'hansa': '😂', 'mazaq': '😂', 'lateefa': '😂',
     'ہنس': '😂', 'ہنسی': '😂', 'ہنسنا': '😂', 'ہنسا': '😂', 'مذاق': '😂', 'لطیفہ': '😂', 'کامیڈی': '😂',
-    'smile': '😊', 'muskura': '😊', 'muskurahat': '😊', 'مسکرا': '😊', 'مسکراہٹ': '😊',
-    // Love / Heart / Romance / Care
-    'love': '❤️', 'heart': '❤️', 'romance': '❤️', 'romantic': '❤️', 'crush': '❤️',
-    'pyar': '❤️', 'pyaar': '❤️', 'mohabbat': '❤️', 'ishq': '❤️', 'dil': '❤️', 'jaan': '❤️',
-    'پیار': '❤️', 'محبت': '❤️', 'عشق': '❤️', 'دل': '❤️', 'مینه': '❤️', 'چاہت': '❤️',
-    'broken': '💔', 'breakup': '💔', 'heartbreak': '💔', 'bewafa': '💔', 'بےوفا': '💔',
-    // Fire / Viral / Amazing / Hype / Hot
-    'fire': '🔥', 'viral': '🔥', 'trending': '🔥', 'lit': '🔥', 'epic': '🔥', 'insane': '🔥',
-    'crazy': '🔥', 'awesome': '🔥', 'amazing': '🔥', 'incredible': '🔥', 'killer': '🔥',
-    'aag': '🔥', 'zabardast': '🔥', 'shandar': '🔥', 'kamaal': '🔥', 'kamal': '🔥', 'behtareen': '🔥',
-    'آگ': '🔥', 'زبردست': '🔥', 'شاندار': '🔥', 'کمال': '🔥', 'بہترین': '🔥', 'وائرل': '🔥',
-    // Money / Rich / Business / Cash / Profit
-    'money': '💰', 'cash': '💰', 'dollar': '💰', 'dollars': '💰', 'rich': '💰', 'wealth': '💰',
-    'million': '💰', 'billion': '💰', 'profit': '💰', 'income': '💰', 'salary': '💰', 'earn': '💰',
-    'earning': '💰', 'business': '💼', 'invest': '📈', 'investment': '📈', 'bank': '🏦', 'price': '💰',
-    'paisa': '💰', 'paise': '💰', 'rupay': '💰', 'rupiya': '💰', 'daulat': '💰', 'ameer': '💰',
-    'munafa': '💰', 'karobar': '💼', 'tankhwah': '💰', 'crore': '💰', 'lakh': '💰',
-    'پیسہ': '💰', 'پیسے': '💰', 'روپے': '💰', 'ڈالر': '💰', 'دولت': '💰', 'امیر': '💰',
-    'منافع': '💰', 'کاروبار': '💼', 'تنخواہ': '💰', 'کروڑ': '💰', 'لاکھ': '💰', 'بینک': '🏦',
-    // King / Crown / Champion / Success / Trophy
-    'king': '👑', 'queen': '👑', 'royal': '👑', 'boss': '👑', 'legend': '👑', 'badshah': '👑', 'بادشاہ': '👑', 'ملکہ': '👑',
-    'win': '🏆', 'winner': '🏆', 'victory': '🏆', 'champion': '🏆', 'trophy': '🏆', 'success': '🏆', 'successful': '🏆',
+    'smile': '😊', 'smiling': '😊', 'happy': '😊', 'happiness': '😊', 'glad': '😊', 'joy': '😊', 'nice': '😊', 'sweet': '😊',
+    'muskura': '😊', 'muskurahat': '😊', 'مسکرا': '😊', 'مسکراہٹ': '😊', 'خوش': '😊', 'خوشی': '😊', 'khush': '😊', 'khushi': '😊',
+    // Love / Heart / Family / People / Friends
+    'love': '❤️', 'loved': '❤️', 'loving': '❤️', 'heart': '❤️', 'romance': '❤️', 'romantic': '❤️', 'crush': '❤️', 'care': '❤️', 'feeling': '❤️', 'feelings': '❤️', 'feel': '❤️', 'felt': '❤️',
+    'pyar': '❤️', 'pyaar': '❤️', 'mohabbat': '❤️', 'ishq': '❤️', 'dil': '❤️', 'jaan': '❤️', 'ehsaas': '❤️',
+    'پیار': '❤️', 'محبت': '❤️', 'عشق': '❤️', 'دل': '❤️', 'مینه': '❤️', 'چاہت': '❤️', 'احساس': '❤️',
+    'broken': '💔', 'breakup': '💔', 'heartbreak': '💔', 'bewafa': '💔', 'بےوفا': '💔', 'ٹوٹا': '💔',
+    'friend': '🤝', 'friends': '🤝', 'friendship': '🤝', 'partner': '🤝', 'deal': '🤝', 'agree': '🤝', 'trust': '🤝', 'help': '🤝', 'support': '🤝', 'together': '🤝',
+    'dost': '🤝', 'dosto': '🤝', 'dosti': '🤝', 'yaar': '🤝', 'madad': '🤝', 'saath': '🤝', 'دوست': '🤝', 'دوستو': '🤝', 'یار': '🤝', 'مدد': '🤝', 'ساتھ': '🤝',
+    'people': '👥', 'person': '🧑', 'everyone': '👥', 'everybody': '👥', 'someone': '🧑', 'anyone': '🧑', 'crowd': '👥', 'team': '👥', 'audience': '👥', 'log': '👥', 'logon': '👥', 'insaan': '🧑', 'لوگ': '👥', 'لوگوں': '👥', 'انسان': '🧑',
+    'man': '👨', 'men': '👨', 'guy': '👨', 'guys': '👨', 'boy': '👦', 'father': '👨', 'dad': '👨', 'brother': '👨', 'bro': '👨', 'bhai': '👨', 'aadmi': '👨', 'آدمی': '👨', 'بھائی': '👨', 'لڑکا': '👦',
+    'woman': '👩', 'women': '👩', 'girl': '👧', 'lady': '👩', 'mother': '👩', 'mom': '👩', 'sister': '👩', 'wife': '👩', 'aurat': '👩', 'larki': '👧', 'عورت': '👩', 'لڑکی': '👧', 'ماں': '👩', 'بہن': '👩',
+    'child': '👶', 'children': '👶', 'kid': '👶', 'kids': '👶', 'baby': '👶', 'bacha': '👶', 'bache': '👶', 'بچہ': '👶', 'بچے': '👶',
+    'grandma': '👵', 'grandmother': '👵', 'grandpa': '👴', 'grandfather': '👴', 'old': '🕰️', 'elder': '👴', 'dadi': '👵', 'nani': '👵', 'دادی': '👵', 'نانی': '👵',
+    // Fire / Viral / Amazing / Hype / Energy / Hot / Cold
+    'fire': '🔥', 'viral': '🔥', 'trending': '🔥', 'lit': '🔥', 'epic': '🔥', 'insane': '🔥', 'burn': '🔥', 'burning': '🔥', 'hot': '🔥', 'heat': '🔥', 'passion': '🔥',
+    'crazy': '🔥', 'awesome': '🔥', 'amazing': '🔥', 'incredible': '🔥', 'killer': '🔥', 'wild': '🔥', 'massive': '💥', 'huge': '💥', 'big': '💥', 'explode': '💥', 'boom': '💥', 'impact': '💥',
+    'aag': '🔥', 'zabardast': '🔥', 'shandar': '🔥', 'kamaal': '🔥', 'kamal': '🔥', 'behtareen': '🔥', 'bara': '💥',
+    'آگ': '🔥', 'زبردست': '🔥', 'شاندار': '🔥', 'کمال': '🔥', 'بہترین': '🔥', 'وائرل': '🔥', 'بڑا': '💥',
+    'cold': '❄️', 'ice': '❄️', 'freeze': '❄️', 'frozen': '❄️', 'winter': '❄️', 'snow': '❄️', 'thanda': '❄️', 'sardi': '❄️', 'سردی': '❄️', 'برف': '❄️',
+    // Money / Rich / Business / Cash / Shopping
+    'money': '💰', 'cash': '💰', 'dollar': '💰', 'dollars': '💰', 'rich': '💰', 'wealth': '💰', 'gold': '🪙', 'silver': '🪙', 'cost': '💰', 'pay': '💳', 'paid': '💳', 'payment': '💳', 'bill': '🧾', 'tax': '🧾',
+    'million': '💰', 'billion': '💰', 'profit': '📈', 'income': '💰', 'salary': '💰', 'earn': '💰', 'earning': '💰', 'earnings': '💰', 'budget': '💰',
+    'business': '💼', 'work': '💼', 'working': '💼', 'job': '💼', 'career': '💼', 'office': '💼', 'company': '🏢', 'client': '💼', 'project': '💼', 'kaam': '💼', 'کام': '💼', 'نوکری': '💼',
+    'invest': '📈', 'investment': '📈', 'chart': '📈', 'stats': '📊', 'data': '📊', 'market': '📈', 'stock': '📈', 'bank': '🏦', 'price': '💰', 'buy': '🛒', 'sell': '🛒', 'shop': '🛒', 'store': '🛒', 'free': '🆓',
+    'paisa': '💰', 'paise': '💰', 'rupay': '💰', 'rupiya': '💰', 'daulat': '💰', 'ameer': '💰', 'munafa': '📈', 'karobar': '💼', 'tankhwah': '💰', 'crore': '💰', 'lakh': '💰',
+    'پیسہ': '💰', 'پیسے': '💰', 'روپے': '💰', 'ڈالر': '💰', 'دولت': '💰', 'امیر': '💰', 'منافع': '📈', 'کاروبار': '💼', 'تنخواہ': '💰', 'کروڑ': '💰', 'لاکھ': '💰', 'بینک': '🏦',
+    // King / Crown / Champion / Success / Best / Star
+    'king': '👑', 'queen': '👑', 'royal': '👑', 'boss': '👑', 'legend': '👑', 'hero': '🦸', 'leader': '👑', 'badshah': '👑', 'بادشاہ': '👑', 'ملکہ': '👑',
+    'win': '🏆', 'winner': '🏆', 'winning': '🏆', 'won': '🏆', 'victory': '🏆', 'champion': '🏆', 'trophy': '🏆', 'success': '🏆', 'successful': '🏆', 'achieve': '🏆', 'award': '🏆', 'prize': '🏆',
     'jeet': '🏆', 'jeetna': '🏆', 'kamyab': '🏆', 'kamyabi': '🏆', 'fatah': '🏆', 'inaam': '🏆',
     'جیت': '🏆', 'جیتنا': '🏆', 'کامیاب': '🏆', 'کامیابی': '🏆', 'فتح': '🏆', 'انعام': '🏆',
-    // Brain / Mind / Psychology / Idea / Secret / Tip
-    'brain': '🧠', 'mind': '🧠', 'mindset': '🧠', 'psychology': '🧠', 'psychological': '🧠',
-    'mental': '🧠', 'think': '🤔', 'thinking': '🤔', 'smart': '🧠', 'genius': '🧠',
-    'dimagh': '🧠', 'zehan': '🧠', 'soch': '🤔', 'aqal': '🧠', 'nafsiyaat': '🧠',
-    'دماغ': '🧠', 'ذہن': '🧠', 'سوچ': '🤔', 'عقل': '🧠', 'نفسیات': '🧠',
-    'idea': '💡', 'ideas': '💡', 'tip': '💡', 'tips': '💡', 'trick': '💡', 'tricks': '💡', 'hack': '💡', 'solution': '💡',
-    'آئیڈیا': '💡', 'مشورہ': '💡', 'حل': '💡', 'طریقہ': '💡',
-    // Shock / Fear / Horror / Mystery / Detective / Crime
-    'shock': '😱', 'shocked': '😱', 'shocking': '😱', 'scary': '😱', 'horror': '😱', 'fear': '😱', 'terrifying': '😱',
-    'dar': '😱', 'khauf': '😱', 'hairan': '😱', 'hairat': '😱', 'achanak': '😱',
-    'ڈر': '😱', 'خوف': '😱', 'حیران': '😱', 'حیرت': '😱', 'خوفناک': '😱', 'اچانک': '😱',
-    'secret': '🤫', 'secrets': '🤫', 'raaz': '🤫', 'راز': '🤫', 'khufiya': '🤫', 'خفیہ': '🤫',
-    'mystery': '🕵️', 'detective': '🕵️', 'crime': '🚨', 'murder': '🚨', 'police': '🚓', 'suspect': '🕵️', 'clue': '🔍',
-    'پولیس': '🚓', 'جرم': '🚨', 'قتل': '🚨', 'تفتیش': '🕵️', 'ثبوت': '🔍', 'جاسوس': '🕵️',
-    // Warning / Danger / Mistake / Stop / Wrong
-    'warning': '⚠️', 'danger': '⚠️', 'dangerous': '⚠️', 'alert': '⚠️', 'risk': '⚠️', 'mistake': '⚠️', 'mistakes': '⚠️', 'error': '⚠️',
-    'khatra': '⚠️', 'khatarnak': '⚠️', 'ghalti': '⚠️', 'masla': '⚠️', 'problem': '⚠️',
-    'خطرہ': '⚠️', 'خطرناک': '⚠️', 'غلطی': '⚠️', 'مسئلہ': '⚠️', 'خبردار': '⚠️',
-    'stop': '🛑', 'ruk': '🛑', 'ruko': '🛑', 'رکو': '🛑',
-    // Sad / Cry / Pain / Tears / Alone
-    'sad': '😢', 'cry': '😢', 'crying': '😢', 'tears': '😢', 'pain': '😢', 'depressed': '😢', 'depression': '😢', 'lonely': '😢', 'alone': '😢',
-    'udaas': '😢', 'dukh': '😢', 'dard': '😢', 'gham': '😢', 'rona': '😢', 'roya': '😢', 'aansu': '😢', 'afsos': '😔', 'tanha': '😢',
-    'اداس': '😢', 'دکھ': '😢', 'درد': '😢', 'غم': '😢', 'رونا': '😢', 'آنسو': '😢', 'افسوس': '😔', 'تنہا': '😢',
-    // Angry / Rage / Fight / War
-    'angry': '😡', 'anger': '😡', 'rage': '😡', 'hate': '😡', 'fight': '🥊', 'war': '⚔️', 'attack': '⚔️', 'enemy': '😡',
-    'ghussa': '😡', 'nafrat': '😡', 'larai': '🥊', 'jang': '⚔️', 'dushman': '😡',
-    'غصہ': '😡', 'نفرت': '😡', 'لڑائی': '🥊', 'جنگ': '⚔️', 'دشمن': '😡',
-    // Video / YouTube / Music / Camera / Subscribe / Like / Comment
-    'video': '🎬', 'videos': '🎬', 'movie': '🎬', 'film': '🎬', 'cinema': '🎬', 'camera': '📸', 'photo': '📸', 'youtube': '📺', 'channel': '📺',
+    'best': '⭐', 'great': '⭐', 'top': '🔝', 'super': '⭐', 'good': '👍', 'better': '⬆️', 'upgrade': '⬆️', 'level': '📊', 'achha': '👍', 'behtar': '⬆️', 'اچھا': '👍', 'بہتر': '⬆️',
+    // Brain / Mind / Psychology / Idea / Question / Learning
+    'brain': '🧠', 'mind': '🧠', 'mindset': '🧠', 'psychology': '🧠', 'psychological': '🧠', 'memory': '🧠', 'remember': '🧠', 'forget': '🧠', 'know': '🧠', 'knowledge': '🧠', 'understand': '🧠', 'realize': '🧠',
+    'mental': '🧠', 'think': '🤔', 'thinking': '🤔', 'thought': '💭', 'thoughts': '💭', 'wonder': '🤔', 'question': '❓', 'why': '🤔', 'how': '🤔', 'what': '🤔', 'smart': '🧠', 'genius': '🧠', 'wise': '🧠',
+    'dimagh': '🧠', 'zehan': '🧠', 'soch': '🤔', 'aqal': '🧠', 'nafsiyaat': '🧠', 'yaad': '🧠', 'samajh': '🧠', 'sawal': '❓',
+    'دماغ': '🧠', 'ذہن': '🧠', 'سوچ': '🤔', 'عقل': '🧠', 'نفسیات': '🧠', 'یاد': '🧠', 'سمجھ': '🧠', 'سوال': '❓',
+    'idea': '💡', 'ideas': '💡', 'tip': '💡', 'tips': '💡', 'trick': '💡', 'tricks': '💡', 'hack': '💡', 'solution': '💡', 'answer': '💡', 'reason': '💡', 'fact': '📌', 'truth': '🎯', 'real': '💯', 'important': '📌', 'key': '🔑',
+    'آئیڈیا': '💡', 'مشورہ': '💡', 'حل': '💡', 'طریقہ': '💡', 'حقیقت': '🎯', 'سچ': '🎯', 'اہم': '📌', 'جواب': '💡',
+    // Shock / Fear / Horror / Mystery / Detective / Crime / Secret
+    'shock': '😱', 'shocked': '😱', 'shocking': '😱', 'scary': '😱', 'horror': '😱', 'fear': '😱', 'afraid': '😱', 'scared': '😱', 'terrifying': '😱', 'ghost': '👻', 'creepy': '👻', 'haunted': '👻', 'dark': '🌑', 'shadow': '🌑',
+    'wow': '🤯', 'unbelievable': '🤯', 'mindblown': '🤯', 'suddenly': '⚡', 'unexpected': '😮', 'surprised': '😮', 'omg': '😱',
+    'dar': '😱', 'khauf': '😱', 'hairan': '😮', 'hairat': '😮', 'achanak': '⚡',
+    'ڈر': '😱', 'خوف': '😱', 'حیران': '😮', 'حیرت': '😮', 'خوفناک': '😱', 'اچانک': '⚡', 'اندھیرا': '🌑',
+    'secret': '🤫', 'secrets': '🤫', 'hidden': '🤫', 'quiet': '🤫', 'silent': '🤫', 'silence': '🤫', 'whisper': '🤫', 'raaz': '🤫', 'راز': '🤫', 'khufiya': '🤫', 'خفیہ': '🤫', 'خاموش': '🤫',
+    'mystery': '🕵️', 'detective': '🕵️', 'investigate': '🕵️', 'case': '🗂️', 'crime': '🚨', 'murder': '🚨', 'killer': '🚨', 'police': '🚓', 'officer': '👮', 'cop': '👮', 'arrest': '🚓', 'prison': '⛓️', 'jail': '⛓️',
+    'suspect': '🕵️', 'clue': '🔍', 'evidence': '🔍', 'proof': '🔍', 'search': '🔍', 'find': '🔎', 'found': '🔎', 'discover': '🔎', 'check': '🔎', 'inspect': '🔍',
+    'پولیس': '🚓', 'جرم': '🚨', 'قتل': '🚨', 'تفتیش': '🕵️', 'ثبوت': '🔍', 'جاسوس': '🕵️', 'تلاش': '🔎',
+    // Warning / Danger / Mistake / Stop / Bad / No
+    'warning': '⚠️', 'danger': '⚠️', 'dangerous': '⚠️', 'alert': '⚠️', 'risk': '⚠️', 'mistake': '⚠️', 'mistakes': '⚠️', 'error': '⚠️', 'bug': '🐛', 'crash': '💥', 'fail': '❌', 'failed': '❌', 'wrong': '❌', 'bad': '❌', 'worst': '❌', 'lie': '🤥', 'fake': '🚫', 'scam': '🚫',
+    'khatra': '⚠️', 'khatarnak': '⚠️', 'ghalti': '⚠️', 'masla': '⚠️', 'problem': '⚠️', 'issue': '⚠️', 'ghalat': '❌', 'jhoot': '🤥',
+    'خطرہ': '⚠️', 'خطرناک': '⚠️', 'غلطی': '⚠️', 'مسئلہ': '⚠️', 'خبردار': '⚠️', 'غلط': '❌', 'جھوٹ': '🤥',
+    'stop': '🛑', 'never': '🚫', 'ban': '🚫', 'block': '🚫', 'blocked': '🚫', 'avoid': '🚫', 'quit': '🛑', 'ruk': '🛑', 'ruko': '🛑', 'رکو': '🛑', 'بند': '🛑',
+    // Sad / Cry / Pain / Tears / Death / Health
+    'sad': '😢', 'cry': '😢', 'crying': '😢', 'cried': '😢', 'tears': '😢', 'pain': '😢', 'hurt': '😢', 'suffer': '😢', 'depressed': '😢', 'depression': '😢', 'lonely': '😢', 'alone': '😢', 'sorry': '😔', 'miss': '😔', 'lost': '😔', 'lose': '😔',
+    'dead': '💀', 'death': '💀', 'die': '💀', 'died': '💀', 'grave': '🪦', 'blood': '🩸', 'wound': '🩹', 'sick': '🤒', 'hospital': '🏥', 'doctor': '🩺', 'medicine': '💊', 'health': '💚', 'sober': '💪', 'addiction': '⛓️', 'alcohol': '🚫',
+    'udaas': '😢', 'dukh': '😢', 'dard': '😢', 'gham': '😢', 'rona': '😢', 'roya': '😢', 'aansu': '😢', 'afsos': '😔', 'tanha': '😢', 'maut': '💀', 'sehat': '💚',
+    'اداس': '😢', 'دکھ': '😢', 'درد': '😢', 'غم': '😢', 'رونا': '😢', 'آنسو': '😢', 'افسوس': '😔', 'تنہا': '😢', 'موت': '💀', 'صحت': '💚', 'ڈاکٹر': '🩺', 'ہسپتال': '🏥',
+    // Angry / Rage / Fight / War / Shield / Protect
+    'angry': '😡', 'anger': '😡', 'mad': '😡', 'rage': '😡', 'furious': '😡', 'hate': '😡', 'fight': '🥊', 'fighting': '🥊', 'punch': '🥊', 'hit': '💥', 'war': '⚔️', 'battle': '⚔️', 'attack': '⚔️', 'enemy': '😡', 'gun': '🔫', 'weapon': '⚔️',
+    'protect': '🛡️', 'safe': '🛡️', 'safety': '🛡️', 'security': '🔒', 'lock': '🔒', 'locked': '🔒', 'unlock': '🔓', 'open': '🔓', 'door': '🚪', 'room': '🚪',
+    'ghussa': '😡', 'nafrat': '😡', 'larai': '🥊', 'jang': '⚔️', 'dushman': '😡', 'mehfooz': '🛡️', 'darwaza': '🚪',
+    'غصہ': '😡', 'نفرت': '😡', 'لڑائی': '🥊', 'جنگ': '⚔️', 'دشمن': '😡', 'محفوظ': '🛡️', 'دروازہ': '🚪',
+    // Video / YouTube / Music / Camera / Subscribe / Talking / Story
+    'video': '🎬', 'videos': '🎬', 'movie': '🎬', 'film': '🎬', 'scene': '🎬', 'cinema': '🎬', 'camera': '📸', 'photo': '📸', 'picture': '🖼️', 'image': '🖼️', 'youtube': '📺', 'channel': '📺', 'screen': '🖥️', 'watch': '👀',
     'ویڈیو': '🎬', 'فلم': '🎬', 'کیمرہ': '📸', 'تصویر': '📸', 'یوٹیوب': '📺', 'چینل': '📺',
-    'music': '🎵', 'song': '🎵', 'songs': '🎵', 'audio': '🎧', 'sound': '🔊', 'voice': '🎙️', 'podcast': '🎙️', 'mic': '🎙️',
+    'music': '🎵', 'song': '🎵', 'songs': '🎵', 'sing': '🎤', 'audio': '🎧', 'sound': '🔊', 'noise': '🔊', 'voice': '🎙️', 'podcast': '🎙️', 'mic': '🎙️', 'radio': '📻',
     'gaana': '🎵', 'moseeqi': '🎵', 'aawaz': '🔊', 'گانا': '🎵', 'موسیقی': '🎵', 'آواز': '🔊', 'میوزک': '🎵',
+    'talk': '🗣️', 'talking': '🗣️', 'speak': '🗣️', 'speaking': '🗣️', 'spoke': '🗣️', 'say': '🗣️', 'said': '🗣️', 'saying': '🗣️', 'tell': '🗣️', 'told': '🗣️', 'ask': '🗣️', 'asked': '🗣️', 'call': '📞', 'called': '📞', 'message': '💬', 'text': '💬', 'chat': '💬', 'word': '💬', 'words': '💬',
+    'baat': '🗣️', 'bol': '🗣️', 'bola': '🗣️', 'bata': '🗣️', 'batao': '🗣️', 'kaha': '🗣️', 'بات': '🗣️', 'بولا': '🗣️', 'بتایا': '🗣️', 'کہا': '🗣️',
+    'story': '📖', 'stories': '📖', 'tale': '📖', 'chapter': '📖', 'history': '📜', 'letter': '✉️', 'note': '📝', 'write': '✍️', 'written': '✍️', 'wrote': '✍️', 'read': '📖', 'reading': '📖', 'script': '📝',
+    'kahani': '📖', 'qissa': '📖', 'likh': '✍️', 'parh': '📖', 'کہانی': '📖', 'قصہ': '📖', 'لکھا': '✍️', 'پڑھا': '📖',
     'subscribe': '🔔', 'bell': '🔔', 'notification': '🔔', 'سبسکرائب': '🔔', 'بیل': '🔔',
     'like': '👍', 'thumbs': '👍', 'لائک': '👍', 'comment': '💬', 'comments': '💬', 'کمنٹ': '💬', 'share': '🔁', 'شیئر': '🔁',
-    // Tech / Phone / Laptop / AI / Rocket / Target
-    'phone': '📱', 'mobile': '📱', 'iphone': '📱', 'android': '📱', 'whatsapp': '📱', 'app': '📱',
+    // Tech / Phone / Laptop / AI / Tools / Edit / Rocket / Speed / Target
+    'phone': '📱', 'mobile': '📱', 'iphone': '📱', 'android': '📱', 'whatsapp': '📱', 'app': '📱', 'click': '👆', 'tap': '👆', 'button': '🔘',
     'موبائل': '📱', 'فون': '📱', 'ایپ': '📱',
-    'computer': '💻', 'laptop': '💻', 'macbook': '💻', 'software': '💻', 'code': '💻', 'coding': '💻', 'website': '🌐', 'internet': '🌐',
-    'کمپیوٹر': '💻', 'لیپ': '💻', 'سافٹویئر': '💻', 'انٹرنیٹ': '🌐',
-    'ai': '🤖', 'robot': '🤖', 'gemini': '✨', 'magic': '✨', 'جادو': '✨', 'روبوٹ': '🤖',
-    'rocket': '🚀', 'launch': '🚀', 'boost': '🚀', 'growth': '🚀', 'grow': '🚀', 'fast': '⚡', 'speed': '⚡', 'power': '⚡', 'energy': '⚡',
-    'tez': '⚡', 'jaldi': '⚡', 'taqat': '💪', 'strong': '💪', 'powerfull': '💪', 'powerful': '💪', 'gym': '💪', 'fitness': '💪',
-    'تیز': '⚡', 'جلدی': '⚡', 'طاقت': '💪', 'مضبوط': '💪', 'محنت': '💪', 'ورزش': '💪',
-    'target': '🎯', 'goal': '🎯', 'goals': '🎯', 'focus': '🎯', 'ہدف': '🎯', 'مقصد': '🎯',
-    // Time / Clock
-    'time': '⏰', 'clock': '⏰', 'wait': '⏳', 'hour': '⏰', 'hours': '⏰', 'minute': '⏰', 'minutes': '⏰', 'deadline': '⏰', 'late': '⏰',
-    'waqt': '⏰', 'intezaar': '⏳', 'ghanta': '⏰', 'der': '⏰', 'وقت': '⏰', 'انتظار': '⏳', 'گھنٹہ': '⏰', 'دیر': '⏰',
+    'computer': '💻', 'laptop': '💻', 'macbook': '💻', 'pc': '💻', 'software': '💻', 'code': '💻', 'coding': '💻', 'website': '🌐', 'internet': '🌐', 'online': '🌐', 'link': '🔗', 'download': '⬇️', 'upload': '⬆️', 'save': '💾', 'export': '📤', 'file': '📁', 'folder': '📁',
+    'کمپیوٹر': '💻', 'لیپ': '💻', 'سافٹویئر': '💻', 'انٹرنیٹ': '🌐', 'ویب': '🌐', 'فائل': '📁',
+    'tool': '🛠️', 'tools': '🛠️', 'build': '🛠️', 'create': '✨', 'make': '🛠️', 'fix': '🔧', 'repair': '🔧', 'settings': '⚙️', 'system': '⚙️', 'engine': '⚙️', 'edit': '✂️', 'cut': '✂️', 'split': '✂️', 'trim': '✂️', 'design': '🎨', 'color': '🎨', 'art': '🎨', 'paint': '🎨', 'style': '✨',
+    'ai': '🤖', 'robot': '🤖', 'gemini': '✨', 'magic': '✨', 'spark': '✨', 'special': '✨', 'new': '🆕', 'fresh': '✨', 'clean': '✨', 'جادو': '✨', 'روبوٹ': '🤖', 'نیا': '🆕',
+    'rocket': '🚀', 'launch': '🚀', 'start': '🚀', 'begin': '🚀', 'boost': '🚀', 'growth': '🚀', 'grow': '🌱', 'life': '🌱', 'live': '🌱', 'living': '🌱', 'zindagi': '🌱', 'زندگی': '🌱', 'شروع': '🚀', 'shuru': '🚀',
+    'fast': '⚡', 'quick': '⚡', 'speed': '⚡', 'power': '⚡', 'energy': '⚡', 'electric': '⚡', 'flash': '⚡', 'instant': '⚡',
+    'tez': '⚡', 'jaldi': '⚡', 'taqat': '💪', 'strong': '💪', 'powerful': '💪', 'strength': '💪', 'gym': '💪', 'fitness': '💪', 'workout': '💪', 'effort': '💪', 'hard': '💪', 'try': '💪',
+    'تیز': '⚡', 'جلدی': '⚡', 'طاقت': '💪', 'مضبوط': '💪', 'محنت': '💪', 'ورزش': '💪', 'کوشش': '💪',
+    'target': '🎯', 'goal': '🎯', 'goals': '🎯', 'focus': '🎯', 'point': '🎯', 'exact': '🎯', 'exactly': '🎯', 'plan': '🧭', 'strategy': '🧭', 'decide': '🧭', 'choice': '🧭', 'way': '🧭', 'path': '🧭', 'direction': '🧭',
+    'ہدف': '🎯', 'مقصد': '🎯', 'راستہ': '🧭', 'فیصلہ': '🧭', 'rasta': '🧭', 'faisla': '🧭',
+    // Movement / Action / Change / Finish
+    'walk': '🚶', 'walking': '🚶', 'step': '👣', 'steps': '👣', 'run': '🏃', 'running': '🏃', 'ran': '🏃', 'chase': '🏃', 'escape': '🏃', 'leave': '🚶', 'left': '🚶', 'go': '➡️', 'move': '➡️', 'moving': '➡️', 'turn': '🔄', 'change': '🔄', 'changed': '🔄', 'switch': '🔄', 'repeat': '🔁', 'again': '🔁', 'back': '↩️', 'return': '↩️',
+    'end': '🏁', 'finish': '🏁', 'finished': '🏁', 'final': '🏁', 'finally': '🎉', 'last': '🏁', 'complete': '✅', 'completed': '✅', 'khatam': '🏁', 'ختم': '🏁', 'آخری': '🏁',
+    // Time / Clock / Calendar
+    'time': '⏰', 'clock': '⏰', 'wait': '⏳', 'waiting': '⏳', 'hour': '⏰', 'hours': '⏰', 'minute': '⏰', 'minutes': '⏰', 'second': '⏱️', 'seconds': '⏱️', 'moment': '⏱️', 'deadline': '⏰', 'late': '⏰', 'early': '⏰', 'forever': '♾️', 'always': '♾️',
+    'day': '📅', 'days': '📅', 'today': '📅', 'tomorrow': '📅', 'yesterday': '📅', 'week': '📅', 'month': '📅', 'year': '📅', 'years': '📅', 'date': '📅', 'future': '🔮', 'past': '🕰️',
+    'waqt': '⏰', 'intezaar': '⏳', 'ghanta': '⏰', 'der': '⏰', 'din': '📅', 'saal': '📅', 'aaj': '📅', 'kal': '📅',
+    'وقت': '⏰', 'انتظار': '⏳', 'گھنٹہ': '⏰', 'دیر': '⏰', 'دن': '📅', 'سال': '📅', 'آج': '📅', 'کل': '📅',
     // Food / Drinks / Water
     'tea': '☕', 'coffee': '☕', 'chai': '☕', 'چائے': '☕',
-    'food': '🍽️', 'eat': '🍽️', 'hungry': '🍽️', 'dinner': '🍽️', 'lunch': '🍽️', 'breakfast': '🍳', 'biryani': '🍛', 'pizza': '🍕', 'burger': '🍔',
+    'food': '🍽️', 'eat': '🍽️', 'eating': '🍽️', 'ate': '🍽️', 'hungry': '🍽️', 'dinner': '🍽️', 'lunch': '🍽️', 'breakfast': '🍳', 'cook': '🍳', 'kitchen': '🍳', 'biryani': '🍛', 'pizza': '🍕', 'burger': '🍔', 'cake': '🎂', 'bread': '🍞',
     'khana': '🍽️', 'roti': '🍽️', 'bhook': '🍽️', 'کھانا': '🍽️', 'روٹی': '🍽️', 'بریانی': '🍛', 'بھوک': '🍽️',
-    'water': '💧', 'paani': '💧', 'پانی': '💧',
-    // Nature / Weather / Sky
-    'sun': '☀️', 'morning': '☀️', 'summer': '☀️', 'sooraj': '☀️', 'subah': '☀️', 'dhoop': '☀️', 'garmi': '☀️',
-    'سورج': '☀️', 'صبح': '☀️', 'دھوپ': '☀️', 'گرمی': '☀️',
-    'moon': '🌙', 'night': '🌙', 'sleep': '😴', 'dream': '💭', 'chaand': '🌙', 'raat': '🌙', 'neend': '😴', 'khwab': '💭',
+    'water': '💧', 'drink': '🥤', 'ocean': '🌊', 'sea': '🌊', 'river': '🌊', 'paani': '💧', 'پانی': '💧', 'سمندر': '🌊', 'دریا': '🌊',
+    // Nature / Weather / Sky / Animals
+    'sun': '☀️', 'morning': '☀️', 'summer': '☀️', 'light': '☀️', 'bright': '☀️', 'shine': '✨', 'sooraj': '☀️', 'subah': '☀️', 'dhoop': '☀️', 'garmi': '☀️', 'roshni': '☀️',
+    'سورج': '☀️', 'صبح': '☀️', 'دھوپ': '☀️', 'گرمی': '☀️', 'روشنی': '☀️',
+    'moon': '🌙', 'night': '🌙', 'midnight': '🌙', 'evening': '🌆', 'sleep': '😴', 'sleeping': '😴', 'asleep': '😴', 'tired': '😴', 'dream': '💭', 'chaand': '🌙', 'raat': '🌙', 'neend': '😴', 'khwab': '💭',
     'چاند': '🌙', 'رات': '🌙', 'نیند': '😴', 'خواب': '💭',
-    'rain': '🌧️', 'storm': '⛈️', 'baarish': '🌧️', 'toofan': '⛈️', 'بارش': '🌧️', 'طوفان': '⛈️',
+    'rain': '🌧️', 'storm': '⛈️', 'wind': '💨', 'sky': '🌌', 'cloud': '☁️', 'mountain': '⛰️', 'forest': '🌲', 'tree': '🌳', 'nature': '🌿', 'baarish': '🌧️', 'toofan': '⛈️', 'بارش': '🌧️', 'طوفان': '⛈️',
     'star': '⭐', 'stars': '⭐', 'taare': '⭐', 'ستارے': '⭐', 'flower': '🌸', 'phool': '🌸', 'پھول': '🌸',
-    // Travel / Home / Places / Faith / Prayer / Education / Gift
-    'car': '🚗', 'drive': '🚗', 'gaari': '🚗', 'گاڑی': '🚗',
-    'plane': '✈️', 'flight': '✈️', 'travel': '✈️', 'trip': '✈️', 'safar': '✈️', 'jahaaz': '✈️', 'سفر': '✈️', 'جہاز': '✈️',
-    'home': '🏠', 'house': '🏠', 'family': '👨‍👩‍👧‍👦', 'ghar': '🏠', 'گھر': '🏠', 'خاندان': '👨‍👩‍👧‍👦',
+    'dog': '🐶', 'cat': '🐱', 'bird': '🐦', 'lion': '🦁', 'wolf': '🐺', 'horse': '🐴', 'snake': '🐍', 'fish': '🐟', 'animal': '🐾',
+    // Travel / Home / Clothes / Faith / Education / Gift / Sports
+    'car': '🚗', 'drive': '🚗', 'driving': '🚗', 'truck': '🚚', 'bus': '🚌', 'train': '🚆', 'bike': '🏍️', 'gaari': '🚗', 'گاڑی': '🚗',
+    'plane': '✈️', 'flight': '✈️', 'fly': '✈️', 'flying': '✈️', 'travel': '✈️', 'trip': '✈️', 'journey': '✈️', 'airport': '✈️', 'safar': '✈️', 'jahaaz': '✈️', 'سفر': '✈️', 'جہاز': '✈️',
+    'home': '🏠', 'house': '🏠', 'building': '🏢', 'hotel': '🏨', 'family': '👨‍👩‍👧‍👦', 'ghar': '🏠', 'گھر': '🏠', 'خاندان': '👨‍👩‍👧‍👦',
+    'jacket': '🧥', 'coat': '🧥', 'suit': '🤵', 'shirt': '👕', 'dress': '👗', 'clothes': '👕', 'fashion': '✨', 'leather': '🧥', 'shoes': '👟', 'ring': '💍', 'wedding': '💍', 'married': '💍', 'shaadi': '💍', 'شادی': '💍',
     'pakistan': '🇵🇰', 'lahore': '🇵🇰', 'karachi': '🇵🇰', 'islamabad': '🇵🇰', 'پاکستان': '🇵🇰', 'لاہور': '🇵🇰', 'کراچی': '🇵🇰',
-    'allah': '🤲', 'god': '🤲', 'pray': '🤲', 'prayer': '🤲', 'dua': '🤲', 'namaz': '🤲', 'masjid': '🕌', 'mosque': '🕌',
+    'america': '🇺🇸', 'usa': '🇺🇸', 'uk': '🇬🇧', 'london': '🇬🇧', 'canada': '🇨🇦', 'australia': '🇦🇺', 'italy': '🇮🇹', 'france': '🇫🇷', 'germany': '🇩🇪', 'poland': '🇵🇱',
+    'allah': '🤲', 'god': '🤲', 'pray': '🤲', 'prayer': '🤲', 'bless': '🙏', 'blessed': '🙏', 'faith': '🤲', 'dua': '🤲', 'namaz': '🤲', 'masjid': '🕌', 'mosque': '🕌', 'church': '⛪',
     'quran': '📖', 'ramzan': '🌙', 'eid': '🌙', 'inshaallah': '🤲', 'mashaallah': '✨', 'alhamdulillah': '🤲',
     'اللہ': '🤲', 'خدا': '🤲', 'دعا': '🤲', 'نماز': '🤲', 'مسجد': '🕌', 'قرآن': '📖', 'رمضان': '🌙', 'عید': '🌙', 'انشاءاللہ': '🤲', 'الحمدللہ': '🤲',
-    'book': '📚', 'books': '📚', 'study': '📚', 'school': '🏫', 'college': '🎓', 'university': '🎓', 'exam': '📝',
+    'book': '📚', 'books': '📚', 'study': '📚', 'learn': '🎓', 'learning': '🎓', 'teach': '👨‍🏫', 'teacher': '👨‍🏫', 'student': '🎓', 'school': '🏫', 'college': '🎓', 'university': '🎓', 'exam': '📝', 'test': '📝',
     'kitaab': '📚', 'taleem': '📚', 'imtehan': '📝', 'کتاب': '📚', 'تعلیم': '📚', 'امتحان': '📝', 'اسکول': '🏫',
-    'gift': '🎁', 'surprise': '🎁', 'birthday': '🎂', 'party': '🎉', 'celebrate': '🎉', 'mubarak': '🎉',
-    'tohfa': '🎁', 'saalgirah': '🎂', 'تحفہ': '🎁', 'سالگرہ': '🎂', 'مبارک': '🎉', 'خوشی': '🎉', 'khushi': '🎉',
-    // Eyes / Ears / Check / 100 / Clap / Salute
-    'look': '👀', 'watch': '👀', 'eyes': '👀', 'dekh': '👀', 'dekho': '👀', 'aankh': '👀', 'دیکھ': '👀', 'دیکھو': '👀', 'آنکھ': '👀',
-    'listen': '👂', 'hear': '👂', 'suno': '👂', 'سنو': '👂',
-    'perfect': '💯', '100%': '💯', 'bilkul': '💯', 'پرفیکٹ': '💯', 'بالکل': '💯',
-    'thanks': '🙏', 'thank': '🙏', 'shukriya': '🙏', 'meherbani': '🙏', 'شکریہ': '🙏', 'مہربانی': '🙏', 'مننه': '🙏',
-    'hello': '👋', 'hi': '👋', 'welcome': '👋', 'salam': '👋', 'assalam': '👋', 'سلام': '👋', 'السلام': '👋', 'خوش': '😊',
-    'done': '✅', 'ready': '✅', 'correct': '✅', 'true': '✅', 'sahi': '✅', 'صحیح': '✅',
+    'gift': '🎁', 'surprise': '🎁', 'birthday': '🎂', 'party': '🎉', 'celebrate': '🎉', 'congrats': '🎉', 'mubarak': '🎉',
+    'tohfa': '🎁', 'saalgirah': '🎂', 'تحفہ': '🎁', 'سالگرہ': '🎂', 'مبارک': '🎉',
+    'game': '🎮', 'gaming': '🎮', 'play': '🎮', 'sport': '⚽', 'football': '⚽', 'cricket': '🏏', 'match': '🏆', 'score': '🎯',
+    // Eyes / Ears / Hands / Check / 100 / Greetings / Numbers
+    'look': '👀', 'looking': '👀', 'looked': '👀', 'see': '👀', 'saw': '👀', 'seen': '👀', 'eyes': '👀', 'eye': '👀', 'notice': '👀', 'stare': '👀', 'show': '👉', 'shown': '👉',
+    'dekh': '👀', 'dekho': '👀', 'dekha': '👀', 'aankh': '👀', 'دیکھ': '👀', 'دیکھو': '👀', 'دیکھا': '👀', 'آنکھ': '👀',
+    'listen': '👂', 'hear': '👂', 'heard': '👂', 'suno': '👂', 'suna': '👂', 'سنو': '👂', 'سنا': '👂',
+    'hand': '✋', 'hands': '🙌', 'clap': '👏', 'bravo': '👏', 'point': '👉', 'here': '👇', 'below': '👇', 'above': '👆', 'next': '➡️', 'first': '1️⃣', 'second': '2️⃣', 'third': '3️⃣', 'one': '1️⃣', 'two': '2️⃣', 'three': '3️⃣', 'number': '🔢',
+    'perfect': '💯', '100%': '💯', 'hundred': '💯', 'definitely': '💯', 'absolutely': '💯', 'totally': '💯', 'actually': '💡', 'literally': '💯', 'bilkul': '💯', 'پرفیکٹ': '💯', 'بالکل': '💯', 'ضرور': '💯', 'zaroor': '💯',
+    'thanks': '🙏', 'thank': '🙏', 'please': '🙏', 'grateful': '🙏', 'shukriya': '🙏', 'meherbani': '🙏', 'شکریہ': '🙏', 'مہربانی': '🙏', 'مننه': '🙏',
+    'hello': '👋', 'hi': '👋', 'hey': '👋', 'welcome': '👋', 'bye': '👋', 'goodbye': '👋', 'salam': '👋', 'assalam': '👋', 'سلام': '👋', 'السلام': '👋',
+    'done': '✅', 'ready': '✅', 'correct': '✅', 'right': '✅', 'yes': '✅', 'yeah': '✅', 'true': '✅', 'sure': '✅', 'sahi': '✅', 'صحیح': '✅', 'ہاں': '✅', 'haan': '✅', 'theek': '✅', 'ٹھیک': '✅',
   };
 
-  /// Adds at most 1 context-relevant emoji to a single caption line (Offline Engine).
-  /// Never spams, skips lines that already contain an emoji, and avoids repeating [avoidEmoji].
+  /// Smart English/Urdu suffix stemmer so plurals & verb tenses ALWAYS hit _contextEmojiKeywords
+  static String? _lookupContextEmoji(String tok) {
+    final direct = _contextEmojiKeywords[tok];
+    if (direct != null) return direct;
+    if (tok.length >= 4) {
+      if (tok.endsWith('ies') && tok.length >= 5) {
+        final hit = _contextEmojiKeywords['${tok.substring(0, tok.length - 3)}y'];
+        if (hit != null) return hit;
+      }
+      if (tok.endsWith('ing') && tok.length >= 6) {
+        final stem = tok.substring(0, tok.length - 3);
+        final hit = _contextEmojiKeywords[stem] ??
+            _contextEmojiKeywords['${stem}e'] ??
+            (stem.length >= 3 && stem[stem.length - 1] == stem[stem.length - 2]
+                ? _contextEmojiKeywords[stem.substring(0, stem.length - 1)]
+                : null);
+        if (hit != null) return hit;
+      }
+      if (tok.endsWith('ed') && tok.length >= 5) {
+        final stem = tok.substring(0, tok.length - 2);
+        final hit = _contextEmojiKeywords[stem] ??
+            _contextEmojiKeywords['${stem}e'] ??
+            _contextEmojiKeywords[tok.substring(0, tok.length - 1)];
+        if (hit != null) return hit;
+      }
+      if (tok.endsWith('es') && tok.length >= 5) {
+        final hit = _contextEmojiKeywords[tok.substring(0, tok.length - 2)];
+        if (hit != null) return hit;
+      }
+      if (tok.endsWith('s') && !tok.endsWith('ss')) {
+        final hit = _contextEmojiKeywords[tok.substring(0, tok.length - 1)];
+        if (hit != null) return hit;
+      }
+      if (tok.endsWith('ly') && tok.length >= 5) {
+        final hit = _contextEmojiKeywords[tok.substring(0, tok.length - 2)];
+        if (hit != null) return hit;
+      }
+      if (tok.endsWith('er') && tok.length >= 5) {
+        final hit = _contextEmojiKeywords[tok.substring(0, tok.length - 2)] ??
+            _contextEmojiKeywords[tok.substring(0, tok.length - 1)];
+        if (hit != null) return hit;
+      }
+    }
+    return null;
+  }
+
+  /// Adds 1 context-relevant emoji to a single caption line (Kalakar.io High-Density Engine).
+  /// - Matches 600+ multilingual keywords + automatic plural/verb-tense stemming
+  /// - When [highDensity] is true (default), also reads sentence tone/vibe (questions,
+  ///   emphasis, negation, steps, storytelling beats) so ALMOST EVERY line gets 1 clean emoji!
+  /// - Never adds >1 emoji per line and avoids repeating [avoidEmoji].
   static String applySmartEmojisToLine(
     String input, {
     String? avoidEmoji,
+    bool highDensity = true,
+    int lineIndex = 0,
   }) {
     final trimmed = input.trim();
     if (trimmed.isEmpty || hasAnyEmoji(trimmed)) return input;
@@ -4441,11 +4530,13 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
         .where((t) => t.isNotEmpty)
         .toList();
 
+    if (tokens.isEmpty) return input;
+
     String? bestEmoji;
     String? fallbackEmoji;
 
     for (final tok in tokens) {
-      final hit = _contextEmojiKeywords[tok];
+      final hit = _lookupContextEmoji(tok);
       if (hit != null) {
         if (hit != avoidEmoji) {
           bestEmoji = hit;
@@ -4455,27 +4546,82 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       }
     }
 
-    // Fallback: punctuation cues for strong questions/exclamations
-    if (bestEmoji == null && fallbackEmoji == null) {
-      if (trimmed.endsWith('?') || trimmed.endsWith('؟')) {
-        if (avoidEmoji != '🤔' && tokens.length >= 3) {
-          bestEmoji = '🤔';
+    // Tone & sentence-pattern matching when no direct noun/verb keyword matched
+    if (bestEmoji == null) {
+      final lower = trimmed.toLowerCase();
+      String? pickFrom(List<String> pool) {
+        for (int k = 0; k < pool.length; k++) {
+          final cand = pool[(lineIndex + k) % pool.length];
+          if (cand != avoidEmoji) return cand;
+        }
+        return pool.first;
+      }
+
+      if (trimmed.endsWith('?') ||
+          trimmed.endsWith('؟') ||
+          tokens.any((t) => const {
+                'what', 'why', 'how', 'when', 'where', 'who', 'which',
+                'kya', 'kyun', 'kaise', 'kab', 'kahan', 'kaun',
+                'کیا', 'کیوں', 'کیسے', 'کب', 'کہاں', 'کون',
+              }.contains(t))) {
+        bestEmoji = pickFrom(const ['🤔', '❓', '🧐']);
+      } else if (trimmed.endsWith('!')) {
+        bestEmoji = pickFrom(const ['🔥', '⚡', '😮', '✨']);
+      } else if (tokens.any((t) => const {
+            'no', 'not', 'never', 'nothing', 'none', 'without',
+            'dont', "don't", 'cant', "can't", 'wont', "won't", 'didnt', "didn't",
+            'nahi', 'nahin', 'na', 'mat', 'نہیں', 'مت',
+          }.contains(t))) {
+        bestEmoji = pickFrom(const ['🚫', '❌', '🙅']);
+      } else if (RegExp(r'\d').hasMatch(trimmed)) {
+        bestEmoji = pickFrom(const ['🔢', '📌', '⚡']);
+      } else if (tokens.any((t) => const {
+            'but', 'however', 'actually', 'wait', 'except', 'although',
+            'lekin', 'magar', 'phir', 'لیکن', 'مگر', 'پھر',
+          }.contains(t))) {
+        bestEmoji = pickFrom(const ['👀', '⚡', '😮', '👉']);
+      } else if (tokens.any((t) => const {
+            'very', 'really', 'so', 'more', 'most', 'every', 'all', 'only', 'just',
+            'bohot', 'bahut', 'zyada', 'sirf', 'sab', 'بہت', 'زیادہ', 'صرف', 'سب',
+          }.contains(t))) {
+        bestEmoji = pickFrom(const ['✨', '💯', '🔥', '⭐']);
+      } else if (highDensity && tokens.length >= 2) {
+        // Conversational / storytelling expressive beat so ~1 emoji appears per line
+        if (lower.startsWith('i ') ||
+            lower.startsWith("i'") ||
+            lower.startsWith('we ') ||
+            lower.startsWith('you ') ||
+            tokens.any((t) => const {
+                  'main', 'hum', 'aap', 'tum', 'میں', 'ہم', 'آپ', 'تم',
+                }.contains(t))) {
+          bestEmoji = pickFrom(const ['🗣️', '👉', '✨', '👀', '🙌', '📌']);
+        } else {
+          bestEmoji = pickFrom(const ['👉', '✨', '📌', '👀', '⚡', '💬']);
         }
       }
     }
 
-    final chosen = bestEmoji;
+    final chosen = bestEmoji ?? fallbackEmoji;
     if (chosen == null) return input;
     return '$trimmed $chosen';
   }
 
   /// Applies context-matched emojis across a list of CaptionItems (returns count of lines enhanced)
-  static int applySmartEmojisToCaptions(List<CaptionItem> captions) {
+  static int applySmartEmojisToCaptions(
+    List<CaptionItem> captions, {
+    bool highDensity = true,
+  }) {
     int added = 0;
     String? lastEmoji;
-    for (final cap in captions) {
+    for (int i = 0; i < captions.length; i++) {
+      final cap = captions[i];
       final before = cap.text;
-      final after = applySmartEmojisToLine(before, avoidEmoji: lastEmoji);
+      final after = applySmartEmojisToLine(
+        before,
+        avoidEmoji: lastEmoji,
+        highDensity: highDensity,
+        lineIndex: i,
+      );
       if (after != before) {
         cap.text = after;
         lastEmoji = _extractLastEmoji(after);
@@ -4546,11 +4692,11 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
 
             final prompt =
                 'You are an expert viral short-form subtitle editor (like Kalakar.io / Submagic).\n'
-                'Add natural, contextually relevant emojis to these ${batch.length} $langLabel subtitle lines based on what is being talked about (e.g. 🌍 for world, 😂 for humor/laughing, ❤️ for love/heart, 🔥 for hype/amazing, 💰 for money, 👑 for king/success, 🧠 for mind/thinking, 😱 for shock/fear, 😢 for sadness, 🤲 for prayer, 🎬 for video).\n'
+                'Add 1 natural, expressive, contextually relevant emoji to EVERY SINGLE LINE of these ${batch.length} $langLabel subtitle lines based on the spoken word, action, emotion, or vibe (e.g. 🌍 world, 😂 laugh/funny, ❤️ love/heart, 🔥 hype/fire, 💰 money, 👑 king/win, 🧠 mind/thinking, 😱 shock/fear, 😢 sad, 🤲 prayer, 🎬 video, 👀 look/watch, 🗣️ say/talk, 👉 point/step, ✨ highlight, ⚡ fast/energy, 🎯 focus/truth, 📌 important, ⏳ wait/time, 🤔 question, 💯 real/agree).\n'
                 'STRICT RULES:\n'
-                '- DO NOT change, translate, or rewrite ANY words — ONLY append 1 fitting emoji to expressive lines where it genuinely matches the meaning.\n'
-                '- Leave plain connector/filler lines without emojis (do NOT spam every single line).\n'
-                '- NEVER put more than 1 emoji on a line and avoid repeating the exact same emoji back-to-back.\n'
+                '- DO NOT change, translate, or rewrite ANY words — ONLY append 1 fitting emoji to EVERY line (target 90-100% of lines, 1 emoji per line!).\n'
+                '- NEVER put more than 1 emoji on a single line.\n'
+                '- NEVER repeat the exact same emoji on two back-to-back lines.\n'
                 '- Return a JSON array of EXACTLY ${batch.length} objects: [{"id": 1, "text": "..."}, ..., {"id": ${batch.length}, "text": "..."}].\n\n'
                 'LINES:\n$numbered';
 
@@ -4604,10 +4750,21 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
                 if (map.length == batch.length) {
                   _lastWorkingGeminiModel = model;
                   usedModel = model;
+                  String? prevBatchEm;
                   for (int k = 0; k < batch.length; k++) {
-                    final outTxt = map[k + 1]!.trim();
+                    var outTxt = map[k + 1]!.trim();
                     if (outTxt.isNotEmpty) {
-                      if (hasAnyEmoji(outTxt)) geminiEnhanced++;
+                      if (!hasAnyEmoji(outTxt)) {
+                        outTxt = applySmartEmojisToLine(
+                          outTxt,
+                          avoidEmoji: prevBatchEm,
+                          lineIndex: i + k,
+                        );
+                      }
+                      if (hasAnyEmoji(outTxt)) {
+                        geminiEnhanced++;
+                        prevBatchEm = _extractLastEmoji(outTxt);
+                      }
                       batch[k].text = outTxt;
                     }
                   }
