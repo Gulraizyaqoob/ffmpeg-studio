@@ -763,46 +763,63 @@ class FFmpegService {
   ///   so exported lines NEVER flicker, blink, or appear twice!
   /// - Uses strict centisecond De-Overlap + Exact Boundary Lock for all other word animations
   /// - Smooth rounded vector background boxes (fixes broken Urdu/Nastaleeq boxes), stroke & RTL
+  /// Copies all unique .ttf / .otf fonts used across C1, C2, C3 into a single temporary
+  /// fonts folder so FFmpeg's libass (`:fontsdir='...'`) renders ALL tracks' different fonts
+  /// simultaneously (e.g., C1 Urdu Nastaleeq + C2 English Montserrat + C3 Pashto Amiri)!
+  static Future<String> _prepareMultiTrackFontsDir(
+    List<CaptionTrackStyle> styles,
+    String tempDirPath,
+  ) async {
+    final fontsDir = Directory(p.join(tempDirPath, 'fonts'));
+    final copied = <String>{};
+    for (final st in styles) {
+      final fPath = resolveCaptionFontPath(st);
+      if (fPath == null || fPath.isEmpty) continue;
+      final src = File(fPath);
+      if (!src.existsSync()) continue;
+      final lower = fPath.toLowerCase();
+      if (copied.contains(lower)) continue;
+      try {
+        if (!fontsDir.existsSync()) fontsDir.createSync(recursive: true);
+        final destName = '${copied.length}_${p.basename(fPath)}';
+        await src.copy(p.join(fontsDir.path, destName));
+        copied.add(lower);
+      } catch (_) {}
+    }
+    if (copied.isEmpty || !fontsDir.existsSync()) return '';
+    final safeDir = fontsDir.path.replaceAll('\\', '/').replaceAll(':', '\\:');
+    return ":fontsdir='$safeDir'";
+  }
+
+  /// Single-track wrapper (backwards-compatible) -> delegates to Multi-Track ASS Generator
   static Future<String> generateAnimatedAssFile(
     List<CaptionItem> captions,
     CaptionTrackStyle style,
     String outputAssPath, {
     int playResX = 1920,
     int playResY = 1080,
+  }) {
+    return generateMultiTrackAnimatedAssFile(
+      [(tag: 'C1', captions: captions, style: style)],
+      outputAssPath,
+      playResX: playResX,
+      playResY: playResY,
+    );
+  }
+
+  /// World-Class Multi-Track Animated .ASS Generator (C1 + C2 + C3 Simultaneously!):
+  /// - Each track gets its OWN namespaced ASS styles (BoxDraw_C1/C2/C3, TextStyle_C1/C2/C3,
+  ///   KaraokeStyle_C1/C2/C3, GlowStyle_C1/C2/C3) with independent Font, Colors, Y-Pos, RTL & Animation!
+  /// - Uses Native Single-Dialogue ASS Karaoke (`\k`) for zero flicker & zero double lines!
+  static Future<String> generateMultiTrackAnimatedAssFile(
+    List<({String tag, List<CaptionItem> captions, CaptionTrackStyle style})>
+        tracks,
+    String outputAssPath, {
+    int playResX = 1920,
+    int playResY = 1080,
   }) async {
-    String fontName = 'Arial';
-    final fPath = resolveCaptionFontPath(style);
-    if (fPath != null && fPath.isNotEmpty && File(fPath).existsSync()) {
-      fontName = extractFontFamilyName(fPath);
-    }
-
-    final primaryCol = ColorUtils.parseColor(style.textColorHex);
-    final hiHex = style.karaokeHighlightColorHex.trim().isEmpty
-        ? '#06B6D4'
-        : style.karaokeHighlightColorHex;
-    final hiCol = ColorUtils.parseColor(hiHex);
-    final strokeCol = ColorUtils.parseColor(style.strokeColorHex);
-    final bgCol = ColorUtils.parseColor(style.bgColorHex);
-
-    final primaryAss = ColorUtils.toAssColor(primaryCol);
-    final hiAss = ColorUtils.toAssColor(hiCol);
-    final strokeAss = ColorUtils.toAssColor(strokeCol);
-    final bgAss = ColorUtils.toAssColorWithOpacity(bgCol, style.bgOpacity);
-
-    final baseBgr = _toAssInlineBgr(primaryCol);
-    final hiBgr = _toAssInlineBgr(hiCol);
-    final bgBgr = _toAssInlineBgr(bgCol);
-    final bgAlpha = _toAssInlineAlpha(style.bgOpacity);
-
-    // Scale UI font size (16..48) crisply relative to video short edge (1080px base)
-    final assFontSize = (style.fontSize * 2.4).round().clamp(34, 130);
-    final assStroke =
-        style.hasStroke ? (style.strokeWidth * 1.8).clamp(0.5, 14.0) : 0.0;
-    final boldFlag = style.isBold ? -1 : 0;
-    final centerX = playResX ~/ 2;
-    final yPx = (style.yPosition.clamp(0.10, 0.94) * playResY).round();
-    final tpl = style.animationTemplate;
-    final isPill = tpl == 'highlight_pill';
+    final rtlRx =
+        RegExp(r'[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]');
     const sliceWordTemplates = {
       'word_pop',
       'word_box',
@@ -810,124 +827,342 @@ class FFmpegService {
       'word_reveal',
       'word_underline',
     };
-    final isSliceWordAnim = sliceWordTemplates.contains(tpl);
-    final isGlowStyle = tpl == 'neon_glow' || tpl == 'word_glow';
-    final drawBox =
-        (style.hasBackgroundBox || isPill) && style.bgOpacity > 0.04;
 
-    final maxBoxW = (playResX * 0.88).round().clamp(320, playResX - 40);
-    final rtlRx = RegExp(r'[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]');
+    final stylesBuf = StringBuffer();
+    final eventsBuf = StringBuffer();
 
-    ({int w, int h, int r}) estimateBoxSize(String rawText) {
-      final hasRtlScript = style.isRtl || rtlRx.hasMatch(rawText);
-      final padX = (assFontSize * (isPill ? 0.90 : 0.65)).round();
-      final padY = (assFontSize * (isPill ? 0.36 : 0.28)).round();
-      final maxInnerW = (maxBoxW - padX * 2).clamp(200, maxBoxW);
+    for (int tIdx = 0; tIdx < tracks.length; tIdx++) {
+      final track = tracks[tIdx];
+      final style = track.style;
+      if (!style.isVisible || track.captions.isEmpty) continue;
 
-      final rawLines = rawText.split('\n');
-      double maxLineW = 0.0;
-      int totalVisualLines = 0;
+      final safeTag = track.tag.replaceAll(RegExp(r'[^A-Za-z0-9]'), '');
+      final suffix = safeTag.isEmpty ? 'T$tIdx' : safeTag;
+      final layerBase = tIdx * 3; // C1: 0,1,2 | C2: 3,4,5 | C3: 6,7,8
 
-      for (final ln in rawLines) {
-        final t = ln.trim();
-        if (t.isEmpty) continue;
-        double lw = 0.0;
-        for (final rune in t.runes) {
-          final ch = String.fromCharCode(rune);
-          if (ch == ' ') {
-            lw += assFontSize * 0.32;
-          } else if (rtlRx.hasMatch(ch)) {
-            lw += assFontSize * 0.50;
-          } else if (RegExp(r'[A-ZMW@#%]').hasMatch(ch)) {
-            lw += assFontSize * 0.64;
-          } else if (RegExp(r'[ilI1.,!|:\x27]').hasMatch(ch)) {
-            lw += assFontSize * 0.30;
-          } else {
-            lw += assFontSize * 0.56;
+      String fontName = 'Arial';
+      final fPath = resolveCaptionFontPath(style);
+      if (fPath != null && fPath.isNotEmpty && File(fPath).existsSync()) {
+        fontName = extractFontFamilyName(fPath);
+      }
+
+      final primaryCol = ColorUtils.parseColor(style.textColorHex);
+      final hiHex = style.karaokeHighlightColorHex.trim().isEmpty
+          ? '#06B6D4'
+          : style.karaokeHighlightColorHex;
+      final hiCol = ColorUtils.parseColor(hiHex);
+      final strokeCol = ColorUtils.parseColor(style.strokeColorHex);
+      final bgCol = ColorUtils.parseColor(style.bgColorHex);
+
+      final primaryAss = ColorUtils.toAssColor(primaryCol);
+      final hiAss = ColorUtils.toAssColor(hiCol);
+      final strokeAss = ColorUtils.toAssColor(strokeCol);
+      final bgAss = ColorUtils.toAssColorWithOpacity(bgCol, style.bgOpacity);
+
+      final baseBgr = _toAssInlineBgr(primaryCol);
+      final hiBgr = _toAssInlineBgr(hiCol);
+      final bgBgr = _toAssInlineBgr(bgCol);
+      final bgAlpha = _toAssInlineAlpha(style.bgOpacity);
+
+      final assFontSize = (style.fontSize * 2.4).round().clamp(34, 130);
+      final assStroke =
+          style.hasStroke ? (style.strokeWidth * 1.8).clamp(0.5, 14.0) : 0.0;
+      final boldFlag = style.isBold ? -1 : 0;
+      final centerX = playResX ~/ 2;
+      final yPx = (style.yPosition.clamp(0.08, 0.94) * playResY).round();
+      final tpl = style.animationTemplate;
+      final isPill = tpl == 'highlight_pill';
+      final isSliceWordAnim = sliceWordTemplates.contains(tpl);
+      final isGlowStyle = tpl == 'neon_glow' || tpl == 'word_glow';
+      final drawBox =
+          (style.hasBackgroundBox || isPill) && style.bgOpacity > 0.04;
+      final maxBoxW = (playResX * 0.88).round().clamp(320, playResX - 40);
+
+      stylesBuf.writeln(
+          'Style: BoxDraw_$suffix,Arial,20,$bgAss,&HFF000000,&HFF000000,&HFF000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1');
+      stylesBuf.writeln(
+          'Style: GlowStyle_$suffix,$fontName,$assFontSize,$primaryAss,&H000000FF,$primaryAss,&H00000000,$boldFlag,0,0,0,100,100,0,0,1,0,0,5,60,60,40,1');
+      stylesBuf.writeln(
+          'Style: TextStyle_$suffix,$fontName,$assFontSize,$primaryAss,&H000000FF,$strokeAss,&H80000000,$boldFlag,0,0,0,100,100,0,0,1,${assStroke.toStringAsFixed(1)},${style.hasStroke ? 1 : 2},5,60,60,40,1');
+      stylesBuf.writeln(
+          'Style: KaraokeStyle_$suffix,$fontName,$assFontSize,$hiAss,$primaryAss,$strokeAss,&H80000000,$boldFlag,0,0,0,100,100,0,0,1,${assStroke.toStringAsFixed(1)},${style.hasStroke ? 1 : 2},5,60,60,40,1');
+
+      ({int w, int h, int r}) estimateBoxSize(String rawText) {
+        final hasRtlScript = style.isRtl || rtlRx.hasMatch(rawText);
+        final padX = (assFontSize * (isPill ? 0.90 : 0.65)).round();
+        final padY = (assFontSize * (isPill ? 0.36 : 0.28)).round();
+        final maxInnerW = (maxBoxW - padX * 2).clamp(200, maxBoxW);
+
+        final rawLines = rawText.split('\n');
+        double maxLineW = 0.0;
+        int totalVisualLines = 0;
+
+        for (final ln in rawLines) {
+          final t = ln.trim();
+          if (t.isEmpty) continue;
+          double lw = 0.0;
+          for (final rune in t.runes) {
+            final ch = String.fromCharCode(rune);
+            if (ch == ' ') {
+              lw += assFontSize * 0.32;
+            } else if (rtlRx.hasMatch(ch)) {
+              lw += assFontSize * 0.50;
+            } else if (RegExp(r'[A-ZMW@#%]').hasMatch(ch)) {
+              lw += assFontSize * 0.64;
+            } else if (RegExp(r'[ilI1.,!|:\x27]').hasMatch(ch)) {
+              lw += assFontSize * 0.30;
+            } else {
+              lw += assFontSize * 0.56;
+            }
           }
+          if (style.isBold) lw *= 1.05;
+          final wrappedLines = math.max(1, (lw / maxInnerW).ceil());
+          totalVisualLines += wrappedLines;
+          final clampedW = math.min(lw, maxInnerW.toDouble());
+          if (clampedW > maxLineW) maxLineW = clampedW;
         }
-        if (style.isBold) lw *= 1.05;
-        final wrappedLines = math.max(1, (lw / maxInnerW).ceil());
-        totalVisualLines += wrappedLines;
-        final clampedW = math.min(lw, maxInnerW.toDouble());
-        if (clampedW > maxLineW) maxLineW = clampedW;
+
+        if (totalVisualLines == 0) totalVisualLines = 1;
+        final lineH = assFontSize * (hasRtlScript ? 1.52 : 1.26);
+        final boxW = (maxLineW + padX * 2)
+            .round()
+            .clamp((assFontSize * 2.6).round(), maxBoxW);
+        final boxH = (totalVisualLines * lineH + padY * 2)
+            .round()
+            .clamp((assFontSize * 1.45).round(), (playResY * 0.45).round());
+        final radius = isPill ? (boxH ~/ 2) : 22;
+        return (w: boxW, h: boxH, r: radius);
       }
 
-      if (totalVisualLines == 0) totalVisualLines = 1;
-      final lineH = assFontSize * (hasRtlScript ? 1.52 : 1.26);
-      final boxW = (maxLineW + padX * 2)
-          .round()
-          .clamp((assFontSize * 2.6).round(), maxBoxW);
-      final boxH = (totalVisualLines * lineH + padY * 2)
-          .round()
-          .clamp((assFontSize * 1.45).round(), (playResY * 0.45).round());
-      final radius = isPill ? (boxH ~/ 2) : 22;
-      return (w: boxW, h: boxH, r: radius);
-    }
+      String buildAnimInnerTag() {
+        switch (tpl) {
+          case 'pop_up':
+            return r'\an5\pos(' '$centerX,$yPx' r')\fscx65\fscy65\t(0,110,\fscx112\fscy112)\t(110,200,\fscx100\fscy100)';
+          case 'elastic_bounce':
+            return r'\an5\pos(' '$centerX,$yPx' r')\fscx45\fscy45\t(0,110,\fscx118\fscy118)\t(110,190,\fscx93\fscy93)\t(190,260,\fscx105\fscy105)\t(260,320,\fscx100\fscy100)';
+          case 'zoom_in':
+            return r'\an5\pos(' '$centerX,$yPx' r')\fscx82\fscy82\t(0,220,\fscx100\fscy100)\fad(120,100)';
+          case 'zoom_out_punch':
+            return r'\an5\pos(' '$centerX,$yPx' r')\fscx138\fscy138\t(0,180,\fscx97\fscy97)\t(180,250,\fscx100\fscy100)\fad(70,80)';
+          case 'heartbeat_pulse':
+            return r'\an5\pos(' '$centerX,$yPx' r')\t(0,140,\fscx109\fscy109)\t(140,280,\fscx100\fscy100)\t(420,560,\fscx106\fscy106)\t(560,720,\fscx100\fscy100)';
+          case 'stretch_pop':
+            return r'\an5\pos(' '$centerX,$yPx' r')\fscx145\fscy62\t(0,130,\fscx94\fscy108)\t(130,230,\fscx100\fscy100)';
+          case 'slide_up':
+            final startY = (yPx + 54).clamp(0, playResY);
+            return r'\an5\move(' '$centerX,$startY,$centerX,$yPx,0,180' r')\fad(140,100)';
+          case 'slide_down':
+            final startY = (yPx - 54).clamp(0, playResY);
+            return r'\an5\move(' '$centerX,$startY,$centerX,$yPx,0,180' r')\fad(140,100)';
+          case 'slide_left':
+            final startX = (centerX - 110).clamp(0, playResX);
+            return r'\an5\move(' '$startX,$yPx,$centerX,$yPx,0,200' r')\fad(140,100)';
+          case 'slide_right':
+            final startX = (centerX + 110).clamp(0, playResX);
+            return r'\an5\move(' '$startX,$yPx,$centerX,$yPx,0,200' r')\fad(140,100)';
+          case 'tilt_swing':
+            return r'\an5\pos(' '$centerX,$yPx' r')\frz-8\fscx80\fscy80\t(0,140,\frz3\fscx105\fscy105)\t(140,240,\frz0\fscx100\fscy100)';
+          case 'flip_in':
+            return r'\an5\pos(' '$centerX,$yPx' r')\fscy10\t(0,170,\fscy108)\t(170,250,\fscy100)\fad(80,80)';
+          case 'fade':
+            return r'\an5\pos(' '$centerX,$yPx' r')\fad(220,220)';
+          case 'highlight_pill':
+            return r'\an5\pos(' '$centerX,$yPx' r')\fscx92\fscy92\t(0,130,\fscx100\fscy100)';
+          case 'blur_focus':
+            return r'\an5\pos(' '$centerX,$yPx' r')\blur14\fscx110\fscy110\t(0,260,\blur0\fscx100\fscy100)\fad(140,120)';
+          case 'neon_glow':
+            return r'\an5\pos(' '$centerX,$yPx' r')\fscx95\fscy95\t(0,180,\fscx100\fscy100)\fad(120,120)';
+          case 'cinematic_spread':
+            return r'\an5\pos(' '$centerX,$yPx' r')\fsp16\t(0,280,\fsp1)\fad(180,150)';
+          case 'glitch_flicker':
+            return r'\an5\pos(' '$centerX,$yPx' r')\fscx106\fscy96\1a&H90&\t(0,45,\1a&H00&\fscx97\fscy103)\t(45,95,\1a&H70&\fscx104\fscy98)\t(95,150,\1a&H00&\fscx100\fscy100)';
+          case 'shake_impact':
+            return r'\an5\pos(' '$centerX,$yPx' r')\frz-4\fscx114\fscy114\t(0,55,\frz4\fscx106\fscy106)\t(55,110,\frz-2\fscx103\fscy103)\t(110,170,\frz0\fscx100\fscy100)';
+          default:
+            return r'\an5\pos(' '$centerX,$yPx' r')';
+        }
+      }
 
-    String buildAnimInnerTag() {
-      switch (tpl) {
-        case 'pop_up':
-          return r'\an5\pos(' '$centerX,$yPx' r')\fscx65\fscy65\t(0,110,\fscx112\fscy112)\t(110,200,\fscx100\fscy100)';
-        case 'elastic_bounce':
-          return r'\an5\pos(' '$centerX,$yPx' r')\fscx45\fscy45\t(0,110,\fscx118\fscy118)\t(110,190,\fscx93\fscy93)\t(190,260,\fscx105\fscy105)\t(260,320,\fscx100\fscy100)';
-        case 'zoom_in':
-          return r'\an5\pos(' '$centerX,$yPx' r')\fscx82\fscy82\t(0,220,\fscx100\fscy100)\fad(120,100)';
-        case 'zoom_out_punch':
-          return r'\an5\pos(' '$centerX,$yPx' r')\fscx138\fscy138\t(0,180,\fscx97\fscy97)\t(180,250,\fscx100\fscy100)\fad(70,80)';
-        case 'heartbeat_pulse':
-          return r'\an5\pos(' '$centerX,$yPx' r')\t(0,140,\fscx109\fscy109)\t(140,280,\fscx100\fscy100)\t(420,560,\fscx106\fscy106)\t(560,720,\fscx100\fscy100)';
-        case 'stretch_pop':
-          return r'\an5\pos(' '$centerX,$yPx' r')\fscx145\fscy62\t(0,130,\fscx94\fscy108)\t(130,230,\fscx100\fscy100)';
-        case 'slide_up':
-          final startY = (yPx + 54).clamp(0, playResY);
-          return r'\an5\move(' '$centerX,$startY,$centerX,$yPx,0,180' r')\fad(140,100)';
-        case 'slide_down':
-          final startY = (yPx - 54).clamp(0, playResY);
-          return r'\an5\move(' '$centerX,$startY,$centerX,$yPx,0,180' r')\fad(140,100)';
-        case 'slide_left':
-          final startX = (centerX - 110).clamp(0, playResX);
-          return r'\an5\move(' '$startX,$yPx,$centerX,$yPx,0,200' r')\fad(140,100)';
-        case 'slide_right':
-          final startX = (centerX + 110).clamp(0, playResX);
-          return r'\an5\move(' '$startX,$yPx,$centerX,$yPx,0,200' r')\fad(140,100)';
-        case 'tilt_swing':
-          return r'\an5\pos(' '$centerX,$yPx' r')\frz-8\fscx80\fscy80\t(0,140,\frz3\fscx105\fscy105)\t(140,240,\frz0\fscx100\fscy100)';
-        case 'flip_in':
-          return r'\an5\pos(' '$centerX,$yPx' r')\fscy10\t(0,170,\fscy108)\t(170,250,\fscy100)\fad(80,80)';
-        case 'fade':
-          return r'\an5\pos(' '$centerX,$yPx' r')\fad(220,220)';
-        case 'highlight_pill':
-          return r'\an5\pos(' '$centerX,$yPx' r')\fscx92\fscy92\t(0,130,\fscx100\fscy100)';
-        case 'blur_focus':
-          return r'\an5\pos(' '$centerX,$yPx' r')\blur14\fscx110\fscy110\t(0,260,\blur0\fscx100\fscy100)\fad(140,120)';
-        case 'neon_glow':
-          return r'\an5\pos(' '$centerX,$yPx' r')\fscx95\fscy95\t(0,180,\fscx100\fscy100)\fad(120,120)';
-        case 'cinematic_spread':
-          return r'\an5\pos(' '$centerX,$yPx' r')\fsp16\t(0,280,\fsp1)\fad(180,150)';
-        case 'glitch_flicker':
-          return r'\an5\pos(' '$centerX,$yPx' r')\fscx106\fscy96\1a&H90&\t(0,45,\1a&H00&\fscx97\fscy103)\t(45,95,\1a&H70&\fscx104\fscy98)\t(95,150,\1a&H00&\fscx100\fscy100)';
-        case 'shake_impact':
-          return r'\an5\pos(' '$centerX,$yPx' r')\frz-4\fscx114\fscy114\t(0,55,\frz4\fscx106\fscy106)\t(55,110,\frz-2\fscx103\fscy103)\t(110,170,\frz0\fscx100\fscy100)';
-        case 'karaoke':
-        case 'word_pop':
-        case 'word_box':
-        case 'word_glow':
-        case 'word_reveal':
-        case 'word_underline':
-        case 'typewriter':
-        default:
-          return r'\an5\pos(' '$centerX,$yPx' r')';
+      final animInner = buildAnimInnerTag();
+      final animTag = '{$animInner}';
+      final cleanCaps = _sanitizeCaptionsForAss(track.captions);
+
+      for (final cap in cleanCaps) {
+        final safeRaw = cap.text;
+        final startCs = cap.startCs;
+        final endCs = cap.endCs;
+        final totalCs = (endCs - startCs).clamp(1, 3599999);
+        final startStr = _formatCsToAssTime(startCs);
+        final endStr = _formatCsToAssTime(endCs);
+        final rtlPrefix = style.isRtl ? '\u200F' : '';
+
+        if (drawBox) {
+          final box = estimateBoxSize(safeRaw);
+          final rectPath = _buildRoundedRectAssPath(box.w, box.h, box.r);
+          eventsBuf.writeln(
+            'Dialogue: $layerBase,$startStr,$endStr,BoxDraw_$suffix,,0,0,0,,'
+            '{$animInner\\bord0\\shad0\\1c$bgBgr\\1a$bgAlpha\\p1}$rectPath{\\p0}',
+          );
+        }
+
+        if (tpl == 'karaoke') {
+          final words = safeRaw
+              .replaceAll('\n', ' ')
+              .trim()
+              .split(RegExp(r'\s+'))
+              .where((w) => w.isNotEmpty)
+              .toList();
+          if (words.isEmpty) continue;
+
+          final kBuf = StringBuffer('{\\an5\\pos($centerX,$yPx)}$rtlPrefix');
+          int usedCs = 0;
+          for (int i = 0; i < words.length; i++) {
+            final nextUsedCs = (i == words.length - 1)
+                ? totalCs
+                : ((totalCs * (i + 1)) / words.length)
+                    .round()
+                    .clamp(usedCs + 1, totalCs);
+            final durCs = (nextUsedCs - usedCs).clamp(1, totalCs);
+            usedCs = nextUsedCs;
+            final sep = i == words.length - 1 ? '' : ' ';
+            kBuf.write('{\\k$durCs}${words[i]}$sep');
+          }
+          eventsBuf.writeln(
+            'Dialogue: ${layerBase + 2},$startStr,$endStr,KaraokeStyle_$suffix,,0,0,0,,$kBuf',
+          );
+        } else if (tpl == 'typewriter') {
+          final hasRtl = style.isRtl || rtlRx.hasMatch(safeRaw);
+          if (hasRtl) {
+            final words = safeRaw
+                .replaceAll('\n', ' ')
+                .trim()
+                .split(RegExp(r'\s+'))
+                .where((w) => w.isNotEmpty)
+                .toList();
+            if (words.isEmpty) continue;
+            int prevCs = startCs;
+            for (int i = 0; i < words.length; i++) {
+              final nextCs = (i == words.length - 1)
+                  ? endCs
+                  : (startCs + ((totalCs * (i + 1)) / words.length).round())
+                      .clamp(prevCs + 1, endCs);
+              if (nextCs <= prevCs) continue;
+              final sStart = _formatCsToAssTime(prevCs);
+              final sEnd = _formatCsToAssTime(nextCs);
+              prevCs = nextCs;
+              final shown = words.sublist(0, i + 1).join(' ');
+              eventsBuf.writeln(
+                'Dialogue: ${layerBase + 2},$sStart,$sEnd,TextStyle_$suffix,,0,0,0,,'
+                '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$shown',
+              );
+            }
+          } else {
+            final flat = safeRaw.replaceAll('\n', ' ');
+            final chars =
+                flat.runes.map((r) => String.fromCharCode(r)).toList();
+            if (chars.isEmpty) continue;
+            final typeCs = math.min(
+                (totalCs * 0.85).round(), math.max(25, chars.length * 4));
+            final stepCount = chars.length.clamp(1, 48);
+            int prevCs = startCs;
+            for (int k = 1; k <= stepCount; k++) {
+              final charEnd =
+                  ((k / stepCount) * chars.length).ceil().clamp(1, chars.length);
+              final nextCs = (k == stepCount)
+                  ? endCs
+                  : (startCs + ((typeCs * k) / stepCount).round())
+                      .clamp(prevCs + 1, endCs);
+              if (nextCs <= prevCs) continue;
+              final sStart = _formatCsToAssTime(prevCs);
+              final sEnd = _formatCsToAssTime(nextCs);
+              prevCs = nextCs;
+              final shown = chars.sublist(0, charEnd).join();
+              eventsBuf.writeln(
+                'Dialogue: ${layerBase + 2},$sStart,$sEnd,TextStyle_$suffix,,0,0,0,,'
+                '{\\an5\\pos($centerX,$yPx)}$shown',
+              );
+            }
+          }
+        } else if (isSliceWordAnim) {
+          final words = safeRaw
+              .replaceAll('\n', ' ')
+              .trim()
+              .split(RegExp(r'\s+'))
+              .where((w) => w.isNotEmpty)
+              .toList();
+          if (words.isEmpty) continue;
+          int prevCs = startCs;
+
+          for (int i = 0; i < words.length; i++) {
+            final nextCs = (i == words.length - 1)
+                ? endCs
+                : (startCs + ((totalCs * (i + 1)) / words.length).round())
+                    .clamp(prevCs + 1, endCs);
+            if (nextCs <= prevCs) continue;
+            final sStartStr = _formatCsToAssTime(prevCs);
+            final sEndStr = _formatCsToAssTime(nextCs);
+            prevCs = nextCs;
+
+            String buildWordSliceLine() {
+              final before = i > 0 ? words.sublist(0, i).join(' ') : '';
+              final cur = words[i];
+              final after = (i + 1 < words.length)
+                  ? words.sublist(i + 1).join(' ')
+                  : '';
+              switch (tpl) {
+                case 'word_pop':
+                  final bStr = before.isEmpty ? '' : '{\\1c$baseBgr}$before ';
+                  final aStr = after.isEmpty ? '' : ' {\\1c$baseBgr}$after';
+                  return '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$bStr{\\1c$hiBgr\\fscx116\\fscy116\\t(0,110,\\fscx108\\fscy108)}$cur{\\fscx100\\fscy100}$aStr';
+                case 'word_box':
+                  final bStr = before.isEmpty ? '' : '{\\1c$baseBgr}$before ';
+                  final aStr = after.isEmpty ? '' : ' {\\1c$baseBgr}$after';
+                  return '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$bStr{\\1c&HFFFFFF&\\3c$hiBgr\\bord9\\blur1\\fscx108\\fscy108}$cur{\\1c$baseBgr\\3c${_toAssInlineBgr(strokeCol)}\\bord${assStroke.toStringAsFixed(1)}\\blur0\\fscx100\\fscy100}$aStr';
+                case 'word_glow':
+                  final bStr = before.isEmpty ? '' : '{\\1c$baseBgr}$before ';
+                  final aStr = after.isEmpty ? '' : ' {\\1c$baseBgr}$after';
+                  return '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$bStr{\\1c$hiBgr\\3c$hiBgr\\bord7\\blur6\\fscx110\\fscy110}$cur{\\1c$baseBgr\\3c${_toAssInlineBgr(strokeCol)}\\bord${assStroke.toStringAsFixed(1)}\\blur0\\fscx100\\fscy100}$aStr';
+                case 'word_reveal':
+                  final revealed = words.sublist(0, i + 1).join(' ');
+                  return '{\\an5\\pos($centerX,$yPx)\\fscx92\\fscy92\\t(0,95,\\fscx103\\fscy103)\\t(95,160,\\fscx100\\fscy100)}$rtlPrefix{\\1c$hiBgr}$revealed';
+                case 'word_underline':
+                default:
+                  final bStr =
+                      before.isEmpty ? '' : '{\\1c$baseBgr\\u0}$before ';
+                  final aStr =
+                      after.isEmpty ? '' : ' {\\1c$baseBgr\\u0}$after';
+                  return '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$bStr{\\1c$hiBgr\\u1\\fscx106\\fscy106}$cur{\\u0\\fscx100\\fscy100}$aStr';
+              }
+            }
+
+            eventsBuf.writeln(
+              'Dialogue: ${layerBase + 2},$sStartStr,$sEndStr,TextStyle_$suffix,,0,0,0,,${buildWordSliceLine()}',
+            );
+          }
+        } else {
+          final cleanText = safeRaw.replaceAll('\n', r'\N');
+          if (isGlowStyle) {
+            eventsBuf.writeln(
+              'Dialogue: ${layerBase + 1},$startStr,$endStr,GlowStyle_$suffix,,0,0,0,,'
+              '{$animInner\\1c$hiBgr\\3c$hiBgr\\bord10\\blur9\\1a&H75&\\3a&H55&}$rtlPrefix$cleanText',
+            );
+          } else if (tpl == 'glitch_flicker') {
+            final gEndStr = _formatCsToAssTime(math.min(endCs, startCs + 16));
+            eventsBuf.writeln(
+              'Dialogue: ${layerBase + 1},$startStr,$gEndStr,GlowStyle_$suffix,,0,0,0,,'
+              '{\\an5\\pos(${centerX + 5},${yPx - 2})\\1c$hiBgr\\bord0\\shad0\\1a&H55&}$rtlPrefix$cleanText',
+            );
+          }
+          eventsBuf.writeln(
+            'Dialogue: ${layerBase + 2},$startStr,$endStr,TextStyle_$suffix,,0,0,0,,$animTag$rtlPrefix$cleanText',
+          );
+        }
       }
     }
-
-    final animInner = buildAnimInnerTag();
-    final animTag = '{$animInner}';
-    final cleanCaps = _sanitizeCaptionsForAss(captions);
 
     final buf = StringBuffer();
     buf.writeln('[Script Info]');
-    buf.writeln('Title: FFmpeg Studio Captions');
+    buf.writeln('Title: FFmpeg Studio Multi-Track Captions');
     buf.writeln('ScriptType: v4.00+');
     buf.writeln('PlayResX: $playResX');
     buf.writeln('PlayResY: $playResY');
@@ -937,196 +1172,12 @@ class FFmpegService {
     buf.writeln('[V4+ Styles]');
     buf.writeln(
         'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding');
-
-    // Layer 0: Smooth Rounded Vector Box (Never breaks on Urdu Nastaleeq glyphs!)
-    buf.writeln(
-        'Style: BoxDraw,Arial,20,$bgAss,&HFF000000,&HFF000000,&HFF000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1');
-
-    // Layer 1: Optional Neon / Glow Halo Layer
-    buf.writeln(
-        'Style: GlowStyle,$fontName,$assFontSize,$primaryAss,&H000000FF,$primaryAss,&H00000000,$boldFlag,0,0,0,100,100,0,0,1,0,0,5,60,60,40,1');
-
-    // Layer 2: Main Crisp Text with Optional Colored Stroke (BorderStyle=1)
-    buf.writeln(
-        'Style: TextStyle,$fontName,$assFontSize,$primaryAss,&H000000FF,$strokeAss,&H80000000,$boldFlag,0,0,0,100,100,0,0,1,${assStroke.toStringAsFixed(1)},${style.hasStroke ? 1 : 2},5,60,60,40,1');
-
-    // Layer 2 (Native Karaoke): Single-Event Zero-Flicker Karaoke Style
-    // PrimaryColour = Highlighted/Spoken Color, SecondaryColour = Base/Unspoken Text Color
-    buf.writeln(
-        'Style: KaraokeStyle,$fontName,$assFontSize,$hiAss,$primaryAss,$strokeAss,&H80000000,$boldFlag,0,0,0,100,100,0,0,1,${assStroke.toStringAsFixed(1)},${style.hasStroke ? 1 : 2},5,60,60,40,1');
-
+    buf.write(stylesBuf.toString());
     buf.writeln();
     buf.writeln('[Events]');
     buf.writeln(
         'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text');
-
-    for (final cap in cleanCaps) {
-      final safeRaw = cap.text;
-      final startCs = cap.startCs;
-      final endCs = cap.endCs;
-      final totalCs = (endCs - startCs).clamp(1, 3599999);
-      final startStr = _formatCsToAssTime(startCs);
-      final endStr = _formatCsToAssTime(endCs);
-      final rtlPrefix = style.isRtl ? '\u200F' : '';
-
-      // Layer 0: Continuous smooth rounded vector background box
-      if (drawBox) {
-        final box = estimateBoxSize(safeRaw);
-        final rectPath = _buildRoundedRectAssPath(box.w, box.h, box.r);
-        buf.writeln(
-          'Dialogue: 0,$startStr,$endStr,BoxDraw,,0,0,0,,'
-          '{$animInner\\bord0\\shad0\\1c$bgBgr\\1a$bgAlpha\\p1}$rectPath{\\p0}',
-        );
-      }
-
-      // Layer 2: NATIVE SINGLE-DIALOGUE KARAOKE (100% zero-flicker, zero double-lines!)
-      if (tpl == 'karaoke') {
-        final words = safeRaw
-            .replaceAll('\n', ' ')
-            .trim()
-            .split(RegExp(r'\s+'))
-            .where((w) => w.isNotEmpty)
-            .toList();
-        if (words.isEmpty) continue;
-
-        final kBuf = StringBuffer('{\\an5\\pos($centerX,$yPx)}$rtlPrefix');
-        int usedCs = 0;
-        for (int i = 0; i < words.length; i++) {
-          final nextUsedCs = (i == words.length - 1)
-              ? totalCs
-              : ((totalCs * (i + 1)) / words.length).round().clamp(usedCs + 1, totalCs);
-          final durCs = (nextUsedCs - usedCs).clamp(1, totalCs);
-          usedCs = nextUsedCs;
-          final sep = i == words.length - 1 ? '' : ' ';
-          kBuf.write('{\\k$durCs}${words[i]}$sep');
-        }
-        buf.writeln(
-          'Dialogue: 2,$startStr,$endStr,KaraokeStyle,,0,0,0,,$kBuf',
-        );
-      } else if (tpl == 'typewriter') {
-        final hasRtl = style.isRtl || rtlRx.hasMatch(safeRaw);
-        if (hasRtl) {
-          final words = safeRaw
-              .replaceAll('\n', ' ')
-              .trim()
-              .split(RegExp(r'\s+'))
-              .where((w) => w.isNotEmpty)
-              .toList();
-          if (words.isEmpty) continue;
-          int prevCs = startCs;
-          for (int i = 0; i < words.length; i++) {
-            final nextCs = (i == words.length - 1)
-                ? endCs
-                : (startCs + ((totalCs * (i + 1)) / words.length).round())
-                    .clamp(prevCs + 1, endCs);
-            if (nextCs <= prevCs) continue;
-            final sStart = _formatCsToAssTime(prevCs);
-            final sEnd = _formatCsToAssTime(nextCs);
-            prevCs = nextCs;
-            final shown = words.sublist(0, i + 1).join(' ');
-            buf.writeln(
-              'Dialogue: 2,$sStart,$sEnd,TextStyle,,0,0,0,,'
-              '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$shown',
-            );
-          }
-        } else {
-          final flat = safeRaw.replaceAll('\n', ' ');
-          final chars = flat.runes.map((r) => String.fromCharCode(r)).toList();
-          if (chars.isEmpty) continue;
-          final typeCs = math.min((totalCs * 0.85).round(), math.max(25, chars.length * 4));
-          final stepCount = chars.length.clamp(1, 48);
-          int prevCs = startCs;
-          for (int k = 1; k <= stepCount; k++) {
-            final charEnd = ((k / stepCount) * chars.length).ceil().clamp(1, chars.length);
-            final nextCs = (k == stepCount)
-                ? endCs
-                : (startCs + ((typeCs * k) / stepCount).round())
-                    .clamp(prevCs + 1, endCs);
-            if (nextCs <= prevCs) continue;
-            final sStart = _formatCsToAssTime(prevCs);
-            final sEnd = _formatCsToAssTime(nextCs);
-            prevCs = nextCs;
-            final shown = chars.sublist(0, charEnd).join();
-            buf.writeln(
-              'Dialogue: 2,$sStart,$sEnd,TextStyle,,0,0,0,,'
-              '{\\an5\\pos($centerX,$yPx)}$shown',
-            );
-          }
-        }
-      } else if (isSliceWordAnim) {
-        final words = safeRaw
-            .replaceAll('\n', ' ')
-            .trim()
-            .split(RegExp(r'\s+'))
-            .where((w) => w.isNotEmpty)
-            .toList();
-
-        if (words.isEmpty) continue;
-        int prevCs = startCs;
-
-        for (int i = 0; i < words.length; i++) {
-          final nextCs = (i == words.length - 1)
-              ? endCs
-              : (startCs + ((totalCs * (i + 1)) / words.length).round())
-                  .clamp(prevCs + 1, endCs);
-          if (nextCs <= prevCs) continue;
-          final sStartStr = _formatCsToAssTime(prevCs);
-          final sEndStr = _formatCsToAssTime(nextCs);
-          prevCs = nextCs;
-
-          String buildWordSliceLine() {
-            final before = i > 0 ? words.sublist(0, i).join(' ') : '';
-            final cur = words[i];
-            final after =
-                (i + 1 < words.length) ? words.sublist(i + 1).join(' ') : '';
-
-            switch (tpl) {
-              case 'word_pop':
-                final bStr = before.isEmpty ? '' : '{\\1c$baseBgr}$before ';
-                final aStr = after.isEmpty ? '' : ' {\\1c$baseBgr}$after';
-                return '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$bStr{\\1c$hiBgr\\fscx116\\fscy116\\t(0,110,\\fscx108\\fscy108)}$cur{\\fscx100\\fscy100}$aStr';
-              case 'word_box':
-                final bStr = before.isEmpty ? '' : '{\\1c$baseBgr}$before ';
-                final aStr = after.isEmpty ? '' : ' {\\1c$baseBgr}$after';
-                return '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$bStr{\\1c&HFFFFFF&\\3c$hiBgr\\bord9\\blur1\\fscx108\\fscy108}$cur{\\1c$baseBgr\\3c${_toAssInlineBgr(strokeCol)}\\bord${assStroke.toStringAsFixed(1)}\\blur0\\fscx100\\fscy100}$aStr';
-              case 'word_glow':
-                final bStr = before.isEmpty ? '' : '{\\1c$baseBgr}$before ';
-                final aStr = after.isEmpty ? '' : ' {\\1c$baseBgr}$after';
-                return '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$bStr{\\1c$hiBgr\\3c$hiBgr\\bord7\\blur6\\fscx110\\fscy110}$cur{\\1c$baseBgr\\3c${_toAssInlineBgr(strokeCol)}\\bord${assStroke.toStringAsFixed(1)}\\blur0\\fscx100\\fscy100}$aStr';
-              case 'word_reveal':
-                final revealed = words.sublist(0, i + 1).join(' ');
-                return '{\\an5\\pos($centerX,$yPx)\\fscx92\\fscy92\\t(0,95,\\fscx103\\fscy103)\\t(95,160,\\fscx100\\fscy100)}$rtlPrefix{\\1c$hiBgr}$revealed';
-              case 'word_underline':
-              default:
-                final bStr = before.isEmpty ? '' : '{\\1c$baseBgr\\u0}$before ';
-                final aStr = after.isEmpty ? '' : ' {\\1c$baseBgr\\u0}$after';
-                return '{\\an5\\pos($centerX,$yPx)}$rtlPrefix$bStr{\\1c$hiBgr\\u1\\fscx106\\fscy106}$cur{\\u0\\fscx100\\fscy100}$aStr';
-            }
-          }
-
-          buf.writeln(
-            'Dialogue: 2,$sStartStr,$sEndStr,TextStyle,,0,0,0,,${buildWordSliceLine()}',
-          );
-        }
-      } else {
-        final cleanText = safeRaw.replaceAll('\n', r'\N');
-        if (isGlowStyle) {
-          buf.writeln(
-            'Dialogue: 1,$startStr,$endStr,GlowStyle,,0,0,0,,'
-            '{$animInner\\1c$hiBgr\\3c$hiBgr\\bord10\\blur9\\1a&H75&\\3a&H55&}$rtlPrefix$cleanText',
-          );
-        } else if (tpl == 'glitch_flicker') {
-          final gEndStr = _formatCsToAssTime(math.min(endCs, startCs + 16));
-          buf.writeln(
-            'Dialogue: 1,$startStr,$gEndStr,GlowStyle,,0,0,0,,'
-            '{\\an5\\pos(${centerX + 5},${yPx - 2})\\1c$hiBgr\\bord0\\shad0\\1a&H55&}$rtlPrefix$cleanText',
-          );
-        }
-        buf.writeln(
-          'Dialogue: 2,$startStr,$endStr,TextStyle,,0,0,0,,$animTag$rtlPrefix$cleanText',
-        );
-      }
-    }
+    buf.write(eventsBuf.toString());
 
     await File(outputAssPath).writeAsString(buf.toString(), encoding: utf8);
     return outputAssPath;
@@ -1137,6 +1188,7 @@ class FFmpegService {
     String inputPath,
     List<CaptionItem> captions,
     CaptionTrackStyle style, {
+    List<CaptionTrackData>? extraCaptionTracks,
     String aspectRatioMode = 'auto',
     String aspectFitMode = 'fit',
     int? targetHeight,
@@ -1156,22 +1208,29 @@ class FFmpegService {
         inputPath,
         aspectRatioMode: aspectRatioMode,
       );
-      await generateAnimatedAssFile(
-        captions,
-        style,
+      final allTracks = <({
+        String tag,
+        List<CaptionItem> captions,
+        CaptionTrackStyle style,
+      })>[
+        if (captions.isNotEmpty && style.isVisible)
+          (tag: 'C1', captions: captions, style: style),
+        if (extraCaptionTracks != null)
+          for (final t in extraCaptionTracks)
+            if (t.captions.isNotEmpty && t.style.isVisible)
+              (tag: t.id, captions: t.captions, style: t.style),
+      ];
+      await generateMultiTrackAnimatedAssFile(
+        allTracks,
         tempAssPath,
         playResX: playRes.playResX,
         playResY: playRes.playResY,
       );
       final safeAss = tempAssPath.replaceAll('\\', '/').replaceAll(':', '\\:');
-
-      String fontsDirParam = '';
-      final fPath = resolveCaptionFontPath(style);
-      if (fPath != null && fPath.isNotEmpty && File(fPath).existsSync()) {
-        final fDir =
-            p.dirname(fPath).replaceAll('\\', '/').replaceAll(':', '\\:');
-        fontsDirParam = ":fontsdir='$fDir'";
-      }
+      final fontsDirParam = await _prepareMultiTrackFontsDir(
+        allTracks.map((t) => t.style).toList(),
+        tempDir.path,
+      );
 
       final canvas = resolveTargetCanvas(targetHeight, aspectRatioMode);
 
@@ -1416,6 +1475,7 @@ class FFmpegService {
     Map<String, LayerStyle>? layerStyles,
     List<CaptionItem>? captions,
     CaptionTrackStyle? captionStyle,
+    List<CaptionTrackData>? extraCaptionTracks,
     bool autoDucking = false,
     int? targetHeight,
     String aspectRatioMode = 'auto',
@@ -1448,36 +1508,48 @@ class FFmpegService {
     final textLayers = visibleLayers.where((l) => l.type == 'text').toList();
     final audioLayers = visibleLayers.where((l) => l.type == 'audio').toList();
 
-    final hasCaptions = captions != null &&
-        captions.isNotEmpty &&
-        (captionStyle?.isVisible ?? true);
+    final allCaptionTracks = <({
+      String tag,
+      List<CaptionItem> captions,
+      CaptionTrackStyle style,
+    })>[
+      if (captions != null &&
+          captions.isNotEmpty &&
+          (captionStyle?.isVisible ?? true))
+        (
+          tag: 'C1',
+          captions: captions,
+          style: captionStyle ?? CaptionTrackStyle(),
+        ),
+      if (extraCaptionTracks != null)
+        for (final t in extraCaptionTracks)
+          if (t.captions.isNotEmpty && t.style.isVisible)
+            (tag: t.id, captions: t.captions, style: t.style),
+    ];
+    final hasCaptions = allCaptionTracks.isNotEmpty;
 
     Directory? tempAssDir;
     String? tempAssPath;
     String fontsDirParam = '';
 
     if (hasCaptions) {
-      final effStyle = captionStyle ?? CaptionTrackStyle();
       final playRes = await _probeAssPlayRes(
         baseVideo,
         aspectRatioMode: aspectRatioMode,
       );
       tempAssDir = await Directory.systemTemp.createTemp('ff_tl_ass_');
       tempAssPath = p.join(tempAssDir.path, 'captions.ass');
-      await generateAnimatedAssFile(
-        captions,
-        effStyle,
+      await generateMultiTrackAnimatedAssFile(
+        allCaptionTracks,
         tempAssPath,
         playResX: playRes.playResX,
         playResY: playRes.playResY,
       );
 
-      final fPath = resolveCaptionFontPath(effStyle);
-      if (fPath != null && fPath.isNotEmpty && File(fPath).existsSync()) {
-        final fDir =
-            p.dirname(fPath).replaceAll('\\', '/').replaceAll(':', '\\:');
-        fontsDirParam = ":fontsdir='$fDir'";
-      }
+      fontsDirParam = await _prepareMultiTrackFontsDir(
+        allCaptionTracks.map((t) => t.style).toList(),
+        tempAssDir.path,
+      );
     }
 
     try {
