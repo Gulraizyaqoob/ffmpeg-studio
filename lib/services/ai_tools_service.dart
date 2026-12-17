@@ -1008,6 +1008,355 @@ class AiToolsService {
     }
   }
 
+
+  /// Maps UI language code to Google Translate target code (for free zero-key fallback)
+  static String _resolveGoogleTranslateTargetCode(String langCode) {
+    final clean = langCode.trim().toLowerCase();
+    if (clean.isEmpty || clean == 'auto') return 'en';
+    String base = clean.endsWith('-roman')
+        ? clean.substring(0, clean.length - 6)
+        : clean;
+    switch (base) {
+      case 'skr':
+      case 'bal':
+      case 'hnd':
+        return 'ur';
+      case 'zh':
+        return 'zh-CN';
+      case 'yue':
+        return 'zh-TW';
+      case 'he':
+        return 'iw';
+      case 'jw':
+        return 'jv';
+      case 'nn':
+        return 'no';
+      default:
+        return base;
+    }
+  }
+
+  /// Free Zero-Key Google Translate batch fallback (preserves 1-to-1 line alignment)
+  static Future<List<String>?> _translateBatchWithGoogleFree(
+    List<String> lines, {
+    required String targetLanguageCode,
+    HttpClient? sharedClient,
+  }) async {
+    final tl = _resolveGoogleTranslateTargetCode(targetLanguageCode);
+    final isRoman = isRomanMode(targetLanguageCode);
+    final ownsClient = sharedClient == null;
+    final client =
+        sharedClient ?? (HttpClient()..connectionTimeout = const Duration(seconds: 10));
+
+    try {
+      // Translate in clean newline-joined chunks; fallback to per-line if line count drifts
+      final uri = Uri.https('translate.googleapis.com', '/translate_a/single', {
+        'client': 'gtx',
+        'sl': 'auto',
+        'tl': tl,
+        'dt': 't',
+        'q': lines.join('\n'),
+      });
+      final req = await client.getUrl(uri).timeout(const Duration(seconds: 10));
+      req.headers.set('User-Agent', 'Mozilla/5.0');
+      final res = await req.close().timeout(const Duration(seconds: 12));
+      if (res.statusCode != 200) return null;
+
+      final body = await res
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .join()
+          .timeout(const Duration(seconds: 10));
+      final decoded = jsonDecode(body);
+      if (decoded is! List || decoded.isEmpty || decoded[0] is! List) {
+        return null;
+      }
+
+      final buf = StringBuffer();
+      for (final seg in decoded[0] as List) {
+        if (seg is List && seg.isNotEmpty && seg[0] is String) {
+          buf.write(seg[0] as String);
+        }
+      }
+      final split = buf.toString().replaceAll('\r\n', '\n').split('\n');
+      if (split.length == lines.length) {
+        return [
+          for (int i = 0; i < split.length; i++)
+            isRoman
+                ? _finalizeRomanLineForLanguage(
+                    split[i].trim(), targetLanguageCode)
+                : split[i].trim()
+        ];
+      }
+
+      // Per-line fallback if Google merged newlines
+      final out = <String>[];
+      for (final line in lines) {
+        if (_cancelRequested) return null;
+        try {
+          final u2 = Uri.https('translate.googleapis.com', '/translate_a/single', {
+            'client': 'gtx',
+            'sl': 'auto',
+            'tl': tl,
+            'dt': 't',
+            'q': line,
+          });
+          final rq2 = await client.getUrl(u2).timeout(const Duration(seconds: 8));
+          rq2.headers.set('User-Agent', 'Mozilla/5.0');
+          final rs2 = await rq2.close().timeout(const Duration(seconds: 8));
+          if (rs2.statusCode == 200) {
+            final b2 = await rs2
+                .transform(const Utf8Decoder(allowMalformed: true))
+                .join()
+                .timeout(const Duration(seconds: 8));
+            final d2 = jsonDecode(b2);
+            final sb2 = StringBuffer();
+            if (d2 is List && d2.isNotEmpty && d2[0] is List) {
+              for (final seg in d2[0] as List) {
+                if (seg is List && seg.isNotEmpty && seg[0] is String) {
+                  sb2.write(seg[0] as String);
+                }
+              }
+            }
+            final t = sb2.toString().replaceAll('\n', ' ').trim();
+            out.add(t.isEmpty
+                ? line
+                : (isRoman
+                    ? _finalizeRomanLineForLanguage(t, targetLanguageCode)
+                    : t));
+          } else {
+            out.add(line);
+          }
+        } catch (_) {
+          out.add(line);
+        }
+      }
+      return out.length == lines.length ? out : null;
+    } catch (_) {
+      return null;
+    } finally {
+      if (ownsClient) client.close(force: true);
+    }
+  }
+
+  /// 1-Click Multi-Track Caption Translator (e.g., C1 Urdu -> C2 English -> C3 Pashto / Saraiki / Roman):
+  /// - Preserves 100% EXACT timestamps (1-to-1 sync-locked!)
+  /// - Uses Gemini AI when API Key is set (best idiomatic & regional quality: Pashto, Saraiki, Roman, English, etc.)
+  /// - Automatically falls back to Free Zero-Key Google Translate so it works for EVERY user even without an API key!
+  static Future<({List<CaptionItem> captions, String report, bool success})>
+      translateCaptionsToLanguage(
+    List<CaptionItem> sourceCaptions, {
+    required String targetLanguageCode,
+    String? sourceLanguageCode,
+    void Function(String msg, double progress)? onProgress,
+  }) async {
+    _cancelRequested = false;
+    lastCaptionReport = '';
+
+    if (sourceCaptions.isEmpty) {
+      return (
+        captions: const <CaptionItem>[],
+        report: 'No source captions to translate.',
+        success: false,
+      );
+    }
+
+    final targetLabel = supportedLanguages[targetLanguageCode] ?? targetLanguageCode;
+    final srcLabel = sourceLanguageCode != null
+        ? (supportedLanguages[sourceLanguageCode] ?? sourceLanguageCode)
+        : 'the source language';
+    final isRoman = isRomanMode(targetLanguageCode);
+    final key = geminiApiKey.trim();
+    final hasGemini = key.isNotEmpty;
+
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+    _activeHttpClient = client;
+
+    final outCaptions = <CaptionItem>[];
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    const batchSize = 20;
+    final totalBatches = (sourceCaptions.length / batchSize).ceil();
+    final skippedModels = <String>{};
+    int geminiLines = 0;
+    int freeLines = 0;
+    String usedModel = _lastWorkingGeminiModel ?? 'gemini';
+    String lastErr = '';
+
+    try {
+      final discoveredModels =
+          hasGemini ? await _resolveGeminiModels(client, key) : <String>[];
+
+      for (int i = 0; i < sourceCaptions.length; i += batchSize) {
+        if (_cancelRequested) {
+          return (
+            captions: const <CaptionItem>[],
+            report: 'Cancelled by user.',
+            success: false,
+          );
+        }
+
+        final batchNum = (i ~/ batchSize) + 1;
+        if (i > 0) {
+          await Future.delayed(const Duration(milliseconds: 220));
+        }
+
+        final end = (i + batchSize).clamp(0, sourceCaptions.length);
+        final batch = sourceCaptions.sublist(i, end);
+        final rawLines =
+            batch.map((c) => c.text.replaceAll('\n', ' ').trim()).toList();
+
+        onProgress?.call(
+          'Translating -> $targetLabel (batch $batchNum/$totalBatches)...',
+          (i / sourceCaptions.length).clamp(0.05, 0.94),
+        );
+
+        List<String>? translated;
+
+        // Tier 1: Gemini AI 1-to-1 Sync-Lock Translation (supports ALL 117 languages incl. Saraiki, Pashto, Roman)
+        if (hasGemini) {
+          final numbered = [
+            for (int k = 0; k < rawLines.length; k++) '${k + 1}: ${rawLines[k]}'
+          ].join('\n');
+
+          final romanRule = isRoman
+              ? '- Output MUST be in clean natural everyday Romanized ASCII letters (A-Z, a-z, 0-9, basic punctuation) for $targetLabel — NO native script and NO accented diacritics.\n'
+              : '- Output MUST be in authentic, natural native script for $targetLabel.\n';
+
+          final prompt =
+              'You are an expert professional subtitle translator.\n'
+              'Translate ALL ${rawLines.length} subtitle lines from $srcLabel into natural, fluent, concise $targetLabel suitable for video captions.\n'
+              '$romanRule'
+              '- Keep each translated subtitle concise so it fits nicely on screen.\n'
+              '- STRICT 1-TO-1 SYNC-LOCK: There are EXACTLY ${rawLines.length} lines. NEVER merge or split lines. Line #k MUST translate ONLY input line #k.\n'
+              '- Return a JSON array of EXACTLY ${rawLines.length} objects: [{"id": 1, "text": "..."}, ..., {"id": ${rawLines.length}, "text": "..."}].\n\n'
+              'INPUT LINES:\n$numbered';
+
+          final orderedModels = <String>[
+            if (_lastWorkingGeminiModel != null &&
+                !skippedModels.contains(_lastWorkingGeminiModel))
+              _lastWorkingGeminiModel!,
+            for (final m in discoveredModels)
+              if (m != _lastWorkingGeminiModel && !skippedModels.contains(m)) m,
+          ];
+          final tryList =
+              orderedModels.isNotEmpty ? orderedModels : discoveredModels;
+
+          for (final model in tryList) {
+            if (_cancelRequested) break;
+            try {
+              final resp = await _postGeminiJson(
+                client: client,
+                model: model,
+                apiKey: key,
+                payload: {
+                  'contents': [
+                    {
+                      'parts': [
+                        {'text': prompt}
+                      ]
+                    }
+                  ],
+                  'generationConfig': {
+                    'temperature': 0.1,
+                    'maxOutputTokens': 4096,
+                    'responseMimeType': 'application/json',
+                  },
+                },
+                timeout: const Duration(seconds: 24),
+              );
+
+              if (resp.statusCode != 200) {
+                lastErr = _formatGeminiHttpError(resp.statusCode, resp.body);
+                if (resp.statusCode == 404 ||
+                    resp.statusCode == 403 ||
+                    resp.statusCode == 429) {
+                  skippedModels.add(model);
+                }
+                if (resp.statusCode == 400 &&
+                    lastErr.toLowerCase().contains('api key')) {
+                  break;
+                }
+                continue;
+              }
+
+              final decoded = jsonDecode(resp.body);
+              final text = _extractGeminiText(decoded);
+              if (text == null || text.isEmpty) continue;
+
+              final map = _parseGeminiIndexedLines(text, rawLines.length);
+              if (map.length == rawLines.length) {
+                _lastWorkingGeminiModel = model;
+                usedModel = model;
+                translated = [
+                  for (int k = 0; k < rawLines.length; k++)
+                    isRoman
+                        ? _finalizeRomanLineForLanguage(
+                            map[k + 1]!.trim(), targetLanguageCode)
+                        : map[k + 1]!.trim()
+                ];
+                geminiLines += batch.length;
+                break;
+              }
+            } catch (e) {
+              lastErr = '$e';
+            }
+          }
+        }
+
+        // Tier 2: Free Zero-Key Google Translate fallback (works even with empty API key or quota limit!)
+        if (translated == null && !_cancelRequested) {
+          final freeRes = await _translateBatchWithGoogleFree(
+            rawLines,
+            targetLanguageCode: targetLanguageCode,
+            sharedClient: client,
+          );
+          if (freeRes != null && freeRes.length == batch.length) {
+            translated = freeRes;
+            freeLines += batch.length;
+          }
+        }
+
+        for (int k = 0; k < batch.length; k++) {
+          final orig = batch[k];
+          final txt = (translated != null &&
+                  k < translated.length &&
+                  translated[k].trim().isNotEmpty)
+              ? translated[k].trim()
+              : orig.text;
+          outCaptions.add(CaptionItem(
+            id: 'cap_tr_${stamp}_${i + k}',
+            startSec: orig.startSec,
+            endSec: orig.endSec,
+            text: txt,
+          ));
+        }
+      }
+
+      final totalDone = geminiLines + freeLines;
+      if (totalDone == 0) {
+        final err = 'Translation failed: ${lastErr.isNotEmpty ? lastErr : "Check internet connection"}';
+        lastCaptionReport = err;
+        return (captions: const <CaptionItem>[], report: err, success: false);
+      }
+
+      final engineTag = geminiLines > 0 && freeLines == 0
+          ? 'Gemini AI ($usedModel)'
+          : (geminiLines > 0
+              ? 'Gemini ($geminiLines) + Free Translate ($freeLines)'
+              : 'Free Auto-Translate');
+      final rep = 'Translated ${outCaptions.length} lines -> $targetLabel ($engineTag)';
+      lastCaptionReport = rep;
+      onProgress?.call(rep, 1.0);
+      return (captions: outCaptions, report: rep, success: true);
+    } catch (e) {
+      final err = 'Translate Error: $e';
+      lastCaptionReport = err;
+      return (captions: const <CaptionItem>[], report: err, success: false);
+    } finally {
+      if (_activeHttpClient == client) _activeHttpClient = null;
+      client.close(force: true);
+    }
+  }
+
   /// Parses Gemini reply cleanly whether returned as JSON array, JSON object, `id|||text`, or `1. text`
   static Map<int, String> _parseGeminiIndexedLines(String rawText, int maxCount) {
     final parsed = <int, String>{};
