@@ -322,6 +322,9 @@ class _HomeScreenState extends State<HomeScreen>
 
   String _selectedTransition = 'dissolve';
   double _transitionDuration = 1.0;
+  int _selectedCutIndex = 0;
+  final Map<int, String> _perCutTransitions = {};
+  final Map<int, double> _perCutDurations = {};
 
   final _textController = TextEditingController(text: 'FFmpeg Studio');
   String _textPosition = 'bottom';
@@ -354,6 +357,22 @@ class _HomeScreenState extends State<HomeScreen>
   double _brightness = 0.0;
   double _contrast = 1.0;
   double _saturation = 1.0;
+  double _colorWarmth = 0.0;
+  double _colorVignette = 0.0;
+  double _colorSharpen = 0.0;
+  bool _colorBeforeAfter = false;
+  bool _isAutoAnalyzingColor = false;
+  String? _autoColorDiagnosis;
+  bool _cinematicBarsEnabled = false;
+  double _cinematicBarsRatio = 0.12;
+  double _silenceThresholdDb = -35.0;
+  double _silenceMinDurSec = 0.60;
+  String? _customLutPath;
+  String? _selectedBuiltInLutId;
+  double _lutIntensity = 1.0;
+  String _kenBurnsMode = 'zoom_in';
+  double _kenBurnsAmount = 15.0;
+  double _freezeHoldSec = 2.0;
 
   double _selectedSpeed = 2.0;
   int _selectedHeight = 720;
@@ -7067,15 +7086,24 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   List<double> _buildColorMatrix() {
+    if (_colorBeforeAfter) {
+      return const [
+        1, 0, 0, 0, 0,
+        0, 1, 0, 0, 0,
+        0, 0, 1, 0, 0,
+        0, 0, 0, 1, 0,
+      ];
+    }
     final s = _saturation, c = _contrast, b = _brightness * 255.0;
     final sr = (1.0 - s) * 0.2126,
         sg = (1.0 - s) * 0.7152,
         sb = (1.0 - s) * 0.0722;
     final t = 128.0 * (1.0 - c) + b;
+    final wShift = _colorWarmth * 28.0;
     return [
-      (sr + s) * c, sg * c, sb * c, 0, t,
-      sr * c, (sg + s) * c, sb * c, 0, t,
-      sr * c, sg * c, (sb + s) * c, 0, t,
+      (sr + s) * c, sg * c, sb * c, 0, t + wShift,
+      sr * c, (sg + s) * c, sb * c, 0, t + (wShift * 0.15),
+      sr * c, sg * c, (sb + s) * c, 0, t - wShift,
       0, 0, 0, 1, 0,
     ];
   }
@@ -7823,12 +7851,26 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _runMerge({bool withTransition = false}) async {
+    final cutCount = math.max(0, _clips.length - 1);
+    final cutTransList = withTransition && cutCount > 0
+        ? [
+            for (int i = 0; i < cutCount; i++)
+              _perCutTransitions[i] ?? _selectedTransition
+          ]
+        : null;
+    final cutDurList = withTransition && cutCount > 0
+        ? [
+            for (int i = 0; i < cutCount; i++)
+              _perCutDurations[i] ?? _transitionDuration
+          ]
+        : null;
+
     setState(() {
       _isProcessing = true;
       _showStatusCard = true;
       _progress = 0.0;
       _statusMessage = withTransition
-          ? 'Applying $_selectedTransition transition...'
+          ? 'Rendering $cutCount transition(s)...'
           : 'Merging ${_clips.length} videos...';
     });
     _syncSpinner();
@@ -7838,6 +7880,8 @@ class _HomeScreenState extends State<HomeScreen>
               _videoPaths,
               transition: _selectedTransition,
               duration: _transitionDuration,
+              perCutTransitions: cutTransList,
+              perCutDurations: cutDurList,
               onProgress: (val) => setState(() => _progress = val),
             )
           : await FFmpegService.mergeVideos(
@@ -7854,6 +7898,202 @@ class _HomeScreenState extends State<HomeScreen>
     } finally {
       setState(() => _isProcessing = false);
       _syncSpinner();
+    }
+  }
+
+  Future<void> _handleAutoColorEnhance() async {
+    final activeClip = _activePreviewClip;
+    if (activeClip == null || _isAnyBusy || _isAutoAnalyzingColor) return;
+    setState(() {
+      _isAutoAnalyzingColor = true;
+      _statusMessage = 'Analyzing clip exposure, contrast, saturation & white balance...';
+      _showStatusCard = true;
+    });
+    try {
+      final res = await FFmpegService.analyzeAutoColorGrade(activeClip.path);
+      if (!mounted) return;
+      _pushHistory();
+      setState(() {
+        _selectedColorPreset = 'Default (Reset)';
+        _brightness = res.brightness;
+        _contrast = res.contrast;
+        _saturation = res.saturation;
+        _colorWarmth = res.warmth;
+        _colorSharpen = res.sharpen;
+        _colorBeforeAfter = false;
+        _autoColorDiagnosis = res.summary;
+        _statusMessage = 'Auto Color Enhanced! ${res.summary} (Preview updated live)';
+        _showStatusCard = true;
+      });
+    } catch (e) {
+      if (mounted) _setStatus('Auto Color Enhance Error: $e');
+    } finally {
+      if (mounted) setState(() => _isAutoAnalyzingColor = false);
+    }
+  }
+
+  Future<void> _handlePickCustomLut() async {
+    if (_isProcessing) return;
+    final res = await FilePicker.platform.pickFiles(
+      dialogTitle: 'Import Custom Color LUT (.cube / .3dl)',
+      type: FileType.custom,
+      allowedExtensions: ['cube', '3dl'],
+    );
+    if (res == null || res.files.single.path == null) return;
+    final lut = res.files.single.path!;
+    setState(() {
+      _customLutPath = lut;
+      _selectedBuiltInLutId = null;
+      _statusMessage = 'Loaded LUT: ${p.basename(lut)} (Click Apply LUT + Color Grading)';
+      _showStatusCard = true;
+    });
+  }
+
+  Future<void> _handleSelectBuiltInLut(String lutId, String lutName) async {
+    if (_isProcessing) return;
+    if (_selectedBuiltInLutId == lutId) {
+      setState(() {
+        _selectedBuiltInLutId = null;
+        _customLutPath = null;
+        _statusMessage = 'Cleared built-in LUT.';
+      });
+      return;
+    }
+    try {
+      final path = await FFmpegService.ensureBuiltInLutFile(lutId);
+      if (!mounted) return;
+      setState(() {
+        _selectedBuiltInLutId = lutId;
+        _customLutPath = path;
+        _statusMessage =
+            'Selected Built-in LUT: "$lutName" (Click Apply LUT + Color Grading)';
+        _showStatusCard = true;
+      });
+    } catch (e) {
+      if (mounted) _setStatus('LUT Error: $e');
+    }
+  }
+
+  Future<void> _handleApplyKenBurnsZoom() async {
+    final activeClip = _activePreviewClip;
+    if (activeClip == null || _isAnyBusy) return;
+    setState(() {
+      _isProcessing = true;
+      _showStatusCard = true;
+      _progress = 0.05;
+      _statusMessage =
+          'Applying Ken Burns ($_kenBurnsMode • ${_kenBurnsAmount.round()}%)...';
+    });
+    _syncSpinner();
+    try {
+      final out = await FFmpegService.applyKenBurnsZoom(
+        activeClip.path,
+        mode: _kenBurnsMode,
+        zoomPercent: _kenBurnsAmount,
+        onProgress: (v) {
+          if (mounted) setState(() => _progress = v);
+        },
+      );
+      if (!mounted) return;
+      _addFileToMediaPool(out);
+      setState(() {
+        _lastOutputPath = out;
+        _statusMessage = 'Ken Burns Zoom ready: ${p.basename(out)}';
+        _showStatusCard = true;
+      });
+      await _addMediaToTimeline(out, autoPlay: true);
+    } catch (e) {
+      if (mounted) _setStatus('Ken Burns Error: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _isProcessing = false);
+        _syncSpinner();
+      }
+    }
+  }
+
+  Future<void> _handleInsertFreezeFrame() async {
+    final activeClip = _activePreviewClip;
+    if (activeClip == null || _isAnyBusy) return;
+    final atSec = _currentSec;
+    setState(() {
+      _isProcessing = true;
+      _showStatusCard = true;
+      _progress = 0.08;
+      _statusMessage =
+          'Inserting ${_freezeHoldSec.toStringAsFixed(1)}s Freeze Frame at ${atSec.toStringAsFixed(1)}s...';
+    });
+    _syncSpinner();
+    try {
+      final out = await FFmpegService.insertFreezeFrame(
+        activeClip.path,
+        atSec: atSec,
+        holdDurationSec: _freezeHoldSec,
+        onProgress: (v) {
+          if (mounted) setState(() => _progress = v);
+        },
+      );
+      if (!mounted) return;
+      _addFileToMediaPool(out);
+      setState(() {
+        _lastOutputPath = out;
+        _statusMessage =
+            'Freeze Frame (${_freezeHoldSec.toStringAsFixed(1)}s) inserted at ${atSec.toStringAsFixed(1)}s: ${p.basename(out)}';
+        _showStatusCard = true;
+      });
+      await _addMediaToTimeline(out, autoPlay: true);
+    } catch (e) {
+      if (mounted) _setStatus('Freeze Frame Error: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _isProcessing = false);
+        _syncSpinner();
+      }
+    }
+  }
+
+  Future<void> _handleAutoRemoveSilence() async {
+    final activeClip = _activePreviewClip;
+    if (activeClip == null || _isAnyBusy) return;
+    setState(() {
+      _isProcessing = true;
+      _showStatusCard = true;
+      _progress = 0.05;
+      _statusMessage = 'Detecting silent pauses in ${activeClip.name}...';
+    });
+    _syncSpinner();
+    try {
+      final res = await FFmpegService.removeSilenceJumpCut(
+        activeClip.path,
+        noiseDb: _silenceThresholdDb,
+        minSilenceSec: _silenceMinDurSec,
+        onProgress: (v) {
+          if (mounted) {
+            setState(() {
+              _progress = v;
+              _statusMessage = v < 0.28
+                  ? 'Scanning audio for silence...'
+                  : 'Jump-cutting silent pauses (${(v * 100).round()}%)...';
+            });
+          }
+        },
+      );
+      if (!mounted) return;
+      _addFileToMediaPool(res.outputPath);
+      setState(() {
+        _lastOutputPath = res.outputPath;
+        _statusMessage =
+            'Jump-Cut Done! Removed ${res.cutsRemoved} pause(s) • Saved ${res.secondsSaved.toStringAsFixed(1)}s (${p.basename(res.outputPath)})';
+        _showStatusCard = true;
+      });
+      await _addMediaToTimeline(res.outputPath, autoPlay: true);
+    } catch (e) {
+      if (mounted) _setStatus('Auto Jump-Cut: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _isProcessing = false);
+        _syncSpinner();
+      }
     }
   }
 
@@ -12928,6 +13168,45 @@ class _HomeScreenState extends State<HomeScreen>
                                                                   ),
                                                                 ),
                                                               ),
+                                                              if (!_colorBeforeAfter &&
+                                                                  _colorVignette > 0.01)
+                                                                Positioned.fill(
+                                                                  child: IgnorePointer(
+                                                                    child: DecoratedBox(
+                                                                      decoration: BoxDecoration(
+                                                                        gradient: RadialGradient(
+                                                                          radius: (1.05 - _colorVignette * 0.35).clamp(0.55, 1.05),
+                                                                          colors: [
+                                                                            Colors.transparent,
+                                                                            Colors.black.withOpacity((_colorVignette * 0.85).clamp(0.0, 0.90)),
+                                                                          ],
+                                                                          stops: const [0.48, 1.0],
+                                                                        ),
+                                                                      ),
+                                                                    ),
+                                                                  ),
+                                                                ),
+                                                              if (_cinematicBarsEnabled &&
+                                                                  _cinematicBarsRatio > 0.01)
+                                                                Positioned.fill(
+                                                                  child: IgnorePointer(
+                                                                    child: Column(
+                                                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                                                      children: [
+                                                                        Container(
+                                                                          width: double.infinity,
+                                                                          height: canvasH * _cinematicBarsRatio.clamp(0.04, 0.25),
+                                                                          color: Colors.black,
+                                                                        ),
+                                                                        Container(
+                                                                          width: double.infinity,
+                                                                          height: canvasH * _cinematicBarsRatio.clamp(0.04, 0.25),
+                                                                          color: Colors.black,
+                                                                        ),
+                                                                      ],
+                                                                    ),
+                                                                  ),
+                                                                ),
                                                               if (_isAudioOnlyPreview)
                                                                 Container(
                                                                   color: const Color(
@@ -16493,87 +16772,587 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Widget _buildEditTab(bool hasVideos) {
+    final cutCount = math.max(0, _clips.length - 1);
+    final activeCutIdx =
+        cutCount > 0 ? _selectedCutIndex.clamp(0, cutCount - 1) : 0;
+    final activeCutTrans = cutCount > 0
+        ? (_perCutTransitions[activeCutIdx] ?? _selectedTransition)
+        : _selectedTransition;
+    final activeCutDur = cutCount > 0
+        ? (_perCutDurations[activeCutIdx] ?? _transitionDuration)
+        : _transitionDuration;
+
+    const transitionCards = <({
+      String id,
+      String label,
+      IconData icon,
+    })>[
+      (id: 'dissolve', label: 'Dissolve', icon: Icons.blur_on_rounded),
+      (id: 'fadeblack', label: 'Fade Black', icon: Icons.brightness_2_rounded),
+      (id: 'fade', label: 'Crossfade', icon: Icons.gradient_rounded),
+      (id: 'wipeleft', label: 'Wipe Left', icon: Icons.swipe_left_rounded),
+      (id: 'wiperight', label: 'Wipe Right', icon: Icons.swipe_right_rounded),
+      (id: 'slideleft', label: 'Slide Left', icon: Icons.west_rounded),
+      (id: 'slideright', label: 'Slide Right', icon: Icons.east_rounded),
+      (id: 'smoothleft', label: 'Smooth Pan', icon: Icons.waves_rounded),
+      (id: 'circleopen', label: 'Circle Open', icon: Icons.adjust_rounded),
+      (id: 'pixelize', label: 'Pixelize', icon: Icons.grid_on_rounded),
+    ];
+
+    const visualColorPresets = <({
+      String key,
+      String label,
+      List<Color> swatch,
+      double b,
+      double c,
+      double s,
+      double w,
+      double v,
+      double sh,
+    })>[
+      (
+        key: 'Default (Reset)',
+        label: 'Original',
+        swatch: [Color(0xFF475569), Color(0xFF94A3B8)],
+        b: 0.0,
+        c: 1.0,
+        s: 1.0,
+        w: 0.0,
+        v: 0.0,
+        sh: 0.0,
+      ),
+      (
+        key: 'Cinematic Warm',
+        label: 'Teal & Warm',
+        swatch: [Color(0xFF0E7490), Color(0xFFF59E0B)],
+        b: 0.02,
+        c: 1.15,
+        s: 1.22,
+        w: 0.35,
+        v: 0.25,
+        sh: 0.40,
+      ),
+      (
+        key: 'Dark Moody',
+        label: 'Dark Moody',
+        swatch: [Color(0xFF0F172A), Color(0xFF334155)],
+        b: -0.06,
+        c: 1.28,
+        s: 0.82,
+        w: -0.22,
+        v: 0.45,
+        sh: 0.35,
+      ),
+      (
+        key: 'Vibrant Pop',
+        label: 'Vibrant Pop',
+        swatch: [Color(0xFF06B6D4), Color(0xFFEC4899)],
+        b: 0.04,
+        c: 1.18,
+        s: 1.42,
+        w: 0.12,
+        v: 0.10,
+        sh: 0.55,
+      ),
+      (
+        key: 'Vintage Film',
+        label: 'Vintage Film',
+        swatch: [Color(0xFF78350F), Color(0xFFD97706)],
+        b: 0.02,
+        c: 0.94,
+        s: 0.78,
+        w: 0.45,
+        v: 0.35,
+        sh: 0.0,
+      ),
+      (
+        key: 'Black & White',
+        label: 'B&W Noir',
+        swatch: [Color(0xFF111827), Color(0xFFE5E7EB)],
+        b: 0.01,
+        c: 1.30,
+        s: 0.0,
+        w: 0.0,
+        v: 0.40,
+        sh: 0.45,
+      ),
+    ];
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        // 1. PER-CUT SMART TRANSITIONS
         _buildToolCard(
-          'Transitions',
+          'Per-Cut Transitions',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              DropdownButtonFormField<String>(
-                value: _selectedTransition,
-                isDense: true,
-                style: const TextStyle(fontSize: 11.5, color: Colors.white),
-                decoration: const InputDecoration(labelText: 'Style'),
-                items: const [
-                  DropdownMenuItem(value: 'dissolve', child: Text('Dissolve')),
-                  DropdownMenuItem(value: 'fade', child: Text('Fade')),
-                  DropdownMenuItem(value: 'wipeleft', child: Text('Wipe Left')),
-                  DropdownMenuItem(
-                      value: 'wiperight', child: Text('Wipe Right')),
-                  DropdownMenuItem(
-                      value: 'slideleft', child: Text('Slide Left')),
-                  DropdownMenuItem(
-                      value: 'slideright', child: Text('Slide Right')),
-                  DropdownMenuItem(
-                      value: 'smoothleft', child: Text('Smooth Left')),
-                  DropdownMenuItem(
-                      value: 'circleopen', child: Text('Circle Open')),
+              if (cutCount > 0) ...[
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (int i = 0; i < cutCount; i++)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 5),
+                          child: InkWell(
+                            onTap: _isProcessing
+                                ? null
+                                : () => setState(() => _selectedCutIndex = i),
+                            borderRadius: BorderRadius.circular(6),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: activeCutIdx == i
+                                    ? const Color(0xFF06B6D4).withAlpha(42)
+                                    : const Color(0xFF0B1120),
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(
+                                  color: activeCutIdx == i
+                                      ? const Color(0xFF06B6D4)
+                                      : Colors.white24,
+                                ),
+                              ),
+                              child: Text(
+                                'Cut ${i + 1}↔${i + 2} (${_perCutTransitions[i] ?? _selectedTransition})',
+                                style: TextStyle(
+                                  fontSize: 9.2,
+                                  fontWeight: activeCutIdx == i
+                                      ? FontWeight.bold
+                                      : FontWeight.w500,
+                                  color: activeCutIdx == i
+                                      ? const Color(0xFF22D3EE)
+                                      : Colors.white70,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 6),
+              ] else
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Text(
+                    'Add or Split 2+ clips on V1 to assign a different transition per cut.',
+                    style: TextStyle(
+                      fontSize: 9.5,
+                      color: Colors.white.withAlpha(135),
+                    ),
+                  ),
+                ),
+              GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                itemCount: transitionCards.length,
+                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 2,
+                  mainAxisSpacing: 5,
+                  crossAxisSpacing: 5,
+                  childAspectRatio: 3.1,
+                ),
+                itemBuilder: (ctx, idx) {
+                  final tr = transitionCards[idx];
+                  final isSel = activeCutTrans == tr.id;
+                  return InkWell(
+                    onTap: _isProcessing
+                        ? null
+                        : () {
+                            setState(() {
+                              _selectedTransition = tr.id;
+                              if (cutCount > 0) {
+                                _perCutTransitions[activeCutIdx] = tr.id;
+                              }
+                            });
+                          },
+                    borderRadius: BorderRadius.circular(6),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7),
+                      decoration: BoxDecoration(
+                        color: isSel
+                            ? const Color(0xFF06B6D4).withAlpha(38)
+                            : const Color(0xFF0B1120),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: isSel
+                              ? const Color(0xFF06B6D4)
+                              : Colors.white.withAlpha(24),
+                          width: isSel ? 1.2 : 0.85,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            tr.icon,
+                            size: 13,
+                            color: isSel
+                                ? const Color(0xFF22D3EE)
+                                : Colors.white54,
+                          ),
+                          const SizedBox(width: 5),
+                          Expanded(
+                            child: Text(
+                              tr.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 9.8,
+                                fontWeight:
+                                    isSel ? FontWeight.bold : FontWeight.w500,
+                                color: isSel ? Colors.white : Colors.white70,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+              const SizedBox(height: 6),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    cutCount > 0
+                        ? 'Cut ${activeCutIdx + 1}↔${activeCutIdx + 2} Duration:'
+                        : 'Duration:',
+                    style: const TextStyle(fontSize: 10, color: Colors.white70),
+                  ),
+                  Text(
+                    '${activeCutDur.toStringAsFixed(1)}s',
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'Consolas',
+                      color: Color(0xFF22D3EE),
+                    ),
+                  ),
                 ],
-                onChanged: _isProcessing
-                    ? null
-                    : (v) =>
-                        setState(() => _selectedTransition = v ?? 'dissolve'),
               ),
               Slider(
-                value: _transitionDuration,
+                value: activeCutDur.clamp(0.5, 3.0),
                 min: 0.5,
                 max: 3.0,
-                divisions: 5,
+                divisions: 10,
                 activeColor: const Color(0xFF06B6D4),
                 onChanged: _isProcessing
                     ? null
-                    : (v) => setState(() => _transitionDuration = v),
+                    : (v) {
+                        setState(() {
+                          _transitionDuration = v;
+                          if (cutCount > 0) {
+                            _perCutDurations[activeCutIdx] = v;
+                          }
+                        });
+                      },
               ),
+              if (cutCount > 1) ...[
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _isProcessing
+                            ? null
+                            : () {
+                                final rng = math.Random();
+                                setState(() {
+                                  for (int i = 0; i < cutCount; i++) {
+                                    _perCutTransitions[i] = transitionCards[
+                                            rng.nextInt(transitionCards.length)]
+                                        .id;
+                                    _perCutDurations[i] = _transitionDuration;
+                                  }
+                                  _statusMessage =
+                                      'Randomized $cutCount cut transitions!';
+                                });
+                              },
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 5),
+                          minimumSize: const Size(0, 26),
+                        ),
+                        icon: const Icon(Icons.shuffle_rounded, size: 12.5),
+                        label: const Text('Randomize',
+                            style: TextStyle(fontSize: 9.5)),
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _isProcessing
+                            ? null
+                            : () {
+                                setState(() {
+                                  for (int i = 0; i < cutCount; i++) {
+                                    _perCutTransitions[i] = activeCutTrans;
+                                    _perCutDurations[i] = activeCutDur;
+                                  }
+                                  _statusMessage =
+                                      'Applied "$activeCutTrans" to all $cutCount cuts.';
+                                });
+                              },
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 5),
+                          minimumSize: const Size(0, 26),
+                        ),
+                        icon: const Icon(Icons.done_all_rounded, size: 12.5),
+                        label: const Text('Apply All',
+                            style: TextStyle(fontSize: 9.5)),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+              ],
               ElevatedButton.icon(
                 onPressed: (_isProcessing || _clips.length < 2)
                     ? null
                     : () => _runMerge(withTransition: true),
                 icon: const Icon(Icons.auto_awesome_motion_rounded, size: 14),
-                label: Text('Merge (${_clips.length})'),
+                label: Text('Merge with Transitions (${_clips.length})'),
               ),
             ],
           ),
         ),
+
+        // 2. PRO COLOR GRADING (Visual Presets + Warmth + Vignette + Sharpen + Before/After)
         _buildToolCard(
-          'Color Grading',
+          'Pro Color Grading',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              DropdownButtonFormField<String>(
-                value: _selectedColorPreset,
-                isDense: true,
-                style: const TextStyle(fontSize: 11.5, color: Colors.white),
-                decoration: const InputDecoration(labelText: 'Preset'),
-                items: FFmpegService.colorPresets.keys
-                    .map((k) => DropdownMenuItem(value: k, child: Text(k)))
-                    .toList(),
-                onChanged: _isProcessing
+              ElevatedButton.icon(
+                onPressed: (_isAnyBusy || _isAutoAnalyzingColor || !hasVideos)
                     ? null
-                    : (v) {
-                        final key = v ?? 'Default (Reset)';
-                        final preset = FFmpegService.colorPresets[key]!;
-                        _pushHistory();
-                        setState(() {
-                          _selectedColorPreset = key;
-                          _brightness = preset.brightness;
-                          _contrast = preset.contrast;
-                          _saturation = preset.saturation;
-                        });
-                      },
+                    : _handleAutoColorEnhance,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF06B6D4),
+                  foregroundColor: Colors.black,
+                  padding: const EdgeInsets.symmetric(vertical: 7),
+                  minimumSize: const Size(0, 32),
+                ),
+                icon: _isAutoAnalyzingColor
+                    ? const SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.black,
+                        ),
+                      )
+                    : const Icon(Icons.auto_fix_high_rounded, size: 15),
+                label: Text(
+                  _isAutoAnalyzingColor
+                      ? 'Analyzing Video Colors...'
+                      : 'AI Auto Color Enhance (1-Click)',
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
               ),
+              if (_autoColorDiagnosis != null) ...[
+                const SizedBox(height: 5),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                      horizontal: 7, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF06B6D4).withAlpha(24),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(
+                      color: const Color(0xFF06B6D4).withAlpha(110),
+                    ),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Icon(Icons.analytics_rounded,
+                          size: 12.5, color: Color(0xFF22D3EE)),
+                      const SizedBox(width: 5),
+                      Expanded(
+                        child: Text(
+                          _autoColorDiagnosis!,
+                          style: const TextStyle(
+                            fontSize: 9.2,
+                            color: Color(0xFFA5F3FC),
+                            height: 1.25,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
               const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    child: InkWell(
+                      onTap: () => setState(
+                          () => _colorBeforeAfter = !_colorBeforeAfter),
+                      borderRadius: BorderRadius.circular(6),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 4.5),
+                        decoration: BoxDecoration(
+                          color: _colorBeforeAfter
+                              ? const Color(0xFFFACC15).withAlpha(38)
+                              : const Color(0xFF0B1120),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(
+                            color: _colorBeforeAfter
+                                ? const Color(0xFFFACC15)
+                                : Colors.white24,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              _colorBeforeAfter
+                                  ? Icons.visibility_off_rounded
+                                  : Icons.compare_rounded,
+                              size: 12.5,
+                              color: _colorBeforeAfter
+                                  ? const Color(0xFFFDE047)
+                                  : Colors.white70,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              _colorBeforeAfter
+                                  ? 'Viewing Original (Before)'
+                                  : 'Before / After',
+                              style: TextStyle(
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.bold,
+                                color: _colorBeforeAfter
+                                    ? const Color(0xFFFDE047)
+                                    : Colors.white70,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  OutlinedButton.icon(
+                    onPressed: _isProcessing
+                        ? null
+                        : () {
+                            _pushHistory();
+                            setState(() {
+                              _selectedColorPreset = 'Default (Reset)';
+                              _brightness = 0.0;
+                              _contrast = 1.0;
+                              _saturation = 1.0;
+                              _colorWarmth = 0.0;
+                              _colorVignette = 0.0;
+                              _colorSharpen = 0.0;
+                              _colorBeforeAfter = false;
+                              _customLutPath = null;
+                              _selectedBuiltInLutId = null;
+                              _lutIntensity = 1.0;
+                              _autoColorDiagnosis = null;
+                            });
+                          },
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 4.5),
+                      minimumSize: const Size(0, 26),
+                    ),
+                    icon: const Icon(Icons.refresh_rounded, size: 12.5),
+                    label:
+                        const Text('Reset', style: TextStyle(fontSize: 9.5)),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 7),
+              GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                itemCount: visualColorPresets.length,
+                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 2,
+                  mainAxisSpacing: 5,
+                  crossAxisSpacing: 5,
+                  childAspectRatio: 2.9,
+                ),
+                itemBuilder: (ctx, i) {
+                  final pItem = visualColorPresets[i];
+                  final isSel = _selectedColorPreset == pItem.key;
+                  return InkWell(
+                    onTap: _isProcessing
+                        ? null
+                        : () {
+                            _pushHistory();
+                            setState(() {
+                              _selectedColorPreset = pItem.key;
+                              _brightness = pItem.b;
+                              _contrast = pItem.c;
+                              _saturation = pItem.s;
+                              _colorWarmth = pItem.w;
+                              _colorVignette = pItem.v;
+                              _colorSharpen = pItem.sh;
+                              _colorBeforeAfter = false;
+                            });
+                          },
+                    borderRadius: BorderRadius.circular(6),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      decoration: BoxDecoration(
+                        color: isSel
+                            ? const Color(0xFF06B6D4).withAlpha(32)
+                            : const Color(0xFF0B1120),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: isSel
+                              ? const Color(0xFF06B6D4)
+                              : Colors.white.withAlpha(24),
+                          width: isSel ? 1.3 : 0.85,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 18,
+                            height: 18,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(4),
+                              gradient: LinearGradient(
+                                colors: pItem.swatch,
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                              ),
+                              border: Border.all(color: Colors.white24),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              pItem.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 9.6,
+                                fontWeight:
+                                    isSel ? FontWeight.bold : FontWeight.w500,
+                                color: isSel ? Colors.white : Colors.white70,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+              const SizedBox(height: 8),
               Text('Brightness: ${_brightness.toStringAsFixed(2)}',
                   style: const TextStyle(fontSize: 10)),
               Slider(
@@ -16616,6 +17395,232 @@ class _HomeScreenState extends State<HomeScreen>
                         _markHistoryDirty();
                       },
               ),
+              Text(
+                'Warmth / Temp: ${_colorWarmth >= 0 ? "+" : ""}${(_colorWarmth * 100).round()}%',
+                style: const TextStyle(fontSize: 10),
+              ),
+              Slider(
+                value: _colorWarmth,
+                min: -1.0,
+                max: 1.0,
+                activeColor: const Color(0xFFF59E0B),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _colorWarmth = v),
+              ),
+              Text(
+                'Vignette (Cinematic Edges): ${(_colorVignette * 100).round()}%',
+                style: const TextStyle(fontSize: 10),
+              ),
+              Slider(
+                value: _colorVignette,
+                min: 0.0,
+                max: 1.0,
+                activeColor: const Color(0xFFA855F7),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _colorVignette = v),
+              ),
+              Text(
+                'Sharpen / Clarity: ${_colorSharpen.toStringAsFixed(2)}',
+                style: const TextStyle(fontSize: 10),
+              ),
+              Slider(
+                value: _colorSharpen,
+                min: 0.0,
+                max: 2.0,
+                activeColor: const Color(0xFF22C55E),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _colorSharpen = v),
+              ),
+              Container(
+                padding: const EdgeInsets.all(7),
+                margin: const EdgeInsets.only(bottom: 8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF0B1120),
+                  borderRadius: BorderRadius.circular(7),
+                  border: Border.all(
+                    color: _customLutPath != null
+                        ? const Color(0xFF06B6D4).withAlpha(140)
+                        : Colors.white.withAlpha(24),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(Icons.auto_awesome_rounded,
+                            size: 11.5, color: Color(0xFF22D3EE)),
+                        const SizedBox(width: 4),
+                        const Text(
+                          'Built-In Cinematic .CUBE LUTs (10)',
+                          style: TextStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.bold,
+                            color: Color(0xFF67E8F9),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 5),
+                    GridView.builder(
+                      shrinkWrap: true,
+                      physics: const NeverScrollableScrollPhysics(),
+                      itemCount: FFmpegService.builtInLutPack.length,
+                      gridDelegate:
+                          const SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: 2,
+                        mainAxisSpacing: 4,
+                        crossAxisSpacing: 4,
+                        childAspectRatio: 3.1,
+                      ),
+                      itemBuilder: (ctx, i) {
+                        final lut = FFmpegService.builtInLutPack[i];
+                        final isSel = _selectedBuiltInLutId == lut.id;
+                        return InkWell(
+                          onTap: _isProcessing
+                              ? null
+                              : () =>
+                                  _handleSelectBuiltInLut(lut.id, lut.name),
+                          borderRadius: BorderRadius.circular(5),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 5),
+                            decoration: BoxDecoration(
+                              color: isSel
+                                  ? const Color(0xFF06B6D4).withAlpha(40)
+                                  : const Color(0xFF151E32),
+                              borderRadius: BorderRadius.circular(5),
+                              border: Border.all(
+                                color: isSel
+                                    ? const Color(0xFF06B6D4)
+                                    : Colors.white.withAlpha(20),
+                                width: isSel ? 1.2 : 0.8,
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                Container(
+                                  width: 14,
+                                  height: 14,
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(3),
+                                    gradient: LinearGradient(
+                                      colors: [Color(lut.c1), Color(lut.c2)],
+                                      begin: Alignment.topLeft,
+                                      end: Alignment.bottomRight,
+                                    ),
+                                    border: Border.all(color: Colors.white24),
+                                  ),
+                                ),
+                                const SizedBox(width: 5),
+                                Expanded(
+                                  child: Text(
+                                    lut.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 9.2,
+                                      fontWeight: isSel
+                                          ? FontWeight.bold
+                                          : FontWeight.w500,
+                                      color: isSel
+                                          ? Colors.white
+                                          : Colors.white70,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed:
+                                _isProcessing ? null : _handlePickCustomLut,
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 5),
+                              minimumSize: const Size(0, 27),
+                            ),
+                            icon: const Icon(Icons.color_lens_rounded,
+                                size: 13),
+                            label: Text(
+                              _customLutPath != null
+                                  ? 'LUT: ${p.basename(_customLutPath!)}'
+                                  : 'Import Custom .CUBE LUT',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 9.8),
+                            ),
+                          ),
+                        ),
+                        if (_customLutPath != null) ...[
+                          const SizedBox(width: 4),
+                          Tooltip(
+                            message: 'Remove Custom LUT',
+                            child: InkWell(
+                              onTap: _isProcessing
+                                  ? null
+                                  : () => setState(() {
+                                        _customLutPath = null;
+                                        _selectedBuiltInLutId = null;
+                                        _lutIntensity = 1.0;
+                                      }),
+                              borderRadius: BorderRadius.circular(5),
+                              child: Container(
+                                padding: const EdgeInsets.all(5),
+                                decoration: BoxDecoration(
+                                  color: Colors.redAccent.withAlpha(32),
+                                  borderRadius: BorderRadius.circular(5),
+                                ),
+                                child: const Icon(Icons.close_rounded,
+                                    size: 13, color: Colors.redAccent),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                    if (_customLutPath != null) ...[
+                      const SizedBox(height: 5),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text('LUT Strength:',
+                              style: TextStyle(
+                                  fontSize: 9.8, color: Colors.white70)),
+                          Text(
+                            '${(_lutIntensity * 100).round()}%',
+                            style: const TextStyle(
+                              fontSize: 9.8,
+                              fontWeight: FontWeight.bold,
+                              fontFamily: 'Consolas',
+                              color: Color(0xFF22D3EE),
+                            ),
+                          ),
+                        ],
+                      ),
+                      Slider(
+                        value: _lutIntensity,
+                        min: 0.1,
+                        max: 1.0,
+                        divisions: 18,
+                        activeColor: const Color(0xFF06B6D4),
+                        onChanged: _isProcessing
+                            ? null
+                            : (v) => setState(() => _lutIntensity = v),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
               ElevatedButton.icon(
                 onPressed: (_isProcessing || !hasVideos)
                     ? null
@@ -16625,15 +17630,406 @@ class _HomeScreenState extends State<HomeScreen>
                             brightness: _brightness,
                             contrast: _contrast,
                             saturation: _saturation,
+                            warmth: _colorWarmth,
+                            vignette: _colorVignette,
+                            sharpen: _colorSharpen,
+                            cinematicBars: _cinematicBarsEnabled,
+                            cinematicBarHeight: _cinematicBarsRatio,
+                            lutPath: _customLutPath,
+                            lutIntensity: _lutIntensity,
                             onProgress: onProg,
                           ),
-                          'Color Grading',
+                          _customLutPath != null
+                              ? 'LUT + Color Grading'
+                              : 'Pro Color Grading',
                         ),
                 icon: const Icon(Icons.tune_rounded, size: 14),
-                label: const Text('Apply Colors'),
+                label: Text(_customLutPath != null
+                    ? 'Apply LUT + Color Grading'
+                    : 'Apply Pro Color Grading'),
               ),
             ],
           ),
+        ),
+
+        // 3. 1-CLICK CINEMATIC BLACK BARS (21:9)
+        _buildToolCard(
+          'Cinematic Bars (21:9)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              StudioCompactToggle(
+                label: 'Live Cinematic Black Bars',
+                subtitle: 'Movie-style letterbox bars (preview + render)',
+                value: _cinematicBarsEnabled,
+                activeColor: const Color(0xFFA855F7),
+                enabled: !_isProcessing,
+                onChanged: (v) => setState(() => _cinematicBarsEnabled = v),
+              ),
+              if (_cinematicBarsEnabled) ...[
+                const SizedBox(height: 4),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Text('Bar Thickness:',
+                        style: TextStyle(fontSize: 10, color: Colors.white70)),
+                    Text(
+                      '${(_cinematicBarsRatio * 100).round()}%',
+                      style: const TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.bold,
+                        fontFamily: 'Consolas',
+                        color: Color(0xFFD8B4FE),
+                      ),
+                    ),
+                  ],
+                ),
+                Slider(
+                  value: _cinematicBarsRatio,
+                  min: 0.05,
+                  max: 0.22,
+                  activeColor: const Color(0xFFA855F7),
+                  onChanged: _isProcessing
+                      ? null
+                      : (v) => setState(() => _cinematicBarsRatio = v),
+                ),
+              ],
+              const SizedBox(height: 4),
+              OutlinedButton.icon(
+                onPressed: (_isProcessing || !hasVideos)
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) => FFmpegService.applyCinematicBars(
+                            path,
+                            barRatio: _cinematicBarsRatio,
+                            onProgress: onProg,
+                          ),
+                          'Cinematic Bars',
+                        ),
+                icon: const Icon(Icons.theaters_rounded, size: 14),
+                label: const Text('Burn Cinematic Bars'),
+              ),
+            ],
+          ),
+          accent: const Color(0xFFA855F7),
+        ),
+
+        // 4. AUTO REMOVE SILENCE (JUMP-CUT)
+        _buildToolCard(
+          'Auto Remove Silence (Jump-Cut)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Automatically detects and cuts out dead silent pauses from talking-head or voiceover videos.',
+                style: TextStyle(fontSize: 9.5, color: Colors.white60),
+              ),
+              const SizedBox(height: 6),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Silence Threshold:',
+                      style: TextStyle(fontSize: 10)),
+                  Text(
+                    '${_silenceThresholdDb.round()} dB',
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'Consolas',
+                      color: Color(0xFF4ADE80),
+                    ),
+                  ),
+                ],
+              ),
+              Slider(
+                value: _silenceThresholdDb,
+                min: -45.0,
+                max: -20.0,
+                divisions: 25,
+                activeColor: const Color(0xFF22C55E),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _silenceThresholdDb = v),
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Min Pause Length:',
+                      style: TextStyle(fontSize: 10)),
+                  Text(
+                    '${_silenceMinDurSec.toStringAsFixed(1)}s',
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'Consolas',
+                      color: Color(0xFF4ADE80),
+                    ),
+                  ),
+                ],
+              ),
+              Slider(
+                value: _silenceMinDurSec,
+                min: 0.3,
+                max: 2.0,
+                divisions: 17,
+                activeColor: const Color(0xFF22C55E),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _silenceMinDurSec = v),
+              ),
+              ElevatedButton.icon(
+                onPressed: (_isAnyBusy || !hasVideos)
+                    ? null
+                    : _handleAutoRemoveSilence,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF22C55E),
+                  foregroundColor: Colors.black,
+                ),
+                icon: const Icon(Icons.content_cut_rounded, size: 14),
+                label: const Text(
+                  'Auto Jump-Cut (Remove Silence)',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+          accent: const Color(0xFF22C55E),
+        ),
+
+        // 5. KEN BURNS / SMOOTH SLOW ZOOM
+        _buildToolCard(
+          'Ken Burns / Slow Zoom',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Adds smooth documentary-style zoom or pan motion across the active clip (great for faceless & story videos).',
+                style: TextStyle(fontSize: 9.5, color: Colors.white60),
+              ),
+              const SizedBox(height: 6),
+              GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                itemCount: 4,
+                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 2,
+                  mainAxisSpacing: 5,
+                  crossAxisSpacing: 5,
+                  childAspectRatio: 3.1,
+                ),
+                itemBuilder: (ctx, i) {
+                  const kbModes = [
+                    (id: 'zoom_in', label: 'Zoom In', icon: Icons.zoom_in_rounded),
+                    (id: 'zoom_out', label: 'Zoom Out', icon: Icons.zoom_out_rounded),
+                    (id: 'pan_right', label: 'Pan Right', icon: Icons.east_rounded),
+                    (id: 'pan_left', label: 'Pan Left', icon: Icons.west_rounded),
+                  ];
+                  final m = kbModes[i];
+                  final isSel = _kenBurnsMode == m.id;
+                  return InkWell(
+                    onTap: _isProcessing
+                        ? null
+                        : () => setState(() => _kenBurnsMode = m.id),
+                    borderRadius: BorderRadius.circular(6),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7),
+                      decoration: BoxDecoration(
+                        color: isSel
+                            ? const Color(0xFFF59E0B).withAlpha(36)
+                            : const Color(0xFF0B1120),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: isSel
+                              ? const Color(0xFFF59E0B)
+                              : Colors.white.withAlpha(24),
+                          width: isSel ? 1.2 : 0.85,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            m.icon,
+                            size: 13,
+                            color: isSel
+                                ? const Color(0xFFFBBF24)
+                                : Colors.white54,
+                          ),
+                          const SizedBox(width: 5),
+                          Expanded(
+                            child: Text(
+                              m.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 9.8,
+                                fontWeight:
+                                    isSel ? FontWeight.bold : FontWeight.w500,
+                                color: isSel ? Colors.white : Colors.white70,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+              const SizedBox(height: 6),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Zoom Strength:',
+                      style: TextStyle(fontSize: 10)),
+                  Text(
+                    '+${_kenBurnsAmount.round()}%',
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'Consolas',
+                      color: Color(0xFFFBBF24),
+                    ),
+                  ),
+                ],
+              ),
+              Slider(
+                value: _kenBurnsAmount,
+                min: 5.0,
+                max: 35.0,
+                divisions: 15,
+                activeColor: const Color(0xFFF59E0B),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _kenBurnsAmount = v),
+              ),
+              ElevatedButton.icon(
+                onPressed: (_isAnyBusy || !hasVideos)
+                    ? null
+                    : _handleApplyKenBurnsZoom,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFFF59E0B),
+                  foregroundColor: Colors.black,
+                ),
+                icon: const Icon(Icons.motion_photos_on_rounded, size: 14),
+                label: const Text(
+                  'Apply Ken Burns Motion',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+          accent: const Color(0xFFF59E0B),
+        ),
+
+        // 6. 1-CLICK FREEZE FRAME (AT PLAYHEAD)
+        _buildToolCard(
+          'Freeze Frame (At Playhead)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.pause_circle_outline_rounded,
+                      size: 13, color: Color(0xFF38BDF8)),
+                  const SizedBox(width: 5),
+                  Text(
+                    'Playhead Position: ${_formatDuration(_currentPos)}',
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'Consolas',
+                      color: Color(0xFF38BDF8),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  for (final sec in const [1.0, 2.0, 3.0, 5.0])
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 2),
+                        child: InkWell(
+                          onTap: _isProcessing
+                              ? null
+                              : () => setState(() => _freezeHoldSec = sec),
+                          borderRadius: BorderRadius.circular(5),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(vertical: 5),
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: (_freezeHoldSec - sec).abs() < 0.05
+                                  ? const Color(0xFF38BDF8).withAlpha(38)
+                                  : const Color(0xFF0B1120),
+                              borderRadius: BorderRadius.circular(5),
+                              border: Border.all(
+                                color: (_freezeHoldSec - sec).abs() < 0.05
+                                    ? const Color(0xFF38BDF8)
+                                    : Colors.white24,
+                              ),
+                            ),
+                            child: Text(
+                              '${sec.round()}s',
+                              style: TextStyle(
+                                fontSize: 9.8,
+                                fontWeight: (_freezeHoldSec - sec).abs() < 0.05
+                                    ? FontWeight.bold
+                                    : FontWeight.w500,
+                                color: (_freezeHoldSec - sec).abs() < 0.05
+                                    ? const Color(0xFF7DD3FC)
+                                    : Colors.white70,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Hold Duration:',
+                      style: TextStyle(fontSize: 10)),
+                  Text(
+                    '${_freezeHoldSec.toStringAsFixed(1)}s',
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'Consolas',
+                      color: Color(0xFF7DD3FC),
+                    ),
+                  ),
+                ],
+              ),
+              Slider(
+                value: _freezeHoldSec,
+                min: 0.5,
+                max: 6.0,
+                divisions: 11,
+                activeColor: const Color(0xFF38BDF8),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _freezeHoldSec = v),
+              ),
+              ElevatedButton.icon(
+                onPressed: (_isAnyBusy || !hasVideos)
+                    ? null
+                    : _handleInsertFreezeFrame,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF38BDF8),
+                  foregroundColor: Colors.black,
+                ),
+                icon: const Icon(Icons.ac_unit_rounded, size: 14),
+                label: Text(
+                  'Insert ${_freezeHoldSec.toStringAsFixed(1)}s Freeze Frame',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+          accent: const Color(0xFF38BDF8),
         ),
       ],
     );
