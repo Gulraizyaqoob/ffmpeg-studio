@@ -259,6 +259,11 @@ class _HomeScreenState extends State<HomeScreen>
 
   final List<ProjectSnapshot> _undoStack = [];
   final List<ProjectSnapshot> _redoStack = [];
+  ProjectSnapshot? _committedBaseline;
+  String _committedSig = '';
+  Timer? _historyCoalesceTimer;
+  bool _isRestoringHistory = false;
+  bool _hasPendingHistoryChange = false;
 
   bool _isProcessing = false;
   bool _isCaptioning = false;
@@ -508,6 +513,7 @@ class _HomeScreenState extends State<HomeScreen>
     if (fam != null && mounted) {
       final tid = _activeCaptionTrackId;
       final st = _editingCaptionStyle;
+      _pushHistory();
       setState(() {
         st.customFontPath = fontPath;
         st.fontPresetName = StudioFontManager.displayNameForPath(fontPath);
@@ -525,6 +531,7 @@ class _HomeScreenState extends State<HomeScreen>
     final fam = await StudioFontManager.loadFontFamily(fontPath) ??
         await _registerLocalFont(fontPath);
     if (fam != null && mounted) {
+      _pushHistory();
       setState(() {
         _customFontPath = fontPath;
         _selectedFontName = StudioFontManager.displayNameForPath(fontPath);
@@ -562,6 +569,7 @@ class _HomeScreenState extends State<HomeScreen>
     if (picked == null || picked.localPath == null) return;
     final fam = await StudioFontManager.loadFontFamily(picked.localPath);
     if (!mounted) return;
+    _pushHistory();
     setState(() {
       st.fontPresetName = picked.name;
       st.customFontPath = picked.localPath;
@@ -3545,6 +3553,7 @@ class _HomeScreenState extends State<HomeScreen>
             final fam = await StudioFontManager.loadFontFamily(path) ??
                 await _registerLocalFont(path);
             if (fam != null && mounted) {
+              _pushHistory();
               setState(() {
                 targetLayer.fontPath = path;
                 _layerFontFamilies[targetLayer.id] = fam;
@@ -3561,6 +3570,7 @@ class _HomeScreenState extends State<HomeScreen>
     if (picked == null || picked.localPath == null) return;
     final fam = await StudioFontManager.loadFontFamily(picked.localPath);
     if (!mounted) return;
+    _pushHistory();
     setState(() {
       if (targetLayer != null) {
         targetLayer.fontPath = picked.localPath!;
@@ -3893,6 +3903,9 @@ class _HomeScreenState extends State<HomeScreen>
     _loadCustomCaptionPresets();
     _syncCaptionFontPreview();
     _syncTextFontPreview();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _syncHistoryBaseline();
+    });
     AiToolsService.loadGeminiSettings();
     _geminiProofread = AiToolsService.enableGeminiProofread;
     _geminiKeyController.text = AiToolsService.geminiApiKey;
@@ -3922,6 +3935,7 @@ class _HomeScreenState extends State<HomeScreen>
   @override
   void dispose() {
     AiToolsService.cancelActiveTask();
+    _historyCoalesceTimer?.cancel();
     _spinCtrl.dispose();
     _virtualPlayTimer?.cancel();
     _posSub?.cancel();
@@ -4655,6 +4669,7 @@ class _HomeScreenState extends State<HomeScreen>
       return;
     }
 
+    _flushPendingHistory();
     _saveCurrentSequenceState();
     await _player.pause();
 
@@ -4712,6 +4727,7 @@ class _HomeScreenState extends State<HomeScreen>
         ..addAll(next.redoStack);
       _statusMessage = 'Switched to ${next.name}';
     });
+    _syncHistoryBaseline();
 
     final reloadPath = next.previewPath ??
         (next.clips.isNotEmpty ? next.clips.first.path : null);
@@ -5147,6 +5163,7 @@ class _HomeScreenState extends State<HomeScreen>
     if (result == null) return;
 
     // Preserve everything in the current sequence tab before creating the new tab!
+    _flushPendingHistory();
     _saveCurrentSequenceState();
     await _player.pause();
 
@@ -5194,6 +5211,11 @@ class _HomeScreenState extends State<HomeScreen>
       _totalDur = const Duration(seconds: 30);
       _undoStack.clear();
       _redoStack.clear();
+      _hasPendingHistoryChange = false;
+      _historyCoalesceTimer?.cancel();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _syncHistoryBaseline();
+      });
       _mediaPool.add(_MediaPoolItem(
         id: 'pool_$newSeqId',
         path: 'sequence://$newSeqId',
@@ -5554,81 +5576,194 @@ class _HomeScreenState extends State<HomeScreen>
       layersData: _layers.map(ProjectFileService.layerToJson).toList(),
       layerStyles: _layerStyles.map((k, v) => MapEntry(k, v.copy())),
       captions: _captions.map((c) => c.copy()).toList(),
+      rawCaptions: _rawCaptions.map((c) => c.copy()).toList(),
       captionStyle: _captionStyle.copy(),
       extraCaptionTracks: _extraCaptionTracks.map((t) => t.copy()).toList(),
+      activeCaptionTrackId: _activeCaptionTrackId,
       markers: _markers.map((m) => m.copy()).toList(),
       brightness: _brightness,
       contrast: _contrast,
       saturation: _saturation,
+      selectedColorPreset: _selectedColorPreset,
+      aspectRatioMode: _aspectRatioMode,
+      aspectFitMode: _aspectFitMode,
+      autoDucking: _autoDucking,
+      maxWordsPerCaption: _maxWordsPerCaption,
     );
   }
 
+  void _syncHistoryBaseline() {
+    _historyCoalesceTimer?.cancel();
+    final snap = _captureSnapshot();
+    _committedBaseline = snap;
+    _committedSig = snap.signatureJson();
+    _hasPendingHistoryChange = false;
+  }
+
+  /// Records ANY small or continuous edit (slider drag, opacity, position, font, color,
+  /// toggle, text typing, canvas drag, timeline trim) cleanly into Undo/Redo with smart
+  /// 350ms coalescing so 1 drag = 1 crisp Undo step!
+  void _markHistoryDirty({bool immediate = false}) {
+    if (_isRestoringHistory) return;
+    if (_committedBaseline == null) {
+      _syncHistoryBaseline();
+      return;
+    }
+    if (!_hasPendingHistoryChange) {
+      _hasPendingHistoryChange = true;
+    }
+    _historyCoalesceTimer?.cancel();
+    if (immediate) {
+      _flushPendingHistory();
+    } else {
+      _historyCoalesceTimer = Timer(
+        const Duration(milliseconds: 350),
+        _flushPendingHistory,
+      );
+    }
+  }
+
+  void _flushPendingHistory() {
+    _historyCoalesceTimer?.cancel();
+    if (_isRestoringHistory) return;
+    final current = _captureSnapshot();
+    final curSig = current.signatureJson();
+    if (_committedBaseline != null && curSig != _committedSig) {
+      _undoStack.add(_committedBaseline!);
+      if (_undoStack.length > 100) {
+        _undoStack.removeAt(0);
+      }
+      _redoStack.clear();
+      _committedBaseline = current;
+      _committedSig = curSig;
+      _hasPendingHistoryChange = false;
+      if (mounted) setState(() {});
+    } else {
+      _committedBaseline ??= current;
+      if (_committedSig.isEmpty) _committedSig = curSig;
+      if (_hasPendingHistoryChange) {
+        _hasPendingHistoryChange = false;
+        if (mounted) setState(() {});
+      }
+    }
+  }
+
   void _pushHistory() {
+    if (_isRestoringHistory) return;
+    // Commit any preceding slider/position/opacity edit as its own Undo step first!
+    _flushPendingHistory();
     _undoStack.add(_captureSnapshot());
-    if (_undoStack.length > 30) {
+    if (_undoStack.length > 100) {
       _undoStack.removeAt(0);
     }
     _redoStack.clear();
-  }
-
-  void _restoreSnapshot(ProjectSnapshot snap) {
-    setState(() {
-      _clips
-        ..clear()
-        ..addAll(snap.clips.map((c) => c.copy()));
-      _layers
-        ..clear()
-        ..addAll(snap.layersData.map(ProjectFileService.layerFromJson));
-      _layerStyles
-        ..clear()
-        ..addAll(snap.layerStyles.map((k, v) => MapEntry(k, v.copy())));
-      _captions
-        ..clear()
-        ..addAll(snap.captions.map((c) => c.copy()));
-      _captionListRev++;
-      _captionStyle = snap.captionStyle.copy();
-      _extraCaptionTracks
-        ..clear()
-        ..addAll(snap.extraCaptionTracks.map((t) => t.copy()));
-      if (_activeCaptionTrackId != 'C1' &&
-          _findExtraCaptionTrack(_activeCaptionTrackId) == null) {
-        _activeCaptionTrackId = 'C1';
-      }
-      _markers
-        ..clear()
-        ..addAll(snap.markers.map((m) => m.copy()));
-      _brightness = snap.brightness;
-      _contrast = snap.contrast;
-      _saturation = snap.saturation;
-
-      if (_selectedClipId != null &&
-          !_clips.any((c) => c.id == _selectedClipId)) {
-        _selectedClipId = _clips.isNotEmpty ? _clips.last.id : null;
-      }
-      if (_selectedLayerId != null &&
-          !_layers.any((l) => l.id == _selectedLayerId)) {
-        _selectedLayerId = null;
-      }
-      if (_selectedCaptionId != null && _selectedCaption == null) {
-        _selectedCaptionId = null;
+    _hasPendingHistoryChange = false;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_isRestoringHistory && !_hasPendingHistoryChange) {
+        _syncHistoryBaseline();
       }
     });
   }
 
+  void _restoreSnapshot(ProjectSnapshot snap) {
+    _isRestoringHistory = true;
+    _historyCoalesceTimer?.cancel();
+    try {
+      setState(() {
+        _clips
+          ..clear()
+          ..addAll(snap.clips.map((c) => c.copy()));
+        _layers
+          ..clear()
+          ..addAll(snap.layersData.map(ProjectFileService.layerFromJson));
+        _layerStyles
+          ..clear()
+          ..addAll(snap.layerStyles.map((k, v) => MapEntry(k, v.copy())));
+        _captions
+          ..clear()
+          ..addAll(snap.captions.map((c) => c.copy()));
+        _rawCaptions
+          ..clear()
+          ..addAll(snap.rawCaptions.map((c) => c.copy()));
+        _captionListRev++;
+        _captionStyle = snap.captionStyle.copy();
+        _extraCaptionTracks
+          ..clear()
+          ..addAll(snap.extraCaptionTracks.map((t) => t.copy()));
+        _activeCaptionTrackId = snap.activeCaptionTrackId;
+        if (_activeCaptionTrackId != 'C1' &&
+            _findExtraCaptionTrack(_activeCaptionTrackId) == null) {
+          _activeCaptionTrackId = 'C1';
+        }
+        _markers
+          ..clear()
+          ..addAll(snap.markers.map((m) => m.copy()));
+        _brightness = snap.brightness;
+        _contrast = snap.contrast;
+        _saturation = snap.saturation;
+        _selectedColorPreset = snap.selectedColorPreset;
+        _aspectRatioMode = snap.aspectRatioMode;
+        _aspectFitMode = snap.aspectFitMode;
+        _autoDucking = snap.autoDucking;
+        _maxWordsPerCaption = snap.maxWordsPerCaption;
+
+        if (_selectedClipId != null &&
+            !_clips.any((c) => c.id == _selectedClipId)) {
+          _selectedClipId = _clips.isNotEmpty ? _clips.last.id : null;
+        }
+        if (_selectedLayerId != null &&
+            !_layers.any((l) => l.id == _selectedLayerId)) {
+          _selectedLayerId = null;
+        }
+        if (_selectedCaptionId != null && _selectedCaption == null) {
+          _selectedCaptionId = null;
+        }
+        // Keep Properties text field synchronized with undone caption/layer text
+        if (_selectedCaption != null) {
+          _propTextController.text = _selectedCaption!.text;
+        } else if (_selectedLayer != null && _selectedLayer!.type == 'text') {
+          _propTextController.text = _selectedLayer!.content;
+        }
+      });
+
+      final c = _selectedClip;
+      if (c != null) {
+        _player.setVolume(
+            (!c.hasAudio || c.isAudioMuted) ? 0.0 : _volume * c.volume);
+        _player.setRate(c.speed);
+      }
+      _syncHistoryBaseline();
+      _syncCaptionFontPreview();
+    } finally {
+      _isRestoringHistory = false;
+    }
+  }
+
   void _undo() {
-    if (_undoStack.isEmpty || _isProcessing) return;
+    if (_isProcessing) return;
+    // Flush any active slider/drag edit immediately so Ctrl+Z undoes THAT edit (not whole captions!)
+    _flushPendingHistory();
+    if (_undoStack.isEmpty) return;
     _redoStack.add(_captureSnapshot());
+    if (_redoStack.length > 100) {
+      _redoStack.removeAt(0);
+    }
     final prev = _undoStack.removeLast();
     _restoreSnapshot(prev);
-    _setStatus('Undo applied.');
+    _setStatus('Undo applied (${_undoStack.length} left).');
   }
 
   void _redo() {
-    if (_redoStack.isEmpty || _isProcessing) return;
+    if (_isProcessing) return;
+    _flushPendingHistory();
+    if (_redoStack.isEmpty) return;
     _undoStack.add(_captureSnapshot());
+    if (_undoStack.length > 100) {
+      _undoStack.removeAt(0);
+    }
     final next = _redoStack.removeLast();
     _restoreSnapshot(next);
-    _setStatus('Redo applied.');
+    _setStatus('Redo applied (${_redoStack.length} left).');
   }
 
   Future<void> _saveProject() async {
@@ -9103,7 +9238,9 @@ class _HomeScreenState extends State<HomeScreen>
                       (style.yPosition + details.delta.dy / canvasH)
                           .clamp(-2.0, 3.0);
                 });
+                _markHistoryDirty();
               },
+              onPanEnd: (_) => _flushPendingHistory(),
               child: inner,
             ),
           ),
@@ -12345,9 +12482,11 @@ class _HomeScreenState extends State<HomeScreen>
                                                         ),
                                                       ])
                                                         InkWell(
-                                                          onTap: () => setState(
-                                                              () => _aspectRatioMode =
-                                                                  opt.key),
+                                                          onTap: () {
+                                                            if (_aspectRatioMode == opt.key) return;
+                                                            _pushHistory();
+                                                            setState(() => _aspectRatioMode = opt.key);
+                                                          },
                                                           borderRadius:
                                                               BorderRadius
                                                                   .circular(4),
@@ -12842,7 +12981,9 @@ class _HomeScreenState extends State<HomeScreen>
                                                                                       );
                                                                                     }
                                                                                   });
+                                                                                  _markHistoryDirty();
                                                                                 },
+                                                                                onPanEnd: (_) => _flushPendingHistory(),
                                                                                 child: Container(
                                                                                   padding: (isSel && layer.type != 'shape') ? const EdgeInsets.all(2) : EdgeInsets.zero,
                                                                                   foregroundDecoration: isSel
@@ -13430,7 +13571,7 @@ class _HomeScreenState extends State<HomeScreen>
                             isProcessing: _isProcessing,
                             pixelsPerSecond: _pixelsPerSecond,
                             selectedTransition: _selectedTransition,
-                            canUndo: _undoStack.isNotEmpty,
+                            canUndo: _undoStack.isNotEmpty || _hasPendingHistoryChange,
                             canRedo: _redoStack.isNotEmpty,
                             autoDucking: _autoDucking,
                             onPlayPause: _togglePlayPause,
@@ -13444,10 +13585,13 @@ class _HomeScreenState extends State<HomeScreen>
                                 _selectCaption(cap, trackId: 'C1'),
                             onDeleteCaption: (cap) =>
                                 _deleteCaption(cap, trackId: 'C1'),
-                            onToggleCaptionTrackVisibility: () => setState(() {
-                              _captionStyle.isVisible =
-                                  !_captionStyle.isVisible;
-                            }),
+                            onToggleCaptionTrackVisibility: () {
+                              _pushHistory();
+                              setState(() {
+                                _captionStyle.isVisible =
+                                    !_captionStyle.isVisible;
+                              });
+                            },
                             onSelectCaptionTrack: (tid) => setState(() {
                               _activeCaptionTrackId = tid;
                               _selectedTab = 1;
@@ -13456,13 +13600,15 @@ class _HomeScreenState extends State<HomeScreen>
                                 _selectCaption(cap, trackId: tid),
                             onDeleteExtraCaption: (tid, cap) =>
                                 _deleteCaption(cap, trackId: tid),
-                            onToggleExtraCaptionTrackVisibility: (tid) =>
-                                setState(() {
-                                  final t = _findExtraCaptionTrack(tid);
-                                  if (t != null) {
-                                    t.style.isVisible = !t.style.isVisible;
-                                  }
-                                }),
+                            onToggleExtraCaptionTrackVisibility: (tid) {
+                              _pushHistory();
+                              setState(() {
+                                final t = _findExtraCaptionTrack(tid);
+                                if (t != null) {
+                                  t.style.isVisible = !t.style.isVisible;
+                                }
+                              });
+                            },
                             onDeleteExtraCaptionTrack: _deleteExtraCaptionTrack,
                             onExportTimeline: _exportTimeline,
                             onZoomChanged: (v) =>
@@ -13523,7 +13669,10 @@ class _HomeScreenState extends State<HomeScreen>
                                 _layers.removeAt(idx);
                               });
                             },
-                            onLayerChanged: () => setState(() {}),
+                            onLayerChanged: () {
+                              setState(() {});
+                              _markHistoryDirty();
+                            },
                             onDropResource: (path) =>
                                 _addMediaToTimeline(path, autoPlay: false),
                             onMoveClipTrack: _handleMoveClipTrack,
@@ -13534,11 +13683,14 @@ class _HomeScreenState extends State<HomeScreen>
                             onRedo: _redo,
                             onSaveProject: _saveProject,
                             onLoadProject: _loadProject,
-                            onToggleAutoDucking: (v) => setState(() {
-                              _autoDucking = v;
-                              _statusMessage =
-                                  v ? 'Auto-Ducking ON' : 'Auto-Ducking OFF';
-                            }),
+                            onToggleAutoDucking: (v) {
+                              _pushHistory();
+                              setState(() {
+                                _autoDucking = v;
+                                _statusMessage =
+                                    v ? 'Auto-Ducking ON' : 'Auto-Ducking OFF';
+                              });
+                            },
                             onAddMarker: (tSec) =>
                                 _showMarkerDialog(atSec: tSec),
                             onEditMarker: (mk) =>
@@ -13758,6 +13910,7 @@ class _HomeScreenState extends State<HomeScreen>
                   (!c.hasAudio || c.isAudioMuted) ? 0.0 : _volume * c.volume);
               _player.setRate(c.speed);
             }
+            _markHistoryDirty();
           },
           onDeleteClip: _deleteSelected,
           onDeleteClipAudio: () {
@@ -13797,6 +13950,7 @@ class _HomeScreenState extends State<HomeScreen>
               final fam = await StudioFontManager.loadFontFamily(path) ??
                   await _registerLocalFont(path);
               if (fam != null && mounted) {
+                _pushHistory();
                 setState(() {
                   layer.fontPath = path;
                   _layerFontFamilies[layer.id] = fam;
@@ -14461,8 +14615,11 @@ class _HomeScreenState extends State<HomeScreen>
                       .toList(),
                   onChanged: _isAnyBusy
                       ? null
-                      : (v) => setState(
-                          () => editStyle.animationTemplate = v ?? 'karaoke'),
+                      : (v) {
+                          _pushHistory();
+                          setState(() =>
+                              editStyle.animationTemplate = v ?? 'karaoke');
+                        },
                 ),
                 if (editStyle.usesHighlightColor) ...[
                   const SizedBox(height: 6),
@@ -14472,11 +14629,14 @@ class _HomeScreenState extends State<HomeScreen>
                         editStyle.karaokeHighlightColorHex,
                         fallback: const Color(0xFF06B6D4)),
                     enabled: !_isAnyBusy,
-                    onColorPicked: (c) => setState(() {
-                      final hex = ColorUtils.toHex(c);
-                      if (isC1) _karaokeHighlightColor = hex;
-                      editStyle.karaokeHighlightColorHex = hex;
-                    }),
+                    onColorPicked: (c) {
+                      _pushHistory();
+                      setState(() {
+                        final hex = ColorUtils.toHex(c);
+                        if (isC1) _karaokeHighlightColor = hex;
+                        editStyle.karaokeHighlightColorHex = hex;
+                      });
+                    },
                   ),
                 ],
                 const SizedBox(height: 7),
@@ -14599,8 +14759,11 @@ class _HomeScreenState extends State<HomeScreen>
                         label: 'Text Color',
                         color: ColorUtils.parseColor(editStyle.textColorHex),
                         enabled: !_isAnyBusy,
-                        onColorPicked: (c) => setState(() =>
-                            editStyle.textColorHex = ColorUtils.toHex(c)),
+                        onColorPicked: (c) {
+                          _pushHistory();
+                          setState(() =>
+                              editStyle.textColorHex = ColorUtils.toHex(c));
+                        },
                       ),
                     ),
                     const SizedBox(width: 6),
@@ -14612,13 +14775,13 @@ class _HomeScreenState extends State<HomeScreen>
                         color: ColorUtils.parseColor(editStyle.bgColorHex,
                             fallback: Colors.black),
                         enabled: !_isAnyBusy,
-                        onColorPicked: (c) => setState(() {
-                          editStyle.bgColorHex = ColorUtils.toHex(c);
-                          editStyle.hasBackgroundBox = true;
-                          if (editStyle.bgOpacity < 0.08) {
-                            editStyle.bgOpacity = 0.65;
-                          }
-                        }),
+                        onColorPicked: (c) {
+                          _pushHistory();
+                          setState(() {
+                            editStyle.bgColorHex = ColorUtils.toHex(c);
+                            editStyle.hasBackgroundBox = true;
+                          });
+                        },
                       ),
                     ),
                   ],
@@ -14633,8 +14796,10 @@ class _HomeScreenState extends State<HomeScreen>
                         activeColor: const Color(0xFF06B6D4),
                         enabled: !_isAnyBusy,
                         boxed: true,
-                        onChanged: (v) =>
-                            setState(() => editStyle.isBold = v),
+                        onChanged: (v) {
+                          _pushHistory();
+                          setState(() => editStyle.isBold = v);
+                        },
                       ),
                     ),
                     const SizedBox(width: 5),
@@ -14645,8 +14810,10 @@ class _HomeScreenState extends State<HomeScreen>
                         activeColor: const Color(0xFFA855F7),
                         enabled: !_isAnyBusy,
                         boxed: true,
-                        onChanged: (v) =>
-                            setState(() => editStyle.isItalic = v),
+                        onChanged: (v) {
+                          _pushHistory();
+                          setState(() => editStyle.isItalic = v);
+                        },
                       ),
                     ),
                     const SizedBox(width: 5),
@@ -14657,8 +14824,10 @@ class _HomeScreenState extends State<HomeScreen>
                         activeColor: const Color(0xFFFACC15),
                         enabled: !_isAnyBusy,
                         boxed: true,
-                        onChanged: (v) =>
-                            setState(() => editStyle.hasShadow = v),
+                        onChanged: (v) {
+                          _pushHistory();
+                          setState(() => editStyle.hasShadow = v);
+                        },
                       ),
                     ),
                   ],
@@ -14673,25 +14842,29 @@ class _HomeScreenState extends State<HomeScreen>
                         activeColor: const Color(0xFF06B6D4),
                         enabled: !_isAnyBusy,
                         boxed: true,
-                        onChanged: (v) =>
-                            setState(() => editStyle.hasStroke = v),
+                        onChanged: (v) {
+                          _pushHistory();
+                          setState(() => editStyle.hasStroke = v);
+                        },
                       ),
                     ),
                     const SizedBox(width: 5),
                     Expanded(
                       child: StudioCompactToggle(
                         label: 'BG Box',
-                        value: editStyle.hasBackgroundBox &&
-                            editStyle.bgOpacity > 0.02,
+                        value: editStyle.hasBackgroundBox,
                         activeColor: const Color(0xFFA855F7),
                         enabled: !_isAnyBusy,
                         boxed: true,
-                        onChanged: (v) => setState(() {
-                          editStyle.hasBackgroundBox = v;
-                          if (v && editStyle.bgOpacity < 0.08) {
-                            editStyle.bgOpacity = 0.65;
-                          }
-                        }),
+                        onChanged: (v) {
+                          _pushHistory();
+                          setState(() {
+                            editStyle.hasBackgroundBox = v;
+                            if (v && editStyle.bgOpacity < 0.08) {
+                              editStyle.bgOpacity = 0.65;
+                            }
+                          });
+                        },
                       ),
                     ),
                     const SizedBox(width: 5),
@@ -14702,7 +14875,10 @@ class _HomeScreenState extends State<HomeScreen>
                         activeColor: trackAccent,
                         enabled: !_isAnyBusy,
                         boxed: true,
-                        onChanged: (v) => setState(() => editStyle.isRtl = v),
+                        onChanged: (v) {
+                          _pushHistory();
+                          setState(() => editStyle.isRtl = v);
+                        },
                       ),
                     ),
                   ],
@@ -14727,8 +14903,11 @@ class _HomeScreenState extends State<HomeScreen>
                               editStyle.shadowColorHex,
                               fallback: Colors.black),
                           enabled: !_isAnyBusy,
-                          onColorPicked: (c) => setState(() =>
-                              editStyle.shadowColorHex = ColorUtils.toHex(c)),
+                          onColorPicked: (c) {
+                            _pushHistory();
+                            setState(() =>
+                                editStyle.shadowColorHex = ColorUtils.toHex(c));
+                          },
                         ),
                         Row(
                           children: [
@@ -14749,8 +14928,11 @@ class _HomeScreenState extends State<HomeScreen>
                                 activeColor: const Color(0xFFFACC15),
                                 onChanged: _isAnyBusy
                                     ? null
-                                    : (v) => setState(
-                                        () => editStyle.shadowDistance = v),
+                                    : (v) {
+                                        setState(() =>
+                                            editStyle.shadowDistance = v);
+                                        _markHistoryDirty();
+                                      },
                               ),
                             ),
                           ],
@@ -14774,8 +14956,11 @@ class _HomeScreenState extends State<HomeScreen>
                                 activeColor: const Color(0xFFFACC15),
                                 onChanged: _isAnyBusy
                                     ? null
-                                    : (v) => setState(
-                                        () => editStyle.shadowBlur = v),
+                                    : (v) {
+                                        setState(
+                                            () => editStyle.shadowBlur = v);
+                                        _markHistoryDirty();
+                                      },
                               ),
                             ),
                           ],
@@ -14803,12 +14988,13 @@ class _HomeScreenState extends State<HomeScreen>
                           activeColor: const Color(0xFFA855F7),
                           onChanged: _isAnyBusy
                               ? null
-                              : (v) => setState(() {
+                              : (v) {
+                                  setState(() {
+                                    // Keep hasBackgroundBox true so bar stays visible at 0%
                                     editStyle.bgOpacity = v;
-                                    if (v <= 0.02) {
-                                      editStyle.hasBackgroundBox = false;
-                                    }
-                                  }),
+                                  });
+                                  _markHistoryDirty();
+                                },
                         ),
                       ),
                     ],
@@ -14830,8 +15016,11 @@ class _HomeScreenState extends State<HomeScreen>
                         child: InkWell(
                           onTap: _isAnyBusy
                               ? null
-                              : () => setState(
-                                  () => editStyle.fontSize = presetSz),
+                              : () {
+                                  _pushHistory();
+                                  setState(
+                                      () => editStyle.fontSize = presetSz);
+                                },
                           borderRadius: BorderRadius.circular(4),
                           child: Container(
                             padding: const EdgeInsets.symmetric(
@@ -14899,6 +15088,7 @@ class _HomeScreenState extends State<HomeScreen>
                                 );
                                 ctrl.dispose();
                                 if (res != null && mounted) {
+                                  _pushHistory();
                                   setState(() => editStyle.fontSize =
                                       res.clamp(8.0, 300.0).toDouble());
                                 }
@@ -14931,7 +15121,10 @@ class _HomeScreenState extends State<HomeScreen>
                   activeColor: const Color(0xFF06B6D4),
                   onChanged: _isAnyBusy
                       ? null
-                      : (v) => setState(() => editStyle.fontSize = v),
+                      : (v) {
+                          setState(() => editStyle.fontSize = v);
+                          _markHistoryDirty();
+                        },
                 ),
                 // Free 2D X-Pos & Y-Pos Sliders (-50% to +150% — Edges & Off-Screen + Drag on Preview!)
                 Row(
@@ -14951,8 +15144,10 @@ class _HomeScreenState extends State<HomeScreen>
                             activeColor: const Color(0xFF06B6D4),
                             onChanged: _isAnyBusy
                                 ? null
-                                : (v) =>
-                                    setState(() => editStyle.xPosition = v),
+                                : (v) {
+                                    setState(() => editStyle.xPosition = v);
+                                    _markHistoryDirty();
+                                  },
                           ),
                         ],
                       ),
@@ -14972,8 +15167,10 @@ class _HomeScreenState extends State<HomeScreen>
                             activeColor: trackAccent,
                             onChanged: _isAnyBusy
                                 ? null
-                                : (v) =>
-                                    setState(() => editStyle.yPosition = v),
+                                : (v) {
+                                    setState(() => editStyle.yPosition = v);
+                                    _markHistoryDirty();
+                                  },
                           ),
                         ],
                       ),
@@ -15000,14 +15197,17 @@ class _HomeScreenState extends State<HomeScreen>
                         child: InkWell(
                           onTap: _isAnyBusy
                               ? null
-                              : () => setState(() {
+                              : () {
+                                  _pushHistory();
+                                  setState(() {
                                     if (snap.x != null) {
                                       editStyle.xPosition = snap.x!;
                                     }
                                     if (snap.y != null) {
                                       editStyle.yPosition = snap.y!;
                                     }
-                                  }),
+                                  });
+                                },
                           borderRadius: BorderRadius.circular(4),
                           child: Container(
                             padding: const EdgeInsets.symmetric(
@@ -15518,8 +15718,10 @@ class _HomeScreenState extends State<HomeScreen>
                                               : TextDirection.ltr,
                                           style:
                                               const TextStyle(fontSize: 11.5),
-                                          onChanged: (val) =>
-                                              setState(() => cap.text = val),
+                                          onChanged: (val) {
+                                            setState(() => cap.text = val);
+                                            _markHistoryDirty();
+                                          },
                                         ),
                                       ],
                                     ),
@@ -15884,6 +16086,7 @@ class _HomeScreenState extends State<HomeScreen>
                       _propTextController.text = v;
                     }
                   });
+                  if (isEditingTextLayer) _markHistoryDirty();
                 },
               ),
               const SizedBox(height: 6),
@@ -15896,10 +16099,13 @@ class _HomeScreenState extends State<HomeScreen>
                       label: 'Color',
                       color: ColorUtils.parseColor(_textColor),
                       enabled: !_isProcessing,
-                      onColorPicked: (c) => setState(() {
-                        _textColor = ColorUtils.toHex(c);
-                        if (isEditingTextLayer) selLayer.color = _textColor;
-                      }),
+                      onColorPicked: (c) {
+                        if (isEditingTextLayer) _pushHistory();
+                        setState(() {
+                          _textColor = ColorUtils.toHex(c);
+                          if (isEditingTextLayer) selLayer.color = _textColor;
+                        });
+                      },
                     ),
                   ),
                   const SizedBox(width: 6),
@@ -15916,12 +16122,15 @@ class _HomeScreenState extends State<HomeScreen>
                           activeColor: const Color(0xFF06B6D4),
                           onChanged: _isProcessing
                               ? null
-                              : (v) => setState(() {
+                              : (v) {
+                                  setState(() {
                                     _textSize = v;
                                     if (isEditingTextLayer) {
                                       selLayer.size = v.round();
                                     }
-                                  }),
+                                  });
+                                  if (isEditingTextLayer) _markHistoryDirty();
+                                },
                         ),
                       ],
                     ),
@@ -16026,7 +16235,10 @@ class _HomeScreenState extends State<HomeScreen>
                 activeColor: const Color(0xFF06B6D4),
                 onChanged: _isProcessing
                     ? null
-                    : (v) => setState(() => _brightness = v),
+                    : (v) {
+                        setState(() => _brightness = v);
+                        _markHistoryDirty();
+                      },
               ),
               Text('Contrast: ${_contrast.toStringAsFixed(2)}',
                   style: const TextStyle(fontSize: 10)),
@@ -16037,7 +16249,10 @@ class _HomeScreenState extends State<HomeScreen>
                 activeColor: const Color(0xFF06B6D4),
                 onChanged: _isProcessing
                     ? null
-                    : (v) => setState(() => _contrast = v),
+                    : (v) {
+                        setState(() => _contrast = v);
+                        _markHistoryDirty();
+                      },
               ),
               Text('Saturation: ${_saturation.toStringAsFixed(2)}',
                   style: const TextStyle(fontSize: 10)),
@@ -16048,7 +16263,10 @@ class _HomeScreenState extends State<HomeScreen>
                 activeColor: const Color(0xFF06B6D4),
                 onChanged: _isProcessing
                     ? null
-                    : (v) => setState(() => _saturation = v),
+                    : (v) {
+                        setState(() => _saturation = v);
+                        _markHistoryDirty();
+                      },
               ),
               ElevatedButton.icon(
                 onPressed: (_isProcessing || !hasVideos)
