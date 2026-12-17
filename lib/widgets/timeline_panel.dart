@@ -16,6 +16,8 @@ class TimelinePanel extends StatefulWidget {
   final List<CaptionItem> captions;
   final String? selectedCaptionId;
   final bool captionTrackVisible;
+  final List<CaptionTrackData> extraCaptionTracks;
+  final String activeCaptionTrackId;
   final List<TimelineMarker> markers;
   final String? previewPath;
   final Duration currentPos;
@@ -40,6 +42,11 @@ class TimelinePanel extends StatefulWidget {
   final void Function(CaptionItem cap)? onSelectCaption;
   final void Function(CaptionItem cap)? onDeleteCaption;
   final VoidCallback? onToggleCaptionTrackVisibility;
+  final void Function(String trackId)? onSelectCaptionTrack;
+  final void Function(String trackId, CaptionItem cap)? onSelectExtraCaption;
+  final void Function(String trackId, CaptionItem cap)? onDeleteExtraCaption;
+  final void Function(String trackId)? onToggleExtraCaptionTrackVisibility;
+  final void Function(String trackId)? onDeleteExtraCaptionTrack;
   final VoidCallback onExportTimeline;
   final void Function(double val) onZoomChanged;
   final VoidCallback onZoomIn;
@@ -85,6 +92,8 @@ class TimelinePanel extends StatefulWidget {
     this.captions = const [],
     this.selectedCaptionId,
     this.captionTrackVisible = true,
+    this.extraCaptionTracks = const [],
+    this.activeCaptionTrackId = 'C1',
     this.markers = const [],
     required this.previewPath,
     required this.currentPos,
@@ -107,6 +116,11 @@ class TimelinePanel extends StatefulWidget {
     this.onSelectCaption,
     this.onDeleteCaption,
     this.onToggleCaptionTrackVisibility,
+    this.onSelectCaptionTrack,
+    this.onSelectExtraCaption,
+    this.onDeleteExtraCaption,
+    this.onToggleExtraCaptionTrackVisibility,
+    this.onDeleteExtraCaptionTrack,
     required this.onExportTimeline,
     required this.onZoomChanged,
     required this.onZoomIn,
@@ -150,7 +164,6 @@ class _TimelinePanelState extends State<TimelinePanel> {
   static const double _maxTrackHeight = 68.0;
   static const double _trackHeaderWidth = 58.0;
   static const double _rulerHeight = 24.0;
-  static const double _markerLaneHeight = 16.0;
 
   final ScrollController _horizontalCtrl = ScrollController();
   final ScrollController _verticalCtrl = ScrollController();
@@ -168,11 +181,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
 
   // Smooth 60fps Playhead Scrubbing state
   double? _scrubSec;
-  bool _isRulerScrubbing = false;
   bool _wasPlayingBeforeScrub = false;
-
-  double get _topRulerTotalHeight =>
-      _rulerHeight + (widget.markers.isNotEmpty ? _markerLaneHeight : 0.0);
 
   final Set<String> _lockedTracks = {};
 
@@ -465,6 +474,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
       candidates.add(cap.startSec);
       candidates.add(cap.endSec);
     }
+    for (final track in widget.extraCaptionTracks) {
+      for (final cap in track.captions) {
+        if (cap.id == ignoreId) continue;
+        candidates.add(cap.startSec);
+        candidates.add(cap.endSec);
+      }
+    }
     for (final mk in widget.markers) {
       if (mk.id == ignoreId) continue;
       candidates.add(mk.timeSec);
@@ -559,7 +575,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final nextClips = <String>{};
     final nextLayers = <String>{};
 
-    final capTop = _topRulerTotalHeight;
+    const capTop = _rulerHeight;
     final capBottom = capTop + _captionTrackHeight;
     for (final cap in widget.captions) {
       final itemRect = Rect.fromLTRB(
@@ -573,7 +589,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
       }
     }
 
-    double yCursor = capBottom;
+    double yCursor = capBottom + (widget.extraCaptionTracks.length * _captionTrackHeight);
     for (final entry in visualEntries) {
       final layer = entry.value;
       if (layer.type != 'empty_video') {
@@ -1128,9 +1144,15 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final realLayerCount = widget.layers
         .where((l) => l.type != 'empty_video' && l.type != 'empty_audio')
         .length;
-    final hasExportables = realLayerCount > 0 || widget.captions.isNotEmpty;
-    final exportBadgeCount =
-        realLayerCount + (widget.captions.isNotEmpty ? 1 : 0) + 1;
+    final extraCapTrackCount =
+        widget.extraCaptionTracks.where((t) => t.captions.isNotEmpty).length;
+    final hasExportables = realLayerCount > 0 ||
+        widget.captions.isNotEmpty ||
+        extraCapTrackCount > 0;
+    final exportBadgeCount = realLayerCount +
+        (widget.captions.isNotEmpty ? 1 : 0) +
+        extraCapTrackCount +
+        1;
 
     return DragTarget<String>(
       onWillAcceptWithDetails: (details) {
@@ -1867,36 +1889,6 @@ class _TimelinePanelState extends State<TimelinePanel> {
                               width: _trackHeaderWidth,
                               child: Column(
                                 children: [
-                                  if (widget.markers.isNotEmpty)
-                                    Container(
-                                      height: _markerLaneHeight,
-                                      padding: const EdgeInsets.symmetric(
-                                          horizontal: 5),
-                                      alignment: Alignment.centerLeft,
-                                      decoration: BoxDecoration(
-                                        color: th.bgHeader,
-                                        border: Border(
-                                          right: BorderSide(color: th.border),
-                                          bottom: BorderSide(color: th.border),
-                                        ),
-                                      ),
-                                      child: Row(
-                                        children: [
-                                          const Icon(Icons.bookmark_rounded,
-                                              size: 10,
-                                              color: Color(0xFF22C55E)),
-                                          const SizedBox(width: 3),
-                                          Text(
-                                            'M (${widget.markers.length})',
-                                            style: const TextStyle(
-                                              fontSize: 8.5,
-                                              fontWeight: FontWeight.bold,
-                                              color: Color(0xFF22C55E),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
                                   Container(
                                     height: _rulerHeight,
                                     alignment: Alignment.center,
@@ -1924,14 +1916,36 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                     color: const Color(0xFFFACC15),
                                     height: _captionTrackHeight,
                                     isSelected:
-                                        widget.selectedCaptionId != null ||
+                                        widget.activeCaptionTrackId == 'C1' ||
+                                            widget.selectedCaptionId != null ||
                                             _multiSelectedCaptionIds.isNotEmpty,
                                     isVisible: widget.captionTrackVisible,
                                     isLocked: _isTrackLocked('C1'),
+                                    onTap: () =>
+                                        widget.onSelectCaptionTrack?.call('C1'),
                                     onToggleEye:
                                         widget.onToggleCaptionTrackVisibility,
                                     onToggleLock: () => _toggleTrackLock('C1'),
                                   ),
+                                  for (final extraTrack
+                                      in widget.extraCaptionTracks)
+                                    _buildSlimHeaderCell(
+                                      tag: extraTrack.id,
+                                      color: _extraCaptionTrackColor(
+                                          extraTrack.id),
+                                      height: _captionTrackHeight,
+                                      isSelected: widget.activeCaptionTrackId ==
+                                          extraTrack.id,
+                                      isVisible: extraTrack.style.isVisible,
+                                      isLocked: _isTrackLocked(extraTrack.id),
+                                      onTap: () => widget.onSelectCaptionTrack
+                                          ?.call(extraTrack.id),
+                                      onToggleEye: () => widget
+                                          .onToggleExtraCaptionTrackVisibility
+                                          ?.call(extraTrack.id),
+                                      onToggleLock: () =>
+                                          _toggleTrackLock(extraTrack.id),
+                                    ),
                                   ...visualEntries.asMap().entries.map((item) {
                                     final vNum =
                                         visualEntries.length - item.key + 1;
@@ -2034,7 +2048,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                       behavior: HitTestBehavior.opaque,
                                       onPanStart: (d) {
                                         if (_isTrackpadPanZooming) return;
-                                        if (d.localPosition.dy < _topRulerTotalHeight) {
+                                        if (d.localPosition.dy < _rulerHeight) {
                                           return;
                                         }
                                         setState(() {
@@ -2081,7 +2095,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                         child: Stack(
                                           children: [
                                             Positioned.fill(
-                                              top: _topRulerTotalHeight,
+                                              top: _rulerHeight,
                                               child: IgnorePointer(
                                                 child: CustomPaint(
                                                   painter: _TimelineGridPainter(
@@ -2096,206 +2110,126 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                               crossAxisAlignment:
                                                   CrossAxisAlignment.start,
                                               children: [
-                                                if (widget.markers.isNotEmpty)
-                                                  Listener(
-                                                    behavior:
-                                                        HitTestBehavior.opaque,
-                                                    onPointerDown: (e) {
-                                                      if ((e.buttons &
-                                                              kPrimaryMouseButton) ==
-                                                          0) {
-                                                        return;
-                                                      }
-                                                      _clearMultiSelection();
-                                                      final s =
-                                                          (e.localPosition.dx /
-                                                                  pps)
-                                                              .clamp(
-                                                                  0.0,
-                                                                  widget
-                                                                      .totalSec)
-                                                              .toDouble();
-                                                      widget.onSeek(s);
-                                                    },
-                                                    child: Container(
-                                                      height: _markerLaneHeight,
-                                                      width: timelineWidth,
-                                                      decoration: BoxDecoration(
-                                                        color: th.bgHeader,
-                                                        border: Border(
-                                                          bottom: BorderSide(
-                                                              color: th.border),
-                                                        ),
+                                                GestureDetector(
+                                                  behavior:
+                                                      HitTestBehavior.opaque,
+                                                  onTapDown: (d) {
+                                                    _clearMultiSelection();
+                                                    widget.onSeek(
+                                                        d.localPosition.dx /
+                                                            pps);
+                                                  },
+                                                  onSecondaryTapUp: (d) async {
+                                                    if (widget.onAddMarker ==
+                                                            null ||
+                                                        widget.isProcessing) {
+                                                      return;
+                                                    }
+                                                    final clickSec =
+                                                        (d.localPosition.dx /
+                                                                pps)
+                                                            .clamp(
+                                                                0.0,
+                                                                widget
+                                                                    .totalSec)
+                                                            .toDouble();
+                                                    final choice =
+                                                        await showMenu<String>(
+                                                      context: context,
+                                                      color: const Color(
+                                                          0xFF151E32),
+                                                      position: RelativeRect
+                                                          .fromLTRB(
+                                                        d.globalPosition.dx,
+                                                        d.globalPosition.dy,
+                                                        d.globalPosition.dx + 1,
+                                                        d.globalPosition.dy + 1,
                                                       ),
-                                                    ),
-                                                  ),
-                                                MouseRegion(
-                                                  cursor: SystemMouseCursors
-                                                      .resizeLeftRight,
-                                                  child: Listener(
-                                                    behavior:
-                                                        HitTestBehavior.opaque,
-                                                    onPointerDown: (e) {
-                                                      if ((e.buttons &
-                                                              kPrimaryMouseButton) ==
-                                                          0) {
-                                                        return;
-                                                      }
-                                                      _clearMultiSelection();
-                                                      _wasPlayingBeforeScrub =
-                                                          widget.isPlaying;
-                                                      if (widget.isPlaying) {
-                                                        widget.onPlayPause();
-                                                      }
-                                                      final s =
-                                                          (e.localPosition.dx /
-                                                                  pps)
-                                                              .clamp(
-                                                                  0.0,
-                                                                  widget
-                                                                      .totalSec)
-                                                              .toDouble();
-                                                      setState(() {
-                                                        _isRulerScrubbing =
-                                                            true;
-                                                        _scrubSec = s;
-                                                      });
-                                                      widget.onSeek(s);
-                                                    },
-                                                    onPointerMove: (e) {
-                                                      if (!_isRulerScrubbing ||
-                                                          (e.buttons &
-                                                                  kPrimaryMouseButton) ==
-                                                              0) {
-                                                        return;
-                                                      }
-                                                      final s =
-                                                          (e.localPosition.dx /
-                                                                  pps)
-                                                              .clamp(
-                                                                  0.0,
-                                                                  widget
-                                                                      .totalSec)
-                                                              .toDouble();
-                                                      setState(() {
-                                                        _scrubSec = s;
-                                                      });
-                                                      widget.onSeek(s);
-                                                    },
-                                                    onPointerUp: (_) {
-                                                      if (!_isRulerScrubbing) {
-                                                        return;
-                                                      }
-                                                      setState(() {
-                                                        _isRulerScrubbing =
-                                                            false;
-                                                        _scrubSec = null;
-                                                      });
-                                                      if (_wasPlayingBeforeScrub) {
-                                                        _wasPlayingBeforeScrub =
-                                                            false;
-                                                        widget.onPlayPause();
-                                                      }
-                                                    },
-                                                    onPointerCancel: (_) {
-                                                      if (!_isRulerScrubbing) {
-                                                        return;
-                                                      }
-                                                      setState(() {
-                                                        _isRulerScrubbing =
-                                                            false;
-                                                        _scrubSec = null;
-                                                      });
-                                                    },
-                                                    child: GestureDetector(
-                                                      behavior: HitTestBehavior
-                                                          .translucent,
-                                                      onSecondaryTapUp:
-                                                          (d) async {
-                                                        if (widget
-                                                                    .onAddMarker ==
-                                                                null ||
-                                                            widget
-                                                                .isProcessing) {
-                                                          return;
-                                                        }
-                                                        final clickSec =
-                                                            (d.localPosition
-                                                                        .dx /
-                                                                    pps)
-                                                                .clamp(
-                                                                    0.0,
-                                                                    widget
-                                                                        .totalSec)
-                                                                .toDouble();
-                                                        final choice =
-                                                            await showMenu<
-                                                                String>(
-                                                          context: context,
-                                                          color: th.bgPanel,
-                                                          position: RelativeRect
-                                                              .fromLTRB(
-                                                            d.globalPosition.dx,
-                                                            d.globalPosition.dy,
-                                                            d.globalPosition
-                                                                    .dx +
-                                                                1,
-                                                            d.globalPosition
-                                                                    .dy +
-                                                                1,
-                                                          ),
-                                                          items: [
-                                                            PopupMenuItem(
-                                                              value:
-                                                                  'add_marker',
-                                                              child: Row(
-                                                                children: [
-                                                                  const Icon(
-                                                                      Icons
-                                                                          .bookmark_add_rounded,
-                                                                      size: 15,
-                                                                      color: Color(
-                                                                          0xFF22C55E)),
-                                                                  const SizedBox(
-                                                                      width: 8),
-                                                                  Text(
-                                                                    'Add Marker Here (${_formatShortTime(Duration(milliseconds: (clickSec * 1000).round()))})',
-                                                                    style: const TextStyle(
+                                                      items: [
+                                                        PopupMenuItem(
+                                                          value: 'add_marker',
+                                                          child: Row(
+                                                            children: [
+                                                              const Icon(
+                                                                  Icons
+                                                                      .bookmark_add_rounded,
+                                                                  size: 15,
+                                                                  color: Color(
+                                                                      0xFF22C55E)),
+                                                              const SizedBox(
+                                                                  width: 8),
+                                                              Text(
+                                                                'Add Marker Here (${_formatShortTime(Duration(milliseconds: (clickSec * 1000).round()))})',
+                                                                style:
+                                                                    const TextStyle(
                                                                         fontSize:
                                                                             12),
-                                                                  ),
-                                                                ],
                                                               ),
-                                                            ),
-                                                          ],
-                                                        );
-                                                        if (choice ==
-                                                            'add_marker') {
-                                                          widget.onAddMarker!(
-                                                              clickSec);
-                                                        }
-                                                      },
-                                                      child: Container(
-                                                        height: _rulerHeight,
-                                                        width: timelineWidth,
-                                                        decoration:
-                                                            BoxDecoration(
-                                                          color: th.bgInput,
-                                                          border: Border(
-                                                              bottom: BorderSide(
-                                                                  color: th
-                                                                      .border)),
-                                                        ),
-                                                        child: CustomPaint(
-                                                          painter:
-                                                              _TimeRulerPainter(
-                                                            pixelsPerSecond:
-                                                                pps,
-                                                            totalSeconds:
-                                                                widget.totalSec +
-                                                                    30,
+                                                            ],
                                                           ),
                                                         ),
+                                                      ],
+                                                    );
+                                                    if (choice ==
+                                                        'add_marker') {
+                                                      widget.onAddMarker!(
+                                                          clickSec);
+                                                    }
+                                                  },
+                                                  onHorizontalDragStart: (d) {
+                                                    _wasPlayingBeforeScrub =
+                                                        widget.isPlaying;
+                                                    if (widget.isPlaying) {
+                                                      widget.onPlayPause();
+                                                    }
+                                                    final s =
+                                                        (d.localPosition.dx /
+                                                                pps)
+                                                            .clamp(
+                                                                0.0,
+                                                                widget
+                                                                    .totalSec);
+                                                    setState(
+                                                        () => _scrubSec = s);
+                                                    widget.onSeek(s);
+                                                  },
+                                                  onHorizontalDragUpdate: (d) {
+                                                    final s =
+                                                        (d.localPosition.dx /
+                                                                pps)
+                                                            .clamp(
+                                                                0.0,
+                                                                widget
+                                                                    .totalSec);
+                                                    setState(
+                                                        () => _scrubSec = s);
+                                                    widget.onSeek(s);
+                                                  },
+                                                  onHorizontalDragEnd: (_) {
+                                                    setState(
+                                                        () => _scrubSec = null);
+                                                    if (_wasPlayingBeforeScrub) {
+                                                      _wasPlayingBeforeScrub =
+                                                          false;
+                                                      widget.onPlayPause();
+                                                    }
+                                                  },
+                                                  child: Container(
+                                                    height: _rulerHeight,
+                                                    width: timelineWidth,
+                                                    decoration: BoxDecoration(
+                                                      color: th.bgInput,
+                                                      border: Border(
+                                                          bottom: BorderSide(
+                                                              color: th.border)),
+                                                    ),
+                                                    child: CustomPaint(
+                                                      painter:
+                                                          _TimeRulerPainter(
+                                                        pixelsPerSecond: pps,
+                                                        totalSeconds:
+                                                            widget.totalSec +
+                                                                30,
                                                       ),
                                                     ),
                                                   ),
@@ -2304,6 +2238,14 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                     timelineWidth,
                                                     _captionTrackHeight,
                                                     pps),
+                                                for (final extraTrack
+                                                    in widget.extraCaptionTracks)
+                                                  _buildExtraCaptionsLane(
+                                                    extraTrack,
+                                                    timelineWidth,
+                                                    _captionTrackHeight,
+                                                    pps,
+                                                  ),
                                                 ...visualEntries
                                                     .asMap()
                                                     .entries
@@ -2388,13 +2330,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                 }),
                                               ],
                                             ),
-                                            // TIMELINE MARKER GUIDE LINES + DEDICATED MARKER LANE PINS (NEVER OVERLAPS PLAYHEAD!)
+                                            // TIMELINE MARKER GUIDE LINES + INTERACTIVE COLORED PINS ON RULER
                                             for (final mk in widget.markers) ...[
                                               Positioned(
                                                 left: (mk.timeSec * pps)
                                                     .clamp(0.0, timelineWidth)
                                                     .toDouble(),
-                                                top: _markerLaneHeight,
+                                                top: _rulerHeight,
                                                 bottom: 0,
                                                 child: IgnorePointer(
                                                   child: Container(
@@ -2403,27 +2345,27 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                             mk.colorHex,
                                                             fallback: const Color(
                                                                 0xFF22C55E))
-                                                        .withAlpha(95),
+                                                        .withAlpha(105),
                                                   ),
                                                 ),
                                               ),
                                               Positioned(
-                                                left: ((mk.timeSec * pps) - 7.0)
+                                                left: ((mk.timeSec * pps) - 6.0)
                                                     .clamp(
                                                         0.0,
                                                         math.max(
                                                             0.0,
                                                             timelineWidth -
-                                                                14.0))
+                                                                12.0))
                                                     .toDouble(),
-                                                top: 1,
-                                                width: 14,
-                                                height: _markerLaneHeight - 2,
+                                                top: 11,
+                                                width: 12,
+                                                height: _rulerHeight - 11,
                                                 child: Tooltip(
                                                   message:
                                                       '${mk.label} (${mk.formattedTime})'
                                                       '${mk.note.trim().isNotEmpty ? "\n${mk.note.trim()}" : ""}'
-                                                      '\nClick: Jump • Double-Click / Right-Click: Edit • Drag: Move Marker',
+                                                      '\nClick: Jump • Double-Click / Right-Click: Edit • Shift+Drag: Move Marker',
                                                   child: MouseRegion(
                                                     cursor: SystemMouseCursors
                                                         .click,
@@ -2440,6 +2382,22 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                               context,
                                                               d.globalPosition,
                                                               mk),
+                                                      onHorizontalDragStart:
+                                                          (_) {
+                                                        if (HardwareKeyboard
+                                                            .instance
+                                                            .isShiftPressed) {
+                                                          return;
+                                                        }
+                                                        _wasPlayingBeforeScrub =
+                                                            widget.isPlaying;
+                                                        if (widget.isPlaying) {
+                                                          widget.onPlayPause();
+                                                        }
+                                                        setState(() =>
+                                                            _scrubSec =
+                                                                currentSec);
+                                                      },
                                                       onHorizontalDragUpdate:
                                                           (d) {
                                                         if (_isTrackpadPanZooming ||
@@ -2447,18 +2405,52 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                                 .isProcessing) {
                                                           return;
                                                         }
-                                                        final rawSec =
-                                                            mk.timeSec +
-                                                                (d.delta.dx /
-                                                                    pps);
-                                                        mk.timeSec = rawSec
-                                                            .clamp(
-                                                                0.0, 99999.0)
-                                                            .toDouble();
-                                                        widget.onLayerChanged();
+                                                        // Shift+Drag moves the Marker; normal drag ALWAYS scrubs Playhead freely!
+                                                        if (HardwareKeyboard
+                                                            .instance
+                                                            .isShiftPressed) {
+                                                          final rawSec =
+                                                              mk.timeSec +
+                                                                  (d.delta.dx /
+                                                                      pps);
+                                                          mk.timeSec = rawSec
+                                                              .clamp(
+                                                                  0.0, 99999.0)
+                                                              .toDouble();
+                                                          widget
+                                                              .onLayerChanged();
+                                                        } else {
+                                                          final base =
+                                                              _scrubSec ??
+                                                                  currentSec;
+                                                          final nextSec = (base +
+                                                                  (d.delta.dx /
+                                                                      pps))
+                                                              .clamp(
+                                                                  0.0,
+                                                                  widget
+                                                                      .totalSec)
+                                                              .toDouble();
+                                                          setState(() =>
+                                                              _scrubSec =
+                                                                  nextSec);
+                                                          widget
+                                                              .onSeek(nextSec);
+                                                        }
                                                       },
-                                                      onHorizontalDragEnd: (_) =>
-                                                          _clearSnapLine(),
+                                                      onHorizontalDragEnd: (_) {
+                                                        _clearSnapLine();
+                                                        if (_scrubSec != null) {
+                                                          setState(() =>
+                                                              _scrubSec = null);
+                                                          if (_wasPlayingBeforeScrub) {
+                                                            _wasPlayingBeforeScrub =
+                                                                false;
+                                                            widget
+                                                                .onPlayPause();
+                                                          }
+                                                        }
+                                                      },
                                                       child: CustomPaint(
                                                         painter:
                                                             _MarkerPinPainter(
@@ -2512,57 +2504,116 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                   ),
                                                 ),
                                               ),
-                                            // ZERO-CONFLICT 60FPS PLAYHEAD (Visual Indicator; Ruler Listener handles all 1:1 scrubbing!)
+                                            // SMOOTH 60FPS PLAYHEAD
                                             Positioned(
-                                              left: (playheadX - 7.0)
+                                              left: (playheadX - 10.0)
                                                   .clamp(0.0, timelineWidth)
                                                   .toDouble(),
-                                              top: widget.markers.isNotEmpty
-                                                  ? _markerLaneHeight
-                                                  : 0,
+                                              top: 0,
                                               bottom: 0,
-                                              width: 14,
-                                              child: IgnorePointer(
-                                                child: Column(
-                                                  children: [
-                                                    Container(
-                                                      width: 12,
-                                                      height: 12,
-                                                      decoration: BoxDecoration(
-                                                        color: th.accent,
-                                                        boxShadow: [
-                                                          BoxShadow(
-                                                            color: th.accent
-                                                                .withAlpha(130),
-                                                            blurRadius: 6,
+                                              width: 20,
+                                              child: Column(
+                                                children: [
+                                                  MouseRegion(
+                                                    cursor:
+                                                        SystemMouseCursors.grab,
+                                                    child: GestureDetector(
+                                                      behavior: HitTestBehavior
+                                                          .opaque,
+                                                      onHorizontalDragStart:
+                                                          (_) {
+                                                        _wasPlayingBeforeScrub =
+                                                            widget.isPlaying;
+                                                        if (widget.isPlaying) {
+                                                          widget.onPlayPause();
+                                                        }
+                                                        setState(() {
+                                                          _scrubSec =
+                                                              currentSec;
+                                                        });
+                                                      },
+                                                      onHorizontalDragUpdate:
+                                                          (d) {
+                                                        final base =
+                                                            _scrubSec ??
+                                                                currentSec;
+                                                        final nextSec = (base +
+                                                                (d.delta.dx /
+                                                                    pps))
+                                                            .clamp(
+                                                                0.0,
+                                                                widget
+                                                                    .totalSec);
+                                                        setState(() {
+                                                          _scrubSec = nextSec;
+                                                        });
+                                                        widget.onSeek(nextSec);
+                                                      },
+                                                      onHorizontalDragEnd: (_) {
+                                                        setState(() {
+                                                          _scrubSec = null;
+                                                        });
+                                                        if (_wasPlayingBeforeScrub) {
+                                                          _wasPlayingBeforeScrub =
+                                                              false;
+                                                          widget.onPlayPause();
+                                                        }
+                                                      },
+                                                      onHorizontalDragCancel:
+                                                          () {
+                                                        setState(() {
+                                                          _scrubSec = null;
+                                                        });
+                                                      },
+                                                      child: Container(
+                                                        width: 16,
+                                                        height: 15,
+                                                        alignment:
+                                                            Alignment.topCenter,
+                                                        child: Container(
+                                                          width: 12,
+                                                          height: 12,
+                                                          decoration:
+                                                              BoxDecoration(
+                                                            color: th.accent,
+                                                            boxShadow: [
+                                                              BoxShadow(
+                                                                color: th.accent
+                                                                    .withAlpha(
+                                                                        120),
+                                                                blurRadius: 6,
+                                                              ),
+                                                            ],
+                                                            borderRadius:
+                                                                BorderRadius
+                                                                    .only(
+                                                              topLeft:
+                                                                  Radius.circular(
+                                                                      2),
+                                                              topRight:
+                                                                  Radius.circular(
+                                                                      2),
+                                                              bottomLeft:
+                                                                  Radius.circular(
+                                                                      6),
+                                                              bottomRight:
+                                                                  Radius.circular(
+                                                                      6),
+                                                            ),
                                                           ),
-                                                        ],
-                                                        borderRadius:
-                                                            const BorderRadius
-                                                                .only(
-                                                          topLeft:
-                                                              Radius.circular(
-                                                                  2),
-                                                          topRight:
-                                                              Radius.circular(
-                                                                  2),
-                                                          bottomLeft:
-                                                              Radius.circular(
-                                                                  6),
-                                                          bottomRight:
-                                                              Radius.circular(
-                                                                  6),
                                                         ),
                                                       ),
                                                     ),
-                                                    Expanded(
+                                                  ),
+                                                  Expanded(
+                                                    child: IgnorePointer(
                                                       child: Container(
-                                                        width: 1.8,
+                                                        width: 1.6,
                                                         color: th.accent,
                                                       ),
                                                     ),
-                                                  ],
-                                                ),
+                                                  ),
+                                                ],
                                               ),
                                             ),
                                           ],
@@ -2698,6 +2749,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
     );
   }
 
+  Color _extraCaptionTrackColor(String trackId) {
+    final up = trackId.toUpperCase();
+    if (up == 'C3') return const Color(0xFFF472B6); // Pink
+    if (up == 'C2') return const Color(0xFF22D3EE); // Cyan
+    return const Color(0xFFFACC15); // Amber C1
+  }
+
   Widget _buildSlimHeaderCell({
     required String tag,
     required Color color,
@@ -2705,17 +2763,25 @@ class _TimelinePanelState extends State<TimelinePanel> {
     required bool isSelected,
     required bool isVisible,
     required bool isLocked,
+    VoidCallback? onTap,
     VoidCallback? onToggleEye,
     VoidCallback? onToggleLock,
   }) {
-    return Container(
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
       height: height,
       padding: const EdgeInsets.symmetric(horizontal: 5),
       decoration: BoxDecoration(
         color: isSelected
-            ? StudioTheme.current.accent.withAlpha(24)
+            ? color.withAlpha(28)
             : StudioTheme.current.bgHeader,
         border: Border(
+          left: BorderSide(
+            color: isSelected ? color : Colors.transparent,
+            width: isSelected ? 2.0 : 0.0,
+          ),
           right: BorderSide(color: StudioTheme.current.border),
           bottom: BorderSide(color: Colors.white.withAlpha(8)),
         ),
@@ -2757,6 +2823,238 @@ class _TimelinePanelState extends State<TimelinePanel> {
                 ),
               ),
             ),
+        ],
+      ),
+      ),
+    );
+  }
+
+  Widget _buildExtraCaptionsLane(
+    CaptionTrackData track,
+    double timelineWidth,
+    double height,
+    double pps,
+  ) {
+    final accent = _extraCaptionTrackColor(track.id);
+    final isLocked = _isTrackLocked(track.id);
+    final isVisible = track.style.isVisible;
+
+    return Container(
+      height: height,
+      width: timelineWidth,
+      decoration: BoxDecoration(
+        color: widget.activeCaptionTrackId == track.id
+            ? accent.withAlpha(10)
+            : Colors.transparent,
+        border: Border(bottom: BorderSide(color: Colors.white.withAlpha(8))),
+      ),
+      child: Stack(
+        children: [
+          if (track.captions.isEmpty)
+            Positioned(
+              left: 8,
+              top: 2,
+              bottom: 2,
+              child: InkWell(
+                onTap: () => widget.onSelectCaptionTrack?.call(track.id),
+                borderRadius: BorderRadius.circular(4),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7),
+                  alignment: Alignment.centerLeft,
+                  decoration: BoxDecoration(
+                    color: accent.withAlpha(14),
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(color: accent.withAlpha(45)),
+                  ),
+                  child: Text(
+                    '${track.id} Empty — Translate from C1 or Import .SRT in Text Tab',
+                    style: const TextStyle(fontSize: 9, color: Colors.white54),
+                  ),
+                ),
+              ),
+            )
+          else
+            for (final cap in track.captions)
+              () {
+                final isSelected = cap.id == widget.selectedCaptionId;
+                final leftPx = (cap.startSec * pps).clamp(0.0, timelineWidth);
+                final widthPx =
+                    (cap.durationSec * pps).clamp(16.0, timelineWidth);
+
+                return Positioned(
+                  left: leftPx,
+                  top: 2,
+                  bottom: 2,
+                  width: widthPx,
+                  child: MouseRegion(
+                    cursor: isLocked
+                        ? SystemMouseCursors.forbidden
+                        : SystemMouseCursors.grab,
+                    child: GestureDetector(
+                      onTap: () {
+                        _clearMultiSelection();
+                        widget.onSelectExtraCaption?.call(track.id, cap);
+                        widget.onSeek(cap.startSec + 0.05);
+                      },
+                      onSecondaryTapUp: (d) async {
+                        widget.onSelectExtraCaption?.call(track.id, cap);
+                        final choice = await showMenu<String>(
+                          context: context,
+                          color: const Color(0xFF151E32),
+                          position: RelativeRect.fromLTRB(
+                            d.globalPosition.dx,
+                            d.globalPosition.dy,
+                            d.globalPosition.dx + 1,
+                            d.globalPosition.dy + 1,
+                          ),
+                          items: [
+                            const PopupMenuItem(
+                              value: 'jump',
+                              child: Row(children: [
+                                Icon(Icons.play_arrow_rounded,
+                                    size: 15, color: Color(0xFF06B6D4)),
+                                SizedBox(width: 8),
+                                Text('Jump Playhead to Caption',
+                                    style: TextStyle(fontSize: 12)),
+                              ]),
+                            ),
+                            PopupMenuItem(
+                              value: 'delete_cap',
+                              child: Row(children: [
+                                const Icon(Icons.delete_outline_rounded,
+                                    size: 15, color: Colors.redAccent),
+                                const SizedBox(width: 8),
+                                Text('Delete Block from ${track.id}',
+                                    style: const TextStyle(
+                                        fontSize: 12, color: Colors.redAccent)),
+                              ]),
+                            ),
+                            if (widget.onDeleteExtraCaptionTrack != null) ...[
+                              const PopupMenuDivider(),
+                              PopupMenuItem(
+                                value: 'delete_track',
+                                child: Row(children: [
+                                  const Icon(Icons.layers_clear_rounded,
+                                      size: 15, color: Colors.redAccent),
+                                  const SizedBox(width: 8),
+                                  Text('Remove ${track.id} Track',
+                                      style: const TextStyle(
+                                          fontSize: 12,
+                                          color: Colors.redAccent)),
+                                ]),
+                              ),
+                            ],
+                          ],
+                        );
+                        if (choice == 'jump') {
+                          widget.onSeek(cap.startSec + 0.05);
+                        } else if (choice == 'delete_cap') {
+                          widget.onDeleteExtraCaption?.call(track.id, cap);
+                        } else if (choice == 'delete_track') {
+                          widget.onDeleteExtraCaptionTrack?.call(track.id);
+                        }
+                      },
+                      onHorizontalDragUpdate: (d) {
+                        if (_isTrackpadPanZooming || isLocked) return;
+                        final deltaSec = d.delta.dx / pps;
+                        final dur = cap.durationSec;
+                        final snappedStart =
+                            _snapTime(cap.startSec + deltaSec, ignoreId: cap.id);
+                        cap.startSec = snappedStart;
+                        cap.endSec = snappedStart + dur;
+                        widget.onLayerChanged();
+                      },
+                      onHorizontalDragEnd: (_) => _clearSnapLine(),
+                      onHorizontalDragCancel: _clearSnapLine,
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: isVisible
+                              ? accent.withAlpha(isSelected ? 120 : 48)
+                              : Colors.white10,
+                          borderRadius: BorderRadius.circular(3.5),
+                          border: Border.all(
+                            color: isSelected
+                                ? Colors.white
+                                : (isVisible
+                                    ? accent.withAlpha(155)
+                                    : Colors.white24),
+                            width: isSelected ? 1.4 : 0.7,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            if (widthPx >= 28 && !isLocked)
+                              MouseRegion(
+                                cursor: SystemMouseCursors.resizeLeftRight,
+                                child: GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onHorizontalDragUpdate: (d) {
+                                    if (_isTrackpadPanZooming) return;
+                                    final nextStart = _snapTime(
+                                      cap.startSec + (d.delta.dx / pps),
+                                      ignoreId: cap.id,
+                                    );
+                                    if (cap.endSec - nextStart >= 0.25) {
+                                      cap.startSec = nextStart;
+                                      widget.onLayerChanged();
+                                    }
+                                  },
+                                  onHorizontalDragEnd: (_) => _clearSnapLine(),
+                                  child: Container(
+                                    width: 4,
+                                    height: double.infinity,
+                                    color: Colors.white
+                                        .withAlpha(isSelected ? 170 : 45),
+                                  ),
+                                ),
+                              ),
+                            const SizedBox(width: 3),
+                            Expanded(
+                              child: Text(
+                                cap.text.replaceAll('\n', ' '),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: isVisible
+                                      ? Colors.white
+                                      : Colors.white38,
+                                ),
+                              ),
+                            ),
+                            if (widthPx >= 28 && !isLocked)
+                              MouseRegion(
+                                cursor: SystemMouseCursors.resizeLeftRight,
+                                child: GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onHorizontalDragUpdate: (d) {
+                                    if (_isTrackpadPanZooming) return;
+                                    final nextEnd = _snapTime(
+                                      cap.endSec + (d.delta.dx / pps),
+                                      ignoreId: cap.id,
+                                    );
+                                    if (nextEnd - cap.startSec >= 0.25) {
+                                      cap.endSec = nextEnd;
+                                      widget.onLayerChanged();
+                                    }
+                                  },
+                                  onHorizontalDragEnd: (_) => _clearSnapLine(),
+                                  child: Container(
+                                    width: 4,
+                                    height: double.infinity,
+                                    color: Colors.white
+                                        .withAlpha(isSelected ? 170 : 45),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }(),
         ],
       ),
     );
