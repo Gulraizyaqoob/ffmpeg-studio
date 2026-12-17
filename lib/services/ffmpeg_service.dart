@@ -2778,15 +2778,23 @@ class FFmpegService {
     }
   }
 
-  /// Merge Videos with xfade Transition
+  /// Merge Videos with Global or Per-Cut xfade Transitions
   static Future<String> mergeWithTransition(
     List<String> paths, {
     String transition = 'dissolve',
     double duration = 1.0,
+    List<String>? perCutTransitions,
+    List<double>? perCutDurations,
     void Function(double progress)? onProgress,
   }) async {
     if (paths.length < 2) return paths.first;
-    final out = _outPath(paths.first, '_$transition', '.mp4');
+    final hasCustomCuts =
+        perCutTransitions != null && perCutTransitions.isNotEmpty;
+    final out = _outPath(
+      paths.first,
+      hasCustomCuts ? '_transitions' : '_$transition',
+      '.mp4',
+    );
     final durs = <double>[];
     for (final path in paths) {
       durs.add(await _probeDuration(path));
@@ -2801,16 +2809,33 @@ class FFmpegService {
 
         final filters = <String>[];
         String prevV = '0:v';
-        double offset = (durs[0] - duration).clamp(0.1, 9999.0);
+        double totalSoFar = durs[0];
 
         for (int i = 1; i < paths.length; i++) {
+          final cutIdx = i - 1;
+          final cutTrans = (perCutTransitions != null &&
+                  cutIdx < perCutTransitions.length &&
+                  perCutTransitions[cutIdx].isNotEmpty)
+              ? perCutTransitions[cutIdx]
+              : transition;
+          final rawDur = (perCutDurations != null &&
+                  cutIdx < perCutDurations.length)
+              ? perCutDurations[cutIdx]
+              : duration;
+          final maxAllowed =
+              math.min(durs[i - 1], durs[i]) * 0.45;
+          final cutDur = rawDur
+              .clamp(0.25, maxAllowed.clamp(0.25, 3.0))
+              .toDouble();
+          final offset = (totalSoFar - cutDur).clamp(0.1, 99999.0);
           final nextV = 'v$i';
+
           filters.add(
-            '[$prevV][$i:v]xfade=transition=$transition:'
-            'duration=$duration:offset=${offset.toStringAsFixed(2)}[$nextV]',
+            '[$prevV][$i:v]xfade=transition=$cutTrans:'
+            'duration=${cutDur.toStringAsFixed(2)}:offset=${offset.toStringAsFixed(2)}[$nextV]',
           );
           prevV = nextV;
-          offset += (durs[i] - duration).clamp(0.1, 9999.0);
+          totalSoFar = offset + durs[i];
         }
 
         args.addAll([
@@ -2875,23 +2900,469 @@ class FFmpegService {
     return out;
   }
 
-  /// Adjust Colors / Color Grading
+  /// 10 Built-In Professional Cinematic 3D .CUBE LUTs (100% Offline, Cached in AppData)
+  static const List<({String id, String name, int c1, int c2})> builtInLutPack = [
+    (id: 'teal_orange', name: 'Teal & Orange', c1: 0xFF0E7490, c2: 0xFFF97316),
+    (id: 'kodak_2383', name: 'Kodak 2383', c1: 0xFF1E293B, c2: 0xFFEAB308),
+    (id: 'moody_doc', name: 'Moody Doc', c1: 0xFF0F172A, c2: 0xFF475569),
+    (id: 'golden_hour', name: 'Golden Hour', c1: 0xFFB45309, c2: 0xFFFDE047),
+    (id: 'cyberpunk', name: 'Cyberpunk', c1: 0xFF312E81, c2: 0xFFEC4899),
+    (id: 'clean_vlog', name: 'Clean Vlog', c1: 0xFF38BDF8, c2: 0xFFF8FAFC),
+    (id: 'vintage_70s', name: 'Vintage 70s', c1: 0xFF78350F, c2: 0xFFFCD34D),
+    (id: 'arctic_cold', name: 'Arctic Cold', c1: 0xFF0284C7, c2: 0xFFBAE6FD),
+    (id: 'emerald_cinema', name: 'Emerald Film', c1: 0xFF065F46, c2: 0xFF34D399),
+    (id: 'noir_bw', name: 'Noir B&W', c1: 0xFF09090B, c2: 0xFFE4E4E7),
+  ];
+
+  /// Generates & caches a genuine 17x17x17 3D .CUBE LUT file on disk (compatible with FFmpeg lut3d)
+  static Future<String> ensureBuiltInLutFile(String lutId) async {
+    final appData = Platform.environment['LOCALAPPDATA'] ??
+        Platform.environment['USERPROFILE'] ??
+        Directory.systemTemp.path;
+    final lutDir = Directory(p.join(appData, 'FFmpegStudioPro', 'luts'));
+    if (!lutDir.existsSync()) lutDir.createSync(recursive: true);
+
+    final outFile = File(p.join(lutDir.path, 'builtin_${lutId}_v1.cube'));
+    if (outFile.existsSync() && outFile.lengthSync() > 10000) {
+      return outFile.path;
+    }
+
+    const size = 17;
+    final buf = StringBuffer();
+    buf.writeln('TITLE "FFmpeg Studio - $lutId"');
+    buf.writeln('LUT_3D_SIZE $size');
+    buf.writeln('DOMAIN_MIN 0.0 0.0 0.0');
+    buf.writeln('DOMAIN_MAX 1.0 1.0 1.0');
+
+    double sCurve(double x, double strength) {
+      final c = x.clamp(0.0, 1.0);
+      final s = c * c * (3.0 - 2.0 * c);
+      return (c * (1.0 - strength) + s * strength).clamp(0.0, 1.0);
+    }
+
+    // Standard .cube order: R fastest, then G, then B
+    for (int bi = 0; bi < size; bi++) {
+      final b0 = bi / (size - 1);
+      for (int gi = 0; gi < size; gi++) {
+        final g0 = gi / (size - 1);
+        for (int ri = 0; ri < size; ri++) {
+          final r0 = ri / (size - 1);
+          double r = r0;
+          double g = g0;
+          double b = b0;
+          final luma = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0;
+          final sh = (1.0 - luma).clamp(0.0, 1.0);
+          final hi = luma.clamp(0.0, 1.0);
+
+          switch (lutId) {
+            case 'teal_orange':
+              r = sCurve(r0, 0.35) + 0.11 * hi - 0.06 * sh;
+              g = sCurve(g0, 0.30) + 0.02 * sh + 0.02 * hi;
+              b = sCurve(b0, 0.35) + 0.12 * sh - 0.09 * hi;
+              break;
+            case 'kodak_2383':
+              r = sCurve(r0, 0.50) + 0.05 * hi - 0.02 * sh;
+              g = sCurve(g0, 0.45) + 0.01 * hi;
+              b = sCurve(b0, 0.50) + 0.04 * sh - 0.05 * hi;
+              final kL = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+              r = kL + (r - kL) * 1.12;
+              g = kL + (g - kL) * 1.04;
+              b = kL + (b - kL) * 1.08;
+              break;
+            case 'moody_doc':
+              r = sCurve(r0, 0.45) * 0.94 - 0.03 * sh;
+              g = sCurve(g0, 0.45) * 0.96;
+              b = sCurve(b0, 0.45) * 1.02 + 0.04 * sh;
+              final mL = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+              r = mL + (r - mL) * 0.78;
+              g = mL + (g - mL) * 0.78;
+              b = mL + (b - mL) * 0.84;
+              break;
+            case 'golden_hour':
+              r = sCurve(r0, 0.25) + 0.12 * hi + 0.04 * sh;
+              g = sCurve(g0, 0.22) + 0.05 * hi + 0.02 * sh;
+              b = sCurve(b0, 0.25) - 0.10 * hi + 0.02 * sh;
+              break;
+            case 'cyberpunk':
+              r = sCurve(r0, 0.55) + 0.10 * hi + 0.05 * sh;
+              g = sCurve(g0, 0.45) - 0.05 * sh + 0.04 * hi;
+              b = sCurve(b0, 0.55) + 0.14 * sh + 0.08 * hi;
+              final cL = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+              r = cL + (r - cL) * 1.25;
+              g = cL + (g - cL) * 1.15;
+              b = cL + (b - cL) * 1.30;
+              break;
+            case 'clean_vlog':
+              r = sCurve(r0 * 1.04 + 0.015, 0.22);
+              g = sCurve(g0 * 1.03 + 0.015, 0.22);
+              b = sCurve(b0 * 1.02 + 0.015, 0.22);
+              final vL = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+              r = vL + (r - vL) * 1.12;
+              g = vL + (g - vL) * 1.10;
+              b = vL + (b - vL) * 1.08;
+              break;
+            case 'vintage_70s':
+              r = (r0 * 0.88 + 0.07) + 0.06 * hi;
+              g = (g0 * 0.86 + 0.06) + 0.03 * hi;
+              b = (b0 * 0.80 + 0.05) - 0.06 * hi;
+              break;
+            case 'arctic_cold':
+              r = sCurve(r0, 0.35) - 0.07 * sh - 0.02 * hi;
+              g = sCurve(g0, 0.35) + 0.02 * hi;
+              b = sCurve(b0, 0.35) + 0.12 * sh + 0.06 * hi;
+              break;
+            case 'emerald_cinema':
+              r = sCurve(r0, 0.40) + 0.04 * hi - 0.05 * sh;
+              g = sCurve(g0, 0.40) + 0.07 * sh + 0.03 * hi;
+              b = sCurve(b0, 0.40) + 0.04 * sh - 0.05 * hi;
+              break;
+            case 'noir_bw':
+              final mono = sCurve(luma, 0.70);
+              r = mono;
+              g = mono;
+              b = mono;
+              break;
+          }
+
+          buf.writeln(
+            '${r.clamp(0.0, 1.0).toStringAsFixed(5)} '
+            '${g.clamp(0.0, 1.0).toStringAsFixed(5)} '
+            '${b.clamp(0.0, 1.0).toStringAsFixed(5)}',
+          );
+        }
+      }
+    }
+
+    await outFile.writeAsString(buf.toString(), encoding: utf8);
+    return outFile.path;
+  }
+
+  /// Smart Auto Color Grading Analyzer (100% Offline via FFmpeg signalstats)
+  /// Samples representative frames across the clip and measures Exposure (YAVG),
+  /// Dynamic Range / Contrast (YHIGH - YLOW), Saturation (SATAVG), and White Balance (UAVG/VAVG).
+  static Future<({
+    double brightness,
+    double contrast,
+    double saturation,
+    double warmth,
+    double sharpen,
+    String summary,
+  })> analyzeAutoColorGrade(String inputPath) async {
+    final res = await Process.run(ffmpegPath, [
+      '-hide_banner',
+      '-t',
+      '18',
+      '-i',
+      inputPath,
+      '-vf',
+      'fps=0.7,scale=240:-1:flags=bilinear,signalstats,metadata=mode=print',
+      '-frames:v',
+      '10',
+      '-f',
+      'null',
+      '-',
+    ]).timeout(const Duration(seconds: 25));
+
+    final output = '${res.stderr}\n${res.stdout}';
+
+    List<double> extractMetric(String key) {
+      final rx = RegExp('lavfi\\.signalstats\\.$key=([0-9.]+)');
+      final vals = <double>[];
+      for (final m in rx.allMatches(output)) {
+        final v = double.tryParse(m.group(1)!);
+        if (v != null) vals.add(v);
+      }
+      return vals;
+    }
+
+    double avgOr(List<double> list, double fallback) {
+      if (list.isEmpty) return fallback;
+      return list.reduce((a, b) => a + b) / list.length;
+    }
+
+    final yAvgList = extractMetric('YAVG');
+    if (yAvgList.isEmpty) {
+      throw Exception('Could not read video frames for color analysis.');
+    }
+
+    final yAvg = avgOr(yAvgList, 122.0);
+    final yLow = avgOr(extractMetric('YLOW'), 35.0);
+    final yHigh = avgOr(extractMetric('YHIGH'), 200.0);
+    final satAvg = avgOr(extractMetric('SATAVG'), 40.0);
+    final uAvg = avgOr(extractMetric('UAVG'), 128.0);
+    final vAvg = avgOr(extractMetric('VAVG'), 128.0);
+
+    // 1. Exposure / Brightness (ideal Rec.709 balanced mid-luma ~ 122)
+    double brightness = 0.0;
+    final yDiff = 122.0 - yAvg;
+    if (yDiff.abs() > 8.0) {
+      brightness = ((yDiff / 255.0) * 0.65).clamp(-0.22, 0.22);
+    }
+
+    // 2. Dynamic Range / Contrast (ideal 10th-90th percentile spread ~ 142)
+    final ySpread = (yHigh - yLow).clamp(15.0, 230.0);
+    double contrast = 1.0 + ((142.0 - ySpread) / 250.0);
+    contrast = contrast.clamp(0.90, 1.38);
+    if ((contrast - 1.0).abs() < 0.03) contrast = 1.04;
+
+    // 3. Saturation (ideal vivid-yet-natural SATAVG ~ 44; preserve B&W if satAvg < 4)
+    double saturation = 1.0;
+    if (satAvg >= 4.0) {
+      saturation = (1.0 + ((44.0 - satAvg) / 72.0)).clamp(0.82, 1.45);
+      if ((saturation - 1.0).abs() < 0.03) saturation = 1.06;
+    }
+
+    // 4. White Balance / Warmth Correction (neutral gray: UAVG=128, VAVG=128)
+    final colorCast = vAvg - uAvg; // >0 warm/reddish cast, <0 cool/blueish cast
+    double warmth = 0.0;
+    if (colorCast.abs() > 4.5) {
+      warmth = (-colorCast / 42.0).clamp(-0.45, 0.45);
+    }
+
+    // 5. Crisp Clarity / Sharpen
+    final sharpen = ySpread < 105.0 ? 0.35 : 0.22;
+
+    // Build clear human-readable diagnosis
+    final notes = <String>[];
+    if (brightness > 0.025) {
+      notes.add('Dark -> Bright +${(brightness * 100).round()}%');
+    } else if (brightness < -0.025) {
+      notes.add('Overbright -> Bright ${(brightness * 100).round()}%');
+    } else {
+      notes.add('Exposure Balanced');
+    }
+
+    if (contrast > 1.08) {
+      notes.add('Flat -> Contrast ${contrast.toStringAsFixed(2)}x');
+    } else if (contrast < 0.96) {
+      notes.add('Harsh -> Contrast ${contrast.toStringAsFixed(2)}x');
+    }
+
+    if (satAvg >= 4.0) {
+      if (saturation > 1.08) {
+        notes.add('Dull -> Sat ${saturation.toStringAsFixed(2)}x');
+      } else if (saturation < 0.94) {
+        notes.add('Oversat -> Sat ${saturation.toStringAsFixed(2)}x');
+      }
+    }
+
+    if (warmth > 0.05) {
+      notes.add('Cool Cast -> Warm +${(warmth * 100).round()}%');
+    } else if (warmth < -0.05) {
+      notes.add('Warm Cast -> Cool ${(warmth * 100).round()}%');
+    }
+
+    return (
+      brightness: double.parse(brightness.toStringAsFixed(2)),
+      contrast: double.parse(contrast.toStringAsFixed(2)),
+      saturation: double.parse(saturation.toStringAsFixed(2)),
+      warmth: double.parse(warmth.toStringAsFixed(2)),
+      sharpen: double.parse(sharpen.toStringAsFixed(2)),
+      summary: notes.join(' • '),
+    );
+  }
+
+  /// Adjust Colors / Pro Color Grading + Optional Custom .cube/.3dl LUT
   static Future<String> adjustColors(
     String inputPath, {
     double brightness = 0.0,
     double contrast = 1.0,
     double saturation = 1.0,
+    double warmth = 0.0,
+    double vignette = 0.0,
+    double sharpen = 0.0,
+    bool cinematicBars = false,
+    double cinematicBarHeight = 0.12,
+    String? lutPath,
+    double lutIntensity = 1.0,
     void Function(double progress)? onProgress,
   }) async {
     final dur = await _probeDuration(inputPath);
-    final out = _outPath(inputPath, '_graded');
+    final hasLut = lutPath != null &&
+        lutPath.isNotEmpty &&
+        File(lutPath).existsSync();
+    final out = _outPath(inputPath, hasLut ? '_lut_graded' : '_graded');
+
+    Directory? tempLutDir;
+    String? safeLut;
+    try {
+      if (hasLut) {
+        tempLutDir = await Directory.systemTemp.createTemp('ff_lut_');
+        final ext = p.extension(lutPath).toLowerCase();
+        final copiedLut = p.join(
+          tempLutDir.path,
+          ext == '.3dl' ? 'custom.3dl' : 'custom.cube',
+        );
+        await File(lutPath).copy(copiedLut);
+        safeLut = copiedLut.replaceAll('\\', '/').replaceAll(':', '\\:');
+      }
+
+      final preParts = <String>[
+        'eq=brightness=${brightness.toStringAsFixed(3)}:contrast=${contrast.toStringAsFixed(3)}:saturation=${saturation.toStringAsFixed(3)}',
+      ];
+      if (warmth.abs() > 0.01) {
+        final w = (warmth * 0.35).clamp(-0.4, 0.4);
+        final rs = w.toStringAsFixed(3);
+        final bs = (-w).toStringAsFixed(3);
+        preParts.add('colorbalance=rs=$rs:bs=$bs:rm=$rs:bm=$bs');
+      }
+
+      final postParts = <String>[];
+      if (sharpen > 0.01) {
+        final amt = sharpen.clamp(0.0, 2.5).toStringAsFixed(2);
+        postParts.add('unsharp=5:5:$amt:5:5:0.0');
+      }
+      if (vignette > 0.01) {
+        final ang = (vignette.clamp(0.0, 1.0) * 1.15).toStringAsFixed(3);
+        postParts.add('vignette=angle=$ang');
+      }
+      if (cinematicBars && cinematicBarHeight > 0.01) {
+        final bh = cinematicBarHeight.clamp(0.04, 0.25).toStringAsFixed(3);
+        postParts.add(
+          'drawbox=x=0:y=0:w=iw:h=ih*$bh:color=black:t=fill,'
+          'drawbox=x=0:y=ih*(1-$bh):w=iw:h=ih*$bh:color=black:t=fill',
+        );
+      }
+
+      final clampedLutStrength = lutIntensity.clamp(0.05, 1.0);
+      final useBlendedLut =
+          hasLut && safeLut != null && clampedLutStrength < 0.98;
+
+      if (!useBlendedLut) {
+        final vfParts = <String>[
+          ...preParts,
+          if (hasLut && safeLut != null) "lut3d=file='$safeLut'",
+          ...postParts,
+        ];
+        await _runWithGpuFallback(
+          (activeGpu) => [
+            '-y',
+            '-i',
+            inputPath,
+            '-vf',
+            vfParts.join(','),
+            ..._videoEncodeArgs(activeGpu, 20),
+            '-c:a',
+            'copy',
+            out,
+          ],
+          totalDurationSec: dur,
+          onProgress: onProgress,
+        );
+      } else {
+        final fc = <String>[
+          '[0:v]${preParts.join(',')},split=2[lut_base][lut_src]',
+          "[lut_src]lut3d=file='$safeLut',format=rgba,"
+              "colorchannelmixer=aa=${clampedLutStrength.toStringAsFixed(2)}[lut_ov]",
+          '[lut_base][lut_ov]overlay=0:0:format=auto[lut_blended]',
+        ];
+        String finalLbl = 'lut_blended';
+        if (postParts.isNotEmpty) {
+          fc.add('[$finalLbl]${postParts.join(',')}[v_out]');
+          finalLbl = 'v_out';
+        }
+        await _runWithGpuFallback(
+          (activeGpu) => [
+            '-y',
+            '-i',
+            inputPath,
+            '-filter_complex',
+            fc.join(';'),
+            '-map',
+            '[$finalLbl]',
+            '-map',
+            '0:a?',
+            ..._videoEncodeArgs(activeGpu, 20),
+            '-c:a',
+            'copy',
+            out,
+          ],
+          totalDurationSec: dur,
+          onProgress: onProgress,
+        );
+      }
+      return out;
+    } finally {
+      try {
+        if (tempLutDir != null && tempLutDir.existsSync()) {
+          tempLutDir.deleteSync(recursive: true);
+        }
+      } catch (_) {}
+    }
+  }
+
+  /// 1-Click Ken Burns / Smooth Slow Motion Zoom (Zoom In, Zoom Out, Pan Right, Pan Left)
+  static Future<String> applyKenBurnsZoom(
+    String inputPath, {
+    String mode = 'zoom_in', // 'zoom_in', 'zoom_out', 'pan_right', 'pan_left'
+    double zoomPercent = 15.0, // 5.0 .. 35.0
+    void Function(double progress)? onProgress,
+  }) async {
+    final dur = await _probeDuration(inputPath);
+    if (dur <= 0.2) {
+      throw Exception('Video is too short for Ken Burns motion.');
+    }
+    final px = await _probeVideoPixelSize(inputPath);
+
+    // Probe FPS cleanly so output matches source frame rate 1-to-1
+    double fps = 30.0;
+    try {
+      final res = await Process.run(ffmpegPath, ['-i', inputPath]);
+      final fm = RegExp(r'(\d+(?:\.\d+)?)\s*fps').firstMatch(res.stderr.toString());
+      if (fm != null) {
+        final parsed = double.tryParse(fm.group(1)!);
+        if (parsed != null && parsed >= 10 && parsed <= 120) fps = parsed;
+      }
+    } catch (_) {}
+
+    final totalFrames = math.max(1, (dur * fps).round());
+    final amt = (zoomPercent.clamp(5.0, 40.0) / 100.0);
+    final amtStr = amt.toStringAsFixed(3);
+    final maxZStr = (1.0 + amt).toStringAsFixed(3);
+    final pExpr = 'min(on/$totalFrames,1)';
+
+    late String zExpr;
+    late String xExpr;
+    late String yExpr;
+
+    switch (mode) {
+      case 'zoom_out':
+        zExpr = '$maxZStr-$amtStr*$pExpr';
+        xExpr = 'iw/2-(iw/zoom/2)';
+        yExpr = 'ih/2-(ih/zoom/2)';
+        break;
+      case 'pan_right':
+        zExpr = maxZStr;
+        xExpr = '(iw-iw/zoom)*$pExpr';
+        yExpr = 'ih/2-(ih/zoom/2)';
+        break;
+      case 'pan_left':
+        zExpr = maxZStr;
+        xExpr = '(iw-iw/zoom)*(1-$pExpr)';
+        yExpr = 'ih/2-(ih/zoom/2)';
+        break;
+      case 'zoom_in':
+      default:
+        zExpr = '1+$amtStr*$pExpr';
+        xExpr = 'iw/2-(iw/zoom/2)';
+        yExpr = 'ih/2-(ih/zoom/2)';
+        break;
+    }
+
+    final out = _outPath(inputPath, '_kb_$mode', '.mp4');
+    // 2x pre-scale before zoompan eliminates sub-pixel jitter on 1080p/4K video!
+    final vf =
+        "scale=iw*2:ih*2:flags=bilinear,"
+        "zoompan=z='$zExpr':x='$xExpr':y='$yExpr':d=1:s=${px.width}x${px.height}:fps=${fps.toStringAsFixed(2)},"
+        "setsar=1";
+
     await _runWithGpuFallback(
       (activeGpu) => [
         '-y',
         '-i',
         inputPath,
         '-vf',
-        'eq=brightness=$brightness:contrast=$contrast:saturation=$saturation',
+        vf,
         ..._videoEncodeArgs(activeGpu, 20),
         '-c:a',
         'copy',
@@ -2901,6 +3372,241 @@ class FFmpegService {
       onProgress: onProgress,
     );
     return out;
+  }
+
+  /// 1-Click Insert Freeze Frame at exact Playhead timestamp (holds frame for holdDurationSec)
+  static Future<String> insertFreezeFrame(
+    String inputPath, {
+    required double atSec,
+    double holdDurationSec = 2.0,
+    void Function(double progress)? onProgress,
+  }) async {
+    final dur = await _probeDuration(inputPath);
+    if (dur <= 0.3) {
+      throw Exception('Video is too short to insert a Freeze Frame.');
+    }
+    final hasAudio = await _probeHasAudio(inputPath);
+    final t = atSec.clamp(0.1, math.max(0.15, dur - 0.10));
+    final hold = holdDurationSec.clamp(0.5, 10.0);
+    final tStr = t.toStringAsFixed(3);
+    final grabEndStr = math.min(dur, t + 0.25).toStringAsFixed(3);
+    final holdStr = hold.toStringAsFixed(3);
+    final out = _outPath(inputPath, '_freeze_${hold.round()}s', '.mp4');
+
+    final fc = <String>[
+      '[0:v]trim=start=0:end=$tStr,setpts=PTS-STARTPTS[v1]',
+      "[0:v]trim=start=$tStr:end=$grabEndStr,select='eq(n,0)',"
+          "tpad=stop_mode=clone:stop_duration=$holdStr,"
+          "trim=start=0:end=$holdStr,setpts=PTS-STARTPTS[vf]",
+      '[0:v]trim=start=$tStr,setpts=PTS-STARTPTS[v2]',
+    ];
+
+    if (hasAudio) {
+      fc.addAll([
+        '[0:a]atrim=start=0:end=$tStr,asetpts=PTS-STARTPTS[a1]',
+        'anullsrc=r=44100:cl=stereo,atrim=start=0:end=$holdStr,asetpts=PTS-STARTPTS[af]',
+        '[0:a]atrim=start=$tStr,asetpts=PTS-STARTPTS[a2]',
+        '[v1][a1][vf][af][v2][a2]concat=n=3:v=1:a=1[outv][outa]',
+      ]);
+    } else {
+      fc.add('[v1][vf][v2]concat=n=3:v=1:a=0[outv]');
+    }
+
+    await _runWithGpuFallback(
+      (activeGpu) => [
+        '-y',
+        '-i',
+        inputPath,
+        '-filter_complex',
+        fc.join(';'),
+        '-map',
+        '[outv]',
+        if (hasAudio) ...['-map', '[outa]'],
+        ..._videoEncodeArgs(activeGpu, 20),
+        if (hasAudio) ...['-c:a', 'aac', '-b:a', '192k'],
+        out,
+      ],
+      totalDurationSec: dur + hold,
+      onProgress: onProgress,
+    );
+    return out;
+  }
+
+  /// 1-Click Cinematic Black Bars (21:9 Letterbox)
+  static Future<String> applyCinematicBars(
+    String inputPath, {
+    double barRatio = 0.12,
+    void Function(double progress)? onProgress,
+  }) async {
+    final dur = await _probeDuration(inputPath);
+    final out = _outPath(inputPath, '_cinematic');
+    final bh = barRatio.clamp(0.04, 0.25).toStringAsFixed(3);
+    await _runWithGpuFallback(
+      (activeGpu) => [
+        '-y',
+        '-i',
+        inputPath,
+        '-vf',
+        'drawbox=x=0:y=0:w=iw:h=ih*$bh:color=black:t=fill,'
+            'drawbox=x=0:y=ih*(1-$bh):w=iw:h=ih*$bh:color=black:t=fill',
+        ..._videoEncodeArgs(activeGpu, 20),
+        '-c:a',
+        'copy',
+        out,
+      ],
+      totalDurationSec: dur,
+      onProgress: onProgress,
+    );
+    return out;
+  }
+
+  /// 1-Click Auto Remove Silence (Jump-Cut) using FFmpeg silencedetect + concat
+  static Future<({String outputPath, int cutsRemoved, double secondsSaved})>
+      removeSilenceJumpCut(
+    String inputPath, {
+    double noiseDb = -35.0,
+    double minSilenceSec = 0.60,
+    double paddingSec = 0.08,
+    void Function(double progress)? onProgress,
+  }) async {
+    final totalDur = await _probeDuration(inputPath);
+    if (totalDur <= 0.5) {
+      throw Exception('Video is too short for silence detection.');
+    }
+    onProgress?.call(0.12);
+
+    final detectRes = await Process.run(ffmpegPath, [
+      '-i',
+      inputPath,
+      '-af',
+      'silencedetect=noise=${noiseDb.toStringAsFixed(0)}dB:d=${minSilenceSec.toStringAsFixed(2)}',
+      '-f',
+      'null',
+      '-',
+    ]);
+    final stderrStr = detectRes.stderr.toString();
+
+    final startRx = RegExp(r'silence_start:\s*([0-9.]+)');
+    final endRx = RegExp(r'silence_end:\s*([0-9.]+)');
+    final silences = <({double start, double end})>[];
+    double? pendingStart;
+
+    for (final line in stderrStr.split('\n')) {
+      final sm = startRx.firstMatch(line);
+      if (sm != null) {
+        pendingStart = double.tryParse(sm.group(1)!);
+      }
+      final em = endRx.firstMatch(line);
+      if (em != null) {
+        final endVal = double.tryParse(em.group(1)!) ?? 0.0;
+        silences.add((start: pendingStart ?? 0.0, end: endVal));
+        pendingStart = null;
+      }
+    }
+    if (pendingStart != null && pendingStart < totalDur) {
+      silences.add((start: pendingStart, end: totalDur));
+    }
+
+    if (silences.isEmpty) {
+      throw Exception(
+        'No silent pauses found (threshold ${noiseDb.round()}dB, min ${minSilenceSec.toStringAsFixed(1)}s). Try raising threshold closer to -28dB.',
+      );
+    }
+
+    // Build non-silent speech segments with tiny breath padding so words are never clipped
+    final keepSpans = <({double start, double end})>[];
+    double cursor = 0.0;
+    for (final s in silences) {
+      final speechEnd = (s.start + paddingSec).clamp(cursor, totalDur);
+      if (speechEnd - cursor >= 0.12) {
+        keepSpans.add((start: cursor, end: speechEnd));
+      }
+      cursor = (s.end - paddingSec).clamp(speechEnd, totalDur);
+    }
+    if (totalDur - cursor >= 0.12) {
+      keepSpans.add((start: cursor, end: totalDur));
+    }
+
+    if (keepSpans.isEmpty) {
+      throw Exception(
+        'Entire clip was detected as silent at ${noiseDb.round()}dB. Lower threshold (e.g. -42dB).',
+      );
+    }
+
+    final keptDur =
+        keepSpans.fold<double>(0.0, (sum, sp) => sum + (sp.end - sp.start));
+    final savedSec = (totalDur - keptDur).clamp(0.0, totalDur);
+    if (savedSec < 0.15) {
+      throw Exception('Clip already has almost no dead silence.');
+    }
+
+    onProgress?.call(0.28);
+    final out = _outPath(inputPath, '_jumpcut', '.mp4');
+    final tempDir = await Directory.systemTemp.createTemp('ff_jumpcut_');
+    final filterScriptFile = File(p.join(tempDir.path, 'jumpcut_filter.txt'));
+
+    try {
+      final hasAudio = stderrStr.contains('Audio:');
+      final filterBuf = StringBuffer();
+      final concatInputs = StringBuffer();
+
+      for (int i = 0; i < keepSpans.length; i++) {
+        final sp = keepSpans[i];
+        final sStr = sp.start.toStringAsFixed(3);
+        final eStr = sp.end.toStringAsFixed(3);
+        filterBuf.writeln(
+          '[0:v]trim=start=$sStr:end=$eStr,setpts=PTS-STARTPTS[v$i];',
+        );
+        if (hasAudio) {
+          filterBuf.writeln(
+            '[0:a]atrim=start=$sStr:end=$eStr,asetpts=PTS-STARTPTS[a$i];',
+          );
+          concatInputs.write('[v$i][a$i]');
+        } else {
+          concatInputs.write('[v$i]');
+        }
+      }
+
+      if (hasAudio) {
+        filterBuf.write(
+          '${concatInputs.toString()}concat=n=${keepSpans.length}:v=1:a=1[outv][outa]',
+        );
+      } else {
+        filterBuf.write(
+          '${concatInputs.toString()}concat=n=${keepSpans.length}:v=1:a=0[outv]',
+        );
+      }
+      await filterScriptFile.writeAsString(filterBuf.toString(), encoding: utf8);
+
+      await _runWithGpuFallback(
+        (activeGpu) => [
+          '-y',
+          '-i',
+          inputPath,
+          '-filter_complex_script',
+          filterScriptFile.path,
+          '-map',
+          '[outv]',
+          if (hasAudio) ...['-map', '[outa]'],
+          ..._videoEncodeArgs(activeGpu, 20),
+          if (hasAudio) ...['-c:a', 'aac', '-b:a', '192k'],
+          out,
+        ],
+        totalDurationSec: keptDur,
+        onProgress: (pVal) =>
+            onProgress?.call((0.28 + pVal * 0.72).clamp(0.28, 1.0)),
+      );
+
+      return (
+        outputPath: out,
+        cutsRemoved: silences.length,
+        secondsSaved: savedSec,
+      );
+    } finally {
+      try {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      } catch (_) {}
+    }
   }
 
   /// Trim Video (Lossless Stream Copy)
