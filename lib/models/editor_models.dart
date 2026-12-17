@@ -695,34 +695,69 @@ class TimelineMarker {
       );
 }
 
-/// Snapshot for Undo / Redo History
+/// Snapshot for Universal Undo / Redo History (captures EVERY small & big edit!)
 class ProjectSnapshot {
   final List<VideoClipItem> clips;
   final List<JsonMap> layersData;
   final Map<String, LayerStyle> layerStyles;
   final List<CaptionItem> captions;
+  final List<CaptionItem> rawCaptions;
   final CaptionTrackStyle captionStyle;
   final List<CaptionTrackData> extraCaptionTracks;
+  final String activeCaptionTrackId;
   final List<TimelineMarker> markers;
   final double brightness;
   final double contrast;
   final double saturation;
+  final String selectedColorPreset;
+  final String aspectRatioMode;
+  final String aspectFitMode;
+  final bool autoDucking;
+  final int maxWordsPerCaption;
 
   ProjectSnapshot({
     required this.clips,
     required this.layersData,
     required this.layerStyles,
     List<CaptionItem>? captions,
+    List<CaptionItem>? rawCaptions,
     CaptionTrackStyle? captionStyle,
     List<CaptionTrackData>? extraCaptionTracks,
+    this.activeCaptionTrackId = 'C1',
     List<TimelineMarker>? markers,
     required this.brightness,
     required this.contrast,
     required this.saturation,
+    this.selectedColorPreset = 'Default (Reset)',
+    this.aspectRatioMode = 'auto',
+    this.aspectFitMode = 'fit',
+    this.autoDucking = true,
+    this.maxWordsPerCaption = 4,
   })  : captions = captions ?? const [],
+        rawCaptions = rawCaptions ?? const [],
         captionStyle = captionStyle ?? CaptionTrackStyle(),
         extraCaptionTracks = extraCaptionTracks ?? const [],
         markers = markers ?? const [];
+
+  String signatureJson() => jsonEncode({
+        'clips': clips.map((c) => c.toJson()).toList(),
+        'layers': layersData,
+        'styles': layerStyles.map((k, v) => MapEntry(k, v.toJson())),
+        'captions': captions.map((c) => c.toJson()).toList(),
+        'rawCaptions': rawCaptions.map((c) => c.toJson()).toList(),
+        'captionStyle': captionStyle.toJson(),
+        'extraTracks': extraCaptionTracks.map((t) => t.toJson()).toList(),
+        'activeTrack': activeCaptionTrackId,
+        'markers': markers.map((m) => m.toJson()).toList(),
+        'b': brightness,
+        'c': contrast,
+        's': saturation,
+        'cp': selectedColorPreset,
+        'ar': aspectRatioMode,
+        'af': aspectFitMode,
+        'ad': autoDucking,
+        'mw': maxWordsPerCaption,
+      });
 }
 
 /// Save & Load .ffproj Project Files
