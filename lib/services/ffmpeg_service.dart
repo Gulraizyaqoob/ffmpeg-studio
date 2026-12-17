@@ -888,7 +888,7 @@ class FFmpegService {
       final isSliceWordAnim = sliceWordTemplates.contains(tpl);
       final isGlowStyle = tpl == 'neon_glow' || tpl == 'word_glow';
       final drawBox = style.hasBackgroundBox && style.bgOpacity > 0.02;
-      final maxBoxW = (playResX * 0.88).round().clamp(320, playResX - 40);
+      final maxBoxW = (playResX * 0.88).round().clamp(320, playResX - 40).toInt();
 
       stylesBuf.writeln(
           'Style: BoxDraw_$suffix,Arial,20,$bgAss,&HFF000000,&HFF000000,&HFF000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1');
@@ -936,16 +936,18 @@ class FFmpegService {
 
         if (totalVisualLines == 0) totalVisualLines = 1;
         final lineH = assFontSize * (hasRtlScript ? 1.52 : 1.26);
-        final minBoxW = math.min((assFontSize * 2.2).round(), maxBoxW);
-        final boxW = (maxLineW + padX * 2)
+        final int minBoxW = math.min((assFontSize * 2.2).round(), maxBoxW);
+        final int boxW = (maxLineW + padX * 2)
             .round()
-            .clamp(minBoxW, math.max(minBoxW, maxBoxW));
-        final maxBoxH = (playResY * 0.95).round();
-        final minBoxH = math.min((assFontSize * 1.35).round(), maxBoxH);
-        final boxH = (totalVisualLines * lineH + padY * 2)
+            .clamp(minBoxW, math.max(minBoxW, maxBoxW))
+            .toInt();
+        final int maxBoxH = (playResY * 0.95).round();
+        final int minBoxH = math.min((assFontSize * 1.35).round(), maxBoxH);
+        final int boxH = (totalVisualLines * lineH + padY * 2)
             .round()
-            .clamp(minBoxH, math.max(minBoxH, maxBoxH));
-        final radius = isPill ? (boxH ~/ 2) : 22;
+            .clamp(minBoxH, math.max(minBoxH, maxBoxH))
+            .toInt();
+        final int radius = isPill ? (boxH ~/ 2) : 22;
         return (w: boxW, h: boxH, r: radius);
       }
 
