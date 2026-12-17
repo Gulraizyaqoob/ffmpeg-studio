@@ -345,6 +345,7 @@ class _HomeScreenState extends State<HomeScreen>
   String _karaokeHighlightColor = '#06B6D4';
 
   bool _geminiProofread = false;
+  bool _autoEmojis = false;
   final TextEditingController _geminiKeyController =
       TextEditingController(text: AiToolsService.geminiApiKey);
 
@@ -3498,6 +3499,7 @@ class _HomeScreenState extends State<HomeScreen>
         _captions,
         targetLanguageCode: targetLang,
         sourceLanguageCode: _whisperLang,
+        includeEmojis: _autoEmojis,
         onProgress: (msg, prog) {
           if (mounted) {
             setState(() {
@@ -3927,6 +3929,7 @@ class _HomeScreenState extends State<HomeScreen>
     });
     AiToolsService.loadGeminiSettings();
     _geminiProofread = AiToolsService.enableGeminiProofread;
+    _autoEmojis = AiToolsService.enableAutoEmojis;
     _geminiKeyController.text = AiToolsService.geminiApiKey;
 
     _posSub = _player.stream.position.listen((pos) {
@@ -7912,6 +7915,7 @@ class _HomeScreenState extends State<HomeScreen>
         modelSize: _whisperModel,
         burnIntoVideo: false,
         maxWordsPerCaption: 0,
+        includeEmojis: _autoEmojis,
         onProgress: (msg, prog) {
           if (mounted) {
             setState(() {
@@ -8047,6 +8051,7 @@ class _HomeScreenState extends State<HomeScreen>
         targetCaps,
         languageCode: targetLang,
         videoPath: audioSourcePath,
+        includeEmojis: _autoEmojis,
         onProgress: (msg, prog) {
           if (mounted) {
             setState(() {
@@ -8098,6 +8103,117 @@ class _HomeScreenState extends State<HomeScreen>
         setState(() => _isCaptioning = false);
         _syncSpinner();
       }
+    }
+  }
+
+  /// 1-Click Context Emojis (Kalakar.io style) on existing captions (C1/C2/C3) — Offline or Gemini AI!
+  Future<void> _handleAddEmojisToActiveTrack() async {
+    final tid = _activeCaptionTrackId;
+    final extra = _activeExtraCaptionTrack;
+    final targetCaps = extra?.captions ?? _captions;
+    final targetRaw = extra?.rawCaptions ?? _rawCaptions;
+    final targetLang = extra?.languageCode ?? _whisperLang;
+    if (targetCaps.isEmpty || _isAnyBusy) return;
+
+    final typedKey = _geminiKeyController.text.trim();
+    if (typedKey.isNotEmpty) {
+      AiToolsService.geminiApiKey = typedKey;
+      AiToolsService.saveGeminiSettings();
+    }
+
+    final willUseGemini =
+        _geminiProofread && AiToolsService.geminiApiKey.trim().isNotEmpty;
+    setState(() {
+      _isCaptioning = true;
+      _showStatusCard = true;
+      _progress = 0.15;
+      _statusMessage = willUseGemini
+          ? 'Adding Gemini Smart Emojis to $tid (${targetCaps.length} lines)...'
+          : 'Adding Smart Context Emojis to $tid (${targetCaps.length} lines)...';
+    });
+    _syncSpinner();
+
+    try {
+      final res = await AiToolsService.addSmartEmojisToExistingCaptions(
+        targetCaps,
+        languageCode: targetLang,
+        onProgress: (msg, prog) {
+          if (mounted) {
+            setState(() {
+              _statusMessage = msg;
+              _progress = prog;
+            });
+          }
+        },
+      );
+      if (!mounted) return;
+      if (res.success) {
+        _pushHistory();
+        setState(() {
+          targetCaps
+            ..clear()
+            ..addAll(res.captions);
+          targetRaw
+            ..clear()
+            ..addAll(_buildRawBaseCaptions(res.captions));
+          _captionListRev++;
+          _statusMessage = '$tid: ${res.report} (Ctrl+Z Undo)';
+          _showStatusCard = true;
+        });
+        final saveSrt = extra != null ? extra.srtPath : _activeSrtPath;
+        if (saveSrt != null) {
+          AiToolsService.saveCaptionsToSrt(saveSrt, targetCaps)
+              .catchError((_) {});
+        }
+      } else if (!AiToolsService.isCancelRequested) {
+        _setStatus(res.report);
+      }
+    } catch (e) {
+      if (mounted && !AiToolsService.isCancelRequested) {
+        _setStatus('Auto Emoji Error: $e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isCaptioning = false);
+        _syncSpinner();
+      }
+    }
+  }
+
+  /// 1-Click Cleanly Strips All Emojis from active caption track (Ctrl+Z Undo)
+  void _handleStripEmojisFromActiveTrack() {
+    if (_isAnyBusy) return;
+    final tid = _activeCaptionTrackId;
+    final extra = _activeExtraCaptionTrack;
+    final targetCaps = extra?.captions ?? _captions;
+    final targetRaw = extra?.rawCaptions ?? _rawCaptions;
+    if (targetCaps.isEmpty) return;
+
+    int removedLines = 0;
+    for (final c in targetCaps) {
+      if (AiToolsService.hasAnyEmoji(c.text)) removedLines++;
+    }
+    if (removedLines == 0) {
+      _setStatus('No emojis found on $tid track.');
+      return;
+    }
+
+    _pushHistory();
+    setState(() {
+      for (final c in targetCaps) {
+        c.text = AiToolsService.stripEmojisFromLine(c.text);
+      }
+      for (final rc in targetRaw) {
+        rc.text = AiToolsService.stripEmojisFromLine(rc.text);
+      }
+      _captionListRev++;
+      _statusMessage =
+          'Removed emojis from $removedLines line(s) on $tid (Ctrl+Z Undo)';
+      _showStatusCard = true;
+    });
+    final saveSrt = extra != null ? extra.srtPath : _activeSrtPath;
+    if (saveSrt != null) {
+      AiToolsService.saveCaptionsToSrt(saveSrt, targetCaps).catchError((_) {});
     }
   }
 
@@ -14492,6 +14608,88 @@ class _HomeScreenState extends State<HomeScreen>
                       'Fix $activeTrackId with Gemini (${editCaps.length})',
                     ),
                   ),
+                ],
+                const SizedBox(height: 6),
+                StudioCompactToggle(
+                  label: 'With Emojis (Auto Context ✨)',
+                  subtitle: 'Auto-add matching emojis (🌍 😂 🔥 ❤️) on captions',
+                  value: _autoEmojis,
+                  activeColor: const Color(0xFFFACC15),
+                  enabled: !_isAnyBusy,
+                  onChanged: (v) {
+                    setState(() {
+                      _autoEmojis = v;
+                      AiToolsService.enableAutoEmojis = v;
+                    });
+                    AiToolsService.saveGeminiSettings();
+                  },
+                ),
+                if (editCaps.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  () {
+                    final hasTrackEmojis = editCaps
+                        .any((c) => AiToolsService.hasAnyEmoji(c.text));
+                    return Row(
+                      children: [
+                        Expanded(
+                          child: Tooltip(
+                            message:
+                                'Add context-matched emojis (🌍 😂 🔥 ❤️) to existing $activeTrackId captions without re-running Whisper (Ctrl+Z Undo)',
+                            child: OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: const Color(0xFFFDE047),
+                                side: BorderSide(
+                                  color:
+                                      const Color(0xFFFACC15).withAlpha(135),
+                                ),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 5),
+                                minimumSize: const Size(0, 27),
+                              ),
+                              onPressed: _isAnyBusy
+                                  ? null
+                                  : _handleAddEmojisToActiveTrack,
+                              icon: const Icon(
+                                  Icons.emoji_emotions_rounded,
+                                  size: 13),
+                              label: Text(
+                                hasTrackEmojis
+                                    ? 'Refresh $activeTrackId Emojis ✨'
+                                    : '+ Add Emojis to $activeTrackId ✨',
+                                style: const TextStyle(
+                                    fontSize: 9.8,
+                                    fontWeight: FontWeight.bold),
+                              ),
+                            ),
+                          ),
+                        ),
+                        if (hasTrackEmojis) ...[
+                          const SizedBox(width: 5),
+                          Tooltip(
+                            message:
+                                'Remove all emojis cleanly from $activeTrackId (Ctrl+Z Undo)',
+                            child: OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: Colors.white70,
+                                side: BorderSide(
+                                    color: Colors.white.withAlpha(45)),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 7, vertical: 5),
+                                minimumSize: const Size(0, 27),
+                              ),
+                              onPressed: _isAnyBusy
+                                  ? null
+                                  : _handleStripEmojisFromActiveTrack,
+                              icon: const Icon(Icons.cleaning_services_rounded,
+                                  size: 12),
+                              label: const Text('No Emoji',
+                                  style: TextStyle(fontSize: 9.2)),
+                            ),
+                          ),
+                        ],
+                      ],
+                    );
+                  }(),
                 ],
                 const SizedBox(height: 6),
                 StudioCompactToggle(
