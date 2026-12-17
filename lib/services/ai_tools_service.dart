@@ -4341,7 +4341,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     'grandma': '👵', 'grandmother': '👵', 'grandpa': '👴', 'grandfather': '👴', 'old': '🕰️', 'elder': '👴', 'dadi': '👵', 'nani': '👵', 'دادی': '👵', 'نانی': '👵',
     // Fire / Viral / Amazing / Hype / Energy / Hot / Cold
     'fire': '🔥', 'viral': '🔥', 'trending': '🔥', 'lit': '🔥', 'epic': '🔥', 'insane': '🔥', 'burn': '🔥', 'burning': '🔥', 'hot': '🔥', 'heat': '🔥', 'passion': '🔥',
-    'crazy': '🔥', 'awesome': '🔥', 'amazing': '🔥', 'incredible': '🔥', 'killer': '🔥', 'wild': '🔥', 'massive': '💥', 'huge': '💥', 'big': '💥', 'explode': '💥', 'boom': '💥', 'impact': '💥',
+    'crazy': '🔥', 'awesome': '🔥', 'amazing': '🔥', 'incredible': '🔥', 'wild': '🔥', 'massive': '💥', 'huge': '💥', 'big': '💥', 'explode': '💥', 'boom': '💥', 'impact': '💥',
     'aag': '🔥', 'zabardast': '🔥', 'shandar': '🔥', 'kamaal': '🔥', 'kamal': '🔥', 'behtareen': '🔥', 'bara': '💥',
     'آگ': '🔥', 'زبردست': '🔥', 'شاندار': '🔥', 'کمال': '🔥', 'بہترین': '🔥', 'وائرل': '🔥', 'بڑا': '💥',
     'cold': '❄️', 'ice': '❄️', 'freeze': '❄️', 'frozen': '❄️', 'winter': '❄️', 'snow': '❄️', 'thanda': '❄️', 'sardi': '❄️', 'سردی': '❄️', 'برف': '❄️',
@@ -4453,7 +4453,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     'look': '👀', 'looking': '👀', 'looked': '👀', 'see': '👀', 'saw': '👀', 'seen': '👀', 'eyes': '👀', 'eye': '👀', 'notice': '👀', 'stare': '👀', 'show': '👉', 'shown': '👉',
     'dekh': '👀', 'dekho': '👀', 'dekha': '👀', 'aankh': '👀', 'دیکھ': '👀', 'دیکھو': '👀', 'دیکھا': '👀', 'آنکھ': '👀',
     'listen': '👂', 'hear': '👂', 'heard': '👂', 'suno': '👂', 'suna': '👂', 'سنو': '👂', 'سنا': '👂',
-    'hand': '✋', 'hands': '🙌', 'clap': '👏', 'bravo': '👏', 'point': '👉', 'here': '👇', 'below': '👇', 'above': '👆', 'next': '➡️', 'first': '1️⃣', 'second': '2️⃣', 'third': '3️⃣', 'one': '1️⃣', 'two': '2️⃣', 'three': '3️⃣', 'number': '🔢',
+    'hand': '✋', 'hands': '🙌', 'clap': '👏', 'bravo': '👏', 'here': '👇', 'below': '👇', 'above': '👆', 'next': '➡️', 'first': '1️⃣', 'third': '3️⃣', 'one': '1️⃣', 'two': '2️⃣', 'three': '3️⃣', 'number': '🔢',
     'perfect': '💯', '100%': '💯', 'hundred': '💯', 'definitely': '💯', 'absolutely': '💯', 'totally': '💯', 'actually': '💡', 'literally': '💯', 'bilkul': '💯', 'پرفیکٹ': '💯', 'بالکل': '💯', 'ضرور': '💯', 'zaroor': '💯',
     'thanks': '🙏', 'thank': '🙏', 'please': '🙏', 'grateful': '🙏', 'shukriya': '🙏', 'meherbani': '🙏', 'شکریہ': '🙏', 'مہربانی': '🙏', 'مننه': '🙏',
     'hello': '👋', 'hi': '👋', 'hey': '👋', 'welcome': '👋', 'bye': '👋', 'goodbye': '👋', 'salam': '👋', 'assalam': '👋', 'سلام': '👋', 'السلام': '👋',
