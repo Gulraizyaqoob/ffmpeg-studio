@@ -346,6 +346,7 @@ class _HomeScreenState extends State<HomeScreen>
 
   bool _geminiProofread = false;
   bool _autoEmojis = false;
+  String _autoEmojiDensity = 'every'; // 'low', 'medium', 'every'
   final TextEditingController _geminiKeyController =
       TextEditingController(text: AiToolsService.geminiApiKey);
 
@@ -3785,7 +3786,10 @@ class _HomeScreenState extends State<HomeScreen>
       for (final c in rechunked) {
         c.text = AiToolsService.stripEmojisFromLine(c.text);
       }
-      AiToolsService.applySmartEmojisToCaptions(rechunked);
+      AiToolsService.applySmartEmojisToCaptions(
+        rechunked,
+        density: _autoEmojiDensity,
+      );
     }
 
     _pushHistory();
@@ -3936,6 +3940,7 @@ class _HomeScreenState extends State<HomeScreen>
     AiToolsService.loadGeminiSettings();
     _geminiProofread = AiToolsService.enableGeminiProofread;
     _autoEmojis = AiToolsService.enableAutoEmojis;
+    _autoEmojiDensity = AiToolsService.autoEmojiDensity;
     _geminiKeyController.text = AiToolsService.geminiApiKey;
 
     _posSub = _player.stream.position.listen((pos) {
@@ -7956,6 +7961,7 @@ class _HomeScreenState extends State<HomeScreen>
             final emoRes = await AiToolsService.addSmartEmojisToExistingCaptions(
               chunkedNew,
               languageCode: _whisperLang,
+              density: _autoEmojiDensity,
               onProgress: (msg, prog) {
                 if (mounted) {
                   setState(() {
@@ -7969,10 +7975,16 @@ class _HomeScreenState extends State<HomeScreen>
             if (emoRes.success && emoRes.captions.isNotEmpty) {
               chunkedNew = emoRes.captions;
             } else {
-              AiToolsService.applySmartEmojisToCaptions(chunkedNew);
+              AiToolsService.applySmartEmojisToCaptions(
+                chunkedNew,
+                density: _autoEmojiDensity,
+              );
             }
-          } else {
-            AiToolsService.applySmartEmojisToCaptions(chunkedNew);
+          } else if (_autoEmojiDensity == 'every') {
+            AiToolsService.applySmartEmojisToCaptions(
+              chunkedNew,
+              density: _autoEmojiDensity,
+            );
           }
         }
 
@@ -8170,6 +8182,7 @@ class _HomeScreenState extends State<HomeScreen>
       final res = await AiToolsService.addSmartEmojisToExistingCaptions(
         targetCaps,
         languageCode: targetLang,
+        density: _autoEmojiDensity,
         onProgress: (msg, prog) {
           if (mounted) {
             setState(() {
@@ -14657,6 +14670,91 @@ class _HomeScreenState extends State<HomeScreen>
                     AiToolsService.saveGeminiSettings();
                   },
                 ),
+                if (_autoEmojis || editCaps.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Container(
+                    padding: const EdgeInsets.all(3),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0B1120),
+                      borderRadius: BorderRadius.circular(7),
+                      border: Border.all(
+                        color: const Color(0xFFFACC15).withAlpha(65),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        for (final opt in const [
+                          (
+                            id: 'low',
+                            label: 'Low',
+                            hint: 'Sparse (~30% highlights only)'
+                          ),
+                          (
+                            id: 'medium',
+                            label: 'Medium',
+                            hint: 'Balanced (~60% expressive lines)'
+                          ),
+                          (
+                            id: 'every',
+                            label: 'Every Line',
+                            hint: 'Viral Kalakar style (~100% — 1 emoji/line)'
+                          ),
+                        ])
+                          Expanded(
+                            child: Tooltip(
+                              message: opt.hint,
+                              child: InkWell(
+                                onTap: _isAnyBusy
+                                    ? null
+                                    : () {
+                                        setState(() {
+                                          _autoEmojiDensity = opt.id;
+                                          AiToolsService.autoEmojiDensity =
+                                              opt.id;
+                                          _statusMessage =
+                                              'Emoji Density: ${opt.label} (${opt.hint})';
+                                        });
+                                        AiToolsService.saveGeminiSettings();
+                                      },
+                                borderRadius: BorderRadius.circular(5),
+                                child: Container(
+                                  padding:
+                                      const EdgeInsets.symmetric(vertical: 4.5),
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: _autoEmojiDensity == opt.id
+                                        ? const Color(0xFFFACC15).withAlpha(42)
+                                        : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(5),
+                                    border: Border.all(
+                                      color: _autoEmojiDensity == opt.id
+                                          ? const Color(0xFFFACC15)
+                                          : Colors.transparent,
+                                      width: 1.0,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    opt.label,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 9.2,
+                                      fontWeight: _autoEmojiDensity == opt.id
+                                          ? FontWeight.bold
+                                          : FontWeight.w500,
+                                      color: _autoEmojiDensity == opt.id
+                                          ? const Color(0xFFFDE047)
+                                          : Colors.white60,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
                 if (editCaps.isNotEmpty) ...[
                   const SizedBox(height: 4),
                   () {
@@ -14687,8 +14785,8 @@ class _HomeScreenState extends State<HomeScreen>
                                   size: 13),
                               label: Text(
                                 hasTrackEmojis
-                                    ? 'Refresh $activeTrackId Emojis ✨'
-                                    : '+ Add Emojis to $activeTrackId ✨',
+                                    ? 'Refresh $activeTrackId (${AiToolsService.emojiDensityLabel(_autoEmojiDensity)}) ✨'
+                                    : '+ Add Emojis (${AiToolsService.emojiDensityLabel(_autoEmojiDensity)}) ✨',
                                 style: const TextStyle(
                                     fontSize: 9.8,
                                     fontWeight: FontWeight.bold),
