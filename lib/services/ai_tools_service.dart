@@ -15,6 +15,7 @@ class AiToolsService {
   static String geminiApiKey = Platform.environment['GEMINI_API_KEY'] ?? '';
   static bool enableGeminiProofread = false;
   static bool enableAutoEmojis = false;
+  static String autoEmojiDensity = 'every'; // 'low', 'medium', 'every'
   static String lastCaptionReport = '';
 
   static bool get isCancelRequested => _cancelRequested;
@@ -58,6 +59,11 @@ class AiToolsService {
         if (data['enableAutoEmojis'] is bool) {
           enableAutoEmojis = data['enableAutoEmojis'] as bool;
         }
+        if (data['autoEmojiDensity'] is String &&
+            const {'low', 'medium', 'every'}
+                .contains(data['autoEmojiDensity'])) {
+          autoEmojiDensity = data['autoEmojiDensity'] as String;
+        }
       }
     } catch (_) {}
   }
@@ -70,6 +76,7 @@ class AiToolsService {
           'geminiApiKey': geminiApiKey.trim(),
           'enableGeminiProofread': enableGeminiProofread,
           'enableAutoEmojis': enableAutoEmojis,
+          'autoEmojiDensity': autoEmojiDensity,
         }),
         encoding: utf8,
       );
@@ -732,12 +739,16 @@ class AiToolsService {
         await _rechunkSrtByWords(finalSrtPath, maxWordsPerCaption);
       }
 
-      // If Auto Emojis is enabled, ensure EVERY line (including newly rechunked lines
-      // or offline fallback lines) has a rich context-matched emoji!
-      if (useEmojis) {
+      // If Auto Emojis is enabled:
+      // - In offline/fallback mode, apply Offline Smart Emoji Engine with selected density
+      // - When Gemini ran in 'every' mode, top up any split lines missing an emoji
+      if (useEmojis && (!geminiSucceeded || autoEmojiDensity == 'every')) {
         final capsForEmojis = await loadCaptionsFromSrt(finalSrtPath);
         if (capsForEmojis.isNotEmpty) {
-          final addedCount = applySmartEmojisToCaptions(capsForEmojis);
+          final addedCount = applySmartEmojisToCaptions(
+            capsForEmojis,
+            density: autoEmojiDensity,
+          );
           if (addedCount > 0) {
             await saveCaptionsToSrt(finalSrtPath, capsForEmojis);
             if (!geminiSucceeded) {
@@ -1475,7 +1486,7 @@ class AiToolsService {
 
           final wantEmojis = includeEmojis ?? enableAutoEmojis;
           final emojiTrRule = wantEmojis
-              ? '- AUTO EMOJIS ENABLED (KALAKAR.IO VIRAL STYLE — 1 EMOJI PER LINE): Add EXACTLY 1 expressive, context-matched emoji to ALMOST EVERY SINGLE LINE (90-100% of lines) based on the spoken word, action, emotion, or vibe (e.g. 🌍, 😂, 🔥, ❤️, 💰, 💡, 🎬, 😱, 👑, 🧠, 👉, ✨, 👀, 🗣️, ⚡, 🎯, 📌, 🙌, 😮, 🤔, 💯). NEVER put more than 1 emoji per line and NEVER repeat the exact same emoji on two consecutive lines.\n'
+              ? _buildEmojiDensityRuleLine(autoEmojiDensity)
               : '';
 
           final prompt =
@@ -1584,16 +1595,17 @@ class AiToolsService {
           if (freeRes != null && freeRes.length == batch.length) {
             translated = freeRes;
             if (includeEmojis ?? enableAutoEmojis) {
-              String? prevEm;
-              translated = [
-                for (final ln in freeRes)
-                  () {
-                    final outLn =
-                        applySmartEmojisToLine(ln, avoidEmoji: prevEm);
-                    prevEm = _extractLastEmoji(outLn) ?? prevEm;
-                    return outLn;
-                  }()
+              final tempCaps = [
+                for (int idx = 0; idx < freeRes.length; idx++)
+                  CaptionItem(
+                    id: 'tr_em_$idx',
+                    startSec: idx.toDouble(),
+                    endSec: idx + 1.0,
+                    text: freeRes[idx],
+                  )
               ];
+              applySmartEmojisToCaptions(tempCaps, density: autoEmojiDensity);
+              translated = [for (final tc in tempCaps) tc.text];
             }
             freeLines += batch.length;
           }
@@ -3949,8 +3961,8 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       }
 
       if (updatedCount > 0) {
-        if (includeEmojis) {
-          applySmartEmojisToCaptions(captions);
+        if (includeEmojis && autoEmojiDensity == 'every') {
+          applySmartEmojisToCaptions(captions, density: 'every');
         }
         await saveCaptionsToSrt(srtPath, captions);
         onProgress?.call(
@@ -4186,9 +4198,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
   }) {
     final langLabel = supportedLanguages[languageCode] ?? languageCode;
     final emojiBlock = includeEmojis
-        ? '\nAUTO EMOJIS (KALAKAR.IO VIRAL STYLE — 1 EMOJI PER LINE):\n'
-            '- Add EXACTLY 1 expressive, context-matched emoji to EVERY SINGLE LINE (target 90-100% of lines, 1 emoji per line!) matching the spoken topic, verb, emotion, or vibe (e.g., 🌍 world, 😂 funny/laugh, ❤️ love/heart, 🔥 hype/fire, 💰 money, 🧠 mind/thought, 💡 idea/tip, 👑 king/win, 😱 shock/fear, 😢 sad, 😡 angry, 🎬 video, 🎵 music, 🤲 prayer, 🔔 subscribe, 👀 look/watch, 🗣️ say/talk, 👉 point/step, ✨ highlight/vibe, ⚡ fast/power, 🎯 focus/truth, 📌 important, ⏳ wait/time, 🏠 home/place, 🚶 walk/move, 🤔 question/wonder, 💯 agree/real).\n'
-            '- Place the emoji cleanly at the end of the line (or right next to the key word). NEVER put more than 1 emoji per line, and NEVER repeat the exact same emoji on two back-to-back lines.\n'
+        ? _buildEmojiDensityPromptBlock(autoEmojiDensity)
         : '';
     final effectiveSyncRules = '$syncRules$emojiBlock';
 
@@ -4506,17 +4516,48 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     return null;
   }
 
-  /// Adds 1 context-relevant emoji to a single caption line (Kalakar.io High-Density Engine).
-  /// - Matches 600+ multilingual keywords + automatic plural/verb-tense stemming
-  /// - When [highDensity] is true (default), also reads sentence tone/vibe (questions,
-  ///   emphasis, negation, steps, storytelling beats) so ALMOST EVERY line gets 1 clean emoji!
-  /// - Never adds >1 emoji per line and avoids repeating [avoidEmoji].
+  static String emojiDensityLabel(String density) {
+    switch (density) {
+      case 'low':
+        return 'Low';
+      case 'medium':
+        return 'Medium';
+      case 'every':
+      default:
+        return 'Every Line';
+    }
+  }
+
+  static String _buildEmojiDensityRuleLine(String density) {
+    switch (density) {
+      case 'low':
+        return '- AUTO EMOJIS (LOW DENSITY — ~25-35% of lines): Add 1 context-matched emoji ONLY on the strongest emotional or topic-highlight lines (about 1 out of every 3 lines). Leave normal/neutral lines WITHOUT emojis. NEVER put >1 emoji on a line and NEVER repeat back-to-back.\n';
+      case 'medium':
+        return '- AUTO EMOJIS (MEDIUM DENSITY — ~55-70% of lines): Add 1 natural, context-matched emoji on meaningful/expressive lines (roughly 6 out of every 10 lines), skipping short filler/connector lines. NEVER put >1 emoji on a line and NEVER repeat back-to-back.\n';
+      case 'every':
+      default:
+        return '- AUTO EMOJIS (EVERY LINE — 90-100% of lines): Add EXACTLY 1 expressive, context-matched emoji to EVERY SINGLE LINE based on the spoken word, action, emotion, or vibe (e.g. 🌍, 😂, 🔥, ❤️, 💰, 💡, 🎬, 😱, 👑, 🧠, 👉, ✨, 👀, 🗣️, ⚡, 🎯, 📌, 🙌, 😮, 🤔, 💯). NEVER put more than 1 emoji per line and NEVER repeat the exact same emoji on two consecutive lines.\n';
+    }
+  }
+
+  static String _buildEmojiDensityPromptBlock(String density) {
+    final label = emojiDensityLabel(density).toUpperCase();
+    return '\nAUTO EMOJIS (KALAKAR.IO STYLE — $label MODE):\n'
+        '${_buildEmojiDensityRuleLine(density)}'
+        '- Place the emoji cleanly at the end of the line (or right next to the key word).\n';
+  }
+
+  /// Adds 1 context-relevant emoji to a single caption line respecting [density] ('low', 'medium', 'every').
+  /// - 'low': Strong direct keyword matches only (no generic fallbacks)
+  /// - 'medium': Direct keyword matches + strong punctuation/question/negation/number cues
+  /// - 'every': 600+ keywords + stemming + tone/vibe & storytelling beats (~1 emoji per line!)
   static String applySmartEmojisToLine(
     String input, {
     String? avoidEmoji,
-    bool highDensity = true,
+    String? density,
     int lineIndex = 0,
   }) {
+    final effDensity = density ?? autoEmojiDensity;
     final trimmed = input.trim();
     if (trimmed.isEmpty || hasAnyEmoji(trimmed)) return input;
 
@@ -4547,7 +4588,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     }
 
     // Tone & sentence-pattern matching when no direct noun/verb keyword matched
-    if (bestEmoji == null) {
+    if (bestEmoji == null && effDensity != 'low') {
       final lower = trimmed.toLowerCase();
       String? pickFrom(List<String> pool) {
         for (int k = 0; k < pool.length; k++) {
@@ -4575,17 +4616,19 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
         bestEmoji = pickFrom(const ['🚫', '❌', '🙅']);
       } else if (RegExp(r'\d').hasMatch(trimmed)) {
         bestEmoji = pickFrom(const ['🔢', '📌', '⚡']);
-      } else if (tokens.any((t) => const {
-            'but', 'however', 'actually', 'wait', 'except', 'although',
-            'lekin', 'magar', 'phir', 'لیکن', 'مگر', 'پھر',
-          }.contains(t))) {
+      } else if (effDensity == 'every' &&
+          tokens.any((t) => const {
+                'but', 'however', 'actually', 'wait', 'except', 'although',
+                'lekin', 'magar', 'phir', 'لیکن', 'مگر', 'پھر',
+              }.contains(t))) {
         bestEmoji = pickFrom(const ['👀', '⚡', '😮', '👉']);
-      } else if (tokens.any((t) => const {
-            'very', 'really', 'so', 'more', 'most', 'every', 'all', 'only', 'just',
-            'bohot', 'bahut', 'zyada', 'sirf', 'sab', 'بہت', 'زیادہ', 'صرف', 'سب',
-          }.contains(t))) {
+      } else if (effDensity == 'every' &&
+          tokens.any((t) => const {
+                'very', 'really', 'so', 'more', 'most', 'every', 'all', 'only', 'just',
+                'bohot', 'bahut', 'zyada', 'sirf', 'sab', 'بہت', 'زیادہ', 'صرف', 'سب',
+              }.contains(t))) {
         bestEmoji = pickFrom(const ['✨', '💯', '🔥', '⭐']);
-      } else if (highDensity && tokens.length >= 2) {
+      } else if (effDensity == 'every' && tokens.length >= 2) {
         // Conversational / storytelling expressive beat so ~1 emoji appears per line
         if (lower.startsWith('i ') ||
             lower.startsWith("i'") ||
@@ -4601,33 +4644,49 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       }
     }
 
-    final chosen = bestEmoji ?? fallbackEmoji;
+    final chosen = bestEmoji ?? (effDensity == 'every' ? fallbackEmoji : null);
     if (chosen == null) return input;
     return '$trimmed $chosen';
   }
 
-  /// Applies context-matched emojis across a list of CaptionItems (returns count of lines enhanced)
+  /// Applies context-matched emojis across a list of CaptionItems honoring [density] ('low', 'medium', 'every')
   static int applySmartEmojisToCaptions(
     List<CaptionItem> captions, {
-    bool highDensity = true,
+    String? density,
   }) {
+    final effDensity = density ?? autoEmojiDensity;
     int added = 0;
     String? lastEmoji;
+    int lastEmojiIdx = -10;
+
     for (int i = 0; i < captions.length; i++) {
       final cap = captions[i];
       final before = cap.text;
+      if (hasAnyEmoji(before)) {
+        lastEmoji = _extractLastEmoji(before);
+        lastEmojiIdx = i;
+        continue;
+      }
+
+      // Enforce natural spacing for 'low' (~1 per 3 lines) and gentle pacing for 'medium' (~55-70%)
+      if (effDensity == 'low' && (i - lastEmojiIdx) < 3) {
+        continue;
+      }
+      if (effDensity == 'medium' && (i - lastEmojiIdx) == 1 && i % 3 == 1) {
+        continue;
+      }
+
       final after = applySmartEmojisToLine(
         before,
         avoidEmoji: lastEmoji,
-        highDensity: highDensity,
+        density: effDensity,
         lineIndex: i,
       );
       if (after != before) {
         cap.text = after;
         lastEmoji = _extractLastEmoji(after);
+        lastEmojiIdx = i;
         added++;
-      } else {
-        lastEmoji = _extractLastEmoji(before);
       }
     }
     return added;
@@ -4640,6 +4699,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       addSmartEmojisToExistingCaptions(
     List<CaptionItem> existingCaptions, {
     required String languageCode,
+    String? density,
     void Function(String msg, double progress)? onProgress,
   }) async {
     _cancelRequested = false;
@@ -4651,6 +4711,8 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       );
     }
 
+    final effDensity = density ?? autoEmojiDensity;
+    final densityTag = emojiDensityLabel(effDensity);
     final key = geminiApiKey.trim();
     final useGemini = enableGeminiProofread && key.isNotEmpty;
 
@@ -4658,8 +4720,13 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       final langLabel = supportedLanguages[languageCode] ?? languageCode;
       final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
       _activeHttpClient = client;
-      final updated = existingCaptions.map((c) => c.copy()).toList();
-      const batchSize = 25;
+      // Strip previous emojis cleanly first so switching Every Line -> Low/Medium refreshes accurately!
+      final updated = existingCaptions.map((c) {
+        final copy = c.copy();
+        copy.text = stripEmojisFromLine(copy.text);
+        return copy;
+      }).toList();
+      const batchSize = 20;
       final totalBatches = (updated.length / batchSize).ceil();
       int geminiEnhanced = 0;
       String usedModel = _lastWorkingGeminiModel ?? 'gemini';
@@ -4681,22 +4748,21 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
             final end = (i + batchSize).clamp(0, updated.length);
             final batch = updated.sublist(i, end);
             onProgress?.call(
-              'Gemini Smart Emojis ($batchNum/$totalBatches)...',
+              'Gemini Smart Emojis [$densityTag] ($batchNum/$totalBatches)...',
               (i / updated.length).clamp(0.08, 0.92),
             );
 
             final numbered = [
               for (int k = 0; k < batch.length; k++)
-                '${k + 1}: ${stripEmojisFromLine(batch[k].text.replaceAll('\n', ' '))}'
+                '${k + 1}: ${batch[k].text.replaceAll('\n', ' ')}'
             ].join('\n');
 
             final prompt =
                 'You are an expert viral short-form subtitle editor (like Kalakar.io / Submagic).\n'
-                'Add 1 natural, expressive, contextually relevant emoji to EVERY SINGLE LINE of these ${batch.length} $langLabel subtitle lines based on the spoken word, action, emotion, or vibe (e.g. 🌍 world, 😂 laugh/funny, ❤️ love/heart, 🔥 hype/fire, 💰 money, 👑 king/win, 🧠 mind/thinking, 😱 shock/fear, 😢 sad, 🤲 prayer, 🎬 video, 👀 look/watch, 🗣️ say/talk, 👉 point/step, ✨ highlight, ⚡ fast/energy, 🎯 focus/truth, 📌 important, ⏳ wait/time, 🤔 question, 💯 real/agree).\n'
+                'Add natural, expressive, contextually relevant emojis to these ${batch.length} $langLabel subtitle lines based on what is being talked about.\n'
                 'STRICT RULES:\n'
-                '- DO NOT change, translate, or rewrite ANY words — ONLY append 1 fitting emoji to EVERY line (target 90-100% of lines, 1 emoji per line!).\n'
-                '- NEVER put more than 1 emoji on a single line.\n'
-                '- NEVER repeat the exact same emoji on two back-to-back lines.\n'
+                '${_buildEmojiDensityRuleLine(effDensity)}'
+                '- DO NOT change, translate, or rewrite ANY words — ONLY append 1 fitting emoji at the end of chosen lines.\n'
                 '- Return a JSON array of EXACTLY ${batch.length} objects: [{"id": 1, "text": "..."}, ..., {"id": ${batch.length}, "text": "..."}].\n\n'
                 'LINES:\n$numbered';
 
@@ -4754,10 +4820,11 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
                   for (int k = 0; k < batch.length; k++) {
                     var outTxt = map[k + 1]!.trim();
                     if (outTxt.isNotEmpty) {
-                      if (!hasAnyEmoji(outTxt)) {
+                      if (effDensity == 'every' && !hasAnyEmoji(outTxt)) {
                         outTxt = applySmartEmojisToLine(
                           outTxt,
                           avoidEmoji: prevBatchEm,
+                          density: 'every',
                           lineIndex: i + k,
                         );
                       }
@@ -4775,15 +4842,16 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
             }
 
             if (!batchDone) {
-              geminiEnhanced += applySmartEmojisToCaptions(batch);
+              geminiEnhanced +=
+                  applySmartEmojisToCaptions(batch, density: effDensity);
             }
           }
 
-          onProgress?.call('Smart Emojis ready!', 1.0);
+          onProgress?.call('Smart Emojis [$densityTag] ready!', 1.0);
           return (
             captions: updated,
             report:
-                'Added context emojis to $geminiEnhanced/${updated.length} lines (Gemini $usedModel)',
+                'Added [$densityTag] emojis to $geminiEnhanced/${updated.length} lines (Gemini $usedModel)',
             success: true,
           );
         }
@@ -4793,15 +4861,19 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       }
     }
 
-    // Instant Offline Context Emoji Engine (works 100% offline with zero API key!)
-    final updated = existingCaptions.map((c) => c.copy()).toList();
-    final added = applySmartEmojisToCaptions(updated);
-    onProgress?.call('Offline Emojis ready!', 1.0);
+    // Instant Offline Context Emoji Engine (strips old emojis first so Low/Medium/Every Line switch cleanly!)
+    final updated = existingCaptions.map((c) {
+      final copy = c.copy();
+      copy.text = stripEmojisFromLine(copy.text);
+      return copy;
+    }).toList();
+    final added = applySmartEmojisToCaptions(updated, density: effDensity);
+    onProgress?.call('Offline Emojis [$densityTag] ready!', 1.0);
     return (
       captions: updated,
       report: added > 0
-          ? 'Added context emojis to $added/${updated.length} lines (Offline Engine)'
-          : 'No matching emoji keywords found offline — enable Gemini AI for deeper context emojis!',
+          ? 'Added [$densityTag] emojis to $added/${updated.length} lines (Offline Engine)'
+          : 'No matching emoji keywords found for [$densityTag] offline — try Medium/Every Line or enable Gemini AI!',
       success: added > 0,
     );
   }
