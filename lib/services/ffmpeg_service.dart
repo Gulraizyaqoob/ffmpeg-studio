@@ -853,39 +853,51 @@ class FFmpegService {
       final hiCol = ColorUtils.parseColor(hiHex);
       final strokeCol = ColorUtils.parseColor(style.strokeColorHex);
       final bgCol = ColorUtils.parseColor(style.bgColorHex);
+      final shadowCol = ColorUtils.parseColor(style.shadowColorHex);
 
       final primaryAss = ColorUtils.toAssColor(primaryCol);
       final hiAss = ColorUtils.toAssColor(hiCol);
       final strokeAss = ColorUtils.toAssColor(strokeCol);
       final bgAss = ColorUtils.toAssColorWithOpacity(bgCol, style.bgOpacity);
+      final shadowAss = style.hasShadow
+          ? ColorUtils.toAssColorWithOpacity(shadowCol, style.shadowOpacity)
+          : '&HFF000000';
 
       final baseBgr = _toAssInlineBgr(primaryCol);
       final hiBgr = _toAssInlineBgr(hiCol);
       final bgBgr = _toAssInlineBgr(bgCol);
       final bgAlpha = _toAssInlineAlpha(style.bgOpacity);
 
-      final assFontSize = (style.fontSize * 2.4).round().clamp(34, 130);
+      final assFontSize = (style.fontSize * 2.4).round().clamp(16, 650);
       final assStroke =
-          style.hasStroke ? (style.strokeWidth * 1.8).clamp(0.5, 14.0) : 0.0;
+          style.hasStroke ? (style.strokeWidth * 1.8).clamp(0.5, 24.0) : 0.0;
+      final assShadowDepth = style.hasShadow
+          ? (style.shadowDistance * 1.6).clamp(0.5, 24.0)
+          : 0.0;
+      final shadowBlurTag = (style.hasShadow &&
+              style.shadowBlur >= 0.8 &&
+              style.animationTemplate != 'blur_focus')
+          ? '\\blur${(style.shadowBlur * (style.hasStroke ? 0.35 : 0.14)).toStringAsFixed(1)}'
+          : '';
       final boldFlag = style.isBold ? -1 : 0;
-      final centerX = playResX ~/ 2;
-      final yPx = (style.yPosition.clamp(0.08, 0.94) * playResY).round();
+      final italicFlag = style.isItalic ? -1 : 0;
+      final centerX = (style.xPosition.clamp(-2.0, 3.0) * playResX).round();
+      final yPx = (style.yPosition.clamp(-2.0, 3.0) * playResY).round();
       final tpl = style.animationTemplate;
       final isPill = tpl == 'highlight_pill';
       final isSliceWordAnim = sliceWordTemplates.contains(tpl);
       final isGlowStyle = tpl == 'neon_glow' || tpl == 'word_glow';
-      final drawBox =
-          (style.hasBackgroundBox || isPill) && style.bgOpacity > 0.04;
+      final drawBox = style.hasBackgroundBox && style.bgOpacity > 0.02;
       final maxBoxW = (playResX * 0.88).round().clamp(320, playResX - 40);
 
       stylesBuf.writeln(
           'Style: BoxDraw_$suffix,Arial,20,$bgAss,&HFF000000,&HFF000000,&HFF000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1');
       stylesBuf.writeln(
-          'Style: GlowStyle_$suffix,$fontName,$assFontSize,$primaryAss,&H000000FF,$primaryAss,&H00000000,$boldFlag,0,0,0,100,100,0,0,1,0,0,5,60,60,40,1');
+          'Style: GlowStyle_$suffix,$fontName,$assFontSize,$primaryAss,&H000000FF,$primaryAss,&H00000000,$boldFlag,$italicFlag,0,0,100,100,0,0,1,0,0,5,60,60,40,1');
       stylesBuf.writeln(
-          'Style: TextStyle_$suffix,$fontName,$assFontSize,$primaryAss,&H000000FF,$strokeAss,&H80000000,$boldFlag,0,0,0,100,100,0,0,1,${assStroke.toStringAsFixed(1)},${style.hasStroke ? 1 : 2},5,60,60,40,1');
+          'Style: TextStyle_$suffix,$fontName,$assFontSize,$primaryAss,&H000000FF,$strokeAss,$shadowAss,$boldFlag,$italicFlag,0,0,100,100,0,0,1,${assStroke.toStringAsFixed(1)},${assShadowDepth.toStringAsFixed(1)},5,60,60,40,1');
       stylesBuf.writeln(
-          'Style: KaraokeStyle_$suffix,$fontName,$assFontSize,$hiAss,$primaryAss,$strokeAss,&H80000000,$boldFlag,0,0,0,100,100,0,0,1,${assStroke.toStringAsFixed(1)},${style.hasStroke ? 1 : 2},5,60,60,40,1');
+          'Style: KaraokeStyle_$suffix,$fontName,$assFontSize,$hiAss,$primaryAss,$strokeAss,$shadowAss,$boldFlag,$italicFlag,0,0,100,100,0,0,1,${assStroke.toStringAsFixed(1)},${assShadowDepth.toStringAsFixed(1)},5,60,60,40,1');
 
       ({int w, int h, int r}) estimateBoxSize(String rawText) {
         final hasRtlScript = style.isRtl || rtlRx.hasMatch(rawText);
@@ -924,12 +936,15 @@ class FFmpegService {
 
         if (totalVisualLines == 0) totalVisualLines = 1;
         final lineH = assFontSize * (hasRtlScript ? 1.52 : 1.26);
+        final minBoxW = math.min((assFontSize * 2.2).round(), maxBoxW);
         final boxW = (maxLineW + padX * 2)
             .round()
-            .clamp((assFontSize * 2.6).round(), maxBoxW);
+            .clamp(minBoxW, math.max(minBoxW, maxBoxW));
+        final maxBoxH = (playResY * 0.95).round();
+        final minBoxH = math.min((assFontSize * 1.35).round(), maxBoxH);
         final boxH = (totalVisualLines * lineH + padY * 2)
             .round()
-            .clamp((assFontSize * 1.45).round(), (playResY * 0.45).round());
+            .clamp(minBoxH, math.max(minBoxH, maxBoxH));
         final radius = isPill ? (boxH ~/ 2) : 22;
         return (w: boxW, h: boxH, r: radius);
       }
@@ -949,16 +964,16 @@ class FFmpegService {
           case 'stretch_pop':
             return r'\an5\pos(' '$centerX,$yPx' r')\fscx145\fscy62\t(0,130,\fscx94\fscy108)\t(130,230,\fscx100\fscy100)';
           case 'slide_up':
-            final startY = (yPx + 54).clamp(0, playResY);
+            final startY = yPx + 54;
             return r'\an5\move(' '$centerX,$startY,$centerX,$yPx,0,180' r')\fad(140,100)';
           case 'slide_down':
-            final startY = (yPx - 54).clamp(0, playResY);
+            final startY = yPx - 54;
             return r'\an5\move(' '$centerX,$startY,$centerX,$yPx,0,180' r')\fad(140,100)';
           case 'slide_left':
-            final startX = (centerX - 110).clamp(0, playResX);
+            final startX = centerX - 110;
             return r'\an5\move(' '$startX,$yPx,$centerX,$yPx,0,200' r')\fad(140,100)';
           case 'slide_right':
-            final startX = (centerX + 110).clamp(0, playResX);
+            final startX = centerX + 110;
             return r'\an5\move(' '$startX,$yPx,$centerX,$yPx,0,200' r')\fad(140,100)';
           case 'tilt_swing':
             return r'\an5\pos(' '$centerX,$yPx' r')\frz-8\fscx80\fscy80\t(0,140,\frz3\fscx105\fscy105)\t(140,240,\frz0\fscx100\fscy100)';
@@ -984,7 +999,7 @@ class FFmpegService {
       }
 
       final animInner = buildAnimInnerTag();
-      final animTag = '{$animInner}';
+      final animTag = '{$animInner$shadowBlurTag}';
       final cleanCaps = _sanitizeCaptionsForAss(track.captions);
 
       for (final cap in cleanCaps) {
@@ -1014,7 +1029,7 @@ class FFmpegService {
               .toList();
           if (words.isEmpty) continue;
 
-          final kBuf = StringBuffer('{\\an5\\pos($centerX,$yPx)}$rtlPrefix');
+          final kBuf = StringBuffer('{\\an5\\pos($centerX,$yPx)$shadowBlurTag}$rtlPrefix');
           int usedCs = 0;
           for (int i = 0; i < words.length; i++) {
             final nextUsedCs = (i == words.length - 1)
