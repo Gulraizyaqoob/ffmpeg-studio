@@ -507,6 +507,100 @@ class CaptionTrackStyle {
       );
 }
 
+
+/// Independent Caption Track Data for Multi-Language Captions (C1, C2, C3)
+/// Each track has its OWN language, font, colors, Y-Position, RTL, animation & captions!
+class CaptionTrackData {
+  final String id; // 'C1', 'C2', 'C3'
+  String label;
+  String languageCode;
+  List<CaptionItem> captions;
+  List<CaptionItem> rawCaptions;
+  CaptionTrackStyle style;
+  String? srtPath;
+  int maxWordsPerLine;
+
+  CaptionTrackData({
+    required this.id,
+    String? label,
+    this.languageCode = 'en',
+    List<CaptionItem>? captions,
+    List<CaptionItem>? rawCaptions,
+    CaptionTrackStyle? style,
+    this.srtPath,
+    this.maxWordsPerLine = 4,
+  })  : label = label ?? id,
+        captions = captions ?? [],
+        rawCaptions = rawCaptions ?? [],
+        style = style ?? CaptionTrackStyle();
+
+  /// Creates smart non-overlapping defaults for C2 (Cyan) and C3 (Pink/Top)
+  factory CaptionTrackData.createExtra(String trackId, {String languageCode = 'en'}) {
+    final isC3 = trackId.toUpperCase() == 'C3';
+    return CaptionTrackData(
+      id: trackId,
+      label: trackId,
+      languageCode: languageCode,
+      style: CaptionTrackStyle(
+        fontPresetName: 'Arial Bold',
+        fontSize: 24.0,
+        textColorHex: isC3 ? '#E0F2FE' : '#FFFFFF',
+        isBold: true,
+        hasStroke: true,
+        strokeColorHex: '#000000',
+        strokeWidth: 2.2,
+        hasBackgroundBox: true,
+        bgColorHex: '#000000',
+        bgOpacity: 0.60,
+        animationTemplate: 'fade',
+        karaokeHighlightColorHex: isC3 ? '#EC4899' : '#FACC15',
+        isRtl: false,
+        yPosition: isC3 ? 0.14 : 0.72,
+        isVisible: true,
+      ),
+    );
+  }
+
+  CaptionTrackData copy() => CaptionTrackData(
+        id: id,
+        label: label,
+        languageCode: languageCode,
+        captions: captions.map((c) => c.copy()).toList(),
+        rawCaptions: rawCaptions.map((c) => c.copy()).toList(),
+        style: style.copy(),
+        srtPath: srtPath,
+        maxWordsPerLine: maxWordsPerLine,
+      );
+
+  JsonMap toJson() => {
+        'id': id,
+        'label': label,
+        'languageCode': languageCode,
+        'captions': captions.map((c) => c.toJson()).toList(),
+        'rawCaptions': rawCaptions.map((c) => c.toJson()).toList(),
+        'style': style.toJson(),
+        'srtPath': srtPath,
+        'maxWordsPerLine': maxWordsPerLine,
+      };
+
+  factory CaptionTrackData.fromJson(JsonMap j) => CaptionTrackData(
+        id: j['id'] ?? 'C2',
+        label: j['label'] ?? j['id'] ?? 'C2',
+        languageCode: j['languageCode'] ?? 'en',
+        captions: (j['captions'] as List<dynamic>? ?? [])
+            .map((e) => CaptionItem.fromJson(JsonMap.from(e)))
+            .toList(),
+        rawCaptions: (j['rawCaptions'] as List<dynamic>? ?? [])
+            .map((e) => CaptionItem.fromJson(JsonMap.from(e)))
+            .toList(),
+        style: j['style'] != null
+            ? CaptionTrackStyle.fromJson(JsonMap.from(j['style']))
+            : CaptionTrackStyle(),
+        srtPath: j['srtPath'],
+        maxWordsPerLine: (j['maxWordsPerLine'] ?? 4) as int,
+      );
+}
+
 /// Timeline Marker with custom Color, Title & Detailed Note (Premiere Pro style)
 class TimelineMarker {
   static const Map<String, String> colorPresets = {
@@ -573,6 +667,7 @@ class ProjectSnapshot {
   final Map<String, LayerStyle> layerStyles;
   final List<CaptionItem> captions;
   final CaptionTrackStyle captionStyle;
+  final List<CaptionTrackData> extraCaptionTracks;
   final List<TimelineMarker> markers;
   final double brightness;
   final double contrast;
@@ -584,12 +679,14 @@ class ProjectSnapshot {
     required this.layerStyles,
     List<CaptionItem>? captions,
     CaptionTrackStyle? captionStyle,
+    List<CaptionTrackData>? extraCaptionTracks,
     List<TimelineMarker>? markers,
     required this.brightness,
     required this.contrast,
     required this.saturation,
   })  : captions = captions ?? const [],
         captionStyle = captionStyle ?? CaptionTrackStyle(),
+        extraCaptionTracks = extraCaptionTracks ?? const [],
         markers = markers ?? const [];
 }
 
@@ -655,6 +752,7 @@ class ProjectFileService {
     required Map<String, LayerStyle> layerStyles,
     List<CaptionItem> captions = const [],
     CaptionTrackStyle? captionStyle,
+    List<CaptionTrackData> extraCaptionTracks = const [],
     List<TimelineMarker> markers = const [],
     required double brightness,
     required double contrast,
@@ -668,6 +766,7 @@ class ProjectFileService {
       'layerStyles': layerStyles.map((k, v) => MapEntry(k, v.toJson())),
       'captions': captions.map((c) => c.toJson()).toList(),
       'captionStyle': (captionStyle ?? CaptionTrackStyle()).toJson(),
+      'extraCaptionTracks': extraCaptionTracks.map((t) => t.toJson()).toList(),
       'markers': markers.map((m) => m.toJson()).toList(),
       'color': {
         'brightness': brightness,
@@ -707,6 +806,10 @@ class ProjectFileService {
         ? CaptionTrackStyle.fromJson(rawCaptionStyle)
         : CaptionTrackStyle();
 
+    final extraTracksList = (decoded['extraCaptionTracks'] as List<dynamic>? ?? [])
+        .map((e) => CaptionTrackData.fromJson(JsonMap.from(e)))
+        .toList();
+
     final markersList = (decoded['markers'] as List<dynamic>? ?? [])
         .map((e) => TimelineMarker.fromJson(JsonMap.from(e)))
         .toList();
@@ -719,6 +822,7 @@ class ProjectFileService {
       'layerStyles': stylesMap,
       'captions': captionsList,
       'captionStyle': captionStyle,
+      'extraCaptionTracks': extraTracksList,
       'markers': markersList,
       'brightness': (colorMap['brightness'] ?? 0.0).toDouble(),
       'contrast': (colorMap['contrast'] ?? 1.0).toDouble(),
