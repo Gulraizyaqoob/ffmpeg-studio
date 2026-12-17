@@ -294,9 +294,11 @@ class AiToolsService {
   static String resolveWhisperLangCode(String langCode) {
     final clean = langCode.trim().toLowerCase();
     if (clean.isEmpty || clean == 'auto') return 'auto';
-    // Non-Whisper Pakistani regional languages route through Urdu ('ur') for accurate
-    // timing + Perso-Arabic phonetic draft, then Gemini Sync-Lock refines into native/Roman!
-    if (clean == 'skr' ||
+    // Route Pakistani regional languages & Roman Hindi/Hinglish ('hi-roman') through 'ur'
+    // for rock-solid Hindustani timestamps (avoids Devanagari 3-byte token-limit drift in
+    // whisper.cpp small/base, while native 'hi' still uses '-l hi' for Devanagari script).
+    if (clean == 'hi-roman' ||
+        clean == 'skr' ||
         clean == 'skr-roman' ||
         clean == 'bal' ||
         clean == 'bal-roman' ||
@@ -703,7 +705,9 @@ class AiToolsService {
         } else {
           lastCaptionReport = language == 'ur-roman'
               ? 'Offline Roman Urdu Dictionary (4,700+ words)'
-              : 'Offline Romanizer ($langLabel — turn on Gemini for best regional accuracy)';
+              : (language == 'hi-roman'
+                  ? 'Offline Hinglish Engine (4,700+ words • Sync-Locked)'
+                  : 'Offline Romanizer ($langLabel — turn on Gemini for best regional accuracy)');
         }
       }
 
@@ -1959,6 +1963,12 @@ class AiToolsService {
     }
   }
 
+  /// Safe, monotonic speech-boundary alignment:
+  /// - Uses gentle -40dB silence detection so soft voices are NEVER misclassified as silence
+  /// - Strictly enforces neighbor bounds [prevEnd, nextStart] so captions NEVER jump past
+  ///   each other or go out of order (fixes the old +32s jump bug permanently!)
+  /// - Only nudges local boundary lead-in / tail silence within ±0.85s; preserves Whisper's
+  ///   exact timestamp whenever audio is quiet.
   static Future<void> _snapCaptionsToSpeech(
     String wavPath,
     String srtPath,
@@ -1966,12 +1976,43 @@ class AiToolsService {
     final captions = await loadCaptionsFromSrt(srtPath);
     if (captions.isEmpty) return;
 
+    bool changed = false;
+
+    // 1. Pre-normalize: strict chronological order & remove any Whisper overlaps first
+    captions.sort((a, b) {
+      final cmp = a.startSec.compareTo(b.startSec);
+      return cmp != 0 ? cmp : a.endSec.compareTo(b.endSec);
+    });
+    for (int i = 0; i < captions.length; i++) {
+      final cap = captions[i];
+      if (cap.startSec < 0.0) {
+        cap.startSec = 0.0;
+        changed = true;
+      }
+      if (cap.endSec <= cap.startSec + 0.12) {
+        cap.endSec = cap.startSec + 0.25;
+        changed = true;
+      }
+      if (i > 0 && cap.startSec < captions[i - 1].endSec) {
+        final prev = captions[i - 1];
+        if (cap.startSec >= prev.startSec + 0.20) {
+          prev.endSec = cap.startSec;
+        } else {
+          cap.startSec = prev.endSec;
+          if (cap.endSec < cap.startSec + 0.20) {
+            cap.endSec = cap.startSec + 0.20;
+          }
+        }
+        changed = true;
+      }
+    }
+
     try {
       final res = await Process.run(FFmpegService.ffmpegPath, [
         '-i',
         wavPath,
         '-af',
-        'silencedetect=noise=-32dB:d=0.35',
+        'silencedetect=noise=-40dB:d=0.40',
         '-f',
         'null',
         '-',
@@ -2007,68 +2048,115 @@ class AiToolsService {
         silences.add((start: pendingStart, end: totalDur));
       }
 
-      if (silences.isEmpty) return;
-
-      final speechSpans = <({double start, double end})>[];
-      double cursor = 0.0;
-      for (final s in silences) {
-        if (s.start > cursor + 0.05) {
-          speechSpans.add((start: cursor, end: s.start));
-        }
-        if (s.end > cursor) cursor = s.end;
-      }
-      if (totalDur > cursor + 0.05) {
-        speechSpans.add((start: cursor, end: totalDur));
-      }
-
-      if (speechSpans.isEmpty) return;
-
-      bool changed = false;
-      for (int i = 0; i < captions.length; i++) {
-        final cap = captions[i];
-        final capDur = (cap.endSec - cap.startSec).clamp(0.3, 30.0);
-
-        ({double start, double end})? overlapping;
-        for (final sp in speechSpans) {
-          if (sp.end > cap.startSec + 0.05 && sp.start < cap.endSec - 0.05) {
-            overlapping = sp;
-            break;
+      if (silences.isNotEmpty) {
+        final speechSpans = <({double start, double end})>[];
+        double cursor = 0.0;
+        for (final s in silences) {
+          if (s.start > cursor + 0.05) {
+            speechSpans.add((start: cursor, end: s.start));
           }
+          if (s.end > cursor) cursor = s.end;
+        }
+        if (totalDur > cursor + 0.05) {
+          speechSpans.add((start: cursor, end: totalDur));
         }
 
-        if (overlapping != null) {
-          if (overlapping.start > cap.startSec + 0.15 &&
-              overlapping.start < cap.endSec - 0.15) {
-            cap.startSec = overlapping.start;
-            changed = true;
-          }
-        } else {
-          final prevEnd = i > 0 ? captions[i - 1].endSec : 0.0;
-          ({double start, double end})? targetSpan;
-          for (final sp in speechSpans) {
-            if (sp.end > prevEnd + 0.05 &&
-                sp.start >= cap.startSec - 2.0 &&
-                sp.start <= cap.startSec + 32.0) {
-              targetSpan = sp;
-              break;
+        if (speechSpans.isNotEmpty) {
+          const double maxGentleTrimSec = 1.20;
+          const double maxLocalNudgeSec = 0.85;
+          const double minCaptionDurSec = 0.30;
+
+          for (int i = 0; i < captions.length; i++) {
+            final cap = captions[i];
+            final capDur = (cap.endSec - cap.startSec).clamp(0.25, 30.0);
+            final minAllowedStart = i > 0 ? captions[i - 1].endSec : 0.0;
+            final maxAllowedEnd = (i + 1 < captions.length)
+                ? captions[i + 1].startSec
+                : totalDur;
+
+            // Find all speech spans overlapping this caption
+            ({double start, double end})? firstOverlap;
+            ({double start, double end})? lastOverlap;
+            for (final sp in speechSpans) {
+              if (sp.end > cap.startSec + 0.05 &&
+                  sp.start < cap.endSec - 0.05) {
+                firstOverlap ??= sp;
+                lastOverlap = sp;
+              }
+            }
+
+            if (firstOverlap != null && lastOverlap != null) {
+              // Gentle lead-in trim (only when caption starts in dead silence <= 1.2s before speech)
+              final leadTrim = firstOverlap.start - cap.startSec;
+              if (leadTrim > 0.12 &&
+                  leadTrim <= maxGentleTrimSec &&
+                  firstOverlap.start >= minAllowedStart &&
+                  (cap.endSec - firstOverlap.start) >= minCaptionDurSec) {
+                cap.startSec = firstOverlap.start;
+                changed = true;
+              }
+              // Gentle trailing trim (only when caption lingers in dead silence <= 1.2s after speech)
+              final tailTrim = cap.endSec - lastOverlap.end;
+              if (tailTrim > 0.18 &&
+                  tailTrim <= maxGentleTrimSec &&
+                  lastOverlap.end <= maxAllowedEnd &&
+                  (lastOverlap.end - cap.startSec) >= minCaptionDurSec) {
+                cap.endSec = lastOverlap.end;
+                changed = true;
+              }
+            } else {
+              // Caption lies inside a detected quiet gap: ONLY nudge if a speech span is
+              // within ±0.85s AND fits strictly between [prevEnd, nextStart]. Never jump far!
+              ({double start, double end})? nearbySpan;
+              double bestDist = double.infinity;
+              for (final sp in speechSpans) {
+                if (sp.end <= minAllowedStart + 0.05) continue;
+                if (sp.start >= maxAllowedEnd - minCaptionDurSec) continue;
+                final dist = (sp.start - cap.startSec).abs();
+                if (dist <= maxLocalNudgeSec && dist < bestDist) {
+                  bestDist = dist;
+                  nearbySpan = sp;
+                }
+              }
+              if (nearbySpan != null) {
+                final newStart = math.max(nearbySpan.start, minAllowedStart);
+                final maxEnd = math.min(
+                  math.min(nearbySpan.end, maxAllowedEnd),
+                  newStart + capDur,
+                );
+                if (maxEnd >= newStart + minCaptionDurSec &&
+                    (newStart - cap.startSec).abs() <= maxLocalNudgeSec) {
+                  cap.startSec = newStart;
+                  cap.endSec = maxEnd;
+                  changed = true;
+                }
+              }
             }
           }
-          if (targetSpan != null) {
-            final newStart = math.max(targetSpan.start, prevEnd);
-            final maxEnd = math.min(targetSpan.end, newStart + capDur);
-            if (maxEnd > newStart + 0.2) {
-              cap.startSec = newStart;
-              cap.endSec = maxEnd;
-              changed = true;
-            }
+        }
+      }
+
+      // 2. Final strict monotonicity guarantee (zero out-of-order or overlapping captions)
+      for (int i = 1; i < captions.length; i++) {
+        if (captions[i].startSec < captions[i - 1].endSec) {
+          captions[i].startSec = captions[i - 1].endSec;
+          if (captions[i].endSec < captions[i].startSec + 0.15) {
+            captions[i].endSec = captions[i].startSec + 0.15;
           }
+          changed = true;
         }
       }
 
       if (changed) {
         await saveCaptionsToSrt(srtPath, captions);
       }
-    } catch (_) {}
+    } catch (_) {
+      if (changed) {
+        try {
+          await saveCaptionsToSrt(srtPath, captions);
+        } catch (_) {}
+      }
+    }
   }
 
   // =========================================================================
@@ -3556,13 +3644,18 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
           int.parse(m.group(8)!) / 1000.0;
       final txt = lines.sublist(timeLineIdx + 1).join('\n');
 
+      final safeStart = start < 0.0 ? 0.0 : start;
       items.add(CaptionItem(
         id: 'cap_${DateTime.now().microsecondsSinceEpoch}_${idx++}',
-        startSec: start,
-        endSec: end > start ? end : start + 0.5,
+        startSec: safeStart,
+        endSec: end > safeStart + 0.04 ? end : safeStart + 0.5,
         text: txt,
       ));
     }
+    items.sort((a, b) {
+      final cmp = a.startSec.compareTo(b.startSec);
+      return cmp != 0 ? cmp : a.endSec.compareTo(b.endSec);
+    });
     return items;
   }
 
@@ -3613,22 +3706,34 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
 
       final totalDur = (cap.endSec - cap.startSec).clamp(0.2, 9999.0);
       final totalWords = words.length;
+      final weights = [for (final w in words) (w.length + 1).toDouble()];
+      final totalWeight = weights.fold<double>(0.0, (sum, w) => sum + w);
       double cursor = cap.startSec;
 
       for (int i = 0; i < totalWords; i += maxWords) {
         final endIdx = (i + maxWords).clamp(0, totalWords);
         final slice = words.sublist(i, endIdx);
-        final sliceDur = totalDur * (slice.length / totalWords);
-        final nextEnd =
+        double sliceWeight = 0.0;
+        for (int k = i; k < endIdx; k++) {
+          sliceWeight += weights[k];
+        }
+        final sliceDur = totalWeight > 0
+            ? totalDur * (sliceWeight / totalWeight)
+            : totalDur * (slice.length / totalWords);
+        final rawEnd =
             (endIdx == totalWords) ? cap.endSec : (cursor + sliceDur);
+        final actualEnd = rawEnd > cursor + 0.04
+            ? rawEnd
+            : math.min(cap.endSec, cursor + 0.04);
+        final safeEnd = actualEnd > cursor ? actualEnd : (cursor + 0.02);
 
         chunked.add(CaptionItem(
           id: 'cap_${DateTime.now().microsecondsSinceEpoch}_${idCounter++}',
           startSec: cursor,
-          endSec: nextEnd,
+          endSec: safeEnd,
           text: slice.join(' '),
         ));
-        cursor = nextEnd;
+        cursor = safeEnd;
       }
     }
 
@@ -3967,7 +4072,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
 
     const regionalRomanGuides = <String, String>{
       'skr-roman':
-          'Target output: Natural Pakistani ROMAN SARAIKI (everyday WhatsApp/YouTube Latin script, NO diacritics). '
+          'Target output: Natural Pakistani ROMAN SARAIKI (100% pure ASCII A-Z/a-z Latin script — NEVER output ݙ, ݨ, ٻ, ڳ, ڄ or any Urdu/Arabic letters or diacritics). '
           'Note: Whisper drafted the audio using Urdu phonetics — carefully reconstruct authentic Saraiki words (e.g., tsaan/tusan, asaan, maikun, tainkun, theesi, wanjna, kithaan, kyun, hik, bahaun, theek, gal, chalo) and keep spoken English words in standard English spelling.',
       'ps-roman':
           'Target output: Natural ROMAN PASHTO (everyday Pakistani/Afghan Latin script, NO diacritics). '
@@ -4161,30 +4266,43 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     'skr-roman': {
       'تساں': 'tusan', 'تُساں': 'tusan', 'اساں': 'asaan', 'اَساں': 'asaan',
       'میکوں': 'maikun', 'تیکوں': 'tainkun', 'ساکوں': 'saakun', 'تہاکوں': 'tuhakun',
-      'انہاں': 'unhaan', 'انکوں': 'unkun', 'تھیسی': 'theesi', 'تھیا': 'thiya',
-      'تھئی': 'thayi', 'تھئے': 'thaye', 'تھی': 'thee', 'تھیندے': 'theende',
-      'ونج': 'wanj', 'ونجݨ': 'wanjan', 'ونجنا': 'wanjna', 'ویندا': 'wenda',
-      'ویندی': 'wendi', 'ویندے': 'wende', 'گیا': 'gaya', 'آیا': 'aaya',
+      'جیکوں': 'jaikun', 'کیکوں': 'kaikun', 'انہاں': 'unhaan', 'انکوں': 'unkun',
+      'تھیسی': 'theesi', 'تھیا': 'thiya', 'تھئی': 'thayi', 'تھئے': 'thaye',
+      'تھی': 'thee', 'تھیندے': 'theende', 'تھیندا': 'theenda', 'تھیندی': 'theendi',
+      'تھیوݨ': 'theewan', 'ونج': 'wanj', 'ونجݨ': 'wanjan', 'ونجنا': 'wanjna',
+      'ویندا': 'wenda', 'ویندی': 'wendi', 'ویندے': 'wende', 'گیا': 'gaya',
+      'ڳیا': 'gaya', 'ڳئی': 'gayi', 'ڳئے': 'gaye', 'آیا': 'aaya', 'آوݨ': 'aawan',
       'کتھاں': 'kithaan', 'کتھ': 'kith', 'کیویں': 'kivein', 'کینج': 'kenj',
-      'کیوں': 'kyun', 'کݙاں': 'kadaan', 'کون': 'kaun', 'کیا': 'kya',
-      'ہک': 'hik', 'ݙو': 'do', 'ترے': 'tray', 'چار': 'chaar', 'پنج': 'panj',
-      'ٻہوں': 'bahoon', 'بہوں': 'bahoon', 'ٻیا': 'biya', 'ٻئے': 'baye',
-      'ڳالھ': 'gaalh', 'گالھ': 'gaalh', 'ڳالھیں': 'gaalhein', 'سئیں': 'saeen',
-      'سائیں': 'saeen', 'بھرا': 'bhira', 'بھراوو': 'bhirawo', 'سنگتی': 'sangti',
+      'کیوں': 'kyun', 'کݙاں': 'kadaan', 'کݙاہیں': 'kadaheen', 'تݙاں': 'tadaan',
+      'کون': 'kaun', 'کیا': 'kya', 'وݙا': 'wadda', 'وݙی': 'waddi', 'وݙے': 'wadde',
+      'ہک': 'hik', 'ہکا': 'hika', 'ہکو': 'hiko', 'ݙو': 'do', 'ترے': 'tray', 'چار': 'chaar', 'پنج': 'panj',
+      'ٻہوں': 'bahoon', 'بہوں': 'bahoon', 'ٻیا': 'biya', 'ٻئی': 'bayi', 'ٻئے': 'baye',
+      'ٻال': 'baal', 'ٻالاں': 'baalan', 'ٻاہر': 'bahar', 'ٻیٹھا': 'baitha', 'ٻیٹھی': 'baithi', 'ٻیٹھے': 'baithe',
+      'ڳالھ': 'gaalh', 'گالھ': 'gaalh', 'ڳالھیں': 'gaalhein', 'ڳھن': 'ghin', 'ڳھنݨ': 'ghinan',
+      'سئیں': 'saeen', 'سائیں': 'saeen', 'بھرا': 'bhira', 'بھراوو': 'bhirawo', 'سنگتی': 'sangti',
       'یار': 'yaar', 'چنگا': 'changa', 'چنگی': 'changi', 'چنگے': 'change',
-      'ول': 'wal', 'ہݨ': 'hun', 'ہن': 'hun', 'اڄ': 'ajj', 'کلھ': 'kalh',
-      'ڈیکھ': 'dekh', 'ݙیکھ': 'dekh', 'ݙیکھو': 'dekho', 'ڈیکھو': 'dekho',
+      'ول': 'wal', 'ہݨ': 'hun', 'ہن': 'hun', 'اڄ': 'ajj', 'اڄوکا': 'ajoka', 'کلھ': 'kalh',
+      'ڈیکھ': 'dekh', 'ݙیکھ': 'dekh', 'ݙیکھو': 'dekho', 'ڈیکھو': 'dekho', 'ݙیکھݨ': 'dekhan',
+      'ݙے': 'de', 'ݙتا': 'ditta', 'ݙتی': 'ditti', 'ݙتے': 'ditte', 'ݙیندا': 'denda', 'ݙیندی': 'dendi', 'ݙیندے': 'dende',
+      'ݙیوݨ': 'dewan', 'ݙیو': 'dewo', 'ݙینہہ': 'deenh', 'ݙینہ': 'deenh', 'ݙکھ': 'dukh',
+      'ݙس': 'das', 'ݙسا': 'dasa', 'ݙسیا': 'dasya', 'ݙسیندے': 'dasende', 'ݙاڈھا': 'dadha', 'ݙاڈھی': 'dadhi',
+      'ݙر': 'dar', 'ݙرنا': 'darna', 'ڄاݨ': 'jaan', 'ڄاݨدا': 'jaanda', 'ڄاݨدی': 'jaandi', 'ڄاݨدے': 'jaande',
       'آکھ': 'aakh', 'آکھیا': 'aakhya', 'آہدے': 'aahde', 'سݨ': 'sun',
-      'سݨو': 'suno', 'کرو': 'karo', 'کریندے': 'karende', 'کریندا': 'karenda',
-      'کریندی': 'karendi', 'کیتا': 'keeta', 'کیتی': 'keeti', 'کیتے': 'keete',
+      'سݨو': 'suno', 'سݨا': 'suna', 'سݨیا': 'sunya', 'کرو': 'karo', 'کرݨ': 'karan',
+      'کریندے': 'karende', 'کریندا': 'karenda', 'کریندی': 'karendi',
+      'کیتا': 'keeta', 'کیتی': 'keeti', 'کیتے': 'keete', 'سڳدا': 'sagda', 'سڳدی': 'sagdi', 'سڳدے': 'sagde',
       'کوئی': 'koi', 'کجھ': 'kujh', 'سب': 'sab', 'سارا': 'saara',
-      'نہیں': 'nahi', 'کائنی': 'kaini', 'کوئنی': 'koini', 'ہے': 'hai',
-      'ہئی': 'hayi', 'ہئے': 'haye', 'ہا': 'haa',
-      'تہاݙا': 'tuhada', 'تہاڈا': 'tuhada', 'ساݙا': 'saada', 'ساڈا': 'saada',
-      'میݙا': 'maida', 'میڈا': 'maida', 'تیݙا': 'taida', 'تیڈا': 'taida',
+      'نہیں': 'nahi', 'کائنی': 'kaini', 'کوئنی': 'koini', 'ہے': 'hai', 'اے': 'ae',
+      'ہئی': 'hayi', 'ہئے': 'haye', 'ہا': 'haa', 'پیا': 'piya', 'پئی': 'payi', 'پئے': 'paye',
+      'تہاݙا': 'tuhada', 'تہاڈا': 'tuhada', 'تہاݙی': 'tuhadi', 'تہاڈی': 'tuhadi', 'تہاݙے': 'tuhade', 'تہاڈے': 'tuhade',
+      'تساݙا': 'tusada', 'تساݙی': 'tusadi', 'تساݙے': 'tusade',
+      'ساݙا': 'saada', 'ساڈا': 'saada', 'ساݙی': 'saadi', 'ساڈی': 'saadi', 'ساݙے': 'saade', 'ساڈے': 'saade',
+      'میݙا': 'maida', 'میڈا': 'maida', 'میݙی': 'maidi', 'میڈی': 'maidi', 'میݙے': 'maide', 'میڈے': 'maide',
+      'تیݙا': 'taida', 'تیڈا': 'taida', 'تیݙی': 'taidi', 'تیڈی': 'taidi', 'تیݙے': 'taide', 'تیڈے': 'taide',
+      'نال': 'naal', 'کول': 'kol', 'کولوں': 'kolon', 'توں': 'ton', 'تیں': 'tain', 'وی': 'vi',
       'اتھاں': 'ithaan', 'اوتھاں': 'uthaan', 'وت': 'wat', 'پھر': 'phir',
       'شکریہ': 'shukriya', 'مہربانی': 'meherbani', 'سلام': 'salam',
-      'خوش': 'khush', 'وسدے': 'wasde', 'رہو': 'raho', 'چلو': 'chalo',
+      'خوش': 'khush', 'وسدے': 'wasde', 'رہو': 'raho', 'رہوݨ': 'rehwan', 'چلو': 'chalo',
       'ویڈیو': 'video', 'چینل': 'channel', 'سبسکرائب': 'subscribe',
     },
     'pa-roman': {
@@ -4426,6 +4544,42 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     }).join('\n');
   }
 
+  /// Subtle Hinglish spelling preferences (keeps spoken Hindustani natural for Hindi/Hinglish creators)
+  static String _applyHinglishStyleTweaks(String input) {
+    const hinglishTweaks = <String, String>{
+      'bohot': 'bahut',
+      'kyunke': 'kyunki',
+      'thora': 'thoda',
+      'thori': 'thodi',
+      'thore': 'thode',
+      'bara': 'bada',
+      'bari': 'badi',
+      'bare': 'bade',
+      'aik': 'ek',
+      'wapis': 'wapas',
+      'samajh': 'samajh',
+      'pehle': 'pehle',
+      'lekin': 'lekin',
+      'balke': 'balki',
+      'halanke': 'halanki',
+      'taake': 'taki',
+      'tareeqa': 'tarika',
+      'tareeqe': 'tarike',
+      'zaroori': 'zaruri',
+      'zaroor': 'zarur',
+      'shukriya': 'shukriya',
+    };
+    return input.replaceAllMapped(RegExp(r'\b[A-Za-z]+\b'), (m) {
+      final word = m.group(0)!;
+      final rep = hinglishTweaks[word.toLowerCase()];
+      if (rep == null) return word;
+      if (word[0] == word[0].toUpperCase() && rep[0] == rep[0].toLowerCase()) {
+        return rep[0].toUpperCase() + rep.substring(1);
+      }
+      return rep;
+    });
+  }
+
   static String _finalizeRomanLineForLanguage(String input, String languageCode) {
     if (input.trim().isEmpty) return input;
     if (languageCode == 'ur-roman') {
@@ -4439,6 +4593,9 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     }
     // 3. Fallback Perso-Arabic phonetic romanizer + diacritic cleaner
     out = _finalizeRomanUrduLine(out);
+    if (languageCode == 'hi-roman') {
+      out = _applyHinglishStyleTweaks(out);
+    }
     return out;
   }
 
@@ -4448,6 +4605,19 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
   ) async {
     if (languageCode == 'ur-roman') {
       await _convertSrtToRomanUrdu(srtPath);
+      return;
+    }
+    if (languageCode == 'hi-roman') {
+      // Because hi-roman routes Whisper through 'ur' for exact Hindustani timing,
+      // run the full 4,700+ word dictionary + Zero-Key English Loanword Auto-Detector,
+      // plus Devanagari fallback (if any) & Hinglish style tweaks!
+      await _convertSrtToRomanUrdu(srtPath);
+      final captions = await loadCaptionsFromSrt(srtPath);
+      if (captions.isEmpty) return;
+      for (final cap in captions) {
+        cap.text = _finalizeRomanLineForLanguage(cap.text, 'hi-roman');
+      }
+      await saveCaptionsToSrt(srtPath, captions);
       return;
     }
     final captions = await loadCaptionsFromSrt(srtPath);
@@ -4466,8 +4636,10 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
 
     // Pass 1: Collect unique Urdu-script words not yet in our curated dictionary
     final unknownUrduWords = <String>{};
+    final persoArabicRx = RegExp(
+        r'[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]');
     for (final cap in captions) {
-      if (RegExp(r'[\u0600-\u06FF]').hasMatch(cap.text)) {
+      if (persoArabicRx.hasMatch(cap.text)) {
         _urduToRoman(cap.text, outUnknownWords: unknownUrduWords);
       }
     }
@@ -4684,9 +4856,15 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     if (input.trim().isEmpty) return input;
     String s = input;
 
-    // 1. Convert any remaining Urdu / Arabic script characters first
-    if (RegExp(r'[\u0600-\u06FF]').hasMatch(s)) {
+    // 1. Convert any remaining Urdu / Saraiki / Pashto / Sindhi / Arabic script characters
+    // (including Arabic Supplement U+0750-U+077F such as ݙ/ݨ, Extended-A U+08A0-U+08FF, and Presentation Forms)
+    final fullPersoArabicRx = RegExp(
+        r'[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]');
+    if (fullPersoArabicRx.hasMatch(s)) {
       s = _urduToRoman(s, extraEnglishMap: extraEnglishMap);
+    }
+    if (RegExp(r'[\u0900-\u0D7F]').hasMatch(s)) {
+      s = _indicToRoman(s);
     }
 
     // 2. Strip Unicode diacritics produced by academic romanizers (Google dt=rm etc.)
@@ -4770,6 +4948,14 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       }
       return rep;
     });
+
+    // 4. Zero-Leak Roman Safety Net: strip any invisible bidi/joiner marks & any stray non-Latin script
+    // characters so Urdu/Saraiki/Arabic alphabets can NEVER leak inside ABC Roman captions!
+    s = s
+        .replaceAll(RegExp(r'[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]'), '')
+        .replaceAll(
+            RegExp(r'[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u0900-\u0D7F\uFB50-\uFDFF\uFE70-\uFEFF]'),
+            '');
 
     return s.replaceAll(RegExp(r'\s{2,}'), ' ').trim();
   }
@@ -6108,29 +6294,44 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       'بھ': 'bh', 'پھ': 'ph', 'تھ': 'th', 'ٹھ': 'th', 'جھ': 'jh',
       'چھ': 'chh', 'دھ': 'dh', 'ڈھ': 'dh', 'ڑھ': 'rh', 'کھ': 'kh',
       'گھ': 'gh', 'لھ': 'lh', 'مھ': 'mh', 'نھ': 'nh',
+      // Saraiki / Sindhi / Punjabi aspirated extended digraphs
+      'ݙھ': 'dh', 'ٻھ': 'bh', 'ڄھ': 'jh', 'ڳھ': 'gh', 'ݨھ': 'nh', 'ڻھ': 'nh',
     };
 
     const charMap = <String, String>{
-      'آ': 'aa', 'ا': 'a', 'أ': 'a', 'إ': 'i', 'ب': 'b', 'پ': 'p', 'ت': 't',
-      'ٹ': 't', 'ث': 's', 'ج': 'j', 'چ': 'ch', 'ح': 'h', 'خ': 'kh', 'د': 'd',
-      'ڈ': 'd', 'ذ': 'z', 'ر': 'r', 'ڑ': 'r', 'ز': 'z', 'ژ': 'zh', 'س': 's',
-      'ش': 'sh', 'ص': 's', 'ض': 'z', 'ط': 't', 'ظ': 'z', 'ع': 'a', 'غ': 'gh',
-      'ف': 'f', 'ق': 'q', 'ک': 'k', 'ك': 'k', 'گ': 'g', 'ل': 'l', 'م': 'm',
-      'ن': 'n', 'ں': 'n', 'و': 'o', 'ؤ': 'o', 'ہ': 'h', 'ھ': 'h', 'ه': 'h',
-      'ۃ': 'a', 'ء': '', 'ئ': 'i', 'ی': 'i', 'ي': 'i', 'ے': 'e',
+      'آ': 'aa', 'ا': 'a', 'أ': 'a', 'إ': 'i', 'ٱ': 'a', 'ٲ': 'a', 'ٳ': 'a', 'ٵ': 'a',
+      'ب': 'b', 'پ': 'p', 'ت': 't', 'ٹ': 't', 'ث': 's', 'ج': 'j', 'چ': 'ch',
+      'ح': 'h', 'خ': 'kh', 'د': 'd', 'ڈ': 'd', 'ذ': 'z', 'ر': 'r', 'ڑ': 'r',
+      'ز': 'z', 'ژ': 'zh', 'س': 's', 'ش': 'sh', 'ص': 's', 'ض': 'z', 'ط': 't',
+      'ظ': 'z', 'ع': 'a', 'غ': 'gh', 'ف': 'f', 'ق': 'q', 'ک': 'k', 'ك': 'k',
+      'گ': 'g', 'ل': 'l', 'م': 'm', 'ن': 'n', 'ں': 'n', 'و': 'o', 'ؤ': 'o',
+      'ہ': 'h', 'ھ': 'h', 'ه': 'h', 'ۃ': 'a', 'ۂ': 'a', 'ە': 'a', 'ۀ': 'a',
+      'ء': '', 'ئ': 'i', 'ی': 'i', 'ي': 'i', 'ے': 'e', 'ۓ': 'e',
       '؟': '?', '۔': '.', '،': ',', '؛': ';',
-      // Pashto, Sindhi, Saraiki & Balochi extended Perso-Arabic characters
-      'ټ': 't', 'ډ': 'd', 'ړ': 'r', 'ڼ': 'n', 'ږ': 'zh', 'ښ': 'sh', 'ځ': 'dz', 'څ': 'ts',
-      'ې': 'e', 'ۍ': 'ai', 'ٻ': 'b', 'ڀ': 'bh', 'ٺ': 'th', 'ٿ': 'th',
-      'ڦ': 'ph', 'ڳ': 'g', 'ڱ': 'ng', 'ݨ': 'n', 'ڄ': 'j', 'ڇ': 'chh', 'ڌ': 'dh', 'ڏ': 'd',
-      'ڙ': 'r', 'ڪ': 'k', '۾': 'mein', 'ڻ': 'n', 'ڃ': 'ny',
+      // Saraiki, Sindhi, Pashto, Shahmukhi Punjabi, Balochi & Arabic Supplement (U+0750-U+077F / U+08A0-U+08FF)
+      'ݙ': 'd', 'ݨ': 'n', 'ݩ': 'n', 'ٻ': 'b', 'ڄ': 'j', 'ڳ': 'g', 'ࣇ': 'l',
+      'ټ': 't', 'ٽ': 't', 'ٺ': 'th', 'ٿ': 'th', 'ڀ': 'bh', 'ڦ': 'ph',
+      'ډ': 'd', 'ڊ': 'd', 'ڌ': 'dh', 'ڍ': 'dh', 'ڏ': 'd', 'ۮ': 'd', 'ݚ': 'd',
+      'ړ': 'r', 'ڔ': 'r', 'ڕ': 'r', 'ږ': 'zh', 'ڗ': 'zh', 'ڙ': 'r', 'ۯ': 'r', 'ݫ': 'r', 'ݬ': 'r',
+      'ڼ': 'n', 'ڻ': 'n', 'ڹ': 'n', 'ڽ': 'n', 'ڃ': 'ny', 'ڱ': 'ng', 'ڭ': 'ng',
+      'ښ': 'sh', 'ݜ': 'sh', 'ځ': 'dz', 'څ': 'ts', 'ڇ': 'chh', 'ڿ': 'ch',
+      'ڪ': 'k', 'ګ': 'k', 'ڬ': 'k', 'ڰ': 'g', 'ڲ': 'g', 'ڴ': 'g',
+      'ڵ': 'l', 'ڶ': 'l', 'ڷ': 'l', 'ڸ': 'l',
+      'ې': 'e', 'ۍ': 'ai', 'ێ': 'e', 'ۑ': 'i',
+      'ۆ': 'o', 'ۇ': 'u', 'ۈ': 'u', 'ۉ': 'u', 'ۊ': 'o', 'ۋ': 'v', 'ۄ': 'o', 'ۅ': 'o',
+      '۾': 'mein', 'ݐ': 'b', 'ݑ': 'b', 'ݒ': 'p', 'ݓ': 'p', 'ݔ': 'p', 'ݕ': 'p', 'ݖ': 'p',
+      // Urdu / Persian / Arabic digits -> ASCII 0-9
+      '۰': '0', '۱': '1', '۲': '2', '۳': '3', '۴': '4', '۵': '5', '۶': '6', '۷': '7', '۸': '8', '۹': '9',
+      '٠': '0', '١': '1', '٢': '2', '٣': '3', '٤': '4', '٥': '5', '٦': '6', '٧': '7', '٨': '8', '٩': '9',
     };
 
-    const urduVowels = {'آ', 'ا', 'أ', 'إ', 'و', 'ؤ', 'ی', 'ي', 'ے', 'ئ', 'ع'};
+    const urduVowels = {
+      'آ', 'ا', 'أ', 'إ', 'ٱ', 'و', 'ؤ', 'ۆ', 'ۇ', 'ۈ', 'ۄ', 'ی', 'ي', 'ے', 'ۓ', 'ې', 'ۍ', 'ێ', 'ئ', 'ع',
+    };
 
     String normalizeUrdu(String w) {
       return w
-          .replaceAll(RegExp(r'[\u064B-\u065F\u0670\u0640]'), '')
+          .replaceAll(RegExp(r'[\u064B-\u065F\u0670\u0640\u200B-\u200F\u202A-\u202E\u2066-\u2069]'), '')
           .replaceAll('ك', 'ک')
           .replaceAll('ي', 'ی')
           .replaceAll('ى', 'ی')
@@ -6148,6 +6349,12 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
 
       for (int i = 0; i < core.length; i++) {
         final ch = core[i];
+        // Preserve already-Latin/ASCII characters verbatim inside mixed tokens (e.g. "meeݙe" -> "meede")
+        if (ch.codeUnitAt(0) < 128) {
+          buf.write(ch);
+          consRun = 0;
+          continue;
+        }
         final isFirst = i == 0;
         final isLast = i == core.length - 1;
         final next = !isLast ? core[i + 1] : '';
@@ -6254,13 +6461,16 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
           .replaceAll('aaa', 'aa');
     }
 
-    final punctRx = RegExp(r'^([^\w\u0600-\u06FF]*)(.*?)([^\w\u0600-\u06FF]*)$');
+    final scriptRx = RegExp(
+        r'[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]');
+    final punctRx = RegExp(
+        r'^([^\w\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]*)(.*?)([^\w\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]*)$');
 
     return input.split('\n').map((rawLine) {
       String line = normalizeUrdu(rawLine);
 
       // 1. Multi-word phrase pre-pass (longest phrases matched first!)
-      if (RegExp(r'[\u0600-\u06FF]').hasMatch(line)) {
+      if (scriptRx.hasMatch(line)) {
         for (final entry in phraseMap.entries) {
           if (line.contains(entry.key)) {
             line = line.replaceAll(entry.key, entry.value);
@@ -6271,7 +6481,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       // 2. Single-word dictionary + suffix stemmer + phonetic fallback
       return line.split(RegExp(r'\s+')).map((rawWord) {
         if (rawWord.isEmpty) return '';
-        if (!RegExp(r'[\u0600-\u06FF]').hasMatch(rawWord)) {
+        if (!scriptRx.hasMatch(rawWord)) {
           return rawWord;
         }
 
