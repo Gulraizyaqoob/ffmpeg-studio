@@ -14,6 +14,7 @@ class AiToolsService {
 
   static String geminiApiKey = Platform.environment['GEMINI_API_KEY'] ?? '';
   static bool enableGeminiProofread = false;
+  static bool enableAutoEmojis = false;
   static String lastCaptionReport = '';
 
   static bool get isCancelRequested => _cancelRequested;
@@ -54,6 +55,9 @@ class AiToolsService {
         if (data['enableGeminiProofread'] is bool) {
           enableGeminiProofread = data['enableGeminiProofread'] as bool;
         }
+        if (data['enableAutoEmojis'] is bool) {
+          enableAutoEmojis = data['enableAutoEmojis'] as bool;
+        }
       }
     } catch (_) {}
   }
@@ -65,6 +69,7 @@ class AiToolsService {
         jsonEncode({
           'geminiApiKey': geminiApiKey.trim(),
           'enableGeminiProofread': enableGeminiProofread,
+          'enableAutoEmojis': enableAutoEmojis,
         }),
         encoding: utf8,
       );
@@ -522,6 +527,7 @@ class AiToolsService {
     String modelSize = 'small',
     bool burnIntoVideo = false,
     int maxWordsPerCaption = 4,
+    bool? includeEmojis,
     void Function(String msg, double progress)? onProgress,
   }) async {
     _cancelRequested = false;
@@ -677,22 +683,26 @@ class AiToolsService {
       String geminiNote = '';
       lastCaptionReport = '';
       final hasGemini = enableGeminiProofread && geminiApiKey.trim().isNotEmpty;
+      final useEmojis = includeEmojis ?? enableAutoEmojis;
+      bool geminiSucceeded = false;
 
       if (hasGemini) {
         final langLabel = supportedLanguages[language] ?? language;
         onProgress?.call(
-            'Gemini 1-to-1 Sync-Lock ($langLabel): refining without moving timestamps...',
+            'Gemini 1-to-1 Sync-Lock ($langLabel${useEmojis ? " + Emojis" : ""}): refining without moving timestamps...',
             0.90);
         final textStatus = await _proofreadSrtWithGemini(
           finalSrtPath,
           languageCode: language,
+          includeEmojis: useEmojis,
           onProgress: (msg, pVal) {
             onProgress?.call(msg, (0.90 + pVal * 0.09).clamp(0.90, 0.99));
           },
         );
         if (!textStatus.startsWith('Gemini Error')) {
-          lastCaptionReport = textStatus;
-          geminiNote = ' ($textStatus)';
+          geminiSucceeded = true;
+          lastCaptionReport = useEmojis ? '$textStatus + Emojis' : textStatus;
+          geminiNote = ' ($lastCaptionReport)';
         } else {
           lastCaptionReport = textStatus;
           geminiNote = ' ($textStatus)';
@@ -720,6 +730,22 @@ class AiToolsService {
 
       if (maxWordsPerCaption > 0) {
         await _rechunkSrtByWords(finalSrtPath, maxWordsPerCaption);
+      }
+
+      // If Auto Emojis is enabled and Gemini did not run (offline mode or fallback),
+      // apply our Offline Smart Context Emoji Engine cleanly!
+      if (useEmojis && !geminiSucceeded) {
+        final capsForEmojis = await loadCaptionsFromSrt(finalSrtPath);
+        if (capsForEmojis.isNotEmpty) {
+          final addedCount = applySmartEmojisToCaptions(capsForEmojis);
+          if (addedCount > 0) {
+            await saveCaptionsToSrt(finalSrtPath, capsForEmojis);
+            lastCaptionReport = lastCaptionReport.isEmpty
+                ? 'Auto Emojis (+$addedCount)'
+                : '$lastCaptionReport + $addedCount Emojis';
+            geminiNote = ' ($lastCaptionReport)';
+          }
+        }
       }
 
       onProgress?.call(
@@ -1064,6 +1090,7 @@ class AiToolsService {
     List<CaptionItem> existingCaptions, {
     required String languageCode,
     String? videoPath,
+    bool? includeEmojis,
     void Function(String msg, double progress)? onProgress,
   }) async {
     _cancelRequested = false;
@@ -1102,6 +1129,7 @@ class AiToolsService {
       final textStatus = await _proofreadSrtWithGemini(
         tempSrtPath,
         languageCode: languageCode,
+        includeEmojis: includeEmojis ?? enableAutoEmojis,
         onProgress: (msg, pVal) {
           onProgress?.call(msg, (0.10 + pVal * 0.88).clamp(0.10, 0.98));
         },
@@ -1300,6 +1328,7 @@ class AiToolsService {
     List<CaptionItem> sourceCaptions, {
     required String targetLanguageCode,
     String? sourceLanguageCode,
+    bool? includeEmojis,
     void Function(String msg, double progress)? onProgress,
   }) async {
     _cancelRequested = false;
@@ -1396,10 +1425,16 @@ class AiToolsService {
                       ? '- Output MUST be in authentic Indian GURMUKHI Punjabi script (ਪੰਜਾਬੀ letters like ਤੁਸੀਂ ਕਿਵੇਂ ਹੋ, ਸਾਡਾ, ਵਧੀਆ, ਗੱਲ) — NEVER output Urdu/Shahmukhi script.\n'
                       : '- Output MUST be in authentic, natural native script for $targetLabel.\n'));
 
+          final wantEmojis = includeEmojis ?? enableAutoEmojis;
+          final emojiTrRule = wantEmojis
+              ? '- AUTO EMOJIS ENABLED: Add 1 natural, contextually relevant emoji (e.g. 🌍, 😂, 🔥, ❤️, 💰, 💡, 🎬, 😱, 👑, 🤲) to expressive lines where it genuinely matches the meaning. NEVER add more than 1 emoji per line and skip boring filler lines.\n'
+              : '';
+
           final prompt =
               'You are an expert professional subtitle translator.\n'
               'Translate ALL ${rawLines.length} subtitle lines from $srcLabel into natural, fluent, concise $targetLabel suitable for video captions.\n'
               '$romanRule'
+              '$emojiTrRule'
               '- Keep each translated subtitle concise so it fits nicely on screen.\n'
               '- STRICT 1-TO-1 SYNC-LOCK: There are EXACTLY ${rawLines.length} lines. NEVER merge or split lines. Line #k MUST translate ONLY input line #k.\n'
               '- Return a JSON array of EXACTLY ${rawLines.length} objects: [{"id": 1, "text": "..."}, ..., {"id": ${rawLines.length}, "text": "..."}].\n\n'
@@ -1497,6 +1532,18 @@ class AiToolsService {
           );
           if (freeRes != null && freeRes.length == batch.length) {
             translated = freeRes;
+            if (includeEmojis ?? enableAutoEmojis) {
+              String? prevEm;
+              translated = [
+                for (final ln in freeRes)
+                  () {
+                    final outLn =
+                        applySmartEmojisToLine(ln, avoidEmoji: prevEm);
+                    prevEm = _extractLastEmoji(outLn) ?? prevEm;
+                    return outLn;
+                  }()
+              ];
+            }
             freeLines += batch.length;
           }
         }
@@ -3756,6 +3803,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
   static Future<String> _proofreadSrtWithGemini(
     String srtPath, {
     String languageCode = 'auto',
+    bool includeEmojis = false,
     void Function(String msg, double progress)? onProgress,
   }) async {
     final key = geminiApiKey.trim();
@@ -3809,6 +3857,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
         final res = await _fetchGeminiProofreadBatch(
           rawLines,
           languageCode: languageCode,
+          includeEmojis: includeEmojis,
           sharedClient: client,
           preResolvedModels: discoveredModels,
           skippedModels: skippedModels,
@@ -3873,6 +3922,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       })> _fetchGeminiProofreadBatch(
     List<String> lines, {
     String languageCode = 'auto',
+    bool includeEmojis = false,
     HttpClient? sharedClient,
     List<String>? preResolvedModels,
     Set<String>? skippedModels,
@@ -3911,6 +3961,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
         lineCount: lines.length,
         syncRules: syncRules,
         numberedInput: numberedInput,
+        includeEmojis: includeEmojis,
       );
 
       String lastErr = 'No response';
@@ -4072,14 +4123,21 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     required int lineCount,
     required String syncRules,
     required String numberedInput,
+    bool includeEmojis = false,
   }) {
     final langLabel = supportedLanguages[languageCode] ?? languageCode;
+    final emojiBlock = includeEmojis
+        ? '\nAUTO EMOJIS (KALAKAR.IO STYLE — ENABLED):\n'
+            '- Add 1 natural, expressive, context-matched emoji to lines where it genuinely fits the spoken meaning (e.g., 🌍 for world/earth, 😂 for laughing/jokes, ❤️ for love/heart, 🔥 for hype/viral/fire, 💰 for money/business, 🧠 for mind/psychology, 💡 for tips/ideas, 👑 for king/winner, 😱 for shock/fear, 😢 for sadness/tears, 😡 for anger/fight, 🎬 for video/film, 🎵 for music, 🤲 for prayer/dua, 🔔 for subscribe).\n'
+            '- Place the emoji naturally at the end of the line (or beside the key word), NEVER use more than 1 emoji per line, avoid repeating the exact same emoji back-to-back, and leave plain filler/connector lines without emojis.\n'
+        : '';
+    final effectiveSyncRules = '$syncRules$emojiBlock';
 
     if (languageCode == 'ur-roman') {
       return 'You are an expert Pakistani Urdu & Roman Urdu subtitle editor.\n'
           'Read ALL $lineCount lines together for context, fix Whisper spelling mistakes, convert Urdu script into natural Pakistani Roman Urdu, and restore any spoken English words (like enter, attack, video, channel, mindset, etc.) into proper English spelling — strictly 1-to-1 line by line.\n\n'
           '$_romanUrduStyleGuide\n\n'
-          '$syncRules\n\n'
+          '$effectiveSyncRules\n\n'
           'INPUT LINES:\n$numberedInput';
     }
 
@@ -4131,7 +4189,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       return 'You are an expert native subtitle editor for $langLabel.\n'
           'Read ALL $lineCount Whisper lines together for full context, fix misheard speech-to-text errors, and convert each line into clean, natural Romanized text (strictly ASCII A-Z, a-z, 0-9, basic punctuation — NEVER output native script or accented diacritics) — strictly 1-to-1 line by line.\n\n'
           '${regionalRomanGuides[languageCode]}\n\n'
-          '$syncRules\n\n'
+          '$effectiveSyncRules\n\n'
           'INPUT LINES:\n$numberedInput';
     }
 
@@ -4161,14 +4219,380 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     if (regionalNativeGuides.containsKey(languageCode)) {
       return 'You are an expert native subtitle editor for $langLabel.\n'
           '${regionalNativeGuides[languageCode]}\n\n'
-          '$syncRules\n\n'
+          '$effectiveSyncRules\n\n'
           'INPUT LINES:\n$numberedInput';
     }
 
     return 'You are an expert multilingual subtitle proofreader for $langLabel.\n'
         'Fix ONLY spelling, punctuation, spacing, and obvious speech-to-text errors in the exact same language and script (do NOT translate), strictly 1-to-1 line by line.\n\n'
-        '$syncRules\n\n'
+        '$effectiveSyncRules\n\n'
         'INPUT LINES:\n$numberedInput';
+  }
+
+
+  // =========================================================================
+  // KALAKAR.IO-STYLE SMART CONTEXT EMOJI ENGINE (Offline + Gemini Hybrid)
+  // =========================================================================
+  static final RegExp emojiDetectRegex = RegExp(
+    r'[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{1F1E6}-\u{1F1FF}](?:\uFE0F|\u200D[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]\uFE0F?)*',
+    unicode: true,
+  );
+
+  static bool hasAnyEmoji(String text) => emojiDetectRegex.hasMatch(text);
+
+  static String? _extractLastEmoji(String text) {
+    final matches = emojiDetectRegex.allMatches(text).toList();
+    return matches.isEmpty ? null : matches.last.group(0);
+  }
+
+  /// Strips all emojis cleanly from a caption line while preserving spacing & punctuation
+  static String stripEmojisFromLine(String input) {
+    return input
+        .replaceAll(emojiDetectRegex, '')
+        .replaceAll('\uFE0F', '')
+        .replaceAll(RegExp(r' {2,}'), ' ')
+        .trim();
+  }
+
+  /// Multilingual Context Keyword -> Emoji Dictionary (English, Urdu, Roman Urdu, Hindi, Punjabi, Saraiki, Pashto, Sindhi)
+  static const Map<String, String> _contextEmojiKeywords = {
+    // World / Earth / Global
+    'world': '🌍', 'earth': '🌍', 'globe': '🌍', 'global': '🌍', 'planet': '🌍',
+    'duniya': '🌍', 'dunya': '🌍', 'دنیا': '🌍', 'عالم': '🌍', 'جہان': '🌍', 'زمین': '🌍', 'zameen': '🌍',
+    // Laughing / Funny / Joke / Comedy
+    'laugh': '😂', 'laughing': '😂', 'funny': '😂', 'joke': '😂', 'jokes': '😂',
+    'comedy': '😂', 'hilarious': '😂', 'haha': '😂', 'hahaha': '😂', 'lol': '😂',
+    'hans': '😂', 'hansi': '😂', 'hansna': '😂', 'hansa': '😂', 'mazaq': '😂', 'lateefa': '😂',
+    'ہنس': '😂', 'ہنسی': '😂', 'ہنسنا': '😂', 'ہنسا': '😂', 'مذاق': '😂', 'لطیفہ': '😂', 'کامیڈی': '😂',
+    'smile': '😊', 'muskura': '😊', 'muskurahat': '😊', 'مسکرا': '😊', 'مسکراہٹ': '😊',
+    // Love / Heart / Romance / Care
+    'love': '❤️', 'heart': '❤️', 'romance': '❤️', 'romantic': '❤️', 'crush': '❤️',
+    'pyar': '❤️', 'pyaar': '❤️', 'mohabbat': '❤️', 'ishq': '❤️', 'dil': '❤️', 'jaan': '❤️',
+    'پیار': '❤️', 'محبت': '❤️', 'عشق': '❤️', 'دل': '❤️', 'مینه': '❤️', 'چاہت': '❤️',
+    'broken': '💔', 'breakup': '💔', 'heartbreak': '💔', 'bewafa': '💔', 'بےوفا': '💔',
+    // Fire / Viral / Amazing / Hype / Hot
+    'fire': '🔥', 'viral': '🔥', 'trending': '🔥', 'lit': '🔥', 'epic': '🔥', 'insane': '🔥',
+    'crazy': '🔥', 'awesome': '🔥', 'amazing': '🔥', 'incredible': '🔥', 'killer': '🔥',
+    'aag': '🔥', 'zabardast': '🔥', 'shandar': '🔥', 'kamaal': '🔥', 'kamal': '🔥', 'behtareen': '🔥',
+    'آگ': '🔥', 'زبردست': '🔥', 'شاندار': '🔥', 'کمال': '🔥', 'بہترین': '🔥', 'وائرل': '🔥',
+    // Money / Rich / Business / Cash / Profit
+    'money': '💰', 'cash': '💰', 'dollar': '💰', 'dollars': '💰', 'rich': '💰', 'wealth': '💰',
+    'million': '💰', 'billion': '💰', 'profit': '💰', 'income': '💰', 'salary': '💰', 'earn': '💰',
+    'earning': '💰', 'business': '💼', 'invest': '📈', 'investment': '📈', 'bank': '🏦', 'price': '💰',
+    'paisa': '💰', 'paise': '💰', 'rupay': '💰', 'rupiya': '💰', 'daulat': '💰', 'ameer': '💰',
+    'munafa': '💰', 'karobar': '💼', 'tankhwah': '💰', 'crore': '💰', 'lakh': '💰',
+    'پیسہ': '💰', 'پیسے': '💰', 'روپے': '💰', 'ڈالر': '💰', 'دولت': '💰', 'امیر': '💰',
+    'منافع': '💰', 'کاروبار': '💼', 'تنخواہ': '💰', 'کروڑ': '💰', 'لاکھ': '💰', 'بینک': '🏦',
+    // King / Crown / Champion / Success / Trophy
+    'king': '👑', 'queen': '👑', 'royal': '👑', 'boss': '👑', 'legend': '👑', 'badshah': '👑', 'بادشاہ': '👑', 'ملکہ': '👑',
+    'win': '🏆', 'winner': '🏆', 'victory': '🏆', 'champion': '🏆', 'trophy': '🏆', 'success': '🏆', 'successful': '🏆',
+    'jeet': '🏆', 'jeetna': '🏆', 'kamyab': '🏆', 'kamyabi': '🏆', 'fatah': '🏆', 'inaam': '🏆',
+    'جیت': '🏆', 'جیتنا': '🏆', 'کامیاب': '🏆', 'کامیابی': '🏆', 'فتح': '🏆', 'انعام': '🏆',
+    // Brain / Mind / Psychology / Idea / Secret / Tip
+    'brain': '🧠', 'mind': '🧠', 'mindset': '🧠', 'psychology': '🧠', 'psychological': '🧠',
+    'mental': '🧠', 'think': '🤔', 'thinking': '🤔', 'smart': '🧠', 'genius': '🧠',
+    'dimagh': '🧠', 'zehan': '🧠', 'soch': '🤔', 'aqal': '🧠', 'nafsiyaat': '🧠',
+    'دماغ': '🧠', 'ذہن': '🧠', 'سوچ': '🤔', 'عقل': '🧠', 'نفسیات': '🧠',
+    'idea': '💡', 'ideas': '💡', 'tip': '💡', 'tips': '💡', 'trick': '💡', 'tricks': '💡', 'hack': '💡', 'solution': '💡',
+    'آئیڈیا': '💡', 'مشورہ': '💡', 'حل': '💡', 'طریقہ': '💡',
+    // Shock / Fear / Horror / Mystery / Detective / Crime
+    'shock': '😱', 'shocked': '😱', 'shocking': '😱', 'scary': '😱', 'horror': '😱', 'fear': '😱', 'terrifying': '😱',
+    'dar': '😱', 'khauf': '😱', 'hairan': '😱', 'hairat': '😱', 'achanak': '😱',
+    'ڈر': '😱', 'خوف': '😱', 'حیران': '😱', 'حیرت': '😱', 'خوفناک': '😱', 'اچانک': '😱',
+    'secret': '🤫', 'secrets': '🤫', 'raaz': '🤫', 'راز': '🤫', 'khufiya': '🤫', 'خفیہ': '🤫',
+    'mystery': '🕵️', 'detective': '🕵️', 'crime': '🚨', 'murder': '🚨', 'police': '🚓', 'suspect': '🕵️', 'clue': '🔍',
+    'پولیس': '🚓', 'جرم': '🚨', 'قتل': '🚨', 'تفتیش': '🕵️', 'ثبوت': '🔍', 'جاسوس': '🕵️',
+    // Warning / Danger / Mistake / Stop / Wrong
+    'warning': '⚠️', 'danger': '⚠️', 'dangerous': '⚠️', 'alert': '⚠️', 'risk': '⚠️', 'mistake': '⚠️', 'mistakes': '⚠️', 'error': '⚠️',
+    'khatra': '⚠️', 'khatarnak': '⚠️', 'ghalti': '⚠️', 'masla': '⚠️', 'problem': '⚠️',
+    'خطرہ': '⚠️', 'خطرناک': '⚠️', 'غلطی': '⚠️', 'مسئلہ': '⚠️', 'خبردار': '⚠️',
+    'stop': '🛑', 'ruk': '🛑', 'ruko': '🛑', 'رکو': '🛑',
+    // Sad / Cry / Pain / Tears / Alone
+    'sad': '😢', 'cry': '😢', 'crying': '😢', 'tears': '😢', 'pain': '😢', 'depressed': '😢', 'depression': '😢', 'lonely': '😢', 'alone': '😢',
+    'udaas': '😢', 'dukh': '😢', 'dard': '😢', 'gham': '😢', 'rona': '😢', 'roya': '😢', 'aansu': '😢', 'afsos': '😔', 'tanha': '😢',
+    'اداس': '😢', 'دکھ': '😢', 'درد': '😢', 'غم': '😢', 'رونا': '😢', 'آنسو': '😢', 'افسوس': '😔', 'تنہا': '😢',
+    // Angry / Rage / Fight / War
+    'angry': '😡', 'anger': '😡', 'rage': '😡', 'hate': '😡', 'fight': '🥊', 'war': '⚔️', 'attack': '⚔️', 'enemy': '😡',
+    'ghussa': '😡', 'nafrat': '😡', 'larai': '🥊', 'jang': '⚔️', 'dushman': '😡',
+    'غصہ': '😡', 'نفرت': '😡', 'لڑائی': '🥊', 'جنگ': '⚔️', 'دشمن': '😡',
+    // Video / YouTube / Music / Camera / Subscribe / Like / Comment
+    'video': '🎬', 'videos': '🎬', 'movie': '🎬', 'film': '🎬', 'cinema': '🎬', 'camera': '📸', 'photo': '📸', 'youtube': '📺', 'channel': '📺',
+    'ویڈیو': '🎬', 'فلم': '🎬', 'کیمرہ': '📸', 'تصویر': '📸', 'یوٹیوب': '📺', 'چینل': '📺',
+    'music': '🎵', 'song': '🎵', 'songs': '🎵', 'audio': '🎧', 'sound': '🔊', 'voice': '🎙️', 'podcast': '🎙️', 'mic': '🎙️',
+    'gaana': '🎵', 'moseeqi': '🎵', 'aawaz': '🔊', 'گانا': '🎵', 'موسیقی': '🎵', 'آواز': '🔊', 'میوزک': '🎵',
+    'subscribe': '🔔', 'bell': '🔔', 'notification': '🔔', 'سبسکرائب': '🔔', 'بیل': '🔔',
+    'like': '👍', 'thumbs': '👍', 'لائک': '👍', 'comment': '💬', 'comments': '💬', 'کمنٹ': '💬', 'share': '🔁', 'شیئر': '🔁',
+    // Tech / Phone / Laptop / AI / Rocket / Target
+    'phone': '📱', 'mobile': '📱', 'iphone': '📱', 'android': '📱', 'whatsapp': '📱', 'app': '📱',
+    'موبائل': '📱', 'فون': '📱', 'ایپ': '📱',
+    'computer': '💻', 'laptop': '💻', 'macbook': '💻', 'software': '💻', 'code': '💻', 'coding': '💻', 'website': '🌐', 'internet': '🌐',
+    'کمپیوٹر': '💻', 'لیپ': '💻', 'سافٹویئر': '💻', 'انٹرنیٹ': '🌐',
+    'ai': '🤖', 'robot': '🤖', 'gemini': '✨', 'magic': '✨', 'جادو': '✨', 'روبوٹ': '🤖',
+    'rocket': '🚀', 'launch': '🚀', 'boost': '🚀', 'growth': '🚀', 'grow': '🚀', 'fast': '⚡', 'speed': '⚡', 'power': '⚡', 'energy': '⚡',
+    'tez': '⚡', 'jaldi': '⚡', 'taqat': '💪', 'strong': '💪', 'powerfull': '💪', 'powerful': '💪', 'gym': '💪', 'fitness': '💪',
+    'تیز': '⚡', 'جلدی': '⚡', 'طاقت': '💪', 'مضبوط': '💪', 'محنت': '💪', 'ورزش': '💪',
+    'target': '🎯', 'goal': '🎯', 'goals': '🎯', 'focus': '🎯', 'ہدف': '🎯', 'مقصد': '🎯',
+    // Time / Clock
+    'time': '⏰', 'clock': '⏰', 'wait': '⏳', 'hour': '⏰', 'hours': '⏰', 'minute': '⏰', 'minutes': '⏰', 'deadline': '⏰', 'late': '⏰',
+    'waqt': '⏰', 'intezaar': '⏳', 'ghanta': '⏰', 'der': '⏰', 'وقت': '⏰', 'انتظار': '⏳', 'گھنٹہ': '⏰', 'دیر': '⏰',
+    // Food / Drinks / Water
+    'tea': '☕', 'coffee': '☕', 'chai': '☕', 'چائے': '☕',
+    'food': '🍽️', 'eat': '🍽️', 'hungry': '🍽️', 'dinner': '🍽️', 'lunch': '🍽️', 'breakfast': '🍳', 'biryani': '🍛', 'pizza': '🍕', 'burger': '🍔',
+    'khana': '🍽️', 'roti': '🍽️', 'bhook': '🍽️', 'کھانا': '🍽️', 'روٹی': '🍽️', 'بریانی': '🍛', 'بھوک': '🍽️',
+    'water': '💧', 'paani': '💧', 'پانی': '💧',
+    // Nature / Weather / Sky
+    'sun': '☀️', 'morning': '☀️', 'summer': '☀️', 'sooraj': '☀️', 'subah': '☀️', 'dhoop': '☀️', 'garmi': '☀️',
+    'سورج': '☀️', 'صبح': '☀️', 'دھوپ': '☀️', 'گرمی': '☀️',
+    'moon': '🌙', 'night': '🌙', 'sleep': '😴', 'dream': '💭', 'chaand': '🌙', 'raat': '🌙', 'neend': '😴', 'khwab': '💭',
+    'چاند': '🌙', 'رات': '🌙', 'نیند': '😴', 'خواب': '💭',
+    'rain': '🌧️', 'storm': '⛈️', 'baarish': '🌧️', 'toofan': '⛈️', 'بارش': '🌧️', 'طوفان': '⛈️',
+    'star': '⭐', 'stars': '⭐', 'taare': '⭐', 'ستارے': '⭐', 'flower': '🌸', 'phool': '🌸', 'پھول': '🌸',
+    // Travel / Home / Places / Faith / Prayer / Education / Gift
+    'car': '🚗', 'drive': '🚗', 'gaari': '🚗', 'گاڑی': '🚗',
+    'plane': '✈️', 'flight': '✈️', 'travel': '✈️', 'trip': '✈️', 'safar': '✈️', 'jahaaz': '✈️', 'سفر': '✈️', 'جہاز': '✈️',
+    'home': '🏠', 'house': '🏠', 'family': '👨‍👩‍👧‍👦', 'ghar': '🏠', 'گھر': '🏠', 'خاندان': '👨‍👩‍👧‍👦',
+    'pakistan': '🇵🇰', 'lahore': '🇵🇰', 'karachi': '🇵🇰', 'islamabad': '🇵🇰', 'پاکستان': '🇵🇰', 'لاہور': '🇵🇰', 'کراچی': '🇵🇰',
+    'allah': '🤲', 'god': '🤲', 'pray': '🤲', 'prayer': '🤲', 'dua': '🤲', 'namaz': '🤲', 'masjid': '🕌', 'mosque': '🕌',
+    'quran': '📖', 'ramzan': '🌙', 'eid': '🌙', 'inshaallah': '🤲', 'mashaallah': '✨', 'alhamdulillah': '🤲',
+    'اللہ': '🤲', 'خدا': '🤲', 'دعا': '🤲', 'نماز': '🤲', 'مسجد': '🕌', 'قرآن': '📖', 'رمضان': '🌙', 'عید': '🌙', 'انشاءاللہ': '🤲', 'الحمدللہ': '🤲',
+    'book': '📚', 'books': '📚', 'study': '📚', 'school': '🏫', 'college': '🎓', 'university': '🎓', 'exam': '📝',
+    'kitaab': '📚', 'taleem': '📚', 'imtehan': '📝', 'کتاب': '📚', 'تعلیم': '📚', 'امتحان': '📝', 'اسکول': '🏫',
+    'gift': '🎁', 'surprise': '🎁', 'birthday': '🎂', 'party': '🎉', 'celebrate': '🎉', 'mubarak': '🎉',
+    'tohfa': '🎁', 'saalgirah': '🎂', 'تحفہ': '🎁', 'سالگرہ': '🎂', 'مبارک': '🎉', 'خوشی': '🎉', 'khushi': '🎉',
+    // Eyes / Ears / Check / 100 / Clap / Salute
+    'look': '👀', 'watch': '👀', 'eyes': '👀', 'dekh': '👀', 'dekho': '👀', 'aankh': '👀', 'دیکھ': '👀', 'دیکھو': '👀', 'آنکھ': '👀',
+    'listen': '👂', 'hear': '👂', 'suno': '👂', 'سنو': '👂',
+    'perfect': '💯', '100%': '💯', 'bilkul': '💯', 'پرفیکٹ': '💯', 'بالکل': '💯',
+    'thanks': '🙏', 'thank': '🙏', 'shukriya': '🙏', 'meherbani': '🙏', 'شکریہ': '🙏', 'مہربانی': '🙏', 'مننه': '🙏',
+    'hello': '👋', 'hi': '👋', 'welcome': '👋', 'salam': '👋', 'assalam': '👋', 'سلام': '👋', 'السلام': '👋', 'خوش': '😊',
+    'done': '✅', 'ready': '✅', 'correct': '✅', 'true': '✅', 'sahi': '✅', 'صحیح': '✅',
+  };
+
+  /// Adds at most 1 context-relevant emoji to a single caption line (Offline Engine).
+  /// Never spams, skips lines that already contain an emoji, and avoids repeating [avoidEmoji].
+  static String applySmartEmojisToLine(
+    String input, {
+    String? avoidEmoji,
+  }) {
+    final trimmed = input.trim();
+    if (trimmed.isEmpty || hasAnyEmoji(trimmed)) return input;
+
+    final tokens = trimmed
+        .toLowerCase()
+        .replaceAll(RegExp(r'[\u064B-\u065F\u0670\u0640]'), '')
+        .replaceAll('ي', 'ی')
+        .replaceAll('ك', 'ک')
+        .replaceAll('ه', 'ہ')
+        .split(RegExp(r'''[\s\.,!?;:\-\(\)\[\]\{\}،۔؟«»"'`]+'''))
+        .where((t) => t.isNotEmpty)
+        .toList();
+
+    String? bestEmoji;
+    String? fallbackEmoji;
+
+    for (final tok in tokens) {
+      final hit = _contextEmojiKeywords[tok];
+      if (hit != null) {
+        if (hit != avoidEmoji) {
+          bestEmoji = hit;
+          break;
+        }
+        fallbackEmoji ??= hit;
+      }
+    }
+
+    // Fallback: punctuation cues for strong questions/exclamations
+    if (bestEmoji == null && fallbackEmoji == null) {
+      if (trimmed.endsWith('?') || trimmed.endsWith('؟')) {
+        if (avoidEmoji != '🤔' && tokens.length >= 3) {
+          bestEmoji = '🤔';
+        }
+      }
+    }
+
+    final chosen = bestEmoji;
+    if (chosen == null) return input;
+    return '$trimmed $chosen';
+  }
+
+  /// Applies context-matched emojis across a list of CaptionItems (returns count of lines enhanced)
+  static int applySmartEmojisToCaptions(List<CaptionItem> captions) {
+    int added = 0;
+    String? lastEmoji;
+    for (final cap in captions) {
+      final before = cap.text;
+      final after = applySmartEmojisToLine(before, avoidEmoji: lastEmoji);
+      if (after != before) {
+        cap.text = after;
+        lastEmoji = _extractLastEmoji(after);
+        added++;
+      } else {
+        lastEmoji = _extractLastEmoji(before);
+      }
+    }
+    return added;
+  }
+
+  /// 1-Click Smart Context Emojis for existing captions (C1/C2/C3):
+  /// Uses Gemini AI for deep sentence understanding when API key is configured,
+  /// otherwise runs our instant 240+ keyword Multilingual Offline Context Emoji Engine!
+  static Future<({List<CaptionItem> captions, String report, bool success})>
+      addSmartEmojisToExistingCaptions(
+    List<CaptionItem> existingCaptions, {
+    required String languageCode,
+    void Function(String msg, double progress)? onProgress,
+  }) async {
+    _cancelRequested = false;
+    if (existingCaptions.isEmpty) {
+      return (
+        captions: existingCaptions,
+        report: 'No captions available.',
+        success: false,
+      );
+    }
+
+    final key = geminiApiKey.trim();
+    final useGemini = enableGeminiProofread && key.isNotEmpty;
+
+    if (useGemini) {
+      final langLabel = supportedLanguages[languageCode] ?? languageCode;
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+      _activeHttpClient = client;
+      final updated = existingCaptions.map((c) => c.copy()).toList();
+      const batchSize = 25;
+      final totalBatches = (updated.length / batchSize).ceil();
+      int geminiEnhanced = 0;
+      String usedModel = _lastWorkingGeminiModel ?? 'gemini';
+      final skippedModels = <String>{};
+
+      try {
+        final offlineErr = await _ensureGeminiOnline(maxAttempts: 2);
+        if (offlineErr == null) {
+          final discoveredModels = await _resolveGeminiModels(client, key);
+          for (int i = 0; i < updated.length; i += batchSize) {
+            if (_cancelRequested) {
+              return (
+                captions: existingCaptions,
+                report: 'Cancelled by user.',
+                success: false,
+              );
+            }
+            final batchNum = (i ~/ batchSize) + 1;
+            final end = (i + batchSize).clamp(0, updated.length);
+            final batch = updated.sublist(i, end);
+            onProgress?.call(
+              'Gemini Smart Emojis ($batchNum/$totalBatches)...',
+              (i / updated.length).clamp(0.08, 0.92),
+            );
+
+            final numbered = [
+              for (int k = 0; k < batch.length; k++)
+                '${k + 1}: ${stripEmojisFromLine(batch[k].text.replaceAll('\n', ' '))}'
+            ].join('\n');
+
+            final prompt =
+                'You are an expert viral short-form subtitle editor (like Kalakar.io / Submagic).\n'
+                'Add natural, contextually relevant emojis to these ${batch.length} $langLabel subtitle lines based on what is being talked about (e.g. 🌍 for world, 😂 for humor/laughing, ❤️ for love/heart, 🔥 for hype/amazing, 💰 for money, 👑 for king/success, 🧠 for mind/thinking, 😱 for shock/fear, 😢 for sadness, 🤲 for prayer, 🎬 for video).\n'
+                'STRICT RULES:\n'
+                '- DO NOT change, translate, or rewrite ANY words — ONLY append 1 fitting emoji to expressive lines where it genuinely matches the meaning.\n'
+                '- Leave plain connector/filler lines without emojis (do NOT spam every single line).\n'
+                '- NEVER put more than 1 emoji on a line and avoid repeating the exact same emoji back-to-back.\n'
+                '- Return a JSON array of EXACTLY ${batch.length} objects: [{"id": 1, "text": "..."}, ..., {"id": ${batch.length}, "text": "..."}].\n\n'
+                'LINES:\n$numbered';
+
+            final orderedModels = <String>[
+              if (_lastWorkingGeminiModel != null &&
+                  !skippedModels.contains(_lastWorkingGeminiModel))
+                _lastWorkingGeminiModel!,
+              for (final m in discoveredModels)
+                if (m != _lastWorkingGeminiModel && !skippedModels.contains(m)) m,
+            ];
+            final tryList =
+                orderedModels.isNotEmpty ? orderedModels : discoveredModels;
+
+            bool batchDone = false;
+            for (final model in tryList) {
+              if (_cancelRequested) break;
+              try {
+                final resp = await _postGeminiJson(
+                  client: client,
+                  model: model,
+                  apiKey: key,
+                  payload: {
+                    'contents': [
+                      {
+                        'parts': [
+                          {'text': prompt}
+                        ]
+                      }
+                    ],
+                    'generationConfig': {
+                      'temperature': 0.2,
+                      'maxOutputTokens': 4096,
+                      'responseMimeType': 'application/json',
+                    },
+                  },
+                  timeout: const Duration(seconds: 22),
+                  maxAttempts: 2,
+                );
+                if (resp.statusCode != 200) {
+                  if (resp.statusCode == 404 ||
+                      resp.statusCode == 403 ||
+                      resp.statusCode == 429) {
+                    skippedModels.add(model);
+                  }
+                  continue;
+                }
+                final decoded = jsonDecode(resp.body);
+                final text = _extractGeminiText(decoded);
+                if (text == null || text.isEmpty) continue;
+                final map = _parseGeminiIndexedLines(text, batch.length);
+                if (map.length == batch.length) {
+                  _lastWorkingGeminiModel = model;
+                  usedModel = model;
+                  for (int k = 0; k < batch.length; k++) {
+                    final outTxt = map[k + 1]!.trim();
+                    if (outTxt.isNotEmpty) {
+                      if (hasAnyEmoji(outTxt)) geminiEnhanced++;
+                      batch[k].text = outTxt;
+                    }
+                  }
+                  batchDone = true;
+                  break;
+                }
+              } catch (_) {}
+            }
+
+            if (!batchDone) {
+              geminiEnhanced += applySmartEmojisToCaptions(batch);
+            }
+          }
+
+          onProgress?.call('Smart Emojis ready!', 1.0);
+          return (
+            captions: updated,
+            report:
+                'Added context emojis to $geminiEnhanced/${updated.length} lines (Gemini $usedModel)',
+            success: true,
+          );
+        }
+      } finally {
+        if (_activeHttpClient == client) _activeHttpClient = null;
+        client.close(force: true);
+      }
+    }
+
+    // Instant Offline Context Emoji Engine (works 100% offline with zero API key!)
+    final updated = existingCaptions.map((c) => c.copy()).toList();
+    final added = applySmartEmojisToCaptions(updated);
+    onProgress?.call('Offline Emojis ready!', 1.0);
+    return (
+      captions: updated,
+      report: added > 0
+          ? 'Added context emojis to $added/${updated.length} lines (Offline Engine)'
+          : 'No matching emoji keywords found offline — enable Gemini AI for deeper context emojis!',
+      success: added > 0,
+    );
   }
 
   /// Offline fallback romanizer for Devanagari (Hindi/Marathi), Bengali, Gurmukhi (Punjabi), Gujarati
@@ -5102,7 +5526,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     // 4. Zero-Leak Roman Safety Net: strip any invisible bidi/joiner marks & any stray non-Latin script
     // characters so Urdu/Saraiki/Arabic alphabets can NEVER leak inside ABC Roman captions!
     s = s
-        .replaceAll(RegExp(r'[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]'), '')
+        .replaceAll(RegExp(r'[\u200B\u200C\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]'), '')
         .replaceAll(
             RegExp(r'[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u0900-\u0D7F\uFB50-\uFDFF\uFE70-\uFEFF]'),
             '');
