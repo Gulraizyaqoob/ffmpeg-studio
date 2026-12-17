@@ -1682,7 +1682,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
               const SizedBox(height: 6),
               StudioCompactToggle(
                 label: 'Background Box (ON / OFF)',
-                value: style.hasBackgroundBox && style.bgOpacity > 0.02,
+                value: style.hasBackgroundBox,
                 activeColor: const Color(0xFFA855F7),
                 enabled: !widget.isProcessing,
                 boxed: true,
@@ -1704,7 +1704,6 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                   onColorPicked: (c) {
                     style.bgColorHex = ColorUtils.toHex(c);
                     style.hasBackgroundBox = true;
-                    if (style.bgOpacity < 0.08) style.bgOpacity = 0.65;
                     widget.onChanged();
                   },
                 ),
@@ -1720,7 +1719,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                   activeColor: const Color(0xFFA855F7),
                   onChangedVal: (v) {
                     style.bgOpacity = v;
-                    if (v <= 0.02) style.hasBackgroundBox = false;
+                    // Keep hasBackgroundBox true so the Opacity slider stays visible even at 0%
                     widget.onChanged();
                   },
                 ),
@@ -2411,7 +2410,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                     width: 24,
                     height: 24,
                     child: Checkbox(
-                      value: style.hasBackground && layer.bgOpacity > 0.01,
+                      value: style.hasBackground,
                       activeColor: const Color(0xFF06B6D4),
                       onChanged: widget.isProcessing
                           ? null
@@ -2420,8 +2419,6 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                               style.hasBackground = enable;
                               if (enable && layer.bgOpacity <= 0.02) {
                                 layer.bgOpacity = 0.65;
-                              } else if (!enable) {
-                                layer.bgOpacity = 0.0;
                               }
                               widget.onChanged();
                             },
@@ -2433,9 +2430,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                       label: 'Background Box',
                       color: ColorUtils.parseColor(style.bgColor,
                           fallback: Colors.black),
-                      enabled: !widget.isProcessing &&
-                          style.hasBackground &&
-                          layer.bgOpacity > 0.01,
+                      enabled: !widget.isProcessing && style.hasBackground,
                       onColorPicked: (c) {
                         style.bgColor = ColorUtils.toHex(c);
                         widget.onChanged();
@@ -2444,16 +2439,16 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                   ),
                 ],
               ),
-              if (style.hasBackground && layer.bgOpacity > 0.01) ...[
+              if (style.hasBackground) ...[
                 const SizedBox(height: 6),
                 _sliderRow(
                   label: 'Background Opacity',
                   valueText: '${(layer.bgOpacity * 100).round()}%',
                   value: layer.bgOpacity,
                   defaultValue: 0.55,
-                  min: 0.05,
+                  min: 0.0,
                   max: 1.0,
-                  divisions: 19,
+                  divisions: 20,
                   activeColor: const Color(0xFF06B6D4),
                   onChangedVal: (v) {
                     layer.bgOpacity = v;
