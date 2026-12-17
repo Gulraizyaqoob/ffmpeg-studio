@@ -156,6 +156,37 @@ class _SequenceData {
         redoStack = redoStack ?? [];
 }
 
+
+class _CustomCaptionPreset {
+  final String id;
+  String name;
+  CaptionTrackStyle style;
+
+  _CustomCaptionPreset({
+    required this.id,
+    required this.name,
+    required this.style,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'style': style.toJson(),
+      };
+
+  factory _CustomCaptionPreset.fromJson(Map<String, dynamic> j) =>
+      _CustomCaptionPreset(
+        id: (j['id'] ?? DateTime.now().microsecondsSinceEpoch.toString())
+            .toString(),
+        name: (j['name'] ?? 'Custom Preset').toString(),
+        style: j['style'] is Map
+            ? CaptionTrackStyle.fromJson(
+                Map<String, dynamic>.from(j['style'] as Map),
+              )
+            : CaptionTrackStyle(),
+      );
+}
+
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -206,6 +237,24 @@ class _HomeScreenState extends State<HomeScreen>
   final List<CaptionTrackData> _extraCaptionTracks = [];
   String _activeCaptionTrackId = 'C1';
   final Map<String, String> _extraCaptionFontFamilies = {};
+  final Map<String, String> _activeCaptionPresetByTrack = {};
+  final List<_CustomCaptionPreset> _customCaptionPresets = [];
+  bool _showCaptionFindReplace = false;
+  bool _capFindCaseSensitive = false;
+  bool _capFindWholeWord = false;
+  bool _capFindAllTracks = false;
+  bool _capFindFilterOnlyMatches = false;
+  final TextEditingController _capFindController = TextEditingController();
+  final TextEditingController _capReplaceController = TextEditingController();
+  bool _showCaptionTimingShift = false;
+  bool _capShiftAllTracks = false;
+  bool _capCleanupAllTracks = false;
+  bool _copiedTranscriptJustNow = false;
+  bool _ytChaptersAutoIntro = true;
+  bool _ytChaptersIncludeNotes = false;
+  bool _copiedChaptersJustNow = false;
+  final TextEditingController _capShiftController =
+      TextEditingController(text: '0.25');
   String? _loadedTextFontFamily;
 
   final List<ProjectSnapshot> _undoStack = [];
@@ -844,6 +893,2456 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+
+  /// Picks the first locally available font from a preferred cascade (Pro Pack -> Windows System)
+  void _applyPresetFontCascade(
+    CaptionTrackStyle st,
+    List<String> preferredFonts, {
+    String fallbackName = 'Arial Bold',
+  }) {
+    for (final name in preferredFonts) {
+      final resolved = StudioFontManager.resolvePath(name);
+      if (resolved != null && resolved.isNotEmpty) {
+        st.fontPresetName = name;
+        st.customFontPath = resolved;
+        return;
+      }
+    }
+    st.fontPresetName = fallbackName;
+    st.customFontPath = StudioFontManager.resolvePath(fallbackName);
+  }
+
+  /// 1-Click Viral Caption Style Presets (Hormozi, CapCut Neon, Urdu Nastaleeq Box,
+  /// Cinematic Dual, MrBeast Pop, Highlight Pill, Glitch Tech, Minimal Clean)
+  Future<void> _applyViralCaptionPreset(String presetId) async {
+    if (_isAnyBusy) return;
+    final tid = _activeCaptionTrackId;
+    final st = _editingCaptionStyle;
+    final lang = _editingCaptionLang;
+
+    _pushHistory();
+    String appliedLabel = presetId;
+    bool styleAllDual = false;
+
+    setState(() {
+      _activeCaptionPresetByTrack[tid] = presetId;
+      st.isItalic = false;
+      st.hasShadow = presetId != 'podcast_pill';
+      st.shadowColorHex = '#000000';
+      st.shadowOpacity = 0.82;
+      st.shadowBlur = 4.5;
+      st.shadowDistance = 3.0;
+
+      switch (presetId) {
+        case 'hormozi':
+          appliedLabel = 'Hormozi Viral';
+          _applyPresetFontCascade(st, [
+            if (st.isRtl) 'Cairo Black (Modern Arabic)',
+            'Montserrat Black (Hormozi)',
+            'Montserrat Bold',
+            'Impact',
+            'Arial Bold',
+          ]);
+          st.animationTemplate = 'word_pop';
+          st.textColorHex = '#FFFFFF';
+          st.karaokeHighlightColorHex = '#22C55E';
+          st.isBold = true;
+          st.hasStroke = true;
+          st.strokeColorHex = '#000000';
+          st.strokeWidth = 4.2;
+          st.hasBackgroundBox = false;
+          st.bgOpacity = 0.0;
+          st.fontSize = 42.0;
+          st.xPosition = 0.50;
+          st.yPosition = 0.78;
+          if (tid == 'C1') _karaokeHighlightColor = '#22C55E';
+          break;
+
+        case 'capcut_neon':
+          appliedLabel = 'CapCut Neon';
+          _applyPresetFontCascade(st, [
+            if (st.isRtl) 'Tajawal Bold',
+            'Poppins ExtraBold (CapCut)',
+            'Rubik Black (Rounded Bold)',
+            'Arial Bold',
+          ]);
+          st.animationTemplate = 'word_glow';
+          st.textColorHex = '#FFFFFF';
+          st.karaokeHighlightColorHex = '#06B6D4';
+          st.isBold = true;
+          st.hasStroke = true;
+          st.strokeColorHex = '#000000';
+          st.strokeWidth = 2.4;
+          st.hasBackgroundBox = false;
+          st.bgOpacity = 0.0;
+          st.fontSize = 38.0;
+          st.xPosition = 0.50;
+          st.yPosition = 0.82;
+          if (tid == 'C1') _karaokeHighlightColor = '#06B6D4';
+          break;
+
+        case 'urdu_nastaleeq':
+          appliedLabel = 'Urdu Nastaleeq Box';
+          _applyPresetFontCascade(
+            st,
+            [
+              'Noto Nastaliq Urdu',
+              'Gulzar (Urdu Nastaleeq)',
+              'Amiri Bold (Urdu/Arabic)',
+              'Tahoma (Urdu/Arabic)',
+            ],
+            fallbackName: 'Tahoma (Urdu/Arabic)',
+          );
+          st.isRtl = true;
+          st.animationTemplate = 'karaoke';
+          st.textColorHex = '#FFFFFF';
+          st.karaokeHighlightColorHex = '#FACC15';
+          st.isBold = true;
+          st.hasStroke = true;
+          st.strokeColorHex = '#000000';
+          st.strokeWidth = 2.0;
+          st.hasBackgroundBox = true;
+          st.bgColorHex = '#000000';
+          st.bgOpacity = 0.74;
+          st.fontSize = 34.0;
+          st.xPosition = 0.50;
+          st.yPosition = 0.84;
+          if (tid == 'C1') _karaokeHighlightColor = '#FACC15';
+          break;
+
+        case 'cinematic_dual':
+          appliedLabel = 'Cinematic Dual';
+          styleAllDual = true;
+          // Primary C1: Clean Documentary / Netflix bottom subtitle
+          final c1Rtl =
+              _captionStyle.isRtl || AiToolsService.isRtlLanguage(_whisperLang);
+          _captionStyle.isRtl = c1Rtl;
+          _applyPresetFontCascade(
+            _captionStyle,
+            c1Rtl
+                ? [
+                    'Noto Nastaliq Urdu',
+                    'Amiri Bold (Urdu/Arabic)',
+                    'Tahoma (Urdu/Arabic)',
+                  ]
+                : [
+                    'Inter Bold (Clean UI)',
+                    'Cinzel Bold (Movie Trailer)',
+                    'Montserrat Bold',
+                    'Segoe UI',
+                  ],
+            fallbackName: c1Rtl ? 'Tahoma (Urdu/Arabic)' : 'Arial Bold',
+          );
+          _captionStyle.animationTemplate = 'fade';
+          _captionStyle.textColorHex = '#FFFFFF';
+          _captionStyle.karaokeHighlightColorHex = '#FDE047';
+          _captionStyle.isBold = true;
+          _captionStyle.hasStroke = true;
+          _captionStyle.strokeColorHex = '#000000';
+          _captionStyle.strokeWidth = 1.6;
+          _captionStyle.hasBackgroundBox = true;
+          _captionStyle.bgColorHex = '#000000';
+          _captionStyle.bgOpacity = 0.52;
+          _captionStyle.fontSize = 30.0;
+          _captionStyle.xPosition = 0.50;
+          _captionStyle.yPosition = 0.87;
+          _activeCaptionPresetByTrack['C1'] = 'cinematic_dual';
+
+          // Secondary C2 & C3 (if active): Auto-stacked non-overlapping Cinema layout!
+          for (final extra in _extraCaptionTracks) {
+            final isC3 = extra.id == 'C3';
+            final eRtl = extra.style.isRtl ||
+                AiToolsService.isRtlLanguage(extra.languageCode);
+            extra.style.isRtl = eRtl;
+            _applyPresetFontCascade(
+              extra.style,
+              eRtl
+                  ? [
+                      'Amiri Bold (Urdu/Arabic)',
+                      'Noto Nastaliq Urdu',
+                      'Tahoma (Urdu/Arabic)',
+                    ]
+                  : [
+                      'Inter Bold (Clean UI)',
+                      'Montserrat Bold',
+                      'Arial Bold',
+                    ],
+              fallbackName: eRtl ? 'Tahoma (Urdu/Arabic)' : 'Arial Bold',
+            );
+            extra.style.animationTemplate = 'fade';
+            extra.style.textColorHex = isC3 ? '#BAE6FD' : '#FDE047';
+            extra.style.karaokeHighlightColorHex =
+                isC3 ? '#38BDF8' : '#FFFFFF';
+            extra.style.isBold = true;
+            extra.style.hasStroke = true;
+            extra.style.strokeColorHex = '#000000';
+            extra.style.strokeWidth = 1.5;
+            extra.style.hasBackgroundBox = true;
+            extra.style.bgColorHex = '#000000';
+            extra.style.bgOpacity = 0.55;
+            extra.style.fontSize = isC3 ? 22.0 : 24.0;
+            extra.style.xPosition = 0.50;
+            extra.style.yPosition = isC3 ? 0.12 : 0.74;
+            _activeCaptionPresetByTrack[extra.id] = 'cinematic_dual';
+          }
+          break;
+
+        case 'mrbeast_pop':
+          appliedLabel = 'MrBeast Pop';
+          _applyPresetFontCascade(st, [
+            if (st.isRtl) 'Cairo Black (Modern Arabic)',
+            'Luckiest Guy (MrBeast Style)',
+            'Anton (Thumbnail / Reels)',
+            'Bangers (Comic Viral)',
+            'Impact',
+          ]);
+          st.animationTemplate = 'word_box';
+          st.textColorHex = '#FACC15';
+          st.karaokeHighlightColorHex = '#EF4444';
+          st.isBold = true;
+          st.hasStroke = true;
+          st.strokeColorHex = '#000000';
+          st.strokeWidth = 4.5;
+          st.hasBackgroundBox = false;
+          st.bgOpacity = 0.0;
+          st.fontSize = 44.0;
+          st.xPosition = 0.50;
+          st.yPosition = 0.74;
+          if (tid == 'C1') _karaokeHighlightColor = '#EF4444';
+          break;
+
+        case 'podcast_pill':
+          appliedLabel = 'Highlight Pill';
+          _applyPresetFontCascade(st, [
+            if (st.isRtl) 'Tajawal Bold',
+            'Montserrat Bold',
+            'Poppins ExtraBold (CapCut)',
+            'Arial Bold',
+          ]);
+          st.animationTemplate = 'highlight_pill';
+          st.textColorHex = '#0B1120';
+          st.karaokeHighlightColorHex = '#FACC15';
+          st.isBold = true;
+          st.hasStroke = false;
+          st.strokeWidth = 0.0;
+          st.hasBackgroundBox = true;
+          st.bgColorHex = '#FACC15';
+          st.bgOpacity = 0.95;
+          st.fontSize = 32.0;
+          st.xPosition = 0.50;
+          st.yPosition = 0.84;
+          break;
+
+        case 'glitch_tech':
+          appliedLabel = 'Glitch Tech';
+          _applyPresetFontCascade(st, [
+            if (st.isRtl) 'Reem Kufi Bold',
+            'Orbitron Bold (Sci-Fi)',
+            'Space Grotesk Bold',
+            'Montserrat Bold',
+          ]);
+          st.animationTemplate = 'glitch_flicker';
+          st.textColorHex = '#E0F2FE';
+          st.karaokeHighlightColorHex = '#EC4899';
+          st.isBold = true;
+          st.hasStroke = true;
+          st.strokeColorHex = '#000000';
+          st.strokeWidth = 2.5;
+          st.hasBackgroundBox = true;
+          st.bgColorHex = '#090E1A';
+          st.bgOpacity = 0.65;
+          st.fontSize = 34.0;
+          st.xPosition = 0.50;
+          st.yPosition = 0.82;
+          if (tid == 'C1') _karaokeHighlightColor = '#EC4899';
+          break;
+
+        case 'minimal_clean':
+        default:
+          appliedLabel = 'Minimal Clean';
+          final isRtl = st.isRtl || AiToolsService.isRtlLanguage(lang);
+          _applyPresetFontCascade(
+            st,
+            isRtl
+                ? ['Tajawal Bold', 'Amiri Bold (Urdu/Arabic)', 'Tahoma (Urdu/Arabic)']
+                : ['Inter Bold (Clean UI)', 'Montserrat Bold', 'Segoe UI'],
+          );
+          st.animationTemplate = 'slide_up';
+          st.textColorHex = '#FFFFFF';
+          st.karaokeHighlightColorHex = '#38BDF8';
+          st.isBold = true;
+          st.hasStroke = true;
+          st.strokeColorHex = '#000000';
+          st.strokeWidth = 1.8;
+          st.hasBackgroundBox = false;
+          st.bgOpacity = 0.0;
+          st.fontSize = 30.0;
+          st.xPosition = 0.50;
+          st.yPosition = 0.86;
+          break;
+      }
+
+      final dualHint = (presetId == 'cinematic_dual' &&
+              _extraCaptionTracks.isEmpty)
+          ? ' (add +C2 to auto-stack dual languages!)'
+          : '';
+      final fontPackHint = !StudioFontManager.isProPackFullyDownloaded
+          ? ' • Tip: Download Pro Font Pack for exact viral fonts'
+          : '';
+      _statusMessage =
+          'Applied "$appliedLabel" preset to ${styleAllDual && _extraCaptionTracks.isNotEmpty ? "C1+${_extraCaptionTracks.map((t) => t.id).join("+")}" : tid}$dualHint$fontPackHint';
+      _showStatusCard = true;
+    });
+
+    await _syncCaptionFontPreview(trackId: styleAllDual ? null : tid);
+  }
+
+
+  String get _customCaptionPresetsFilePath {
+    final appData = Platform.environment['LOCALAPPDATA'] ??
+        Platform.environment['USERPROFILE'] ??
+        Directory.systemTemp.path;
+    final dir = p.join(appData, 'FFmpegStudioPro');
+    Directory(dir).createSync(recursive: true);
+    return p.join(dir, 'custom_caption_presets.json');
+  }
+
+  void _loadCustomCaptionPresets() {
+    try {
+      final f = File(_customCaptionPresetsFilePath);
+      if (!f.existsSync()) return;
+      final decoded = jsonDecode(f.readAsStringSync(encoding: utf8));
+      if (decoded is List) {
+        final loaded = <_CustomCaptionPreset>[];
+        for (final item in decoded) {
+          if (item is Map) {
+            loaded.add(_CustomCaptionPreset.fromJson(
+                Map<String, dynamic>.from(item)));
+          }
+        }
+        if (mounted) {
+          setState(() {
+            _customCaptionPresets
+              ..clear()
+              ..addAll(loaded);
+          });
+        } else {
+          _customCaptionPresets
+            ..clear()
+            ..addAll(loaded);
+        }
+      }
+    } catch (_) {}
+  }
+
+  void _persistCustomCaptionPresets() {
+    try {
+      final f = File(_customCaptionPresetsFilePath);
+      f.writeAsStringSync(
+        const JsonEncoder.withIndent('  ')
+            .convert(_customCaptionPresets.map((e) => e.toJson()).toList()),
+        encoding: utf8,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _showSaveCustomCaptionPresetDialog() async {
+    if (_isAnyBusy) return;
+    final tid = _activeCaptionTrackId;
+    final curStyle = _editingCaptionStyle;
+    final nameCtrl = TextEditingController(
+      text: 'My $tid Style ${_customCaptionPresets.length + 1}',
+    );
+    final boxOn = curStyle.hasBackgroundBox && curStyle.bgOpacity > 0.02;
+
+    final savedName = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF151E32),
+        title: Row(
+          children: [
+            const Icon(Icons.bookmark_add_rounded,
+                size: 17, color: Color(0xFF06B6D4)),
+            const SizedBox(width: 7),
+            Text('Save $tid Custom Style Preset',
+                style: const TextStyle(fontSize: 13)),
+          ],
+        ),
+        content: SizedBox(
+          width: 340,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Live summary of what is being saved
+              Container(
+                padding: const EdgeInsets.all(9),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF0B1120),
+                  borderRadius: BorderRadius.circular(7),
+                  border: Border.all(color: Colors.white.withAlpha(20)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Center(
+                      child: Container(
+                        padding: boxOn
+                            ? const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 4)
+                            : EdgeInsets.zero,
+                        decoration: boxOn
+                            ? BoxDecoration(
+                                color: ColorUtils.parseColor(
+                                        curStyle.bgColorHex,
+                                        fallback: Colors.black)
+                                    .withOpacity(
+                                        curStyle.bgOpacity.clamp(0.0, 1.0)),
+                                borderRadius: BorderRadius.circular(6),
+                              )
+                            : null,
+                        child: Text(
+                          curStyle.isRtl
+                              ? 'یہ آپ کا کسٹم اسٹائل ہے'
+                              : 'Sample Custom Style',
+                          textDirection: curStyle.isRtl
+                              ? TextDirection.rtl
+                              : TextDirection.ltr,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: curStyle.isBold
+                                ? FontWeight.bold
+                                : FontWeight.normal,
+                            fontStyle: curStyle.isItalic
+                                ? FontStyle.italic
+                                : FontStyle.normal,
+                            fontFamily: _editingCaptionFontFamily,
+                            color: ColorUtils.parseColor(curStyle.textColorHex,
+                                fallback: Colors.white),
+                            shadows: curStyle.hasShadow
+                                ? [
+                                    Shadow(
+                                      color: ColorUtils.parseColor(
+                                              curStyle.shadowColorHex,
+                                              fallback: Colors.black)
+                                          .withOpacity(curStyle.shadowOpacity
+                                              .clamp(0.0, 1.0)),
+                                      blurRadius: curStyle.shadowBlur,
+                                      offset: Offset(curStyle.shadowDistance,
+                                          curStyle.shadowDistance),
+                                    ),
+                                  ]
+                                : null,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 7),
+                    Text(
+                      'Font: ${curStyle.fontPresetName} • ${curStyle.fontSize.round()}px '
+                      '${curStyle.isBold ? "[B]" : ""}${curStyle.isItalic ? "[I]" : ""}\n'
+                      'Anim: ${CaptionTrackStyle.animationTemplates[curStyle.animationTemplate] ?? curStyle.animationTemplate}\n'
+                      'BG Box: ${boxOn ? "ON (${(curStyle.bgOpacity * 100).round()}%)" : "OFF"} • '
+                      'Shadow: ${curStyle.hasShadow ? "ON" : "OFF"} • '
+                      'Stroke: ${curStyle.hasStroke ? "ON" : "OFF"}',
+                      style: const TextStyle(
+                        fontSize: 9.5,
+                        color: Colors.white60,
+                        height: 1.35,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: nameCtrl,
+                autofocus: true,
+                style: const TextStyle(fontSize: 12),
+                decoration: const InputDecoration(
+                  labelText: 'Preset Name (e.g. Trailer Clean, My Urdu Reels)',
+                  isDense: true,
+                ),
+                onSubmitted: (v) {
+                  final clean = v.trim();
+                  if (clean.isNotEmpty) Navigator.pop(ctx, clean);
+                },
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, null),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton.icon(
+            onPressed: () {
+              final clean = nameCtrl.text.trim();
+              if (clean.isEmpty) return;
+              Navigator.pop(ctx, clean);
+            },
+            icon: const Icon(Icons.save_rounded, size: 14),
+            label: const Text('Save Preset'),
+          ),
+        ],
+      ),
+    );
+    nameCtrl.dispose();
+    if (savedName == null || savedName.isEmpty || !mounted) return;
+
+    final existingIdx = _customCaptionPresets.indexWhere(
+        (p) => p.name.toLowerCase() == savedName.toLowerCase());
+    final snapshotStyle = curStyle.copy();
+    late String presetId;
+
+    setState(() {
+      if (existingIdx != -1) {
+        presetId = _customCaptionPresets[existingIdx].id;
+        _customCaptionPresets[existingIdx]
+          ..name = savedName
+          ..style = snapshotStyle;
+      } else {
+        presetId = 'custom_${DateTime.now().microsecondsSinceEpoch}';
+        _customCaptionPresets.add(_CustomCaptionPreset(
+          id: presetId,
+          name: savedName,
+          style: snapshotStyle,
+        ));
+      }
+      _activeCaptionPresetByTrack[tid] = presetId;
+      _statusMessage = 'Saved Custom Caption Preset: "$savedName"';
+      _showStatusCard = true;
+    });
+    _persistCustomCaptionPresets();
+  }
+
+  Future<void> _applyCustomCaptionPreset(_CustomCaptionPreset preset) async {
+    if (_isAnyBusy) return;
+    final tid = _activeCaptionTrackId;
+    final dst = _editingCaptionStyle;
+    final src = preset.style;
+
+    _pushHistory();
+    setState(() {
+      dst.fontPresetName = src.fontPresetName;
+      dst.customFontPath = src.customFontPath;
+      dst.fontSize = src.fontSize;
+      dst.textColorHex = src.textColorHex;
+      dst.isBold = src.isBold;
+      dst.isItalic = src.isItalic;
+      dst.hasShadow = src.hasShadow;
+      dst.shadowColorHex = src.shadowColorHex;
+      dst.shadowOpacity = src.shadowOpacity;
+      dst.shadowBlur = src.shadowBlur;
+      dst.shadowDistance = src.shadowDistance;
+      dst.hasStroke = src.hasStroke;
+      dst.strokeColorHex = src.strokeColorHex;
+      dst.strokeWidth = src.strokeWidth;
+      dst.hasBackgroundBox = src.hasBackgroundBox;
+      dst.bgColorHex = src.bgColorHex;
+      dst.bgOpacity = src.bgOpacity;
+      dst.animationTemplate = src.animationTemplate;
+      dst.karaokeHighlightColorHex = src.karaokeHighlightColorHex;
+      dst.isRtl = src.isRtl;
+      dst.xPosition = src.xPosition;
+      dst.yPosition = src.yPosition;
+      if (tid == 'C1') {
+        _karaokeHighlightColor = src.karaokeHighlightColorHex;
+      }
+      _activeCaptionPresetByTrack[tid] = preset.id;
+      _statusMessage = 'Applied custom preset "${preset.name}" to $tid';
+      _showStatusCard = true;
+    });
+    await _syncCaptionFontPreview(trackId: tid);
+  }
+
+  void _deleteCustomCaptionPreset(_CustomCaptionPreset preset) {
+    setState(() {
+      _customCaptionPresets.removeWhere((p) => p.id == preset.id);
+      _activeCaptionPresetByTrack.removeWhere((_, v) => v == preset.id);
+      _statusMessage = 'Deleted custom preset "${preset.name}"';
+    });
+    _persistCustomCaptionPresets();
+  }
+
+  /// Builds a safe, Unicode/Urdu-aware RegExp for Caption Bulk Find & Replace
+  RegExp? _buildCaptionSearchRegex(String rawQuery) {
+    if (rawQuery.isEmpty) return null;
+    final escaped = RegExp.escape(rawQuery);
+    if (!_capFindWholeWord) {
+      return RegExp(escaped, caseSensitive: _capFindCaseSensitive, unicode: true);
+    }
+    const boundary = r'[\s\.,!?;:\-\u2014\u2013\(\)\[\]\{\}،۔؟«»"\x27]';
+    try {
+      return RegExp(
+        '(?:^|(?<=$boundary))$escaped(?=\$|$boundary)',
+        caseSensitive: _capFindCaseSensitive,
+        unicode: true,
+      );
+    } catch (_) {
+      return RegExp(escaped, caseSensitive: _capFindCaseSensitive);
+    }
+  }
+
+  /// Collects all caption blocks (with track ID) matching the current Find query
+  List<({String trackId, CaptionItem cap, int count})> _findCaptionMatches() {
+    final rx = _buildCaptionSearchRegex(_capFindController.text);
+    if (rx == null) return const [];
+    final results = <({String trackId, CaptionItem cap, int count})>[];
+
+    void scan(String tid, List<CaptionItem> list) {
+      for (final cap in list) {
+        final cnt = rx.allMatches(cap.text).length;
+        if (cnt > 0) {
+          results.add((trackId: tid, cap: cap, count: cnt));
+        }
+      }
+    }
+
+    if (_capFindAllTracks && _extraCaptionTracks.isNotEmpty) {
+      scan('C1', _captions);
+      for (final t in _extraCaptionTracks) {
+        scan(t.id, t.captions);
+      }
+    } else {
+      scan(_activeCaptionTrackId, _editingCaptions);
+    }
+    return results;
+  }
+
+  /// Jumps playhead & selection to Previous (-1) or Next (+1) matching caption block
+  void _jumpCaptionSearchMatch(int delta) {
+    final matches = _findCaptionMatches();
+    if (matches.isEmpty) {
+      _setStatus('No matching captions found for "${_capFindController.text}".');
+      return;
+    }
+    int curIdx = matches.indexWhere((m) => m.cap.id == _selectedCaptionId);
+    int nextIdx;
+    if (curIdx == -1) {
+      nextIdx = delta >= 0 ? 0 : matches.length - 1;
+    } else {
+      nextIdx = (curIdx + delta) % matches.length;
+      if (nextIdx < 0) nextIdx += matches.length;
+    }
+    final target = matches[nextIdx];
+    _selectCaption(target.cap, trackId: target.trackId);
+    _seekToSeconds(target.cap.startSec + 0.05);
+    setState(() {
+      _statusMessage =
+          'Match ${nextIdx + 1}/${matches.length} (${target.trackId} • ${target.cap.timecode})';
+    });
+  }
+
+  String _applyCaptionReplacement(String source, RegExp rx, String replacement) {
+    String updated = source.replaceAllMapped(rx, (_) => replacement);
+    if (replacement.isEmpty) {
+      updated = updated.replaceAll(RegExp(r' {2,}'), ' ').trim();
+    }
+    return updated;
+  }
+
+  /// Replaces matches in the currently selected (or first matching) caption block, then advances to the next match
+  void _replaceCurrentCaptionMatch() {
+    if (_isAnyBusy) return;
+    final query = _capFindController.text;
+    final rx = _buildCaptionSearchRegex(query);
+    if (rx == null) return;
+    final matches = _findCaptionMatches();
+    if (matches.isEmpty) {
+      _setStatus('No matches found for "$query".');
+      return;
+    }
+
+    int idx = matches.indexWhere((m) => m.cap.id == _selectedCaptionId);
+    if (idx == -1) idx = 0;
+    final target = matches[idx];
+    final replacement = _capReplaceController.text;
+
+    _pushHistory();
+    setState(() {
+      target.cap.text =
+          _applyCaptionReplacement(target.cap.text, rx, replacement);
+      // Keep raw base captions synchronized so live Words/Line switching preserves the edit
+      final extra = target.trackId == 'C1'
+          ? null
+          : _findExtraCaptionTrack(target.trackId);
+      final targetCaps = extra?.captions ?? _captions;
+      final targetRaw = extra?.rawCaptions ?? _rawCaptions;
+      targetRaw
+        ..clear()
+        ..addAll(_buildRawBaseCaptions(targetCaps));
+      _captionListRev++;
+      _statusMessage =
+          'Replaced ${target.count} match(es) in ${target.trackId} block (Ctrl+Z to Undo)';
+      _showStatusCard = true;
+    });
+
+    final srtOut = target.trackId == 'C1'
+        ? _activeSrtPath
+        : _findExtraCaptionTrack(target.trackId)?.srtPath;
+    if (srtOut != null) {
+      final list = target.trackId == 'C1'
+          ? _captions
+          : (_findExtraCaptionTrack(target.trackId)?.captions ?? _captions);
+      AiToolsService.saveCaptionsToSrt(srtOut, list).catchError((_) {});
+    }
+
+    // Automatically jump to the next remaining match if any exist
+    final remaining = _findCaptionMatches();
+    if (remaining.isNotEmpty) {
+      final nextTarget = remaining[idx.clamp(0, remaining.length - 1)];
+      _selectCaption(nextTarget.cap, trackId: nextTarget.trackId);
+      _seekToSeconds(nextTarget.cap.startSec + 0.05);
+    }
+  }
+
+  /// 1-Click Bulk Replace All across active caption track (or ALL C1/C2/C3 tracks!)
+  void _replaceAllCaptionMatches() {
+    if (_isAnyBusy) return;
+    final query = _capFindController.text;
+    final rx = _buildCaptionSearchRegex(query);
+    if (rx == null) {
+      _setStatus('Enter a word or phrase to Find first.');
+      return;
+    }
+
+    final replacement = _capReplaceController.text;
+    final tracksToProcess = <({
+      String id,
+      List<CaptionItem> caps,
+      List<CaptionItem> raw,
+      String? srtPath,
+    })>[];
+
+    if (_capFindAllTracks && _extraCaptionTracks.isNotEmpty) {
+      tracksToProcess.add((
+        id: 'C1',
+        caps: _captions,
+        raw: _rawCaptions,
+        srtPath: _activeSrtPath,
+      ));
+      for (final t in _extraCaptionTracks) {
+        tracksToProcess.add((
+          id: t.id,
+          caps: t.captions,
+          raw: t.rawCaptions,
+          srtPath: t.srtPath,
+        ));
+      }
+    } else {
+      final extra = _activeExtraCaptionTrack;
+      tracksToProcess.add((
+        id: _activeCaptionTrackId,
+        caps: extra?.captions ?? _captions,
+        raw: extra?.rawCaptions ?? _rawCaptions,
+        srtPath: extra != null ? extra.srtPath : _activeSrtPath,
+      ));
+    }
+
+    int totalReplacements = 0;
+    int affectedBlocks = 0;
+    final touchedTracks = <String>{};
+
+    // Dry-check before pushing Undo history
+    for (final tr in tracksToProcess) {
+      for (final cap in tr.caps) {
+        final cnt = rx.allMatches(cap.text).length;
+        if (cnt > 0) {
+          totalReplacements += cnt;
+          affectedBlocks++;
+          touchedTracks.add(tr.id);
+        }
+      }
+    }
+
+    if (totalReplacements == 0) {
+      _setStatus('No occurrences of "$query" found.');
+      return;
+    }
+
+    _pushHistory();
+    setState(() {
+      for (final tr in tracksToProcess) {
+        if (!touchedTracks.contains(tr.id)) continue;
+        for (final cap in tr.caps) {
+          if (rx.hasMatch(cap.text)) {
+            cap.text = _applyCaptionReplacement(cap.text, rx, replacement);
+          }
+        }
+        // Also replace in raw base captions so Words/Line switching stays 100% synced
+        if (tr.raw.isNotEmpty) {
+          for (final rc in tr.raw) {
+            if (rx.hasMatch(rc.text)) {
+              rc.text = _applyCaptionReplacement(rc.text, rx, replacement);
+            }
+          }
+        } else {
+          tr.raw.addAll(_buildRawBaseCaptions(tr.caps));
+        }
+      }
+      _captionListRev++;
+      final scopeLabel = touchedTracks.join('+');
+      final actionDesc = replacement.isEmpty
+          ? 'Removed "$query"'
+          : 'Replaced "$query" -> "$replacement"';
+      _statusMessage =
+          '$actionDesc: $totalReplacements fix(es) across $affectedBlocks block(s) in $scopeLabel (Ctrl+Z Undo)';
+      _showStatusCard = true;
+    });
+
+    for (final tr in tracksToProcess) {
+      if (touchedTracks.contains(tr.id) && tr.srtPath != null) {
+        AiToolsService.saveCaptionsToSrt(tr.srtPath!, tr.caps)
+            .catchError((_) {});
+      }
+    }
+  }
+
+
+  /// Shifts all captions in the active track (or C1+C2+C3 together) by [deltaSec] seconds.
+  /// Keeps durations valid, syncs raw base captions, supports Ctrl+Z Undo & auto-saves SRT.
+  void _shiftCaptionTimings(double deltaSec, {String? customReason}) {
+    if (_isAnyBusy) return;
+    if (deltaSec.abs() < 0.001) {
+      _setStatus('Offset is 0.00s — no timing change needed.');
+      return;
+    }
+
+    final tracksToShift = <({
+      String id,
+      List<CaptionItem> caps,
+      List<CaptionItem> raw,
+      String? srtPath,
+    })>[];
+
+    if (_capShiftAllTracks && _extraCaptionTracks.isNotEmpty) {
+      tracksToShift.add((
+        id: 'C1',
+        caps: _captions,
+        raw: _rawCaptions,
+        srtPath: _activeSrtPath,
+      ));
+      for (final t in _extraCaptionTracks) {
+        tracksToShift.add((
+          id: t.id,
+          caps: t.captions,
+          raw: t.rawCaptions,
+          srtPath: t.srtPath,
+        ));
+      }
+    } else {
+      final extra = _activeExtraCaptionTrack;
+      tracksToShift.add((
+        id: _activeCaptionTrackId,
+        caps: extra?.captions ?? _captions,
+        raw: extra?.rawCaptions ?? _rawCaptions,
+        srtPath: extra != null ? extra.srtPath : _activeSrtPath,
+      ));
+    }
+
+    int totalBlocks = 0;
+    final touchedTracks = <String>[];
+    for (final tr in tracksToShift) {
+      if (tr.caps.isNotEmpty) {
+        totalBlocks += tr.caps.length;
+        touchedTracks.add(tr.id);
+      }
+    }
+    if (totalBlocks == 0) {
+      _setStatus('No captions available to shift.');
+      return;
+    }
+
+    void shiftList(List<CaptionItem> list) {
+      for (final cap in list) {
+        final origDur = (cap.endSec - cap.startSec).clamp(0.10, 99999.0);
+        final rawStart = cap.startSec + deltaSec;
+        final rawEnd = cap.endSec + deltaSec;
+        if (rawStart < 0.0) {
+          cap.startSec = 0.0;
+          cap.endSec = rawEnd > 0.12 ? rawEnd : math.min(origDur, 0.25);
+        } else {
+          cap.startSec = rawStart;
+          cap.endSec = rawEnd > rawStart + 0.08 ? rawEnd : (rawStart + origDur);
+        }
+      }
+    }
+
+    _pushHistory();
+    setState(() {
+      for (final tr in tracksToShift) {
+        if (tr.caps.isEmpty) continue;
+        shiftList(tr.caps);
+        if (tr.raw.isNotEmpty) {
+          shiftList(tr.raw);
+        }
+      }
+      _captionListRev++;
+      final signStr = deltaSec >= 0 ? '+' : '';
+      final deltaStr = '$signStr${deltaSec.toStringAsFixed(2)}s';
+      final scopeStr = touchedTracks.join('+');
+      _statusMessage = customReason != null
+          ? '$customReason ($deltaStr on $scopeStr • $totalBlocks blocks • Ctrl+Z Undo)'
+          : 'Shifted $scopeStr by $deltaStr ($totalBlocks blocks • Ctrl+Z Undo)';
+      _showStatusCard = true;
+    });
+
+    for (final tr in tracksToShift) {
+      if (tr.caps.isNotEmpty && tr.srtPath != null) {
+        AiToolsService.saveCaptionsToSrt(tr.srtPath!, tr.caps)
+            .catchError((_) {});
+      }
+    }
+  }
+
+  void _applyCustomCaptionShift({double? multiplier}) {
+    final cleaned = _capShiftController.text
+        .trim()
+        .replaceAll('s', '')
+        .replaceAll('S', '')
+        .replaceAll(',', '.')
+        .trim();
+    final parsed = double.tryParse(cleaned);
+    if (parsed == null) {
+      _setStatus('Enter a valid number of seconds (e.g. -0.35 or +0.50).');
+      return;
+    }
+    final delta = multiplier != null ? (parsed.abs() * multiplier) : parsed;
+    _shiftCaptionTimings(delta);
+  }
+
+  /// Aligns the selected caption (or first caption) to start at the current Playhead position
+  void _snapCaptionTrackToPlayhead() {
+    if (_isAnyBusy) return;
+    final caps = _editingCaptions;
+    if (caps.isEmpty) return;
+    CaptionItem anchor = caps.first;
+    if (_selectedCaptionId != null) {
+      for (final c in caps) {
+        if (c.id == _selectedCaptionId) {
+          anchor = c;
+          break;
+        }
+      }
+    }
+    final delta = _currentSec - anchor.startSec;
+    _shiftCaptionTimings(
+      delta,
+      customReason: 'Snapped to playhead ${_currentSec.toStringAsFixed(2)}s',
+    );
+  }
+
+
+  /// Finds the target caption block in the active track:
+  /// Priority: explicit [cap] -> caption at current Playhead -> currently selected caption -> first caption
+  CaptionItem? _resolveCaptionForSplitOrMerge({CaptionItem? explicitCap}) {
+    if (explicitCap != null) return explicitCap;
+    final caps = _editingCaptions;
+    if (caps.isEmpty) return null;
+    final t = _currentSec;
+    for (final c in caps) {
+      if (t >= c.startSec && t <= c.endSec) return c;
+    }
+    if (_selectedCaptionId != null) {
+      for (final c in caps) {
+        if (c.id == _selectedCaptionId) return c;
+      }
+    }
+    return caps.first;
+  }
+
+  /// 1-Click Split Caption Block at Playhead (or midpoint if playhead is outside the block).
+  /// Proportionally splits words (Urdu/Arabic/English safe), preserves Ctrl+Z Undo & auto-saves SRT.
+  void _splitCaptionAtPlayhead({CaptionItem? targetCap}) {
+    if (_isAnyBusy) return;
+    final tid = _activeCaptionTrackId;
+    final extra = _activeExtraCaptionTrack;
+    final caps = extra?.captions ?? _captions;
+    final rawCaps = extra?.rawCaptions ?? _rawCaptions;
+    if (caps.isEmpty) {
+      _setStatus('No captions on $tid to split.');
+      return;
+    }
+
+    final cap = _resolveCaptionForSplitOrMerge(explicitCap: targetCap);
+    if (cap == null) return;
+    final idx = caps.indexWhere((c) => c.id == cap.id);
+    if (idx == -1) return;
+
+    final dur = cap.endSec - cap.startSec;
+    if (dur < 0.24) {
+      _setStatus('Caption block is too short (${dur.toStringAsFixed(2)}s) to split.');
+      return;
+    }
+
+    // Use exact Playhead position if it lies inside this caption; otherwise split cleanly at midpoint
+    final playheadInside =
+        _currentSec >= (cap.startSec + 0.10) && _currentSec <= (cap.endSec - 0.10);
+    final splitSec = playheadInside
+        ? _currentSec
+        : (cap.startSec + (dur / 2.0));
+    final ratio = ((splitSec - cap.startSec) / dur).clamp(0.15, 0.85);
+
+    final words = cap.text
+        .replaceAll('\n', ' ')
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((w) => w.isNotEmpty)
+        .toList();
+
+    String leftText;
+    String rightText;
+    if (words.length >= 2) {
+      // Character-weighted proportional split matching the exact time ratio
+      final weights = [for (final w in words) (w.length + 1).toDouble()];
+      final totalW = weights.fold<double>(0.0, (a, b) => a + b);
+      final targetW = totalW * ratio;
+      double acc = 0.0;
+      int splitWordIdx = 1;
+      double bestDiff = double.infinity;
+      for (int i = 1; i < words.length; i++) {
+        acc += weights[i - 1];
+        final diff = (acc - targetW).abs();
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          splitWordIdx = i;
+        }
+      }
+      leftText = words.sublist(0, splitWordIdx).join(' ');
+      rightText = words.sublist(splitWordIdx).join(' ');
+    } else {
+      leftText = cap.text.trim();
+      rightText = cap.text.trim();
+    }
+
+    final origEnd = cap.endSec;
+    final newSecond = CaptionItem(
+      id: 'cap_${tid}_sp_${DateTime.now().microsecondsSinceEpoch}',
+      startSec: splitSec,
+      endSec: origEnd,
+      text: rightText,
+    );
+
+    _pushHistory();
+    setState(() {
+      cap.endSec = splitSec;
+      cap.text = leftText;
+      caps.insert(idx + 1, newSecond);
+      rawCaps
+        ..clear()
+        ..addAll(_buildRawBaseCaptions(caps));
+      _selectedCaptionId = newSecond.id;
+      _captionListRev++;
+      final whereLabel = playheadInside
+          ? 'at Playhead ${splitSec.toStringAsFixed(2)}s'
+          : 'at Midpoint ${splitSec.toStringAsFixed(2)}s';
+      _statusMessage =
+          'Split $tid #${idx + 1} $whereLabel -> 2 blocks (Ctrl+Z Undo)';
+      _showStatusCard = true;
+    });
+
+    final srtOut = extra != null ? extra.srtPath : _activeSrtPath;
+    if (srtOut != null) {
+      AiToolsService.saveCaptionsToSrt(srtOut, caps).catchError((_) {});
+    }
+  }
+
+  /// 1-Click Merge Caption Block with the immediately following block (#i + #i+1 -> 1 block).
+  /// Preserves full timing span, combines text cleanly, supports Ctrl+Z Undo & auto-saves SRT.
+  void _mergeCaptionWithNext({CaptionItem? targetCap}) {
+    if (_isAnyBusy) return;
+    final tid = _activeCaptionTrackId;
+    final extra = _activeExtraCaptionTrack;
+    final caps = extra?.captions ?? _captions;
+    final rawCaps = extra?.rawCaptions ?? _rawCaptions;
+    if (caps.length < 2) {
+      _setStatus('Need at least 2 caption blocks on $tid to merge.');
+      return;
+    }
+
+    final cap = _resolveCaptionForSplitOrMerge(explicitCap: targetCap);
+    if (cap == null) return;
+    int idx = caps.indexWhere((c) => c.id == cap.id);
+    if (idx == -1) return;
+
+    // If the user selected the very last block, automatically merge it with the previous block!
+    if (idx >= caps.length - 1) {
+      idx = caps.length - 2;
+    }
+    final first = caps[idx];
+    final second = caps[idx + 1];
+
+    final t1 = first.text.trim();
+    final t2 = second.text.trim();
+    final mergedText = (t1.isNotEmpty && t2.isNotEmpty)
+        ? '$t1 $t2'
+        : (t1.isNotEmpty ? t1 : t2);
+
+    _pushHistory();
+    setState(() {
+      first.startSec = math.min(first.startSec, second.startSec);
+      first.endSec = math.max(first.endSec, second.endSec);
+      first.text = mergedText;
+      caps.removeAt(idx + 1);
+      rawCaps
+        ..clear()
+        ..addAll(_buildRawBaseCaptions(caps));
+      _selectedCaptionId = first.id;
+      _captionListRev++;
+      _statusMessage =
+          'Merged $tid #${idx + 1} + #${idx + 2} into 1 block (Ctrl+Z Undo)';
+      _showStatusCard = true;
+    });
+
+    final srtOut = extra != null ? extra.srtPath : _activeSrtPath;
+    if (srtOut != null) {
+      AiToolsService.saveCaptionsToSrt(srtOut, caps).catchError((_) {});
+    }
+  }
+
+
+  /// Scans a caption list for Overlaps, Tiny Micro-Gaps (<= 0.30s), Empty/Short/Unsorted blocks
+  ({int overlaps, int tinyGaps, int badBlocks, int total})
+      _analyzeCaptionTrackIssues(List<CaptionItem> list) {
+    if (list.isEmpty) {
+      return (overlaps: 0, tinyGaps: 0, badBlocks: 0, total: 0);
+    }
+    int overlaps = 0;
+    int tinyGaps = 0;
+    int badBlocks = 0;
+    const double tinyGapMaxSec = 0.30;
+
+    for (int i = 0; i < list.length; i++) {
+      final c = list[i];
+      if (c.text.trim().isEmpty || c.startSec < 0.0 || (c.endSec - c.startSec) < 0.20) {
+        badBlocks++;
+      }
+      if (i + 1 < list.length) {
+        final next = list[i + 1];
+        if (next.startSec < c.startSec - 0.005) {
+          badBlocks++;
+        }
+        final gap = next.startSec - c.endSec;
+        if (gap < -0.005) {
+          overlaps++;
+        } else if (gap > 0.005 && gap <= tinyGapMaxSec) {
+          tinyGaps++;
+        }
+      }
+    }
+    return (
+      overlaps: overlaps,
+      tinyGaps: tinyGaps,
+      badBlocks: badBlocks,
+      total: overlaps + tinyGaps + badBlocks,
+    );
+  }
+
+  /// Aggregates live issue counts across active track or all C1/C2/C3 tracks
+  ({int overlaps, int tinyGaps, int badBlocks, int total})
+      _analyzeActiveCleanupScope() {
+    if (_capCleanupAllTracks && _extraCaptionTracks.isNotEmpty) {
+      int ov = 0, gp = 0, bd = 0;
+      final c1 = _analyzeCaptionTrackIssues(_captions);
+      ov += c1.overlaps;
+      gp += c1.tinyGaps;
+      bd += c1.badBlocks;
+      for (final t in _extraCaptionTracks) {
+        final st = _analyzeCaptionTrackIssues(t.captions);
+        ov += st.overlaps;
+        gp += st.tinyGaps;
+        bd += st.badBlocks;
+      }
+      return (overlaps: ov, tinyGaps: gp, badBlocks: bd, total: ov + gp + bd);
+    }
+    return _analyzeCaptionTrackIssues(_editingCaptions);
+  }
+
+  /// 1-Click Auto-Cleanup: Removes empty blocks, sorts chronologically, fixes ultra-short
+  /// durations, eliminates all overlaps, and closes tiny flicker gaps (<= 0.30s) cleanly!
+  void _autoCleanupCaptionOverlapsAndGaps() {
+    if (_isAnyBusy) return;
+
+    final tracksToClean = <({
+      String id,
+      List<CaptionItem> caps,
+      List<CaptionItem> raw,
+      String? srtPath,
+    })>[];
+
+    if (_capCleanupAllTracks && _extraCaptionTracks.isNotEmpty) {
+      tracksToClean.add((
+        id: 'C1',
+        caps: _captions,
+        raw: _rawCaptions,
+        srtPath: _activeSrtPath,
+      ));
+      for (final t in _extraCaptionTracks) {
+        tracksToClean.add((
+          id: t.id,
+          caps: t.captions,
+          raw: t.rawCaptions,
+          srtPath: t.srtPath,
+        ));
+      }
+    } else {
+      final extra = _activeExtraCaptionTrack;
+      tracksToClean.add((
+        id: _activeCaptionTrackId,
+        caps: extra?.captions ?? _captions,
+        raw: extra?.rawCaptions ?? _rawCaptions,
+        srtPath: extra != null ? extra.srtPath : _activeSrtPath,
+      ));
+    }
+
+    final nonEmptyTracks =
+        tracksToClean.where((t) => t.caps.isNotEmpty).toList();
+    if (nonEmptyTracks.isEmpty) {
+      _setStatus('No captions available to clean up.');
+      return;
+    }
+
+    const double minDurSec = 0.25;
+    const double tinyGapMaxSec = 0.30;
+
+    int totalOverlapsFixed = 0;
+    int totalGapsClosed = 0;
+    int totalEmptyRemoved = 0;
+    int totalDurationFixed = 0;
+    int totalReordered = 0;
+    final touchedTracks = <String>[];
+
+    // Pre-compute cleaned copies so we only push Undo history if something actually changed
+    final cleanedResults = <String, List<CaptionItem>>{};
+
+    for (final tr in nonEmptyTracks) {
+      final orig = tr.caps;
+      final working = <CaptionItem>[];
+      int emptyRemoved = 0;
+      int durFixed = 0;
+      int reordered = 0;
+      int overlapsFixed = 0;
+      int gapsClosed = 0;
+
+      // 1. Remove empty blocks & sanitize whitespace / negative starts
+      for (final c in orig) {
+        final cleanedText = c.text
+            .replaceAll('\r\n', '\n')
+            .split('\n')
+            .map((ln) => ln.trim().replaceAll(RegExp(r' {2,}'), ' '))
+            .where((ln) => ln.isNotEmpty)
+            .join('\n');
+        if (cleanedText.isEmpty) {
+          emptyRemoved++;
+          continue;
+        }
+        final copy = c.copy();
+        copy.text = cleanedText;
+        if (copy.startSec < 0.0) {
+          copy.startSec = 0.0;
+          durFixed++;
+        }
+        if (copy.endSec <= copy.startSec + 0.05) {
+          copy.endSec = copy.startSec + minDurSec;
+          durFixed++;
+        }
+        working.add(copy);
+      }
+
+      // 2. Check chronological order & sort
+      for (int i = 0; i + 1 < working.length; i++) {
+        if (working[i + 1].startSec < working[i].startSec - 0.005) {
+          reordered++;
+        }
+      }
+      working.sort((a, b) {
+        final cmp = a.startSec.compareTo(b.startSec);
+        return cmp != 0 ? cmp : a.endSec.compareTo(b.endSec);
+      });
+
+      // 3. Fix overlaps, ultra-short durations & tiny micro-gaps (<= 0.30s)
+      for (int i = 0; i < working.length; i++) {
+        final cur = working[i];
+        if (i + 1 < working.length) {
+          final next = working[i + 1];
+          final gap = next.startSec - cur.endSec;
+
+          if (gap < -0.005) {
+            // Overlap detected!
+            overlapsFixed++;
+            if (next.startSec - cur.startSec >= minDurSec) {
+              // Trim current end exactly to next start (zero overlap, exact cut)
+              cur.endSec = next.startSec;
+            } else {
+              // Both captions start nearly simultaneously: split their combined span cleanly
+              final combinedEnd =
+                  math.max(cur.endSec, next.endSec);
+              final span = combinedEnd - cur.startSec;
+              if (span >= minDurSec * 2) {
+                final mid = cur.startSec + (span / 2.0);
+                cur.endSec = mid;
+                next.startSec = mid;
+              } else {
+                cur.endSec = cur.startSec + minDurSec;
+                next.startSec = cur.endSec;
+                if (next.endSec < next.startSec + minDurSec) {
+                  next.endSec = next.startSec + minDurSec;
+                }
+              }
+            }
+          } else if (gap > 0.005 && gap <= tinyGapMaxSec) {
+            // Tiny micro-gap (flicker/blink between captions) -> snap smoothly!
+            cur.endSec = next.startSec;
+            gapsClosed++;
+          }
+
+          // Ensure current duration isn't ultra-short (< 0.20s) if room exists before next
+          if ((cur.endSec - cur.startSec) < 0.20) {
+            final roomEnd = math.min(cur.startSec + minDurSec, next.startSec);
+            if (roomEnd > cur.endSec + 0.005) {
+              cur.endSec = roomEnd;
+              durFixed++;
+            }
+          }
+        } else {
+          // Very last block: ensure minimum readable duration
+          if ((cur.endSec - cur.startSec) < 0.20) {
+            cur.endSec = cur.startSec + minDurSec;
+            durFixed++;
+          }
+        }
+      }
+
+      final trackFixes =
+          overlapsFixed + gapsClosed + emptyRemoved + durFixed + reordered;
+      if (trackFixes > 0) {
+        cleanedResults[tr.id] = working;
+        touchedTracks.add(tr.id);
+        totalOverlapsFixed += overlapsFixed;
+        totalGapsClosed += gapsClosed;
+        totalEmptyRemoved += emptyRemoved;
+        totalDurationFixed += durFixed;
+        totalReordered += reordered;
+      }
+    }
+
+    if (cleanedResults.isEmpty) {
+      final scopeName = nonEmptyTracks.map((t) => t.id).join('+');
+      _setStatus(
+          '$scopeName track is already clean — 0 overlaps, 0 tiny gaps!');
+      return;
+    }
+
+    _pushHistory();
+    setState(() {
+      for (final tr in nonEmptyTracks) {
+        final updated = cleanedResults[tr.id];
+        if (updated == null) continue;
+        tr.caps
+          ..clear()
+          ..addAll(updated);
+        tr.raw
+          ..clear()
+          ..addAll(_buildRawBaseCaptions(updated));
+      }
+      if (_selectedCaptionId != null && _selectedCaption == null) {
+        final curList = _editingCaptions;
+        _selectedCaptionId = curList.isNotEmpty ? curList.first.id : null;
+      }
+      _captionListRev++;
+
+      final details = <String>[
+        if (totalOverlapsFixed > 0) '$totalOverlapsFixed overlap(s) fixed',
+        if (totalGapsClosed > 0) '$totalGapsClosed tiny gap(s) closed',
+        if (totalEmptyRemoved > 0) '$totalEmptyRemoved empty removed',
+        if (totalDurationFixed > 0) '$totalDurationFixed timing(s) fixed',
+        if (totalReordered > 0) '$totalReordered reordered',
+      ];
+      _statusMessage =
+          'Auto-Cleanup (${touchedTracks.join("+")}): ${details.join(", ")} (Ctrl+Z Undo)';
+      _showStatusCard = true;
+    });
+
+    for (final tr in nonEmptyTracks) {
+      if (cleanedResults.containsKey(tr.id) && tr.srtPath != null) {
+        AiToolsService.saveCaptionsToSrt(tr.srtPath!, tr.caps)
+            .catchError((_) {});
+      }
+    }
+  }
+
+  Widget _buildCaptionFindReplacePanel({
+    required String activeTrackId,
+    required CaptionTrackStyle editStyle,
+    required Color trackAccent,
+    required int totalBlocks,
+  }) {
+    final hasQuery = _capFindController.text.isNotEmpty;
+    final matches = hasQuery ? _findCaptionMatches() : const [];
+    final totalOccurrences = matches.fold<int>(0, (s, m) => s + m.count);
+    final dir = editStyle.isRtl ? TextDirection.rtl : TextDirection.ltr;
+
+    Widget optChip({
+      required String label,
+      required String tooltip,
+      required bool active,
+      required VoidCallback onTap,
+    }) {
+      return Tooltip(
+        message: tooltip,
+        child: InkWell(
+          onTap: _isAnyBusy ? null : onTap,
+          borderRadius: BorderRadius.circular(5),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
+            decoration: BoxDecoration(
+              color: active
+                  ? trackAccent.withAlpha(36)
+                  : StudioTheme.current.bgInput,
+              borderRadius: BorderRadius.circular(5),
+              border: Border.all(
+                color: active ? trackAccent : StudioTheme.current.border,
+                width: active ? 1.15 : 0.85,
+              ),
+            ),
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: 8.8,
+                fontWeight: active ? FontWeight.bold : FontWeight.w500,
+                color: active ? Colors.white : Colors.white60,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            InkWell(
+              onTap: () => setState(() {
+                _showCaptionFindReplace = !_showCaptionFindReplace;
+                if (_showCaptionFindReplace) _showCaptionTimingShift = false;
+              }),
+              borderRadius: BorderRadius.circular(5),
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 6.5, vertical: 3),
+                decoration: BoxDecoration(
+                  color: _showCaptionFindReplace
+                      ? trackAccent.withAlpha(34)
+                      : StudioTheme.current.bgInput,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(
+                    color: _showCaptionFindReplace
+                        ? trackAccent
+                        : StudioTheme.current.border,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.find_replace_rounded,
+                      size: 11.5,
+                      color: _showCaptionFindReplace
+                          ? trackAccent
+                          : Colors.white70,
+                    ),
+                    const SizedBox(width: 3.5),
+                    Text(
+                      'Find',
+                      style: TextStyle(
+                        fontSize: 9.2,
+                        fontWeight: FontWeight.bold,
+                        color: _showCaptionFindReplace
+                            ? Colors.white
+                            : Colors.white70,
+                      ),
+                    ),
+                    Icon(
+                      _showCaptionFindReplace
+                          ? Icons.expand_less_rounded
+                          : Icons.expand_more_rounded,
+                      size: 12.5,
+                      color: Colors.white54,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 5),
+            Tooltip(
+              message:
+                  '1-Click Global Timing Shift (+0.1s / -0.1s / Custom Offset / Snap to Playhead)',
+              child: InkWell(
+                onTap: () => setState(() {
+                  _showCaptionTimingShift = !_showCaptionTimingShift;
+                  if (_showCaptionTimingShift) _showCaptionFindReplace = false;
+                }),
+                borderRadius: BorderRadius.circular(5),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6.5, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: _showCaptionTimingShift
+                        ? const Color(0xFF06B6D4).withAlpha(36)
+                        : StudioTheme.current.bgInput,
+                    borderRadius: BorderRadius.circular(5),
+                    border: Border.all(
+                      color: _showCaptionTimingShift
+                          ? const Color(0xFF06B6D4)
+                          : StudioTheme.current.border,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.schedule_rounded,
+                        size: 11.5,
+                        color: _showCaptionTimingShift
+                            ? const Color(0xFF22D3EE)
+                            : Colors.white70,
+                      ),
+                      const SizedBox(width: 3.5),
+                      Text(
+                        'Sync / Shift',
+                        style: TextStyle(
+                          fontSize: 9.2,
+                          fontWeight: FontWeight.bold,
+                          color: _showCaptionTimingShift
+                              ? Colors.white
+                              : Colors.white70,
+                        ),
+                      ),
+                      Icon(
+                        _showCaptionTimingShift
+                            ? Icons.expand_less_rounded
+                            : Icons.expand_more_rounded,
+                        size: 12.5,
+                        color: Colors.white54,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const Spacer(),
+            if (hasQuery)
+              Container(
+                margin: const EdgeInsets.only(right: 5),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 5.5, vertical: 2),
+                decoration: BoxDecoration(
+                  color: matches.isNotEmpty
+                      ? const Color(0xFF22C55E).withAlpha(34)
+                      : Colors.redAccent.withAlpha(30),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Text(
+                  matches.isNotEmpty
+                      ? '$totalOccurrences in ${matches.length}'
+                      : '0 matches',
+                  style: TextStyle(
+                    fontSize: 8.5,
+                    fontWeight: FontWeight.bold,
+                    color: matches.isNotEmpty
+                        ? const Color(0xFF4ADE80)
+                        : Colors.redAccent,
+                  ),
+                ),
+              ),
+            Text(
+              '$totalBlocks blocks',
+              style: const TextStyle(
+                fontSize: 9,
+                fontFamily: 'Consolas',
+                color: Colors.white38,
+              ),
+            ),
+          ],
+        ),
+        if (_showCaptionFindReplace) ...[
+          const SizedBox(height: 5),
+          Container(
+            padding: const EdgeInsets.all(7),
+            decoration: BoxDecoration(
+              color: const Color(0xFF0B1120),
+              borderRadius: BorderRadius.circular(7),
+              border: Border.all(color: trackAccent.withAlpha(90)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // FIND INPUT + PREV/NEXT JUMP BUTTONS
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _capFindController,
+                        enabled: !_isAnyBusy,
+                        textDirection: dir,
+                        style: const TextStyle(
+                            fontSize: 11, color: Colors.white),
+                        decoration: InputDecoration(
+                          isDense: true,
+                          hintText: editStyle.isRtl
+                              ? 'غلط لفظ تلاش کریں...'
+                              : 'Find word or name...',
+                          hintStyle: const TextStyle(
+                              fontSize: 10, color: Colors.white38),
+                          prefixIcon: const Icon(Icons.search_rounded,
+                              size: 14, color: Colors.white54),
+                          prefixIconConstraints:
+                              const BoxConstraints(minWidth: 26, minHeight: 26),
+                          suffixIcon: hasQuery
+                              ? InkWell(
+                                  onTap: () {
+                                    _capFindController.clear();
+                                    setState(() =>
+                                        _capFindFilterOnlyMatches = false);
+                                  },
+                                  child: const Icon(Icons.close_rounded,
+                                      size: 13.5, color: Colors.white54),
+                                )
+                              : null,
+                          suffixIconConstraints:
+                              const BoxConstraints(minWidth: 24, minHeight: 24),
+                          contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 6),
+                        ),
+                        onChanged: (_) => setState(() {}),
+                        onSubmitted: (_) => _jumpCaptionSearchMatch(1),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Tooltip(
+                      message: 'Previous Match',
+                      child: InkWell(
+                        onTap: (_isAnyBusy || matches.isEmpty)
+                            ? null
+                            : () => _jumpCaptionSearchMatch(-1),
+                        borderRadius: BorderRadius.circular(5),
+                        child: Container(
+                          width: 24,
+                          height: 28,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: StudioTheme.current.bgInput,
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(
+                                color: StudioTheme.current.border),
+                          ),
+                          child: Icon(Icons.keyboard_arrow_up_rounded,
+                              size: 16,
+                              color: matches.isNotEmpty
+                                  ? Colors.white
+                                  : Colors.white24),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 3),
+                    Tooltip(
+                      message: 'Next Match',
+                      child: InkWell(
+                        onTap: (_isAnyBusy || matches.isEmpty)
+                            ? null
+                            : () => _jumpCaptionSearchMatch(1),
+                        borderRadius: BorderRadius.circular(5),
+                        child: Container(
+                          width: 24,
+                          height: 28,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: StudioTheme.current.bgInput,
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(
+                                color: StudioTheme.current.border),
+                          ),
+                          child: Icon(Icons.keyboard_arrow_down_rounded,
+                              size: 16,
+                              color: matches.isNotEmpty
+                                  ? Colors.white
+                                  : Colors.white24),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 5),
+                // REPLACE INPUT
+                TextField(
+                  controller: _capReplaceController,
+                  enabled: !_isAnyBusy,
+                  textDirection: dir,
+                  style: const TextStyle(fontSize: 11, color: Colors.white),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    hintText: editStyle.isRtl
+                        ? 'درست لفظ لکھیں (خالی = ڈیلیٹ)...'
+                        : 'Replace with (empty = remove)...',
+                    hintStyle:
+                        const TextStyle(fontSize: 10, color: Colors.white38),
+                    prefixIcon: const Icon(Icons.edit_rounded,
+                        size: 13.5, color: Colors.white54),
+                    prefixIconConstraints:
+                        const BoxConstraints(minWidth: 26, minHeight: 26),
+                    suffixIcon: _capReplaceController.text.isNotEmpty
+                        ? InkWell(
+                            onTap: () {
+                              _capReplaceController.clear();
+                              setState(() {});
+                            },
+                            child: const Icon(Icons.close_rounded,
+                                size: 13.5, color: Colors.white54),
+                          )
+                        : null,
+                    suffixIconConstraints:
+                        const BoxConstraints(minWidth: 24, minHeight: 24),
+                    contentPadding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                  ),
+                  onChanged: (_) => setState(() {}),
+                  onSubmitted: (_) => _replaceAllCaptionMatches(),
+                ),
+                const SizedBox(height: 6),
+                // OPTIONS CHIPS
+                Wrap(
+                  spacing: 4,
+                  runSpacing: 4,
+                  children: [
+                    optChip(
+                      label: 'Aa',
+                      tooltip: 'Case Sensitive (Exact Upper/Lowercase)',
+                      active: _capFindCaseSensitive,
+                      onTap: () => setState(() =>
+                          _capFindCaseSensitive = !_capFindCaseSensitive),
+                    ),
+                    optChip(
+                      label: 'Whole Word',
+                      tooltip:
+                          'Match complete words only (Urdu & English safe)',
+                      active: _capFindWholeWord,
+                      onTap: () => setState(
+                          () => _capFindWholeWord = !_capFindWholeWord),
+                    ),
+                    optChip(
+                      label: 'Filter List',
+                      tooltip: 'Show only matching caption blocks in list below',
+                      active: _capFindFilterOnlyMatches,
+                      onTap: () => setState(() => _capFindFilterOnlyMatches =
+                          !_capFindFilterOnlyMatches),
+                    ),
+                    if (_extraCaptionTracks.isNotEmpty)
+                      optChip(
+                        label: 'All Tracks',
+                        tooltip:
+                            'Search & Replace across C1 + ${_extraCaptionTracks.map((t) => t.id).join("+")} together',
+                        active: _capFindAllTracks,
+                        onTap: () => setState(
+                            () => _capFindAllTracks = !_capFindAllTracks),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                // ACTION BUTTONS: REPLACE ONE + REPLACE ALL (1-CLICK)
+                Row(
+                  children: [
+                    OutlinedButton(
+                      onPressed: (_isAnyBusy || matches.isEmpty)
+                          ? null
+                          : _replaceCurrentCaptionMatch,
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 5),
+                        minimumSize: const Size(0, 26),
+                      ),
+                      child:
+                          const Text('Replace', style: TextStyle(fontSize: 10)),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        onPressed: (_isAnyBusy || matches.isEmpty)
+                            ? null
+                            : _replaceAllCaptionMatches,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: trackAccent,
+                          foregroundColor: Colors.black,
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 5),
+                          minimumSize: const Size(0, 26),
+                        ),
+                        icon: const Icon(Icons.done_all_rounded, size: 13),
+                        label: Text(
+                          matches.isEmpty
+                              ? 'Replace All'
+                              : 'Replace All ($totalOccurrences)',
+                          style: const TextStyle(
+                              fontSize: 10, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+        if (_showCaptionTimingShift) ...[
+          const SizedBox(height: 5),
+          Container(
+            padding: const EdgeInsets.all(7),
+            decoration: BoxDecoration(
+              color: const Color(0xFF0B1120),
+              borderRadius: BorderRadius.circular(7),
+              border: Border.all(
+                  color: const Color(0xFF06B6D4).withAlpha(110)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.sync_alt_rounded,
+                        size: 12, color: Color(0xFF22D3EE)),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: Text(
+                        _capShiftAllTracks && _extraCaptionTracks.isNotEmpty
+                            ? 'Global Shift (All Tracks)'
+                            : 'Global Shift ($activeTrackId)',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                    if (_extraCaptionTracks.isNotEmpty)
+                      optChip(
+                        label: 'All Tracks',
+                        tooltip:
+                            'Shift C1 + ${_extraCaptionTracks.map((t) => t.id).join("+")} together in sync',
+                        active: _capShiftAllTracks,
+                        onTap: () => setState(
+                            () => _capShiftAllTracks = !_capShiftAllTracks),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                // 1-Click Quick Nudge Row: -1s | -0.5s | -0.1s | +0.1s | +0.5s | +1s
+                Row(
+                  children: [
+                    for (final step in const [
+                      (label: '-1s', delta: -1.0, neg: true),
+                      (label: '-0.5s', delta: -0.5, neg: true),
+                      (label: '-0.1s', delta: -0.1, neg: true),
+                      (label: '+0.1s', delta: 0.1, neg: false),
+                      (label: '+0.5s', delta: 0.5, neg: false),
+                      (label: '+1s', delta: 1.0, neg: false),
+                    ])
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 1.5),
+                          child: InkWell(
+                            onTap: _isAnyBusy
+                                ? null
+                                : () => _shiftCaptionTimings(step.delta),
+                            borderRadius: BorderRadius.circular(5),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(vertical: 5),
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: step.neg
+                                    ? const Color(0xFFF97316).withAlpha(28)
+                                    : const Color(0xFF06B6D4).withAlpha(32),
+                                borderRadius: BorderRadius.circular(5),
+                                border: Border.all(
+                                  color: step.neg
+                                      ? const Color(0xFFF97316).withAlpha(115)
+                                      : const Color(0xFF06B6D4).withAlpha(120),
+                                  width: 0.9,
+                                ),
+                              ),
+                              child: Text(
+                                step.label,
+                                style: TextStyle(
+                                  fontSize: 9,
+                                  fontWeight: FontWeight.bold,
+                                  fontFamily: 'Consolas',
+                                  color: step.neg
+                                      ? const Color(0xFFFDBA74)
+                                      : const Color(0xFF67E8F9),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                // Custom Offset Input + Apply Button
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _capShiftController,
+                        enabled: !_isAnyBusy,
+                        keyboardType: const TextInputType.numberWithOptions(
+                          signed: true,
+                          decimal: true,
+                        ),
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontFamily: 'Consolas',
+                          color: Colors.white,
+                        ),
+                        decoration: const InputDecoration(
+                          isDense: true,
+                          hintText: 'Offset sec (e.g. -0.35 or +1.2)',
+                          hintStyle:
+                              TextStyle(fontSize: 9.5, color: Colors.white38),
+                          prefixIcon: Icon(Icons.tune_rounded,
+                              size: 13.5, color: Colors.white54),
+                          prefixIconConstraints:
+                              BoxConstraints(minWidth: 26, minHeight: 26),
+                          contentPadding:
+                              EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                        ),
+                        onSubmitted: (_) => _applyCustomCaptionShift(),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Tooltip(
+                      message: 'Shift Earlier by Custom Amount (-)',
+                      child: OutlinedButton(
+                        onPressed: _isAnyBusy
+                            ? null
+                            : () => _applyCustomCaptionShift(multiplier: -1.0),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFFFDBA74),
+                          side: BorderSide(
+                              color: const Color(0xFFF97316).withAlpha(120)),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 7, vertical: 5),
+                          minimumSize: const Size(0, 28),
+                        ),
+                        child: const Text('-',
+                            style: TextStyle(
+                                fontSize: 12, fontWeight: FontWeight.bold)),
+                      ),
+                    ),
+                    const SizedBox(width: 3),
+                    Tooltip(
+                      message: 'Shift Later by Custom Amount (+)',
+                      child: OutlinedButton(
+                        onPressed: _isAnyBusy
+                            ? null
+                            : () => _applyCustomCaptionShift(multiplier: 1.0),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFF67E8F9),
+                          side: BorderSide(
+                              color: const Color(0xFF06B6D4).withAlpha(125)),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 7, vertical: 5),
+                          minimumSize: const Size(0, 28),
+                        ),
+                        child: const Text('+',
+                            style: TextStyle(
+                                fontSize: 12, fontWeight: FontWeight.bold)),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    ElevatedButton(
+                      onPressed:
+                          _isAnyBusy ? null : () => _applyCustomCaptionShift(),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF06B6D4),
+                        foregroundColor: Colors.black,
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 5),
+                        minimumSize: const Size(0, 28),
+                      ),
+                      child: const Text('Apply',
+                          style: TextStyle(
+                              fontSize: 10, fontWeight: FontWeight.bold)),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 5),
+                // 1-Click Snap Selected/First Caption to Current Playhead!
+                OutlinedButton.icon(
+                  onPressed: _isAnyBusy ? null : _snapCaptionTrackToPlayhead,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: const Color(0xFFFACC15),
+                    side: BorderSide(
+                        color: const Color(0xFFFACC15).withAlpha(115)),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                    minimumSize: const Size(0, 26),
+                  ),
+                  icon: const Icon(Icons.my_location_rounded, size: 12.5),
+                  label: Text(
+                    'Snap ${_selectedCaption != null ? "Selected" : "#1"} Start -> Playhead (${_currentSec.toStringAsFixed(2)}s)',
+                    style: const TextStyle(
+                        fontSize: 9.5, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+
+  Widget _buildViralCaptionPresetsGrid(String activeTrackId) {
+    final activePreset = _activeCaptionPresetByTrack[activeTrackId];
+    const presets = <({
+      String id,
+      String title,
+      String sample,
+      String sampleAccent,
+      Color textCol,
+      Color accentCol,
+      Color? boxCol,
+      bool glow,
+      bool isDual,
+      bool isRtl,
+    })>[
+      (
+        id: 'hormozi',
+        title: 'Hormozi',
+        sample: 'MAKE IT ',
+        sampleAccent: 'VIRAL',
+        textCol: Color(0xFFFFFFFF),
+        accentCol: Color(0xFF22C55E),
+        boxCol: null,
+        glow: false,
+        isDual: false,
+        isRtl: false,
+      ),
+      (
+        id: 'capcut_neon',
+        title: 'CapCut Neon',
+        sample: 'GLOW ',
+        sampleAccent: 'NEON',
+        textCol: Color(0xFFFFFFFF),
+        accentCol: Color(0xFF06B6D4),
+        boxCol: null,
+        glow: true,
+        isDual: false,
+        isRtl: false,
+      ),
+      (
+        id: 'urdu_nastaleeq',
+        title: 'Urdu Box',
+        sample: 'خوبصورت ',
+        sampleAccent: 'اردو',
+        textCol: Color(0xFFFFFFFF),
+        accentCol: Color(0xFFFACC15),
+        boxCol: Color(0xCC000000),
+        glow: false,
+        isDual: false,
+        isRtl: true,
+      ),
+      (
+        id: 'cinematic_dual',
+        title: 'Cinematic Dual',
+        sample: 'English Line',
+        sampleAccent: 'اردو ترجمہ',
+        textCol: Color(0xFFFFFFFF),
+        accentCol: Color(0xFFFDE047),
+        boxCol: Color(0x99000000),
+        glow: false,
+        isDual: true,
+        isRtl: false,
+      ),
+      (
+        id: 'mrbeast_pop',
+        title: 'MrBeast Pop',
+        sample: 'EPIC ',
+        sampleAccent: 'WIN!',
+        textCol: Color(0xFFFACC15),
+        accentCol: Color(0xFFEF4444),
+        boxCol: null,
+        glow: false,
+        isDual: false,
+        isRtl: false,
+      ),
+      (
+        id: 'podcast_pill',
+        title: 'Highlight Pill',
+        sample: 'PODCAST ',
+        sampleAccent: 'PILL',
+        textCol: Color(0xFF0B1120),
+        accentCol: Color(0xFF0B1120),
+        boxCol: Color(0xFFFACC15),
+        glow: false,
+        isDual: false,
+        isRtl: false,
+      ),
+      (
+        id: 'glitch_tech',
+        title: 'Glitch Tech',
+        sample: 'CYBER ',
+        sampleAccent: 'AI',
+        textCol: Color(0xFFE0F2FE),
+        accentCol: Color(0xFFEC4899),
+        boxCol: Color(0xB3090E1A),
+        glow: true,
+        isDual: false,
+        isRtl: false,
+      ),
+      (
+        id: 'minimal_clean',
+        title: 'Minimal Clean',
+        sample: 'Clean ',
+        sampleAccent: 'Slide',
+        textCol: Color(0xFFFFFFFF),
+        accentCol: Color(0xFF38BDF8),
+        boxCol: null,
+        glow: false,
+        isDual: false,
+        isRtl: false,
+      ),
+    ];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            const Icon(Icons.auto_fix_high_rounded,
+                size: 12, color: Color(0xFFFACC15)),
+            const SizedBox(width: 4),
+            Expanded(
+              child: Text(
+                'Style Presets ($activeTrackId)',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 10,
+                  fontWeight: FontWeight.bold,
+                  color: Colors.white70,
+                ),
+              ),
+            ),
+            Tooltip(
+              message:
+                  'Save current $activeTrackId caption font, colors, box & position as a reusable 1-Click Custom Preset',
+              child: InkWell(
+                onTap: _isAnyBusy ? null : _showSaveCustomCaptionPresetDialog,
+                borderRadius: BorderRadius.circular(5),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2.5),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF06B6D4).withAlpha(32),
+                    borderRadius: BorderRadius.circular(5),
+                    border: Border.all(
+                        color: const Color(0xFF06B6D4).withAlpha(140)),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.bookmark_add_rounded,
+                          size: 10.5, color: Color(0xFF22D3EE)),
+                      SizedBox(width: 3),
+                      Text(
+                        '+ Save Style',
+                        style: TextStyle(
+                          fontSize: 8.8,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF22D3EE),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 5),
+        GridView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          itemCount: presets.length,
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 2,
+            mainAxisSpacing: 5,
+            crossAxisSpacing: 5,
+            childAspectRatio: 2.75,
+          ),
+          itemBuilder: (ctx, i) {
+            final pr = presets[i];
+            final isSel = activePreset == pr.id;
+            return InkWell(
+              onTap: _isAnyBusy ? null : () => _applyViralCaptionPreset(pr.id),
+              borderRadius: BorderRadius.circular(7),
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+                decoration: BoxDecoration(
+                  color: isSel
+                      ? pr.accentCol.withAlpha(32)
+                      : StudioTheme.current.bgInput,
+                  borderRadius: BorderRadius.circular(7),
+                  border: Border.all(
+                    color: isSel ? pr.accentCol : StudioTheme.current.border,
+                    width: isSel ? 1.4 : 0.9,
+                  ),
+                ),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Center(
+                      child: Container(
+                        padding: pr.boxCol != null
+                            ? const EdgeInsets.symmetric(
+                                horizontal: 5, vertical: 1)
+                            : EdgeInsets.zero,
+                        decoration: pr.boxCol != null
+                            ? BoxDecoration(
+                                color: pr.boxCol,
+                                borderRadius: BorderRadius.circular(
+                                    pr.id == 'podcast_pill' ? 10 : 4),
+                              )
+                            : null,
+                        child: pr.isDual
+                            ? Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    pr.sampleAccent,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 8.5,
+                                      fontWeight: FontWeight.bold,
+                                      color: pr.accentCol,
+                                      height: 1.05,
+                                    ),
+                                  ),
+                                  Text(
+                                    pr.sample,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 8,
+                                      fontWeight: FontWeight.w600,
+                                      color: pr.textCol,
+                                      height: 1.05,
+                                    ),
+                                  ),
+                                ],
+                              )
+                            : RichText(
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                textDirection: pr.isRtl
+                                    ? TextDirection.rtl
+                                    : TextDirection.ltr,
+                                text: TextSpan(
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w900,
+                                    color: pr.textCol,
+                                    shadows: pr.glow
+                                        ? [
+                                            Shadow(
+                                              color: pr.accentCol,
+                                              blurRadius: 8,
+                                            ),
+                                          ]
+                                        : const [
+                                            Shadow(
+                                              color: Colors.black,
+                                              blurRadius: 2,
+                                            ),
+                                          ],
+                                  ),
+                                  children: [
+                                    TextSpan(text: pr.sample),
+                                    TextSpan(
+                                      text: pr.sampleAccent,
+                                      style: TextStyle(
+                                        color: pr.id == 'mrbeast_pop'
+                                            ? Colors.white
+                                            : pr.accentCol,
+                                        backgroundColor: pr.id == 'mrbeast_pop'
+                                            ? pr.accentCol
+                                            : null,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        if (isSel) ...[
+                          Icon(Icons.check_circle_rounded,
+                              size: 9.5, color: pr.accentCol),
+                          const SizedBox(width: 3),
+                        ],
+                        Flexible(
+                          child: Text(
+                            pr.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 8.5,
+                              fontWeight:
+                                  isSel ? FontWeight.bold : FontWeight.w500,
+                              color: isSel ? Colors.white : Colors.white60,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+        if (_customCaptionPresets.isNotEmpty) ...[
+          const SizedBox(height: 7),
+          Row(
+            children: [
+              const Icon(Icons.bookmarks_rounded,
+                  size: 11.5, color: Color(0xFF22D3EE)),
+              const SizedBox(width: 4),
+              Text(
+                'My Custom Presets (${_customCaptionPresets.length})',
+                style: const TextStyle(
+                  fontSize: 9.5,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF22D3EE),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 5,
+            runSpacing: 5,
+            children: [
+              for (final cp in _customCaptionPresets)
+                () {
+                  final isSel = activePreset == cp.id;
+                  final tCol = ColorUtils.parseColor(cp.style.textColorHex,
+                      fallback: Colors.white);
+                  final hiCol = ColorUtils.parseColor(
+                      cp.style.karaokeHighlightColorHex,
+                      fallback: const Color(0xFF06B6D4));
+                  final hasBox =
+                      cp.style.hasBackgroundBox && cp.style.bgOpacity > 0.02;
+                  final bCol = ColorUtils.parseColor(cp.style.bgColorHex,
+                          fallback: Colors.black)
+                      .withOpacity(cp.style.bgOpacity.clamp(0.15, 1.0));
+                  return InkWell(
+                    onTap: _isAnyBusy
+                        ? null
+                        : () => _applyCustomCaptionPreset(cp),
+                    borderRadius: BorderRadius.circular(6),
+                    child: Container(
+                      padding: const EdgeInsets.fromLTRB(7, 4, 4, 4),
+                      decoration: BoxDecoration(
+                        color: isSel
+                            ? hiCol.withAlpha(32)
+                            : StudioTheme.current.bgInput,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: isSel ? hiCol : StudioTheme.current.border,
+                          width: isSel ? 1.3 : 0.9,
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 4, vertical: 1),
+                            decoration: BoxDecoration(
+                              color: hasBox ? bCol : Colors.transparent,
+                              borderRadius: BorderRadius.circular(3),
+                              border: Border.all(
+                                color: hasBox
+                                    ? Colors.white24
+                                    : Colors.white.withAlpha(30),
+                                width: 0.7,
+                              ),
+                            ),
+                            child: Text(
+                              'Aa',
+                              style: TextStyle(
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.bold,
+                                color: tCol,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 110),
+                            child: Text(
+                              cp.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 9.5,
+                                fontWeight:
+                                    isSel ? FontWeight.bold : FontWeight.w500,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 3),
+                          Tooltip(
+                            message: 'Delete "${cp.name}"',
+                            child: InkWell(
+                              onTap: _isAnyBusy
+                                  ? null
+                                  : () => _deleteCustomCaptionPreset(cp),
+                              borderRadius: BorderRadius.circular(10),
+                              child: const Padding(
+                                padding: EdgeInsets.all(2),
+                                child: Icon(Icons.close_rounded,
+                                    size: 11, color: Colors.white54),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                }(),
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+
   Future<void> _openLanguagePicker() async {
     if (_isAnyBusy) return;
     final tid = _activeCaptionTrackId;
@@ -1390,6 +3889,7 @@ class _HomeScreenState extends State<HomeScreen>
     StudioTheme.load();
     StudioFontManager.init();
     ShortcutRegistry.load();
+    _loadCustomCaptionPresets();
     _syncCaptionFontPreview();
     _syncTextFontPreview();
     AiToolsService.loadGeminiSettings();
@@ -1436,6 +3936,9 @@ class _HomeScreenState extends State<HomeScreen>
     _frameTimeController.dispose();
     _textController.dispose();
     _geminiKeyController.dispose();
+    _capFindController.dispose();
+    _capReplaceController.dispose();
+    _capShiftController.dispose();
     _wmTextController.dispose();
     _resourceSearchController.dispose();
     _resourceVerticalScrollCtrl.dispose();
@@ -2423,6 +4926,42 @@ class _HomeScreenState extends State<HomeScreen>
               },
             ),
           ),
+          if (_markers.isNotEmpty)
+            Tooltip(
+              message:
+                  '1-Click YouTube Chapters Preview, Copy & Export .TXT (${_markers.length} markers)',
+              child: InkWell(
+                onTap: _isAnyBusy ? null : _showYouTubeChaptersDialog,
+                borderRadius: BorderRadius.circular(4),
+                child: Container(
+                  margin: const EdgeInsets.only(left: 4),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFEF4444).withAlpha(32),
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(
+                        color: const Color(0xFFEF4444).withAlpha(125)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.bookmarks_rounded,
+                          size: 11, color: Color(0xFFFCA5A5)),
+                      const SizedBox(width: 3),
+                      Text(
+                        'YT Chapters (${_markers.length})',
+                        style: const TextStyle(
+                          fontSize: 8.8,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFFFECACA),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           Tooltip(
             message: 'New Sequence Tab (Double-click tab to rename)',
             child: InkWell(
@@ -5407,16 +7946,116 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
-  Future<void> _handleSaveC1ToSrt() async {
+  String _captionExportBaseName(String trackId) {
+    final vidPath = _activePreviewClip?.path;
+    final base = (vidPath != null && vidPath.isNotEmpty)
+        ? p.basenameWithoutExtension(vidPath)
+        : 'captions';
+    return '${base}_${trackId.toLowerCase()}';
+  }
+
+  String _formatSecToVttTime(double sec) {
+    final safe = sec.clamp(0.0, 359999.0);
+    final totalMs = (safe * 1000).round();
+    final hours = totalMs ~/ 3600000;
+    final mins = (totalMs % 3600000) ~/ 60000;
+    final secs = (totalMs % 60000) ~/ 1000;
+    final ms = totalMs % 1000;
+    return '${hours.toString().padLeft(2, '0')}:'
+        '${mins.toString().padLeft(2, '0')}:'
+        '${secs.toString().padLeft(2, '0')}.'
+        '${ms.toString().padLeft(3, '0')}';
+  }
+
+  String _formatShortCaptionTime(double sec) {
+    final totalSec = sec.clamp(0.0, 359999.0).floor();
+    final h = totalSec ~/ 3600;
+    final m = (totalSec % 3600) ~/ 60;
+    final s = totalSec % 60;
+    String two(int v) => v.toString().padLeft(2, '0');
+    return h > 0 ? '${two(h)}:${two(m)}:${two(s)}' : '${two(m)}:${two(s)}';
+  }
+
+  String _buildWebVttContent(List<CaptionItem> list) {
+    final sorted = list.map((c) => c.copy()).toList()
+      ..sort((a, b) => a.startSec.compareTo(b.startSec));
+    final buf = StringBuffer('WEBVTT\n\n');
+    int cueNum = 1;
+    for (final cap in sorted) {
+      final cleanText = cap.text.trim();
+      if (cleanText.isEmpty) continue;
+      final start = _formatSecToVttTime(cap.startSec);
+      final end = _formatSecToVttTime(
+        cap.endSec > cap.startSec + 0.02 ? cap.endSec : cap.startSec + 0.5,
+      );
+      buf.writeln('${cueNum++}');
+      buf.writeln('$start --> $end');
+      buf.writeln(cleanText);
+      buf.writeln();
+    }
+    return buf.toString();
+  }
+
+  String _buildCleanTranscriptContent(
+    List<CaptionItem> list, {
+    bool includeTimestamps = false,
+  }) {
+    final sorted = list.map((c) => c.copy()).toList()
+      ..sort((a, b) => a.startSec.compareTo(b.startSec));
+    final nonEmpty = sorted.where((c) => c.text.trim().isNotEmpty).toList();
+    if (nonEmpty.isEmpty) return '';
+
+    if (includeTimestamps) {
+      final buf = StringBuffer();
+      for (final cap in nonEmpty) {
+        final cleanLine = cap.text
+            .replaceAll('\r\n', '\n')
+            .replaceAll('\n', ' ')
+            .replaceAll(RegExp(r'\s+'), ' ')
+            .trim();
+        buf.writeln('[${_formatShortCaptionTime(cap.startSec)}] $cleanLine');
+      }
+      return buf.toString().trimRight();
+    }
+
+    // Group continuous speech into natural paragraphs (new paragraph on pause > 1.8s)
+    final paragraphs = <String>[];
+    final curPara = StringBuffer();
+    double? prevEnd;
+    for (final cap in nonEmpty) {
+      final chunk = cap.text
+          .replaceAll('\r\n', '\n')
+          .replaceAll('\n', ' ')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+      if (chunk.isEmpty) continue;
+      if (prevEnd != null &&
+          (cap.startSec - prevEnd) > 1.8 &&
+          curPara.isNotEmpty) {
+        paragraphs.add(curPara.toString().trim());
+        curPara.clear();
+      }
+      if (curPara.isNotEmpty) curPara.write(' ');
+      curPara.write(chunk);
+      prevEnd = cap.endSec;
+    }
+    if (curPara.isNotEmpty) {
+      paragraphs.add(curPara.toString().trim());
+    }
+    return paragraphs.join('\n\n');
+  }
+
+  Future<void> _handleSaveC1ToSrt({bool forceSaveAs = false}) async {
     final tid = _activeCaptionTrackId;
     final extra = _activeExtraCaptionTrack;
     final list = extra?.captions ?? _captions;
     if (list.isEmpty) return;
-    String? targetPath = extra != null ? extra.srtPath : _activeSrtPath;
+    String? targetPath =
+        forceSaveAs ? null : (extra != null ? extra.srtPath : _activeSrtPath);
     if (targetPath == null) {
       final chosen = await FilePicker.platform.saveFile(
         dialogTitle: 'Export $tid Captions as .SRT',
-        fileName: 'captions_${tid.toLowerCase()}.srt',
+        fileName: '${_captionExportBaseName(tid)}.srt',
         type: FileType.custom,
         allowedExtensions: ['srt'],
       );
@@ -5435,6 +8074,755 @@ class _HomeScreenState extends State<HomeScreen>
       _statusMessage = 'Saved $tid SRT: ${p.basename(targetPath!)}';
       _showStatusCard = true;
     });
+  }
+
+  Future<void> _handleSaveCaptionsToVtt() async {
+    final tid = _activeCaptionTrackId;
+    final list = _editingCaptions;
+    if (list.isEmpty) return;
+    final chosen = await FilePicker.platform.saveFile(
+      dialogTitle: 'Export $tid Captions as WebVTT (.VTT)',
+      fileName: '${_captionExportBaseName(tid)}.vtt',
+      type: FileType.custom,
+      allowedExtensions: ['vtt'],
+    );
+    if (chosen == null) return;
+    final targetPath =
+        chosen.toLowerCase().endsWith('.vtt') ? chosen : '$chosen.vtt';
+    final vttText = _buildWebVttContent(list);
+    await File(targetPath).writeAsString(vttText, encoding: utf8);
+    if (!mounted) return;
+    setState(() {
+      _lastOutputPath = targetPath;
+      _statusMessage = 'Exported $tid WebVTT: ${p.basename(targetPath)}';
+      _showStatusCard = true;
+    });
+  }
+
+  Future<void> _handleSaveCaptionsToTxt({bool includeTimestamps = false}) async {
+    final tid = _activeCaptionTrackId;
+    final list = _editingCaptions;
+    if (list.isEmpty) return;
+    final suffix = includeTimestamps ? 'timestamped' : 'transcript';
+    final chosen = await FilePicker.platform.saveFile(
+      dialogTitle: includeTimestamps
+          ? 'Export $tid Timestamped Transcript (.TXT)'
+          : 'Export $tid Clean Transcript (.TXT)',
+      fileName: '${_captionExportBaseName(tid)}_$suffix.txt',
+      type: FileType.custom,
+      allowedExtensions: ['txt'],
+    );
+    if (chosen == null) return;
+    final targetPath =
+        chosen.toLowerCase().endsWith('.txt') ? chosen : '$chosen.txt';
+    final txt = _buildCleanTranscriptContent(
+      list,
+      includeTimestamps: includeTimestamps,
+    );
+    await File(targetPath).writeAsString(txt, encoding: utf8);
+    if (!mounted) return;
+    setState(() {
+      _lastOutputPath = targetPath;
+      _statusMessage =
+          'Exported $tid ${includeTimestamps ? "Timestamped " : ""}Transcript: ${p.basename(targetPath)}';
+      _showStatusCard = true;
+    });
+  }
+
+  Future<void> _handleCopyCaptionsTranscript({
+    bool includeTimestamps = false,
+    bool asWebVtt = false,
+  }) async {
+    final tid = _activeCaptionTrackId;
+    final list = _editingCaptions;
+    if (list.isEmpty) return;
+
+    final String content;
+    final String label;
+    if (asWebVtt) {
+      content = _buildWebVttContent(list);
+      label = '$tid WebVTT (.vtt)';
+    } else {
+      content = _buildCleanTranscriptContent(
+        list,
+        includeTimestamps: includeTimestamps,
+      );
+      label = includeTimestamps
+          ? '$tid timestamped transcript'
+          : '$tid clean transcript';
+    }
+    if (content.trim().isEmpty) {
+      _setStatus('No text available on $tid to copy.');
+      return;
+    }
+
+    await Clipboard.setData(ClipboardData(text: content));
+    if (!mounted) return;
+    final words =
+        content.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty).length;
+    setState(() {
+      _copiedTranscriptJustNow = true;
+      _statusMessage =
+          'Copied $label to clipboard ($words words • ${content.length} chars)';
+      _showStatusCard = true;
+    });
+    Future.delayed(const Duration(milliseconds: 1800), () {
+      if (mounted && _copiedTranscriptJustNow) {
+        setState(() => _copiedTranscriptJustNow = false);
+      }
+    });
+  }
+
+  /// Exports ALL active caption tracks (C1/C2/C3) as .SRT + .VTT + .TXT into one folder in 1 click!
+  Future<void> _handleExportAllCaptionTracksBundle() async {
+    final allTracks = <({String id, List<CaptionItem> caps})>[
+      if (_captions.isNotEmpty) (id: 'C1', caps: _captions),
+      for (final t in _extraCaptionTracks)
+        if (t.captions.isNotEmpty) (id: t.id, caps: t.captions),
+    ];
+    if (allTracks.isEmpty) return;
+
+    final dir = await FilePicker.platform.getDirectoryPath(
+      dialogTitle: 'Select Folder to Export All Caption Files (.SRT + .VTT + .TXT)',
+    );
+    if (dir == null) return;
+
+    int fileCount = 0;
+    String? firstSaved;
+    for (final tr in allTracks) {
+      final base = _captionExportBaseName(tr.id);
+      final srtPath = p.join(dir, '$base.srt');
+      final vttPath = p.join(dir, '$base.vtt');
+      final txtPath = p.join(dir, '${base}_transcript.txt');
+      await AiToolsService.saveCaptionsToSrt(srtPath, tr.caps);
+      await File(vttPath)
+          .writeAsString(_buildWebVttContent(tr.caps), encoding: utf8);
+      await File(txtPath).writeAsString(
+          _buildCleanTranscriptContent(tr.caps), encoding: utf8);
+      firstSaved ??= srtPath;
+      fileCount += 3;
+    }
+    if (!mounted) return;
+    setState(() {
+      _lastOutputPath = firstSaved ?? dir;
+      _statusMessage =
+          'Exported $fileCount files (.SRT + .VTT + .TXT) for ${allTracks.map((t) => t.id).join("+")}!';
+      _showStatusCard = true;
+    });
+  }
+
+
+  String _formatYouTubeChapterTime(int totalSec, {required bool useHours}) {
+    final safe = totalSec.clamp(0, 359999);
+    final h = safe ~/ 3600;
+    final m = (safe % 3600) ~/ 60;
+    final s = safe % 60;
+    String two(int v) => v.toString().padLeft(2, '0');
+    return useHours ? '${two(h)}:${two(m)}:${two(s)}' : '${two(m)}:${two(s)}';
+  }
+
+  /// Builds YouTube-ready chapter entries & formatted text from Timeline Markers
+  ({
+    List<({int sec, String timeStr, String title, TimelineMarker? marker})>
+        entries,
+    String text,
+    bool startsAtZero,
+    bool hasMinThree,
+    bool hasShortGap,
+    bool isYoutubeReady,
+  }) _buildYouTubeChaptersData({
+    bool? autoIntroOverride,
+    bool? includeNotesOverride,
+  }) {
+    final autoIntro = autoIntroOverride ?? _ytChaptersAutoIntro;
+    final includeNotes = includeNotesOverride ?? _ytChaptersIncludeNotes;
+
+    if (_markers.isEmpty) {
+      return (
+        entries: const [],
+        text: '',
+        startsAtZero: false,
+        hasMinThree: false,
+        hasShortGap: false,
+        isYoutubeReady: false,
+      );
+    }
+
+    final sorted = List<TimelineMarker>.from(_markers)
+      ..sort((a, b) => a.timeSec.compareTo(b.timeSec));
+
+    final maxSec = math.max(
+      sorted.last.timeSec.floor(),
+      _totalDur.inSeconds,
+    );
+    final useHours = maxSec >= 3600;
+
+    final entries =
+        <({int sec, String timeStr, String title, TimelineMarker? marker})>[];
+
+    final firstSec = sorted.first.timeSec.floor().clamp(0, 359999);
+    if (autoIntro && firstSec > 0) {
+      entries.add((
+        sec: 0,
+        timeStr: _formatYouTubeChapterTime(0, useHours: useHours),
+        title: 'Intro',
+        marker: null,
+      ));
+    }
+
+    for (final mk in sorted) {
+      final sec = mk.timeSec.floor().clamp(0, 359999);
+      final cleanLabel =
+          mk.label.trim().isEmpty ? 'Chapter' : mk.label.trim();
+      final cleanNote = mk.note.trim().replaceAll(RegExp(r'\s+'), ' ');
+      final fullTitle = (includeNotes && cleanNote.isNotEmpty)
+          ? '$cleanLabel - $cleanNote'
+          : cleanLabel;
+      entries.add((
+        sec: sec,
+        timeStr: _formatYouTubeChapterTime(sec, useHours: useHours),
+        title: fullTitle,
+        marker: mk,
+      ));
+    }
+
+    final startsAtZero = entries.isNotEmpty && entries.first.sec == 0;
+    final hasMinThree = entries.length >= 3;
+    bool hasShortGap = false;
+    for (int i = 0; i + 1 < entries.length; i++) {
+      if ((entries[i + 1].sec - entries[i].sec) < 10) {
+        hasShortGap = true;
+        break;
+      }
+    }
+
+    final formatted =
+        entries.map((e) => '${e.timeStr} ${e.title}').join('\n');
+
+    return (
+      entries: entries,
+      text: formatted,
+      startsAtZero: startsAtZero,
+      hasMinThree: hasMinThree,
+      hasShortGap: hasShortGap,
+      isYoutubeReady: startsAtZero && hasMinThree && !hasShortGap,
+    );
+  }
+
+  Future<void> _handleCopyYouTubeChapters({
+    bool? autoIntroOverride,
+    bool? includeNotesOverride,
+  }) async {
+    final data = _buildYouTubeChaptersData(
+      autoIntroOverride: autoIntroOverride,
+      includeNotesOverride: includeNotesOverride,
+    );
+    if (data.text.isEmpty) {
+      _setStatus(
+          'No Timeline Markers yet — press Shift+M or "+ Marker" to add chapter markers.');
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: data.text));
+    if (!mounted) return;
+    setState(() {
+      _copiedChaptersJustNow = true;
+      _statusMessage =
+          'Copied ${data.entries.length} YouTube Chapters to clipboard (ready to paste in Description!)';
+      _showStatusCard = true;
+    });
+    Future.delayed(const Duration(milliseconds: 1800), () {
+      if (mounted && _copiedChaptersJustNow) {
+        setState(() => _copiedChaptersJustNow = false);
+      }
+    });
+  }
+
+  Future<void> _handleExportYouTubeChaptersTxt({
+    bool? autoIntroOverride,
+    bool? includeNotesOverride,
+  }) async {
+    final data = _buildYouTubeChaptersData(
+      autoIntroOverride: autoIntroOverride,
+      includeNotesOverride: includeNotesOverride,
+    );
+    if (data.text.isEmpty) {
+      _setStatus(
+          'No Timeline Markers yet — add markers before exporting YouTube Chapters.');
+      return;
+    }
+
+    final vidPath = _activePreviewClip?.path;
+    final baseName = (vidPath != null && vidPath.isNotEmpty)
+        ? p.basenameWithoutExtension(vidPath)
+        : _activeSequenceName.replaceAll(RegExp(r'[^\w\-]+'), '_');
+
+    final chosen = await FilePicker.platform.saveFile(
+      dialogTitle: 'Export YouTube Chapters (.TXT)',
+      fileName: '${baseName}_youtube_chapters.txt',
+      type: FileType.custom,
+      allowedExtensions: ['txt'],
+    );
+    if (chosen == null) return;
+    final targetPath =
+        chosen.toLowerCase().endsWith('.txt') ? chosen : '$chosen.txt';
+    await File(targetPath).writeAsString('${data.text}\n', encoding: utf8);
+    if (!mounted) return;
+    setState(() {
+      _lastOutputPath = targetPath;
+      _statusMessage =
+          'Exported ${data.entries.length} YouTube Chapters: ${p.basename(targetPath)}';
+      _showStatusCard = true;
+    });
+  }
+
+  Future<void> _showYouTubeChaptersDialog() async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final data = _buildYouTubeChaptersData();
+          final statusCol = data.isYoutubeReady
+              ? const Color(0xFF4ADE80)
+              : const Color(0xFFFBBF24);
+          final statusLabel = data.entries.isEmpty
+              ? 'No Markers'
+              : (data.isYoutubeReady
+                  ? 'YouTube Ready ✓'
+                  : (!data.startsAtZero
+                      ? 'Enable Auto 00:00 Intro'
+                      : (!data.hasMinThree
+                          ? 'Need 3+ chapters for YT'
+                          : 'Gap < 10s between chapters')));
+
+          return AlertDialog(
+            backgroundColor: const Color(0xFF151E32),
+            title: Row(
+              children: [
+                const Icon(Icons.bookmarks_rounded,
+                    size: 17, color: Color(0xFFEF4444)),
+                const SizedBox(width: 7),
+                const Expanded(
+                  child: Text('YouTube Chapters (Markers)',
+                      style: TextStyle(fontSize: 13.5)),
+                ),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: statusCol.withAlpha(32),
+                    borderRadius: BorderRadius.circular(5),
+                  ),
+                  child: Text(
+                    statusLabel,
+                    style: TextStyle(
+                      fontSize: 9,
+                      fontWeight: FontWeight.bold,
+                      color: statusCol,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            content: SizedBox(
+              width: 390,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: StudioCompactToggle(
+                          label: 'Auto 00:00 Intro',
+                          value: _ytChaptersAutoIntro,
+                          activeColor: const Color(0xFF22C55E),
+                          boxed: true,
+                          onChanged: (v) {
+                            setState(() => _ytChaptersAutoIntro = v);
+                            setDialogState(() {});
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: StudioCompactToggle(
+                          label: 'Include Notes',
+                          value: _ytChaptersIncludeNotes,
+                          activeColor: const Color(0xFF06B6D4),
+                          boxed: true,
+                          onChanged: (v) {
+                            setState(() => _ytChaptersIncludeNotes = v);
+                            setDialogState(() {});
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Container(
+                    constraints:
+                        const BoxConstraints(minHeight: 110, maxHeight: 240),
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0B1120),
+                      borderRadius: BorderRadius.circular(7),
+                      border: Border.all(color: Colors.white.withAlpha(20)),
+                    ),
+                    child: SingleChildScrollView(
+                      child: SelectableText(
+                        data.text.isEmpty
+                            ? 'Add Timeline Markers (Shift+M) to generate YouTube Chapters automatically.'
+                            : data.text,
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          fontFamily: 'Consolas',
+                          height: 1.5,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Close'),
+              ),
+              OutlinedButton.icon(
+                onPressed: data.entries.isEmpty
+                    ? null
+                    : () async {
+                        await _handleExportYouTubeChaptersTxt();
+                        if (ctx.mounted) Navigator.pop(ctx);
+                      },
+                icon: const Icon(Icons.description_rounded, size: 13.5),
+                label: const Text('Export .TXT'),
+              ),
+              ElevatedButton.icon(
+                onPressed: data.entries.isEmpty
+                    ? null
+                    : () async {
+                        await _handleCopyYouTubeChapters();
+                        if (ctx.mounted) Navigator.pop(ctx);
+                      },
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF22C55E),
+                  foregroundColor: Colors.black,
+                ),
+                icon: const Icon(Icons.copy_rounded, size: 13.5),
+                label: Text('Copy (${data.entries.length})'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  /// Compact YouTube Chapters Generator Card inside the Text Tab
+  Widget _buildYouTubeChaptersCard() {
+    final data = _buildYouTubeChaptersData();
+    final hasMarkers = _markers.isNotEmpty;
+    final badgeCol = !hasMarkers
+        ? Colors.white54
+        : (data.isYoutubeReady
+            ? const Color(0xFF4ADE80)
+            : const Color(0xFFFBBF24));
+    final badgeText = !hasMarkers
+        ? '0 Markers'
+        : (data.isYoutubeReady
+            ? 'YT Ready ✓'
+            : (!data.startsAtZero
+                ? 'Need 00:00'
+                : (!data.hasMinThree ? '${data.entries.length}/3 min' : '<10s gap')));
+
+    Widget chipOpt({
+      required String label,
+      required bool active,
+      required Color color,
+      required VoidCallback onTap,
+    }) {
+      return InkWell(
+        onTap: _isAnyBusy ? null : onTap,
+        borderRadius: BorderRadius.circular(5),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 3),
+          decoration: BoxDecoration(
+            color: active ? color.withAlpha(32) : StudioTheme.current.bgInput,
+            borderRadius: BorderRadius.circular(5),
+            border: Border.all(
+              color: active ? color : StudioTheme.current.border,
+              width: active ? 1.1 : 0.85,
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 8.8,
+              fontWeight: active ? FontWeight.bold : FontWeight.w500,
+              color: active ? Colors.white : Colors.white60,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return _buildToolCard(
+      'YouTube Chapters (Markers)',
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: badgeCol.withAlpha(30),
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: badgeCol.withAlpha(110), width: 0.8),
+                ),
+                child: Text(
+                  badgeText,
+                  style: TextStyle(
+                    fontSize: 8.5,
+                    fontWeight: FontWeight.bold,
+                    fontFamily: 'Consolas',
+                    color: badgeCol,
+                  ),
+                ),
+              ),
+              const Spacer(),
+              Tooltip(
+                message: 'Add Timeline Marker at Playhead (Shift+M)',
+                child: InkWell(
+                  onTap: _isAnyBusy
+                      ? null
+                      : () => _showMarkerDialog(atSec: _currentSec),
+                  borderRadius: BorderRadius.circular(5),
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6.5, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF22C55E).withAlpha(28),
+                      borderRadius: BorderRadius.circular(5),
+                      border: Border.all(
+                          color: const Color(0xFF22C55E).withAlpha(125)),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.add_location_alt_rounded,
+                            size: 11, color: Color(0xFF4ADE80)),
+                        SizedBox(width: 3),
+                        Text(
+                          '+ Marker',
+                          style: TextStyle(
+                            fontSize: 8.8,
+                            fontWeight: FontWeight.bold,
+                            color: Color(0xFF86EFAC),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          if (!hasMarkers)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+              decoration: BoxDecoration(
+                color: const Color(0xFF0B1120),
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: Colors.white.withAlpha(14)),
+              ),
+              child: const Text(
+                'Add Timeline Markers (Shift+M or "+ Marker") to auto-generate YouTube Chapters (00:00 Intro, 01:20 Topic...) for 1-click Copy & .TXT Export.',
+                style: TextStyle(
+                  fontSize: 9.5,
+                  color: Colors.white54,
+                  height: 1.35,
+                ),
+              ),
+            )
+          else ...[
+            // Options Row
+            Wrap(
+              spacing: 5,
+              runSpacing: 4,
+              children: [
+                chipOpt(
+                  label: 'Auto 00:00 Intro',
+                  active: _ytChaptersAutoIntro,
+                  color: const Color(0xFF22C55E),
+                  onTap: () => setState(
+                      () => _ytChaptersAutoIntro = !_ytChaptersAutoIntro),
+                ),
+                chipOpt(
+                  label: 'Include Notes',
+                  active: _ytChaptersIncludeNotes,
+                  color: const Color(0xFF06B6D4),
+                  onTap: () => setState(
+                      () => _ytChaptersIncludeNotes = !_ytChaptersIncludeNotes),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            // Live Chapter Preview List (Click any line to seek; edit icon to rename)
+            Container(
+              constraints: const BoxConstraints(maxHeight: 120),
+              padding: const EdgeInsets.all(6),
+              decoration: BoxDecoration(
+                color: const Color(0xFF0B1120),
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: Colors.white.withAlpha(18)),
+              ),
+              child: ListView.builder(
+                shrinkWrap: true,
+                itemCount: data.entries.length,
+                itemBuilder: (ctx, i) {
+                  final e = data.entries[i];
+                  final mk = e.marker;
+                  final dotCol = mk != null
+                      ? ColorUtils.parseColor(mk.colorHex,
+                          fallback: const Color(0xFF22C55E))
+                      : Colors.white38;
+                  return InkWell(
+                    onTap: () => _seekToSeconds(mk?.timeSec ?? e.sec.toDouble()),
+                    borderRadius: BorderRadius.circular(4),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 3, vertical: 2.5),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(
+                              color: dotCol,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            e.timeStr,
+                            style: const TextStyle(
+                              fontSize: 9.8,
+                              fontFamily: 'Consolas',
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFF22D3EE),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              e.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontStyle: mk == null
+                                    ? FontStyle.italic
+                                    : FontStyle.normal,
+                                color: mk == null
+                                    ? Colors.white60
+                                    : Colors.white,
+                              ),
+                            ),
+                          ),
+                          if (mk != null)
+                            Tooltip(
+                              message: 'Edit Marker "${mk.label}"',
+                              child: InkWell(
+                                onTap: _isAnyBusy
+                                    ? null
+                                    : () => _showMarkerDialog(existing: mk),
+                                child: const Padding(
+                                  padding: EdgeInsets.all(2),
+                                  child: Icon(Icons.edit_rounded,
+                                      size: 11, color: Colors.white38),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 6),
+            // 1-Click Copy & Export .TXT Buttons
+            Row(
+              children: [
+                Expanded(
+                  flex: 3,
+                  child: ElevatedButton.icon(
+                    onPressed: _isAnyBusy
+                        ? null
+                        : () => _handleCopyYouTubeChapters(),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: _copiedChaptersJustNow
+                          ? const Color(0xFF22C55E)
+                          : const Color(0xFFEF4444),
+                      foregroundColor: _copiedChaptersJustNow
+                          ? Colors.black
+                          : Colors.white,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 5),
+                      minimumSize: const Size(0, 27),
+                    ),
+                    icon: Icon(
+                      _copiedChaptersJustNow
+                          ? Icons.check_rounded
+                          : Icons.copy_rounded,
+                      size: 12.5,
+                    ),
+                    label: Text(
+                      _copiedChaptersJustNow
+                          ? 'Copied ✓'
+                          : 'Copy Chapters (${data.entries.length})',
+                      style: const TextStyle(
+                          fontSize: 9.8, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 5),
+                Expanded(
+                  flex: 2,
+                  child: OutlinedButton.icon(
+                    onPressed: _isAnyBusy
+                        ? null
+                        : () => _handleExportYouTubeChaptersTxt(),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFFE9D5FF),
+                      side: BorderSide(
+                          color: const Color(0xFFA855F7).withAlpha(125)),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 7, vertical: 5),
+                      minimumSize: const Size(0, 27),
+                    ),
+                    icon: const Icon(Icons.description_rounded,
+                        size: 12, color: Color(0xFFD8B4FE)),
+                    label: const Text(
+                      'Export .TXT',
+                      style:
+                          TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+      accent: const Color(0xFFEF4444),
+    );
   }
 
   Future<void> _handleDirectBurnC1Captions() async {
@@ -5609,11 +8997,22 @@ class _HomeScreenState extends State<HomeScreen>
     return Stack(
       alignment: Alignment.center,
       children: [
+        if (shadows != null && shadows.isNotEmpty)
+          Text(
+            text,
+            textAlign: textAlign,
+            textDirection: textDirection,
+            style: baseStyle.copyWith(
+              color: hasFill ? fillColor : Colors.transparent,
+              shadows: shadows,
+            ),
+          ),
         Text(
           text,
           textAlign: textAlign,
           textDirection: textDirection,
           style: baseStyle.copyWith(
+            shadows: const [],
             foreground: Paint()
               ..style = PaintingStyle.stroke
               ..strokeWidth = strokeWidth * 1.8
@@ -5637,6 +9036,8 @@ class _HomeScreenState extends State<HomeScreen>
     CaptionTrackStyle? styleOverride,
     String? fontFamilyOverride,
     String trackId = 'C1',
+    double canvasW = 640.0,
+    double canvasH = 360.0,
   }) {
     final style = styleOverride ?? _captionStyle;
     final effFontFamily = fontFamilyOverride ?? _loadedCaptionFontFamily;
@@ -5655,7 +9056,59 @@ class _HomeScreenState extends State<HomeScreen>
     final bgColor = ColorUtils.parseColor(style.bgColorHex,
             fallback: Colors.black)
         .withOpacity(style.bgOpacity.clamp(0.0, 1.0));
-    final alignY = (style.yPosition * 2.0 - 1.0).clamp(-0.9, 0.94);
+    final shadowScale = (canvasH / 540.0).clamp(0.35, 3.0);
+    final List<Shadow> baseDropShadows = style.hasShadow
+        ? [
+            Shadow(
+              color: ColorUtils.parseColor(style.shadowColorHex,
+                      fallback: Colors.black)
+                  .withOpacity(style.shadowOpacity.clamp(0.0, 1.0)),
+              blurRadius: (style.shadowBlur * shadowScale).clamp(0.0, 36.0),
+              offset: Offset(
+                (style.shadowDistance * shadowScale).clamp(0.0, 24.0),
+                (style.shadowDistance * shadowScale).clamp(0.0, 24.0),
+              ),
+            ),
+          ]
+        : const [];
+
+    // Exact 2D pixel offset matching FFmpeg ASS \an5\pos(xPx,yPx) — supports edges & off-screen!
+    final posDx = (style.xPosition - 0.5) * canvasW;
+    final posDy = (style.yPosition - 0.5) * canvasH;
+    // Proportional font size matching FFmpeg (assFontSize = fontSize * 2.4 on 1080p) with NO 48px cap!
+    final previewFontSize =
+        (style.fontSize * 2.15 * (canvasH / 1080.0)).clamp(8.0, 320.0);
+
+    Widget wrapDraggablePosition(Widget inner) {
+      return Center(
+        child: Transform.translate(
+          offset: Offset(posDx, posDy),
+          child: MouseRegion(
+            cursor: SystemMouseCursors.move,
+            child: GestureDetector(
+              onTap: () => _selectCaption(cap, trackId: trackId),
+              onPanStart: (_) {
+                setState(() {
+                  _activeCaptionTrackId = trackId;
+                  _selectedCaptionId = cap.id;
+                });
+              },
+              onPanUpdate: (details) {
+                setState(() {
+                  style.xPosition =
+                      (style.xPosition + details.delta.dx / canvasW)
+                          .clamp(-2.0, 3.0);
+                  style.yPosition =
+                      (style.yPosition + details.delta.dy / canvasH)
+                          .clamp(-2.0, 3.0);
+                });
+              },
+              child: inner,
+            ),
+          ),
+        ),
+      );
+    }
 
     // 1. Word-by-Word Animations (karaoke, word_pop, word_box, word_glow, word_reveal, word_underline)
     const wordTemplates = {
@@ -5677,19 +9130,16 @@ class _HomeScreenState extends State<HomeScreen>
       final activeIdx = words.isEmpty
           ? 0
           : (ratio * words.length).floor().clamp(0, words.length - 1);
-      final fSize = (style.fontSize * 0.74).clamp(13.0, 40.0);
+      final fSize = previewFontSize;
       final visibleWords = tpl == 'word_reveal'
           ? words.sublist(0, (activeIdx + 1).clamp(0, words.length))
           : words;
 
-      return Align(
-        alignment: Alignment(0.0, alignY),
-        child: GestureDetector(
-          onTap: () => _selectCaption(cap, trackId: trackId),
-          child: Container(
+      return wrapDraggablePosition(
+        Container(
             margin: const EdgeInsets.symmetric(horizontal: 18),
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            decoration: style.hasBackgroundBox && style.bgOpacity > 0.04
+            decoration: (style.hasBackgroundBox && style.bgOpacity > 0.02)
                 ? BoxDecoration(
                     color: bgColor,
                     borderRadius: BorderRadius.circular(8),
@@ -5697,7 +9147,13 @@ class _HomeScreenState extends State<HomeScreen>
                         ? Border.all(color: selBorderColor, width: 1.5)
                         : null,
                   )
-                : null,
+                : (cap.id == _selectedCaptionId
+                    ? BoxDecoration(
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                            color: selBorderColor.withAlpha(115), width: 1.1),
+                      )
+                    : null),
             child: Wrap(
               alignment: WrapAlignment.center,
               crossAxisAlignment: WrapCrossAlignment.center,
@@ -5757,6 +9213,10 @@ class _HomeScreenState extends State<HomeScreen>
                         break;
                     }
 
+                    final combinedWordShadows = <Shadow>[
+                      ...baseDropShadows,
+                      if (shadows != null) ...shadows,
+                    ];
                     Widget wordWidget = _buildStrokedText(
                       text: visibleWords[i],
                       textAlign: TextAlign.center,
@@ -5764,13 +9224,16 @@ class _HomeScreenState extends State<HomeScreen>
                           style.isRtl ? TextDirection.rtl : TextDirection.ltr,
                       fontSize: fSize,
                       fillColor: fillCol,
-                      isBold: style.isBold || tpl == 'word_pop',
+                      isBold: style.isBold,
+                      isItalic: style.isItalic,
                       isUnderline: underline,
                       lineHeight: 1.25,
                       hasStroke: style.hasStroke,
                       strokeColor: strokeCol,
                       strokeWidth: style.strokeWidth,
-                      shadows: shadows,
+                      shadows: combinedWordShadows.isEmpty
+                          ? null
+                          : combinedWordShadows,
                       fontFamily: effFontFamily,
                     );
 
@@ -5788,7 +9251,6 @@ class _HomeScreenState extends State<HomeScreen>
               ],
             ),
           ),
-        ),
       );
     }
 
@@ -5984,8 +9446,7 @@ class _HomeScreenState extends State<HomeScreen>
         break;
     }
 
-    final showBox = (style.hasBackgroundBox || tpl == 'highlight_pill') &&
-        style.bgOpacity > 0.04;
+    final showBox = style.hasBackgroundBox && style.bgOpacity > 0.02;
     final isPill = tpl == 'highlight_pill';
 
     Widget captionBox = Container(
@@ -6002,20 +9463,33 @@ class _HomeScreenState extends State<HomeScreen>
                   ? Border.all(color: selBorderColor, width: 1.5)
                   : null,
             )
-          : null,
+          : (cap.id == _selectedCaptionId
+              ? BoxDecoration(
+                  borderRadius: BorderRadius.circular(isPill ? 24 : 8),
+                  border: Border.all(
+                      color: selBorderColor.withAlpha(115), width: 1.1),
+                )
+              : null),
       child: _buildStrokedText(
         text: displayText,
         textAlign: TextAlign.center,
         textDirection: style.isRtl ? TextDirection.rtl : TextDirection.ltr,
-        fontSize: (style.fontSize * 0.72).clamp(13.0, 38.0),
+        fontSize: previewFontSize,
         fillColor: baseCol,
         isBold: style.isBold,
+        isItalic: style.isItalic,
         letterSpacing: letterSpacing,
         lineHeight: 1.35,
         hasStroke: style.hasStroke,
         strokeColor: strokeCol,
         strokeWidth: style.strokeWidth,
-        shadows: textShadows,
+        shadows: (baseDropShadows.isEmpty &&
+                (textShadows == null || textShadows.isEmpty))
+            ? null
+            : [
+                ...baseDropShadows,
+                if (textShadows != null) ...textShadows,
+              ],
         fontFamily: effFontFamily,
       ),
     );
@@ -6031,21 +9505,17 @@ class _HomeScreenState extends State<HomeScreen>
       );
     }
 
-    return Align(
-      alignment: Alignment(0.0, alignY),
-      child: GestureDetector(
-        onTap: () => _selectCaption(cap, trackId: trackId),
-        child: Opacity(
-          opacity: opacity.clamp(0.0, 1.0),
-          child: Transform.translate(
-            offset: Offset(dx, dy),
-            child: Transform.rotate(
-              angle: rotDeg * math.pi / 180.0,
-              child: Transform(
-                alignment: Alignment.center,
-                transform: Matrix4.diagonal3Values(scaleX, scaleY, 1.0),
-                child: captionBox,
-              ),
+    return wrapDraggablePosition(
+      Opacity(
+        opacity: opacity.clamp(0.0, 1.0),
+        child: Transform.translate(
+          offset: Offset(dx, dy),
+          child: Transform.rotate(
+            angle: rotDeg * math.pi / 180.0,
+            child: Transform(
+              alignment: Alignment.center,
+              transform: Matrix4.diagonal3Values(scaleX, scaleY, 1.0),
+              child: captionBox,
             ),
           ),
         ),
@@ -9444,6 +12914,10 @@ class _HomeScreenState extends State<HomeScreen>
                                                                   fontFamilyOverride:
                                                                       _loadedCaptionFontFamily,
                                                                   trackId: 'C1',
+                                                                  canvasW:
+                                                                      canvasW,
+                                                                  canvasH:
+                                                                      canvasH,
                                                                 ),
                                                               for (final extraTrack
                                                                   in _extraCaptionTracks)
@@ -9472,6 +12946,10 @@ class _HomeScreenState extends State<HomeScreen>
                                                                     trackId:
                                                                         extraTrack
                                                                             .id,
+                                                                    canvasW:
+                                                                        canvasW,
+                                                                    canvasH:
+                                                                        canvasH,
                                                                   ),
                                                               if (activeFx != null &&
                                                                   activeFx
@@ -10961,7 +14439,9 @@ class _HomeScreenState extends State<HomeScreen>
                   ),
                   const SizedBox(height: 4),
                 ],
-                const SizedBox(height: 4),
+                const SizedBox(height: 6),
+                _buildViralCaptionPresetsGrid(activeTrackId),
+                const SizedBox(height: 7),
                 DropdownButtonFormField<String>(
                   value: CaptionTrackStyle.animationTemplates
                           .containsKey(editStyle.animationTemplate)
@@ -11125,17 +14605,64 @@ class _HomeScreenState extends State<HomeScreen>
                     const SizedBox(width: 6),
                     Expanded(
                       child: StudioColorSwatchButton(
-                        label: 'Box Color',
+                        label: editStyle.hasBackgroundBox
+                            ? 'Box Color'
+                            : 'Box (OFF)',
                         color: ColorUtils.parseColor(editStyle.bgColorHex,
                             fallback: Colors.black),
                         enabled: !_isAnyBusy,
-                        onColorPicked: (c) => setState(
-                            () => editStyle.bgColorHex = ColorUtils.toHex(c)),
+                        onColorPicked: (c) => setState(() {
+                          editStyle.bgColorHex = ColorUtils.toHex(c);
+                          editStyle.hasBackgroundBox = true;
+                          if (editStyle.bgOpacity < 0.08) {
+                            editStyle.bgOpacity = 0.65;
+                          }
+                        }),
                       ),
                     ),
                   ],
                 ),
                 const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: StudioCompactToggle(
+                        label: 'Bold (B)',
+                        value: editStyle.isBold,
+                        activeColor: const Color(0xFF06B6D4),
+                        enabled: !_isAnyBusy,
+                        boxed: true,
+                        onChanged: (v) =>
+                            setState(() => editStyle.isBold = v),
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: StudioCompactToggle(
+                        label: 'Italic (I)',
+                        value: editStyle.isItalic,
+                        activeColor: const Color(0xFFA855F7),
+                        enabled: !_isAnyBusy,
+                        boxed: true,
+                        onChanged: (v) =>
+                            setState(() => editStyle.isItalic = v),
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: StudioCompactToggle(
+                        label: 'Shadow',
+                        value: editStyle.hasShadow,
+                        activeColor: const Color(0xFFFACC15),
+                        enabled: !_isAnyBusy,
+                        boxed: true,
+                        onChanged: (v) =>
+                            setState(() => editStyle.hasShadow = v),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 5),
                 Row(
                   children: [
                     Expanded(
@@ -11149,10 +14676,27 @@ class _HomeScreenState extends State<HomeScreen>
                             setState(() => editStyle.hasStroke = v),
                       ),
                     ),
-                    const SizedBox(width: 6),
+                    const SizedBox(width: 5),
                     Expanded(
                       child: StudioCompactToggle(
-                        label: 'RTL Script',
+                        label: 'BG Box',
+                        value: editStyle.hasBackgroundBox &&
+                            editStyle.bgOpacity > 0.02,
+                        activeColor: const Color(0xFFA855F7),
+                        enabled: !_isAnyBusy,
+                        boxed: true,
+                        onChanged: (v) => setState(() {
+                          editStyle.hasBackgroundBox = v;
+                          if (v && editStyle.bgOpacity < 0.08) {
+                            editStyle.bgOpacity = 0.65;
+                          }
+                        }),
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: StudioCompactToggle(
+                        label: 'RTL',
                         value: editStyle.isRtl,
                         activeColor: trackAccent,
                         enabled: !_isAnyBusy,
@@ -11162,24 +14706,252 @@ class _HomeScreenState extends State<HomeScreen>
                     ),
                   ],
                 ),
+                if (editStyle.hasShadow) ...[
+                  const SizedBox(height: 5),
+                  Container(
+                    padding: const EdgeInsets.fromLTRB(7, 5, 7, 2),
+                    decoration: BoxDecoration(
+                      color: StudioTheme.current.bgInput,
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(
+                        color: const Color(0xFFFACC15).withAlpha(65),
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        StudioColorSwatchButton(
+                          label: 'Shadow Color',
+                          color: ColorUtils.parseColor(
+                              editStyle.shadowColorHex,
+                              fallback: Colors.black),
+                          enabled: !_isAnyBusy,
+                          onColorPicked: (c) => setState(() =>
+                              editStyle.shadowColorHex = ColorUtils.toHex(c)),
+                        ),
+                        Row(
+                          children: [
+                            SizedBox(
+                              width: 72,
+                              child: Text(
+                                'Depth: ${editStyle.shadowDistance.toStringAsFixed(1)}',
+                                style: const TextStyle(
+                                    fontSize: 9, color: Colors.white70),
+                              ),
+                            ),
+                            Expanded(
+                              child: Slider(
+                                value: editStyle.shadowDistance.clamp(0.0, 16.0),
+                                min: 0.0,
+                                max: 16.0,
+                                divisions: 32,
+                                activeColor: const Color(0xFFFACC15),
+                                onChanged: _isAnyBusy
+                                    ? null
+                                    : (v) => setState(
+                                        () => editStyle.shadowDistance = v),
+                              ),
+                            ),
+                          ],
+                        ),
+                        Row(
+                          children: [
+                            SizedBox(
+                              width: 72,
+                              child: Text(
+                                'Blur: ${editStyle.shadowBlur.toStringAsFixed(1)}px',
+                                style: const TextStyle(
+                                    fontSize: 9, color: Colors.white70),
+                              ),
+                            ),
+                            Expanded(
+                              child: Slider(
+                                value: editStyle.shadowBlur.clamp(0.0, 20.0),
+                                min: 0.0,
+                                max: 20.0,
+                                divisions: 40,
+                                activeColor: const Color(0xFFFACC15),
+                                onChanged: _isAnyBusy
+                                    ? null
+                                    : (v) => setState(
+                                        () => editStyle.shadowBlur = v),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                if (editStyle.hasBackgroundBox) ...[
+                  const SizedBox(height: 4),
+                  Row(
+                    children: [
+                      Text(
+                        'Box Opacity: ${(editStyle.bgOpacity * 100).round()}%',
+                        style: const TextStyle(
+                            fontSize: 9.5, color: Colors.white70),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Slider(
+                          value: editStyle.bgOpacity.clamp(0.0, 1.0),
+                          min: 0.0,
+                          max: 1.0,
+                          divisions: 20,
+                          activeColor: const Color(0xFFA855F7),
+                          onChanged: _isAnyBusy
+                              ? null
+                              : (v) => setState(() {
+                                    editStyle.bgOpacity = v;
+                                    if (v <= 0.02) {
+                                      editStyle.hasBackgroundBox = false;
+                                    }
+                                  }),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
                 const SizedBox(height: 5),
+                // Unlimited Font Size (10..160px slider + quick size chips + custom up to 300px)
+                Row(
+                  children: [
+                    Text(
+                      '$activeTrackId Size: ${editStyle.fontSize.round()}px',
+                      style: const TextStyle(
+                          fontSize: 10, fontWeight: FontWeight.w600),
+                    ),
+                    const Spacer(),
+                    for (final presetSz in const [28.0, 48.0, 80.0, 120.0])
+                      Padding(
+                        padding: const EdgeInsets.only(left: 3),
+                        child: InkWell(
+                          onTap: _isAnyBusy
+                              ? null
+                              : () => setState(
+                                  () => editStyle.fontSize = presetSz),
+                          borderRadius: BorderRadius.circular(4),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 5, vertical: 1.5),
+                            decoration: BoxDecoration(
+                              color: (editStyle.fontSize - presetSz).abs() < 1
+                                  ? const Color(0xFF06B6D4).withAlpha(45)
+                                  : StudioTheme.current.bgInput,
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(
+                                color: (editStyle.fontSize - presetSz).abs() < 1
+                                    ? const Color(0xFF06B6D4)
+                                    : StudioTheme.current.border,
+                              ),
+                            ),
+                            child: Text(
+                              '${presetSz.round()}',
+                              style: const TextStyle(
+                                fontSize: 8.5,
+                                fontFamily: 'Consolas',
+                                color: Colors.white70,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    const SizedBox(width: 4),
+                    Tooltip(
+                      message: 'Type exact Font Size (8 to 300 px)',
+                      child: InkWell(
+                        onTap: _isAnyBusy
+                            ? null
+                            : () async {
+                                final ctrl = TextEditingController(
+                                    text: '${editStyle.fontSize.round()}');
+                                final res = await showDialog<double?>(
+                                  context: context,
+                                  builder: (ctx) => AlertDialog(
+                                    backgroundColor: const Color(0xFF151E32),
+                                    title: Text('$activeTrackId Font Size (px)',
+                                        style: const TextStyle(fontSize: 13)),
+                                    content: TextField(
+                                      controller: ctrl,
+                                      autofocus: true,
+                                      keyboardType: TextInputType.number,
+                                      decoration: const InputDecoration(
+                                        labelText: 'Size (8 - 300 px)',
+                                      ),
+                                      onSubmitted: (v) => Navigator.pop(
+                                          ctx, double.tryParse(v.trim())),
+                                    ),
+                                    actions: [
+                                      TextButton(
+                                        onPressed: () =>
+                                            Navigator.pop(ctx, null),
+                                        child: const Text('Cancel'),
+                                      ),
+                                      ElevatedButton(
+                                        onPressed: () => Navigator.pop(ctx,
+                                            double.tryParse(ctrl.text.trim())),
+                                        child: const Text('Apply'),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                                ctrl.dispose();
+                                if (res != null && mounted) {
+                                  setState(() => editStyle.fontSize =
+                                      res.clamp(8.0, 300.0).toDouble());
+                                }
+                              },
+                        borderRadius: BorderRadius.circular(4),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 5, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: StudioTheme.current.accent.withAlpha(32),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Text(
+                            'Edit',
+                            style: TextStyle(
+                              fontSize: 8.5,
+                              fontWeight: FontWeight.bold,
+                              color: StudioTheme.current.accentSoft,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                Slider(
+                  value: editStyle.fontSize.clamp(10.0, 160.0),
+                  min: 10,
+                  max: 160,
+                  activeColor: const Color(0xFF06B6D4),
+                  onChanged: _isAnyBusy
+                      ? null
+                      : (v) => setState(() => editStyle.fontSize = v),
+                ),
+                // Free 2D X-Pos & Y-Pos Sliders (-50% to +150% — Edges & Off-Screen + Drag on Preview!)
                 Row(
                   children: [
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text('Size: ${editStyle.fontSize.round()}px',
-                              style: const TextStyle(fontSize: 10)),
+                          Text(
+                            '$activeTrackId X-Pos: ${(editStyle.xPosition * 100).round()}%',
+                            style: const TextStyle(fontSize: 10),
+                          ),
                           Slider(
-                            value: editStyle.fontSize,
-                            min: 16,
-                            max: 48,
+                            value: editStyle.xPosition.clamp(-0.50, 1.50),
+                            min: -0.50,
+                            max: 1.50,
                             activeColor: const Color(0xFF06B6D4),
                             onChanged: _isAnyBusy
                                 ? null
                                 : (v) =>
-                                    setState(() => editStyle.fontSize = v),
+                                    setState(() => editStyle.xPosition = v),
                           ),
                         ],
                       ),
@@ -11189,12 +14961,13 @@ class _HomeScreenState extends State<HomeScreen>
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                              '$activeTrackId Y-Pos: ${(editStyle.yPosition * 100).round()}%',
-                              style: const TextStyle(fontSize: 10)),
+                            '$activeTrackId Y-Pos: ${(editStyle.yPosition * 100).round()}%',
+                            style: const TextStyle(fontSize: 10),
+                          ),
                           Slider(
-                            value: editStyle.yPosition,
-                            min: 0.08,
-                            max: 0.94,
+                            value: editStyle.yPosition.clamp(-0.50, 1.50),
+                            min: -0.50,
+                            max: 1.50,
                             activeColor: trackAccent,
                             onChanged: _isAnyBusy
                                 ? null
@@ -11206,96 +14979,851 @@ class _HomeScreenState extends State<HomeScreen>
                     ),
                   ],
                 ),
-                if (editCaps.isNotEmpty) ...[
-                  Container(
-                    height: 150,
-                    padding: const EdgeInsets.all(5),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF0B1120),
-                      borderRadius: BorderRadius.circular(7),
-                      border: Border.all(color: Colors.white.withAlpha(16)),
+                Row(
+                  children: [
+                    const Text(
+                      'Drag on preview or snap:',
+                      style: TextStyle(fontSize: 9, color: Colors.white54),
                     ),
-                    child: ListView.builder(
-                      itemCount: editCaps.length,
-                      itemBuilder: (ctx, idx) {
-                        final cap = editCaps[idx];
-                        final isSel = cap.id == _selectedCaptionId;
-                        return GestureDetector(
-                          onTap: () {
-                            _selectCaption(cap, trackId: activeTrackId);
-                            _seekToSeconds(cap.startSec + 0.05);
-                          },
+                    const Spacer(),
+                    for (final snap in const [
+                      (label: 'Left', x: 0.16, y: null),
+                      (label: 'Center', x: 0.50, y: null),
+                      (label: 'Right', x: 0.84, y: null),
+                      (label: 'Top', x: null, y: 0.12),
+                      (label: 'Mid', x: null, y: 0.50),
+                      (label: 'Bot', x: null, y: 0.86),
+                    ])
+                      Padding(
+                        padding: const EdgeInsets.only(left: 3),
+                        child: InkWell(
+                          onTap: _isAnyBusy
+                              ? null
+                              : () => setState(() {
+                                    if (snap.x != null) {
+                                      editStyle.xPosition = snap.x!;
+                                    }
+                                    if (snap.y != null) {
+                                      editStyle.yPosition = snap.y!;
+                                    }
+                                  }),
+                          borderRadius: BorderRadius.circular(4),
                           child: Container(
-                            margin: const EdgeInsets.only(bottom: 5),
-                            padding: const EdgeInsets.all(6),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 5, vertical: 2),
                             decoration: BoxDecoration(
-                              color: isSel
-                                  ? trackAccent.withAlpha(24)
-                                  : const Color(0xFF151E32),
-                              borderRadius: BorderRadius.circular(6),
+                              color: StudioTheme.current.bgInput,
+                              borderRadius: BorderRadius.circular(4),
                               border: Border.all(
-                                color: isSel
-                                    ? trackAccent
-                                    : Colors.white.withAlpha(12),
-                              ),
+                                  color: StudioTheme.current.border),
                             ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                Text(
-                                  '$activeTrackId #${idx + 1}  ${cap.timecode}',
-                                  style: const TextStyle(
-                                      fontSize: 9,
-                                      fontFamily: 'Consolas',
-                                      color: Colors.white54),
-                                ),
-                                const SizedBox(height: 3),
-                                TextFormField(
-                                  key: ValueKey(
-                                      'list_cap_${activeTrackId}_${cap.id}_$_captionListRev'),
-                                  initialValue: cap.text,
-                                  maxLines: null,
-                                  textDirection: editStyle.isRtl
-                                      ? TextDirection.rtl
-                                      : TextDirection.ltr,
-                                  style: const TextStyle(fontSize: 11.5),
-                                  onChanged: (val) =>
-                                      setState(() => cap.text = val),
-                                ),
-                              ],
+                            child: Text(
+                              snap.label,
+                              style: const TextStyle(
+                                  fontSize: 8.5, color: Colors.white70),
                             ),
                           ),
-                        );
-                      },
-                    ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 5),
+                if (editCaps.isNotEmpty) ...[
+                  _buildCaptionFindReplacePanel(
+                    activeTrackId: activeTrackId,
+                    editStyle: editStyle,
+                    trackAccent: trackAccent,
+                    totalBlocks: editCaps.length,
                   ),
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 4),
+                  // 1-Click Split @ Playhead & Merge Next Quick Action Strip
                   Row(
                     children: [
-                      OutlinedButton.icon(
-                        onPressed: _isAnyBusy ? null : _handleSaveC1ToSrt,
-                        icon: const Icon(Icons.save_rounded, size: 12.5),
-                        label: Text('Save $activeTrackId .SRT'),
-                      ),
-                      const SizedBox(width: 6),
                       Expanded(
-                        child: OutlinedButton.icon(
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: Colors.amberAccent,
-                            side: BorderSide(
-                                color: Colors.amberAccent.withAlpha(110)),
+                        child: Tooltip(
+                          message:
+                              'Split caption at current Playhead (${_currentSec.toStringAsFixed(2)}s) — or at midpoint if Playhead is outside',
+                          child: InkWell(
+                            onTap: _isAnyBusy
+                                ? null
+                                : () => _splitCaptionAtPlayhead(),
+                            borderRadius: BorderRadius.circular(5),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFF59E0B).withAlpha(24),
+                                borderRadius: BorderRadius.circular(5),
+                                border: Border.all(
+                                  color: const Color(0xFFF59E0B).withAlpha(115),
+                                ),
+                              ),
+                              child: const Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Icon(Icons.content_cut_rounded,
+                                      size: 11.5, color: Color(0xFFFBBF24)),
+                                  SizedBox(width: 4),
+                                  Flexible(
+                                    child: Text(
+                                      'Split @ Playhead',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 9.2,
+                                        fontWeight: FontWeight.bold,
+                                        color: Color(0xFFFDE68A),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           ),
-                          onPressed: (_isAnyBusy || !hasVideos)
-                              ? null
-                              : _handleDirectBurnC1Captions,
-                          icon: const Icon(Icons.local_fire_department_rounded,
-                              size: 13),
-                          label: Text(_extraCaptionTracks.isEmpty
-                              ? 'Burn C1 Now'
-                              : 'Burn All Captions'),
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Expanded(
+                        child: Tooltip(
+                          message:
+                              'Merge selected (or active) caption block with the next caption block',
+                          child: InkWell(
+                            onTap: (_isAnyBusy || editCaps.length < 2)
+                                ? null
+                                : () => _mergeCaptionWithNext(),
+                            borderRadius: BorderRadius.circular(5),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: editCaps.length >= 2
+                                    ? const Color(0xFF10B981).withAlpha(24)
+                                    : StudioTheme.current.bgInput,
+                                borderRadius: BorderRadius.circular(5),
+                                border: Border.all(
+                                  color: editCaps.length >= 2
+                                      ? const Color(0xFF10B981).withAlpha(115)
+                                      : StudioTheme.current.border,
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Icon(
+                                    Icons.merge_type_rounded,
+                                    size: 12.5,
+                                    color: editCaps.length >= 2
+                                        ? const Color(0xFF34D399)
+                                        : Colors.white24,
+                                  ),
+                                  const SizedBox(width: 3.5),
+                                  Flexible(
+                                    child: Text(
+                                      'Merge Next',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 9.2,
+                                        fontWeight: FontWeight.bold,
+                                        color: editCaps.length >= 2
+                                            ? const Color(0xFFA7F3D0)
+                                            : Colors.white24,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
                         ),
                       ),
                     ],
+                  ),
+                  const SizedBox(height: 4),
+                  // 1-Click Auto-Cleanup: Fix Overlaps & Tiny Gaps (Live Diagnostics Badge!)
+                  () {
+                    final diag = _analyzeActiveCleanupScope();
+                    final hasIssues = diag.total > 0;
+                    final hasOverlaps = diag.overlaps > 0;
+                    final accentCol = hasOverlaps
+                        ? const Color(0xFFF43F5E)
+                        : (hasIssues
+                            ? const Color(0xFF06B6D4)
+                            : const Color(0xFF22C55E));
+                    final summaryParts = <String>[
+                      if (diag.overlaps > 0) '${diag.overlaps} overlap',
+                      if (diag.tinyGaps > 0) '${diag.tinyGaps} gap',
+                      if (diag.badBlocks > 0) '${diag.badBlocks} fix',
+                    ];
+                    final badgeText = hasIssues
+                        ? summaryParts.join(' • ')
+                        : 'Clean ✓';
+                    return Row(
+                      children: [
+                        Expanded(
+                          child: Tooltip(
+                            message:
+                                'Auto-fix colliding overlaps, close tiny flicker gaps (<=0.30s), sort out-of-order timestamps & remove empty blocks',
+                            child: InkWell(
+                              onTap: _isAnyBusy
+                                  ? null
+                                  : _autoCleanupCaptionOverlapsAndGaps,
+                              borderRadius: BorderRadius.circular(5),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 7, vertical: 4.5),
+                                decoration: BoxDecoration(
+                                  color: accentCol.withAlpha(hasIssues ? 28 : 16),
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(
+                                    color:
+                                        accentCol.withAlpha(hasIssues ? 135 : 80),
+                                  ),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      hasIssues
+                                          ? Icons.auto_fix_high_rounded
+                                          : Icons.verified_rounded,
+                                      size: 12,
+                                      color: accentCol,
+                                    ),
+                                    const SizedBox(width: 4.5),
+                                    Expanded(
+                                      child: Text(
+                                        'Fix Overlaps & Gaps',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 9.2,
+                                          fontWeight: FontWeight.bold,
+                                          color: hasIssues
+                                              ? Colors.white
+                                              : const Color(0xFF86EFAC),
+                                        ),
+                                      ),
+                                    ),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 5, vertical: 1),
+                                      decoration: BoxDecoration(
+                                        color: accentCol.withAlpha(42),
+                                        borderRadius: BorderRadius.circular(4),
+                                      ),
+                                      child: Text(
+                                        badgeText,
+                                        style: TextStyle(
+                                          fontSize: 8.2,
+                                          fontWeight: FontWeight.bold,
+                                          fontFamily: 'Consolas',
+                                          color: hasOverlaps
+                                              ? const Color(0xFFFDA4AF)
+                                              : (hasIssues
+                                                  ? const Color(0xFF67E8F9)
+                                                  : const Color(0xFF4ADE80)),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        if (_extraCaptionTracks.isNotEmpty) ...[
+                          const SizedBox(width: 4),
+                          Tooltip(
+                            message:
+                                'Clean all caption tracks (C1 + ${_extraCaptionTracks.map((t) => t.id).join("+")}) together in 1 click',
+                            child: InkWell(
+                              onTap: _isAnyBusy
+                                  ? null
+                                  : () => setState(() => _capCleanupAllTracks =
+                                      !_capCleanupAllTracks),
+                              borderRadius: BorderRadius.circular(5),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 6.5, vertical: 5),
+                                decoration: BoxDecoration(
+                                  color: _capCleanupAllTracks
+                                      ? const Color(0xFF06B6D4).withAlpha(42)
+                                      : StudioTheme.current.bgInput,
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(
+                                    color: _capCleanupAllTracks
+                                        ? const Color(0xFF06B6D4)
+                                        : StudioTheme.current.border,
+                                  ),
+                                ),
+                                child: Text(
+                                  'All',
+                                  style: TextStyle(
+                                    fontSize: 8.8,
+                                    fontWeight: _capCleanupAllTracks
+                                        ? FontWeight.bold
+                                        : FontWeight.w500,
+                                    color: _capCleanupAllTracks
+                                        ? Colors.white
+                                        : Colors.white60,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    );
+                  }(),
+                  const SizedBox(height: 5),
+                  () {
+                    final searchRx = _showCaptionFindReplace
+                        ? _buildCaptionSearchRegex(_capFindController.text)
+                        : null;
+                    final indexedCaps = <({int num, CaptionItem cap, int hits})>[];
+                    for (int i = 0; i < editCaps.length; i++) {
+                      final c = editCaps[i];
+                      final hits = searchRx != null
+                          ? searchRx.allMatches(c.text).length
+                          : 0;
+                      if (_capFindFilterOnlyMatches &&
+                          searchRx != null &&
+                          hits == 0) {
+                        continue;
+                      }
+                      indexedCaps.add((num: i + 1, cap: c, hits: hits));
+                    }
+                    return Container(
+                      height: 155,
+                      padding: const EdgeInsets.all(5),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF0B1120),
+                        borderRadius: BorderRadius.circular(7),
+                        border: Border.all(color: Colors.white.withAlpha(16)),
+                      ),
+                      child: indexedCaps.isEmpty
+                          ? const Center(
+                              child: Text(
+                                'No matching caption blocks',
+                                style: TextStyle(
+                                    fontSize: 10.5, color: Colors.white38),
+                              ),
+                            )
+                          : ListView.builder(
+                              itemCount: indexedCaps.length,
+                              itemBuilder: (ctx, idx) {
+                                final entry = indexedCaps[idx];
+                                final cap = entry.cap;
+                                final isSel = cap.id == _selectedCaptionId;
+                                final isMatch = entry.hits > 0;
+                                final hasOverlapNext =
+                                    entry.num < editCaps.length &&
+                                        (editCaps[entry.num].startSec -
+                                                cap.endSec) <
+                                            -0.005;
+                                return GestureDetector(
+                                  onTap: () {
+                                    _selectCaption(cap,
+                                        trackId: activeTrackId);
+                                    _seekToSeconds(cap.startSec + 0.05);
+                                  },
+                                  child: Container(
+                                    margin: const EdgeInsets.only(bottom: 5),
+                                    padding: const EdgeInsets.all(6),
+                                    decoration: BoxDecoration(
+                                      color: isSel
+                                          ? trackAccent.withAlpha(24)
+                                          : (isMatch
+                                              ? const Color(0xFF22C55E)
+                                                  .withAlpha(20)
+                                              : const Color(0xFF151E32)),
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: Border.all(
+                                        color: isSel
+                                            ? trackAccent
+                                            : (isMatch
+                                                ? const Color(0xFF22C55E)
+                                                    .withAlpha(135)
+                                                : Colors.white.withAlpha(12)),
+                                      ),
+                                    ),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.stretch,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            Expanded(
+                                              child: Text(
+                                                '$activeTrackId #${entry.num}  ${cap.timecode}',
+                                                style: const TextStyle(
+                                                    fontSize: 9,
+                                                    fontFamily: 'Consolas',
+                                                    color: Colors.white54),
+                                              ),
+                                            ),
+                                            if (hasOverlapNext)
+                                              Tooltip(
+                                                message:
+                                                    'Overlaps with #${entry.num + 1} — click "Fix Overlaps & Gaps" above',
+                                                child: Container(
+                                                  margin: const EdgeInsets.only(
+                                                      right: 4),
+                                                  padding: const EdgeInsets
+                                                      .symmetric(
+                                                      horizontal: 4,
+                                                      vertical: 1),
+                                                  decoration: BoxDecoration(
+                                                    color: const Color(0xFFF43F5E)
+                                                        .withAlpha(46),
+                                                    borderRadius:
+                                                        BorderRadius.circular(4),
+                                                    border: Border.all(
+                                                      color: const Color(
+                                                              0xFFF43F5E)
+                                                          .withAlpha(150),
+                                                      width: 0.7,
+                                                    ),
+                                                  ),
+                                                  child: const Text(
+                                                    'OVERLAP',
+                                                    style: TextStyle(
+                                                      fontSize: 7.2,
+                                                      fontWeight:
+                                                          FontWeight.bold,
+                                                      color: Color(0xFFFDA4AF),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            if (isMatch)
+                                              Container(
+                                                margin: const EdgeInsets.only(
+                                                    right: 4),
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                        horizontal: 4.5,
+                                                        vertical: 1),
+                                                decoration: BoxDecoration(
+                                                  color: const Color(0xFF22C55E)
+                                                      .withAlpha(42),
+                                                  borderRadius:
+                                                      BorderRadius.circular(4),
+                                                ),
+                                                child: Text(
+                                                  '${entry.hits}x',
+                                                  style: const TextStyle(
+                                                    fontSize: 8,
+                                                    fontWeight: FontWeight.bold,
+                                                    color: Color(0xFF4ADE80),
+                                                  ),
+                                                ),
+                                              ),
+                                            Tooltip(
+                                              message:
+                                                  'Split #${entry.num} (at Playhead if inside, else Midpoint)',
+                                              child: InkWell(
+                                                onTap: _isAnyBusy
+                                                    ? null
+                                                    : () =>
+                                                        _splitCaptionAtPlayhead(
+                                                            targetCap: cap),
+                                                borderRadius:
+                                                    BorderRadius.circular(4),
+                                                child: Container(
+                                                  padding: const EdgeInsets
+                                                      .symmetric(
+                                                      horizontal: 4,
+                                                      vertical: 1.5),
+                                                  decoration: BoxDecoration(
+                                                    color: const Color(0xFFF59E0B)
+                                                        .withAlpha(24),
+                                                    borderRadius:
+                                                        BorderRadius.circular(4),
+                                                  ),
+                                                  child: const Icon(
+                                                    Icons.content_cut_rounded,
+                                                    size: 11,
+                                                    color: Color(0xFFFBBF24),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                            if (entry.num < editCaps.length) ...[
+                                              const SizedBox(width: 3),
+                                              Tooltip(
+                                                message:
+                                                    'Merge #${entry.num} with #${entry.num + 1}',
+                                                child: InkWell(
+                                                  onTap: _isAnyBusy
+                                                      ? null
+                                                      : () =>
+                                                          _mergeCaptionWithNext(
+                                                              targetCap: cap),
+                                                  borderRadius:
+                                                      BorderRadius.circular(4),
+                                                  child: Container(
+                                                    padding: const EdgeInsets
+                                                        .symmetric(
+                                                        horizontal: 4,
+                                                        vertical: 1.5),
+                                                    decoration: BoxDecoration(
+                                                      color: const Color(
+                                                              0xFF10B981)
+                                                          .withAlpha(24),
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                              4),
+                                                    ),
+                                                    child: const Icon(
+                                                      Icons.merge_type_rounded,
+                                                      size: 11.5,
+                                                      color: Color(0xFF34D399),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                            const SizedBox(width: 3),
+                                            Tooltip(
+                                              message: 'Delete #${entry.num}',
+                                              child: InkWell(
+                                                onTap: _isAnyBusy
+                                                    ? null
+                                                    : () => _deleteCaption(cap,
+                                                        trackId: activeTrackId),
+                                                borderRadius:
+                                                    BorderRadius.circular(4),
+                                                child: const Padding(
+                                                  padding: EdgeInsets.all(1.5),
+                                                  child: Icon(
+                                                    Icons.close_rounded,
+                                                    size: 11.5,
+                                                    color: Colors.white38,
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 3),
+                                        TextFormField(
+                                          key: ValueKey(
+                                              'list_cap_${activeTrackId}_${cap.id}_$_captionListRev'),
+                                          initialValue: cap.text,
+                                          maxLines: null,
+                                          textDirection: editStyle.isRtl
+                                              ? TextDirection.rtl
+                                              : TextDirection.ltr,
+                                          style:
+                                              const TextStyle(fontSize: 11.5),
+                                          onChanged: (val) =>
+                                              setState(() => cap.text = val),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                    );
+                  }(),
+                  const SizedBox(height: 6),
+                  // 1-Click Export (.SRT / .VTT / .TXT) & Copy Transcript Bar
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Tooltip(
+                          message: 'Save $activeTrackId Subtitles as .SRT',
+                          child: InkWell(
+                            onTap: _isAnyBusy ? null : _handleSaveC1ToSrt,
+                            borderRadius: BorderRadius.circular(5),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 5, vertical: 5),
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: StudioTheme.current.bgInput,
+                                borderRadius: BorderRadius.circular(5),
+                                border: Border.all(
+                                    color: StudioTheme.current.border),
+                              ),
+                              child: const Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Icon(Icons.save_rounded,
+                                      size: 11.5, color: Color(0xFFFACC15)),
+                                  SizedBox(width: 3),
+                                  Text(
+                                    '.SRT',
+                                    style: TextStyle(
+                                      fontSize: 9.2,
+                                      fontWeight: FontWeight.bold,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Tooltip(
+                          message:
+                              'Export $activeTrackId Subtitles as WebVTT (.VTT) for YouTube / Web',
+                          child: InkWell(
+                            onTap: _isAnyBusy ? null : _handleSaveCaptionsToVtt,
+                            borderRadius: BorderRadius.circular(5),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 5, vertical: 5),
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF06B6D4).withAlpha(24),
+                                borderRadius: BorderRadius.circular(5),
+                                border: Border.all(
+                                  color: const Color(0xFF06B6D4).withAlpha(115),
+                                ),
+                              ),
+                              child: const Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Icon(Icons.subtitles_rounded,
+                                      size: 11.5, color: Color(0xFF22D3EE)),
+                                  SizedBox(width: 3),
+                                  Text(
+                                    '.VTT',
+                                    style: TextStyle(
+                                      fontSize: 9.2,
+                                      fontWeight: FontWeight.bold,
+                                      color: Color(0xFF67E8F9),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Tooltip(
+                          message:
+                              'Export $activeTrackId Clean Transcript as .TXT (no timestamps)',
+                          child: InkWell(
+                            onTap: _isAnyBusy
+                                ? null
+                                : () => _handleSaveCaptionsToTxt(),
+                            borderRadius: BorderRadius.circular(5),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 5, vertical: 5),
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFA855F7).withAlpha(24),
+                                borderRadius: BorderRadius.circular(5),
+                                border: Border.all(
+                                  color: const Color(0xFFA855F7).withAlpha(115),
+                                ),
+                              ),
+                              child: const Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Icon(Icons.description_rounded,
+                                      size: 11.5, color: Color(0xFFD8B4FE)),
+                                  SizedBox(width: 3),
+                                  Text(
+                                    '.TXT',
+                                    style: TextStyle(
+                                      fontSize: 9.2,
+                                      fontWeight: FontWeight.bold,
+                                      color: Color(0xFFE9D5FF),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Tooltip(
+                          message:
+                              '1-Click Copy $activeTrackId Clean Transcript to Clipboard',
+                          child: InkWell(
+                            onTap: _isAnyBusy
+                                ? null
+                                : () => _handleCopyCaptionsTranscript(),
+                            borderRadius: BorderRadius.circular(5),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 5, vertical: 5),
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: _copiedTranscriptJustNow
+                                    ? const Color(0xFF22C55E).withAlpha(42)
+                                    : const Color(0xFF10B981).withAlpha(24),
+                                borderRadius: BorderRadius.circular(5),
+                                border: Border.all(
+                                  color: _copiedTranscriptJustNow
+                                      ? const Color(0xFF22C55E)
+                                      : const Color(0xFF10B981).withAlpha(115),
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Icon(
+                                    _copiedTranscriptJustNow
+                                        ? Icons.check_rounded
+                                        : Icons.copy_rounded,
+                                    size: 11.5,
+                                    color: _copiedTranscriptJustNow
+                                        ? const Color(0xFF4ADE80)
+                                        : const Color(0xFF34D399),
+                                  ),
+                                  const SizedBox(width: 3),
+                                  Flexible(
+                                    child: Text(
+                                      _copiedTranscriptJustNow
+                                          ? 'Copied'
+                                          : 'Copy',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 9.2,
+                                        fontWeight: FontWeight.bold,
+                                        color: _copiedTranscriptJustNow
+                                            ? const Color(0xFF86EFAC)
+                                            : const Color(0xFFA7F3D0),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      PopupMenuButton<String>(
+                        enabled: !_isAnyBusy,
+                        tooltip:
+                            'More Export & Copy Options (Timestamped TXT, Save As SRT, Export All Tracks)',
+                        color: const Color(0xFF151E32),
+                        padding: EdgeInsets.zero,
+                        onSelected: (action) {
+                          switch (action) {
+                            case 'srt_as':
+                              _handleSaveC1ToSrt(forceSaveAs: true);
+                              break;
+                            case 'txt_ts':
+                              _handleSaveCaptionsToTxt(includeTimestamps: true);
+                              break;
+                            case 'copy_ts':
+                              _handleCopyCaptionsTranscript(
+                                  includeTimestamps: true);
+                              break;
+                            case 'copy_vtt':
+                              _handleCopyCaptionsTranscript(asWebVtt: true);
+                              break;
+                            case 'bundle_all':
+                              _handleExportAllCaptionTracksBundle();
+                              break;
+                          }
+                        },
+                        itemBuilder: (_) => [
+                          PopupMenuItem(
+                            value: 'txt_ts',
+                            child: Row(children: [
+                              const Icon(Icons.schedule_rounded,
+                                  size: 14, color: Color(0xFFD8B4FE)),
+                              const SizedBox(width: 7),
+                              Text('Save $activeTrackId Timestamped .TXT',
+                                  style: const TextStyle(fontSize: 11)),
+                            ]),
+                          ),
+                          PopupMenuItem(
+                            value: 'copy_ts',
+                            child: Row(children: [
+                              const Icon(Icons.content_copy_rounded,
+                                  size: 14, color: Color(0xFF34D399)),
+                              const SizedBox(width: 7),
+                              Text('Copy $activeTrackId with Timestamps',
+                                  style: const TextStyle(fontSize: 11)),
+                            ]),
+                          ),
+                          PopupMenuItem(
+                            value: 'copy_vtt',
+                            child: Row(children: [
+                              const Icon(Icons.subtitles_rounded,
+                                  size: 14, color: Color(0xFF22D3EE)),
+                              const SizedBox(width: 7),
+                              Text('Copy $activeTrackId WebVTT Text',
+                                  style: const TextStyle(fontSize: 11)),
+                            ]),
+                          ),
+                          PopupMenuItem(
+                            value: 'srt_as',
+                            child: Row(children: [
+                              const Icon(Icons.save_as_rounded,
+                                  size: 14, color: Color(0xFFFACC15)),
+                              const SizedBox(width: 7),
+                              Text('Save $activeTrackId .SRT As...',
+                                  style: const TextStyle(fontSize: 11)),
+                            ]),
+                          ),
+                          const PopupMenuDivider(),
+                          PopupMenuItem(
+                            value: 'bundle_all',
+                            child: Row(children: [
+                              const Icon(Icons.folder_zip_rounded,
+                                  size: 14, color: Colors.amberAccent),
+                              const SizedBox(width: 7),
+                              Text(
+                                _extraCaptionTracks.isEmpty
+                                    ? 'Export Bundle (.SRT + .VTT + .TXT)'
+                                    : 'Export All Tracks (.SRT + .VTT + .TXT)',
+                                style: const TextStyle(
+                                    fontSize: 11, fontWeight: FontWeight.bold),
+                              ),
+                            ]),
+                          ),
+                        ],
+                        child: Container(
+                          width: 26,
+                          height: 25,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: StudioTheme.current.bgInput,
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(
+                                color: StudioTheme.current.border),
+                          ),
+                          child: const Icon(Icons.more_vert_rounded,
+                              size: 13.5, color: Colors.white70),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 5),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.amberAccent,
+                      side: BorderSide(
+                          color: Colors.amberAccent.withAlpha(110)),
+                    ),
+                    onPressed: (_isAnyBusy || !hasVideos)
+                        ? null
+                        : _handleDirectBurnC1Captions,
+                    icon: const Icon(Icons.local_fire_department_rounded,
+                        size: 13),
+                    label: Text(_extraCaptionTracks.isEmpty
+                        ? 'Burn C1 Captions Into Video'
+                        : 'Burn All Captions Into Video'),
                   ),
                 ],
               ],
@@ -11303,6 +15831,7 @@ class _HomeScreenState extends State<HomeScreen>
             accent: trackAccent,
           );
         }(),
+        _buildYouTubeChaptersCard(),
         _buildToolCard(
           isEditingTextLayer
               ? 'Edit Text (${selLayer.name})'
