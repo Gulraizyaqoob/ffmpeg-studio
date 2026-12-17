@@ -786,7 +786,8 @@ class AiToolsService {
         '/v1beta/models',
         {'key': apiKey},
       );
-      final req = await client.getUrl(uri);
+      final req = await client.getUrl(uri).timeout(const Duration(seconds: 10));
+      req.persistentConnection = false;
       final res = await req.close().timeout(const Duration(seconds: 10));
       if (res.statusCode == 200) {
         final body = await res.transform(const Utf8Decoder(allowMalformed: true)).join();
@@ -874,6 +875,23 @@ class AiToolsService {
     return out.isNotEmpty ? out : null;
   }
 
+  static bool _isTimeoutError(Object e) {
+    if (e is TimeoutException) return true;
+    final lower = e.toString().toLowerCase();
+    return lower.contains('timed out') || lower.contains('timeoutexception');
+  }
+
+  /// True ONLY when DNS/Socket/SSL is genuinely unreachable (NOT when one Gemini model is slow)
+  static bool _isOfflineNetworkError(Object e) {
+    if (e is SocketException || e is HandshakeException) return true;
+    final lower = e.toString().toLowerCase();
+    return lower.contains('socketexception') ||
+        lower.contains('failed host lookup') ||
+        lower.contains('no such host') ||
+        lower.contains('errno = 11001') ||
+        lower.contains('network is unreachable');
+  }
+
   static bool _isNetworkError(Object e) {
     if (e is SocketException ||
         e is TimeoutException ||
@@ -952,7 +970,7 @@ class AiToolsService {
     required String apiKey,
     required Map<String, dynamic> payload,
     required Duration timeout,
-    int maxAttempts = 3,
+    int maxAttempts = 2,
     void Function(int nextAttempt, int totalAttempts, String reason)? onRetry,
   }) async {
     final uri = Uri.https(
@@ -960,13 +978,32 @@ class AiToolsService {
       '/v1beta/models/$model:generateContent',
       {'key': apiKey},
     );
-    final payloadBytes = utf8.encode(jsonEncode(payload));
-    const retryDelaysMs = [1200, 2500, 4000];
+
+    // Disable hidden Gemini 2.5 "thinking" latency (saves 20-40s per batch so subtitle
+    // proofreading/translation/emojis finish in 1-3s instead of hitting HTTP timeouts!)
+    final effectivePayload = Map<String, dynamic>.from(payload);
+    final rawGenCfg = payload['generationConfig'];
+    bool injectedThinkingZero = false;
+    if (model.toLowerCase().contains('2.5') &&
+        !model.toLowerCase().contains('pro') &&
+        rawGenCfg is Map) {
+      final genCfg = Map<String, dynamic>.from(rawGenCfg);
+      if (!genCfg.containsKey('thinkingConfig')) {
+        genCfg['thinkingConfig'] = {'thinkingBudget': 0};
+        effectivePayload['generationConfig'] = genCfg;
+        injectedThinkingZero = true;
+      }
+    }
+
+    List<int> payloadBytes = utf8.encode(jsonEncode(effectivePayload));
+    const retryDelaysMs = [1000, 2200, 3500];
 
     for (int attempt = 1; attempt <= maxAttempts; attempt++) {
       if (_cancelRequested) throw Exception('Cancelled by user.');
       try {
-        final req = await client.postUrl(uri).timeout(const Duration(seconds: 12));
+        final req = await client.postUrl(uri).timeout(const Duration(seconds: 15));
+        // Prevent Windows Dart HttpClient from hanging on stale keep-alive sockets
+        req.persistentConnection = false;
         req.headers.contentType =
             ContentType('application', 'json', charset: 'utf-8');
         req.headers.contentLength = payloadBytes.length;
@@ -976,6 +1013,15 @@ class AiToolsService {
             .transform(const Utf8Decoder(allowMalformed: true))
             .join()
             .timeout(timeout);
+
+        // Safety net: if a future model rejects thinkingConfig with HTTP 400, strip it & retry immediately
+        if (res.statusCode == 400 &&
+            injectedThinkingZero &&
+            body.toLowerCase().contains('thinking')) {
+          injectedThinkingZero = false;
+          payloadBytes = utf8.encode(jsonEncode(payload));
+          continue;
+        }
 
         final isTransientHttp = res.statusCode == 429 ||
             res.statusCode == 500 ||
@@ -1002,7 +1048,7 @@ class AiToolsService {
           onRetry?.call(
             attempt + 1,
             maxAttempts,
-            e is TimeoutException ? 'slow network' : 'reconnecting',
+            _isTimeoutError(e) ? 'slow model response' : 'reconnecting',
           );
           await Future.delayed(Duration(milliseconds: delayMs));
           continue;
@@ -1068,10 +1114,10 @@ class AiToolsService {
             break;
           }
         } catch (e) {
-          if (_isNetworkError(e)) {
+          if (_isOfflineNetworkError(e)) {
             return (ok: false, message: _formatGeminiNetworkError(e));
           }
-          errors.add('$model -> $e');
+          errors.add('$model -> ${_isTimeoutError(e) ? "Timed out" : "$e"}');
         }
       }
       return (
@@ -1355,7 +1401,7 @@ class AiToolsService {
 
     final outCaptions = <CaptionItem>[];
     final stamp = DateTime.now().microsecondsSinceEpoch;
-    const batchSize = 20;
+    const batchSize = 15;
     final totalBatches = (sourceCaptions.length / batchSize).ceil();
     final skippedModels = <String>{};
     int geminiLines = 0;
@@ -1471,8 +1517,8 @@ class AiToolsService {
                     'responseMimeType': 'application/json',
                   },
                 },
-                timeout: const Duration(seconds: 24),
-                maxAttempts: 3,
+                timeout: const Duration(seconds: 45),
+                maxAttempts: 2,
                 onRetry: (nextTry, total, reason) {
                   onProgress?.call(
                     'Network $reason — retrying $targetLabel ($nextTry/$total)...',
@@ -1514,11 +1560,14 @@ class AiToolsService {
                 break;
               }
             } catch (e) {
-              if (_isNetworkError(e)) {
+              if (_isOfflineNetworkError(e)) {
                 lastErr = _formatGeminiNetworkError(e);
                 break;
               }
-              lastErr = '$e';
+              lastErr = _isTimeoutError(e)
+                  ? '$model (Timed out — trying faster fallback)'
+                  : '$e';
+              continue;
             }
           }
         }
@@ -3819,7 +3868,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     int updatedCount = 0;
     String? lastError;
     String usedModel = _lastWorkingGeminiModel ?? 'gemini';
-    const batchSize = 20;
+    const batchSize = 15;
     final totalBatches = (captions.length / batchSize).ceil();
     final skippedModels = <String>{};
 
@@ -4010,8 +4059,8 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
                 'responseMimeType': 'application/json',
               },
             },
-            timeout: const Duration(seconds: 22),
-            maxAttempts: 3,
+            timeout: const Duration(seconds: 45),
+            maxAttempts: 2,
             onRetry: onRetry,
           );
 
@@ -4089,7 +4138,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
           lastErr =
               '$model (Line-Lock rejected ${map.length}/${lines.length} mismatch)';
         } catch (e) {
-          if (_isNetworkError(e)) {
+          if (_isOfflineNetworkError(e)) {
             return (
               lines: null,
               error: _formatGeminiNetworkError(e),
@@ -4097,6 +4146,11 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
               fatalInvalidKey: false,
               fatalNetworkError: true,
             );
+          }
+          if (_isTimeoutError(e)) {
+            // Single model timed out -> mark & immediately try the next faster Flash model!
+            lastErr = _formatGeminiNetworkError(e);
+            continue;
           }
           lastErr = '$model: $e';
         }
@@ -4532,7 +4586,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
                       'responseMimeType': 'application/json',
                     },
                   },
-                  timeout: const Duration(seconds: 22),
+                  timeout: const Duration(seconds: 40),
                   maxAttempts: 2,
                 );
                 if (resp.statusCode != 200) {
