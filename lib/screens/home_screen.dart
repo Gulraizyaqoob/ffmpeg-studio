@@ -883,6 +883,25 @@ class _HomeScreenState extends State<HomeScreen>
           ? StudioFontManager.displayNameForPath(preferred)
           : 'Tahoma (Urdu/Arabic)';
       st.customFontPath = preferred;
+    } else if (AiToolsService.isGurmukhiLanguage(langCode)) {
+      // Auto-select Windows Gurmukhi-capable font (Nirmala UI / Raavi) so Indian Punjabi (ਪੰਜਾਬੀ) renders cleanly
+      const gurmukhiCandidates = [
+        (name: 'Nirmala UI Bold', path: r'C:\Windows\Fonts\NirmalaB.ttf'),
+        (name: 'Nirmala UI', path: r'C:\Windows\Fonts\Nirmala.ttf'),
+        (name: 'Raavi Bold (Punjabi)', path: r'C:\Windows\Fonts\raavib.ttf'),
+        (name: 'Raavi (Punjabi)', path: r'C:\Windows\Fonts\raavi.ttf'),
+      ];
+      String? foundPath;
+      String foundName = 'Nirmala UI';
+      for (final cand in gurmukhiCandidates) {
+        if (File(cand.path).existsSync()) {
+          foundPath = cand.path;
+          foundName = cand.name;
+          break;
+        }
+      }
+      st.fontPresetName = foundName;
+      st.customFontPath = foundPath;
     } else if (AiToolsService.isDevanagariLanguage(langCode)) {
       final dev = StudioFontManager.resolvePath('Noto Sans Devanagari Bold');
       st.fontPresetName =
