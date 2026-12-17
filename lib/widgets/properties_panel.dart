@@ -120,6 +120,7 @@ class PropertiesPanel extends StatefulWidget {
   final LayerStyle? selectedLayerStyle;
   final CaptionItem? selectedCaption;
   final CaptionTrackStyle? captionStyle;
+  final String selectedCaptionTrackId;
   final double totalSec;
   final double currentSec;
   final bool isProcessing;
@@ -154,6 +155,7 @@ class PropertiesPanel extends StatefulWidget {
     required this.selectedLayerStyle,
     this.selectedCaption,
     this.captionStyle,
+    this.selectedCaptionTrackId = 'C1',
     required this.totalSec,
     this.currentSec = 0.0,
     required this.isProcessing,
@@ -1453,9 +1455,13 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
       children: [
         _collapsibleCard(
           cardKey: 'cap_block',
-          title: 'Selected Caption Block (C1)',
+          title: 'Selected Caption Block (${widget.selectedCaptionTrackId})',
           icon: Icons.closed_caption_rounded,
-          accent: const Color(0xFFFACC15),
+          accent: widget.selectedCaptionTrackId == 'C3'
+              ? const Color(0xFFF472B6)
+              : (widget.selectedCaptionTrackId == 'C2'
+                  ? const Color(0xFF22D3EE)
+                  : const Color(0xFFFACC15)),
           isActive: true,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1521,7 +1527,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
         ),
         _collapsibleCard(
           cardKey: 'cap_style',
-          title: 'Caption Track Style & Animation',
+          title: '${widget.selectedCaptionTrackId} Track Style & Animation',
           icon: Icons.style_rounded,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
