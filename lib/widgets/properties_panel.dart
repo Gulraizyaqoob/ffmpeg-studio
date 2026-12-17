@@ -1641,31 +1641,90 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
               Row(
                 children: [
                   Expanded(
-                    child: StudioColorSwatchButton(
-                      label: 'Text Color',
-                      color: ColorUtils.parseColor(style.textColorHex),
+                    child: StudioCompactToggle(
+                      label: 'Bold (B)',
+                      value: style.isBold,
+                      activeColor: const Color(0xFF06B6D4),
                       enabled: !widget.isProcessing,
-                      onColorPicked: (c) {
-                        style.textColorHex = ColorUtils.toHex(c);
+                      boxed: true,
+                      onChanged: (v) {
+                        style.isBold = v;
                         widget.onChanged();
                       },
                     ),
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 6),
                   Expanded(
-                    child: StudioColorSwatchButton(
-                      label: 'Box Color',
-                      color: ColorUtils.parseColor(style.bgColorHex,
-                          fallback: Colors.black),
+                    child: StudioCompactToggle(
+                      label: 'Italic (I)',
+                      value: style.isItalic,
+                      activeColor: const Color(0xFFA855F7),
                       enabled: !widget.isProcessing,
-                      onColorPicked: (c) {
-                        style.bgColorHex = ColorUtils.toHex(c);
+                      boxed: true,
+                      onChanged: (v) {
+                        style.isItalic = v;
                         widget.onChanged();
                       },
                     ),
                   ),
                 ],
               ),
+              const SizedBox(height: 6),
+              StudioColorSwatchButton(
+                label: 'Text Color',
+                color: ColorUtils.parseColor(style.textColorHex),
+                enabled: !widget.isProcessing,
+                onColorPicked: (c) {
+                  style.textColorHex = ColorUtils.toHex(c);
+                  widget.onChanged();
+                },
+              ),
+              const SizedBox(height: 6),
+              StudioCompactToggle(
+                label: 'Background Box (ON / OFF)',
+                value: style.hasBackgroundBox && style.bgOpacity > 0.02,
+                activeColor: const Color(0xFFA855F7),
+                enabled: !widget.isProcessing,
+                boxed: true,
+                onChanged: (v) {
+                  style.hasBackgroundBox = v;
+                  if (v && style.bgOpacity < 0.08) {
+                    style.bgOpacity = 0.65;
+                  }
+                  widget.onChanged();
+                },
+              ),
+              if (style.hasBackgroundBox) ...[
+                const SizedBox(height: 6),
+                StudioColorSwatchButton(
+                  label: 'Box Color',
+                  color: ColorUtils.parseColor(style.bgColorHex,
+                      fallback: Colors.black),
+                  enabled: !widget.isProcessing,
+                  onColorPicked: (c) {
+                    style.bgColorHex = ColorUtils.toHex(c);
+                    style.hasBackgroundBox = true;
+                    if (style.bgOpacity < 0.08) style.bgOpacity = 0.65;
+                    widget.onChanged();
+                  },
+                ),
+                const SizedBox(height: 6),
+                _sliderRow(
+                  label: 'Box Opacity',
+                  valueText: '${(style.bgOpacity * 100).round()}%',
+                  value: style.bgOpacity,
+                  defaultValue: 0.65,
+                  min: 0.0,
+                  max: 1.0,
+                  divisions: 20,
+                  activeColor: const Color(0xFFA855F7),
+                  onChangedVal: (v) {
+                    style.bgOpacity = v;
+                    if (v <= 0.02) style.hasBackgroundBox = false;
+                    widget.onChanged();
+                  },
+                ),
+              ],
               const SizedBox(height: 6),
               StudioCompactToggle(
                 label: 'Caption Stroke / Outline',
@@ -1705,31 +1764,194 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                   },
                 ),
               ],
+              const SizedBox(height: 6),
+              StudioCompactToggle(
+                label: 'Drop Shadow (ON / OFF)',
+                value: style.hasShadow,
+                activeColor: const Color(0xFFFACC15),
+                enabled: !widget.isProcessing,
+                boxed: true,
+                onChanged: (v) {
+                  style.hasShadow = v;
+                  widget.onChanged();
+                },
+              ),
+              if (style.hasShadow) ...[
+                const SizedBox(height: 6),
+                StudioColorSwatchButton(
+                  label: 'Shadow Color',
+                  color: ColorUtils.parseColor(style.shadowColorHex,
+                      fallback: Colors.black),
+                  enabled: !widget.isProcessing,
+                  onColorPicked: (c) {
+                    style.shadowColorHex = ColorUtils.toHex(c);
+                    widget.onChanged();
+                  },
+                ),
+                const SizedBox(height: 6),
+                _sliderRow(
+                  label: 'Shadow Opacity',
+                  valueText: '${(style.shadowOpacity * 100).round()}%',
+                  value: style.shadowOpacity,
+                  defaultValue: 0.80,
+                  min: 0.1,
+                  max: 1.0,
+                  divisions: 18,
+                  activeColor: const Color(0xFFFACC15),
+                  onChangedVal: (v) {
+                    style.shadowOpacity = v;
+                    widget.onChanged();
+                  },
+                ),
+                _sliderRow(
+                  label: 'Shadow Distance',
+                  valueText: '${style.shadowDistance.toStringAsFixed(1)} px',
+                  value: style.shadowDistance,
+                  defaultValue: 3.0,
+                  min: 0.0,
+                  max: 16.0,
+                  divisions: 32,
+                  activeColor: const Color(0xFFFACC15),
+                  onChangedVal: (v) {
+                    style.shadowDistance = v;
+                    widget.onChanged();
+                  },
+                ),
+                _sliderRow(
+                  label: 'Shadow Blur',
+                  valueText: '${style.shadowBlur.toStringAsFixed(1)} px',
+                  value: style.shadowBlur,
+                  defaultValue: 4.0,
+                  min: 0.0,
+                  max: 20.0,
+                  divisions: 40,
+                  activeColor: const Color(0xFFFACC15),
+                  onChangedVal: (v) {
+                    style.shadowBlur = v;
+                    widget.onChanged();
+                  },
+                ),
+              ],
+              const SizedBox(height: 6),
               _sliderRow(
-                label: 'Font Size',
+                label: 'Font Size (Click value to type up to 300)',
                 valueText: '${style.fontSize.round()} px',
                 value: style.fontSize,
                 defaultValue: 28.0,
-                min: 16,
-                max: 48,
-                divisions: 32,
+                min: 10,
+                max: 160,
+                editMin: 8,
+                editMax: 300,
                 onChangedVal: (v) {
                   style.fontSize = v;
                   widget.onChanged();
                 },
               ),
               _sliderRow(
-                label: 'Vertical Position',
+                label: 'Horizontal Position (X • Off-Screen OK)',
+                valueText: '${(style.xPosition * 100).round()}%',
+                value: style.xPosition,
+                defaultValue: 0.50,
+                min: -0.50,
+                max: 1.50,
+                editMin: -2.0,
+                editMax: 3.0,
+                activeColor: const Color(0xFF06B6D4),
+                onChangedVal: (v) {
+                  style.xPosition = v;
+                  widget.onChanged();
+                },
+              ),
+              _sliderRow(
+                label: 'Vertical Position (Y • Off-Screen OK)',
                 valueText: '${(style.yPosition * 100).round()}%',
                 value: style.yPosition,
                 defaultValue: 0.86,
-                min: 0.10,
-                max: 0.92,
+                min: -0.50,
+                max: 1.50,
+                editMin: -2.0,
+                editMax: 3.0,
                 activeColor: const Color(0xFFA855F7),
                 onChangedVal: (v) {
                   style.yPosition = v;
                   widget.onChanged();
                 },
+              ),
+              const SizedBox(height: 4),
+              Row(
+                children: [
+                  Expanded(
+                    child: _styleToggleBtn(
+                      tooltip: 'Align Left (15%)',
+                      active: (style.xPosition - 0.15).abs() < 0.03,
+                      icon: Icons.align_horizontal_left_rounded,
+                      onTap: () {
+                        style.xPosition = 0.15;
+                        widget.onChanged();
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 3),
+                  Expanded(
+                    child: _styleToggleBtn(
+                      tooltip: 'Center X (50%)',
+                      active: (style.xPosition - 0.50).abs() < 0.03,
+                      icon: Icons.align_horizontal_center_rounded,
+                      onTap: () {
+                        style.xPosition = 0.50;
+                        widget.onChanged();
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 3),
+                  Expanded(
+                    child: _styleToggleBtn(
+                      tooltip: 'Align Right (85%)',
+                      active: (style.xPosition - 0.85).abs() < 0.03,
+                      icon: Icons.align_horizontal_right_rounded,
+                      onTap: () {
+                        style.xPosition = 0.85;
+                        widget.onChanged();
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: _styleToggleBtn(
+                      tooltip: 'Top (14%)',
+                      active: (style.yPosition - 0.14).abs() < 0.03,
+                      icon: Icons.align_vertical_top_rounded,
+                      onTap: () {
+                        style.yPosition = 0.14;
+                        widget.onChanged();
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 3),
+                  Expanded(
+                    child: _styleToggleBtn(
+                      tooltip: 'Center Y (50%)',
+                      active: (style.yPosition - 0.50).abs() < 0.03,
+                      icon: Icons.align_vertical_center_rounded,
+                      onTap: () {
+                        style.yPosition = 0.50;
+                        widget.onChanged();
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 3),
+                  Expanded(
+                    child: _styleToggleBtn(
+                      tooltip: 'Bottom (86%)',
+                      active: (style.yPosition - 0.86).abs() < 0.03,
+                      icon: Icons.align_vertical_bottom_rounded,
+                      onTap: () {
+                        style.yPosition = 0.86;
+                        widget.onChanged();
+                      },
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
