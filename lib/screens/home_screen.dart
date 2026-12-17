@@ -3781,6 +3781,12 @@ class _HomeScreenState extends State<HomeScreen>
 
     final rechunked = _rechunkCaptionsList(targetRaw, newMaxWords);
     if (rechunked.isEmpty) return;
+    if (_autoEmojis) {
+      for (final c in rechunked) {
+        c.text = AiToolsService.stripEmojisFromLine(c.text);
+      }
+      AiToolsService.applySmartEmojisToCaptions(rechunked);
+    }
 
     _pushHistory();
     setState(() {
@@ -7909,13 +7915,14 @@ class _HomeScreenState extends State<HomeScreen>
     });
     _syncSpinner();
     try {
+      final deferEmojisAfterChunk = _autoEmojis && _maxWordsPerCaption > 0;
       final srtPath = await AiToolsService.generateAutoCaptions(
         activeVid,
         language: _whisperLang,
         modelSize: _whisperModel,
         burnIntoVideo: false,
         maxWordsPerCaption: 0,
-        includeEmojis: _autoEmojis,
+        includeEmojis: _autoEmojis && !deferEmojisAfterChunk,
         onProgress: (msg, prog) {
           if (mounted) {
             setState(() {
@@ -7940,8 +7947,34 @@ class _HomeScreenState extends State<HomeScreen>
         final validLoaded =
             loaded.where((c) => c.endSec > c.startSec + 0.05).toList();
 
-        final chunkedNew =
+        List<CaptionItem> chunkedNew =
             _rechunkCaptionsList(validLoaded, _maxWordsPerCaption);
+
+        // Apply Smart Context Emojis onto the FINAL split lines (1 emoji per line!)
+        if (_autoEmojis && chunkedNew.isNotEmpty) {
+          if (deferEmojisAfterChunk) {
+            final emoRes = await AiToolsService.addSmartEmojisToExistingCaptions(
+              chunkedNew,
+              languageCode: _whisperLang,
+              onProgress: (msg, prog) {
+                if (mounted) {
+                  setState(() {
+                    _statusMessage = msg;
+                    _progress = (0.92 + prog * 0.07).clamp(0.92, 0.99);
+                  });
+                }
+              },
+            );
+            if (!mounted) return;
+            if (emoRes.success && emoRes.captions.isNotEmpty) {
+              chunkedNew = emoRes.captions;
+            } else {
+              AiToolsService.applySmartEmojisToCaptions(chunkedNew);
+            }
+          } else {
+            AiToolsService.applySmartEmojisToCaptions(chunkedNew);
+          }
+        }
 
         _pushHistory();
         setState(() {
