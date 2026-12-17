@@ -415,6 +415,12 @@ class CaptionTrackStyle {
   double fontSize;
   String textColorHex;
   bool isBold;
+  bool isItalic;
+  bool hasShadow;
+  String shadowColorHex;
+  double shadowOpacity;
+  double shadowBlur;
+  double shadowDistance;
   bool hasStroke;
   String strokeColorHex;
   double strokeWidth;
@@ -424,7 +430,8 @@ class CaptionTrackStyle {
   String animationTemplate;
   String karaokeHighlightColorHex;
   bool isRtl;
-  double yPosition; // 0.1 (top) to 0.92 (bottom)
+  double xPosition; // 0.5 = center (allows edges & off-screen: -2.0..3.0)
+  double yPosition; // 0.86 = bottom (allows edges & off-screen: -2.0..3.0)
   bool isVisible;
 
   CaptionTrackStyle({
@@ -433,6 +440,12 @@ class CaptionTrackStyle {
     this.fontSize = 28.0,
     this.textColorHex = '#FFFF00',
     this.isBold = true,
+    this.isItalic = false,
+    this.hasShadow = true,
+    this.shadowColorHex = '#000000',
+    this.shadowOpacity = 0.80,
+    this.shadowBlur = 4.0,
+    this.shadowDistance = 3.0,
     this.hasStroke = true,
     this.strokeColorHex = '#000000',
     this.strokeWidth = 2.5,
@@ -442,6 +455,7 @@ class CaptionTrackStyle {
     this.animationTemplate = 'karaoke',
     this.karaokeHighlightColorHex = '#06B6D4',
     this.isRtl = false,
+    this.xPosition = 0.50,
     this.yPosition = 0.86,
     this.isVisible = true,
   });
@@ -455,6 +469,12 @@ class CaptionTrackStyle {
         fontSize: fontSize,
         textColorHex: textColorHex,
         isBold: isBold,
+        isItalic: isItalic,
+        hasShadow: hasShadow,
+        shadowColorHex: shadowColorHex,
+        shadowOpacity: shadowOpacity,
+        shadowBlur: shadowBlur,
+        shadowDistance: shadowDistance,
         hasStroke: hasStroke,
         strokeColorHex: strokeColorHex,
         strokeWidth: strokeWidth,
@@ -464,6 +484,7 @@ class CaptionTrackStyle {
         animationTemplate: animationTemplate,
         karaokeHighlightColorHex: karaokeHighlightColorHex,
         isRtl: isRtl,
+        xPosition: xPosition,
         yPosition: yPosition,
         isVisible: isVisible,
       );
@@ -474,6 +495,12 @@ class CaptionTrackStyle {
         'fontSize': fontSize,
         'textColorHex': textColorHex,
         'isBold': isBold,
+        'isItalic': isItalic,
+        'hasShadow': hasShadow,
+        'shadowColorHex': shadowColorHex,
+        'shadowOpacity': shadowOpacity,
+        'shadowBlur': shadowBlur,
+        'shadowDistance': shadowDistance,
         'hasStroke': hasStroke,
         'strokeColorHex': strokeColorHex,
         'strokeWidth': strokeWidth,
@@ -483,6 +510,7 @@ class CaptionTrackStyle {
         'animationTemplate': animationTemplate,
         'karaokeHighlightColorHex': karaokeHighlightColorHex,
         'isRtl': isRtl,
+        'xPosition': xPosition,
         'yPosition': yPosition,
         'isVisible': isVisible,
       };
@@ -493,6 +521,12 @@ class CaptionTrackStyle {
         fontSize: (j['fontSize'] ?? 28.0).toDouble(),
         textColorHex: j['textColorHex'] ?? '#FFFF00',
         isBold: j['isBold'] ?? true,
+        isItalic: j['isItalic'] ?? false,
+        hasShadow: j['hasShadow'] ?? true,
+        shadowColorHex: j['shadowColorHex'] ?? '#000000',
+        shadowOpacity: (j['shadowOpacity'] ?? 0.80).toDouble(),
+        shadowBlur: (j['shadowBlur'] ?? 4.0).toDouble(),
+        shadowDistance: (j['shadowDistance'] ?? 3.0).toDouble(),
         hasStroke: j['hasStroke'] ?? true,
         strokeColorHex: j['strokeColorHex'] ?? '#000000',
         strokeWidth: (j['strokeWidth'] ?? 2.5).toDouble(),
@@ -502,6 +536,7 @@ class CaptionTrackStyle {
         animationTemplate: j['animationTemplate'] ?? 'karaoke',
         karaokeHighlightColorHex: j['karaokeHighlightColorHex'] ?? '#06B6D4',
         isRtl: j['isRtl'] ?? false,
+        xPosition: (j['xPosition'] ?? 0.50).toDouble(),
         yPosition: (j['yPosition'] ?? 0.86).toDouble(),
         isVisible: j['isVisible'] ?? true,
       );
