@@ -102,6 +102,8 @@ class AiToolsService {
     'mr-roman': 'Roman Marathi (ABC)',
     'gu': 'Gujarati (ગુજરાતી)',
     'gu-roman': 'Roman Gujarati (ABC)',
+    'te-roman': 'Roman Telugu (ABC)',
+    'ta-roman': 'Roman Tamil (ABC)',
     'fa': 'Persian / Farsi (فارسی)',
     'fa-roman': 'Roman Persian / Finglish (ABC)',
 
@@ -244,7 +246,9 @@ class AiToolsService {
     'gu',
     'gu-roman',
     'ta',
+    'ta-roman',
     'te',
+    'te-roman',
     'ml',
     'kn',
     'ne',
@@ -833,13 +837,86 @@ class AiToolsService {
     return out.isNotEmpty ? out : null;
   }
 
-  /// Sends UTF-8 encoded JSON safely to Gemini REST API (NEVER uses Latin-1 req.write!)
+  static bool _isNetworkError(Object e) {
+    if (e is SocketException ||
+        e is TimeoutException ||
+        e is HandshakeException ||
+        e is HttpException) {
+      return true;
+    }
+    final lower = e.toString().toLowerCase();
+    return lower.contains('socketexception') ||
+        lower.contains('failed host lookup') ||
+        lower.contains('no such host') ||
+        lower.contains('errno = 11001') ||
+        lower.contains('connection closed') ||
+        lower.contains('connection reset') ||
+        lower.contains('timed out') ||
+        lower.contains('timeoutexception') ||
+        lower.contains('network is unreachable');
+  }
+
+  /// Converts cryptic OS/DNS/Socket errors (like errno = 11001) into clear actionable guidance
+  static String _formatGeminiNetworkError(Object e) {
+    final raw = e.toString();
+    final lower = raw.toLowerCase();
+    if (lower.contains('failed host lookup') ||
+        lower.contains('no such host') ||
+        lower.contains('errno = 11001')) {
+      return 'No Internet / DNS Blocked — Cannot reach Google Gemini server. Check Wi-Fi, turn off VPN/Proxy, or set DNS to 8.8.8.8, then click "Fix AI" (no need to re-run Whisper).';
+    }
+    if (e is TimeoutException || lower.contains('timed out')) {
+      return 'Slow Internet Timeout — Gemini did not respond after auto-retries. Reconnect or click "Fix AI" once internet stabilizes.';
+    }
+    if (e is HandshakeException || lower.contains('handshake')) {
+      return 'Network / SSL Blocked — Check Windows clock, VPN/Proxy, or Firewall, then click "Fix AI".';
+    }
+    if (e is SocketException || lower.contains('socketexception')) {
+      return 'Internet Disconnected — Reconnect Wi-Fi/Internet and click "Fix AI" (no need to re-run Whisper).';
+    }
+    return raw;
+  }
+
+  /// Fast DNS/Connectivity pre-check with auto-retry (0ms overhead when online;
+  /// avoids wasting 30s looping across 4 models when the PC is genuinely offline!)
+  static Future<String?> _ensureGeminiOnline({
+    int maxAttempts = 3,
+    void Function(String msg)? onRetryMsg,
+  }) async {
+    Object? lastErr;
+    for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (_cancelRequested) return 'Cancelled';
+      try {
+        final addrs = await InternetAddress.lookup(
+          'generativelanguage.googleapis.com',
+        ).timeout(const Duration(seconds: 4));
+        if (addrs.isNotEmpty) return null;
+      } catch (e) {
+        lastErr = e;
+        if (attempt < maxAttempts) {
+          final delayMs = attempt == 1 ? 1200 : 2500;
+          onRetryMsg?.call(
+            'Internet weak / DNS slow — retrying connection (${attempt + 1}/$maxAttempts)...',
+          );
+          await Future.delayed(Duration(milliseconds: delayMs));
+        }
+      }
+    }
+    return _formatGeminiNetworkError(
+      lastErr ?? const SocketException('Failed host lookup: generativelanguage.googleapis.com'),
+    );
+  }
+
+  /// Sends UTF-8 encoded JSON safely to Gemini REST API with automatic exponential-backoff
+  /// retry on slow/flaky internet (SocketException, TimeoutException, Handshake, 429/5xx).
   static Future<({int statusCode, String body})> _postGeminiJson({
     required HttpClient client,
     required String model,
     required String apiKey,
     required Map<String, dynamic> payload,
     required Duration timeout,
+    int maxAttempts = 3,
+    void Function(int nextAttempt, int totalAttempts, String reason)? onRetry,
   }) async {
     final uri = Uri.https(
       'generativelanguage.googleapis.com',
@@ -847,21 +924,70 @@ class AiToolsService {
       {'key': apiKey},
     );
     final payloadBytes = utf8.encode(jsonEncode(payload));
-    final req = await client.postUrl(uri);
-    req.headers.contentType = ContentType('application', 'json', charset: 'utf-8');
-    req.headers.contentLength = payloadBytes.length;
-    req.add(payloadBytes);
-    final res = await req.close().timeout(timeout);
-    final body = await res.transform(const Utf8Decoder(allowMalformed: true)).join();
-    return (statusCode: res.statusCode, body: body);
+    const retryDelaysMs = [1200, 2500, 4000];
+
+    for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (_cancelRequested) throw Exception('Cancelled by user.');
+      try {
+        final req = await client.postUrl(uri).timeout(const Duration(seconds: 12));
+        req.headers.contentType =
+            ContentType('application', 'json', charset: 'utf-8');
+        req.headers.contentLength = payloadBytes.length;
+        req.add(payloadBytes);
+        final res = await req.close().timeout(timeout);
+        final body = await res
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .join()
+            .timeout(timeout);
+
+        final isTransientHttp = res.statusCode == 429 ||
+            res.statusCode == 500 ||
+            res.statusCode == 502 ||
+            res.statusCode == 503 ||
+            res.statusCode == 504;
+        if (isTransientHttp && attempt < maxAttempts && !_cancelRequested) {
+          final delayMs =
+              retryDelaysMs[(attempt - 1).clamp(0, retryDelaysMs.length - 1)];
+          onRetry?.call(
+            attempt + 1,
+            maxAttempts,
+            res.statusCode == 429 ? 'rate limit' : 'server busy (${res.statusCode})',
+          );
+          await Future.delayed(Duration(milliseconds: delayMs));
+          continue;
+        }
+        return (statusCode: res.statusCode, body: body);
+      } catch (e) {
+        if (_cancelRequested) rethrow;
+        if (_isNetworkError(e) && attempt < maxAttempts) {
+          final delayMs =
+              retryDelaysMs[(attempt - 1).clamp(0, retryDelaysMs.length - 1)];
+          onRetry?.call(
+            attempt + 1,
+            maxAttempts,
+            e is TimeoutException ? 'slow network' : 'reconnecting',
+          );
+          await Future.delayed(Duration(milliseconds: delayMs));
+          continue;
+        }
+        rethrow;
+      }
+    }
+    throw const SocketException('Failed to connect to Gemini after retries.');
   }
 
-  /// 1-Click Gemini API Key Tester for Settings UI (auto-discovers live models + returns full error report)
+  /// 1-Click Gemini API Key Tester for Settings UI (checks internet first + auto-retries + clear error report)
   static Future<({bool ok, String message})> testGeminiApiKey() async {
     final key = geminiApiKey.trim();
     if (key.isEmpty) {
       return (ok: false, message: 'API Key empty hai. Pehle AIza... key paste karein.');
     }
+    _cancelRequested = false;
+    final offlineErr = await _ensureGeminiOnline(maxAttempts: 2);
+    if (offlineErr != null) {
+      return (ok: false, message: offlineErr);
+    }
+
     _cachedLiveGeminiModels = null;
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
     final errors = <String>[];
@@ -887,6 +1013,7 @@ class AiToolsService {
               },
             },
             timeout: const Duration(seconds: 20),
+            maxAttempts: 2,
           );
           if (resp.statusCode == 200) {
             _lastWorkingGeminiModel = model;
@@ -904,6 +1031,9 @@ class AiToolsService {
             break;
           }
         } catch (e) {
+          if (_isNetworkError(e)) {
+            return (ok: false, message: _formatGeminiNetworkError(e));
+          }
           errors.add('$model -> $e');
         }
       }
@@ -1057,10 +1187,20 @@ class AiToolsService {
         'dt': 't',
         'q': lines.join('\n'),
       });
-      final req = await client.getUrl(uri).timeout(const Duration(seconds: 10));
-      req.headers.set('User-Agent', 'Mozilla/5.0');
-      final res = await req.close().timeout(const Duration(seconds: 12));
-      if (res.statusCode != 200) return null;
+      HttpClientResponse? res;
+      for (int attempt = 1; attempt <= 2; attempt++) {
+        if (_cancelRequested) return null;
+        try {
+          final req = await client.getUrl(uri).timeout(const Duration(seconds: 10));
+          req.headers.set('User-Agent', 'Mozilla/5.0');
+          res = await req.close().timeout(const Duration(seconds: 12));
+          if (res.statusCode == 200 || attempt == 2) break;
+        } catch (_) {
+          if (attempt == 2) rethrow;
+          await Future.delayed(const Duration(milliseconds: 1200));
+        }
+      }
+      if (res == null || res.statusCode != 200) return null;
 
       final body = await res
           .transform(const Utf8Decoder(allowMalformed: true))
@@ -1182,8 +1322,26 @@ class AiToolsService {
     String lastErr = '';
 
     try {
-      final discoveredModels =
-          hasGemini ? await _resolveGeminiModels(client, key) : <String>[];
+      if (hasGemini) {
+        final netErr = await _ensureGeminiOnline(
+          maxAttempts: 3,
+          onRetryMsg: (m) => onProgress?.call(m, 0.04),
+        );
+        if (netErr != null && netErr == 'Cancelled') {
+          return (
+            captions: const <CaptionItem>[],
+            report: 'Cancelled by user.',
+            success: false,
+          );
+        }
+        if (netErr != null) {
+          lastErr = netErr;
+        }
+      }
+
+      final discoveredModels = (hasGemini && lastErr.isEmpty)
+          ? await _resolveGeminiModels(client, key)
+          : <String>[];
 
       for (int i = 0; i < sourceCaptions.length; i += batchSize) {
         if (_cancelRequested) {
@@ -1262,6 +1420,13 @@ class AiToolsService {
                   },
                 },
                 timeout: const Duration(seconds: 24),
+                maxAttempts: 3,
+                onRetry: (nextTry, total, reason) {
+                  onProgress?.call(
+                    'Network $reason — retrying $targetLabel ($nextTry/$total)...',
+                    (i / sourceCaptions.length).clamp(0.05, 0.94),
+                  );
+                },
               );
 
               if (resp.statusCode != 200) {
@@ -1297,6 +1462,10 @@ class AiToolsService {
                 break;
               }
             } catch (e) {
+              if (_isNetworkError(e)) {
+                lastErr = _formatGeminiNetworkError(e);
+                break;
+              }
               lastErr = '$e';
             }
           }
@@ -3489,6 +3658,16 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     final skippedModels = <String>{};
 
     try {
+      final offlineErr = await _ensureGeminiOnline(
+        maxAttempts: 3,
+        onRetryMsg: (m) => onProgress?.call(m, 0.04),
+      );
+      if (offlineErr != null) {
+        return offlineErr == 'Cancelled'
+            ? 'Gemini Error: Cancelled'
+            : 'Gemini Error: $offlineErr';
+      }
+
       final discoveredModels = await _resolveGeminiModels(client, key);
 
       for (int i = 0; i < captions.length; i += batchSize) {
@@ -3515,6 +3694,12 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
           sharedClient: client,
           preResolvedModels: discoveredModels,
           skippedModels: skippedModels,
+          onRetry: (nextTry, total, reason) {
+            onProgress?.call(
+              'Network $reason — retrying batch $batchNum/$totalBatches ($nextTry/$total)...',
+              (i / captions.length).clamp(0.05, 0.95),
+            );
+          },
         );
 
         if (_cancelRequested) return 'Gemini Error: Cancelled';
@@ -3535,7 +3720,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
           }
         } else {
           if (res.error != null) lastError = res.error;
-          if (res.fatalInvalidKey) break;
+          if (res.fatalInvalidKey || res.fatalNetworkError) break;
           if (isRoman) {
             for (int j = 0; j < batch.length; j++) {
               batch[j].text =
@@ -3566,12 +3751,14 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
         String? error,
         String? model,
         bool fatalInvalidKey,
+        bool fatalNetworkError,
       })> _fetchGeminiProofreadBatch(
     List<String> lines, {
     String languageCode = 'auto',
     HttpClient? sharedClient,
     List<String>? preResolvedModels,
     Set<String>? skippedModels,
+    void Function(int nextAttempt, int totalAttempts, String reason)? onRetry,
   }) async {
     final key = geminiApiKey.trim();
     if (key.isEmpty) {
@@ -3580,6 +3767,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
         error: 'Empty API Key',
         model: null,
         fatalInvalidKey: true,
+        fatalNetworkError: false,
       );
     }
 
@@ -3631,6 +3819,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
             error: 'Cancelled',
             model: null,
             fatalInvalidKey: false,
+            fatalNetworkError: false,
           );
         }
         try {
@@ -3653,6 +3842,8 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
               },
             },
             timeout: const Duration(seconds: 22),
+            maxAttempts: 3,
+            onRetry: onRetry,
           );
 
           if (resp.statusCode != 200) {
@@ -3665,6 +3856,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
                 error: lastErr,
                 model: null,
                 fatalInvalidKey: true,
+                fatalNetworkError: false,
               );
             }
             if (resp.statusCode == 404 || resp.statusCode == 403) {
@@ -3722,11 +3914,21 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
               error: null,
               model: model,
               fatalInvalidKey: false,
+              fatalNetworkError: false,
             );
           }
           lastErr =
               '$model (Line-Lock rejected ${map.length}/${lines.length} mismatch)';
         } catch (e) {
+          if (_isNetworkError(e)) {
+            return (
+              lines: null,
+              error: _formatGeminiNetworkError(e),
+              model: null,
+              fatalInvalidKey: false,
+              fatalNetworkError: true,
+            );
+          }
           lastErr = '$model: $e';
         }
       }
@@ -3736,6 +3938,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
         error: lastErr,
         model: null,
         fatalInvalidKey: false,
+        fatalNetworkError: false,
       );
     } finally {
       if (ownsClient) {
@@ -3793,6 +3996,12 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       'gu-roman':
           'Target output: Natural ROMAN GUJARATI (everyday Latin script, NO diacritics). '
           'Convert Gujarati script into natural Roman Gujarati (e.g., hu, tame, kem, cho, che, nathi, saras, bhai, mitra) and keep English words in standard English spelling.',
+      'te-roman':
+          'Target output: Natural ROMAN TELUGU / TENGLISH (everyday YouTube/WhatsApp Latin script, NO diacritics). '
+          'Convert Telugu script into crisp Roman Telugu (e.g., nenu, meeru, manam, emiti, ela, ekkada, enduku, undi, ledu, chala, bagundi, anna, mitrulara) and keep English words in standard English spelling.',
+      'ta-roman':
+          'Target output: Natural ROMAN TAMIL / TANGLISH (everyday Latin script, NO diacritics). '
+          'Convert Tamil script into crisp Roman Tamil (e.g., naan, neenga, enna, eppadi, enge, irukku, illai, romba, nalla, nanba, anna) and keep English words in standard English spelling.',
       'ar-roman':
           'Target output: Natural ROMAN ARABIC (clean readable Latin transliteration, NO complex diacritics). '
           'Preserve spoken Arabic expressions naturally and keep English words in standard English.',
@@ -3875,6 +4084,19 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       'ત': 't', 'થ': 'th', 'દ': 'd', 'ધ': 'dh', 'ન': 'n',
       'પ': 'p', 'ફ': 'ph', 'બ': 'b', 'ભ': 'bh', 'મ': 'm',
       'ય': 'y', 'ર': 'r', 'લ': 'l', 'ળ': 'l', 'વ': 'v', 'શ': 'sh', 'ષ': 'sh', 'સ': 's', 'હ': 'h',
+      // Telugu consonants
+      'క': 'k', 'ఖ': 'kh', 'గ': 'g', 'ఘ': 'gh', 'ఙ': 'ng',
+      'చ': 'ch', 'ఛ': 'chh', 'జ': 'j', 'ఝ': 'jh', 'ఞ': 'ny',
+      'ట': 't', 'ఠ': 'th', 'డ': 'd', 'ఢ': 'dh', 'ణ': 'n',
+      'త': 't', 'థ': 'th', 'ద': 'd', 'ధ': 'dh', 'న': 'n',
+      'ప': 'p', 'ఫ': 'ph', 'బ': 'b', 'భ': 'bh', 'మ': 'm',
+      'య': 'y', 'ర': 'r', 'ఱ': 'r', 'ల': 'l', 'ళ': 'l', 'వ': 'v',
+      'శ': 'sh', 'ష': 'sh', 'స': 's', 'హ': 'h',
+      // Tamil consonants
+      'க': 'k', 'ங': 'ng', 'ச': 'ch', 'ஜ': 'j', 'ஞ': 'ny',
+      'ட': 't', 'ண': 'n', 'த': 'th', 'ந': 'n', 'ன': 'n',
+      'ப': 'p', 'ம': 'm', 'ய': 'y', 'ர': 'r', 'ற': 'r',
+      'ல': 'l', 'ள': 'l', 'ழ': 'zh', 'வ': 'v', 'ஶ': 'sh', 'ஷ': 'sh', 'ஸ': 's', 'ஹ': 'h',
     };
     const vowels = <String, String>{
       // Devanagari
@@ -3892,13 +4114,21 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
       // Gujarati
       'અ': 'a', 'આ': 'aa', 'ઇ': 'i', 'ઈ': 'ee', 'ઉ': 'u', 'ઊ': 'oo', 'એ': 'e', 'ઐ': 'ai', 'ઓ': 'o', 'ઔ': 'au',
       'ા': 'a', 'િ': 'i', 'ી': 'i', 'ુ': 'u', 'ૂ': 'oo', 'ે': 'e', 'ૈ': 'ai', 'ો': 'o', 'ૌ': 'au', 'ં': 'n', 'ઁ': 'n', 'ઃ': 'h',
+      // Telugu
+      'అ': 'a', 'ఆ': 'aa', 'ఇ': 'i', 'ఈ': 'ee', 'ఉ': 'u', 'ఊ': 'oo', 'ఎ': 'e', 'ఏ': 'e', 'ఐ': 'ai', 'ఒ': 'o', 'ఓ': 'o', 'ఔ': 'au',
+      'ా': 'a', 'ి': 'i', 'ీ': 'ee', 'ు': 'u', 'ూ': 'oo', 'ృ': 'ru', 'ె': 'e', 'ే': 'e', 'ై': 'ai', 'ొ': 'o', 'ో': 'o', 'ౌ': 'au', 'ం': 'm', 'ః': 'h',
+      // Tamil
+      'அ': 'a', 'ஆ': 'aa', 'இ': 'i', 'ஈ': 'ee', 'உ': 'u', 'ஊ': 'oo', 'எ': 'e', 'ஏ': 'e', 'ஐ': 'ai', 'ஒ': 'o', 'ஓ': 'o', 'ஔ': 'au',
+      'ா': 'a', 'ி': 'i', 'ீ': 'ee', 'ு': 'u', 'ூ': 'oo', 'ெ': 'e', 'ே': 'e', 'ை': 'ai', 'ொ': 'o', 'ோ': 'o', 'ௌ': 'au',
     };
-    const halants = {'्', '্', '੍', '્'};
+    const halants = {'्', '্', '੍', '્', '్', '்'};
     const matras = {
       'ा', 'ि', 'ी', 'ु', 'ू', 'ृ', 'े', 'ै', 'ो', 'ौ', 'ॉ',
       'া', 'ি', 'ী', 'ু', 'ূ', 'ে', 'ৈ', 'ো', 'ৌ',
       'ਾ', 'ਿ', 'ੀ', 'ੁ', 'ੂ', 'ੇ', 'ੈ', 'ੋ', 'ੌ',
       'ા', 'િ', 'ી', 'ુ', 'ૂ', 'ે', 'ૈ', 'ો', 'ૌ',
+      'ా', 'ి', 'ీ', 'ు', 'ూ', 'ృ', 'ె', 'ే', 'ై', 'ొ', 'ో', 'ౌ',
+      'ா', 'ி', 'ீ', 'ு', 'ூ', 'ெ', 'ே', 'ை', 'ொ', 'ோ', 'ௌ',
     };
 
     final chars = input.runes.map((r) => String.fromCharCode(r)).toList();
@@ -3924,21 +4154,291 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
     return sb.toString().replaceAll(RegExp(r'\s{2,}'), ' ').trim();
   }
 
+  /// Curated Offline Common-Word Dictionaries for Regional Roman Modes:
+  /// Saraiki, Punjabi (Shahmukhi + Gurmukhi), Pashto, Sindhi, Hindi/Hinglish,
+  /// Bengali/Banglish, Marathi, Gujarati, Telugu & Tamil!
+  static const Map<String, Map<String, String>> _regionalCommonWordMaps = {
+    'skr-roman': {
+      'تساں': 'tusan', 'تُساں': 'tusan', 'اساں': 'asaan', 'اَساں': 'asaan',
+      'میکوں': 'maikun', 'تیکوں': 'tainkun', 'ساکوں': 'saakun', 'تہاکوں': 'tuhakun',
+      'انہاں': 'unhaan', 'انکوں': 'unkun', 'تھیسی': 'theesi', 'تھیا': 'thiya',
+      'تھئی': 'thayi', 'تھئے': 'thaye', 'تھی': 'thee', 'تھیندے': 'theende',
+      'ونج': 'wanj', 'ونجݨ': 'wanjan', 'ونجنا': 'wanjna', 'ویندا': 'wenda',
+      'ویندی': 'wendi', 'ویندے': 'wende', 'گیا': 'gaya', 'آیا': 'aaya',
+      'کتھاں': 'kithaan', 'کتھ': 'kith', 'کیویں': 'kivein', 'کینج': 'kenj',
+      'کیوں': 'kyun', 'کݙاں': 'kadaan', 'کون': 'kaun', 'کیا': 'kya',
+      'ہک': 'hik', 'ݙو': 'do', 'ترے': 'tray', 'چار': 'chaar', 'پنج': 'panj',
+      'ٻہوں': 'bahoon', 'بہوں': 'bahoon', 'ٻیا': 'biya', 'ٻئے': 'baye',
+      'ڳالھ': 'gaalh', 'گالھ': 'gaalh', 'ڳالھیں': 'gaalhein', 'سئیں': 'saeen',
+      'سائیں': 'saeen', 'بھرا': 'bhira', 'بھراوو': 'bhirawo', 'سنگتی': 'sangti',
+      'یار': 'yaar', 'چنگا': 'changa', 'چنگی': 'changi', 'چنگے': 'change',
+      'ول': 'wal', 'ہݨ': 'hun', 'ہن': 'hun', 'اڄ': 'ajj', 'کلھ': 'kalh',
+      'ڈیکھ': 'dekh', 'ݙیکھ': 'dekh', 'ݙیکھو': 'dekho', 'ڈیکھو': 'dekho',
+      'آکھ': 'aakh', 'آکھیا': 'aakhya', 'آہدے': 'aahde', 'سݨ': 'sun',
+      'سݨو': 'suno', 'کرو': 'karo', 'کریندے': 'karende', 'کریندا': 'karenda',
+      'کریندی': 'karendi', 'کیتا': 'keeta', 'کیتی': 'keeti', 'کیتے': 'keete',
+      'کوئی': 'koi', 'کجھ': 'kujh', 'سب': 'sab', 'سارا': 'saara',
+      'نہیں': 'nahi', 'کائنی': 'kaini', 'کوئنی': 'koini', 'ہے': 'hai',
+      'ہئی': 'hayi', 'ہئے': 'haye', 'ہا': 'haa',
+      'تہاݙا': 'tuhada', 'تہاڈا': 'tuhada', 'ساݙا': 'saada', 'ساڈا': 'saada',
+      'میݙا': 'maida', 'میڈا': 'maida', 'تیݙا': 'taida', 'تیڈا': 'taida',
+      'اتھاں': 'ithaan', 'اوتھاں': 'uthaan', 'وت': 'wat', 'پھر': 'phir',
+      'شکریہ': 'shukriya', 'مہربانی': 'meherbani', 'سلام': 'salam',
+      'خوش': 'khush', 'وسدے': 'wasde', 'رہو': 'raho', 'چلو': 'chalo',
+      'ویڈیو': 'video', 'چینل': 'channel', 'سبسکرائب': 'subscribe',
+    },
+    'pa-roman': {
+      // Shahmukhi Punjabi
+      'تسی': 'tussi', 'تسیں': 'tussi', 'اسی': 'assi', 'اسیں': 'assi',
+      'مینوں': 'mainu', 'تینوں': 'tenu', 'سانوں': 'saanu', 'تہانوں': 'tuhanu',
+      'اوہنوں': 'ohnu', 'تہاڈا': 'tuhada', 'تہاڈی': 'tuhadi', 'تہاڈے': 'tuhade',
+      'ساڈا': 'saada', 'ساڈی': 'saadi', 'ساڈے': 'saade', 'میرا': 'mera',
+      'کی': 'ki', 'کیویں': 'kivein', 'کتھے': 'kithe', 'کدوں': 'kadon',
+      'کیوں': 'kyun', 'کون': 'kaun', 'ہوندا': 'honda', 'ہوندی': 'hondi',
+      'ہوندے': 'honde', 'سی': 'si', 'سن': 'san', 'اے': 'ae', 'نے': 'ne',
+      'نہیں': 'nahi', 'نئی': 'nai', 'چنگا': 'changa', 'چنگی': 'changi',
+      'ودھیا': 'wadiya', 'بہت': 'bohot', 'بوہت': 'bohot', 'گل': 'gal',
+      'گلاں': 'gallan', 'ویر': 'veer', 'ویرا': 'veera', 'پاجی': 'paaji',
+      'پرا': 'phra', 'بھرا': 'bhra', 'یار': 'yaar', 'دوستو': 'dosto',
+      'ویکھ': 'wekh', 'ویکھو': 'wekho', 'دسو': 'dasso', 'دسیا': 'dassya',
+      'آکھیا': 'aakhya', 'کیتا': 'keeta', 'کیتی': 'keeti', 'کیتے': 'keete',
+      'کردے': 'karde', 'کردا': 'karda', 'کردی': 'kardi', 'پئے': 'paye',
+      'پیا': 'piya', 'پئی': 'payi', 'ہن': 'hun', 'اج': 'ajj', 'کل': 'kal',
+      'ایتھے': 'ethe', 'اوتھے': 'othe', 'کجھ': 'kujh', 'سارے': 'saare',
+      'اک': 'ikk', 'دو': 'do', 'تن': 'tinn', 'چار': 'chaar', 'پنج': 'panj',
+      'رب': 'Rabb', 'راکھا': 'rakha', 'شکریہ': 'shukriya', 'مبارک': 'mubarak',
+      // Gurmukhi Punjabi
+      'ਤੁਸੀਂ': 'tussi', 'ਅਸੀਂ': 'assi', 'ਮੈਨੂੰ': 'mainu', 'ਤੈਨੂੰ': 'tenu',
+      'ਸਾਨੂੰ': 'saanu', 'ਤੁਹਾਨੂੰ': 'tuhanu', 'ਸਾਡਾ': 'saada', 'ਤੁਹਾਡਾ': 'tuhada',
+      'ਮੇਰਾ': 'mera', 'ਮੇਰੀ': 'meri', 'ਕੀ': 'ki', 'ਕਿਵੇਂ': 'kivein',
+      'ਕਿੱਥੇ': 'kithe', 'ਕਦੋਂ': 'kadon', 'ਕਿਉਂ': 'kyun', 'ਕੌਣ': 'kaun',
+      'ਹੈ': 'hai', 'ਹਨ': 'han', 'ਸੀ': 'si', 'ਨਹੀਂ': 'nahi', 'ਹਾਂ': 'haan',
+      'ਚੰਗਾ': 'changa', 'ਵਧੀਆ': 'wadiya', 'ਬਹੁਤ': 'bohot', 'ਗੱਲ': 'gal',
+      'ਵੀਰ': 'veer', 'ਭਾਜੀ': 'paaji', 'ਦੋਸਤੋ': 'dosto', 'ਵੇਖੋ': 'wekho',
+      'ਦੱਸੋ': 'dasso', 'ਹੁਣ': 'hun', 'ਅੱਜ': 'ajj', 'ਕੱਲ੍ਹ': 'kal',
+      'ਕੁਝ': 'kujh', 'ਸਾਰੇ': 'saare', 'ਇੱਕ': 'ikk', 'ਧੰਨਵਾદ': 'dhanwad',
+      'ਸਤ': 'sat', 'ਸ੍ਰੀ': 'sri', 'ਅਕਾਲ': 'akaal', 'ਵੀਡੀਓ': 'video',
+    },
+    'ps-roman': {
+      'زه': 'za', 'ته': 'ta', 'هغه': 'hagha', 'موږ': 'mung', 'مونږ': 'mung',
+      'تاسو': 'taso', 'تاسې': 'tase', 'زما': 'zama', 'ستا': 'sta',
+      'زموږ': 'zamung', 'ستاسو': 'staso', 'د': 'da', 'په': 'pa',
+      'کې': 'ke', 'له': 'la', 'سره': 'sara', 'لپاره': 'lapara',
+      'څه': 'tsa', 'څنګه': 'tsanga', 'چرته': 'charta', 'چیرته': 'cherta',
+      'ولې': 'wale', 'کله': 'kala', 'څوک': 'tsok', 'څومره': 'tsomra',
+      'ښه': 'kha', 'ډیر': 'deer', 'ډېر': 'deer', 'لږ': 'lag',
+      'نه': 'na', 'هو': 'ho', 'او': 'aw', 'خو': 'kho', 'که': 'ka',
+      'ځکه': 'zaka', 'چې': 'che', 'دا': 'da', 'دغه': 'dagha',
+      'دلته': 'dalta', 'هلته': 'halta', 'اوس': 'os', 'نن': 'nan',
+      'سبا': 'saba', 'پرون': 'paroon', 'هر': 'har', 'ټول': 'tol',
+      'یو': 'yaw', 'دوه': 'dwa', 'درې': 'dre', 'څلور': 'tsalor', 'پنځه': 'pinza',
+      'وروره': 'warora', 'ورور': 'waror', 'یاره': 'yara', 'ملګرو': 'malgaro',
+      'ملګری': 'malgaray', 'دوستانو': 'dostano', 'مننه': 'manana',
+      'شکریه': 'shukriya', 'مهرباني': 'meherbani', 'سلام': 'salam',
+      'ستړي': 'stari', 'مه': 'ma', 'شئ': 'she', 'پخیر': 'pakhair',
+      'راغلئ': 'raghlay', 'راشه': 'rasha', 'لاړ': 'lar', 'شه': 'sha',
+      'وګورئ': 'ogoray', 'وګوره': 'ogora', 'واورئ': 'wawray', 'ووایه': 'owaya',
+      'خبره': 'khabara', 'خبرې': 'khabare', 'کار': 'kaar', 'وخت': 'wakht',
+      'ژوند': 'zhwand', 'زړه': 'zra', 'کور': 'kor', 'پښتو': 'Pashto',
+      'پاکستان': 'Pakistan', 'ویډیو': 'video', 'چینل': 'channel',
+      'دی': 'day', 'ده': 'da', 'دي': 'di', 'یم': 'yam',
+      'وم': 'wam', 'وو': 'wo', 'وه': 'wa', 'کوي': 'kawi', 'کوم': 'kawam',
+      'کړه': 'kra', 'کړئ': 'kray', 'شی': 'shi', 'شوي': 'shawi',
+    },
+    'sd-roman': {
+      'مان': 'maan', 'آئون': 'aaun', 'تون': 'toon', 'توهان': 'tawhan',
+      'اسان': 'asan', 'هو': 'hoo', 'هي': 'hee', 'اهي': 'uhe',
+      'منهنجو': 'muhinjo', 'منهنجي': 'muhinji', 'تنهنجو': 'tuhinjo',
+      'توهانجو': 'tawhanjo', 'اسانجو': 'asanjo', 'سندن': 'sandan',
+      'ڇا': 'cha', 'ڪيئن': 'kiyan', 'ڪٿي': 'kithe', 'ڪڏهن': 'kadhan',
+      'ڇو': 'cho', 'ڪير': 'ker', 'ڪيترو': 'ketro', 'آهي': 'aahe',
+      'آهن': 'aahin', 'آهيان': 'aahiyan', 'آهيو': 'aahiyo',
+      'هئي': 'huyi', 'هئا': 'huya', 'ناهي': 'naahe', 'نه': 'na',
+      'ها': 'haan', '۽': 'ain', 'ته': 'ta', 'جو': 'jo', 'جي': 'ji',
+      'جا': 'ja', 'کي': 'khe', '۾': 'mein', 'تي': 'te', 'کان': 'khan',
+      'سان': 'saan', 'لاءِ': 'laai', 'پر': 'par', 'جيڪڏهن': 'jekadhan',
+      'ٿيندو': 'theendo', 'ٿي': 'thee', 'ٿيو': 'thiyo', 'ڪيو': 'kayo',
+      'ڪريو': 'kariyo', 'ڪرڻ': 'karan', 'ڏسو': 'diso', 'ٻڌو': 'budho',
+      'ٻڌايو': 'budhayo', 'اچو': 'acho', 'وڃو': 'wanjo', 'هلو': 'halo',
+      'سائين': 'sain', 'ڀاءُ': 'bhaau', 'دوستو': 'dosto', 'يار': 'yaar',
+      'ڏاڍو': 'dadho', 'تمام': 'tamam', 'سٺو': 'sutho', 'سٺي': 'suthi',
+      'مٺو': 'mitho', 'ڀلي': 'bhali', 'ڪري': 'kare', 'آيا': 'aaya',
+      'مهرباني': 'mehrbani', 'شڪريا': 'shukriya', 'سلام': 'salam',
+      'ڳالهه': 'gaalh', 'ڪم': 'kam', 'وقت': 'waqt', 'اڄ': 'ajj',
+      'سڀاڻي': 'subhane', 'ڪالهه': 'kaalh', 'هتي': 'hite', 'اتي': 'ute',
+      'سڀ': 'sabh', 'ڪجهه': 'kujh', 'هڪ': 'hik', 'ٻه': 'ba', 'ٽي': 'te',
+      'سنڌي': 'Sindhi', 'سنڌ': 'Sindh', 'ويڊيو': 'video', 'چينل': 'channel',
+    },
+    'hi-roman': {
+      'मैं': 'main', 'तुम': 'tum', 'आप': 'aap', 'हम': 'hum',
+      'यह': 'yeh', 'ये': 'yeh', 'वह': 'woh', 'वो': 'woh',
+      'मेरा': 'mera', 'मेरी': 'meri', 'मेरे': 'mere', 'हमारा': 'hamara',
+      'तुम्हारा': 'tumhara', 'आपका': 'aapka', 'आपकी': 'aapki', 'आपके': 'aapke',
+      'उसका': 'uska', 'उसकी': 'uski', 'इसका': 'iska', 'इसकी': 'iski',
+      'क्या': 'kya', 'क्यों': 'kyun', 'कैसे': 'kaise', 'कहाँ': 'kahan',
+      'कहां': 'kahan', 'कब': 'kab', 'कौन': 'kaun', 'कितना': 'kitna',
+      'है': 'hai', 'हैं': 'hain', 'हूँ': 'hoon', 'हूं': 'hoon', 'हो': 'ho',
+      'था': 'tha', 'थी': 'thi', 'थे': 'the', 'गा': 'ga', 'गी': 'gi', 'गे': 'ge',
+      'नहीं': 'nahi', 'नही': 'nahi', 'ना': 'na', 'हाँ': 'haan', 'जी': 'ji',
+      'और': 'aur', 'या': 'ya', 'लेकिन': 'lekin', 'मगर': 'magar',
+      'क्योंकि': 'kyunki', 'अगर': 'agar', 'तो': 'to', 'भी': 'bhi',
+      'ही': 'hi', 'में': 'mein', 'पर': 'par', 'से': 'se', 'को': 'ko',
+      'का': 'ka', 'की': 'ki', 'के': 'ke', 'ने': 'ne', 'तक': 'tak',
+      'साथ': 'saath', 'लिए': 'liye', 'बहुत': 'bahut', 'ज़्यादा': 'zyada',
+      'ज्यादा': 'zyada', 'कम': 'kam', 'थोड़ा': 'thoda', 'अच्छा': 'achha',
+      'अच्छी': 'achhi', 'अच्छे': 'achhe', 'बुरा': 'bura', 'ठीक': 'theek',
+      'सही': 'sahi', 'गलत': 'galat', 'बड़ा': 'bada', 'छोटा': 'chhota',
+      'नया': 'naya', 'पुराना': 'purana', 'सब': 'sab', 'कुछ': 'kuch',
+      'कोई': 'koi', 'हर': 'har', 'सिर्फ': 'sirf', 'बस': 'bas',
+      'अब': 'ab', 'अभी': 'abhi', 'आज': 'aaj', 'कल': 'kal',
+      'फिर': 'phir', 'पहले': 'pehle', 'बाद': 'baad', 'यहाँ': 'yahan',
+      'वहाँ': 'wahan', 'देखो': 'dekho', 'देखिए': 'dekhiye', 'सुनो': 'suno',
+      'समझो': 'samjho', 'बताओ': 'batao', 'करो': 'karo', 'करना': 'karna',
+      'करते': 'karte', 'होता': 'hota', 'रहा': 'raha', 'रही': 'rahi',
+      'रहे': 'rahe', 'गया': 'gaya', 'गई': 'gayi', 'गए': 'gaye',
+      'चाहिए': 'chahiye', 'सकते': 'sakte', 'सकता': 'sakta', 'दोस्त': 'dost',
+      'दोस्तों': 'dosto', 'भाई': 'bhai', 'नमस्ते': 'namaste', 'धन्यवाद': 'dhanyawad',
+      'शुक्रिया': 'shukriya', 'बात': 'baat', 'काम': 'kaam', 'समय': 'samay',
+      'दुनिया': 'duniya', 'भारत': 'Bharat', 'वीडियो': 'video', 'चैनल': 'channel',
+      'सब्सक्राइब': 'subscribe', 'लाइक': 'like', 'शेयर': 'share', 'कमेंट': 'comment',
+    },
+    'bn-roman': {
+      'আমি': 'ami', 'তুমি': 'tumi', 'আপনি': 'apni', 'আমরা': 'amra',
+      'তোমরা': 'tomra', 'আপনারা': 'apnara', 'সে': 'she', 'তারা': 'tara',
+      'আমার': 'amar', 'তোমার': 'tomar', 'আপনার': 'apnar', 'আমাদের': 'amader',
+      'তার': 'tar', 'তাদের': 'tader', 'এটা': 'eta', 'ওটা': 'ota',
+      'কি': 'ki', 'কী': 'ki', 'কেন': 'keno', 'কেমন': 'kemon',
+      'কোথায়': 'kothay', 'কখন': 'kokhon', 'কে': 'ke', 'কত': 'koto',
+      'আছেন': 'achen', 'আছি': 'achi', 'আছো': 'acho', 'আছে': 'ache',
+      'হয়': 'hoy', 'হবে': 'hobe', 'হয়েছে': 'hoyeche', 'ছিল': 'chilo',
+      'না': 'na', 'নয়': 'noy', 'হ্যাঁ': 'haan', 'এবং': 'ebong',
+      'আর': 'aar', 'কিন্তু': 'kintu', 'কারণ': 'karon', 'যদি': 'jodi',
+      'তাহলে': 'tahole', 'খুব': 'khub', 'অনেক': 'onek', 'ভালো': 'bhalo',
+      'খারাপ': 'kharap', 'ঠিক': 'thik', 'বড়': 'boro', 'ছোট': 'choto',
+      'নতুন': 'notun', 'পুরানো': 'purano', 'সব': 'shob', 'কিছু': 'kichu',
+      'কেউ': 'keu', 'শুধু': 'shudhu', 'এখন': 'ekhon', 'আজ': 'aaj',
+      'কাল': 'kaal', 'আগে': 'aage', 'পরে': 'pore', 'এখানে': 'ekhane',
+      'ওখানে': 'okhane', 'দেখুন': 'dekhun', 'দেখো': 'dekho', 'শুনুন': 'shunun',
+      'বলুন': 'bolun', 'করুন': 'korun', 'করবো': 'korbo', 'করি': 'kori',
+      'যাচ্ছি': 'jacchi', 'আসছি': 'aschi', 'বন্ধু': 'bondhu', 'বন্ধুরা': 'bondhura',
+      'ভাই': 'bhai', 'বোন': 'bon', 'ধন্যবাদ': 'dhonnobad', 'স্বাগতম': 'shagotom',
+      'সালাম': 'salam', 'নমস্কার': 'nomoshkar', 'কথা': 'kotha', 'কাজ': 'kaaj',
+      'সময়': 'shomoy', 'মানুষ': 'manush', 'বাংলা': 'Bangla', 'বাংলাদেশ': 'Bangladesh',
+      'ভিডিও': 'video', 'চ্যানেল': 'channel', 'সাবস্ক্রাইব': 'subscribe',
+    },
+    'mr-roman': {
+      'मी': 'mi', 'तू': 'tu', 'तुम्ही': 'tumhi', 'आम्ही': 'aamhi',
+      'आपण': 'aapan', 'तो': 'to', 'ती': 'ti', 'ते': 'te',
+      'माझा': 'majha', 'माझी': 'majhi', 'माझे': 'majhe', 'तुमचा': 'tumcha',
+      'आमचा': 'aamcha', 'काय': 'kay', 'कसे': 'kase', 'कसा': 'kasa',
+      'कशी': 'kashi', 'कुठे': 'kuthe', 'केव्हा': 'kevha', 'का': 'ka',
+      'कोण': 'kon', 'किती': 'kiti', 'आहे': 'aahe', 'आहेत': 'aahet',
+      'आहोत': 'aahot', 'होता': 'hota', 'होती': 'hoti', 'होते': 'hote',
+      'नाही': 'nahi', 'नको': 'nako', 'हो': 'ho', 'आणि': 'aani',
+      'पण': 'pan', 'किंवा': 'kinva', 'कारण': 'karan', 'जर': 'jar',
+      'तर': 'tar', 'खूप': 'khup', 'छान': 'chaan', 'चांगले': 'changale',
+      'वाईट': 'wait', 'बरोबर': 'barobar', 'चूक': 'chook', 'मोठा': 'motha',
+      'लहान': 'lahan', 'नवीन': 'naveen', 'जुने': 'june', 'सर्व': 'sarva',
+      'काही': 'kahi', 'आता': 'aata', 'आज': 'aaj', 'उद्या': 'udya',
+      'काल': 'kaal', 'इथे': 'ithe', 'तिथे': 'tithe', 'बघा': 'bagha',
+      'ऐका': 'aika', 'सांगा': 'sanga', 'करा': 'kara', 'भाऊ': 'bhau',
+      'मित्रांनो': 'mitranno', 'मित्र': 'mitra', 'नमस्कार': 'namaskar',
+      'धन्यवाद': 'dhanyawad', 'आभार': 'aabhar', 'काम': 'kaam', 'वेळ': 'vel',
+      'मराठी': 'Marathi', 'महाराष्ट्र': 'Maharashtra', 'व्हिडिओ': 'video', 'चॅनेल': 'channel',
+    },
+    'gu-roman': {
+      'હું': 'hu', 'તું': 'tu', 'તમે': 'tame', 'અમે': 'ame',
+      'આપણે': 'aapne', 'તે': 'te', 'તેઓ': 'teo', 'આ': 'aa',
+      'મારું': 'maru', 'મારી': 'mari', 'મારા': 'mara', 'તમારું': 'tamaru',
+      'અમારું': 'amaru', 'શું': 'shu', 'કેમ': 'kem', 'કેવી': 'kevi',
+      'કેવા': 'keva', 'ક્યાં': 'kya', 'ક્યારે': 'kyare', 'કોણ': 'kon',
+      'કેટલું': 'ketlu', 'છે': 'che', 'છો': 'cho', 'છું': 'chu',
+      'છીએ': 'chiye', 'હતું': 'hatu', 'હતા': 'hata', 'હતી': 'hati',
+      'નથી': 'nathi', 'ના': 'na', 'હા': 'haa', 'અને': 'ane',
+      'પણ': 'pan', 'અથવા': 'athva', 'કારણ': 'karan', 'જો': 'jo',
+      'તો': 'to', 'ખૂબ': 'khoob', 'ઘણું': 'ghanu', 'સરસ': 'saras',
+      'સારું': 'saru', 'ખરાબ': 'kharab', 'સાચું': 'sachu', 'ખોટું': 'khotu',
+      'મોટું': 'motu', 'નાનું': 'nanu', 'નવું': 'navu', 'જૂનું': 'junu',
+      'બધા': 'badha', 'કંઈ': 'kai', 'હવે': 'have', 'આજે': 'aaje',
+      'કાલે': 'kaale', 'અહીં': 'ahi', 'ત્યાં': 'tya', 'જુઓ': 'juo',
+      'સાંભળો': 'sambhalo', 'કહો': 'kaho', 'કરો': 'karo', 'ભાઈ': 'bhai',
+      'મિત્રો': 'mitro', 'મિત્ર': 'mitra', 'નમસ્તે': 'namaste', 'નમસ્કાર': 'namaskar',
+      'આભાર': 'aabhar', 'ધન્યવાદ': 'dhanyawad', 'વાત': 'vaat', 'કામ': 'kaam',
+      'સમય': 'samay', 'ગુજરાતી': 'Gujarati', 'ગુજરાત': 'Gujarat',
+      'વિડિયો': 'video', 'ચેનલ': 'channel', 'સબ્સ્ક્રાઇબ': 'subscribe',
+    },
+    'te-roman': {
+      'నేను': 'nenu', 'నువ్వు': 'nuvvu', 'మీరు': 'meeru', 'మనం': 'manam',
+      'మేము': 'memu', 'అతను': 'atanu', 'ఆమె': 'aame', 'వారు': 'vaaru',
+      'ఇది': 'idi', 'అది': 'adi', 'నా': 'naa', 'నీ': 'nee',
+      'మీ': 'mee', 'మా': 'maa', 'మన': 'mana', 'ఏమిటి': 'emiti',
+      'ఏం': 'em', 'ఎలా': 'ela', 'ఎక్కడ': 'ekkada', 'ఎప్పుడు': 'eppudu',
+      'ఎందుకు': 'enduku', 'ఎవరు': 'evaru', 'ఎంత': 'enta', 'ఉంది': 'undi',
+      'ఉన్నాను': 'unnanu', 'ఉన్నారు': 'unnaru', 'లేదు': 'ledu', 'కాదు': 'kaadu',
+      'అవును': 'avunu', 'మరియు': 'mariyu', 'కానీ': 'kaani', 'ఎందుకంటే': 'endukante',
+      'అయితే': 'ayite', 'చాలా': 'chala', 'బాగుంది': 'bagundi', 'మంచి': 'manchi',
+      'చెడు': 'chedu', 'సరి': 'sari', 'పెద్ద': 'pedda', 'చిన్న': 'chinna',
+      'కొత్త': 'kotta', 'పాత': 'paata', 'అందరూ': 'andaru', 'అన్నీ': 'anni',
+      'కొంచెం': 'konchem', 'ఇప్పుడు': 'ippudu', 'ఈరోజు': 'ee roju', 'రేపు': 'repu',
+      'నిన్న': 'ninna', 'ఇక్కడ': 'ikkada', 'అక్కడ': 'akkada', 'చూడండి': 'choodandi',
+      'వినండి': 'vinandi', 'చెప్పండి': 'cheppandi', 'చేయండి': 'cheyandi', 'అన్న': 'anna',
+      'తమ్ముడు': 'tammudu', 'మిత్రులారా': 'mitrulara', 'స్నేహితులారా': 'snehitulara',
+      'నమస్కారం': 'namaskaram', 'ధన్యవాదాలు': 'dhanyavadalu', 'మాట': 'maata',
+      'పని': 'pani', 'సమయం': 'samayam', 'తెలుగు': 'Telugu', 'వీడియో': 'video',
+      'ఛానల్': 'channel', 'సబ్‌స్క్రైబ్': 'subscribe', 'లైక్': 'like', 'షేర్': 'share',
+    },
+    'ta-roman': {
+      'நான்': 'naan', 'நீ': 'nee', 'நீங்கள்': 'neenga', 'நாம்': 'naam',
+      'நாங்கள்': 'naanga', 'அவன்': 'avan', 'அவள்': 'aval', 'அவர்கள்': 'avanga',
+      'இது': 'idhu', 'அது': 'adhu', 'என்': 'en', 'உன்': 'un',
+      'உங்கள்': 'unga', 'எங்கள்': 'enga', 'என்ன': 'enna', 'எப்படி': 'eppadi',
+      'எங்கே': 'enge', 'எப்போது': 'eppothu', 'ஏன்': 'yen', 'யார்': 'yaar',
+      'எவ்வளவு': 'evvalavu', 'இருக்கு': 'irukku', 'இருக்கிறேன்': 'irukkiren',
+      'இல்லை': 'illai', 'ஆம்': 'aam', 'ஆமா': 'aama', 'மற்றும்': 'matrum',
+      'ஆனால்': 'aanal', 'ஏனென்றால்': 'yenendral', 'ரொம்ப': 'romba',
+      'நல்ல': 'nalla', 'நல்லா': 'nalla', 'கெட்ட': 'ketta', 'சரி': 'sari',
+      'பெரிய': 'periya', 'சிறிய': 'siriya', 'புதிய': 'pudhiya', 'பழைய': 'pazhaiya',
+      'எல்லாம்': 'ellam', 'கொஞ்சம்': 'konjam', 'இப்போது': 'ippothu', 'இன்று': 'indru',
+      'நாளை': 'naalai', 'நேற்று': 'netru', 'இங்கே': 'inge', 'அங்கே': 'ange',
+      'பாருங்கள்': 'paarunga', 'கேளுங்கள்': 'kelunga', 'சொல்லுங்கள்': 'sollunga',
+      'அண்ணா': 'anna', 'தம்பி': 'thambi', 'நண்பா': 'nanba', 'நண்பர்களே': 'nanbargale',
+      'வணக்கம்': 'vanakkam', 'நன்றி': 'nandri', 'வேலை': 'velai', 'நேரம்': 'neram',
+      'தமிழ்': 'Tamil', 'வீடியோ': 'video', 'சேனல்': 'channel',
+    },
+  };
+
+  /// Applies curated regional common-word dictionary BEFORE phonetic transliteration
+  static String _applyRegionalCommonWords(String input, String languageCode) {
+    final dict = _regionalCommonWordMaps[languageCode];
+    if (dict == null || dict.isEmpty) return input;
+    final punctRx = RegExp(r'^([^\p{L}\p{M}\p{N}]*)(.*?)([^\p{L}\p{M}\p{N}]*)$', unicode: true);
+    return input.split('\n').map((line) {
+      return line.split(RegExp(r'\s+')).map((tok) {
+        if (tok.isEmpty) return '';
+        final m = punctRx.firstMatch(tok);
+        final pre = m?.group(1) ?? '';
+        final core = m?.group(2) ?? tok;
+        final suf = m?.group(3) ?? '';
+        final rep = dict[core];
+        if (rep != null) return '$pre$rep$suf';
+        return tok;
+      }).join(' ');
+    }).join('\n');
+  }
+
   static String _finalizeRomanLineForLanguage(String input, String languageCode) {
     if (input.trim().isEmpty) return input;
     if (languageCode == 'ur-roman') {
       return _finalizeRomanUrduLine(input);
     }
-    String out = input;
-    if (RegExp(r'[\u0900-\u0AFF]').hasMatch(out)) {
+    // 1. Apply curated regional common-word dictionary first (Saraiki, Punjabi, Pashto, Sindhi, Hindi, Bengali, Marathi, Gujarati, Telugu, Tamil)
+    String out = _applyRegionalCommonWords(input, languageCode);
+    // 2. Fallback Indic/Dravidian phonetic romanizer for remaining unseen words
+    if (RegExp(r'[\u0900-\u0D7F]').hasMatch(out)) {
       out = _indicToRoman(out);
     }
-    if (RegExp(r'[\u0600-\u06FF]').hasMatch(out)) {
-      out = _finalizeRomanUrduLine(out);
-    } else {
-      // Strip academic diacritics cleanly even for Latin outputs
-      out = _finalizeRomanUrduLine(out);
-    }
+    // 3. Fallback Perso-Arabic phonetic romanizer + diacritic cleaner
+    out = _finalizeRomanUrduLine(out);
     return out;
   }
 
