@@ -94,6 +94,8 @@ class _SequenceData {
   List<CaptionItem> rawCaptions;
   String? selectedCaptionId;
   CaptionTrackStyle captionStyle;
+  List<CaptionTrackData> extraCaptionTracks;
+  String activeCaptionTrackId;
   List<TimelineMarker> markers;
   String? activeSrtPath;
   String aspectRatioMode;
@@ -124,6 +126,8 @@ class _SequenceData {
     List<CaptionItem>? rawCaptions,
     this.selectedCaptionId,
     CaptionTrackStyle? captionStyle,
+    List<CaptionTrackData>? extraCaptionTracks,
+    this.activeCaptionTrackId = 'C1',
     List<TimelineMarker>? markers,
     this.activeSrtPath,
     this.aspectRatioMode = 'auto',
@@ -146,6 +150,7 @@ class _SequenceData {
         captions = captions ?? [],
         rawCaptions = rawCaptions ?? [],
         captionStyle = captionStyle ?? CaptionTrackStyle(),
+        extraCaptionTracks = extraCaptionTracks ?? [],
         markers = markers ?? [],
         undoStack = undoStack ?? [],
         redoStack = redoStack ?? [];
@@ -198,6 +203,9 @@ class _HomeScreenState extends State<HomeScreen>
   CaptionTrackStyle _captionStyle = CaptionTrackStyle();
   String? _activeSrtPath;
   String? _loadedCaptionFontFamily;
+  final List<CaptionTrackData> _extraCaptionTracks = [];
+  String _activeCaptionTrackId = 'C1';
+  final Map<String, String> _extraCaptionFontFamilies = {};
   String? _loadedTextFontFamily;
 
   final List<ProjectSnapshot> _undoStack = [];
@@ -360,13 +368,67 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
-  Future<void> _syncCaptionFontPreview() async {
-    final fPath = _captionStyle.customFontPath ??
-        StudioFontManager.resolvePath(_captionStyle.fontPresetName);
-    if (fPath == null || fPath.isEmpty) return;
-    final fam = await StudioFontManager.loadFontFamily(fPath);
-    if (mounted && fam != null) {
-      setState(() => _loadedCaptionFontFamily = fam);
+  CaptionTrackData? _findExtraCaptionTrack(String trackId) {
+    for (final t in _extraCaptionTracks) {
+      if (t.id == trackId) return t;
+    }
+    return null;
+  }
+
+  CaptionTrackData? get _activeExtraCaptionTrack =>
+      _activeCaptionTrackId == 'C1'
+          ? null
+          : _findExtraCaptionTrack(_activeCaptionTrackId);
+
+  List<CaptionItem> get _editingCaptions =>
+      _activeExtraCaptionTrack?.captions ?? _captions;
+
+  List<CaptionItem> get _editingRawCaptions =>
+      _activeExtraCaptionTrack?.rawCaptions ?? _rawCaptions;
+
+  CaptionTrackStyle get _editingCaptionStyle =>
+      _activeExtraCaptionTrack?.style ?? _captionStyle;
+
+  String? get _editingCaptionFontFamily => _activeCaptionTrackId == 'C1'
+      ? _loadedCaptionFontFamily
+      : _extraCaptionFontFamilies[_activeCaptionTrackId];
+
+  String get _editingCaptionLang =>
+      _activeExtraCaptionTrack?.languageCode ?? _whisperLang;
+
+  int get _editingMaxWords =>
+      _activeExtraCaptionTrack?.maxWordsPerLine ?? _maxWordsPerCaption;
+
+  Color _captionTrackColor(String trackId) {
+    if (trackId == 'C3') return const Color(0xFFF472B6);
+    if (trackId == 'C2') return const Color(0xFF22D3EE);
+    return const Color(0xFFFACC15);
+  }
+
+  Future<void> _syncCaptionFontPreview({String? trackId}) async {
+    Future<void> loadFor(String tid, CaptionTrackStyle st) async {
+      final fPath = st.customFontPath ??
+          StudioFontManager.resolvePath(st.fontPresetName);
+      if (fPath == null || fPath.isEmpty) return;
+      final fam = await StudioFontManager.loadFontFamily(fPath);
+      if (mounted && fam != null) {
+        setState(() {
+          if (tid == 'C1') {
+            _loadedCaptionFontFamily = fam;
+          } else {
+            _extraCaptionFontFamilies[tid] = fam;
+          }
+        });
+      }
+    }
+
+    if (trackId == null || trackId == 'C1') {
+      await loadFor('C1', _captionStyle);
+    }
+    for (final t in _extraCaptionTracks) {
+      if (trackId == null || trackId == t.id) {
+        await loadFor(t.id, t.style);
+      }
     }
   }
 
@@ -395,12 +457,17 @@ class _HomeScreenState extends State<HomeScreen>
     final fam = await StudioFontManager.loadFontFamily(fontPath) ??
         await _registerLocalFont(fontPath);
     if (fam != null && mounted) {
+      final tid = _activeCaptionTrackId;
+      final st = _editingCaptionStyle;
       setState(() {
-        _captionStyle.customFontPath = fontPath;
-        _captionStyle.fontPresetName =
-            StudioFontManager.displayNameForPath(fontPath);
-        _loadedCaptionFontFamily = fam;
-        _statusMessage = 'Caption font loaded: ${p.basename(fontPath)}';
+        st.customFontPath = fontPath;
+        st.fontPresetName = StudioFontManager.displayNameForPath(fontPath);
+        if (tid == 'C1') {
+          _loadedCaptionFontFamily = fam;
+        } else {
+          _extraCaptionFontFamilies[tid] = fam;
+        }
+        _statusMessage = '$tid font loaded: ${p.basename(fontPath)}';
       });
     }
   }
@@ -425,14 +492,17 @@ class _HomeScreenState extends State<HomeScreen>
 
   Future<void> _openCaptionFontPicker() async {
     if (_isAnyBusy) return;
-    final initialCat = _captionStyle.isRtl
+    final tid = _activeCaptionTrackId;
+    final st = _editingCaptionStyle;
+    final lang = _editingCaptionLang;
+    final initialCat = st.isRtl
         ? 'urdu'
-        : (AiToolsService.isDevanagariLanguage(_whisperLang) ? 'hindi' : 'all');
+        : (AiToolsService.isDevanagariLanguage(lang) ? 'hindi' : 'all');
     final picked = await showStudioFontPickerDialog(
       context,
-      currentFontName: _captionStyle.fontPresetName,
-      currentFontPath: _captionStyle.customFontPath ??
-          StudioFontManager.resolvePath(_captionStyle.fontPresetName),
+      currentFontName: st.fontPresetName,
+      currentFontPath:
+          st.customFontPath ?? StudioFontManager.resolvePath(st.fontPresetName),
       initialCategory: initialCat,
       onPickCustomTtf: () => _pickSingleFile(
         FileType.custom,
@@ -444,25 +514,35 @@ class _HomeScreenState extends State<HomeScreen>
     final fam = await StudioFontManager.loadFontFamily(picked.localPath);
     if (!mounted) return;
     setState(() {
-      _captionStyle.fontPresetName = picked.name;
-      _captionStyle.customFontPath = picked.localPath;
-      _loadedCaptionFontFamily = fam;
-      _statusMessage = 'Caption font: ${picked.name} (Live Preview Ready)';
+      st.fontPresetName = picked.name;
+      st.customFontPath = picked.localPath;
+      if (tid == 'C1') {
+        _loadedCaptionFontFamily = fam;
+      } else if (fam != null) {
+        _extraCaptionFontFamilies[tid] = fam;
+      }
+      _statusMessage = '$tid font: ${picked.name} (Live Preview Ready)';
     });
   }
 
-  Future<void> _openLanguagePicker() async {
-    if (_isAnyBusy) return;
+  Future<String?> _pickLanguageDialog({
+    String? currentCode,
+    String title = 'Caption Language',
+    bool excludeAuto = false,
+  }) async {
     final th = StudioTheme.current;
     final searchCtrl = TextEditingController();
     String query = '';
     String tab = 'popular'; // 'popular', 'regional', 'roman', 'all'
+    final activeCode = currentCode ?? _editingCaptionLang;
 
     final picked = await showDialog<String?>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) {
-          final entries = AiToolsService.supportedLanguages.entries.toList();
+          final entries = AiToolsService.supportedLanguages.entries
+              .where((e) => !excludeAuto || e.key != 'auto')
+              .toList();
           final q = query.trim().toLowerCase();
 
           final filtered = entries.where((e) {
@@ -500,7 +580,7 @@ class _HomeScreenState extends State<HomeScreen>
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
-                        'Caption Language (${entries.length} Modes)',
+                        '$title (${entries.length} Modes)',
                         style: TextStyle(
                           fontSize: 13.5,
                           fontWeight: FontWeight.bold,
@@ -621,7 +701,7 @@ class _HomeScreenState extends State<HomeScreen>
                             itemCount: filtered.length,
                             itemBuilder: (c, i) {
                               final item = filtered[i];
-                              final isSel = item.key == _whisperLang;
+                              final isSel = item.key == activeCode;
                               final isRoman =
                                   AiToolsService.isRomanMode(item.key);
                               final isRtl =
@@ -730,27 +810,219 @@ class _HomeScreenState extends State<HomeScreen>
     );
 
     searchCtrl.dispose();
+    return picked;
+  }
+
+  void _applySmartFontForLanguage(CaptionTrackStyle st, String langCode) {
+    final isRtl = AiToolsService.isRtlLanguage(langCode);
+    st.isRtl = isRtl;
+    if (isRtl) {
+      final nastaliq = StudioFontManager.resolvePath('Noto Nastaliq Urdu');
+      final amiri = StudioFontManager.resolvePath('Amiri Bold (Urdu/Arabic)');
+      final preferred = (langCode == 'ar' || langCode == 'ps')
+          ? (amiri ?? nastaliq)
+          : (nastaliq ?? amiri);
+      st.fontPresetName = preferred != null
+          ? StudioFontManager.displayNameForPath(preferred)
+          : 'Tahoma (Urdu/Arabic)';
+      st.customFontPath = preferred;
+    } else if (AiToolsService.isDevanagariLanguage(langCode)) {
+      final dev = StudioFontManager.resolvePath('Noto Sans Devanagari Bold');
+      st.fontPresetName =
+          dev != null ? 'Noto Sans Devanagari Bold' : 'Tahoma (Urdu/Arabic)';
+      st.customFontPath = dev;
+    } else {
+      final mont = StudioFontManager.resolvePath('Montserrat Bold') ??
+          StudioFontManager.resolvePath('Poppins ExtraBold (CapCut)');
+      if (mont != null) {
+        st.fontPresetName = StudioFontManager.displayNameForPath(mont);
+        st.customFontPath = mont;
+      } else {
+        st.fontPresetName = 'Arial Bold';
+        st.customFontPath = StudioFontManager.resolvePath('Arial Bold');
+      }
+    }
+  }
+
+  Future<void> _openLanguagePicker() async {
+    if (_isAnyBusy) return;
+    final tid = _activeCaptionTrackId;
+    final picked = await _pickLanguageDialog(
+      currentCode: _editingCaptionLang,
+      title: '$tid Caption Language',
+      excludeAuto: tid != 'C1',
+    );
     if (picked == null || !mounted) return;
 
     setState(() {
-      _whisperLang = picked;
-      final isRtl = AiToolsService.isRtlLanguage(_whisperLang);
-      _captionStyle.isRtl = isRtl;
-      if (isRtl) {
-        final nastaliq = StudioFontManager.resolvePath('Noto Nastaliq Urdu');
-        _captionStyle.fontPresetName =
-            nastaliq != null ? 'Noto Nastaliq Urdu' : 'Tahoma (Urdu/Arabic)';
-        _captionStyle.customFontPath = nastaliq;
-      } else if (AiToolsService.isDevanagariLanguage(_whisperLang)) {
-        final dev = StudioFontManager.resolvePath('Noto Sans Devanagari Bold');
-        _captionStyle.fontPresetName =
-            dev != null ? 'Noto Sans Devanagari Bold' : 'Tahoma (Urdu/Arabic)';
-        _captionStyle.customFontPath = dev;
+      final extra = _activeExtraCaptionTrack;
+      if (extra != null) {
+        extra.languageCode = picked;
+        _applySmartFontForLanguage(extra.style, picked);
+      } else {
+        _whisperLang = picked;
+        _applySmartFontForLanguage(_captionStyle, picked);
       }
-      final label = AiToolsService.supportedLanguages[_whisperLang] ?? _whisperLang;
-      _statusMessage = 'Caption language: $label';
+      final label = AiToolsService.supportedLanguages[picked] ?? picked;
+      _statusMessage = '$tid language: $label';
     });
-    _syncCaptionFontPreview();
+    await _syncCaptionFontPreview(trackId: tid);
+  }
+
+  /// Adds an empty extra caption track (C2 or C3) and switches to it
+  void _addExtraCaptionTrack({String? preferredId}) {
+    if (_extraCaptionTracks.length >= 2) {
+      _setStatus('Maximum 3 caption tracks (C1, C2, C3) are active.');
+      return;
+    }
+    final nextId = preferredId ??
+        (_findExtraCaptionTrack('C2') == null ? 'C2' : 'C3');
+    if (_findExtraCaptionTrack(nextId) != null) {
+      setState(() => _activeCaptionTrackId = nextId);
+      return;
+    }
+    final defaultLang = nextId == 'C2'
+        ? (_whisperLang == 'en' ? 'ur' : 'en')
+        : (_whisperLang == 'ps' ? 'ar' : 'ps');
+    final newTrack =
+        CaptionTrackData.createExtra(nextId, languageCode: defaultLang);
+    _applySmartFontForLanguage(newTrack.style, defaultLang);
+
+    _pushHistory();
+    setState(() {
+      _extraCaptionTracks.add(newTrack);
+      _extraCaptionTracks.sort((a, b) => a.id.compareTo(b.id));
+      _activeCaptionTrackId = nextId;
+      _statusMessage =
+          'Added $nextId Track — Translate from C1 or import .SRT anytime!';
+      _showStatusCard = true;
+    });
+    _syncCaptionFontPreview(trackId: nextId);
+  }
+
+  void _deleteExtraCaptionTrack(String trackId) {
+    final track = _findExtraCaptionTrack(trackId);
+    if (track == null) return;
+    _pushHistory();
+    setState(() {
+      if (_selectedCaptionId != null &&
+          track.captions.any((c) => c.id == _selectedCaptionId)) {
+        _selectedCaptionId = null;
+      }
+      _extraCaptionTracks.removeWhere((t) => t.id == trackId);
+      _extraCaptionFontFamilies.remove(trackId);
+      if (_activeCaptionTrackId == trackId) {
+        _activeCaptionTrackId = 'C1';
+      }
+      _captionListRev++;
+      _statusMessage = 'Removed $trackId caption track.';
+    });
+  }
+
+  /// 1-Click Multi-Language Auto-Translate (e.g., C1 Urdu -> C2 English -> C3 Pashto!)
+  /// Creates C2/C3 automatically if needed, translates with exact 1-to-1 sync, sets smart font & Y-Pos!
+  Future<void> _handleTranslateToTrack({String? targetTrackId}) async {
+    if (_isAnyBusy) return;
+    if (_captions.isEmpty) {
+      _setStatus('Pehle C1 captions generate ya .SRT import karein.');
+      return;
+    }
+
+    // Decide target track: explicit -> active extra track -> first unused slot (C2 then C3)
+    String destId = targetTrackId ??
+        (_activeCaptionTrackId != 'C1'
+            ? _activeCaptionTrackId
+            : (_findExtraCaptionTrack('C2') == null
+                ? 'C2'
+                : (_findExtraCaptionTrack('C3') == null ? 'C3' : 'C2')));
+
+    final existingTrack = _findExtraCaptionTrack(destId);
+    final suggestedLang = existingTrack?.languageCode ??
+        (destId == 'C2'
+            ? (_whisperLang == 'en' ? 'ur' : 'en')
+            : (_whisperLang == 'ps' ? 'ar' : 'ps'));
+
+    final targetLang = await _pickLanguageDialog(
+      currentCode: suggestedLang,
+      title: 'Translate C1 -> $destId Language',
+      excludeAuto: true,
+    );
+    if (targetLang == null || !mounted) return;
+
+    final typedKey = _geminiKeyController.text.trim();
+    if (typedKey.isNotEmpty) {
+      AiToolsService.geminiApiKey = typedKey;
+      AiToolsService.saveGeminiSettings();
+    }
+
+    final targetLabel =
+        AiToolsService.supportedLanguages[targetLang] ?? targetLang;
+
+    setState(() {
+      _isCaptioning = true;
+      _showStatusCard = true;
+      _progress = 0.08;
+      _statusMessage = 'Translating C1 -> $destId ($targetLabel)...';
+    });
+    _syncSpinner();
+
+    try {
+      final res = await AiToolsService.translateCaptionsToLanguage(
+        _captions,
+        targetLanguageCode: targetLang,
+        sourceLanguageCode: _whisperLang,
+        onProgress: (msg, prog) {
+          if (mounted) {
+            setState(() {
+              _statusMessage = msg;
+              _progress = prog;
+            });
+          }
+        },
+      );
+
+      if (!mounted) return;
+      if (res.success && res.captions.isNotEmpty) {
+        _pushHistory();
+        late CaptionTrackData track;
+        setState(() {
+          var found = _findExtraCaptionTrack(destId);
+          if (found == null) {
+            found = CaptionTrackData.createExtra(destId,
+                languageCode: targetLang);
+            _extraCaptionTracks.add(found);
+            _extraCaptionTracks.sort((a, b) => a.id.compareTo(b.id));
+          }
+          track = found;
+          track.languageCode = targetLang;
+          track.captions
+            ..clear()
+            ..addAll(res.captions);
+          track.rawCaptions
+            ..clear()
+            ..addAll(_buildRawBaseCaptions(res.captions));
+          track.style.isVisible = true;
+          _applySmartFontForLanguage(track.style, targetLang);
+          _activeCaptionTrackId = destId;
+          _selectedCaptionId = track.captions.first.id;
+          _captionListRev++;
+          _statusMessage = '$destId Ready! ${res.report}';
+          _showStatusCard = true;
+        });
+        await _syncCaptionFontPreview(trackId: destId);
+      } else if (!AiToolsService.isCancelRequested) {
+        _setStatus(res.report);
+      }
+    } catch (e) {
+      if (mounted && !AiToolsService.isCancelRequested) {
+        _setStatus('Translation Error: $e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isCaptioning = false);
+        _syncSpinner();
+      }
+    }
   }
 
   Future<void> _openTextFontPicker({TimelineLayer? targetLayer}) async {
@@ -955,40 +1227,51 @@ class _HomeScreenState extends State<HomeScreen>
     return out;
   }
 
-  /// Live Post-Generation Words/Line Switcher (1W..6W or Original Full — ZERO re-transcription!)
+  /// Live Post-Generation Words/Line Switcher (1W..6W or Original Full — works on C1, C2 & C3!)
   void _applyLiveWordsPerLine(int newMaxWords) {
     if (_isAnyBusy) return;
-    setState(() => _maxWordsPerCaption = newMaxWords);
-    if (_captions.isEmpty && _rawCaptions.isEmpty) return;
+    final tid = _activeCaptionTrackId;
+    final extra = _activeExtraCaptionTrack;
+    final targetCaps = extra != null ? extra.captions : _captions;
+    final targetRaw = extra != null ? extra.rawCaptions : _rawCaptions;
 
-    if (_rawCaptions.isEmpty && _captions.isNotEmpty) {
-      _rawCaptions.addAll(_buildRawBaseCaptions(_captions));
+    setState(() {
+      if (extra != null) {
+        extra.maxWordsPerLine = newMaxWords;
+      } else {
+        _maxWordsPerCaption = newMaxWords;
+      }
+    });
+    if (targetCaps.isEmpty && targetRaw.isEmpty) return;
+
+    if (targetRaw.isEmpty && targetCaps.isNotEmpty) {
+      targetRaw.addAll(_buildRawBaseCaptions(targetCaps));
     }
 
-    final rechunked = _rechunkCaptionsList(_rawCaptions, newMaxWords);
+    final rechunked = _rechunkCaptionsList(targetRaw, newMaxWords);
     if (rechunked.isEmpty) return;
 
     _pushHistory();
     setState(() {
-      _captions
+      targetCaps
         ..clear()
         ..addAll(rechunked);
       _captionListRev++;
       if (_selectedCaptionId != null &&
-          !_captions.any((c) => c.id == _selectedCaptionId)) {
-        _selectedCaptionId = _captions.isNotEmpty ? _captions.first.id : null;
+          !targetCaps.any((c) => c.id == _selectedCaptionId)) {
+        _selectedCaptionId = targetCaps.isNotEmpty ? targetCaps.first.id : null;
       }
       final label = newMaxWords == 0
           ? 'Original (Full)'
           : '$newMaxWords ${newMaxWords == 1 ? "Word" : "Words"}/Line';
       _statusMessage =
-          'Updated C1 layout live -> $label (${_captions.length} blocks)';
+          'Updated $tid layout live -> $label (${targetCaps.length} blocks)';
       _showStatusCard = true;
     });
 
-    if (_activeSrtPath != null) {
-      AiToolsService.saveCaptionsToSrt(_activeSrtPath!, _captions)
-          .catchError((_) {});
+    final srtOut = extra != null ? extra.srtPath : _activeSrtPath;
+    if (srtOut != null) {
+      AiToolsService.saveCaptionsToSrt(srtOut, targetCaps).catchError((_) {});
     }
   }
 
@@ -1028,19 +1311,43 @@ class _HomeScreenState extends State<HomeScreen>
     for (final c in _captions) {
       if (c.id == _selectedCaptionId) return c;
     }
+    for (final t in _extraCaptionTracks) {
+      for (final c in t.captions) {
+        if (c.id == _selectedCaptionId) return c;
+      }
+    }
     return null;
   }
 
-  CaptionItem? get _activeCaptionAtPlayhead {
-    if (!_captionStyle.isVisible || _captions.isEmpty) return null;
+  String get _selectedCaptionTrackId {
+    if (_selectedCaptionId != null) {
+      if (_captions.any((c) => c.id == _selectedCaptionId)) return 'C1';
+      for (final t in _extraCaptionTracks) {
+        if (t.captions.any((c) => c.id == _selectedCaptionId)) return t.id;
+      }
+    }
+    return _activeCaptionTrackId;
+  }
+
+  CaptionTrackStyle get _selectedCaptionTrackStyle {
+    final tid = _selectedCaptionTrackId;
+    if (tid == 'C1') return _captionStyle;
+    return _findExtraCaptionTrack(tid)?.style ?? _captionStyle;
+  }
+
+  CaptionItem? _activeCaptionForList(List<CaptionItem> list, bool isVisible) {
+    if (!isVisible || list.isEmpty) return null;
     final t = _currentSec;
-    for (final cap in _captions) {
+    for (final cap in list) {
       if (t >= cap.startSec && t <= cap.endSec) {
         return cap;
       }
     }
     return null;
   }
+
+  CaptionItem? get _activeCaptionAtPlayhead =>
+      _activeCaptionForList(_captions, _captionStyle.isVisible);
 
   String get _activeFontPath =>
       _customFontPath ??
@@ -1064,6 +1371,11 @@ class _HomeScreenState extends State<HomeScreen>
     }
     for (final cap in _captions) {
       if (cap.endSec > maxSec) maxSec = cap.endSec + 5;
+    }
+    for (final t in _extraCaptionTracks) {
+      for (final cap in t.captions) {
+        if (cap.endSec > maxSec) maxSec = cap.endSec + 5;
+      }
     }
     for (final mk in _markers) {
       if (mk.timeSec > maxSec) maxSec = mk.timeSec + 5;
@@ -1811,6 +2123,8 @@ class _HomeScreenState extends State<HomeScreen>
       ..rawCaptions = List<CaptionItem>.from(_rawCaptions)
       ..selectedCaptionId = _selectedCaptionId
       ..captionStyle = _captionStyle.copy()
+      ..extraCaptionTracks = _extraCaptionTracks.map((t) => t.copy()).toList()
+      ..activeCaptionTrackId = _activeCaptionTrackId
       ..markers = List<TimelineMarker>.from(_markers)
       ..activeSrtPath = _activeSrtPath
       ..aspectRatioMode = _aspectRatioMode
@@ -1867,6 +2181,10 @@ class _HomeScreenState extends State<HomeScreen>
         ..addAll(next.rawCaptions);
       _selectedCaptionId = next.selectedCaptionId;
       _captionStyle = next.captionStyle.copy();
+      _extraCaptionTracks
+        ..clear()
+        ..addAll(next.extraCaptionTracks.map((t) => t.copy()));
+      _activeCaptionTrackId = next.activeCaptionTrackId;
       _markers
         ..clear()
         ..addAll(next.markers);
@@ -2325,6 +2643,9 @@ class _HomeScreenState extends State<HomeScreen>
       _selectedLayerId = null;
       _captions.clear();
       _rawCaptions.clear();
+      _extraCaptionTracks.clear();
+      _extraCaptionFontFamilies.clear();
+      _activeCaptionTrackId = 'C1';
       _selectedCaptionId = null;
       _markers.clear();
       _activeSrtPath = null;
@@ -2694,6 +3015,7 @@ class _HomeScreenState extends State<HomeScreen>
       layerStyles: _layerStyles.map((k, v) => MapEntry(k, v.copy())),
       captions: _captions.map((c) => c.copy()).toList(),
       captionStyle: _captionStyle.copy(),
+      extraCaptionTracks: _extraCaptionTracks.map((t) => t.copy()).toList(),
       markers: _markers.map((m) => m.copy()).toList(),
       brightness: _brightness,
       contrast: _contrast,
@@ -2725,6 +3047,13 @@ class _HomeScreenState extends State<HomeScreen>
         ..addAll(snap.captions.map((c) => c.copy()));
       _captionListRev++;
       _captionStyle = snap.captionStyle.copy();
+      _extraCaptionTracks
+        ..clear()
+        ..addAll(snap.extraCaptionTracks.map((t) => t.copy()));
+      if (_activeCaptionTrackId != 'C1' &&
+          _findExtraCaptionTrack(_activeCaptionTrackId) == null) {
+        _activeCaptionTrackId = 'C1';
+      }
       _markers
         ..clear()
         ..addAll(snap.markers.map((m) => m.copy()));
@@ -2740,8 +3069,7 @@ class _HomeScreenState extends State<HomeScreen>
           !_layers.any((l) => l.id == _selectedLayerId)) {
         _selectedLayerId = null;
       }
-      if (_selectedCaptionId != null &&
-          !_captions.any((c) => c.id == _selectedCaptionId)) {
+      if (_selectedCaptionId != null && _selectedCaption == null) {
         _selectedCaptionId = null;
       }
     });
@@ -2782,6 +3110,7 @@ class _HomeScreenState extends State<HomeScreen>
       layerStyles: _layerStyles,
       captions: _captions,
       captionStyle: _captionStyle,
+      extraCaptionTracks: _extraCaptionTracks,
       markers: _markers,
       brightness: _brightness,
       contrast: _contrast,
@@ -2811,6 +3140,8 @@ class _HomeScreenState extends State<HomeScreen>
       final loadedCaptions = loaded['captions'] as List<CaptionItem>? ?? [];
       final loadedCapStyle =
           loaded['captionStyle'] as CaptionTrackStyle? ?? CaptionTrackStyle();
+      final loadedExtraTracks =
+          loaded['extraCaptionTracks'] as List<CaptionTrackData>? ?? [];
       final loadedMarkers =
           loaded['markers'] as List<TimelineMarker>? ?? [];
 
@@ -2829,6 +3160,10 @@ class _HomeScreenState extends State<HomeScreen>
           ..clear()
           ..addAll(loadedCaptions);
         _captionStyle = loadedCapStyle;
+        _extraCaptionTracks
+          ..clear()
+          ..addAll(loadedExtraTracks);
+        _activeCaptionTrackId = 'C1';
         _markers
           ..clear()
           ..addAll(loadedMarkers);
@@ -3537,27 +3872,44 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
-  Future<void> _loadSrtIntoCaptionsTrack(String srtPath) async {
+  Future<void> _loadSrtIntoCaptionsTrack(
+    String srtPath, {
+    String? targetTrackId,
+  }) async {
     final loaded = await AiToolsService.loadCaptionsFromSrt(srtPath);
     if (loaded.isEmpty) {
       _setStatus('No valid subtitle entries found in SRT.');
       return;
     }
+    final tid = targetTrackId ?? _activeCaptionTrackId;
+    final extra = tid == 'C1' ? null : _findExtraCaptionTrack(tid);
     _pushHistory();
     setState(() {
-      _activeSrtPath = srtPath;
-      _rawCaptions
-        ..clear()
-        ..addAll(_buildRawBaseCaptions(loaded));
-      _captions
-        ..clear()
-        ..addAll(loaded);
+      if (extra != null) {
+        extra.srtPath = srtPath;
+        extra.rawCaptions
+          ..clear()
+          ..addAll(_buildRawBaseCaptions(loaded));
+        extra.captions
+          ..clear()
+          ..addAll(loaded);
+        extra.style.isVisible = true;
+        _selectedCaptionId = extra.captions.first.id;
+      } else {
+        _activeSrtPath = srtPath;
+        _rawCaptions
+          ..clear()
+          ..addAll(_buildRawBaseCaptions(loaded));
+        _captions
+          ..clear()
+          ..addAll(loaded);
+        _captionStyle.isVisible = true;
+        _selectedCaptionId = _captions.first.id;
+      }
       _captionListRev++;
-      _selectedCaptionId = _captions.first.id;
       _selectedClipId = null;
       _selectedLayerId = null;
-      _captionStyle.isVisible = true;
-      _statusMessage = 'Loaded ${loaded.length} captions onto C1 Track!';
+      _statusMessage = 'Loaded ${loaded.length} captions onto $tid Track!';
       _showStatusCard = true;
     });
   }
@@ -3574,43 +3926,68 @@ class _HomeScreenState extends State<HomeScreen>
 
   void _addCaptionAtPlayhead() {
     _pushHistory();
+    final tid = _activeCaptionTrackId;
+    final extra = _activeExtraCaptionTrack;
+    final st = extra?.style ?? _captionStyle;
+    final list = extra?.captions ?? _captions;
     final start = _currentSec;
     final newCap = CaptionItem(
-      id: 'cap_${DateTime.now().microsecondsSinceEpoch}',
+      id: 'cap_${tid}_${DateTime.now().microsecondsSinceEpoch}',
       startSec: start,
       endSec: start + 3.0,
-      text: _captionStyle.isRtl ? 'نیا کیپشن یہاں لکھیں' : 'New Caption Text',
+      text: st.isRtl ? 'نیا کیپشن یہاں لکھیں' : 'New Caption Text',
     );
     setState(() {
-      _captions.add(newCap);
-      _captions.sort((a, b) => a.startSec.compareTo(b.startSec));
+      list.add(newCap);
+      list.sort((a, b) => a.startSec.compareTo(b.startSec));
       _selectedCaptionId = newCap.id;
       _selectedClipId = null;
       _selectedLayerId = null;
-      _captionStyle.isVisible = true;
+      st.isVisible = true;
       _selectedTab = 0;
       _statusMessage =
-          'Added caption block on C1 at ${start.toStringAsFixed(1)}s';
+          'Added caption block on $tid at ${start.toStringAsFixed(1)}s';
     });
   }
 
-  void _selectCaption(CaptionItem cap) {
+  void _selectCaption(CaptionItem cap, {String? trackId}) {
+    final resolvedTrack = trackId ??
+        (_captions.any((c) => c.id == cap.id)
+            ? 'C1'
+            : (_extraCaptionTracks
+                    .where((t) => t.captions.any((c) => c.id == cap.id))
+                    .map((t) => t.id)
+                    .firstOrNull ??
+                _activeCaptionTrackId));
     setState(() {
+      _activeCaptionTrackId = resolvedTrack;
       _selectedCaptionId = cap.id;
       _selectedClipId = null;
       _selectedLayerId = null;
       _selectedTab = 0;
       _statusMessage =
-          'Selected Caption (${cap.startSec.toStringAsFixed(1)}s–${cap.endSec.toStringAsFixed(1)}s)';
+          'Selected $resolvedTrack Caption (${cap.startSec.toStringAsFixed(1)}s–${cap.endSec.toStringAsFixed(1)}s)';
     });
   }
 
-  void _deleteCaption(CaptionItem cap) {
+  void _deleteCaption(CaptionItem cap, {String? trackId}) {
     _pushHistory();
     setState(() {
-      _captions.removeWhere((c) => c.id == cap.id);
+      String removedFrom = trackId ?? 'C1';
+      if (trackId == null || trackId == 'C1') {
+        final before = _captions.length;
+        _captions.removeWhere((c) => c.id == cap.id);
+        if (_captions.length != before) removedFrom = 'C1';
+      }
+      for (final t in _extraCaptionTracks) {
+        if (trackId == null || trackId == t.id) {
+          final before = t.captions.length;
+          t.captions.removeWhere((c) => c.id == cap.id);
+          if (t.captions.length != before) removedFrom = t.id;
+        }
+      }
       if (_selectedCaptionId == cap.id) _selectedCaptionId = null;
-      _statusMessage = 'Deleted caption block from C1 Track.';
+      _statusMessage = 'Deleted caption block from $removedFrom Track.';
     });
   }
 
@@ -4678,6 +5055,7 @@ class _HomeScreenState extends State<HomeScreen>
         layerStyles: _layerStyles,
         captions: _captions,
         captionStyle: _captionStyle,
+        extraCaptionTracks: _extraCaptionTracks,
         autoDucking: _autoDucking,
         targetHeight: targetHeight,
         aspectRatioMode: chosenRatio,
@@ -4924,7 +5302,13 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _handleFixC1WithGemini() async {
-    if (_captions.isEmpty || _isAnyBusy) return;
+    final tid = _activeCaptionTrackId;
+    final extra = _activeExtraCaptionTrack;
+    final targetCaps = extra?.captions ?? _captions;
+    final targetRaw = extra?.rawCaptions ?? _rawCaptions;
+    final targetLang = extra?.languageCode ?? _whisperLang;
+    final targetStyle = extra?.style ?? _captionStyle;
+    if (targetCaps.isEmpty || _isAnyBusy) return;
 
     final typedKey = _geminiKeyController.text.trim();
     if (typedKey.isNotEmpty) {
@@ -4948,7 +5332,7 @@ class _HomeScreenState extends State<HomeScreen>
       _showStatusCard = true;
       _progress = 0.12;
       _statusMessage =
-          'Fixing ${_captions.length} C1 captions with Gemini (No Whisper)...';
+          'Fixing ${targetCaps.length} $tid captions with Gemini (No Whisper)...';
     });
     _syncSpinner();
 
@@ -4963,11 +5347,11 @@ class _HomeScreenState extends State<HomeScreen>
 
       final prevSelectedIdx = _selectedCaptionId == null
           ? -1
-          : _captions.indexWhere((c) => c.id == _selectedCaptionId);
+          : targetCaps.indexWhere((c) => c.id == _selectedCaptionId);
 
       final res = await AiToolsService.fixExistingCaptionsWithGemini(
-        _captions,
-        languageCode: _whisperLang,
+        targetCaps,
+        languageCode: targetLang,
         videoPath: audioSourcePath,
         onProgress: (msg, prog) {
           if (mounted) {
@@ -4984,26 +5368,28 @@ class _HomeScreenState extends State<HomeScreen>
       if (res.success) {
         _pushHistory();
         setState(() {
-          _captions
+          targetCaps
             ..clear()
             ..addAll(res.captions);
-          _rawCaptions
+          targetRaw
             ..clear()
             ..addAll(_buildRawBaseCaptions(res.captions));
           _captionListRev++;
-          if (prevSelectedIdx >= 0 && prevSelectedIdx < _captions.length) {
-            _selectedCaptionId = _captions[prevSelectedIdx].id;
-          } else if (_captions.isNotEmpty) {
-            _selectedCaptionId = _captions.first.id;
+          if (prevSelectedIdx >= 0 && prevSelectedIdx < targetCaps.length) {
+            _selectedCaptionId = targetCaps[prevSelectedIdx].id;
+          } else if (targetCaps.isNotEmpty) {
+            _selectedCaptionId = targetCaps.first.id;
           }
-          _captionStyle.isVisible = true;
-          _captionStyle.isRtl = AiToolsService.isRtlLanguage(_whisperLang);
-          _statusMessage = 'Fixed ${_captions.length} C1 captions • ${res.report}';
+          targetStyle.isVisible = true;
+          targetStyle.isRtl = AiToolsService.isRtlLanguage(targetLang);
+          _statusMessage =
+              'Fixed ${targetCaps.length} $tid captions • ${res.report}';
           _showStatusCard = true;
         });
-        if (_activeSrtPath != null) {
+        final saveSrt = extra != null ? extra.srtPath : _activeSrtPath;
+        if (saveSrt != null) {
           try {
-            await AiToolsService.saveCaptionsToSrt(_activeSrtPath!, _captions);
+            await AiToolsService.saveCaptionsToSrt(saveSrt, targetCaps);
           } catch (_) {}
         }
       } else if (!AiToolsService.isCancelRequested) {
@@ -5022,35 +5408,50 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _handleSaveC1ToSrt() async {
-    if (_captions.isEmpty) return;
-    String? targetPath = _activeSrtPath;
+    final tid = _activeCaptionTrackId;
+    final extra = _activeExtraCaptionTrack;
+    final list = extra?.captions ?? _captions;
+    if (list.isEmpty) return;
+    String? targetPath = extra != null ? extra.srtPath : _activeSrtPath;
     if (targetPath == null) {
       final chosen = await FilePicker.platform.saveFile(
-        dialogTitle: 'Export C1 Captions as .SRT',
-        fileName: 'captions.srt',
+        dialogTitle: 'Export $tid Captions as .SRT',
+        fileName: 'captions_${tid.toLowerCase()}.srt',
         type: FileType.custom,
         allowedExtensions: ['srt'],
       );
       if (chosen == null) return;
-      targetPath = chosen.toLowerCase().endsWith('.srt') ? chosen : '$chosen.srt';
-      _activeSrtPath = targetPath;
+      targetPath =
+          chosen.toLowerCase().endsWith('.srt') ? chosen : '$chosen.srt';
+      if (extra != null) {
+        extra.srtPath = targetPath;
+      } else {
+        _activeSrtPath = targetPath;
+      }
     }
-    await AiToolsService.saveCaptionsToSrt(targetPath, _captions);
+    await AiToolsService.saveCaptionsToSrt(targetPath, list);
     setState(() {
       _lastOutputPath = targetPath;
-      _statusMessage = 'Saved SRT: ${p.basename(targetPath!)}';
+      _statusMessage = 'Saved $tid SRT: ${p.basename(targetPath!)}';
       _showStatusCard = true;
     });
   }
 
   Future<void> _handleDirectBurnC1Captions() async {
     final activeVid = _activePreviewClip?.path;
-    if (activeVid == null || _captions.isEmpty || _isAnyBusy) return;
+    final hasAnyCaps = _captions.isNotEmpty ||
+        _extraCaptionTracks.any((t) => t.captions.isNotEmpty);
+    if (activeVid == null || !hasAnyCaps || _isAnyBusy) return;
+    final trackNames = <String>[
+      if (_captions.isNotEmpty && _captionStyle.isVisible) 'C1',
+      for (final t in _extraCaptionTracks)
+        if (t.captions.isNotEmpty && t.style.isVisible) t.id,
+    ].join('+');
     setState(() {
       _isProcessing = true;
       _showStatusCard = true;
       _progress = 0.08;
-      _statusMessage = 'Direct-burning C1 animated captions...';
+      _statusMessage = 'Direct-burning $trackNames animated captions...';
     });
     _syncSpinner();
     try {
@@ -5058,6 +5459,7 @@ class _HomeScreenState extends State<HomeScreen>
         activeVid,
         _captions,
         _captionStyle,
+        extraCaptionTracks: _extraCaptionTracks,
         aspectRatioMode: _aspectRatioMode,
         aspectFitMode: _aspectFitMode,
         onProgress: (v) => setState(() => _progress = v),
@@ -5065,8 +5467,11 @@ class _HomeScreenState extends State<HomeScreen>
       setState(() {
         _lastOutputPath = out;
         _captionStyle.isVisible = false;
+        for (final t in _extraCaptionTracks) {
+          t.style.isVisible = false;
+        }
         _statusMessage =
-            'Burned animated captions: ${p.basename(out)} (C1 hidden so next export will not double-burn)';
+            'Burned $trackNames captions: ${p.basename(out)} (tracks hidden to avoid double-burn)';
         _showStatusCard = true;
       });
       await _addMediaToTimeline(out, autoPlay: true);
@@ -5227,8 +5632,15 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  Widget _buildLiveAnimatedCaptionOverlay(CaptionItem cap) {
-    final style = _captionStyle;
+  Widget _buildLiveAnimatedCaptionOverlay(
+    CaptionItem cap, {
+    CaptionTrackStyle? styleOverride,
+    String? fontFamilyOverride,
+    String trackId = 'C1',
+  }) {
+    final style = styleOverride ?? _captionStyle;
+    final effFontFamily = fontFamilyOverride ?? _loadedCaptionFontFamily;
+    final selBorderColor = _captionTrackColor(trackId);
     final tpl = style.animationTemplate;
     final elapsed = (_currentSec - cap.startSec).clamp(0.0, 999.0);
     final remaining = (cap.endSec - _currentSec).clamp(0.0, 999.0);
@@ -5273,7 +5685,7 @@ class _HomeScreenState extends State<HomeScreen>
       return Align(
         alignment: Alignment(0.0, alignY),
         child: GestureDetector(
-          onTap: () => _selectCaption(cap),
+          onTap: () => _selectCaption(cap, trackId: trackId),
           child: Container(
             margin: const EdgeInsets.symmetric(horizontal: 18),
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -5282,8 +5694,7 @@ class _HomeScreenState extends State<HomeScreen>
                     color: bgColor,
                     borderRadius: BorderRadius.circular(8),
                     border: cap.id == _selectedCaptionId
-                        ? Border.all(
-                            color: const Color(0xFFFACC15), width: 1.5)
+                        ? Border.all(color: selBorderColor, width: 1.5)
                         : null,
                   )
                 : null,
@@ -5360,7 +5771,7 @@ class _HomeScreenState extends State<HomeScreen>
                       strokeColor: strokeCol,
                       strokeWidth: style.strokeWidth,
                       shadows: shadows,
-                      fontFamily: _loadedCaptionFontFamily,
+                      fontFamily: effFontFamily,
                     );
 
                     if (wordBoxDeco != null) {
@@ -5588,7 +5999,7 @@ class _HomeScreenState extends State<HomeScreen>
               color: bgColor,
               borderRadius: BorderRadius.circular(isPill ? 24 : 8),
               border: cap.id == _selectedCaptionId
-                  ? Border.all(color: const Color(0xFFFACC15), width: 1.5)
+                  ? Border.all(color: selBorderColor, width: 1.5)
                   : null,
             )
           : null,
@@ -5605,7 +6016,7 @@ class _HomeScreenState extends State<HomeScreen>
         strokeColor: strokeCol,
         strokeWidth: style.strokeWidth,
         shadows: textShadows,
-        fontFamily: _loadedCaptionFontFamily,
+        fontFamily: effFontFamily,
       ),
     );
 
@@ -5623,7 +6034,7 @@ class _HomeScreenState extends State<HomeScreen>
     return Align(
       alignment: Alignment(0.0, alignY),
       child: GestureDetector(
-        onTap: () => _selectCaption(cap),
+        onTap: () => _selectCaption(cap, trackId: trackId),
         child: Opacity(
           opacity: opacity.clamp(0.0, 1.0),
           child: Transform.translate(
@@ -7955,6 +8366,10 @@ class _HomeScreenState extends State<HomeScreen>
                               _layerFontFamilies.clear();
                               _selectedLayerId = null;
                               _captions.clear();
+                              _rawCaptions.clear();
+                              _extraCaptionTracks.clear();
+                              _extraCaptionFontFamilies.clear();
+                              _activeCaptionTrackId = 'C1';
                               _selectedCaptionId = null;
                               _markers.clear();
                               _activeSrtPath = null;
@@ -9023,7 +9438,41 @@ class _HomeScreenState extends State<HomeScreen>
                                                               if (activeCaption !=
                                                                   null)
                                                                 _buildLiveAnimatedCaptionOverlay(
-                                                                    activeCaption),
+                                                                  activeCaption,
+                                                                  styleOverride:
+                                                                      _captionStyle,
+                                                                  fontFamilyOverride:
+                                                                      _loadedCaptionFontFamily,
+                                                                  trackId: 'C1',
+                                                                ),
+                                                              for (final extraTrack
+                                                                  in _extraCaptionTracks)
+                                                                if (_activeCaptionForList(
+                                                                        extraTrack
+                                                                            .captions,
+                                                                        extraTrack
+                                                                            .style
+                                                                            .isVisible) !=
+                                                                    null)
+                                                                  _buildLiveAnimatedCaptionOverlay(
+                                                                    _activeCaptionForList(
+                                                                      extraTrack
+                                                                          .captions,
+                                                                      extraTrack
+                                                                          .style
+                                                                          .isVisible,
+                                                                    )!,
+                                                                    styleOverride:
+                                                                        extraTrack
+                                                                            .style,
+                                                                    fontFamilyOverride:
+                                                                        _extraCaptionFontFamilies[
+                                                                            extraTrack
+                                                                                .id],
+                                                                    trackId:
+                                                                        extraTrack
+                                                                            .id,
+                                                                  ),
                                                               if (activeFx != null &&
                                                                   activeFx
                                                                       .chromaKeyEnabled)
@@ -9491,6 +9940,8 @@ class _HomeScreenState extends State<HomeScreen>
                             captions: _captions,
                             selectedCaptionId: _selectedCaptionId,
                             captionTrackVisible: _captionStyle.isVisible,
+                            extraCaptionTracks: _extraCaptionTracks,
+                            activeCaptionTrackId: _activeCaptionTrackId,
                             markers: _markers,
                             previewPath: _previewPath,
                             currentPos: _currentPos,
@@ -9510,12 +9961,30 @@ class _HomeScreenState extends State<HomeScreen>
                             onAddShape: _addShapeLayer,
                             onImportSrt: _importSrtToTimeline,
                             onAddCaptionAtPlayhead: _addCaptionAtPlayhead,
-                            onSelectCaption: _selectCaption,
-                            onDeleteCaption: _deleteCaption,
+                            onSelectCaption: (cap) =>
+                                _selectCaption(cap, trackId: 'C1'),
+                            onDeleteCaption: (cap) =>
+                                _deleteCaption(cap, trackId: 'C1'),
                             onToggleCaptionTrackVisibility: () => setState(() {
                               _captionStyle.isVisible =
                                   !_captionStyle.isVisible;
                             }),
+                            onSelectCaptionTrack: (tid) => setState(() {
+                              _activeCaptionTrackId = tid;
+                              _selectedTab = 1;
+                            }),
+                            onSelectExtraCaption: (tid, cap) =>
+                                _selectCaption(cap, trackId: tid),
+                            onDeleteExtraCaption: (tid, cap) =>
+                                _deleteCaption(cap, trackId: tid),
+                            onToggleExtraCaptionTrackVisibility: (tid) =>
+                                setState(() {
+                                  final t = _findExtraCaptionTrack(tid);
+                                  if (t != null) {
+                                    t.style.isVisible = !t.style.isVisible;
+                                  }
+                                }),
+                            onDeleteExtraCaptionTrack: _deleteExtraCaptionTrack,
                             onExportTimeline: _exportTimeline,
                             onZoomChanged: (v) =>
                                 setState(() => _pixelsPerSecond = v),
@@ -9796,7 +10265,8 @@ class _HomeScreenState extends State<HomeScreen>
               ? _layerStyles[_selectedLayerId!]
               : null,
           selectedCaption: _selectedCaption,
-          captionStyle: _captionStyle,
+          captionStyle: _selectedCaptionTrackStyle,
+          selectedCaptionTrackId: _selectedCaptionTrackId,
           totalSec: _totalSec,
           currentSec: _currentSec,
           isProcessing: _isProcessing,
@@ -9859,7 +10329,9 @@ class _HomeScreenState extends State<HomeScreen>
           ),
           onPickCaptionFont: _openCaptionFontPicker,
           onPickLayerFont: (layer) => _openTextFontPicker(targetLayer: layer),
-          loadedCaptionFontFamily: _loadedCaptionFontFamily,
+          loadedCaptionFontFamily: _selectedCaptionTrackId == 'C1'
+              ? _loadedCaptionFontFamily
+              : _extraCaptionFontFamilies[_selectedCaptionTrackId],
           getLayerFontFamily: (id) => _layerFontFamilies[id],
           onUnnestLayer: _unnestLayer,
           onExtractFromNest: _extractChildFromNest,
@@ -9909,711 +10381,928 @@ class _HomeScreenState extends State<HomeScreen>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _buildToolCard(
-          'C1 Captions — Fast Model, Words & Karaoke',
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Tooltip(
-                      message:
-                          'Search all 99 Whisper Languages + Saraiki, Pashto, Sindhi, Punjabi, Bengali, Marathi & Roman Modes',
-                      child: InkWell(
-                        onTap: _isAnyBusy ? null : _openLanguagePicker,
-                        borderRadius: BorderRadius.circular(6),
-                        child: Container(
-                          height: 36,
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
-                          decoration: BoxDecoration(
-                            color: StudioTheme.current.bgInput,
-                            borderRadius: BorderRadius.circular(6),
-                            border:
-                                Border.all(color: StudioTheme.current.border),
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(Icons.translate_rounded,
-                                  size: 13.5,
-                                  color: StudioTheme.current.accentSoft),
-                              const SizedBox(width: 6),
-                              Expanded(
-                                child: Text(
-                                  AiToolsService
-                                          .supportedLanguages[_whisperLang] ??
-                                      _whisperLang,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 11,
-                                    color: Colors.white,
-                                  ),
-                                ),
-                              ),
-                              Container(
+        () {
+          final activeTrackId = _activeCaptionTrackId;
+          final isC1 = activeTrackId == 'C1';
+          final editCaps = _editingCaptions;
+          final editStyle = _editingCaptionStyle;
+          final editLang = _editingCaptionLang;
+          final editMaxWords = _editingMaxWords;
+          final editFontFam = _editingCaptionFontFamily;
+          final trackAccent = _captionTrackColor(activeTrackId);
+          final hasC2 = _findExtraCaptionTrack('C2') != null;
+          final hasC3 = _findExtraCaptionTrack('C3') != null;
+
+          return _buildToolCard(
+            'Multi-Track Captions ($activeTrackId • C1 / C2 / C3)',
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // MULTI-TRACK SWITCHER BAR: [ C1 ] [ C2 ] [ C3 ] + Add Track
+                Row(
+                  children: [
+                    for (final tid in [
+                      'C1',
+                      for (final t in _extraCaptionTracks) t.id,
+                    ])
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 4),
+                          child: () {
+                            final isSel = activeTrackId == tid;
+                            final col = _captionTrackColor(tid);
+                            final tr = tid == 'C1'
+                                ? null
+                                : _findExtraCaptionTrack(tid);
+                            final cnt =
+                                tr != null ? tr.captions.length : _captions.length;
+                            final langTag =
+                                (tr != null ? tr.languageCode : _whisperLang)
+                                    .toUpperCase();
+                            return InkWell(
+                              onTap: _isAnyBusy
+                                  ? null
+                                  : () => setState(
+                                      () => _activeCaptionTrackId = tid),
+                              borderRadius: BorderRadius.circular(6),
+                              child: Container(
                                 padding: const EdgeInsets.symmetric(
-                                    horizontal: 4.5, vertical: 1),
+                                    horizontal: 6, vertical: 5),
                                 decoration: BoxDecoration(
-                                  color: StudioTheme.current.accent
-                                      .withAlpha(28),
-                                  borderRadius: BorderRadius.circular(4),
-                                ),
-                                child: Text(
-                                  '${AiToolsService.supportedLanguages.length}',
-                                  style: TextStyle(
-                                    fontSize: 8.5,
-                                    fontWeight: FontWeight.bold,
-                                    color: StudioTheme.current.accentSoft,
+                                  color: isSel
+                                      ? col.withAlpha(36)
+                                      : StudioTheme.current.bgInput,
+                                  borderRadius: BorderRadius.circular(6),
+                                  border: Border.all(
+                                    color: isSel
+                                        ? col
+                                        : StudioTheme.current.border,
+                                    width: isSel ? 1.4 : 0.9,
                                   ),
                                 ),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Text(
+                                      '$tid',
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.bold,
+                                        color: isSel ? col : Colors.white70,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 3),
+                                    Flexible(
+                                      child: Text(
+                                        cnt > 0 ? '($cnt)' : langTag,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 8.5,
+                                          color: Colors.white54,
+                                        ),
+                                      ),
+                                    ),
+                                    if (tid != 'C1') ...[
+                                      const SizedBox(width: 3),
+                                      InkWell(
+                                        onTap: _isAnyBusy
+                                            ? null
+                                            : () =>
+                                                _deleteExtraCaptionTrack(tid),
+                                        child: const Icon(Icons.close_rounded,
+                                            size: 11, color: Colors.white54),
+                                      ),
+                                    ],
+                                  ],
+                                ),
                               ),
-                            ],
+                            );
+                          }(),
+                        ),
+                      ),
+                    if (!hasC2 || !hasC3)
+                      Tooltip(
+                        message:
+                            'Add ${!hasC2 ? "C2" : "C3"} Multi-Language Caption Layer (Own Font, Color & Y-Pos)',
+                        child: InkWell(
+                          onTap: _isAnyBusy
+                              ? null
+                              : () => _addExtraCaptionTrack(),
+                          borderRadius: BorderRadius.circular(6),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 7, vertical: 5),
+                            decoration: BoxDecoration(
+                              color: StudioTheme.current.accent.withAlpha(24),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                color: StudioTheme.current.accent.withAlpha(110),
+                              ),
+                            ),
+                            child: Text(
+                              '+ ${!hasC2 ? "C2" : "C3"}',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.bold,
+                                color: StudioTheme.current.accentSoft,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 7),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Tooltip(
+                        message:
+                            'Search all 99 Whisper Languages + Saraiki, Pashto, Sindhi, Punjabi, Bengali, Marathi & Roman Modes',
+                        child: InkWell(
+                          onTap: _isAnyBusy ? null : _openLanguagePicker,
+                          borderRadius: BorderRadius.circular(6),
+                          child: Container(
+                            height: 36,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            decoration: BoxDecoration(
+                              color: StudioTheme.current.bgInput,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                  color: StudioTheme.current.border),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(Icons.translate_rounded,
+                                    size: 13.5, color: trackAccent),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    AiToolsService
+                                            .supportedLanguages[editLang] ??
+                                        editLang,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 11,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 4.5, vertical: 1),
+                                  decoration: BoxDecoration(
+                                    color: trackAccent.withAlpha(28),
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    '${AiToolsService.supportedLanguages.length}',
+                                    style: TextStyle(
+                                      fontSize: 8.5,
+                                      fontWeight: FontWeight.bold,
+                                      color: trackAccent,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 6),
-                  SizedBox(
-                    width: 102,
-                    child: DropdownButtonFormField<int>(
-                      value: const [0, 1, 2, 3, 4, 5, 6]
-                              .contains(_maxWordsPerCaption)
-                          ? _maxWordsPerCaption
-                          : 4,
-                      isDense: true,
-                      isExpanded: true,
-                      style:
-                          const TextStyle(fontSize: 11.5, color: Colors.white),
-                      decoration: const InputDecoration(labelText: 'Words/Line'),
-                      items: const [
-                        DropdownMenuItem(value: 1, child: Text('1 Word')),
-                        DropdownMenuItem(value: 2, child: Text('2 Words')),
-                        DropdownMenuItem(value: 3, child: Text('3 Words')),
-                        DropdownMenuItem(value: 4, child: Text('4 Words')),
-                        DropdownMenuItem(value: 5, child: Text('5 Words')),
-                        DropdownMenuItem(value: 6, child: Text('6 Words')),
-                        DropdownMenuItem(value: 0, child: Text('Full Line')),
-                      ],
-                      onChanged: _isAnyBusy
-                          ? null
-                          : (v) => _applyLiveWordsPerLine(v ?? 4),
+                    const SizedBox(width: 6),
+                    SizedBox(
+                      width: 102,
+                      child: DropdownButtonFormField<int>(
+                        value: const [0, 1, 2, 3, 4, 5, 6]
+                                .contains(editMaxWords)
+                            ? editMaxWords
+                            : 4,
+                        isDense: true,
+                        isExpanded: true,
+                        style: const TextStyle(
+                            fontSize: 11.5, color: Colors.white),
+                        decoration:
+                            const InputDecoration(labelText: 'Words/Line'),
+                        items: const [
+                          DropdownMenuItem(value: 1, child: Text('1 Word')),
+                          DropdownMenuItem(value: 2, child: Text('2 Words')),
+                          DropdownMenuItem(value: 3, child: Text('3 Words')),
+                          DropdownMenuItem(value: 4, child: Text('4 Words')),
+                          DropdownMenuItem(value: 5, child: Text('5 Words')),
+                          DropdownMenuItem(value: 6, child: Text('6 Words')),
+                          DropdownMenuItem(value: 0, child: Text('Full Line')),
+                        ],
+                        onChanged: _isAnyBusy
+                            ? null
+                            : (v) => _applyLiveWordsPerLine(v ?? 4),
+                      ),
                     ),
-                  ),
-                ],
-              ),
-              if (_captions.isNotEmpty) ...[
-                const SizedBox(height: 6),
-                Row(
-                  children: [
-                    const Text(
-                      'Live Words:',
-                      style: TextStyle(fontSize: 9.5, color: Colors.white60),
-                    ),
-                    const SizedBox(width: 5),
-                    Expanded(
-                      child: Row(
-                        children: [
-                          for (final opt in const [
-                            (val: 1, label: '1W'),
-                            (val: 2, label: '2W'),
-                            (val: 3, label: '3W'),
-                            (val: 4, label: '4W'),
-                            (val: 5, label: '5W'),
-                            (val: 6, label: '6W'),
-                            (val: 0, label: 'Full'),
-                          ])
-                            Expanded(
-                              child: Padding(
-                                padding: const EdgeInsets.only(right: 2.5),
-                                child: InkWell(
-                                  onTap: _isAnyBusy
-                                      ? null
-                                      : () => _applyLiveWordsPerLine(opt.val),
-                                  borderRadius: BorderRadius.circular(4),
-                                  child: Container(
-                                    padding:
-                                        const EdgeInsets.symmetric(vertical: 3.5),
-                                    alignment: Alignment.center,
-                                    decoration: BoxDecoration(
-                                      color: _maxWordsPerCaption == opt.val
-                                          ? StudioTheme.current.accent
-                                              .withAlpha(45)
-                                          : StudioTheme.current.bgInput,
-                                      borderRadius: BorderRadius.circular(4),
-                                      border: Border.all(
-                                        color: _maxWordsPerCaption == opt.val
-                                            ? StudioTheme.current.accent
-                                            : StudioTheme.current.border,
-                                        width: _maxWordsPerCaption == opt.val
-                                            ? 1.2
-                                            : 0.8,
+                  ],
+                ),
+                if (editCaps.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Text(
+                        '$activeTrackId Words:',
+                        style: const TextStyle(
+                            fontSize: 9.5, color: Colors.white60),
+                      ),
+                      const SizedBox(width: 5),
+                      Expanded(
+                        child: Row(
+                          children: [
+                            for (final opt in const [
+                              (val: 1, label: '1W'),
+                              (val: 2, label: '2W'),
+                              (val: 3, label: '3W'),
+                              (val: 4, label: '4W'),
+                              (val: 5, label: '5W'),
+                              (val: 6, label: '6W'),
+                              (val: 0, label: 'Full'),
+                            ])
+                              Expanded(
+                                child: Padding(
+                                  padding: const EdgeInsets.only(right: 2.5),
+                                  child: InkWell(
+                                    onTap: _isAnyBusy
+                                        ? null
+                                        : () => _applyLiveWordsPerLine(opt.val),
+                                    borderRadius: BorderRadius.circular(4),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          vertical: 3.5),
+                                      alignment: Alignment.center,
+                                      decoration: BoxDecoration(
+                                        color: editMaxWords == opt.val
+                                            ? trackAccent.withAlpha(45)
+                                            : StudioTheme.current.bgInput,
+                                        borderRadius: BorderRadius.circular(4),
+                                        border: Border.all(
+                                          color: editMaxWords == opt.val
+                                              ? trackAccent
+                                              : StudioTheme.current.border,
+                                          width:
+                                              editMaxWords == opt.val ? 1.2 : 0.8,
+                                        ),
                                       ),
-                                    ),
-                                    child: Text(
-                                      opt.label,
-                                      style: TextStyle(
-                                        fontSize: 8.5,
-                                        fontWeight:
-                                            _maxWordsPerCaption == opt.val
-                                                ? FontWeight.bold
-                                                : FontWeight.w500,
-                                        color: _maxWordsPerCaption == opt.val
-                                            ? StudioTheme.current.accentSoft
-                                            : Colors.white60,
+                                      child: Text(
+                                        opt.label,
+                                        style: TextStyle(
+                                          fontSize: 8.5,
+                                          fontWeight: editMaxWords == opt.val
+                                              ? FontWeight.bold
+                                              : FontWeight.w500,
+                                          color: editMaxWords == opt.val
+                                              ? trackAccent
+                                              : Colors.white60,
+                                        ),
                                       ),
                                     ),
                                   ),
                                 ),
                               ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+                if (isC1) ...[
+                  const SizedBox(height: 7),
+                  DropdownButtonFormField<String>(
+                    value: AiToolsService.whisperModels
+                            .containsKey(_whisperModel)
+                        ? _whisperModel
+                        : 'small',
+                    isDense: true,
+                    isExpanded: true,
+                    style: const TextStyle(fontSize: 11.5, color: Colors.white),
+                    decoration:
+                        const InputDecoration(labelText: 'Whisper Model'),
+                    items: AiToolsService.whisperModels.entries
+                        .map((e) => DropdownMenuItem(
+                              value: e.key,
+                              child:
+                                  Text(e.value, overflow: TextOverflow.ellipsis),
+                            ))
+                        .toList(),
+                    onChanged: _isAnyBusy
+                        ? null
+                        : (v) => setState(() => _whisperModel = v ?? 'small'),
+                  ),
+                  if (!modelReady && !_isCaptioning) ...[
+                    const SizedBox(height: 6),
+                    OutlinedButton.icon(
+                      onPressed:
+                          _isAnyBusy ? null : _handleDownloadWhisperModelOnly,
+                      icon: const Icon(Icons.cloud_download_rounded,
+                          size: 13, color: Colors.amberAccent),
+                      label: Text('Download $_whisperModel',
+                          style: const TextStyle(fontSize: 10.5)),
+                    ),
+                  ],
+                ],
+                const SizedBox(height: 6),
+                if (_isCaptioning)
+                  ElevatedButton.icon(
+                    onPressed: _handleCancelActiveAiTask,
+                    icon: const Icon(Icons.stop_circle_rounded, size: 14),
+                    label: Text('Cancel (${(_progress * 100).round()}%)'),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.redAccent,
+                      foregroundColor: Colors.white,
+                    ),
+                  )
+                else if (isC1)
+                  Row(
+                    children: [
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          onPressed: (_isAnyBusy || !hasVideos)
+                              ? null
+                              : _handleGenerateCaptionsToTrack,
+                          icon: const Icon(Icons.closed_caption_rounded,
+                              size: 13.5),
+                          label: Text(
+                              modelReady ? 'Generate C1' : 'Download & C1'),
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      OutlinedButton.icon(
+                        onPressed: _isAnyBusy ? null : _importSrtToTimeline,
+                        icon: const Icon(Icons.upload_file_rounded, size: 13),
+                        label: const Text('.SRT'),
+                      ),
+                    ],
+                  )
+                else
+                  Row(
+                    children: [
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: trackAccent,
+                            foregroundColor: Colors.black,
+                          ),
+                          onPressed: (_isAnyBusy || _captions.isEmpty)
+                              ? null
+                              : () => _handleTranslateToTrack(
+                                  targetTrackId: activeTrackId),
+                          icon: const Icon(Icons.g_translate_rounded, size: 14),
+                          label: Text(
+                            editCaps.isEmpty
+                                ? 'Translate C1 -> $activeTrackId'
+                                : 'Re-Translate C1 -> $activeTrackId',
+                            style: const TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      OutlinedButton.icon(
+                        onPressed: _isAnyBusy ? null : _importSrtToTimeline,
+                        icon: const Icon(Icons.upload_file_rounded, size: 13),
+                        label: const Text('.SRT'),
+                      ),
+                    ],
+                  ),
+                // 1-Click Auto-Translate Shortcut when on C1 (Dual/Triple Subtitles in 1 Click!)
+                if (isC1 && _captions.isNotEmpty) ...[
+                  const SizedBox(height: 5),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Tooltip(
+                          message:
+                              '1-Click Auto-Translate C1 into C2 or C3 with its OWN font, color & Y-position (e.g. Urdu + English + Pashto)!',
+                          child: OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: const Color(0xFF22D3EE),
+                              side: BorderSide(
+                                color:
+                                    const Color(0xFF22D3EE).withAlpha(150),
+                              ),
                             ),
+                            onPressed: _isAnyBusy
+                                ? null
+                                : () => _handleTranslateToTrack(
+                                      targetTrackId: !hasC2
+                                          ? 'C2'
+                                          : (!hasC3 ? 'C3' : 'C2'),
+                                    ),
+                            icon: const Icon(Icons.g_translate_rounded,
+                                size: 13.5),
+                            label: Text(
+                              !hasC2
+                                  ? 'Auto-Translate -> +C2'
+                                  : (!hasC3
+                                      ? 'Auto-Translate -> +C3'
+                                      : 'Translate -> C2'),
+                              style: const TextStyle(fontSize: 10),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Tooltip(
+                        message:
+                            'Fix existing C1 captions with Gemini without re-running Whisper (Ctrl+Z to Undo)',
+                        child: OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: const Color(0xFFFACC15),
+                            side: BorderSide(
+                              color: const Color(0xFFFACC15).withAlpha(130),
+                            ),
+                          ),
+                          onPressed:
+                              _isAnyBusy ? null : _handleFixC1WithGemini,
+                          icon: const Icon(Icons.auto_awesome_rounded,
+                              size: 13),
+                          label: const Text('Fix AI',
+                              style: TextStyle(fontSize: 10)),
+                        ),
+                      ),
+                    ],
+                  ),
+                ] else if (!isC1 && editCaps.isNotEmpty) ...[
+                  const SizedBox(height: 5),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: trackAccent,
+                      side: BorderSide(color: trackAccent.withAlpha(140)),
+                    ),
+                    onPressed: _isAnyBusy ? null : _handleFixC1WithGemini,
+                    icon: const Icon(Icons.auto_awesome_rounded, size: 13.5),
+                    label: Text(
+                      'Fix $activeTrackId with Gemini (${editCaps.length})',
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 6),
+                StudioCompactToggle(
+                  label: 'Gemini AI Proofread & Translate',
+                  subtitle: 'High-accuracy regional spelling & translation',
+                  value: _geminiProofread,
+                  activeColor: const Color(0xFF06B6D4),
+                  enabled: !_isAnyBusy,
+                  onChanged: (v) {
+                    setState(() {
+                      _geminiProofread = v;
+                      AiToolsService.enableGeminiProofread = v;
+                    });
+                    AiToolsService.saveGeminiSettings();
+                  },
+                ),
+                if (_geminiProofread) ...[
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _geminiKeyController,
+                          obscureText: true,
+                          style: const TextStyle(fontSize: 11),
+                          decoration: const InputDecoration(
+                            labelText: 'Gemini Free API Key (AIza...)',
+                            prefixIcon: Icon(Icons.key_rounded,
+                                size: 14, color: Color(0xFF06B6D4)),
+                          ),
+                          onChanged: (v) {
+                            AiToolsService.geminiApiKey = v.trim();
+                            AiToolsService.saveGeminiSettings();
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Tooltip(
+                        message: 'Test Gemini API Key right now',
+                        child: OutlinedButton(
+                          onPressed: _isAnyBusy
+                              ? null
+                              : () async {
+                                  AiToolsService.geminiApiKey =
+                                      _geminiKeyController.text.trim();
+                                  AiToolsService.saveGeminiSettings();
+                                  _setStatus('Testing Gemini API Key...');
+                                  final res =
+                                      await AiToolsService.testGeminiApiKey();
+                                  if (!mounted) return;
+                                  _setStatus(
+                                      res.message.replaceAll('\n', ' • '));
+                                  showDialog<void>(
+                                    context: context,
+                                    builder: (ctx) => AlertDialog(
+                                      backgroundColor: const Color(0xFF151E32),
+                                      title: Row(
+                                        children: [
+                                          Icon(
+                                            res.ok
+                                                ? Icons.check_circle_rounded
+                                                : Icons.error_outline_rounded,
+                                            size: 18,
+                                            color: res.ok
+                                                ? Colors.greenAccent
+                                                : Colors.redAccent,
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Text(
+                                            res.ok
+                                                ? 'Gemini API Connected'
+                                                : 'Gemini API Diagnostic',
+                                            style:
+                                                const TextStyle(fontSize: 13.5),
+                                          ),
+                                        ],
+                                      ),
+                                      content: SizedBox(
+                                        width: 420,
+                                        child: SelectableText(
+                                          res.message,
+                                          style: const TextStyle(
+                                            fontSize: 11.5,
+                                            fontFamily: 'Consolas',
+                                            color: Colors.white,
+                                          ),
+                                        ),
+                                      ),
+                                      actions: [
+                                        TextButton.icon(
+                                          onPressed: () {
+                                            Clipboard.setData(ClipboardData(
+                                                text: res.message));
+                                            Navigator.pop(ctx);
+                                          },
+                                          icon: const Icon(Icons.copy_rounded,
+                                              size: 14),
+                                          label: const Text('Copy'),
+                                        ),
+                                        ElevatedButton(
+                                          onPressed: () => Navigator.pop(ctx),
+                                          child: const Text('OK'),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                },
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: const Color(0xFF06B6D4),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 7),
+                            minimumSize: const Size(0, 32),
+                          ),
+                          child: const Text('Test',
+                              style: TextStyle(
+                                  fontSize: 10, fontWeight: FontWeight.bold)),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                ],
+                const SizedBox(height: 4),
+                DropdownButtonFormField<String>(
+                  value: CaptionTrackStyle.animationTemplates
+                          .containsKey(editStyle.animationTemplate)
+                      ? editStyle.animationTemplate
+                      : 'karaoke',
+                  isDense: true,
+                  isExpanded: true,
+                  style: const TextStyle(fontSize: 11.5, color: Colors.white),
+                  decoration: InputDecoration(
+                      labelText: '$activeTrackId Animation Style'),
+                  items: CaptionTrackStyle.animationTemplates.entries
+                      .map((e) => DropdownMenuItem(
+                          value: e.key,
+                          child: Text(e.value,
+                              overflow: TextOverflow.ellipsis)))
+                      .toList(),
+                  onChanged: _isAnyBusy
+                      ? null
+                      : (v) => setState(
+                          () => editStyle.animationTemplate = v ?? 'karaoke'),
+                ),
+                if (editStyle.usesHighlightColor) ...[
+                  const SizedBox(height: 6),
+                  StudioColorSwatchButton(
+                    label: '$activeTrackId Highlight / Accent',
+                    color: ColorUtils.parseColor(
+                        editStyle.karaokeHighlightColorHex,
+                        fallback: const Color(0xFF06B6D4)),
+                    enabled: !_isAnyBusy,
+                    onColorPicked: (c) => setState(() {
+                      final hex = ColorUtils.toHex(c);
+                      if (isC1) _karaokeHighlightColor = hex;
+                      editStyle.karaokeHighlightColorHex = hex;
+                    }),
+                  ),
+                ],
+                const SizedBox(height: 7),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Tooltip(
+                        message:
+                            'Open 100+ Categorized Fonts for $activeTrackId (Urdu Nastaleeq, Hindi, Reels, Cinematic & System)',
+                        child: InkWell(
+                          onTap: _isAnyBusy ? null : _openCaptionFontPicker,
+                          borderRadius: BorderRadius.circular(6),
+                          child: Container(
+                            height: 32,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            decoration: BoxDecoration(
+                              color: StudioTheme.current.bgInput,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                color: StudioTheme.current.border,
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(Icons.font_download_rounded,
+                                    size: 13.5, color: trackAccent),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    editStyle.customFontPath != null
+                                        ? StudioFontManager.displayNameForPath(
+                                            editStyle.customFontPath,
+                                            fallback: editStyle.fontPresetName,
+                                          )
+                                        : editStyle.fontPresetName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontFamily: editFontFam,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 5, vertical: 1.5),
+                                  decoration: BoxDecoration(
+                                    color: trackAccent.withAlpha(30),
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    '${StudioFontManager.allFonts.length} Fonts',
+                                    style: TextStyle(
+                                      fontSize: 8.5,
+                                      fontWeight: FontWeight.bold,
+                                      color: trackAccent,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    OutlinedButton(
+                      onPressed: _isAnyBusy
+                          ? null
+                          : () => _pickSingleFile(
+                                FileType.custom,
+                                ['ttf', 'otf'],
+                                (path) => _loadCustomCaptionFont(path),
+                              ),
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 9),
+                      ),
+                      child: const Text('TTF', style: TextStyle(fontSize: 10)),
+                    ),
+                  ],
+                ),
+                if (!StudioFontManager.isProPackFullyDownloaded ||
+                    _isDownloadingFonts) ...[
+                  const SizedBox(height: 5),
+                  OutlinedButton.icon(
+                    onPressed: _isAnyBusy && !_isDownloadingFonts
+                        ? null
+                        : _handleDownloadProFontsFromTab,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: _isDownloadingFonts
+                          ? Colors.redAccent
+                          : StudioTheme.current.accentSoft,
+                      side: BorderSide(
+                        color: (_isDownloadingFonts
+                                ? Colors.redAccent
+                                : StudioTheme.current.accent)
+                            .withAlpha(130),
+                      ),
+                    ),
+                    icon: Icon(
+                      _isDownloadingFonts
+                          ? Icons.stop_circle_rounded
+                          : Icons.cloud_download_rounded,
+                      size: 13.5,
+                    ),
+                    label: Text(
+                      _isDownloadingFonts
+                          ? 'Stop Font Download (${(_progress * 100).round()}%)'
+                          : 'Download Pro Font Pack (${StudioFontManager.proPackDownloadedCount}/${StudioFontManager.proPackTotalCount} • ~15 MB)',
+                      style: const TextStyle(fontSize: 10),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: StudioColorSwatchButton(
+                        label: 'Text Color',
+                        color: ColorUtils.parseColor(editStyle.textColorHex),
+                        enabled: !_isAnyBusy,
+                        onColorPicked: (c) => setState(() =>
+                            editStyle.textColorHex = ColorUtils.toHex(c)),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: StudioColorSwatchButton(
+                        label: 'Box Color',
+                        color: ColorUtils.parseColor(editStyle.bgColorHex,
+                            fallback: Colors.black),
+                        enabled: !_isAnyBusy,
+                        onColorPicked: (c) => setState(
+                            () => editStyle.bgColorHex = ColorUtils.toHex(c)),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: StudioCompactToggle(
+                        label: 'Stroke',
+                        value: editStyle.hasStroke,
+                        activeColor: const Color(0xFF06B6D4),
+                        enabled: !_isAnyBusy,
+                        boxed: true,
+                        onChanged: (v) =>
+                            setState(() => editStyle.hasStroke = v),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: StudioCompactToggle(
+                        label: 'RTL Script',
+                        value: editStyle.isRtl,
+                        activeColor: trackAccent,
+                        enabled: !_isAnyBusy,
+                        boxed: true,
+                        onChanged: (v) => setState(() => editStyle.isRtl = v),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 5),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('Size: ${editStyle.fontSize.round()}px',
+                              style: const TextStyle(fontSize: 10)),
+                          Slider(
+                            value: editStyle.fontSize,
+                            min: 16,
+                            max: 48,
+                            activeColor: const Color(0xFF06B6D4),
+                            onChanged: _isAnyBusy
+                                ? null
+                                : (v) =>
+                                    setState(() => editStyle.fontSize = v),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                              '$activeTrackId Y-Pos: ${(editStyle.yPosition * 100).round()}%',
+                              style: const TextStyle(fontSize: 10)),
+                          Slider(
+                            value: editStyle.yPosition,
+                            min: 0.08,
+                            max: 0.94,
+                            activeColor: trackAccent,
+                            onChanged: _isAnyBusy
+                                ? null
+                                : (v) =>
+                                    setState(() => editStyle.yPosition = v),
+                          ),
                         ],
                       ),
                     ),
                   ],
                 ),
-              ],
-              const SizedBox(height: 7),
-              DropdownButtonFormField<String>(
-                value: AiToolsService.whisperModels.containsKey(_whisperModel)
-                    ? _whisperModel
-                    : 'small',
-                isDense: true,
-                isExpanded: true,
-                style: const TextStyle(fontSize: 11.5, color: Colors.white),
-                decoration: const InputDecoration(labelText: 'Whisper Model'),
-                items: AiToolsService.whisperModels.entries
-                    .map((e) => DropdownMenuItem(
-                          value: e.key,
-                          child: Text(e.value, overflow: TextOverflow.ellipsis),
-                        ))
-                    .toList(),
-                onChanged: _isAnyBusy
-                    ? null
-                    : (v) => setState(() => _whisperModel = v ?? 'small'),
-              ),
-              if (!modelReady && !_isCaptioning) ...[
-                const SizedBox(height: 6),
-                OutlinedButton.icon(
-                  onPressed:
-                      _isAnyBusy ? null : _handleDownloadWhisperModelOnly,
-                  icon: const Icon(Icons.cloud_download_rounded,
-                      size: 13, color: Colors.amberAccent),
-                  label: Text('Download $_whisperModel',
-                      style: const TextStyle(fontSize: 10.5)),
-                ),
-              ],
-              const SizedBox(height: 6),
-              if (_isCaptioning)
-                ElevatedButton.icon(
-                  onPressed: _handleCancelActiveAiTask,
-                  icon: const Icon(Icons.stop_circle_rounded, size: 14),
-                  label: Text('Cancel (${(_progress * 100).round()}%)'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.redAccent,
-                    foregroundColor: Colors.white,
-                  ),
-                )
-              else
-                Row(
-                  children: [
-                    Expanded(
-                      child: ElevatedButton.icon(
-                        onPressed: (_isAnyBusy || !hasVideos)
-                            ? null
-                            : _handleGenerateCaptionsToTrack,
-                        icon:
-                            const Icon(Icons.closed_caption_rounded, size: 13.5),
-                        label: Text(
-                            modelReady ? 'Generate C1' : 'Download & C1'),
-                      ),
+                if (editCaps.isNotEmpty) ...[
+                  Container(
+                    height: 150,
+                    padding: const EdgeInsets.all(5),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0B1120),
+                      borderRadius: BorderRadius.circular(7),
+                      border: Border.all(color: Colors.white.withAlpha(16)),
                     ),
-                    const SizedBox(width: 5),
-                    OutlinedButton.icon(
-                      onPressed: _isAnyBusy ? null : _importSrtToTimeline,
-                      icon: const Icon(Icons.upload_file_rounded, size: 13),
-                      label: const Text('.SRT'),
-                    ),
-                  ],
-                ),
-                if (_captions.isNotEmpty) ...[
-                  const SizedBox(height: 5),
-                  Tooltip(
-                    message:
-                        'Fix existing C1 captions with Gemini without re-running Whisper (Ctrl+Z to Undo)',
-                    child: OutlinedButton.icon(
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: const Color(0xFF06B6D4),
-                        side: BorderSide(
-                          color: const Color(0xFF06B6D4).withAlpha(140),
-                        ),
-                      ),
-                      onPressed: _isAnyBusy ? null : _handleFixC1WithGemini,
-                      icon: const Icon(Icons.auto_awesome_rounded, size: 13.5),
-                      label: Text(
-                        'Fix C1 with Gemini (${_captions.length})',
-                      ),
-                    ),
-                  ),
-                ],
-              const SizedBox(height: 6),
-              StudioCompactToggle(
-                label: 'Gemini AI Proofread (All Languages)',
-                subtitle: 'Fixes spelling & punctuation after Whisper',
-                value: _geminiProofread,
-                activeColor: const Color(0xFF06B6D4),
-                enabled: !_isAnyBusy,
-                onChanged: (v) {
-                  setState(() {
-                    _geminiProofread = v;
-                    AiToolsService.enableGeminiProofread = v;
-                  });
-                  AiToolsService.saveGeminiSettings();
-                },
-              ),
-              if (_geminiProofread) ...[
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _geminiKeyController,
-                        obscureText: true,
-                        style: const TextStyle(fontSize: 11),
-                        decoration: const InputDecoration(
-                          labelText: 'Gemini Free API Key (AIza...)',
-                          prefixIcon: Icon(Icons.key_rounded,
-                              size: 14, color: Color(0xFF06B6D4)),
-                        ),
-                        onChanged: (v) {
-                          AiToolsService.geminiApiKey = v.trim();
-                          AiToolsService.saveGeminiSettings();
-                        },
-                      ),
-                    ),
-                    const SizedBox(width: 5),
-                    Tooltip(
-                      message: 'Test Gemini API Key right now',
-                      child: OutlinedButton(
-                        onPressed: _isAnyBusy
-                            ? null
-                            : () async {
-                                AiToolsService.geminiApiKey =
-                                    _geminiKeyController.text.trim();
-                                AiToolsService.saveGeminiSettings();
-                                _setStatus('Testing Gemini API Key...');
-                                final res =
-                                    await AiToolsService.testGeminiApiKey();
-                                if (!mounted) return;
-                                _setStatus(res.message.replaceAll('\n', ' • '));
-                                showDialog<void>(
-                                  context: context,
-                                  builder: (ctx) => AlertDialog(
-                                    backgroundColor: const Color(0xFF151E32),
-                                    title: Row(
-                                      children: [
-                                        Icon(
-                                          res.ok
-                                              ? Icons.check_circle_rounded
-                                              : Icons.error_outline_rounded,
-                                          size: 18,
-                                          color: res.ok
-                                              ? Colors.greenAccent
-                                              : Colors.redAccent,
-                                        ),
-                                        const SizedBox(width: 8),
-                                        Text(
-                                          res.ok
-                                              ? 'Gemini API Connected'
-                                              : 'Gemini API Diagnostic',
-                                          style: const TextStyle(fontSize: 13.5),
-                                        ),
-                                      ],
-                                    ),
-                                    content: SizedBox(
-                                      width: 420,
-                                      child: SelectableText(
-                                        res.message,
-                                        style: const TextStyle(
-                                          fontSize: 11.5,
-                                          fontFamily: 'Consolas',
-                                          color: Colors.white,
-                                        ),
-                                      ),
-                                    ),
-                                    actions: [
-                                      TextButton.icon(
-                                        onPressed: () {
-                                          Clipboard.setData(
-                                              ClipboardData(text: res.message));
-                                          Navigator.pop(ctx);
-                                        },
-                                        icon: const Icon(Icons.copy_rounded,
-                                            size: 14),
-                                        label: const Text('Copy'),
-                                      ),
-                                      ElevatedButton(
-                                        onPressed: () => Navigator.pop(ctx),
-                                        child: const Text('OK'),
-                                      ),
-                                    ],
-                                  ),
-                                );
-                              },
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: const Color(0xFF06B6D4),
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 8, vertical: 7),
-                          minimumSize: const Size(0, 32),
-                        ),
-                        child: const Text('Test',
-                            style: TextStyle(
-                                fontSize: 10, fontWeight: FontWeight.bold)),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 4),
-              ],
-              const SizedBox(height: 4),
-              DropdownButtonFormField<String>(
-                value: CaptionTrackStyle.animationTemplates
-                        .containsKey(_captionStyle.animationTemplate)
-                    ? _captionStyle.animationTemplate
-                    : 'karaoke',
-                isDense: true,
-                isExpanded: true,
-                style: const TextStyle(fontSize: 11.5, color: Colors.white),
-                decoration: const InputDecoration(labelText: 'Animation Style'),
-                items: CaptionTrackStyle.animationTemplates.entries
-                    .map((e) => DropdownMenuItem(
-                        value: e.key,
-                        child: Text(e.value, overflow: TextOverflow.ellipsis)))
-                    .toList(),
-                onChanged: _isAnyBusy
-                    ? null
-                    : (v) => setState(
-                        () => _captionStyle.animationTemplate = v ?? 'karaoke'),
-              ),
-              if (_captionStyle.usesHighlightColor) ...[
-                const SizedBox(height: 6),
-                StudioColorSwatchButton(
-                  label: 'Highlight / Accent Color',
-                  color: ColorUtils.parseColor(
-                      _captionStyle.karaokeHighlightColorHex,
-                      fallback: const Color(0xFF06B6D4)),
-                  enabled: !_isAnyBusy,
-                  onColorPicked: (c) => setState(() {
-                    final hex = ColorUtils.toHex(c);
-                    _karaokeHighlightColor = hex;
-                    _captionStyle.karaokeHighlightColorHex = hex;
-                  }),
-                ),
-              ],
-              const SizedBox(height: 7),
-              Row(
-                children: [
-                  Expanded(
-                    child: Tooltip(
-                      message:
-                          'Open 100+ Categorized Fonts (Urdu Nastaleeq, Hindi, Reels, Cinematic & System)',
-                      child: InkWell(
-                        onTap: _isAnyBusy ? null : _openCaptionFontPicker,
-                        borderRadius: BorderRadius.circular(6),
-                        child: Container(
-                          height: 32,
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
-                          decoration: BoxDecoration(
-                            color: StudioTheme.current.bgInput,
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(
-                              color: StudioTheme.current.border,
-                            ),
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(Icons.font_download_rounded,
-                                  size: 13.5,
-                                  color: StudioTheme.current.accentSoft),
-                              const SizedBox(width: 6),
-                              Expanded(
-                                child: Text(
-                                  _captionStyle.customFontPath != null
-                                      ? StudioFontManager.displayNameForPath(
-                                          _captionStyle.customFontPath,
-                                          fallback:
-                                              _captionStyle.fontPresetName,
-                                        )
-                                      : _captionStyle.fontPresetName,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontFamily: _loadedCaptionFontFamily,
-                                    color: Colors.white,
-                                  ),
-                                ),
-                              ),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 5, vertical: 1.5),
-                                decoration: BoxDecoration(
-                                  color: StudioTheme.current.accent
-                                      .withAlpha(30),
-                                  borderRadius: BorderRadius.circular(4),
-                                ),
-                                child: Text(
-                                  '${StudioFontManager.allFonts.length} Fonts',
-                                  style: TextStyle(
-                                    fontSize: 8.5,
-                                    fontWeight: FontWeight.bold,
-                                    color: StudioTheme.current.accentSoft,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  OutlinedButton(
-                    onPressed: _isAnyBusy
-                        ? null
-                        : () => _pickSingleFile(
-                              FileType.custom,
-                              ['ttf', 'otf'],
-                              (path) => _loadCustomCaptionFont(path),
-                            ),
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 9),
-                    ),
-                    child: const Text('TTF', style: TextStyle(fontSize: 10)),
-                  ),
-                ],
-              ),
-              if (!StudioFontManager.isProPackFullyDownloaded ||
-                  _isDownloadingFonts) ...[
-                const SizedBox(height: 5),
-                OutlinedButton.icon(
-                  onPressed: _isAnyBusy && !_isDownloadingFonts
-                      ? null
-                      : _handleDownloadProFontsFromTab,
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: _isDownloadingFonts
-                        ? Colors.redAccent
-                        : StudioTheme.current.accentSoft,
-                    side: BorderSide(
-                      color: (_isDownloadingFonts
-                              ? Colors.redAccent
-                              : StudioTheme.current.accent)
-                          .withAlpha(130),
-                    ),
-                  ),
-                  icon: Icon(
-                    _isDownloadingFonts
-                        ? Icons.stop_circle_rounded
-                        : Icons.cloud_download_rounded,
-                    size: 13.5,
-                  ),
-                  label: Text(
-                    _isDownloadingFonts
-                        ? 'Stop Font Download (${(_progress * 100).round()}%)'
-                        : 'Download Pro Font Pack (${StudioFontManager.proPackDownloadedCount}/${StudioFontManager.proPackTotalCount} • ~15 MB)',
-                    style: const TextStyle(fontSize: 10),
-                  ),
-                ),
-              ],
-              const SizedBox(height: 6),
-              Row(
-                children: [
-                  Expanded(
-                    child: StudioColorSwatchButton(
-                      label: 'Text Color',
-                      color: ColorUtils.parseColor(_captionStyle.textColorHex),
-                      enabled: !_isAnyBusy,
-                      onColorPicked: (c) => setState(() =>
-                          _captionStyle.textColorHex = ColorUtils.toHex(c)),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: StudioColorSwatchButton(
-                      label: 'Box Color',
-                      color: ColorUtils.parseColor(_captionStyle.bgColorHex,
-                          fallback: Colors.black),
-                      enabled: !_isAnyBusy,
-                      onColorPicked: (c) => setState(
-                          () => _captionStyle.bgColorHex = ColorUtils.toHex(c)),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Row(
-                children: [
-                  Expanded(
-                    child: StudioCompactToggle(
-                      label: 'Stroke',
-                      value: _captionStyle.hasStroke,
-                      activeColor: const Color(0xFF06B6D4),
-                      enabled: !_isAnyBusy,
-                      boxed: true,
-                      onChanged: (v) =>
-                          setState(() => _captionStyle.hasStroke = v),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: StudioCompactToggle(
-                      label: 'Urdu RTL',
-                      value: _captionStyle.isRtl,
-                      activeColor: const Color(0xFFFACC15),
-                      enabled: !_isAnyBusy,
-                      boxed: true,
-                      onChanged: (v) =>
-                          setState(() => _captionStyle.isRtl = v),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 5),
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text('Size: ${_captionStyle.fontSize.round()}px',
-                            style: const TextStyle(fontSize: 10)),
-                        Slider(
-                          value: _captionStyle.fontSize,
-                          min: 16,
-                          max: 48,
-                          activeColor: const Color(0xFF06B6D4),
-                          onChanged: _isAnyBusy
-                              ? null
-                              : (v) =>
-                                  setState(() => _captionStyle.fontSize = v),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text('Y-Pos: ${(_captionStyle.yPosition * 100).round()}%',
-                            style: const TextStyle(fontSize: 10)),
-                        Slider(
-                          value: _captionStyle.yPosition,
-                          min: 0.10,
-                          max: 0.92,
-                          activeColor: const Color(0xFFFACC15),
-                          onChanged: _isAnyBusy
-                              ? null
-                              : (v) =>
-                                  setState(() => _captionStyle.yPosition = v),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              if (_captions.isNotEmpty) ...[
-                Container(
-                  height: 150,
-                  padding: const EdgeInsets.all(5),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF0B1120),
-                    borderRadius: BorderRadius.circular(7),
-                    border: Border.all(color: Colors.white.withAlpha(16)),
-                  ),
-                  child: ListView.builder(
-                    itemCount: _captions.length,
-                    itemBuilder: (ctx, idx) {
-                      final cap = _captions[idx];
-                      final isSel = cap.id == _selectedCaptionId;
-                      return GestureDetector(
-                        onTap: () {
-                          _selectCaption(cap);
-                          _seekToSeconds(cap.startSec + 0.05);
-                        },
-                        child: Container(
-                          margin: const EdgeInsets.only(bottom: 5),
-                          padding: const EdgeInsets.all(6),
-                          decoration: BoxDecoration(
-                            color: isSel
-                                ? const Color(0xFFFACC15).withAlpha(24)
-                                : const Color(0xFF151E32),
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(
+                    child: ListView.builder(
+                      itemCount: editCaps.length,
+                      itemBuilder: (ctx, idx) {
+                        final cap = editCaps[idx];
+                        final isSel = cap.id == _selectedCaptionId;
+                        return GestureDetector(
+                          onTap: () {
+                            _selectCaption(cap, trackId: activeTrackId);
+                            _seekToSeconds(cap.startSec + 0.05);
+                          },
+                          child: Container(
+                            margin: const EdgeInsets.only(bottom: 5),
+                            padding: const EdgeInsets.all(6),
+                            decoration: BoxDecoration(
                               color: isSel
-                                  ? const Color(0xFFFACC15)
-                                  : Colors.white.withAlpha(12),
+                                  ? trackAccent.withAlpha(24)
+                                  : const Color(0xFF151E32),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                color: isSel
+                                    ? trackAccent
+                                    : Colors.white.withAlpha(12),
+                              ),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Text(
+                                  '$activeTrackId #${idx + 1}  ${cap.timecode}',
+                                  style: const TextStyle(
+                                      fontSize: 9,
+                                      fontFamily: 'Consolas',
+                                      color: Colors.white54),
+                                ),
+                                const SizedBox(height: 3),
+                                TextFormField(
+                                  key: ValueKey(
+                                      'list_cap_${activeTrackId}_${cap.id}_$_captionListRev'),
+                                  initialValue: cap.text,
+                                  maxLines: null,
+                                  textDirection: editStyle.isRtl
+                                      ? TextDirection.rtl
+                                      : TextDirection.ltr,
+                                  style: const TextStyle(fontSize: 11.5),
+                                  onChanged: (val) =>
+                                      setState(() => cap.text = val),
+                                ),
+                              ],
                             ),
                           ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Text(
-                                '#${idx + 1}  ${cap.timecode}',
-                                style: const TextStyle(
-                                    fontSize: 9,
-                                    fontFamily: 'Consolas',
-                                    color: Colors.white54),
-                              ),
-                              const SizedBox(height: 3),
-                              TextFormField(
-                                key: ValueKey('list_cap_${cap.id}_$_captionListRev'),
-                                initialValue: cap.text,
-                                maxLines: null,
-                                textDirection: _captionStyle.isRtl
-                                    ? TextDirection.rtl
-                                    : TextDirection.ltr,
-                                style: const TextStyle(fontSize: 11.5),
-                                onChanged: (val) =>
-                                    setState(() => cap.text = val),
-                              ),
-                            ],
-                          ),
-                        ),
-                      );
-                    },
+                        );
+                      },
+                    ),
                   ),
-                ),
-                const SizedBox(height: 6),
-                Row(
-                  children: [
-                    OutlinedButton.icon(
-                      onPressed: _isAnyBusy ? null : _handleSaveC1ToSrt,
-                      icon: const Icon(Icons.save_rounded, size: 12.5),
-                      label: const Text('Save .SRT'),
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: Colors.amberAccent,
-                          side: BorderSide(
-                              color: Colors.amberAccent.withAlpha(110)),
-                        ),
-                        onPressed: (_isAnyBusy || !hasVideos)
-                            ? null
-                            : _handleDirectBurnC1Captions,
-                        icon: const Icon(Icons.local_fire_department_rounded,
-                            size: 13),
-                        label: const Text('Burn C1 Now'),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: _isAnyBusy ? null : _handleSaveC1ToSrt,
+                        icon: const Icon(Icons.save_rounded, size: 12.5),
+                        label: Text('Save $activeTrackId .SRT'),
                       ),
-                    ),
-                  ],
-                ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: Colors.amberAccent,
+                            side: BorderSide(
+                                color: Colors.amberAccent.withAlpha(110)),
+                          ),
+                          onPressed: (_isAnyBusy || !hasVideos)
+                              ? null
+                              : _handleDirectBurnC1Captions,
+                          icon: const Icon(Icons.local_fire_department_rounded,
+                              size: 13),
+                          label: Text(_extraCaptionTracks.isEmpty
+                              ? 'Burn C1 Now'
+                              : 'Burn All Captions'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
               ],
-            ],
-          ),
-          accent: const Color(0xFFFACC15),
-        ),
+            ),
+            accent: trackAccent,
+          );
+        }(),
         _buildToolCard(
           isEditingTextLayer
               ? 'Edit Text (${selLayer.name})'
