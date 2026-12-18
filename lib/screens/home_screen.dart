@@ -362,6 +362,9 @@ class _HomeScreenState extends State<HomeScreen>
   StreamSubscription<Duration>? _posSub;
   StreamSubscription<Duration>? _durSub;
   StreamSubscription<bool>? _playSub;
+  StreamSubscription<bool>? _compSub;
+  String? _playingClipId;
+  bool _isSwitchingClip = false;
 
   Duration _currentPos = Duration.zero;
   Duration _totalDur = const Duration(seconds: 30);
@@ -4050,23 +4053,50 @@ class _HomeScreenState extends State<HomeScreen>
 
     _posSub = _player.stream.position.listen((pos) {
       if (!mounted) return;
+      if (_isSwitchingClip) return;
       if (DateTime.now().isBefore(_seekLockUntil)) return;
       if (_virtualPlayTimer != null && _virtualPlayTimer!.isActive) return;
-      if (_isPlaying) {
-        setState(() => _currentPos = pos);
+      if (!_isPlaying) return;
+
+      if (_clips.isNotEmpty) {
+        final curClip = _currentPlayingClip();
+        if (curClip != null) {
+          final localSec = pos.inMilliseconds / 1000.0;
+          final globalSec =
+              (curClip.startSec + (localSec - curClip.trimStartSec))
+                  .clamp(curClip.startSec, curClip.endSec);
+          setState(() {
+            _currentPos = Duration(milliseconds: (globalSec * 1000).round());
+          });
+          if (globalSec >= curClip.endSec - 0.06) {
+            _advancePlaybackAfterClip(curClip);
+          }
+          return;
+        }
       }
+      setState(() => _currentPos = pos);
     });
     _durSub = _player.stream.duration.listen((dur) {
       if (mounted && dur.inMilliseconds > 0) setState(() => _totalDur = dur);
     });
     _playSub = _player.stream.playing.listen((playing) {
       if (!mounted) return;
+      if (_isSwitchingClip) return;
       if (!playing &&
           _virtualPlayTimer != null &&
           _virtualPlayTimer!.isActive) {
         return;
       }
       setState(() => _isPlaying = playing);
+    });
+    _compSub = _player.stream.completed.listen((completed) {
+      if (!mounted || !completed || !_isPlaying || _isSwitchingClip) return;
+      if (_clips.isNotEmpty) {
+        final curClip = _currentPlayingClip();
+        if (curClip != null) {
+          _advancePlaybackAfterClip(curClip);
+        }
+      }
     });
   }
 
@@ -4079,6 +4109,7 @@ class _HomeScreenState extends State<HomeScreen>
     _posSub?.cancel();
     _durSub?.cancel();
     _playSub?.cancel();
+    _compSub?.cancel();
     _player.dispose();
     _propTextController.dispose();
     _startController.dispose();
@@ -6277,14 +6308,70 @@ class _HomeScreenState extends State<HomeScreen>
     setState(() {
       _clips.add(newClip);
       _selectedClipId = newClip.id;
+      _playingClipId = newClip.id;
       _selectedClipTarget = 'video';
       _selectedLayerId = null;
       _selectedCaptionId = null;
       _selectedTab = 0;
+      _currentPos = Duration(milliseconds: (newClip.startSec * 1000).round());
       _statusMessage = 'Added to Timeline (V1 + A1): ${newClip.name}';
     });
 
-    await _loadPreview(path, autoPlay: autoPlay);
+    await _loadPreview(path, autoPlay: autoPlay, clipId: newClip.id);
+  }
+
+  /// Replaces an existing V1 clip IN-PLACE with a newly processed video (e.g. Punch Zoom,
+  /// Ken Burns, Freeze Frame, Auto Jump-Cut) while keeping BOTH original & new clips in Resources,
+  /// shifting any following clips cleanly, and preserving 1-Click Ctrl+Z Undo!
+  Future<void> _replaceClipInTimeline(
+    VideoClipItem targetClip,
+    String newPath, {
+    bool autoPlay = true,
+  }) async {
+    if (!File(newPath).existsSync()) return;
+    _addFileToMediaPool(newPath);
+
+    final newDur = await ClipService.probeDurationSec(newPath);
+    if (!mounted) return;
+
+    final idx = _clips.indexWhere((c) => c.id == targetClip.id);
+    if (idx == -1) {
+      await _addMediaToTimeline(newPath, autoPlay: autoPlay);
+      return;
+    }
+
+    _pushHistory();
+    final oldEnd = targetClip.endSec;
+    final deltaDur = newDur - targetClip.durationSec;
+
+    setState(() {
+      final clip = _clips[idx];
+      clip.path = newPath;
+      clip.name = p.basename(newPath);
+      clip.trimStartSec = 0.0;
+      clip.durationSec = newDur;
+      clip.sourceDurationSec = newDur;
+
+      // Shift subsequent clips cleanly so there is never an overlap or broken gap
+      if (deltaDur.abs() > 0.02) {
+        for (int i = 0; i < _clips.length; i++) {
+          if (i == idx) continue;
+          if (_clips[i].startSec >= oldEnd - 0.05) {
+            _clips[i].startSec =
+                (_clips[i].startSec + deltaDur).clamp(0.0, 99999.0);
+          }
+        }
+      }
+
+      _selectedClipId = clip.id;
+      _playingClipId = clip.id;
+      _selectedClipTarget = 'video';
+      _selectedLayerId = null;
+      _selectedCaptionId = null;
+      _currentPos = Duration(milliseconds: (clip.startSec * 1000).round());
+    });
+
+    await _loadPreview(newPath, autoPlay: autoPlay, clipId: targetClip.id);
   }
 
   /// Moves a V1 clip up to V2, or an A1 clip audio down to A2
@@ -6908,11 +6995,30 @@ class _HomeScreenState extends State<HomeScreen>
           ? 'Selected Audio (A1): ${clip.name}'
           : 'Selected Video (V1): ${clip.name}';
     });
-    if (_previewPath != clip.path) {
-      await _loadPreview(clip.path, autoPlay: false);
+    final playheadInside =
+        _currentSec >= clip.startSec - 0.05 && _currentSec <= clip.endSec + 0.05;
+    final targetGlobal = playheadInside ? _currentSec : clip.startSec;
+    final localSec =
+        (targetGlobal - clip.startSec + clip.trimStartSec)
+            .clamp(0.0, math.max(0.0, clip.sourceDurationSec - 0.05));
+    if (!playheadInside && mounted) {
+      setState(() {
+        _currentPos = Duration(milliseconds: (targetGlobal * 1000).round());
+      });
+    }
+    if (_previewPath != clip.path || _playingClipId != clip.id) {
+      await _loadPreview(
+        clip.path,
+        autoPlay: false,
+        clipId: clip.id,
+        seekLocalSec: localSec,
+      );
+    } else if (playheadInside) {
+      _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 250));
+      await _player.seek(Duration(milliseconds: (localSec * 1000).round()));
     }
     _player.setVolume(
-        (!clip.hasAudio || clip.isAudioMuted) ? 0.0 : _volume * clip.volume);
+        (!clip.hasAudio || clip.isAudioMuted) ? 0.0 : (_volume * clip.volume).clamp(0.0, 100.0));
     _player.setRate(clip.speed);
   }
 
@@ -7222,10 +7328,116 @@ class _HomeScreenState extends State<HomeScreen>
     return _multiplyColorMatrices(blendedLut, baseMat);
   }
 
-  Future<void> _loadPreview(String path, {bool autoPlay = false}) async {
+  VideoClipItem? _clipAtTime(double t) {
+    for (final c in _clips) {
+      if (t >= c.startSec - 0.02 && t < c.endSec - 0.01) {
+        return c;
+      }
+    }
+    for (final c in _clips) {
+      if (t >= c.startSec - 0.02 && t <= c.endSec + 0.02) {
+        return c;
+      }
+    }
+    return null;
+  }
+
+  VideoClipItem? _currentPlayingClip() {
+    if (_playingClipId != null) {
+      for (final c in _clips) {
+        if (c.id == _playingClipId) return c;
+      }
+    }
+    final atPlayhead = _clipAtTime(_currentSec);
+    if (atPlayhead != null) return atPlayhead;
+    if (_previewPath != null) {
+      for (final c in _clips) {
+        if (c.path == _previewPath) return c;
+      }
+    }
+    return _clips.isNotEmpty ? _clips.first : null;
+  }
+
+  VideoClipItem? _nextClipAfter(double afterSec, {String? excludeId}) {
+    final sorted = List<VideoClipItem>.from(_clips)
+      ..sort((a, b) => a.startSec.compareTo(b.startSec));
+    for (final c in sorted) {
+      if (excludeId != null && c.id == excludeId) continue;
+      if (c.startSec >= afterSec - 0.08) return c;
+    }
+    return null;
+  }
+
+  Future<void> _advancePlaybackAfterClip(VideoClipItem finishedClip) async {
+    if (_isSwitchingClip || !mounted || !_isPlaying) return;
+    final nextClip = _nextClipAfter(finishedClip.endSec, excludeId: finishedClip.id);
+    if (nextClip != null) {
+      // Seamless handoff if next clip sits immediately after finishedClip
+      if (nextClip.startSec <= finishedClip.endSec + 0.15) {
+        setState(() {
+          _currentPos =
+              Duration(milliseconds: (nextClip.startSec * 1000).round());
+        });
+        await _loadPreview(
+          nextClip.path,
+          autoPlay: true,
+          clipId: nextClip.id,
+          seekLocalSec: nextClip.trimStartSec,
+        );
+        return;
+      }
+      // Gap between clips -> pause video and let virtual timer cross the gap into nextClip
+      await _player.pause();
+      setState(() {
+        _currentPos =
+            Duration(milliseconds: (finishedClip.endSec * 1000).round());
+      });
+      _startVirtualPlayback();
+      return;
+    }
+
+    // No more clips on V1 -> if captions/layers extend further, finish with virtual timer
+    final endSec = _playableTimelineEndSec;
+    if (endSec > finishedClip.endSec + 0.25) {
+      await _player.pause();
+      _startVirtualPlayback();
+      return;
+    }
+
+    _stopVirtualPlayback();
+    await _player.pause();
+    if (mounted) {
+      setState(() {
+        _currentPos =
+            Duration(milliseconds: (finishedClip.endSec * 1000).round());
+        _isPlaying = false;
+      });
+    }
+  }
+
+  Future<void> _loadPreview(
+    String path, {
+    bool autoPlay = false,
+    String? clipId,
+    double seekLocalSec = 0.0,
+  }) async {
     if (!File(path).existsSync()) return;
     final wasEmpty = _previewPath == null;
-    setState(() => _previewPath = path);
+    _isSwitchingClip = true;
+    _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 450));
+    setState(() {
+      _previewPath = path;
+      if (clipId != null) {
+        _playingClipId = clipId;
+      } else {
+        for (final c in _clips) {
+          if (c.path == path) {
+            _playingClipId = c.id;
+            break;
+          }
+        }
+      }
+    });
 
     AiToolsService.probeFps(path).then((fps) {
       if (mounted && _previewPath == path) {
@@ -7242,14 +7454,34 @@ class _HomeScreenState extends State<HomeScreen>
       }
     });
 
-    await WidgetsBinding.instance.endOfFrame;
-    if (wasEmpty) {
-      await Future.delayed(const Duration(milliseconds: 120));
-    }
-    if (!mounted || _previewPath != path) return;
+    try {
+      await WidgetsBinding.instance.endOfFrame;
+      if (wasEmpty) {
+        await Future.delayed(const Duration(milliseconds: 120));
+      }
+      if (!mounted || _previewPath != path) return;
 
-    await _player.open(Media(path), play: autoPlay);
-    await _player.setVolume(_volume);
+      await _player.open(Media(path), play: autoPlay);
+      final activeClip = _currentPlayingClip();
+      final effVol = (activeClip != null &&
+              (!activeClip.hasAudio || activeClip.isAudioMuted))
+          ? 0.0
+          : (_volume * (activeClip?.volume ?? 1.0)).clamp(0.0, 100.0);
+      await _player.setVolume(effVol);
+      if (activeClip != null && (activeClip.speed - 1.0).abs() > 0.01) {
+        await _player.setRate(activeClip.speed);
+      }
+      if (seekLocalSec > 0.05) {
+        await Future.delayed(const Duration(milliseconds: 60));
+        if (!mounted || _previewPath != path) return;
+        await _player.seek(Duration(milliseconds: (seekLocalSec * 1000).round()));
+      }
+      if (autoPlay && mounted) {
+        setState(() => _isPlaying = true);
+      }
+    } finally {
+      _isSwitchingClip = false;
+    }
   }
 
   void _stopVirtualPlayback() {
@@ -7258,7 +7490,7 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   double get _playableTimelineEndSec {
-    double maxEnd = _totalDur.inMilliseconds / 1000.0;
+    double maxEnd = _clips.isEmpty ? (_totalDur.inMilliseconds / 1000.0) : 0.0;
     for (final c in _clips) {
       if (c.endSec > maxEnd) maxEnd = c.endSec;
     }
@@ -7289,7 +7521,29 @@ class _HomeScreenState extends State<HomeScreen>
         return;
       }
       final nextMs = _currentPos.inMilliseconds + 33;
+      final nextSec = nextMs / 1000.0;
       final maxMs = (endSec * 1000).round();
+
+      // If playhead enters a V1 clip after a gap, hand off back to real video player!
+      if (_clips.isNotEmpty && !_isSwitchingClip) {
+        final enteredClip = _clipAtTime(nextSec);
+        if (enteredClip != null &&
+            (enteredClip.sourceDurationSec >= enteredClip.durationSec - 0.15)) {
+          timer.cancel();
+          _virtualPlayTimer = null;
+          setState(() => _currentPos = Duration(milliseconds: nextMs));
+          final localSec = (nextSec - enteredClip.startSec + enteredClip.trimStartSec)
+              .clamp(0.0, math.max(0.0, enteredClip.sourceDurationSec - 0.05));
+          _loadPreview(
+            enteredClip.path,
+            autoPlay: true,
+            clipId: enteredClip.id,
+            seekLocalSec: localSec,
+          );
+          return;
+        }
+      }
+
       if (nextMs >= maxMs) {
         timer.cancel();
         _virtualPlayTimer = null;
@@ -7315,7 +7569,59 @@ class _HomeScreenState extends State<HomeScreen>
       return;
     }
 
-    String? targetPath = _previewPath ?? _activePreviewClip?.path;
+    // 1. Multi-Clip V1 Timeline Playback (Handles 1, 2, or N sequential clips + gaps!)
+    if (_clips.isNotEmpty) {
+      final endSec = _playableTimelineEndSec;
+      double playAtSec = _currentSec;
+      if (playAtSec >= endSec - 0.08) {
+        playAtSec = 0.0;
+        setState(() => _currentPos = Duration.zero);
+      }
+
+      final clip = _clipAtTime(playAtSec);
+      if (clip != null) {
+        final isStretchedBlack =
+            clip.durationSec > clip.sourceDurationSec + 0.35;
+        final rawLocal = playAtSec - clip.startSec + clip.trimStartSec;
+        final localSec = isStretchedBlack && clip.sourceDurationSec > 0.2
+            ? (rawLocal % clip.sourceDurationSec)
+            : rawLocal.clamp(0.0, math.max(0.0, clip.sourceDurationSec - 0.05));
+
+        final needsSwitch = _previewPath != clip.path ||
+            _playingClipId != clip.id ||
+            _player.state.playlist.medias.isEmpty;
+
+        if (isStretchedBlack) {
+          _startVirtualPlayback();
+        }
+        if (needsSwitch) {
+          await _loadPreview(
+            clip.path,
+            autoPlay: true,
+            clipId: clip.id,
+            seekLocalSec: localSec,
+          );
+        } else {
+          _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 250));
+          await _player.seek(Duration(milliseconds: (localSec * 1000).round()));
+          final effVol = (!clip.hasAudio || clip.isAudioMuted)
+              ? 0.0
+              : (_volume * clip.volume).clamp(0.0, 100.0);
+          await _player.setVolume(effVol);
+          await _player.setRate(clip.speed);
+          setState(() => _isPlaying = true);
+          await _player.play();
+        }
+        return;
+      }
+
+      // Playhead is in a gap between clips -> run virtual timer until next clip
+      _startVirtualPlayback();
+      return;
+    }
+
+    // 2. Fallback: Audio-only or single preview file without V1 clips
+    String? targetPath = _previewPath;
     if (targetPath == null) {
       for (final l in _layers) {
         if (l.type == 'audio' && File(l.content).existsSync()) {
@@ -7332,19 +7638,6 @@ class _HomeScreenState extends State<HomeScreen>
       return;
     }
 
-    final playerMaxSec =
-        (_totalDur.inMilliseconds / 1000.0).clamp(0.1, 99999.0);
-    final playableEnd = _playableTimelineEndSec;
-
-    if (playableEnd > playerMaxSec + 0.35 || _currentSec >= playerMaxSec - 0.1) {
-      _startVirtualPlayback();
-      if (_currentSec < playerMaxSec - 0.1) {
-        await _player.seek(_currentPos);
-        await _player.play();
-      }
-      return;
-    }
-
     if (_player.state.completed) {
       await _player.seek(Duration.zero);
       setState(() => _currentPos = Duration.zero);
@@ -7357,12 +7650,42 @@ class _HomeScreenState extends State<HomeScreen>
         (_totalDur.inMilliseconds / 1000.0).clamp(0.1, 99999.0);
     final timelineMaxSec = math.max(_totalSec, playerMaxSec);
     final clamped = sec.clamp(0.0, timelineMaxSec).toDouble();
-    _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 300));
+    final wasPlaying = _isPlaying;
+    _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 350));
     if (mounted) {
       setState(() {
         _currentPos = Duration(milliseconds: (clamped * 1000).round());
       });
     }
+
+    if (_clips.isNotEmpty) {
+      final clip = _clipAtTime(clamped);
+      if (clip != null) {
+        final rawLocal = clamped - clip.startSec + clip.trimStartSec;
+        final localSec = (clip.durationSec > clip.sourceDurationSec + 0.35 &&
+                clip.sourceDurationSec > 0.2)
+            ? (rawLocal % clip.sourceDurationSec)
+            : rawLocal.clamp(0.0, math.max(0.0, clip.sourceDurationSec - 0.05));
+
+        if (_previewPath != clip.path ||
+            _playingClipId != clip.id ||
+            _player.state.playlist.medias.isEmpty) {
+          await _loadPreview(
+            clip.path,
+            autoPlay: wasPlaying,
+            clipId: clip.id,
+            seekLocalSec: localSec,
+          );
+        } else {
+          await _player.seek(Duration(milliseconds: (localSec * 1000).round()));
+        }
+        return;
+      } else {
+        await _player.pause();
+        return;
+      }
+    }
+
     if (_previewPath != null && _player.state.playlist.medias.isNotEmpty) {
       final playerTargetSec = clamped <= playerMaxSec
           ? clamped
@@ -8324,10 +8647,10 @@ class _HomeScreenState extends State<HomeScreen>
       _addFileToMediaPool(out);
       setState(() {
         _lastOutputPath = out;
-        _statusMessage = 'Retention Punch-In ready: ${p.basename(out)}';
+        _statusMessage = 'Retention Punch-In applied: ${p.basename(out)} (Original kept in Resources • Ctrl+Z Undo)';
         _showStatusCard = true;
       });
-      await _addMediaToTimeline(out, autoPlay: true);
+      await _replaceClipInTimeline(activeClip, out, autoPlay: true);
     } catch (e) {
       if (mounted) _setStatus('Retention Punch-In Error: $e');
     } finally {
@@ -8339,7 +8662,9 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   double _computeLiveFadeOpacity() {
-    final dur = _totalDur.inMilliseconds / 1000.0;
+    final dur = _clips.isNotEmpty
+        ? _playableTimelineEndSec
+        : (_totalDur.inMilliseconds / 1000.0);
     if (dur <= 0.1) return 0.0;
     double fadeOp = 0.0;
     if (_fadeInSec > 0.05 && _currentSec < _fadeInSec) {
@@ -8461,10 +8786,10 @@ class _HomeScreenState extends State<HomeScreen>
       _addFileToMediaPool(out);
       setState(() {
         _lastOutputPath = out;
-        _statusMessage = 'Ken Burns Zoom ready: ${p.basename(out)}';
+        _statusMessage = 'Ken Burns Zoom applied: ${p.basename(out)} (Original kept in Resources • Ctrl+Z Undo)';
         _showStatusCard = true;
       });
-      await _addMediaToTimeline(out, autoPlay: true);
+      await _replaceClipInTimeline(activeClip, out, autoPlay: true);
     } catch (e) {
       if (mounted) _setStatus('Ken Burns Error: $e');
     } finally {
@@ -8478,7 +8803,8 @@ class _HomeScreenState extends State<HomeScreen>
   Future<void> _handleInsertFreezeFrame() async {
     final activeClip = _activePreviewClip;
     if (activeClip == null || _isAnyBusy) return;
-    final atSec = _currentSec;
+    final atSec = (_currentSec - activeClip.startSec + activeClip.trimStartSec)
+        .clamp(0.1, math.max(0.2, activeClip.durationSec - 0.1));
     setState(() {
       _isProcessing = true;
       _showStatusCard = true;
@@ -8501,10 +8827,10 @@ class _HomeScreenState extends State<HomeScreen>
       setState(() {
         _lastOutputPath = out;
         _statusMessage =
-            'Freeze Frame (${_freezeHoldSec.toStringAsFixed(1)}s) inserted at ${atSec.toStringAsFixed(1)}s: ${p.basename(out)}';
+            'Freeze Frame (${_freezeHoldSec.toStringAsFixed(1)}s) inserted at ${atSec.toStringAsFixed(1)}s: ${p.basename(out)} (Ctrl+Z Undo)';
         _showStatusCard = true;
       });
-      await _addMediaToTimeline(out, autoPlay: true);
+      await _replaceClipInTimeline(activeClip, out, autoPlay: true);
     } catch (e) {
       if (mounted) _setStatus('Freeze Frame Error: $e');
     } finally {
@@ -8546,10 +8872,10 @@ class _HomeScreenState extends State<HomeScreen>
       setState(() {
         _lastOutputPath = res.outputPath;
         _statusMessage =
-            'Jump-Cut Done! Removed ${res.cutsRemoved} pause(s) • Saved ${res.secondsSaved.toStringAsFixed(1)}s (${p.basename(res.outputPath)})';
+            'Jump-Cut Done! Removed ${res.cutsRemoved} pause(s) • Saved ${res.secondsSaved.toStringAsFixed(1)}s (${p.basename(res.outputPath)} • Ctrl+Z Undo)';
         _showStatusCard = true;
       });
-      await _addMediaToTimeline(res.outputPath, autoPlay: true);
+      await _replaceClipInTimeline(activeClip, res.outputPath, autoPlay: true);
     } catch (e) {
       if (mounted) _setStatus('Auto Jump-Cut: $e');
     } finally {
@@ -13735,26 +14061,26 @@ class _HomeScreenState extends State<HomeScreen>
                                                                   ),
                                                                 ),
                                                               if (_cinematicBarsEnabled &&
-                                                                  _cinematicBarsRatio > 0.01)
-                                                                Positioned.fill(
-                                                                  child: IgnorePointer(
-                                                                    child: Column(
-                                                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                                                      children: [
-                                                                        Container(
-                                                                          width: double.infinity,
-                                                                          height: canvasH * _cinematicBarsRatio.clamp(0.04, 0.25),
-                                                                          color: Colors.black,
-                                                                        ),
-                                                                        Container(
-                                                                          width: double.infinity,
-                                                                          height: canvasH * _cinematicBarsRatio.clamp(0.04, 0.25),
-                                                                          color: Colors.black,
-                                                                        ),
-                                                                      ],
-                                                                    ),
+                                                                  _cinematicBarsRatio > 0.01) ...[
+                                                                Positioned(
+                                                                  top: -1,
+                                                                  left: -1,
+                                                                  right: -1,
+                                                                  height: (canvasH * _cinematicBarsRatio.clamp(0.04, 0.22)).ceilToDouble() + 1.0,
+                                                                  child: const IgnorePointer(
+                                                                    child: ColoredBox(color: Colors.black),
                                                                   ),
                                                                 ),
+                                                                Positioned(
+                                                                  bottom: -1,
+                                                                  left: -1,
+                                                                  right: -1,
+                                                                  height: (canvasH * _cinematicBarsRatio.clamp(0.04, 0.22)).ceilToDouble() + 1.0,
+                                                                  child: const IgnorePointer(
+                                                                    child: ColoredBox(color: Colors.black),
+                                                                  ),
+                                                                ),
+                                                              ],
                                                               () {
                                                                 final fadeOp = _computeLiveFadeOpacity();
                                                                 if (fadeOp <= 0.01) return const SizedBox.shrink();
