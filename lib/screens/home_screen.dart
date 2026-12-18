@@ -396,6 +396,8 @@ class _HomeScreenState extends State<HomeScreen>
   String _selectedTransition = 'dissolve';
   double _transitionDuration = 1.0;
   int _selectedCutIndex = 0;
+  String _transitionCategory = 'all'; // all, fades, slides, wipes, zoom, creative
+  bool _isDraggingTransition = false;
   final Map<int, String> _perCutTransitions = {};
   final Map<int, double> _perCutDurations = {};
 
@@ -460,6 +462,7 @@ class _HomeScreenState extends State<HomeScreen>
   double _lutIntensity = 1.0;
   String _kenBurnsMode = 'zoom_in';
   double _kenBurnsAmount = 15.0;
+  double _kenBurnsImageDurSec = 5.0;
   double _freezeHoldSec = 2.0;
 
   double _selectedSpeed = 2.0;
@@ -502,6 +505,41 @@ class _HomeScreenState extends State<HomeScreen>
     final ext = p.extension(_previewPath!).toLowerCase();
     return const {'.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'}
         .contains(ext);
+  }
+
+  bool get _hasTimelineContent =>
+      _clips.isNotEmpty ||
+      _layers.any((l) => l.type != 'empty_video' && l.type != 'empty_audio') ||
+      _captions.isNotEmpty ||
+      _extraCaptionTracks.any((t) => t.captions.isNotEmpty);
+
+  bool _isBlackVideoClip(VideoClipItem clip) {
+    final lower = p.basename(clip.path).toLowerCase();
+    return lower.startsWith('black_video_') ||
+        lower.startsWith('color_matte_') ||
+        clip.name.toLowerCase().startsWith('black video');
+  }
+
+  /// Smart Ken Burns target:
+  /// 1) If an Image Layer is selected -> animate that Image!
+  /// 2) If there is NO real video clip (empty V1 or only a Black Video canvas) and an Image Layer exists -> animate that Image!
+  /// 3) Otherwise -> returns null so Ken Burns targets the selected V1 Video Clip.
+  TimelineLayer? get _activeKenBurnsImageLayer {
+    final sel = _selectedLayer;
+    if (sel != null && sel.type == 'image' && File(sel.content).existsSync()) {
+      return sel;
+    }
+    final activeClip = _activePreviewClip;
+    final onlyBlackOrEmpty =
+        activeClip == null || _isBlackVideoClip(activeClip);
+    if (onlyBlackOrEmpty) {
+      for (final l in _layers.reversed) {
+        if (l.type == 'image' && File(l.content).existsSync()) {
+          return l;
+        }
+      }
+    }
+    return null;
   }
 
   void _syncSpinner() {
@@ -4064,7 +4102,8 @@ class _HomeScreenState extends State<HomeScreen>
           final localSec = pos.inMilliseconds / 1000.0;
           final globalSec =
               (curClip.startSec + (localSec - curClip.trimStartSec))
-                  .clamp(curClip.startSec, curClip.endSec);
+                  .clamp(curClip.startSec, curClip.endSec)
+                  .toDouble();
           setState(() {
             _currentPos = Duration(milliseconds: (globalSec * 1000).round());
           });
@@ -6266,7 +6305,7 @@ class _HomeScreenState extends State<HomeScreen>
         startSec: _currentSec,
         endSec: _currentSec + 5.0,
         position: 'center',
-        size: 180,
+        size: 500,
       );
       setState(() {
         _layers.add(newLayer);
@@ -6698,7 +6737,7 @@ class _HomeScreenState extends State<HomeScreen>
         startSec: _currentSec,
         endSec: _currentSec + 5.0,
         position: 'center',
-        size: 180,
+        size: 500,
       );
       setState(() {
         _layers[idx] = filled;
@@ -7000,7 +7039,8 @@ class _HomeScreenState extends State<HomeScreen>
     final targetGlobal = playheadInside ? _currentSec : clip.startSec;
     final localSec =
         (targetGlobal - clip.startSec + clip.trimStartSec)
-            .clamp(0.0, math.max(0.0, clip.sourceDurationSec - 0.05));
+            .clamp(0.0, math.max<double>(0.0, clip.sourceDurationSec - 0.05))
+            .toDouble();
     if (!playheadInside && mounted) {
       setState(() {
         _currentPos = Duration(milliseconds: (targetGlobal * 1000).round());
@@ -7018,7 +7058,7 @@ class _HomeScreenState extends State<HomeScreen>
       await _player.seek(Duration(milliseconds: (localSec * 1000).round()));
     }
     _player.setVolume(
-        (!clip.hasAudio || clip.isAudioMuted) ? 0.0 : (_volume * clip.volume).clamp(0.0, 100.0));
+        (!clip.hasAudio || clip.isAudioMuted) ? 0.0 : (_volume * clip.volume).clamp(0.0, 100.0).toDouble());
     _player.setRate(clip.speed);
   }
 
@@ -7466,7 +7506,7 @@ class _HomeScreenState extends State<HomeScreen>
       final effVol = (activeClip != null &&
               (!activeClip.hasAudio || activeClip.isAudioMuted))
           ? 0.0
-          : (_volume * (activeClip?.volume ?? 1.0)).clamp(0.0, 100.0);
+          : (_volume * (activeClip?.volume ?? 1.0)).clamp(0.0, 100.0).toDouble();
       await _player.setVolume(effVol);
       if (activeClip != null && (activeClip.speed - 1.0).abs() > 0.01) {
         await _player.setRate(activeClip.speed);
@@ -7490,7 +7530,9 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   double get _playableTimelineEndSec {
-    double maxEnd = _clips.isEmpty ? (_totalDur.inMilliseconds / 1000.0) : 0.0;
+    double maxEnd = (_clips.isEmpty && _previewPath != null)
+        ? (_totalDur.inMilliseconds / 1000.0)
+        : 0.0;
     for (final c in _clips) {
       if (c.endSec > maxEnd) maxEnd = c.endSec;
     }
@@ -7503,6 +7545,11 @@ class _HomeScreenState extends State<HomeScreen>
     }
     for (final cap in _captions) {
       if (cap.endSec > maxEnd) maxEnd = cap.endSec;
+    }
+    for (final tr in _extraCaptionTracks) {
+      for (final cap in tr.captions) {
+        if (cap.endSec > maxEnd) maxEnd = cap.endSec;
+      }
     }
     return math.max(maxEnd, 5.0);
   }
@@ -7533,7 +7580,8 @@ class _HomeScreenState extends State<HomeScreen>
           _virtualPlayTimer = null;
           setState(() => _currentPos = Duration(milliseconds: nextMs));
           final localSec = (nextSec - enteredClip.startSec + enteredClip.trimStartSec)
-              .clamp(0.0, math.max(0.0, enteredClip.sourceDurationSec - 0.05));
+              .clamp(0.0, math.max<double>(0.0, enteredClip.sourceDurationSec - 0.05))
+              .toDouble();
           _loadPreview(
             enteredClip.path,
             autoPlay: true,
@@ -7583,9 +7631,10 @@ class _HomeScreenState extends State<HomeScreen>
         final isStretchedBlack =
             clip.durationSec > clip.sourceDurationSec + 0.35;
         final rawLocal = playAtSec - clip.startSec + clip.trimStartSec;
-        final localSec = isStretchedBlack && clip.sourceDurationSec > 0.2
+        final localSec = (isStretchedBlack && clip.sourceDurationSec > 0.2
             ? (rawLocal % clip.sourceDurationSec)
-            : rawLocal.clamp(0.0, math.max(0.0, clip.sourceDurationSec - 0.05));
+            : rawLocal.clamp(0.0, math.max<double>(0.0, clip.sourceDurationSec - 0.05)))
+            .toDouble();
 
         final needsSwitch = _previewPath != clip.path ||
             _playingClipId != clip.id ||
@@ -7606,7 +7655,7 @@ class _HomeScreenState extends State<HomeScreen>
           await _player.seek(Duration(milliseconds: (localSec * 1000).round()));
           final effVol = (!clip.hasAudio || clip.isAudioMuted)
               ? 0.0
-              : (_volume * clip.volume).clamp(0.0, 100.0);
+              : (_volume * clip.volume).clamp(0.0, 100.0).toDouble();
           await _player.setVolume(effVol);
           await _player.setRate(clip.speed);
           setState(() => _isPlaying = true);
@@ -7630,7 +7679,12 @@ class _HomeScreenState extends State<HomeScreen>
         }
       }
     }
-    if (targetPath == null || !File(targetPath).existsSync()) return;
+    if (targetPath == null || !File(targetPath).existsSync()) {
+      if (_hasTimelineContent) {
+        _startVirtualPlayback();
+      }
+      return;
+    }
 
     final hasLoadedMedia = _player.state.playlist.medias.isNotEmpty;
     if (!hasLoadedMedia) {
@@ -7662,10 +7716,11 @@ class _HomeScreenState extends State<HomeScreen>
       final clip = _clipAtTime(clamped);
       if (clip != null) {
         final rawLocal = clamped - clip.startSec + clip.trimStartSec;
-        final localSec = (clip.durationSec > clip.sourceDurationSec + 0.35 &&
+        final localSec = ((clip.durationSec > clip.sourceDurationSec + 0.35 &&
                 clip.sourceDurationSec > 0.2)
             ? (rawLocal % clip.sourceDurationSec)
-            : rawLocal.clamp(0.0, math.max(0.0, clip.sourceDurationSec - 0.05));
+            : rawLocal.clamp(0.0, math.max<double>(0.0, clip.sourceDurationSec - 0.05)))
+            .toDouble();
 
         if (_previewPath != clip.path ||
             _playingClipId != clip.id ||
@@ -7696,7 +7751,7 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _stepFrames(int frames) async {
-    if (_previewPath == null) return;
+    if (_previewPath == null && !_hasTimelineContent) return;
     if (_isPlaying) {
       await _player.pause();
     }
@@ -7869,7 +7924,7 @@ class _HomeScreenState extends State<HomeScreen>
     final textCtrl = TextEditingController(text: _textController.text);
     String? pickedFile;
     String pos = 'center';
-    double size = type == 'image' ? 180 : 48;
+    double size = type == 'image' ? 500 : 48;
 
     if (type == 'image') {
       final res = await FilePicker.platform.pickFiles(type: FileType.image);
@@ -7962,7 +8017,7 @@ class _HomeScreenState extends State<HomeScreen>
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text(type == 'image' ? 'Width (px):' : 'Font Size:',
+                      Text(type == 'image' ? 'Size (500 = Full Frame):' : 'Font Size:',
                           style: const TextStyle(fontSize: 11)),
                       Text('${size.round()}',
                           style: const TextStyle(fontSize: 11)),
@@ -7971,7 +8026,7 @@ class _HomeScreenState extends State<HomeScreen>
                   Slider(
                     value: size,
                     min: type == 'image' ? 50 : 20,
-                    max: type == 'image' ? 600 : 120,
+                    max: type == 'image' ? 2000 : 120,
                     activeColor: const Color(0xFF06B6D4),
                     onChanged: (v) => setDialogState(() => size = v),
                   ),
@@ -8266,12 +8321,54 @@ class _HomeScreenState extends State<HomeScreen>
       _isProcessing = true;
       _showStatusCard = true;
       _progress = 0.0;
-      _statusMessage = 'Exporting ($resLabel)...';
+      _statusMessage = _clips.length > 1
+          ? 'Stitching ${_clips.length} V1 clips + transitions...'
+          : 'Exporting ($resLabel)...';
     });
     _syncSpinner();
+    Directory? tempStitchDir;
     try {
+      String baseVideoPath = activeClip.path;
+      double? baseDurOverride = activeClip.durationSec;
+
+      if (_clips.length >= 2) {
+        final sortedClips = List<VideoClipItem>.from(_clips)
+          ..sort((a, b) => a.startSec.compareTo(b.startSec));
+        final cutCount = sortedClips.length - 1;
+        final cutTransList = [
+          for (int i = 0; i < cutCount; i++) _perCutTransitions[i] ?? 'none'
+        ];
+        final cutDurList = [
+          for (int i = 0; i < cutCount; i++)
+            _perCutDurations[i] ?? _transitionDuration
+        ];
+        tempStitchDir = await Directory.systemTemp.createTemp('ff_stitch_');
+        final tempStitchedPath = p.join(tempStitchDir.path, 'stitched_v1.mp4');
+        baseVideoPath = await FFmpegService.mergeWithTransition(
+          sortedClips.map((c) => c.path).toList(),
+          transition: 'none',
+          duration: _transitionDuration,
+          perCutTransitions: cutTransList,
+          perCutDurations: cutDurList,
+          customOutputPath: tempStitchedPath,
+          onProgress: (val) {
+            if (mounted) {
+              setState(() {
+                _progress = (val * 0.45).clamp(0.0, 0.45);
+                _statusMessage =
+                    'Rendering ${sortedClips.length} clips + transitions (${(val * 100).round()}%)...';
+              });
+            }
+          },
+        );
+        baseDurOverride = null;
+        if (mounted) {
+          setState(() => _statusMessage = 'Finalizing Export ($resLabel)...');
+        }
+      }
+
       final out = await FFmpegService.exportTimeline(
-        activeClip.path,
+        baseVideoPath,
         activeLayers,
         layerStyles: _layerStyles,
         captions: _captions,
@@ -8281,7 +8378,7 @@ class _HomeScreenState extends State<HomeScreen>
         targetHeight: targetHeight,
         aspectRatioMode: chosenRatio,
         aspectFitMode: chosenFit,
-        baseClipDurationSec: activeClip.durationSec,
+        baseClipDurationSec: baseDurOverride,
         clipEffects: activeFx,
         brightness: _brightness,
         contrast: _contrast,
@@ -8300,7 +8397,8 @@ class _HomeScreenState extends State<HomeScreen>
         fadeInSec: _fadeInSec,
         fadeOutSec: _fadeOutSec,
         fadeColor: _fadeColor,
-        onProgress: (val) => setState(() => _progress = val),
+        onProgress: (val) => setState(() => _progress =
+            _clips.length >= 2 ? (0.45 + val * 0.55).clamp(0.45, 1.0) : val),
       );
       setState(() {
         _lastOutputPath = out;
@@ -8310,6 +8408,11 @@ class _HomeScreenState extends State<HomeScreen>
     } catch (e) {
       _setStatus('Error: $e');
     } finally {
+      try {
+        if (tempStitchDir != null && tempStitchDir.existsSync()) {
+          tempStitchDir.deleteSync(recursive: true);
+        }
+      } catch (_) {}
       setState(() => _isProcessing = false);
       _syncSpinner();
     }
@@ -8353,11 +8456,18 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _runMerge({bool withTransition = false}) async {
-    final cutCount = math.max(0, _clips.length - 1);
+    final sortedClips = List<VideoClipItem>.from(_clips)
+      ..sort((a, b) => a.startSec.compareTo(b.startSec));
+    final sortedPaths = sortedClips.map((c) => c.path).toList();
+    final cutCount = math.max(0, sortedClips.length - 1);
+    final hasAnyAssigned = _perCutTransitions.values
+        .any((v) => v.isNotEmpty && v != 'none');
     final cutTransList = withTransition && cutCount > 0
         ? [
             for (int i = 0; i < cutCount; i++)
-              _perCutTransitions[i] ?? _selectedTransition
+              hasAnyAssigned
+                  ? (_perCutTransitions[i] ?? 'none')
+                  : _selectedTransition
           ]
         : null;
     final cutDurList = withTransition && cutCount > 0
@@ -8366,20 +8476,23 @@ class _HomeScreenState extends State<HomeScreen>
               _perCutDurations[i] ?? _transitionDuration
           ]
         : null;
+    final activeTrCount = cutTransList == null
+        ? 0
+        : cutTransList.where((t) => t != 'none').length;
 
     setState(() {
       _isProcessing = true;
       _showStatusCard = true;
       _progress = 0.0;
       _statusMessage = withTransition
-          ? 'Rendering $cutCount transition(s)...'
-          : 'Merging ${_clips.length} videos...';
+          ? 'Rendering ${sortedClips.length} clips with $activeTrCount transition(s)...'
+          : 'Merging ${sortedClips.length} videos...';
     });
     _syncSpinner();
     try {
       final output = withTransition
           ? await FFmpegService.mergeWithTransition(
-              _videoPaths,
+              sortedPaths,
               transition: _selectedTransition,
               duration: _transitionDuration,
               perCutTransitions: cutTransList,
@@ -8387,13 +8500,14 @@ class _HomeScreenState extends State<HomeScreen>
               onProgress: (val) => setState(() => _progress = val),
             )
           : await FFmpegService.mergeVideos(
-              _videoPaths,
+              sortedPaths,
               onProgress: (val) => setState(() => _progress = val),
             );
       _addFileToMediaPool(output);
       setState(() {
         _lastOutputPath = output;
-        _statusMessage = 'Done! Saved & added to Resources: ${p.basename(output)}';
+        _statusMessage =
+            'Done! Saved & added to Resources: ${p.basename(output)}';
         _showStatusCard = true;
       });
     } catch (e) {
@@ -8763,8 +8877,110 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _handleApplyKenBurnsZoom() async {
+    if (_isAnyBusy) return;
+    final imgLayer = _activeKenBurnsImageLayer;
     final activeClip = _activePreviewClip;
-    if (activeClip == null || _isAnyBusy) return;
+    if (imgLayer == null && activeClip == null) return;
+
+    // 1. IMAGE KEN BURNS (Turns any static Image Layer into a smooth 30fps animated MP4 clip!)
+    if (imgLayer != null) {
+      final targetDur =
+          (imgLayer.endSec - imgLayer.startSec).clamp(1.0, 60.0).toDouble();
+      final canvas = FFmpegService.resolveTargetCanvas(
+        1080,
+        _aspectRatioMode == 'auto' ? '16:9' : _aspectRatioMode,
+      );
+      final outW = canvas?.width ?? 1920;
+      final outH = canvas?.height ?? 1080;
+
+      setState(() {
+        _isProcessing = true;
+        _showStatusCard = true;
+        _progress = 0.05;
+        _statusMessage =
+            'Animating Image "${imgLayer.name}" ($_kenBurnsMode • ${targetDur.toStringAsFixed(1)}s)...';
+      });
+      _syncSpinner();
+      try {
+        final out = await FFmpegService.applyKenBurnsToImage(
+          imgLayer.content,
+          durationSec: targetDur,
+          mode: _kenBurnsMode,
+          zoomPercent: _kenBurnsAmount,
+          width: outW,
+          height: outH,
+          fps: 30,
+          onProgress: (v) {
+            if (mounted) setState(() => _progress = v);
+          },
+        );
+        if (!mounted) return;
+        _addFileToMediaPool(out);
+
+        // Remove the static Image layer and place/replace the animated Ken Burns MP4 on V1!
+        final singleBlackClip =
+            (_clips.length == 1 && _isBlackVideoClip(_clips.first))
+                ? _clips.first
+                : null;
+        final imgStart = imgLayer.startSec;
+
+        _pushHistory();
+        setState(() {
+          _layers.removeWhere((l) => l.id == imgLayer.id);
+          _layerStyles.remove(imgLayer.id);
+          if (_selectedLayerId == imgLayer.id) _selectedLayerId = null;
+          _lastOutputPath = out;
+          _statusMessage =
+              'Image Ken Burns Ready (${targetDur.toStringAsFixed(1)}s): ${p.basename(out)} (Ctrl+Z Undo)';
+          _showStatusCard = true;
+        });
+
+        if (singleBlackClip != null) {
+          await _replaceClipInTimeline(singleBlackClip, out, autoPlay: true);
+        } else {
+          final probedDur = await ClipService.probeDurationSec(out);
+          final newClip = VideoClipItem(
+            id: 'kbimg_${DateTime.now().microsecondsSinceEpoch}',
+            path: out,
+            name: p.basename(out),
+            startSec: _clips.isEmpty
+                ? imgStart
+                : _clips.fold<double>(
+                    0.0, (m, c) => c.endSec > m ? c.endSec : m),
+            durationSec: probedDur,
+            sourceDurationSec: probedDur,
+            hasAudio: false,
+            isAudioLinked: false,
+          );
+          setState(() {
+            _clips.add(newClip);
+            _selectedClipId = newClip.id;
+            _playingClipId = newClip.id;
+            _selectedClipTarget = 'video';
+            _currentPos =
+                Duration(milliseconds: (newClip.startSec * 1000).round());
+          });
+          await _loadPreview(out, autoPlay: true, clipId: newClip.id);
+        }
+      } catch (e) {
+        if (mounted) _setStatus('Image Ken Burns Error: $e');
+      } finally {
+        if (mounted) {
+          setState(() => _isProcessing = false);
+          _syncSpinner();
+        }
+      }
+      return;
+    }
+
+    // 2. VIDEO KEN BURNS (Applies smooth slow zoom/pan directly to the selected V1 video clip!)
+    if (activeClip == null) return;
+    if (_isBlackVideoClip(activeClip)) {
+      _setStatus(
+        'Select an Image layer (or a real Video clip) first — Ken Burns on a blank Black Video stays black!',
+      );
+      return;
+    }
     setState(() {
       _isProcessing = true;
       _showStatusCard = true;
@@ -8786,7 +9002,8 @@ class _HomeScreenState extends State<HomeScreen>
       _addFileToMediaPool(out);
       setState(() {
         _lastOutputPath = out;
-        _statusMessage = 'Ken Burns Zoom applied: ${p.basename(out)} (Original kept in Resources • Ctrl+Z Undo)';
+        _statusMessage =
+            'Ken Burns Zoom applied: ${p.basename(out)} (Original kept in Resources • Ctrl+Z Undo)';
         _showStatusCard = true;
       });
       await _replaceClipInTimeline(activeClip, out, autoPlay: true);
@@ -8804,7 +9021,8 @@ class _HomeScreenState extends State<HomeScreen>
     final activeClip = _activePreviewClip;
     if (activeClip == null || _isAnyBusy) return;
     final atSec = (_currentSec - activeClip.startSec + activeClip.trimStartSec)
-        .clamp(0.1, math.max(0.2, activeClip.durationSec - 0.1));
+        .clamp(0.1, math.max<double>(0.2, activeClip.durationSec - 0.1))
+        .toDouble();
     setState(() {
       _isProcessing = true;
       _showStatusCard = true;
@@ -13518,7 +13736,7 @@ class _HomeScreenState extends State<HomeScreen>
                                     width: _isDragging ? 1.8 : 1,
                                   ),
                                 ),
-                                child: !hasVideos && _previewPath == null
+                                child: !hasVideos && _previewPath == null && !_hasTimelineContent
                                     ? Center(
                                         child: Container(
                                           padding: const EdgeInsets.symmetric(
@@ -13639,7 +13857,9 @@ class _HomeScreenState extends State<HomeScreen>
                                                         Flexible(
                                                           child: Text(
                                                             _previewPath == null
-                                                                ? 'No Preview'
+                                                                ? (_hasTimelineContent
+                                                                    ? 'Canvas Preview (Layers)'
+                                                                    : 'No Preview')
                                                                 : p.basename(
                                                                     _previewPath!),
                                                             maxLines: 1,
@@ -13945,31 +14165,33 @@ class _HomeScreenState extends State<HomeScreen>
                                                                             maskX,
                                                                         maskY:
                                                                             maskY,
-                                                                        child: _colorSplitScreen
-                                                                            ? Video(
-                                                                                controller:
-                                                                                    _videoController,
-                                                                                fit: (_aspectRatioMode != 'auto' &&
-                                                                                        _aspectFitMode == 'crop')
-                                                                                    ? BoxFit.cover
-                                                                                    : BoxFit.contain,
-                                                                                controls: (state) =>
-                                                                                    const SizedBox.shrink(),
-                                                                              )
-                                                                            : ColorFiltered(
-                                                                                colorFilter:
-                                                                                    ColorFilter.matrix(_buildColorMatrix()),
-                                                                                child: Video(
-                                                                                  controller:
-                                                                                      _videoController,
-                                                                                  fit: (_aspectRatioMode != 'auto' &&
-                                                                                          _aspectFitMode == 'crop')
-                                                                                      ? BoxFit.cover
-                                                                                      : BoxFit.contain,
-                                                                                  controls: (state) =>
-                                                                                      const SizedBox.shrink(),
-                                                                                ),
-                                                                              ),
+                                                                        child: _previewPath == null
+                                                                            ? const ColoredBox(color: Colors.black)
+                                                                            : (_colorSplitScreen
+                                                                                ? Video(
+                                                                                    controller:
+                                                                                        _videoController,
+                                                                                    fit: (_aspectRatioMode != 'auto' &&
+                                                                                            _aspectFitMode == 'crop')
+                                                                                        ? BoxFit.cover
+                                                                                        : BoxFit.contain,
+                                                                                    controls: (state) =>
+                                                                                        const SizedBox.shrink(),
+                                                                                  )
+                                                                                : ColorFiltered(
+                                                                                    colorFilter:
+                                                                                        ColorFilter.matrix(_buildColorMatrix()),
+                                                                                    child: Video(
+                                                                                      controller:
+                                                                                          _videoController,
+                                                                                      fit: (_aspectRatioMode != 'auto' &&
+                                                                                              _aspectFitMode == 'crop')
+                                                                                          ? BoxFit.cover
+                                                                                          : BoxFit.contain,
+                                                                                      controls: (state) =>
+                                                                                          const SizedBox.shrink(),
+                                                                                    ),
+                                                                                  )),
                                                                       ),
                                                                     ),
                                                                   ),
@@ -14143,7 +14365,8 @@ class _HomeScreenState extends State<HomeScreen>
                                                                 ),
                                                                 Positioned(
                                                                   left: (canvasW * _colorSplitPos.clamp(0.05, 0.95) - 14)
-                                                                      .clamp(0.0, math.max(0.0, canvasW - 28.0)),
+                                                                      .clamp(0.0, math.max<double>(0.0, canvasW - 28.0))
+                                                                      .toDouble(),
                                                                   top: 0,
                                                                   bottom: 0,
                                                                   width: 28,
@@ -14359,131 +14582,159 @@ class _HomeScreenState extends State<HomeScreen>
                                                                           ]
                                                                         : null;
 
+                                                                final imgSizeFactor =
+                                                                    (layer.size / 500.0)
+                                                                        .clamp(0.05, 12.0)
+                                                                        .toDouble();
+                                                                final effectiveLayerScale =
+                                                                    layer.type == 'image'
+                                                                        ? (imgSizeFactor * effScale)
+                                                                        : effScale;
+                                                                final safeBorderScale =
+                                                                    effectiveLayerScale
+                                                                        .clamp(0.25, 12.0)
+                                                                        .toDouble();
+
                                                                 return Center(
-                                                                  child:
-                                                                      Transform
-                                                                          .translate(
-                                                                    offset:
-                                                                        Offset(
-                                                                      (effX -
-                                                                                  0.5) *
-                                                                              canvasW +
-                                                                          lStyle
-                                                                              .anchorX,
-                                                                      (effY -
-                                                                                  0.5) *
-                                                                              canvasH +
-                                                                          lStyle
-                                                                              .anchorY,
-                                                                    ),
-                                                                    child:
-                                                                        Opacity(
-                                                                      opacity:
-                                                                          effOpacity,
-                                                                      child: Transform
-                                                                          .rotate(
-                                                                        angle: effRot *
-                                                                            math.pi /
-                                                                            180.0,
+                                                                  child: OverflowBox(
+                                                                    minWidth: 0,
+                                                                    maxWidth: double.infinity,
+                                                                    minHeight: 0,
+                                                                    maxHeight: double.infinity,
+                                                                    child: Transform
+                                                                        .translate(
+                                                                      offset:
+                                                                          Offset(
+                                                                        (effX -
+                                                                                    0.5) *
+                                                                                canvasW +
+                                                                            lStyle
+                                                                                .anchorX,
+                                                                        (effY -
+                                                                                    0.5) *
+                                                                                canvasH +
+                                                                            lStyle
+                                                                                .anchorY,
+                                                                      ),
+                                                                      child:
+                                                                          Opacity(
+                                                                        opacity:
+                                                                            effOpacity,
                                                                         child: Transform
-                                                                            .scale(
-                                                                          scale:
-                                                                              effScale,
-                                                                          child:
-                                                                              _applyLiveEffects(
-                                                                            fx: lFx,
-                                                                            blurSigma:
-                                                                                effBlur,
-                                                                            maskSize:
-                                                                                effMaskSize,
-                                                                            maskX:
-                                                                                effMaskX,
-                                                                            maskY:
-                                                                                effMaskY,
+                                                                            .rotate(
+                                                                          angle: effRot *
+                                                                              math.pi /
+                                                                              180.0,
+                                                                          child: Transform
+                                                                              .scale(
+                                                                            scale:
+                                                                                effectiveLayerScale,
                                                                             child:
-                                                                                MouseRegion(
-                                                                              cursor: SystemMouseCursors.move,
-                                                                              child: GestureDetector(
-                                                                                onTap: () => _selectLayer(layer),
-                                                                                onPanStart: (_) => _selectLayer(layer),
-                                                                                onPanUpdate: (details) {
-                                                                                  setState(() {
-                                                                                    layer.xPos = (layer.xPos + details.delta.dx / canvasW).clamp(-2.0, 3.0);
-                                                                                    layer.yPos = (layer.yPos + details.delta.dy / canvasH).clamp(-2.0, 3.0);
-                                                                                    layer.position = 'custom';
-                                                                                    // If parked on an active keyframe, update it live!
-                                                                                    final kfIdx = lFx.keyframes.indexWhere((k) => (k.timeSec - _currentSec).abs() < 0.08);
-                                                                                    if (kfIdx != -1) {
-                                                                                      lFx.keyframes[kfIdx] = KeyframePoint(
-                                                                                        timeSec: lFx.keyframes[kfIdx].timeSec,
-                                                                                        scale: lStyle.scale,
-                                                                                        rotation: lStyle.rotation,
-                                                                                        xPos: layer.xPos,
-                                                                                        yPos: layer.yPos,
-                                                                                        opacity: lStyle.opacity,
-                                                                                        blur: lFx.blurStrength,
-                                                                                        maskSize: lFx.maskSize,
-                                                                                        maskX: lFx.maskX,
-                                                                                        maskY: lFx.maskY,
-                                                                                      );
-                                                                                    }
-                                                                                  });
-                                                                                  _markHistoryDirty();
-                                                                                },
-                                                                                onPanEnd: (_) => _flushPendingHistory(),
-                                                                                child: Container(
-                                                                                  padding: (isSel && layer.type != 'shape') ? const EdgeInsets.all(2) : EdgeInsets.zero,
-                                                                                  foregroundDecoration: isSel
-                                                                                      ? BoxDecoration(
-                                                                                          border: Border.all(
-                                                                                            color: const Color(0xFF06B6D4),
-                                                                                            width: 1.5,
-                                                                                          ),
-                                                                                          borderRadius: BorderRadius.circular(layer.type == 'shape' ? 2 : 6),
-                                                                                        )
-                                                                                      : null,
-                                                                                  child: layer.type == 'image'
-                                                                                      ? Image.file(
-                                                                                          File(layer.content),
-                                                                                          width: (layer.size * 0.55).clamp(30.0, 260.0),
-                                                                                          fit: BoxFit.contain,
-                                                                                        )
-                                                                                      : layer.type == 'shape'
-                                                                                          ? _buildShapePreviewWidget(layer, lStyle, canvasW, canvasH)
-                                                                                          : Container(
-                                                                                              padding: EdgeInsets.symmetric(
-                                                                                                horizontal: (lStyle.bgPaddingH * 0.65).clamp(0.0, 48.0),
-                                                                                                vertical: (lStyle.bgPaddingV * 0.65).clamp(0.0, 32.0),
-                                                                                              ),
-                                                                                              decoration: showBg
-                                                                                                  ? BoxDecoration(
-                                                                                                      color: ColorUtils.parseColor(lStyle.bgColor, fallback: Colors.black).withOpacity(layer.bgOpacity.clamp(0.0, 1.0)),
-                                                                                                      borderRadius: BorderRadius.circular(lStyle.bgCornerRadius),
-                                                                                                    )
-                                                                                                  : null,
-                                                                                              child: _buildStrokedText(
-                                                                                                text: layer.formattedText,
-                                                                                                textAlign: layer.align == 'left'
-                                                                                                    ? TextAlign.left
-                                                                                                    : layer.align == 'right'
-                                                                                                        ? TextAlign.right
-                                                                                                        : TextAlign.center,
-                                                                                                textDirection: lStyle.isRtl ? TextDirection.rtl : TextDirection.ltr,
-                                                                                                fontSize: (layer.size * 0.45).clamp(10.0, 110.0),
-                                                                                                fillColor: ColorUtils.parseColor(layer.color),
-                                                                                                isBold: layer.isBold,
-                                                                                                isItalic: lStyle.isItalic,
-                                                                                                isUnderline: lStyle.isUnderline,
-                                                                                                hasFill: lStyle.hasFill,
-                                                                                                letterSpacing: layer.letterSpacing * 0.5,
-                                                                                                lineHeight: layer.lineSpacing,
-                                                                                                hasStroke: lStyle.hasStroke,
-                                                                                                strokeColor: ColorUtils.parseColor(lStyle.strokeColor, fallback: Colors.black),
-                                                                                                strokeWidth: lStyle.strokeWidth,
-                                                                                                shadows: textShadows,
-                                                                                                fontFamily: layerFontFam,
-                                                                                              ),
+                                                                                _applyLiveEffects(
+                                                                              fx: lFx,
+                                                                              blurSigma:
+                                                                                  effBlur,
+                                                                              maskSize:
+                                                                                  effMaskSize,
+                                                                              maskX:
+                                                                                  effMaskX,
+                                                                              maskY:
+                                                                                  effMaskY,
+                                                                              child:
+                                                                                  MouseRegion(
+                                                                                cursor: SystemMouseCursors.move,
+                                                                                child: GestureDetector(
+                                                                                  onTap: () => _selectLayer(layer),
+                                                                                  onPanStart: (_) => _selectLayer(layer),
+                                                                                  onPanUpdate: (details) {
+                                                                                    setState(() {
+                                                                                      final panGain = effectiveLayerScale.clamp(0.05, 15.0).toDouble();
+                                                                                      layer.xPos = (layer.xPos + (details.delta.dx * panGain) / canvasW).clamp(-2.5, 3.5).toDouble();
+                                                                                      layer.yPos = (layer.yPos + (details.delta.dy * panGain) / canvasH).clamp(-2.5, 3.5).toDouble();
+                                                                                      layer.position = 'custom';
+                                                                                      // If parked on an active keyframe, update it live!
+                                                                                      final kfIdx = lFx.keyframes.indexWhere((k) => (k.timeSec - _currentSec).abs() < 0.08);
+                                                                                      if (kfIdx != -1) {
+                                                                                        lFx.keyframes[kfIdx] = KeyframePoint(
+                                                                                          timeSec: lFx.keyframes[kfIdx].timeSec,
+                                                                                          scale: lStyle.scale,
+                                                                                          rotation: lStyle.rotation,
+                                                                                          xPos: layer.xPos,
+                                                                                          yPos: layer.yPos,
+                                                                                          opacity: lStyle.opacity,
+                                                                                          blur: lFx.blurStrength,
+                                                                                          maskSize: lFx.maskSize,
+                                                                                          maskX: lFx.maskX,
+                                                                                          maskY: lFx.maskY,
+                                                                                        );
+                                                                                      }
+                                                                                    });
+                                                                                    _markHistoryDirty();
+                                                                                  },
+                                                                                  onPanEnd: (_) => _flushPendingHistory(),
+                                                                                  child: Container(
+                                                                                    padding: (isSel && layer.type != 'shape' && layer.type != 'image') ? const EdgeInsets.all(2) : EdgeInsets.zero,
+                                                                                    foregroundDecoration: isSel
+                                                                                        ? BoxDecoration(
+                                                                                            border: Border.all(
+                                                                                              color: const Color(0xFF06B6D4),
+                                                                                              width: (1.5 / safeBorderScale).clamp(0.25, 2.5).toDouble(),
                                                                                             ),
+                                                                                            borderRadius: BorderRadius.circular((layer.type == 'shape' || layer.type == 'image') ? 2 : 6),
+                                                                                          )
+                                                                                        : null,
+                                                                                    child: layer.type == 'image'
+                                                                                        ? SizedBox(
+                                                                                            width: canvasW,
+                                                                                            height: canvasH,
+                                                                                            child: Image.file(
+                                                                                              File(layer.content),
+                                                                                              fit: BoxFit.contain,
+                                                                                              filterQuality: FilterQuality.medium,
+                                                                                            ),
+                                                                                          )
+                                                                                        : layer.type == 'shape'
+                                                                                            ? _buildShapePreviewWidget(layer, lStyle, canvasW, canvasH)
+                                                                                            : ConstrainedBox(
+                                                                                                constraints: BoxConstraints(
+                                                                                                  maxWidth: canvasW * 0.94,
+                                                                                                ),
+                                                                                                child: Container(
+                                                                                                  padding: EdgeInsets.symmetric(
+                                                                                                    horizontal: (lStyle.bgPaddingH * 0.65).clamp(0.0, 48.0),
+                                                                                                    vertical: (lStyle.bgPaddingV * 0.65).clamp(0.0, 32.0),
+                                                                                                  ),
+                                                                                                  decoration: showBg
+                                                                                                      ? BoxDecoration(
+                                                                                                          color: ColorUtils.parseColor(lStyle.bgColor, fallback: Colors.black).withOpacity(layer.bgOpacity.clamp(0.0, 1.0)),
+                                                                                                          borderRadius: BorderRadius.circular(lStyle.bgCornerRadius),
+                                                                                                        )
+                                                                                                      : null,
+                                                                                                  child: _buildStrokedText(
+                                                                                                    text: layer.formattedText,
+                                                                                                    textAlign: layer.align == 'left'
+                                                                                                        ? TextAlign.left
+                                                                                                        : layer.align == 'right'
+                                                                                                            ? TextAlign.right
+                                                                                                            : TextAlign.center,
+                                                                                                    textDirection: lStyle.isRtl ? TextDirection.rtl : TextDirection.ltr,
+                                                                                                    fontSize: (layer.size * 0.45).clamp(10.0, 110.0),
+                                                                                                    fillColor: ColorUtils.parseColor(layer.color),
+                                                                                                    isBold: layer.isBold,
+                                                                                                    isItalic: lStyle.isItalic,
+                                                                                                    isUnderline: lStyle.isUnderline,
+                                                                                                    hasFill: lStyle.hasFill,
+                                                                                                    letterSpacing: layer.letterSpacing * 0.5,
+                                                                                                    lineHeight: layer.lineSpacing,
+                                                                                                    hasStroke: lStyle.hasStroke,
+                                                                                                    strokeColor: ColorUtils.parseColor(lStyle.strokeColor, fallback: Colors.black),
+                                                                                                    strokeWidth: lStyle.strokeWidth,
+                                                                                                    shadows: textShadows,
+                                                                                                    fontFamily: layerFontFam,
+                                                                                                  ),
+                                                                                                ),
+                                                                                              ),
+                                                                                  ),
                                                                                 ),
                                                                               ),
                                                                             ),
@@ -15018,6 +15269,44 @@ class _HomeScreenState extends State<HomeScreen>
                             isProcessing: _isProcessing,
                             pixelsPerSecond: _pixelsPerSecond,
                             selectedTransition: _selectedTransition,
+                            perCutTransitions: _perCutTransitions,
+                            perCutDurations: _perCutDurations,
+                            selectedCutIndex: _selectedCutIndex,
+                            isDraggingTransition: _isDraggingTransition,
+                            onDropCutTransition: (cutIdx, trId) {
+                              setState(() {
+                                _perCutTransitions[cutIdx] = trId;
+                                _perCutDurations.putIfAbsent(
+                                    cutIdx, () => _transitionDuration);
+                                _selectedCutIndex = cutIdx;
+                                _selectedTransition = trId;
+                                _isDraggingTransition = false;
+                                _statusMessage =
+                                    'Dropped "$trId" onto Cut ${cutIdx + 1}↔${cutIdx + 2} (${(_perCutDurations[cutIdx] ?? _transitionDuration).toStringAsFixed(1)}s)';
+                                _showStatusCard = true;
+                              });
+                            },
+                            onSelectCutTransition: (cutIdx) {
+                              setState(() {
+                                _selectedCutIndex = cutIdx;
+                                _selectedTab = 2; // Open Edit Tab right on Transitions!
+                                final existing = _perCutTransitions[cutIdx];
+                                if (existing != null && existing != 'none') {
+                                  _selectedTransition = existing;
+                                }
+                                _statusMessage =
+                                    'Editing Cut ${cutIdx + 1}↔${cutIdx + 2} transition';
+                              });
+                            },
+                            onRemoveCutTransition: (cutIdx) {
+                              setState(() {
+                                _perCutTransitions.remove(cutIdx);
+                                _perCutDurations.remove(cutIdx);
+                                _statusMessage =
+                                    'Removed transition from Cut ${cutIdx + 1}↔${cutIdx + 2}';
+                                _showStatusCard = true;
+                              });
+                            },
                             canUndo: _undoStack.isNotEmpty || _hasPendingHistoryChange,
                             canRedo: _redoStack.isNotEmpty,
                             autoDucking: _autoDucking,
@@ -17772,19 +18061,63 @@ class _HomeScreenState extends State<HomeScreen>
     const transitionCards = <({
       String id,
       String label,
+      String cat,
       IconData icon,
     })>[
-      (id: 'dissolve', label: 'Dissolve', icon: Icons.blur_on_rounded),
-      (id: 'fadeblack', label: 'Fade Black', icon: Icons.brightness_2_rounded),
-      (id: 'fade', label: 'Crossfade', icon: Icons.gradient_rounded),
-      (id: 'wipeleft', label: 'Wipe Left', icon: Icons.swipe_left_rounded),
-      (id: 'wiperight', label: 'Wipe Right', icon: Icons.swipe_right_rounded),
-      (id: 'slideleft', label: 'Slide Left', icon: Icons.west_rounded),
-      (id: 'slideright', label: 'Slide Right', icon: Icons.east_rounded),
-      (id: 'smoothleft', label: 'Smooth Pan', icon: Icons.waves_rounded),
-      (id: 'circleopen', label: 'Circle Open', icon: Icons.adjust_rounded),
-      (id: 'pixelize', label: 'Pixelize', icon: Icons.grid_on_rounded),
+      // Fades (5)
+      (id: 'dissolve', label: 'Dissolve', cat: 'fades', icon: Icons.blur_on_rounded),
+      (id: 'fade', label: 'Crossfade', cat: 'fades', icon: Icons.gradient_rounded),
+      (id: 'fadeblack', label: 'Fade Black', cat: 'fades', icon: Icons.brightness_2_rounded),
+      (id: 'fadewhite', label: 'Flash White', cat: 'fades', icon: Icons.wb_sunny_rounded),
+      (id: 'fadegrays', label: 'Fade Grays', cat: 'fades', icon: Icons.contrast_rounded),
+      // Slides & Smooth Pan (8)
+      (id: 'slideleft', label: 'Slide Left', cat: 'slides', icon: Icons.west_rounded),
+      (id: 'slideright', label: 'Slide Right', cat: 'slides', icon: Icons.east_rounded),
+      (id: 'slideup', label: 'Slide Up', cat: 'slides', icon: Icons.north_rounded),
+      (id: 'slidedown', label: 'Slide Down', cat: 'slides', icon: Icons.south_rounded),
+      (id: 'smoothleft', label: 'Smooth Left', cat: 'slides', icon: Icons.waves_rounded),
+      (id: 'smoothright', label: 'Smooth Right', cat: 'slides', icon: Icons.waves_rounded),
+      (id: 'smoothup', label: 'Smooth Up', cat: 'slides', icon: Icons.arrow_upward_rounded),
+      (id: 'smoothdown', label: 'Smooth Down', cat: 'slides', icon: Icons.arrow_downward_rounded),
+      // Wipes & Diagonals (12)
+      (id: 'wipeleft', label: 'Wipe Left', cat: 'wipes', icon: Icons.swipe_left_rounded),
+      (id: 'wiperight', label: 'Wipe Right', cat: 'wipes', icon: Icons.swipe_right_rounded),
+      (id: 'wipeup', label: 'Wipe Up', cat: 'wipes', icon: Icons.swipe_up_rounded),
+      (id: 'wipedown', label: 'Wipe Down', cat: 'wipes', icon: Icons.swipe_down_rounded),
+      (id: 'wipetl', label: 'Wipe Top-L', cat: 'wipes', icon: Icons.north_west_rounded),
+      (id: 'wipetr', label: 'Wipe Top-R', cat: 'wipes', icon: Icons.north_east_rounded),
+      (id: 'wipebl', label: 'Wipe Bot-L', cat: 'wipes', icon: Icons.south_west_rounded),
+      (id: 'wipebr', label: 'Wipe Bot-R', cat: 'wipes', icon: Icons.south_east_rounded),
+      (id: 'diagtl', label: 'Diagonal TL', cat: 'wipes', icon: Icons.call_made_rounded),
+      (id: 'diagtr', label: 'Diagonal TR', cat: 'wipes', icon: Icons.call_received_rounded),
+      (id: 'diagbl', label: 'Diagonal BL', cat: 'wipes', icon: Icons.south_west_rounded),
+      (id: 'diagbr', label: 'Diagonal BR', cat: 'wipes', icon: Icons.south_east_rounded),
+      // Zoom & Geometric Shapes (10)
+      (id: 'zoomin', label: 'Zoom In', cat: 'zoom', icon: Icons.zoom_in_rounded),
+      (id: 'circleopen', label: 'Circle Open', cat: 'zoom', icon: Icons.adjust_rounded),
+      (id: 'circleclose', label: 'Circle Close', cat: 'zoom', icon: Icons.circle_outlined),
+      (id: 'circlecrop', label: 'Circle Crop', cat: 'zoom', icon: Icons.vignette_rounded),
+      (id: 'rectcrop', label: 'Rect Crop', cat: 'zoom', icon: Icons.crop_square_rounded),
+      (id: 'radial', label: 'Radial Sweep', cat: 'zoom', icon: Icons.radar_rounded),
+      (id: 'horzopen', label: 'Horz Open', cat: 'zoom', icon: Icons.unfold_more_rounded),
+      (id: 'horzclose', label: 'Horz Close', cat: 'zoom', icon: Icons.unfold_less_rounded),
+      (id: 'vertopen', label: 'Vert Open', cat: 'zoom', icon: Icons.swap_horiz_rounded),
+      (id: 'vertclose', label: 'Vert Close', cat: 'zoom', icon: Icons.compress_rounded),
+      // Creative & Cinema Motion (9)
+      (id: 'pixelize', label: 'Pixelize', cat: 'creative', icon: Icons.grid_on_rounded),
+      (id: 'hblur', label: 'Blur Morph', cat: 'creative', icon: Icons.blur_linear_rounded),
+      (id: 'distance', label: 'Color Morph', cat: 'creative', icon: Icons.auto_fix_high_rounded),
+      (id: 'squeezeh', label: 'Squeeze H', cat: 'creative', icon: Icons.fit_screen_rounded),
+      (id: 'squeezev', label: 'Squeeze V', cat: 'creative', icon: Icons.height_rounded),
+      (id: 'hlslice', label: 'Slice Left', cat: 'creative', icon: Icons.view_week_rounded),
+      (id: 'hrslice', label: 'Slice Right', cat: 'creative', icon: Icons.view_column_rounded),
+      (id: 'hlwind', label: 'Wind Left', cat: 'creative', icon: Icons.air_rounded),
+      (id: 'hrwind', label: 'Wind Right', cat: 'creative', icon: Icons.air_rounded),
     ];
+
+    final filteredTransitions = _transitionCategory == 'all'
+        ? transitionCards
+        : transitionCards.where((t) => t.cat == _transitionCategory).toList();
 
     const visualColorPresets = <({
       String key,
@@ -17870,94 +18203,185 @@ class _HomeScreenState extends State<HomeScreen>
       children: [
         // 1. PER-CUT SMART TRANSITIONS
         _buildToolCard(
-          'Per-Cut Transitions',
+          'Transitions (44 Pro • Drag & Drop)',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 7, vertical: 4.5),
+                margin: const EdgeInsets.only(bottom: 6),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF06B6D4).withAlpha(20),
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(
+                      color: const Color(0xFF06B6D4).withAlpha(90)),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.drag_indicator_rounded,
+                        size: 13, color: Color(0xFF22D3EE)),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: Text(
+                        cutCount > 0
+                            ? 'Drag any transition & drop between clips on V1 (or click a cut below).'
+                            : 'Add or Split 2+ clips on V1, then Drag & Drop transitions between cuts!',
+                        style: const TextStyle(
+                          fontSize: 9.0,
+                          color: Color(0xFFA5F3FC),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
               if (cutCount > 0) ...[
                 SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
                   child: Row(
                     children: [
                       for (int i = 0; i < cutCount; i++)
-                        Padding(
-                          padding: const EdgeInsets.only(right: 5),
-                          child: InkWell(
-                            onTap: _isProcessing
-                                ? null
-                                : () => setState(() => _selectedCutIndex = i),
-                            borderRadius: BorderRadius.circular(6),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 8, vertical: 4),
-                              decoration: BoxDecoration(
-                                color: activeCutIdx == i
-                                    ? const Color(0xFF06B6D4).withAlpha(42)
-                                    : const Color(0xFF0B1120),
-                                borderRadius: BorderRadius.circular(6),
-                                border: Border.all(
-                                  color: activeCutIdx == i
-                                      ? const Color(0xFF06B6D4)
-                                      : Colors.white24,
+                        () {
+                          final assigned = _perCutTransitions[i];
+                          final hasTr = assigned != null &&
+                              assigned.isNotEmpty &&
+                              assigned != 'none';
+                          final isCur = activeCutIdx == i;
+                          return Padding(
+                            padding: const EdgeInsets.only(right: 5),
+                            child: InkWell(
+                              onTap: _isProcessing
+                                  ? null
+                                  : () => setState(() => _selectedCutIndex = i),
+                              borderRadius: BorderRadius.circular(6),
+                              child: Container(
+                                padding: const EdgeInsets.fromLTRB(7, 3.5, 5, 3.5),
+                                decoration: BoxDecoration(
+                                  color: isCur
+                                      ? const Color(0xFF06B6D4).withAlpha(42)
+                                      : (hasTr
+                                          ? const Color(0xFF7C3AED).withAlpha(32)
+                                          : const Color(0xFF0B1120)),
+                                  borderRadius: BorderRadius.circular(6),
+                                  border: Border.all(
+                                    color: isCur
+                                        ? const Color(0xFF06B6D4)
+                                        : (hasTr
+                                            ? const Color(0xFFA855F7)
+                                            : Colors.white24),
+                                  ),
                                 ),
-                              ),
-                              child: Text(
-                                'Cut ${i + 1}↔${i + 2} (${_perCutTransitions[i] ?? _selectedTransition})',
-                                style: TextStyle(
-                                  fontSize: 9.2,
-                                  fontWeight: activeCutIdx == i
-                                      ? FontWeight.bold
-                                      : FontWeight.w500,
-                                  color: activeCutIdx == i
-                                      ? const Color(0xFF22D3EE)
-                                      : Colors.white70,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      'Cut ${i + 1}↔${i + 2}: ${hasTr ? assigned : "None"}',
+                                      style: TextStyle(
+                                        fontSize: 9.0,
+                                        fontWeight: isCur || hasTr
+                                            ? FontWeight.bold
+                                            : FontWeight.w500,
+                                        color: isCur
+                                            ? const Color(0xFF22D3EE)
+                                            : (hasTr
+                                                ? const Color(0xFFE9D5FF)
+                                                : Colors.white54),
+                                      ),
+                                    ),
+                                    if (hasTr) ...[
+                                      const SizedBox(width: 4),
+                                      InkWell(
+                                        onTap: _isProcessing
+                                            ? null
+                                            : () => setState(() {
+                                                  _perCutTransitions.remove(i);
+                                                  _perCutDurations.remove(i);
+                                                }),
+                                        child: const Icon(Icons.close_rounded,
+                                            size: 11, color: Colors.white60),
+                                      ),
+                                    ],
+                                  ],
                                 ),
                               ),
                             ),
-                          ),
-                        ),
+                          );
+                        }(),
                     ],
                   ),
                 ),
                 const SizedBox(height: 6),
-              ] else
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: Text(
-                    'Add or Split 2+ clips on V1 to assign a different transition per cut.',
-                    style: TextStyle(
-                      fontSize: 9.5,
-                      color: Colors.white.withAlpha(135),
-                    ),
+              ],
+              // Category Tabs: All (44) | Fades | Slides | Wipes | Zoom | Creative
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (final cat in const [
+                      (id: 'all', label: 'All (44)'),
+                      (id: 'fades', label: 'Fades'),
+                      (id: 'slides', label: 'Slides'),
+                      (id: 'wipes', label: 'Wipes'),
+                      (id: 'zoom', label: 'Zoom & Shapes'),
+                      (id: 'creative', label: 'Creative'),
+                    ])
+                      Padding(
+                        padding: const EdgeInsets.only(right: 4),
+                        child: InkWell(
+                          onTap: () =>
+                              setState(() => _transitionCategory = cat.id),
+                          borderRadius: BorderRadius.circular(5),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 7, vertical: 3.5),
+                            decoration: BoxDecoration(
+                              color: _transitionCategory == cat.id
+                                  ? const Color(0xFF06B6D4).withAlpha(42)
+                                  : const Color(0xFF0B1120),
+                              borderRadius: BorderRadius.circular(5),
+                              border: Border.all(
+                                color: _transitionCategory == cat.id
+                                    ? const Color(0xFF06B6D4)
+                                    : Colors.white24,
+                              ),
+                            ),
+                            child: Text(
+                              cat.label,
+                              style: TextStyle(
+                                fontSize: 8.8,
+                                fontWeight: _transitionCategory == cat.id
+                                    ? FontWeight.bold
+                                    : FontWeight.w500,
+                                color: _transitionCategory == cat.id
+                                    ? const Color(0xFF67E8F9)
+                                    : Colors.white70,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 6),
+              // Scrollable Grid of 44 Draggable Transitions!
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 225),
+                child: GridView.builder(
+                  shrinkWrap: true,
+                  itemCount: filteredTransitions.length,
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 2,
+                    mainAxisSpacing: 5,
+                    crossAxisSpacing: 5,
+                    childAspectRatio: 3.05,
                   ),
-                ),
-              GridView.builder(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: transitionCards.length,
-                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 2,
-                  mainAxisSpacing: 5,
-                  crossAxisSpacing: 5,
-                  childAspectRatio: 3.1,
-                ),
-                itemBuilder: (ctx, idx) {
-                  final tr = transitionCards[idx];
-                  final isSel = activeCutTrans == tr.id;
-                  return InkWell(
-                    onTap: _isProcessing
-                        ? null
-                        : () {
-                            setState(() {
-                              _selectedTransition = tr.id;
-                              if (cutCount > 0) {
-                                _perCutTransitions[activeCutIdx] = tr.id;
-                              }
-                            });
-                          },
-                    borderRadius: BorderRadius.circular(6),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 7),
+                  itemBuilder: (ctx, idx) {
+                    final tr = filteredTransitions[idx];
+                    final isSel = activeCutTrans == tr.id;
+                    final cardChild = Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6.5),
                       decoration: BoxDecoration(
                         color: isSel
                             ? const Color(0xFF06B6D4).withAlpha(38)
@@ -17974,30 +18398,99 @@ class _HomeScreenState extends State<HomeScreen>
                         children: [
                           Icon(
                             tr.icon,
-                            size: 13,
+                            size: 12.5,
                             color: isSel
                                 ? const Color(0xFF22D3EE)
-                                : Colors.white54,
+                                : Colors.white60,
                           ),
-                          const SizedBox(width: 5),
+                          const SizedBox(width: 4.5),
                           Expanded(
                             child: Text(
                               tr.label,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontSize: 9.8,
+                                fontSize: 9.4,
                                 fontWeight:
                                     isSel ? FontWeight.bold : FontWeight.w500,
                                 color: isSel ? Colors.white : Colors.white70,
                               ),
                             ),
                           ),
+                          const Icon(
+                            Icons.drag_indicator_rounded,
+                            size: 11,
+                            color: Colors.white24,
+                          ),
                         ],
                       ),
-                    ),
-                  );
-                },
+                    );
+
+                    return Draggable<String>(
+                      data: 'transition:${tr.id}',
+                      onDragStarted: () =>
+                          setState(() => _isDraggingTransition = true),
+                      onDragEnd: (_) =>
+                          setState(() => _isDraggingTransition = false),
+                      onDraggableCanceled: (_, __) =>
+                          setState(() => _isDraggingTransition = false),
+                      feedback: Material(
+                        color: Colors.transparent,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 6),
+                          decoration: BoxDecoration(
+                            gradient: const LinearGradient(
+                              colors: [Color(0xFF06B6D4), Color(0xFF8B5CF6)],
+                            ),
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(color: Colors.white, width: 1.4),
+                            boxShadow: const [
+                              BoxShadow(color: Colors.black54, blurRadius: 10),
+                            ],
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(tr.icon, size: 14, color: Colors.white),
+                              const SizedBox(width: 5),
+                              Text(
+                                '${tr.label} — Drop between clips on V1',
+                                style: const TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.bold,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      childWhenDragging: Opacity(opacity: 0.35, child: cardChild),
+                      child: MouseRegion(
+                        cursor: SystemMouseCursors.grab,
+                        child: InkWell(
+                          onTap: _isProcessing
+                              ? null
+                              : () {
+                                  setState(() {
+                                    _selectedTransition = tr.id;
+                                    if (cutCount > 0) {
+                                      _perCutTransitions[activeCutIdx] = tr.id;
+                                      _perCutDurations.putIfAbsent(
+                                          activeCutIdx, () => _transitionDuration);
+                                      _statusMessage =
+                                          'Applied "${tr.label}" to Cut ${activeCutIdx + 1}↔${activeCutIdx + 2}';
+                                    }
+                                  });
+                                },
+                          borderRadius: BorderRadius.circular(6),
+                          child: cardChild,
+                        ),
+                      ),
+                    );
+                  },
+                ),
               ),
               const SizedBox(height: 6),
               Row(
@@ -18021,10 +18514,10 @@ class _HomeScreenState extends State<HomeScreen>
                 ],
               ),
               Slider(
-                value: activeCutDur.clamp(0.5, 3.0),
-                min: 0.5,
+                value: activeCutDur.clamp(0.3, 3.0),
+                min: 0.3,
                 max: 3.0,
-                divisions: 10,
+                divisions: 27,
                 activeColor: const Color(0xFF06B6D4),
                 onChanged: _isProcessing
                     ? null
@@ -18037,7 +18530,7 @@ class _HomeScreenState extends State<HomeScreen>
                         });
                       },
               ),
-              if (cutCount > 1) ...[
+              if (cutCount > 0) ...[
                 Row(
                   children: [
                     Expanded(
@@ -18059,15 +18552,15 @@ class _HomeScreenState extends State<HomeScreen>
                               },
                         style: OutlinedButton.styleFrom(
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 6, vertical: 5),
+                              horizontal: 5, vertical: 5),
                           minimumSize: const Size(0, 26),
                         ),
-                        icon: const Icon(Icons.shuffle_rounded, size: 12.5),
-                        label: const Text('Randomize',
-                            style: TextStyle(fontSize: 9.5)),
+                        icon: const Icon(Icons.shuffle_rounded, size: 12),
+                        label: const Text('Random',
+                            style: TextStyle(fontSize: 9.2)),
                       ),
                     ),
-                    const SizedBox(width: 5),
+                    const SizedBox(width: 4),
                     Expanded(
                       child: OutlinedButton.icon(
                         onPressed: _isProcessing
@@ -18084,14 +18577,39 @@ class _HomeScreenState extends State<HomeScreen>
                               },
                         style: OutlinedButton.styleFrom(
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 6, vertical: 5),
+                              horizontal: 5, vertical: 5),
                           minimumSize: const Size(0, 26),
                         ),
-                        icon: const Icon(Icons.done_all_rounded, size: 12.5),
+                        icon: const Icon(Icons.done_all_rounded, size: 12),
                         label: const Text('Apply All',
-                            style: TextStyle(fontSize: 9.5)),
+                            style: TextStyle(fontSize: 9.2)),
                       ),
                     ),
+                    if (_perCutTransitions.isNotEmpty) ...[
+                      const SizedBox(width: 4),
+                      Tooltip(
+                        message: 'Clear All Cut Transitions',
+                        child: OutlinedButton(
+                          onPressed: _isProcessing
+                              ? null
+                              : () {
+                                  setState(() {
+                                    _perCutTransitions.clear();
+                                    _perCutDurations.clear();
+                                    _statusMessage =
+                                        'Cleared all cut transitions.';
+                                  });
+                                },
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: Colors.redAccent,
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 7, vertical: 5),
+                            minimumSize: const Size(0, 26),
+                          ),
+                          child: const Icon(Icons.clear_all_rounded, size: 13),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
                 const SizedBox(height: 6),
@@ -18101,7 +18619,11 @@ class _HomeScreenState extends State<HomeScreen>
                     ? null
                     : () => _runMerge(withTransition: true),
                 icon: const Icon(Icons.auto_awesome_motion_rounded, size: 14),
-                label: Text('Merge with Transitions (${_clips.length})'),
+                label: Text(
+                  _perCutTransitions.isNotEmpty
+                      ? 'Render ${_clips.length} Clips + ${_perCutTransitions.length} Transition(s)'
+                      : 'Merge with Transitions (${_clips.length})',
+                ),
               ),
             ],
           ),
@@ -19187,13 +19709,68 @@ class _HomeScreenState extends State<HomeScreen>
 
         // 5. KEN BURNS / SMOOTH SLOW ZOOM
         _buildToolCard(
-          'Ken Burns / Slow Zoom',
+          'Ken Burns / Slow Zoom (Image & Video)',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              () {
+                final kbImg = _activeKenBurnsImageLayer;
+                final kbVid = kbImg == null ? _activePreviewClip : null;
+                final isImg = kbImg != null;
+                final targetLabel = isImg
+                    ? 'Image: ${kbImg.name} (${(kbImg.endSec - kbImg.startSec).toStringAsFixed(1)}s)'
+                    : (kbVid != null
+                        ? (_isBlackVideoClip(kbVid)
+                            ? 'Add an Image or Video to animate'
+                            : 'Video: ${kbVid.name}')
+                        : 'Select an Image or Video clip');
+                return Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4.5),
+                  margin: const EdgeInsets.only(bottom: 6),
+                  decoration: BoxDecoration(
+                    color: (isImg
+                            ? const Color(0xFF06B6D4)
+                            : const Color(0xFFF59E0B))
+                        .withAlpha(24),
+                    borderRadius: BorderRadius.circular(5),
+                    border: Border.all(
+                      color: (isImg
+                              ? const Color(0xFF06B6D4)
+                              : const Color(0xFFF59E0B))
+                          .withAlpha(110),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        isImg ? Icons.image_rounded : Icons.videocam_rounded,
+                        size: 12.5,
+                        color: isImg
+                            ? const Color(0xFF22D3EE)
+                            : const Color(0xFFFBBF24),
+                      ),
+                      const SizedBox(width: 5),
+                      Expanded(
+                        child: Text(
+                          targetLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 9.2,
+                            fontWeight: FontWeight.bold,
+                            color: isImg
+                                ? const Color(0xFFA5F3FC)
+                                : const Color(0xFFFDE68A),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }(),
               const Text(
-                'Adds smooth documentary-style zoom or pan motion across the active clip (great for faceless & story videos).',
-                style: TextStyle(fontSize: 9.5, color: Colors.white60),
+                'Works on BOTH Photos/Images (converts to smooth 30fps video) AND Videos (documentary zoom/pan).',
+                style: TextStyle(fontSize: 9.2, color: Colors.white60),
               ),
               const SizedBox(height: 6),
               GridView.builder(
@@ -19290,20 +19867,73 @@ class _HomeScreenState extends State<HomeScreen>
                     ? null
                     : (v) => setState(() => _kenBurnsAmount = v),
               ),
-              ElevatedButton.icon(
-                onPressed: (_isAnyBusy || !hasVideos)
-                    ? null
-                    : _handleApplyKenBurnsZoom,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFFF59E0B),
-                  foregroundColor: Colors.black,
-                ),
-                icon: const Icon(Icons.motion_photos_on_rounded, size: 14),
-                label: const Text(
-                  'Apply Ken Burns Motion',
-                  style: TextStyle(fontWeight: FontWeight.bold),
-                ),
-              ),
+              () {
+                final kbImg = _activeKenBurnsImageLayer;
+                final canRunKb = kbImg != null ||
+                    (_activePreviewClip != null &&
+                        !_isBlackVideoClip(_activePreviewClip!));
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (kbImg != null) ...[
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text('Image Motion Duration:',
+                              style: TextStyle(fontSize: 10)),
+                          Text(
+                            '${(kbImg.endSec - kbImg.startSec).clamp(1.0, 60.0).toStringAsFixed(1)}s',
+                            style: const TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.bold,
+                              fontFamily: 'Consolas',
+                              color: Color(0xFF22D3EE),
+                            ),
+                          ),
+                        ],
+                      ),
+                      Slider(
+                        value: (kbImg.endSec - kbImg.startSec).clamp(2.0, 30.0),
+                        min: 2.0,
+                        max: 30.0,
+                        divisions: 28,
+                        activeColor: const Color(0xFF06B6D4),
+                        onChanged: _isProcessing
+                            ? null
+                            : (v) {
+                                setState(() {
+                                  kbImg.endSec = kbImg.startSec + v;
+                                  _kenBurnsImageDurSec = v;
+                                });
+                              },
+                      ),
+                    ],
+                    ElevatedButton.icon(
+                      onPressed: (_isAnyBusy || !canRunKb)
+                          ? null
+                          : _handleApplyKenBurnsZoom,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: kbImg != null
+                            ? const Color(0xFF06B6D4)
+                            : const Color(0xFFF59E0B),
+                        foregroundColor: Colors.black,
+                      ),
+                      icon: Icon(
+                        kbImg != null
+                            ? Icons.auto_awesome_motion_rounded
+                            : Icons.motion_photos_on_rounded,
+                        size: 14,
+                      ),
+                      label: Text(
+                        kbImg != null
+                            ? 'Animate Image (${(kbImg.endSec - kbImg.startSec).clamp(1.0, 60.0).toStringAsFixed(1)}s Ken Burns)'
+                            : 'Apply Ken Burns to Video',
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                  ],
+                );
+              }(),
             ],
           ),
           accent: const Color(0xFFF59E0B),
