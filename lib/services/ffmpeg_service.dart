@@ -2287,6 +2287,7 @@ class FFmpegService {
     double fadeInSec = 0.0,
     double fadeOutSec = 0.0,
     String fadeColor = 'black',
+    String? customOutputPath,
     void Function(double progress)? onProgress,
   }) async {
     final isBaseImage = isImageFile(baseVideo);
@@ -2313,7 +2314,7 @@ class FFmpegService {
     final resSuffix = targetHeight != null
         ? '_timeline${ratioSuffix}_${targetHeight}p'
         : '_timeline$ratioSuffix';
-    final out = _outPath(baseVideo, resSuffix, '.mp4');
+    final out = customOutputPath ?? _outPath(baseVideo, resSuffix, '.mp4');
 
     final visibleLayers = TimelineLayer.flattenVisible(layers);
     final imageLayers = visibleLayers.where((l) => l.type == 'image').toList()
