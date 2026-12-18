@@ -2087,6 +2087,148 @@ class FFmpegService {
 
   /// High-Speed Multi-Layer Timeline Export (Auto GPU, Smart Stream Copy,
   /// Fast Bilinear Scaling, Fast Alpha Circle Mask, Overlays, Captions & Audio)
+  /// Builds Subject-Safe Cinematic Black Bars (Top & Bottom ONLY — ZERO Left/Right Bars!)
+  /// subjectFocus: +1.0 = 100% Head/Cap Safe (shifts video down so top of frame sits right below top bar),
+  ///               +0.80 = Default Headroom Safe, 0.0 = Center, -1.0 = Bottom Safe.
+  static List<String> buildCinematicBarsFilters(
+    String inLabel,
+    String outLabel, {
+    required double barRatio,
+    double subjectFocus = 0.80,
+    String tagPrefix = 'cb',
+  }) {
+    final bh = barRatio.clamp(0.04, 0.22);
+    final bhStr = bh.toStringAsFixed(3);
+    final focus = subjectFocus.clamp(-1.0, 1.0);
+    final shiftRatio = bh * focus;
+
+    if (shiftRatio.abs() < 0.002) {
+      return [
+        '[$inLabel]drawbox=x=0:y=0:w=iw:h=ih*$bhStr:color=black:t=fill,'
+            'drawbox=x=0:y=ih*(1-$bhStr):w=iw:h=ih*$bhStr:color=black:t=fill[$outLabel]',
+      ];
+    }
+
+    final shiftStr = shiftRatio.toStringAsFixed(4);
+    return [
+      '[$inLabel]split=2[${tagPrefix}_bg][${tagPrefix}_fg]',
+      '[${tagPrefix}_bg]drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill[${tagPrefix}_blk]',
+      '[${tagPrefix}_blk][${tagPrefix}_fg]overlay=x=0:y=H*($shiftStr):shortest=1,'
+          'drawbox=x=0:y=0:w=iw:h=ih*$bhStr:color=black:t=fill,'
+          'drawbox=x=0:y=ih*(1-$bhStr):w=iw:h=ih*$bhStr:color=black:t=fill[$outLabel]',
+    ];
+  }
+
+  /// Parses ANY 3D .CUBE LUT file (Built-in OR external Premiere/Resolve/CapCut/FCP .cube)
+  /// into a 20-element Flutter ColorFilter.matrix for 60 FPS GPU Live Preview!
+  static Future<List<double>?> parseCubeLutPreviewMatrix(String lutPath) async {
+    try {
+      final f = File(lutPath);
+      if (!f.existsSync()) return null;
+      final lines = await f.readAsLines(encoding: utf8);
+      int size = 0;
+      final data = <List<double>>[];
+
+      for (final raw in lines) {
+        final ln = raw.trim();
+        if (ln.isEmpty || ln.startsWith('#')) continue;
+        if (ln.startsWith('LUT_3D_SIZE')) {
+          final parts = ln.split(RegExp(r'\s+'));
+          if (parts.length >= 2) {
+            size = int.tryParse(parts[1]) ?? 0;
+          }
+          continue;
+        }
+        if (ln.startsWith('TITLE') ||
+            ln.startsWith('DOMAIN_') ||
+            ln.startsWith('LUT_1D_SIZE')) {
+          continue;
+        }
+        final parts = ln.split(RegExp(r'\s+'));
+        if (parts.length >= 3) {
+          final r = double.tryParse(parts[0]);
+          final g = double.tryParse(parts[1]);
+          final b = double.tryParse(parts[2]);
+          if (r != null && g != null && b != null) {
+            data.add([r, g, b]);
+          }
+        }
+      }
+
+      if (size < 2 || data.length < size * size * size) return null;
+
+      List<double> sample3d(double r, double g, double b) {
+        final rx = (r.clamp(0.0, 1.0) * (size - 1));
+        final gx = (g.clamp(0.0, 1.0) * (size - 1));
+        final bx = (b.clamp(0.0, 1.0) * (size - 1));
+        final r0 = rx.floor().clamp(0, size - 1);
+        final g0 = gx.floor().clamp(0, size - 1);
+        final b0 = bx.floor().clamp(0, size - 1);
+        final r1 = math.min(r0 + 1, size - 1);
+        final g1 = math.min(g0 + 1, size - 1);
+        final b1 = math.min(b0 + 1, size - 1);
+        final fr = rx - r0;
+        final fg = gx - g0;
+        final fb = bx - b0;
+
+        List<double> at(int ri, int gi, int bi) =>
+            data[bi * size * size + gi * size + ri];
+
+        final c000 = at(r0, g0, b0);
+        final c100 = at(r1, g0, b0);
+        final c010 = at(r0, g1, b0);
+        final c110 = at(r1, g1, b0);
+        final c001 = at(r0, g0, b1);
+        final c101 = at(r1, g0, b1);
+        final c011 = at(r0, g1, b1);
+        final c111 = at(r1, g1, b1);
+
+        final out = [0.0, 0.0, 0.0];
+        for (int ch = 0; ch < 3; ch++) {
+          final c00 = c000[ch] * (1 - fr) + c100[ch] * fr;
+          final c10 = c010[ch] * (1 - fr) + c110[ch] * fr;
+          final c01 = c001[ch] * (1 - fr) + c101[ch] * fr;
+          final c11 = c011[ch] * (1 - fr) + c111[ch] * fr;
+          final c0 = c00 * (1 - fg) + c10 * fg;
+          final c1 = c01 * (1 - fg) + c11 * fg;
+          out[ch] = c0 * (1 - fb) + c1 * fb;
+        }
+        return out;
+      }
+
+      // 4-point Jacobian fit over the video midtone/highlight/shadow core [0.20 .. 0.80]
+      final p0 = sample3d(0.20, 0.20, 0.20);
+      final pr = sample3d(0.80, 0.20, 0.20);
+      final pg = sample3d(0.20, 0.80, 0.20);
+      final pb = sample3d(0.20, 0.20, 0.80);
+
+      final mRR = (pr[0] - p0[0]) / 0.60;
+      final mGR = (pr[1] - p0[1]) / 0.60;
+      final mBR = (pr[2] - p0[2]) / 0.60;
+
+      final mRG = (pg[0] - p0[0]) / 0.60;
+      final mGG = (pg[1] - p0[1]) / 0.60;
+      final mBG = (pg[2] - p0[2]) / 0.60;
+
+      final mRB = (pb[0] - p0[0]) / 0.60;
+      final mGB = (pb[1] - p0[1]) / 0.60;
+      final mBB = (pb[2] - p0[2]) / 0.60;
+
+      final tR = (p0[0] - 0.20 * (mRR + mRG + mRB)) * 255.0;
+      final tG = (p0[1] - 0.20 * (mGR + mGG + mGB)) * 255.0;
+      final tB = (p0[2] - 0.20 * (mBR + mBG + mBB)) * 255.0;
+
+      return [
+        mRR, mRG, mRB, 0.0, tR,
+        mGR, mGG, mGB, 0.0, tG,
+        mBR, mBG, mBB, 0.0, tB,
+        0.0, 0.0, 0.0, 1.0, 0.0,
+      ];
+    } catch (_) {
+      return null;
+    }
+  }
+
   static Future<String> exportTimeline(
     String baseVideo,
     List<TimelineLayer> layers, {
@@ -2100,6 +2242,17 @@ class FFmpegService {
     String aspectFitMode = 'fit',
     double? baseClipDurationSec,
     AdvancedEffectsData? clipEffects,
+    double brightness = 0.0,
+    double contrast = 1.0,
+    double saturation = 1.0,
+    double warmth = 0.0,
+    double vignette = 0.0,
+    double sharpen = 0.0,
+    String? lutPath,
+    double lutIntensity = 1.0,
+    bool cinematicBars = false,
+    double cinematicBarHeight = 0.10,
+    double cinematicBarFocus = 0.80,
     void Function(double progress)? onProgress,
   }) async {
     final probedDur = await _probeDuration(baseVideo);
@@ -2190,6 +2343,21 @@ class FFmpegService {
           tempAssDir.path,
         );
       }
+    }
+
+    Directory? tempTlLutDir;
+    String? safeTlLut;
+    final hasTlLut =
+        lutPath != null && lutPath.isNotEmpty && File(lutPath).existsSync();
+    if (hasTlLut) {
+      tempTlLutDir = await Directory.systemTemp.createTemp('ff_tl_lut_');
+      final ext = p.extension(lutPath).toLowerCase();
+      final copiedLut = p.join(
+        tempTlLutDir.path,
+        ext == '.3dl' ? 'tl_custom.3dl' : 'tl_custom.cube',
+      );
+      await File(lutPath).copy(copiedLut);
+      safeTlLut = copiedLut.replaceAll('\\', '/').replaceAll(':', '\\:');
     }
 
     try {
@@ -2357,6 +2525,68 @@ class FFmpegService {
             filters.add('[msk_raw][$vLabel]scale2ref[msk_s][v_mref]');
             filters.add('[v_mref][msk_s]overlay=0:0:shortest=1[v_cmask]');
             vLabel = 'v_cmask';
+          }
+
+          // 0d. Non-Destructive Edit Tab Pro Color Grading + Built-In/Custom .CUBE LUT + Subject-Safe Cinematic Bars
+          final hasBasicColor = brightness.abs() > 0.005 ||
+              (contrast - 1.0).abs() > 0.005 ||
+              (saturation - 1.0).abs() > 0.005 ||
+              warmth.abs() > 0.01;
+          if (hasBasicColor) {
+            final eqParts = <String>[
+              'eq=brightness=${brightness.toStringAsFixed(3)}:contrast=${contrast.toStringAsFixed(3)}:saturation=${saturation.toStringAsFixed(3)}',
+            ];
+            if (warmth.abs() > 0.01) {
+              final w = (warmth * 0.35).clamp(-0.4, 0.4);
+              final rs = w.toStringAsFixed(3);
+              final bs = (-w).toStringAsFixed(3);
+              eqParts.add('colorbalance=rs=$rs:bs=$bs:rm=$rs:bm=$bs');
+            }
+            filters.add('[$vLabel]${eqParts.join(',')}[v_grade]');
+            vLabel = 'v_grade';
+          }
+
+          if (hasTlLut && safeTlLut != null) {
+            final lutStr = lutIntensity.clamp(0.05, 1.0);
+            if (lutStr >= 0.98) {
+              filters.add("[$vLabel]lut3d=file='$safeTlLut'[v_lut]");
+              vLabel = 'v_lut';
+            } else {
+              filters.add('[$vLabel]split=2[tl_lut_b][tl_lut_s]');
+              filters.add(
+                "[tl_lut_s]lut3d=file='$safeTlLut',format=rgba,"
+                "colorchannelmixer=aa=${lutStr.toStringAsFixed(2)}[tl_lut_ov]",
+              );
+              filters.add(
+                '[tl_lut_b][tl_lut_ov]overlay=0:0:format=auto[v_lut]',
+              );
+              vLabel = 'v_lut';
+            }
+          }
+
+          final postColorParts = <String>[];
+          if (sharpen > 0.01) {
+            final amt = sharpen.clamp(0.0, 2.5).toStringAsFixed(2);
+            postColorParts.add('unsharp=5:5:$amt:5:5:0.0');
+          }
+          if (vignette > 0.01) {
+            final ang = (vignette.clamp(0.0, 1.0) * 1.15).toStringAsFixed(3);
+            postColorParts.add('vignette=angle=$ang');
+          }
+          if (postColorParts.isNotEmpty) {
+            filters.add('[$vLabel]${postColorParts.join(',')}[v_postcol]');
+            vLabel = 'v_postcol';
+          }
+
+          if (cinematicBars && cinematicBarHeight > 0.01) {
+            filters.addAll(buildCinematicBarsFilters(
+              vLabel,
+              'v_cbars',
+              barRatio: cinematicBarHeight,
+              subjectFocus: cinematicBarFocus,
+              tagPrefix: 'tlcb',
+            ));
+            vLabel = 'v_cbars';
           }
 
           // 1. Image / Logo Overlays (Supports Keyframes, Off-Screen Slide-In, Scale & Chroma Key!)
@@ -2740,6 +2970,11 @@ class FFmpegService {
     } finally {
       if (tempAssDir != null && await tempAssDir.exists()) {
         await tempAssDir.delete(recursive: true);
+      }
+      if (tempTlLutDir != null && await tempTlLutDir.exists()) {
+        try {
+          await tempTlLutDir.delete(recursive: true);
+        } catch (_) {}
       }
     }
   }
@@ -3172,7 +3407,8 @@ class FFmpegService {
     double vignette = 0.0,
     double sharpen = 0.0,
     bool cinematicBars = false,
-    double cinematicBarHeight = 0.12,
+    double cinematicBarHeight = 0.10,
+    double cinematicBarFocus = 0.80,
     String? lutPath,
     double lutIntensity = 1.0,
     void Function(double progress)? onProgress,
@@ -3216,19 +3452,12 @@ class FFmpegService {
         final ang = (vignette.clamp(0.0, 1.0) * 1.15).toStringAsFixed(3);
         postParts.add('vignette=angle=$ang');
       }
-      if (cinematicBars && cinematicBarHeight > 0.01) {
-        final bh = cinematicBarHeight.clamp(0.04, 0.25).toStringAsFixed(3);
-        postParts.add(
-          'drawbox=x=0:y=0:w=iw:h=ih*$bh:color=black:t=fill,'
-          'drawbox=x=0:y=ih*(1-$bh):w=iw:h=ih*$bh:color=black:t=fill',
-        );
-      }
-
       final clampedLutStrength = lutIntensity.clamp(0.05, 1.0);
       final useBlendedLut =
           hasLut && safeLut != null && clampedLutStrength < 0.98;
+      final useShiftedBars = cinematicBars && cinematicBarHeight > 0.01;
 
-      if (!useBlendedLut) {
+      if (!useBlendedLut && !useShiftedBars) {
         final vfParts = <String>[
           ...preParts,
           if (hasLut && safeLut != null) "lut3d=file='$safeLut'",
@@ -3250,17 +3479,42 @@ class FFmpegService {
           onProgress: onProgress,
         );
       } else {
-        final fc = <String>[
-          '[0:v]${preParts.join(',')},split=2[lut_base][lut_src]',
-          "[lut_src]lut3d=file='$safeLut',format=rgba,"
-              "colorchannelmixer=aa=${clampedLutStrength.toStringAsFixed(2)}[lut_ov]",
-          '[lut_base][lut_ov]overlay=0:0:format=auto[lut_blended]',
-        ];
-        String finalLbl = 'lut_blended';
-        if (postParts.isNotEmpty) {
-          fc.add('[$finalLbl]${postParts.join(',')}[v_out]');
-          finalLbl = 'v_out';
+        final fc = <String>[];
+        String curLbl = '0:v';
+
+        if (useBlendedLut) {
+          fc.add('[$curLbl]${preParts.join(',')},split=2[lut_base][lut_src]');
+          fc.add(
+            "[lut_src]lut3d=file='$safeLut',format=rgba,"
+            "colorchannelmixer=aa=${clampedLutStrength.toStringAsFixed(2)}[lut_ov]",
+          );
+          fc.add('[lut_base][lut_ov]overlay=0:0:format=auto[lut_blended]');
+          curLbl = 'lut_blended';
+        } else {
+          final chain = <String>[
+            ...preParts,
+            if (hasLut && safeLut != null) "lut3d=file='$safeLut'",
+          ];
+          fc.add('[$curLbl]${chain.join(',')}[v_col]');
+          curLbl = 'v_col';
         }
+
+        if (postParts.isNotEmpty) {
+          fc.add('[$curLbl]${postParts.join(',')}[v_post]');
+          curLbl = 'v_post';
+        }
+
+        if (useShiftedBars) {
+          fc.addAll(buildCinematicBarsFilters(
+            curLbl,
+            'v_out',
+            barRatio: cinematicBarHeight,
+            subjectFocus: cinematicBarFocus,
+            tagPrefix: 'adjcb',
+          ));
+          curLbl = 'v_out';
+        }
+
         await _runWithGpuFallback(
           (activeGpu) => [
             '-y',
@@ -3269,7 +3523,7 @@ class FFmpegService {
             '-filter_complex',
             fc.join(';'),
             '-map',
-            '[$finalLbl]',
+            '[$curLbl]',
             '-map',
             '0:a?',
             ..._videoEncodeArgs(activeGpu, 20),
@@ -3432,23 +3686,33 @@ class FFmpegService {
     return out;
   }
 
-  /// 1-Click Cinematic Black Bars (21:9 Letterbox)
+  /// 1-Click Subject-Safe Cinematic Black Bars (Top & Bottom ONLY — ZERO Left/Right Bars!)
   static Future<String> applyCinematicBars(
     String inputPath, {
-    double barRatio = 0.12,
+    double barRatio = 0.10,
+    double subjectFocus = 0.80,
     void Function(double progress)? onProgress,
   }) async {
     final dur = await _probeDuration(inputPath);
     final out = _outPath(inputPath, '_cinematic');
-    final bh = barRatio.clamp(0.04, 0.25).toStringAsFixed(3);
+    final fc = buildCinematicBarsFilters(
+      '0:v',
+      'v_cb',
+      barRatio: barRatio,
+      subjectFocus: subjectFocus,
+      tagPrefix: 'cb',
+    );
     await _runWithGpuFallback(
       (activeGpu) => [
         '-y',
         '-i',
         inputPath,
-        '-vf',
-        'drawbox=x=0:y=0:w=iw:h=ih*$bh:color=black:t=fill,'
-            'drawbox=x=0:y=ih*(1-$bh):w=iw:h=ih*$bh:color=black:t=fill',
+        '-filter_complex',
+        fc.join(';'),
+        '-map',
+        '[v_cb]',
+        '-map',
+        '0:a?',
         ..._videoEncodeArgs(activeGpu, 20),
         '-c:a',
         'copy',
