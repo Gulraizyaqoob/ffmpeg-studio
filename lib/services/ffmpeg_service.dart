@@ -35,6 +35,16 @@ class TimelineLayer {
   // Child layers when type == 'nest' (Premiere Pro-style Nested Sequence Layer)
   final List<TimelineLayer> nestedChildren;
 
+  // Persistent track lane index (0 = V2 / A2, 1 = V3 / A3, etc.) so multiple clips share one track!
+  static final Map<String, int> savedTrackLanes = {};
+  int _trackLane;
+  int get trackLane => _trackLane;
+  set trackLane(int v) {
+    final safe = v.clamp(0, 12).toInt();
+    _trackLane = safe;
+    savedTrackLanes[id] = safe;
+  }
+
   TimelineLayer({
     required this.id,
     required this.type,
@@ -55,10 +65,14 @@ class TimelineLayer {
     this.lineSpacing = 1.2,
     this.bgOpacity = 0.55,
     this.isBold = true,
+    int? trackLane,
     List<TimelineLayer>? nestedChildren,
   })  : xPos = xPos ?? presetToXY(position).$1,
         yPos = yPos ?? presetToXY(position).$2,
-        nestedChildren = nestedChildren ?? [];
+        _trackLane = (trackLane ?? savedTrackLanes[id] ?? 0).clamp(0, 12).toInt(),
+        nestedChildren = nestedChildren ?? [] {
+    savedTrackLanes[id] = _trackLane;
+  }
 
   /// Recursively flattens visible layers (expanding visible 'nest' containers) for Preview & FFmpeg Export
   static List<TimelineLayer> flattenVisible(List<TimelineLayer> input) {
@@ -179,6 +193,11 @@ class FFmpegService {
     'Vintage Film': (brightness: 0.02, contrast: 0.92, saturation: 0.75),
     'Black & White': (brightness: 0.02, contrast: 1.25, saturation: 0.0),
   };
+
+  static bool isImageFile(String path) {
+    final ext = p.extension(path).toLowerCase();
+    return const {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}.contains(ext);
+  }
 
   static String get ffmpegPath {
     final exeDir = p.dirname(Platform.resolvedExecutable);
@@ -2257,16 +2276,23 @@ class FFmpegService {
     String fadeColor = 'black',
     void Function(double progress)? onProgress,
   }) async {
-    final probedDur = await _probeDuration(baseVideo);
-    final isStretchedLoop = baseClipDurationSec != null &&
+    final isBaseImage = isImageFile(baseVideo);
+    final probedDur = isBaseImage ? 0.0 : await _probeDuration(baseVideo);
+    final isStretchedLoop = !isBaseImage &&
+        baseClipDurationSec != null &&
         baseClipDurationSec > (probedDur + 0.25);
-    final isShortenedTrim = baseClipDurationSec != null &&
+    final isShortenedTrim = !isBaseImage &&
+        baseClipDurationSec != null &&
         baseClipDurationSec > 0.2 &&
         baseClipDurationSec < (probedDur - 0.25);
-    final dur = (isStretchedLoop || isShortenedTrim)
-        ? baseClipDurationSec
-        : probedDur;
-    final hasBaseAudio = await _probeHasAudio(baseVideo);
+    final dur = isBaseImage
+        ? (baseClipDurationSec != null && baseClipDurationSec > 0.2
+            ? baseClipDurationSec
+            : 5.0)
+        : ((isStretchedLoop || isShortenedTrim)
+            ? baseClipDurationSec
+            : probedDur);
+    final hasBaseAudio = isBaseImage ? false : await _probeHasAudio(baseVideo);
     final ratioSuffix = aspectRatioMode != 'auto'
         ? '_${aspectRatioMode.replaceAll(':', 'x')}'
         : '';
@@ -2276,7 +2302,8 @@ class FFmpegService {
     final out = _outPath(baseVideo, resSuffix, '.mp4');
 
     final visibleLayers = TimelineLayer.flattenVisible(layers);
-    final imageLayers = visibleLayers.where((l) => l.type == 'image').toList();
+    final imageLayers = visibleLayers.where((l) => l.type == 'image').toList()
+      ..sort((a, b) => a.trackLane.compareTo(b.trackLane));
     final shapeLayers = visibleLayers.where((l) => l.type == 'shape').toList();
     final textLayers = visibleLayers.where((l) => l.type == 'text').toList();
     final audioLayers = visibleLayers.where((l) => l.type == 'audio').toList();
@@ -2375,7 +2402,14 @@ class FFmpegService {
         (activeGpu) {
           final args = <String>[
             '-y',
-            if (isStretchedLoop) ...[
+            if (isBaseImage) ...[
+              '-loop',
+              '1',
+              '-framerate',
+              '30',
+              '-t',
+              dur.toStringAsFixed(3),
+            ] else if (isStretchedLoop) ...[
               '-stream_loop',
               '-1',
               '-t',
@@ -3034,11 +3068,31 @@ class FFmpegService {
             args.addAll(['-filter_complex', filters.join(';')]);
           }
 
-          // Smart Stream Copy when video has zero visual filters (skip copy if stretched loop)
-          if (vLabel == '0:v' && !isStretchedLoop) {
+          // Smart Stream Copy when video has zero visual filters (skip copy for images or stretched loop)
+          if (vLabel == '0:v' && !isStretchedLoop && !isBaseImage) {
             args.addAll(['-map', '0:v', '-c:v', 'copy']);
+          } else if (vLabel == '0:v' && isBaseImage) {
+            args.addAll([
+              '-map',
+              '0:v',
+              '-vf',
+              'scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=30,format=yuv420p',
+              ..._videoEncodeArgs(activeGpu, 20),
+              '-pix_fmt',
+              'yuv420p',
+              '-movflags',
+              '+faststart',
+            ]);
           } else {
-            args.addAll(['-map', '[$vLabel]', ..._videoEncodeArgs(activeGpu, 20)]);
+            args.addAll([
+              '-map',
+              '[$vLabel]',
+              ..._videoEncodeArgs(activeGpu, 20),
+              '-pix_fmt',
+              'yuv420p',
+              '-movflags',
+              '+faststart',
+            ]);
           }
 
           // Smart Audio Stream Copy when no extra audio layers are mixed
@@ -3070,11 +3124,21 @@ class FFmpegService {
     }
   }
 
-  /// Merge Videos (Lossless)
+  /// Merge Videos (Lossless, auto-encodes seamlessly if any input is an Image)
   static Future<String> mergeVideos(
     List<String> paths, {
+    List<double>? clipDurations,
     void Function(double progress)? onProgress,
   }) async {
+    if (paths.any(isImageFile)) {
+      return mergeWithTransition(
+        paths,
+        transition: 'none',
+        duration: 0.03,
+        clipDurations: clipDurations,
+        onProgress: onProgress,
+      );
+    }
     final out = _outPath(paths.first, '_merged', '.mp4');
     final tempList =
         File(p.join(Directory.systemTemp.path, 'ff_merge_list.txt'));
@@ -3114,6 +3178,7 @@ class FFmpegService {
     double duration = 1.0,
     List<String>? perCutTransitions,
     List<double>? perCutDurations,
+    List<double>? clipDurations,
     String? customOutputPath,
     void Function(double progress)? onProgress,
   }) async {
@@ -3127,13 +3192,32 @@ class FFmpegService {
           '.mp4',
         );
 
-    final basePx = await _probeVideoPixelSize(paths.first);
+    // If first clip is an image, use crisp 1920x1080 (or its probed size if larger/landscape/portrait)
+    final probedFirst = await _probeVideoPixelSize(paths.first);
+    final basePx = isImageFile(paths.first) &&
+            (probedFirst.width < 640 || probedFirst.height < 360)
+        ? (width: 1920, height: 1080)
+        : probedFirst;
     final durs = <double>[];
     final hasAudios = <bool>[];
-    for (final path in paths) {
-      final d = await _probeDuration(path);
-      durs.add(d > 0.2 ? d : 3.0);
-      hasAudios.add(await _probeHasAudio(path));
+    final isImgs = <bool>[];
+    for (int i = 0; i < paths.length; i++) {
+      final path = paths[i];
+      final img = isImageFile(path);
+      isImgs.add(img);
+      final customDur = (clipDurations != null &&
+              i < clipDurations.length &&
+              clipDurations[i] > 0.2)
+          ? clipDurations[i]
+          : null;
+      if (img) {
+        durs.add(customDur ?? 5.0);
+        hasAudios.add(false);
+      } else {
+        final d = customDur ?? await _probeDuration(path);
+        durs.add(d > 0.2 ? d : 3.0);
+        hasAudios.add(await _probeHasAudio(path));
+      }
     }
     final anyAudio = hasAudios.any((h) => h);
 
@@ -3167,8 +3251,21 @@ class FFmpegService {
     await _runWithGpuFallback(
       (activeGpu) {
         final args = <String>['-y'];
-        for (final path in paths) {
-          args.addAll(['-i', path]);
+        for (int i = 0; i < paths.length; i++) {
+          if (isImgs[i]) {
+            args.addAll([
+              '-loop',
+              '1',
+              '-framerate',
+              '30',
+              '-t',
+              durs[i].toStringAsFixed(3),
+              '-i',
+              paths[i],
+            ]);
+          } else {
+            args.addAll(['-i', paths[i]]);
+          }
         }
 
         final filters = <String>[];
