@@ -364,11 +364,13 @@ class _HomeScreenState extends State<HomeScreen>
   bool _isAutoAnalyzingColor = false;
   String? _autoColorDiagnosis;
   bool _cinematicBarsEnabled = false;
-  double _cinematicBarsRatio = 0.12;
+  double _cinematicBarsRatio = 0.10;
+  double _cinematicBarsFocus = 0.80; // +0.80 = Headroom Safe (+1.0 = Full Head Safe, 0.0 = Center, -1.0 = Bottom)
   double _silenceThresholdDb = -35.0;
   double _silenceMinDurSec = 0.60;
   String? _customLutPath;
   String? _selectedBuiltInLutId;
+  List<double>? _activeLutPreviewMatrix;
   double _lutIntensity = 1.0;
   String _kenBurnsMode = 'zoom_in';
   double _kenBurnsAmount = 15.0;
@@ -7085,27 +7087,55 @@ class _HomeScreenState extends State<HomeScreen>
     return result;
   }
 
-  List<double> _buildColorMatrix() {
-    if (_colorBeforeAfter) {
-      return const [
-        1, 0, 0, 0, 0,
-        0, 1, 0, 0, 0,
-        0, 0, 1, 0, 0,
-        0, 0, 0, 1, 0,
-      ];
+  List<double> _multiplyColorMatrices(List<double> a, List<double> b) {
+    final out = List<double>.filled(20, 0.0);
+    for (int row = 0; row < 4; row++) {
+      for (int col = 0; col < 4; col++) {
+        out[row * 5 + col] = a[row * 5 + 0] * b[0 * 5 + col] +
+            a[row * 5 + 1] * b[1 * 5 + col] +
+            a[row * 5 + 2] * b[2 * 5 + col] +
+            a[row * 5 + 3] * b[3 * 5 + col];
+      }
+      out[row * 5 + 4] = a[row * 5 + 0] * b[4] +
+          a[row * 5 + 1] * b[9] +
+          a[row * 5 + 2] * b[14] +
+          a[row * 5 + 3] * b[19] +
+          a[row * 5 + 4];
     }
+    return out;
+  }
+
+  List<double> _buildColorMatrix() {
+    const identity = <double>[
+      1, 0, 0, 0, 0,
+      0, 1, 0, 0, 0,
+      0, 0, 1, 0, 0,
+      0, 0, 0, 1, 0,
+    ];
+    if (_colorBeforeAfter) return identity;
+
     final s = _saturation, c = _contrast, b = _brightness * 255.0;
     final sr = (1.0 - s) * 0.2126,
         sg = (1.0 - s) * 0.7152,
         sb = (1.0 - s) * 0.0722;
     final t = 128.0 * (1.0 - c) + b;
     final wShift = _colorWarmth * 28.0;
-    return [
+    final baseMat = <double>[
       (sr + s) * c, sg * c, sb * c, 0, t + wShift,
       sr * c, (sg + s) * c, sb * c, 0, t + (wShift * 0.15),
       sr * c, sg * c, (sb + s) * c, 0, t - wShift,
       0, 0, 0, 1, 0,
     ];
+
+    final lutMat = _activeLutPreviewMatrix;
+    if (lutMat == null || lutMat.length != 20) return baseMat;
+
+    final alpha = _lutIntensity.clamp(0.0, 1.0);
+    final blendedLut = List<double>.generate(
+      20,
+      (i) => identity[i] * (1.0 - alpha) + lutMat[i] * alpha,
+    );
+    return _multiplyColorMatrices(blendedLut, baseMat);
   }
 
   Future<void> _loadPreview(String path, {bool autoPlay = false}) async {
@@ -7724,6 +7754,50 @@ class _HomeScreenState extends State<HomeScreen>
                   onChanged: (v) =>
                       setDialogState(() => chosenHeight = (v == 0) ? null : v),
                 ),
+                () {
+                  final activeEditFx = <String>[
+                    if (_brightness.abs() > 0.005 ||
+                        (_contrast - 1.0).abs() > 0.005 ||
+                        (_saturation - 1.0).abs() > 0.005 ||
+                        _colorWarmth.abs() > 0.01 ||
+                        _colorVignette > 0.01 ||
+                        _colorSharpen > 0.01)
+                      'Pro Color Grade',
+                    if (_customLutPath != null)
+                      'LUT (${(_lutIntensity * 100).round()}%)',
+                    if (_cinematicBarsEnabled)
+                      'Cinematic Bars (${(_cinematicBarsRatio * 100).round()}%)',
+                  ];
+                  if (activeEditFx.isEmpty) return const SizedBox.shrink();
+                  return Container(
+                    margin: const EdgeInsets.only(top: 10),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 9, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF06B6D4).withAlpha(24),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(
+                          color: const Color(0xFF06B6D4).withAlpha(110)),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.check_circle_rounded,
+                            size: 13.5, color: Color(0xFF22D3EE)),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            'Auto-Included: ${activeEditFx.join(' • ')}',
+                            style: const TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                              color: Color(0xFFA5F3FC),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }(),
               ],
             ),
           ),
@@ -7798,6 +7872,17 @@ class _HomeScreenState extends State<HomeScreen>
         aspectFitMode: chosenFit,
         baseClipDurationSec: activeClip.durationSec,
         clipEffects: activeFx,
+        brightness: _brightness,
+        contrast: _contrast,
+        saturation: _saturation,
+        warmth: _colorWarmth,
+        vignette: _colorVignette,
+        sharpen: _colorSharpen,
+        lutPath: _customLutPath,
+        lutIntensity: _lutIntensity,
+        cinematicBars: _cinematicBarsEnabled,
+        cinematicBarHeight: _cinematicBarsRatio,
+        cinematicBarFocus: _cinematicBarsFocus,
         onProgress: (val) => setState(() => _progress = val),
       );
       setState(() {
@@ -7888,9 +7973,10 @@ class _HomeScreenState extends State<HomeScreen>
               _videoPaths,
               onProgress: (val) => setState(() => _progress = val),
             );
+      _addFileToMediaPool(output);
       setState(() {
         _lastOutputPath = output;
-        _statusMessage = 'Done! Saved: ${p.basename(output)}';
+        _statusMessage = 'Done! Saved & added to Resources: ${p.basename(output)}';
         _showStatusCard = true;
       });
     } catch (e) {
@@ -7941,10 +8027,16 @@ class _HomeScreenState extends State<HomeScreen>
     );
     if (res == null || res.files.single.path == null) return;
     final lut = res.files.single.path!;
+    final mat = await FFmpegService.parseCubeLutPreviewMatrix(lut);
+    if (!mounted) return;
     setState(() {
       _customLutPath = lut;
       _selectedBuiltInLutId = null;
-      _statusMessage = 'Loaded LUT: ${p.basename(lut)} (Click Apply LUT + Color Grading)';
+      _activeLutPreviewMatrix = mat;
+      _colorBeforeAfter = false;
+      _statusMessage = mat != null
+          ? 'Live LUT Preview Active: ${p.basename(lut)} (Auto-included in Export!)'
+          : 'Loaded LUT: ${p.basename(lut)} (Auto-included in Export!)';
       _showStatusCard = true;
     });
   }
@@ -7955,18 +8047,22 @@ class _HomeScreenState extends State<HomeScreen>
       setState(() {
         _selectedBuiltInLutId = null;
         _customLutPath = null;
+        _activeLutPreviewMatrix = null;
         _statusMessage = 'Cleared built-in LUT.';
       });
       return;
     }
     try {
       final path = await FFmpegService.ensureBuiltInLutFile(lutId);
+      final mat = await FFmpegService.parseCubeLutPreviewMatrix(path);
       if (!mounted) return;
       setState(() {
         _selectedBuiltInLutId = lutId;
         _customLutPath = path;
+        _activeLutPreviewMatrix = mat;
+        _colorBeforeAfter = false;
         _statusMessage =
-            'Selected Built-in LUT: "$lutName" (Click Apply LUT + Color Grading)';
+            'Live LUT Preview: "$lutName" • Adjust Strength & hit Export when ready!';
         _showStatusCard = true;
       });
     } catch (e) {
@@ -13128,9 +13224,15 @@ class _HomeScreenState extends State<HomeScreen>
                                                                     clipOpacity,
                                                                 child: Transform
                                                                     .translate(
-                                                                  offset:
-                                                                      Offset(dx,
-                                                                          dy),
+                                                                  offset: Offset(
+                                                                    dx,
+                                                                    dy +
+                                                                        (_cinematicBarsEnabled
+                                                                            ? canvasH *
+                                                                                _cinematicBarsRatio.clamp(0.04, 0.22) *
+                                                                                _cinematicBarsFocus.clamp(-1.0, 1.0)
+                                                                            : 0.0),
+                                                                  ),
                                                                   child:
                                                                       Transform
                                                                           .rotate(
@@ -13157,8 +13259,10 @@ class _HomeScreenState extends State<HomeScreen>
                                                                               Video(
                                                                             controller:
                                                                                 _videoController,
-                                                                            fit:
-                                                                                BoxFit.contain,
+                                                                            fit: (_aspectRatioMode != 'auto' &&
+                                                                                    _aspectFitMode == 'crop')
+                                                                                ? BoxFit.cover
+                                                                                : BoxFit.contain,
                                                                             controls: (state) =>
                                                                                 const SizedBox.shrink(),
                                                                           ),
@@ -17257,6 +17361,7 @@ class _HomeScreenState extends State<HomeScreen>
                               _colorBeforeAfter = false;
                               _customLutPath = null;
                               _selectedBuiltInLutId = null;
+                              _activeLutPreviewMatrix = null;
                               _lutIntensity = 1.0;
                               _autoColorDiagnosis = null;
                             });
@@ -17571,6 +17676,7 @@ class _HomeScreenState extends State<HomeScreen>
                                   : () => setState(() {
                                         _customLutPath = null;
                                         _selectedBuiltInLutId = null;
+                                        _activeLutPreviewMatrix = null;
                                         _lutIntensity = 1.0;
                                       }),
                               borderRadius: BorderRadius.circular(5),
@@ -17621,7 +17727,28 @@ class _HomeScreenState extends State<HomeScreen>
                   ],
                 ),
               ),
-              ElevatedButton.icon(
+              Padding(
+                padding: const EdgeInsets.only(bottom: 5),
+                child: Row(
+                  children: [
+                    const Icon(Icons.check_circle_outline_rounded,
+                        size: 11.5, color: Color(0xFF4ADE80)),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: Text(
+                        _customLutPath != null
+                            ? 'Live LUT + Grading auto-included when you click Export!'
+                            : 'Live Grading auto-included when you click Export!',
+                        style: const TextStyle(
+                          fontSize: 9.0,
+                          color: Color(0xFF86EFAC),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              OutlinedButton.icon(
                 onPressed: (_isProcessing || !hasVideos)
                     ? null
                     : () => _runTool(
@@ -17635,39 +17762,40 @@ class _HomeScreenState extends State<HomeScreen>
                             sharpen: _colorSharpen,
                             cinematicBars: _cinematicBarsEnabled,
                             cinematicBarHeight: _cinematicBarsRatio,
+                            cinematicBarFocus: _cinematicBarsFocus,
                             lutPath: _customLutPath,
                             lutIntensity: _lutIntensity,
                             onProgress: onProg,
                           ),
                           _customLutPath != null
-                              ? 'LUT + Color Grading'
-                              : 'Pro Color Grading',
+                              ? 'Bake LUT + Color Grading'
+                              : 'Bake Color Grading',
                         ),
                 icon: const Icon(Icons.tune_rounded, size: 14),
                 label: Text(_customLutPath != null
-                    ? 'Apply LUT + Color Grading'
-                    : 'Apply Pro Color Grading'),
+                    ? 'Bake LUT + Grading to Clip (Optional)'
+                    : 'Bake Grading to Clip (Optional)'),
               ),
             ],
           ),
         ),
 
-        // 3. 1-CLICK CINEMATIC BLACK BARS (21:9)
+        // 3. SUBJECT-SAFE CINEMATIC BLACK BARS (TOP & BOTTOM ONLY)
         _buildToolCard(
-          'Cinematic Bars (21:9)',
+          'Cinematic Bars (Top & Bottom)',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               StudioCompactToggle(
                 label: 'Live Cinematic Black Bars',
-                subtitle: 'Movie-style letterbox bars (preview + render)',
+                subtitle: 'Top & Bottom only • Auto-included in Main Export',
                 value: _cinematicBarsEnabled,
                 activeColor: const Color(0xFFA855F7),
                 enabled: !_isProcessing,
                 onChanged: (v) => setState(() => _cinematicBarsEnabled = v),
               ),
               if (_cinematicBarsEnabled) ...[
-                const SizedBox(height: 4),
+                const SizedBox(height: 5),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
@@ -17693,6 +17821,86 @@ class _HomeScreenState extends State<HomeScreen>
                       ? null
                       : (v) => setState(() => _cinematicBarsRatio = v),
                 ),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Text('Subject Framing (No Head Cut):',
+                        style: TextStyle(fontSize: 10, color: Colors.white70)),
+                    Text(
+                      _cinematicBarsFocus >= 0.45
+                          ? 'Head Safe'
+                          : (_cinematicBarsFocus <= -0.45
+                              ? 'Bottom'
+                              : 'Center'),
+                      style: const TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF4ADE80),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Row(
+                  children: [
+                    for (final opt in const [
+                      (label: 'Head Safe', val: 1.0),
+                      (label: 'Balanced', val: 0.65),
+                      (label: 'Center', val: 0.0),
+                      (label: 'Bottom', val: -1.0),
+                    ])
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 1.5),
+                          child: InkWell(
+                            onTap: _isProcessing
+                                ? null
+                                : () => setState(
+                                    () => _cinematicBarsFocus = opt.val),
+                            borderRadius: BorderRadius.circular(5),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(vertical: 4),
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: (_cinematicBarsFocus - opt.val).abs() < 0.12
+                                    ? const Color(0xFFA855F7).withAlpha(42)
+                                    : const Color(0xFF0B1120),
+                                borderRadius: BorderRadius.circular(5),
+                                border: Border.all(
+                                  color: (_cinematicBarsFocus - opt.val).abs() < 0.12
+                                      ? const Color(0xFFA855F7)
+                                      : Colors.white24,
+                                ),
+                              ),
+                              child: Text(
+                                opt.label,
+                                style: TextStyle(
+                                  fontSize: 8.8,
+                                  fontWeight:
+                                      (_cinematicBarsFocus - opt.val).abs() < 0.12
+                                          ? FontWeight.bold
+                                          : FontWeight.w500,
+                                  color: (_cinematicBarsFocus - opt.val).abs() < 0.12
+                                      ? Colors.white
+                                      : Colors.white70,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                Slider(
+                  value: _cinematicBarsFocus,
+                  min: -1.0,
+                  max: 1.0,
+                  divisions: 20,
+                  activeColor: const Color(0xFF22C55E),
+                  onChanged: _isProcessing
+                      ? null
+                      : (v) => setState(() => _cinematicBarsFocus = v),
+                ),
               ],
               const SizedBox(height: 4),
               OutlinedButton.icon(
@@ -17702,12 +17910,13 @@ class _HomeScreenState extends State<HomeScreen>
                           (path, onProg) => FFmpegService.applyCinematicBars(
                             path,
                             barRatio: _cinematicBarsRatio,
+                            subjectFocus: _cinematicBarsFocus,
                             onProgress: onProg,
                           ),
                           'Cinematic Bars',
                         ),
                 icon: const Icon(Icons.theaters_rounded, size: 14),
-                label: const Text('Burn Cinematic Bars'),
+                label: const Text('Bake Bars to Clip (Optional)'),
               ),
             ],
           ),
