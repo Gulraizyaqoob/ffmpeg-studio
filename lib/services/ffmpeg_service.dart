@@ -2347,6 +2347,14 @@ class FFmpegService {
       }
     }
 
+    if (outPxSize == null && imageLayers.isNotEmpty) {
+      outPxSize = await _resolveOutputPixelSize(
+        baseVideo,
+        targetHeight: targetHeight,
+        aspectRatioMode: aspectRatioMode,
+      );
+    }
+
     Directory? tempTlLutDir;
     String? safeTlLut;
     final hasTlLut =
@@ -2614,15 +2622,27 @@ class FFmpegService {
             vLabel = 'v_cbars';
           }
 
-          // 1. Image / Logo Overlays (Supports Keyframes, Off-Screen Slide-In, Scale & Chroma Key!)
+          // 1. Image / Logo Overlays (Full-Frame Fit + Unlimited Zoom Beyond Edges + Opacity/Rotation/ChromaKey!)
+          final refOutW = outPxSize?.width ?? targetCanvas?.width ?? 1920;
+          final refOutH = outPxSize?.height ?? targetCanvas?.height ?? 1080;
           for (int i = 0; i < imageLayers.length; i++) {
             final img = imageLayers[i];
             final st = layerStyles?[img.id] ?? LayerStyle();
             final imgFx = EffectsStore.of(img.id);
             final scaledTag = 'img_s$i';
             final nextV = 'v_img$i';
-            final scaledW = (img.size * st.scale).round().clamp(16, 3840);
-            final imgChain = <String>['scale=$scaledW:-1:flags=bilinear'];
+            final effScaleVal = imgFx.keyframes.isNotEmpty
+                ? imgFx.keyframes.last.scale
+                : st.scale;
+            final effZoom = (img.size / 500.0).clamp(0.05, 12.0).toDouble() *
+                effScaleVal.clamp(0.05, 12.0).toDouble();
+            final fitBoxW =
+                (((refOutW * effZoom).round() ~/ 2) * 2).clamp(16, 12000);
+            final fitBoxH =
+                (((refOutH * effZoom).round() ~/ 2) * 2).clamp(16, 12000);
+            final imgChain = <String>[
+              'scale=$fitBoxW:$fitBoxH:force_original_aspect_ratio=decrease:flags=bilinear',
+            ];
             if (imgFx.chromaKeyEnabled) {
               final ckHex =
                   imgFx.chromaKeyColor == 'blue' ? '0x0000FF' : '0x00FF00';
@@ -2636,6 +2656,14 @@ class FFmpegService {
               if (imgFx.chromaDespill) {
                 imgChain.add('despill=type=$despillType');
               }
+            }
+            if (st.rotation.abs() > 0.1) {
+              final rad = (st.rotation * math.pi / 180.0).toStringAsFixed(4);
+              imgChain.add('format=rgba,rotate=$rad:c=none:ow=rotw(iw):oh=roth(ih)');
+            }
+            if (st.opacity < 0.99) {
+              imgChain.add(
+                  'format=rgba,colorchannelmixer=aa=${st.opacity.clamp(0.0, 1.0).toStringAsFixed(2)}');
             }
             filters.add('[$inputIdx:v]${imgChain.join(',')}[$scaledTag]');
             final xPosExpr = imgFx.keyframes.isNotEmpty
@@ -3076,26 +3104,64 @@ class FFmpegService {
     }
   }
 
-  /// Merge Videos with Global or Per-Cut xfade Transitions
+  /// Merge Videos with Global or Per-Cut xfade Transitions + Synced Multi-Clip Audio Crossfade!
+  /// Normalizes resolution, 30fps, pixel format (yuv420p) & AVTB timebase across ALL clips so mixed
+  /// videos / phone footage / Ken Burns clips NEVER fail with xfade timebase or dimension errors.
+  /// Supports per-cut 'none' (clean hard cut) alongside all 44 FFmpeg xfade transitions.
   static Future<String> mergeWithTransition(
     List<String> paths, {
     String transition = 'dissolve',
     double duration = 1.0,
     List<String>? perCutTransitions,
     List<double>? perCutDurations,
+    String? customOutputPath,
     void Function(double progress)? onProgress,
   }) async {
     if (paths.length < 2) return paths.first;
     final hasCustomCuts =
         perCutTransitions != null && perCutTransitions.isNotEmpty;
-    final out = _outPath(
-      paths.first,
-      hasCustomCuts ? '_transitions' : '_$transition',
-      '.mp4',
-    );
+    final out = customOutputPath ??
+        _outPath(
+          paths.first,
+          hasCustomCuts ? '_transitions' : '_$transition',
+          '.mp4',
+        );
+
+    final basePx = await _probeVideoPixelSize(paths.first);
     final durs = <double>[];
+    final hasAudios = <bool>[];
     for (final path in paths) {
-      durs.add(await _probeDuration(path));
+      final d = await _probeDuration(path);
+      durs.add(d > 0.2 ? d : 3.0);
+      hasAudios.add(await _probeHasAudio(path));
+    }
+    final anyAudio = hasAudios.any((h) => h);
+
+    // Pre-compute final expected duration for accurate 0% -> 100% progress reporting
+    double expectedTotalDur = durs[0];
+    final cutSpecs = <({String trans, double dur, bool isHardCut})>[];
+    for (int i = 1; i < paths.length; i++) {
+      final cutIdx = i - 1;
+      final rawTrans = (perCutTransitions != null &&
+              cutIdx < perCutTransitions.length &&
+              perCutTransitions[cutIdx].isNotEmpty)
+          ? perCutTransitions[cutIdx]
+          : transition;
+      final isHardCut = rawTrans == 'none';
+      final rawDur = (perCutDurations != null &&
+              cutIdx < perCutDurations.length)
+          ? perCutDurations[cutIdx]
+          : duration;
+      final maxAllowed = math.min(durs[i - 1], durs[i]) * 0.45;
+      final cutDur = isHardCut
+          ? 0.03
+          : rawDur.clamp(0.20, maxAllowed.clamp(0.20, 3.0)).toDouble();
+      cutSpecs.add((
+        trans: isHardCut ? 'fade' : rawTrans,
+        dur: cutDur,
+        isHardCut: isHardCut,
+      ));
+      expectedTotalDur = (expectedTotalDur - cutDur).clamp(0.1, 99999.0) + durs[i];
     }
 
     await _runWithGpuFallback(
@@ -3106,33 +3172,52 @@ class FFmpegService {
         }
 
         final filters = <String>[];
-        String prevV = '0:v';
+        // 1. Normalize ALL video streams to identical dimensions, 30fps, yuv420p & AVTB timebase
+        for (int i = 0; i < paths.length; i++) {
+          filters.add(
+            '[$i:v]scale=${basePx.width}:${basePx.height}:force_original_aspect_ratio=decrease:flags=bilinear,'
+            'pad=${basePx.width}:${basePx.height}:(ow-iw)/2:(oh-ih)/2:black,'
+            'fps=30,format=yuv420p,setsar=1,settb=AVTB[vn$i]',
+          );
+          if (anyAudio) {
+            if (hasAudios[i]) {
+              filters.add(
+                '[$i:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,'
+                'atrim=0:${durs[i].toStringAsFixed(3)},asetpts=PTS-STARTPTS[an$i]',
+              );
+            } else {
+              filters.add(
+                'anullsrc=r=48000:cl=stereo,'
+                'atrim=0:${durs[i].toStringAsFixed(3)},asetpts=PTS-STARTPTS[an$i]',
+              );
+            }
+          }
+        }
+
+        // 2. Chain xfade video transitions + synced acrossfade audio transitions across all cuts
+        String prevV = 'vn0';
+        String prevA = 'an0';
         double totalSoFar = durs[0];
 
         for (int i = 1; i < paths.length; i++) {
-          final cutIdx = i - 1;
-          final cutTrans = (perCutTransitions != null &&
-                  cutIdx < perCutTransitions.length &&
-                  perCutTransitions[cutIdx].isNotEmpty)
-              ? perCutTransitions[cutIdx]
-              : transition;
-          final rawDur = (perCutDurations != null &&
-                  cutIdx < perCutDurations.length)
-              ? perCutDurations[cutIdx]
-              : duration;
-          final maxAllowed =
-              math.min(durs[i - 1], durs[i]) * 0.45;
-          final cutDur = rawDur
-              .clamp(0.25, maxAllowed.clamp(0.25, 3.0))
-              .toDouble();
-          final offset = (totalSoFar - cutDur).clamp(0.1, 99999.0);
+          final spec = cutSpecs[i - 1];
+          final offset = (totalSoFar - spec.dur).clamp(0.05, 99999.0);
           final nextV = 'v$i';
 
           filters.add(
-            '[$prevV][$i:v]xfade=transition=$cutTrans:'
-            'duration=${cutDur.toStringAsFixed(2)}:offset=${offset.toStringAsFixed(2)}[$nextV]',
+            '[$prevV][vn$i]xfade=transition=${spec.trans}:'
+            'duration=${spec.dur.toStringAsFixed(3)}:offset=${offset.toStringAsFixed(3)}[$nextV]',
           );
           prevV = nextV;
+
+          if (anyAudio) {
+            final nextA = 'a$i';
+            filters.add(
+              '[$prevA][an$i]acrossfade=d=${spec.dur.toStringAsFixed(3)}:c1=tri:c2=tri[$nextA]',
+            );
+            prevA = nextA;
+          }
+
           totalSoFar = offset + durs[i];
         }
 
@@ -3141,15 +3226,18 @@ class FFmpegService {
           filters.join(';'),
           '-map',
           '[$prevV]',
-          '-map',
-          '0:a?',
+          if (anyAudio) ...['-map', '[$prevA]'],
           ..._videoEncodeArgs(activeGpu, 20),
-          '-c:a',
-          'aac',
+          '-pix_fmt',
+          'yuv420p',
+          '-movflags',
+          '+faststart',
+          if (anyAudio) ...['-c:a', 'aac', '-b:a', '192k'],
           out,
         ]);
         return args;
       },
+      totalDurationSec: expectedTotalDur,
       onProgress: onProgress,
     );
 
@@ -3696,7 +3784,7 @@ class FFmpegService {
     final vf =
         "scale=iw*2:ih*2:flags=bilinear,"
         "zoompan=z='$zExpr':x='$xExpr':y='$yExpr':d=1:s=${px.width}x${px.height}:fps=${fps.toStringAsFixed(2)},"
-        "setsar=1";
+        "setsar=1,format=yuv420p";
 
     await _runWithGpuFallback(
       (activeGpu) => [
@@ -3706,8 +3794,96 @@ class FFmpegService {
         '-vf',
         vf,
         ..._videoEncodeArgs(activeGpu, 20),
+        '-pix_fmt',
+        'yuv420p',
+        '-movflags',
+        '+faststart',
         '-c:a',
         'copy',
+        out,
+      ],
+      totalDurationSec: dur,
+      onProgress: onProgress,
+    );
+    return out;
+  }
+
+  /// 1-Click Ken Burns Motion on a Static IMAGE (PNG/JPG/WEBP -> Smooth Animated MP4 Clip!)
+  /// Supports Zoom In, Zoom Out, Pan Right, Pan Left at 2x oversampling (zero jitter, zero black edges).
+  static Future<String> applyKenBurnsToImage(
+    String imagePath, {
+    double durationSec = 5.0,
+    String mode = 'zoom_in',
+    double zoomPercent = 15.0,
+    int width = 1920,
+    int height = 1080,
+    int fps = 30,
+    void Function(double progress)? onProgress,
+  }) async {
+    final safeW = (width ~/ 2) * 2;
+    final safeH = (height ~/ 2) * 2;
+    final safeFps = fps.clamp(24, 60);
+    final dur = durationSec.clamp(1.0, 60.0);
+    final totalFrames = math.max(24, (dur * safeFps).round());
+    final denom = math.max(1, totalFrames - 1);
+
+    final amt = (zoomPercent.clamp(5.0, 40.0) / 100.0);
+    final amtStr = amt.toStringAsFixed(3);
+    final maxZStr = (1.0 + amt).toStringAsFixed(3);
+    final pExpr = 'min(on/$denom,1)';
+
+    late String zExpr;
+    late String xExpr;
+    late String yExpr;
+
+    switch (mode) {
+      case 'zoom_out':
+        zExpr = '$maxZStr-$amtStr*$pExpr';
+        xExpr = 'iw/2-(iw/zoom/2)';
+        yExpr = 'ih/2-(ih/zoom/2)';
+        break;
+      case 'pan_right':
+        zExpr = maxZStr;
+        xExpr = '(iw-iw/zoom)*$pExpr';
+        yExpr = 'ih/2-(ih/zoom/2)';
+        break;
+      case 'pan_left':
+        zExpr = maxZStr;
+        xExpr = '(iw-iw/zoom)*(1-$pExpr)';
+        yExpr = 'ih/2-(ih/zoom/2)';
+        break;
+      case 'zoom_in':
+      default:
+        zExpr = '1+$amtStr*$pExpr';
+        xExpr = 'iw/2-(iw/zoom/2)';
+        yExpr = 'ih/2-(ih/zoom/2)';
+        break;
+    }
+
+    final out = _outPath(imagePath, '_kb_${mode}_${dur.round()}s', '.mp4');
+    // 2x oversampled cover-crop ensures crisp sub-pixel smoothness & fills canvas cleanly!
+    final overW = safeW * 2;
+    final overH = safeH * 2;
+    final vf =
+        "scale=$overW:$overH:force_original_aspect_ratio=increase:flags=lanczos,"
+        "crop=$overW:$overH,"
+        "zoompan=z='$zExpr':x='$xExpr':y='$yExpr':d=$totalFrames:s=${safeW}x${safeH}:fps=$safeFps,"
+        "setsar=1,format=yuv420p";
+
+    await _runWithGpuFallback(
+      (activeGpu) => [
+        '-y',
+        '-i',
+        imagePath,
+        '-vf',
+        vf,
+        '-frames:v',
+        '$totalFrames',
+        ..._videoEncodeArgs(activeGpu, 19),
+        '-pix_fmt',
+        'yuv420p',
+        '-movflags',
+        '+faststart',
         out,
       ],
       totalDurationSec: dur,
@@ -3728,7 +3904,7 @@ class FFmpegService {
       throw Exception('Video is too short to insert a Freeze Frame.');
     }
     final hasAudio = await _probeHasAudio(inputPath);
-    final t = atSec.clamp(0.1, math.max(0.15, dur - 0.10));
+    final t = atSec.clamp(0.1, math.max<double>(0.15, dur - 0.10)).toDouble();
     final hold = holdDurationSec.clamp(0.5, 10.0);
     final tStr = t.toStringAsFixed(3);
     final grabEndStr = math.min(dur, t + 0.25).toStringAsFixed(3);
