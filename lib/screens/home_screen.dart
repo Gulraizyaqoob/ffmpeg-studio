@@ -6553,6 +6553,70 @@ class _HomeScreenState extends State<HomeScreen>
     await _loadPreview(newPath, autoPlay: autoPlay, clipId: targetClip.id);
   }
 
+  /// Adds a HyperFrames rendered MP4 to Timeline:
+  /// - If Green Screen is ON and V1 already has video, places it directly on V2 at Playhead
+  ///   with Chroma Key (#00FF00 + Despill) automatically enabled!
+  /// - Otherwise adds normally onto V1.
+  Future<void> _addHyperFramesGraphicToTimeline(
+    String path, {
+    required bool isGreenScreen,
+  }) async {
+    if (!File(path).existsSync()) return;
+    _addFileToMediaPool(path);
+
+    if (!isGreenScreen || _clips.isEmpty) {
+      await _addMediaToTimeline(path, autoPlay: true);
+      if (isGreenScreen && _clips.isNotEmpty) {
+        final clip = _clips.last;
+        final fx = EffectsStore.of(clip.id);
+        setState(() {
+          fx.chromaKeyEnabled = true;
+          fx.chromaKeyColor = 'green';
+          fx.chromaSimilarity = 0.28;
+          fx.chromaBlend = 0.08;
+          fx.chromaDespill = true;
+        });
+      }
+      return;
+    }
+
+    final dur = await ClipService.probeDurationSec(path);
+    if (!mounted) return;
+    _pushHistory();
+    final layerId = 'hf_v2_${DateTime.now().microsecondsSinceEpoch}';
+    final startAt = _currentSec.clamp(0.0, 99999.0).toDouble();
+    final newLayer = TimelineLayer(
+      id: layerId,
+      type: 'video',
+      name: p.basename(path),
+      content: path,
+      startSec: startAt,
+      endSec: startAt + dur,
+      position: 'center',
+      size: 500,
+      trackLane: 0,
+    )..sourceDurationSec = dur;
+
+    final fx = EffectsStore.of(layerId);
+    fx.chromaKeyEnabled = true;
+    fx.chromaKeyColor = 'green';
+    fx.chromaSimilarity = 0.28;
+    fx.chromaBlend = 0.08;
+    fx.chromaDespill = true;
+
+    setState(() {
+      _layers.add(newLayer);
+      _layerStyles[layerId] = LayerStyle();
+      _selectedLayerId = layerId;
+      _selectedClipId = null;
+      _selectedCaptionId = null;
+      _selectedTab = 0;
+      _statusMessage =
+          'Added "${newLayer.name}" on V2 (${startAt.toStringAsFixed(1)}s–${(startAt + dur).toStringAsFixed(1)}s) with Auto Chroma Key ON!';
+      _showStatusCard = true;
+    });
+  }
+
   /// Moves a V1 clip (Video or Image) up to V2, or an A1 clip audio down to A2
   void _handleMoveClipTrack(VideoClipItem clip, String target, int direction) {
     _pushHistory();
@@ -16583,7 +16647,7 @@ class _HomeScreenState extends State<HomeScreen>
                                                                         .clamp(0.05, 12.0)
                                                                         .toDouble();
                                                                 final effectiveLayerScale =
-                                                                    layer.type == 'image'
+                                                                    (layer.type == 'image' || layer.type == 'video')
                                                                         ? (imgSizeFactor * effScale)
                                                                         : effScale;
                                                                 final safeBorderScale =
@@ -16689,8 +16753,47 @@ class _HomeScreenState extends State<HomeScreen>
                                                                                               filterQuality: FilterQuality.medium,
                                                                                             ),
                                                                                           )
-                                                                                        : layer.type == 'shape'
-                                                                                            ? _buildShapePreviewWidget(layer, lStyle, canvasW, canvasH)
+                                                                                        : layer.type == 'video'
+                                                                                            ? Container(
+                                                                                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                                                                                decoration: BoxDecoration(
+                                                                                                  color: const Color(0xFF0F172A).withAlpha(205),
+                                                                                                  borderRadius: BorderRadius.circular(8),
+                                                                                                  border: Border.all(
+                                                                                                    color: lFx.chromaKeyEnabled
+                                                                                                        ? const Color(0xFF4ADE80)
+                                                                                                        : const Color(0xFF22D3EE),
+                                                                                                    width: 1.4,
+                                                                                                  ),
+                                                                                                ),
+                                                                                                child: Row(
+                                                                                                  mainAxisSize: MainAxisSize.min,
+                                                                                                  children: [
+                                                                                                    Icon(
+                                                                                                      lFx.chromaKeyEnabled
+                                                                                                          ? Icons.auto_awesome_motion_rounded
+                                                                                                          : Icons.movie_rounded,
+                                                                                                      size: 14,
+                                                                                                      color: lFx.chromaKeyEnabled
+                                                                                                          ? const Color(0xFF4ADE80)
+                                                                                                          : const Color(0xFF22D3EE),
+                                                                                                    ),
+                                                                                                    const SizedBox(width: 6),
+                                                                                                    Text(
+                                                                                                      lFx.chromaKeyEnabled
+                                                                                                          ? 'V2 Overlay: ${layer.name} (Chroma Key ON)'
+                                                                                                          : 'V2 Video: ${layer.name}',
+                                                                                                      style: const TextStyle(
+                                                                                                        fontSize: 10.5,
+                                                                                                        fontWeight: FontWeight.bold,
+                                                                                                        color: Colors.white,
+                                                                                                      ),
+                                                                                                    ),
+                                                                                                  ],
+                                                                                                ),
+                                                                                              )
+                                                                                            : layer.type == 'shape'
+                                                                                                ? _buildShapePreviewWidget(layer, lStyle, canvasW, canvasH)
                                                                                             : ConstrainedBox(
                                                                                                 constraints: BoxConstraints(
                                                                                                   maxWidth: canvasW * 0.94,
@@ -17747,8 +17850,11 @@ class _HomeScreenState extends State<HomeScreen>
                 });
                 _syncSpinner();
               },
-              onVideoReady: (path) async =>
-                  await _addMediaToTimeline(path, autoPlay: true),
+              onVideoReady: (path, isGreen) async =>
+                  await _addHyperFramesGraphicToTimeline(
+                    path,
+                    isGreenScreen: isGreen,
+                  ),
               onOutputReady: (path) => setState(() {
                 _lastOutputPath = path;
                 _showStatusCard = true;
