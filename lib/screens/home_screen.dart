@@ -187,6 +187,76 @@ class _CustomCaptionPreset {
       );
 }
 
+class _CustomColorGradePreset {
+  final String id;
+  String name;
+  double brightness;
+  double contrast;
+  double saturation;
+  double warmth;
+  double vignette;
+  double sharpen;
+  double filmGrain;
+  double softGlow;
+  double rgbSplit;
+  String? lutPath;
+  String? builtInLutId;
+  double lutIntensity;
+
+  _CustomColorGradePreset({
+    required this.id,
+    required this.name,
+    this.brightness = 0.0,
+    this.contrast = 1.0,
+    this.saturation = 1.0,
+    this.warmth = 0.0,
+    this.vignette = 0.0,
+    this.sharpen = 0.0,
+    this.filmGrain = 0.0,
+    this.softGlow = 0.0,
+    this.rgbSplit = 0.0,
+    this.lutPath,
+    this.builtInLutId,
+    this.lutIntensity = 1.0,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'brightness': brightness,
+        'contrast': contrast,
+        'saturation': saturation,
+        'warmth': warmth,
+        'vignette': vignette,
+        'sharpen': sharpen,
+        'filmGrain': filmGrain,
+        'softGlow': softGlow,
+        'rgbSplit': rgbSplit,
+        'lutPath': lutPath,
+        'builtInLutId': builtInLutId,
+        'lutIntensity': lutIntensity,
+      };
+
+  factory _CustomColorGradePreset.fromJson(Map<String, dynamic> j) =>
+      _CustomColorGradePreset(
+        id: (j['id'] ?? DateTime.now().microsecondsSinceEpoch.toString())
+            .toString(),
+        name: (j['name'] ?? 'My Grade').toString(),
+        brightness: ((j['brightness'] ?? 0.0) as num).toDouble(),
+        contrast: ((j['contrast'] ?? 1.0) as num).toDouble(),
+        saturation: ((j['saturation'] ?? 1.0) as num).toDouble(),
+        warmth: ((j['warmth'] ?? 0.0) as num).toDouble(),
+        vignette: ((j['vignette'] ?? 0.0) as num).toDouble(),
+        sharpen: ((j['sharpen'] ?? 0.0) as num).toDouble(),
+        filmGrain: ((j['filmGrain'] ?? 0.0) as num).toDouble(),
+        softGlow: ((j['softGlow'] ?? 0.0) as num).toDouble(),
+        rgbSplit: ((j['rgbSplit'] ?? 0.0) as num).toDouble(),
+        lutPath: j['lutPath']?.toString(),
+        builtInLutId: j['builtInLutId']?.toString(),
+        lutIntensity: ((j['lutIntensity'] ?? 1.0) as num).toDouble(),
+      );
+}
+
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -361,8 +431,21 @@ class _HomeScreenState extends State<HomeScreen>
   double _colorVignette = 0.0;
   double _colorSharpen = 0.0;
   bool _colorBeforeAfter = false;
+  bool _colorSplitScreen = false;
+  double _colorSplitPos = 0.50;
   bool _isAutoAnalyzingColor = false;
   String? _autoColorDiagnosis;
+  final List<_CustomColorGradePreset> _customColorPresets = [];
+  String? _activeCustomColorPresetId;
+  double _filmGrain = 0.0;
+  double _softGlow = 0.0;
+  double _rgbSplit = 0.0;
+  double _fadeInSec = 0.0;
+  double _fadeOutSec = 0.0;
+  String _fadeColor = 'black'; // 'black' or 'white'
+  double _punchZoomIntervalSec = 8.0;
+  double _punchZoomPercent = 12.0;
+  bool _punchZoomSmooth = false;
   bool _cinematicBarsEnabled = false;
   double _cinematicBarsRatio = 0.10;
   double _cinematicBarsFocus = 0.80; // +0.80 = Headroom Safe (+1.0 = Full Head Safe, 0.0 = Center, -1.0 = Bottom)
@@ -3953,6 +4036,7 @@ class _HomeScreenState extends State<HomeScreen>
     StudioFontManager.init();
     ShortcutRegistry.load();
     _loadCustomCaptionPresets();
+    _loadCustomColorPresets();
     _syncCaptionFontPreview();
     _syncTextFontPreview();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -7765,8 +7849,12 @@ class _HomeScreenState extends State<HomeScreen>
                       'Pro Color Grade',
                     if (_customLutPath != null)
                       'LUT (${(_lutIntensity * 100).round()}%)',
+                    if (_filmGrain > 0.02 || _softGlow > 0.02 || _rgbSplit > 0.02)
+                      'Cinematic Film FX',
                     if (_cinematicBarsEnabled)
                       'Cinematic Bars (${(_cinematicBarsRatio * 100).round()}%)',
+                    if (_fadeInSec > 0.05 || _fadeOutSec > 0.05)
+                      'Fade In/Out',
                   ];
                   if (activeEditFx.isEmpty) return const SizedBox.shrink();
                   return Container(
@@ -7883,6 +7971,12 @@ class _HomeScreenState extends State<HomeScreen>
         cinematicBars: _cinematicBarsEnabled,
         cinematicBarHeight: _cinematicBarsRatio,
         cinematicBarFocus: _cinematicBarsFocus,
+        filmGrain: _filmGrain,
+        softGlow: _softGlow,
+        rgbSplit: _rgbSplit,
+        fadeInSec: _fadeInSec,
+        fadeOutSec: _fadeOutSec,
+        fadeColor: _fadeColor,
         onProgress: (val) => setState(() => _progress = val),
       );
       setState(() {
@@ -7985,6 +8079,279 @@ class _HomeScreenState extends State<HomeScreen>
       setState(() => _isProcessing = false);
       _syncSpinner();
     }
+  }
+
+  String get _customColorPresetsFilePath {
+    final appData = Platform.environment['LOCALAPPDATA'] ??
+        Platform.environment['USERPROFILE'] ??
+        Directory.systemTemp.path;
+    final dir = p.join(appData, 'FFmpegStudioPro');
+    Directory(dir).createSync(recursive: true);
+    return p.join(dir, 'custom_color_presets.json');
+  }
+
+  void _loadCustomColorPresets() {
+    try {
+      final f = File(_customColorPresetsFilePath);
+      if (!f.existsSync()) return;
+      final decoded = jsonDecode(f.readAsStringSync(encoding: utf8));
+      if (decoded is List) {
+        final loaded = <_CustomColorGradePreset>[];
+        for (final item in decoded) {
+          if (item is Map) {
+            loaded.add(_CustomColorGradePreset.fromJson(
+              Map<String, dynamic>.from(item),
+            ));
+          }
+        }
+        if (mounted) {
+          setState(() {
+            _customColorPresets
+              ..clear()
+              ..addAll(loaded);
+          });
+        } else {
+          _customColorPresets
+            ..clear()
+            ..addAll(loaded);
+        }
+      }
+    } catch (_) {}
+  }
+
+  void _persistCustomColorPresets() {
+    try {
+      final f = File(_customColorPresetsFilePath);
+      f.writeAsStringSync(
+        const JsonEncoder.withIndent('  ')
+            .convert(_customColorPresets.map((e) => e.toJson()).toList()),
+        encoding: utf8,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _showSaveCustomColorPresetDialog() async {
+    if (_isAnyBusy) return;
+    final nameCtrl = TextEditingController(
+      text: 'My Grade ${_customColorPresets.length + 1}',
+    );
+    final savedName = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF151E32),
+        title: const Row(
+          children: [
+            Icon(Icons.bookmark_add_rounded,
+                size: 17, color: Color(0xFF06B6D4)),
+            SizedBox(width: 7),
+            Text('Save Custom Color Grade Preset',
+                style: TextStyle(fontSize: 13)),
+          ],
+        ),
+        content: SizedBox(
+          width: 340,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF0B1120),
+                  borderRadius: BorderRadius.circular(7),
+                  border: Border.all(color: Colors.white.withAlpha(20)),
+                ),
+                child: Text(
+                  'Bright: ${_brightness.toStringAsFixed(2)} • Contrast: ${_contrast.toStringAsFixed(2)} • Sat: ${_saturation.toStringAsFixed(2)}\n'
+                  'Warmth: ${(_colorWarmth * 100).round()}% • Vignette: ${(_colorVignette * 100).round()}% • Sharpen: ${_colorSharpen.toStringAsFixed(2)}\n'
+                  'Film FX: Grain ${(_filmGrain * 100).round()}% • Glow ${(_softGlow * 100).round()}% • RGB ${(_rgbSplit * 100).round()}%\n'
+                  'LUT: ${_customLutPath != null ? "${p.basename(_customLutPath!)} (${(_lutIntensity * 100).round()}%)" : "None"}',
+                  style: const TextStyle(
+                    fontSize: 9.5,
+                    color: Colors.white70,
+                    height: 1.4,
+                    fontFamily: 'Consolas',
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: nameCtrl,
+                autofocus: true,
+                style: const TextStyle(fontSize: 12),
+                decoration: const InputDecoration(
+                  labelText: 'Grade Name (e.g. Channel Look, Dark Mystery)',
+                  isDense: true,
+                ),
+                onSubmitted: (v) {
+                  final clean = v.trim();
+                  if (clean.isNotEmpty) Navigator.pop(ctx, clean);
+                },
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, null),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton.icon(
+            onPressed: () {
+              final clean = nameCtrl.text.trim();
+              if (clean.isEmpty) return;
+              Navigator.pop(ctx, clean);
+            },
+            icon: const Icon(Icons.save_rounded, size: 14),
+            label: const Text('Save Grade'),
+          ),
+        ],
+      ),
+    );
+    nameCtrl.dispose();
+    if (savedName == null || savedName.isEmpty || !mounted) return;
+
+    final existingIdx = _customColorPresets.indexWhere(
+      (p) => p.name.toLowerCase() == savedName.toLowerCase(),
+    );
+    late String presetId;
+    final item = _CustomColorGradePreset(
+      id: existingIdx != -1
+          ? _customColorPresets[existingIdx].id
+          : 'cgrade_${DateTime.now().microsecondsSinceEpoch}',
+      name: savedName,
+      brightness: _brightness,
+      contrast: _contrast,
+      saturation: _saturation,
+      warmth: _colorWarmth,
+      vignette: _colorVignette,
+      sharpen: _colorSharpen,
+      filmGrain: _filmGrain,
+      softGlow: _softGlow,
+      rgbSplit: _rgbSplit,
+      lutPath: _customLutPath,
+      builtInLutId: _selectedBuiltInLutId,
+      lutIntensity: _lutIntensity,
+    );
+    presetId = item.id;
+
+    setState(() {
+      if (existingIdx != -1) {
+        _customColorPresets[existingIdx] = item;
+      } else {
+        _customColorPresets.add(item);
+      }
+      _activeCustomColorPresetId = presetId;
+      _statusMessage = 'Saved Custom Color Grade: "$savedName"';
+      _showStatusCard = true;
+    });
+    _persistCustomColorPresets();
+  }
+
+  Future<void> _applyCustomColorPreset(_CustomColorGradePreset pr) async {
+    if (_isProcessing) return;
+    String? resolvedLut = pr.lutPath;
+    if (pr.builtInLutId != null && pr.builtInLutId!.isNotEmpty) {
+      try {
+        resolvedLut = await FFmpegService.ensureBuiltInLutFile(pr.builtInLutId!);
+      } catch (_) {}
+    }
+    List<double>? mat;
+    if (resolvedLut != null &&
+        resolvedLut.isNotEmpty &&
+        File(resolvedLut).existsSync()) {
+      mat = await FFmpegService.parseCubeLutPreviewMatrix(resolvedLut);
+    } else {
+      resolvedLut = null;
+    }
+    if (!mounted) return;
+    _pushHistory();
+    setState(() {
+      _activeCustomColorPresetId = pr.id;
+      _selectedColorPreset = 'Default (Reset)';
+      _brightness = pr.brightness;
+      _contrast = pr.contrast;
+      _saturation = pr.saturation;
+      _colorWarmth = pr.warmth;
+      _colorVignette = pr.vignette;
+      _colorSharpen = pr.sharpen;
+      _filmGrain = pr.filmGrain;
+      _softGlow = pr.softGlow;
+      _rgbSplit = pr.rgbSplit;
+      _customLutPath = resolvedLut;
+      _selectedBuiltInLutId = pr.builtInLutId;
+      _activeLutPreviewMatrix = mat;
+      _lutIntensity = pr.lutIntensity;
+      _colorBeforeAfter = false;
+      _statusMessage = 'Applied Custom Grade "${pr.name}" (Live Preview + Export Ready)';
+      _showStatusCard = true;
+    });
+  }
+
+  void _deleteCustomColorPreset(_CustomColorGradePreset pr) {
+    setState(() {
+      _customColorPresets.removeWhere((e) => e.id == pr.id);
+      if (_activeCustomColorPresetId == pr.id) {
+        _activeCustomColorPresetId = null;
+      }
+      _statusMessage = 'Deleted Custom Grade "${pr.name}"';
+    });
+    _persistCustomColorPresets();
+  }
+
+  Future<void> _handleApplyRetentionPunchZoom() async {
+    final activeClip = _activePreviewClip;
+    if (activeClip == null || _isAnyBusy) return;
+    setState(() {
+      _isProcessing = true;
+      _showStatusCard = true;
+      _progress = 0.05;
+      _statusMessage =
+          'Applying Auto Retention Punch-In (${_punchZoomIntervalSec.round()}s • +${_punchZoomPercent.round()}%)...';
+    });
+    _syncSpinner();
+    try {
+      final out = await FFmpegService.applyRetentionPunchZoom(
+        activeClip.path,
+        intervalSec: _punchZoomIntervalSec,
+        zoomPercent: _punchZoomPercent,
+        smooth: _punchZoomSmooth,
+        onProgress: (v) {
+          if (mounted) setState(() => _progress = v);
+        },
+      );
+      if (!mounted) return;
+      _addFileToMediaPool(out);
+      setState(() {
+        _lastOutputPath = out;
+        _statusMessage = 'Retention Punch-In ready: ${p.basename(out)}';
+        _showStatusCard = true;
+      });
+      await _addMediaToTimeline(out, autoPlay: true);
+    } catch (e) {
+      if (mounted) _setStatus('Retention Punch-In Error: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _isProcessing = false);
+        _syncSpinner();
+      }
+    }
+  }
+
+  double _computeLiveFadeOpacity() {
+    final dur = _totalDur.inMilliseconds / 1000.0;
+    if (dur <= 0.1) return 0.0;
+    double fadeOp = 0.0;
+    if (_fadeInSec > 0.05 && _currentSec < _fadeInSec) {
+      fadeOp = math.max(fadeOp, (1.0 - (_currentSec / _fadeInSec)).clamp(0.0, 1.0));
+    }
+    if (_fadeOutSec > 0.05 && dur > _fadeOutSec && _currentSec > (dur - _fadeOutSec)) {
+      fadeOp = math.max(
+        fadeOp,
+        ((_currentSec - (dur - _fadeOutSec)) / _fadeOutSec).clamp(0.0, 1.0),
+      );
+    }
+    return fadeOp;
   }
 
   Future<void> _handleAutoColorEnhance() async {
@@ -13252,40 +13619,117 @@ class _HomeScreenState extends State<HomeScreen>
                                                                             maskX,
                                                                         maskY:
                                                                             maskY,
-                                                                        child: ColorFiltered(
-                                                                          colorFilter:
-                                                                              ColorFilter.matrix(_buildColorMatrix()),
-                                                                          child:
-                                                                              Video(
-                                                                            controller:
-                                                                                _videoController,
-                                                                            fit: (_aspectRatioMode != 'auto' &&
-                                                                                    _aspectFitMode == 'crop')
-                                                                                ? BoxFit.cover
-                                                                                : BoxFit.contain,
-                                                                            controls: (state) =>
-                                                                                const SizedBox.shrink(),
-                                                                          ),
-                                                                        ),
+                                                                        child: _colorSplitScreen
+                                                                            ? Video(
+                                                                                controller:
+                                                                                    _videoController,
+                                                                                fit: (_aspectRatioMode != 'auto' &&
+                                                                                        _aspectFitMode == 'crop')
+                                                                                    ? BoxFit.cover
+                                                                                    : BoxFit.contain,
+                                                                                controls: (state) =>
+                                                                                    const SizedBox.shrink(),
+                                                                              )
+                                                                            : ColorFiltered(
+                                                                                colorFilter:
+                                                                                    ColorFilter.matrix(_buildColorMatrix()),
+                                                                                child: Video(
+                                                                                  controller:
+                                                                                      _videoController,
+                                                                                  fit: (_aspectRatioMode != 'auto' &&
+                                                                                          _aspectFitMode == 'crop')
+                                                                                      ? BoxFit.cover
+                                                                                      : BoxFit.contain,
+                                                                                  controls: (state) =>
+                                                                                      const SizedBox.shrink(),
+                                                                                ),
+                                                                              ),
                                                                       ),
                                                                     ),
                                                                   ),
                                                                 ),
                                                               ),
-                                                              if (!_colorBeforeAfter &&
-                                                                  _colorVignette > 0.01)
-                                                                Positioned.fill(
+                                                              if (_colorSplitScreen)
+                                                                Positioned(
+                                                                  left: canvasW * _colorSplitPos.clamp(0.05, 0.95),
+                                                                  top: 0,
+                                                                  right: 0,
+                                                                  bottom: 0,
                                                                   child: IgnorePointer(
-                                                                    child: DecoratedBox(
-                                                                      decoration: BoxDecoration(
-                                                                        gradient: RadialGradient(
-                                                                          radius: (1.05 - _colorVignette * 0.35).clamp(0.55, 1.05),
-                                                                          colors: [
-                                                                            Colors.transparent,
-                                                                            Colors.black.withOpacity((_colorVignette * 0.85).clamp(0.0, 0.90)),
-                                                                          ],
-                                                                          stops: const [0.48, 1.0],
-                                                                        ),
+                                                                    child: ClipRect(
+                                                                      child: BackdropFilter(
+                                                                        filter: ColorFilter.matrix(_buildColorMatrix()),
+                                                                        child: const SizedBox.expand(),
+                                                                      ),
+                                                                    ),
+                                                                  ),
+                                                                ),
+                                                              if (!_colorBeforeAfter &&
+                                                                  (_colorVignette > 0.01 ||
+                                                                      _softGlow > 0.02 ||
+                                                                      _rgbSplit > 0.02 ||
+                                                                      _filmGrain > 0.02))
+                                                                Positioned(
+                                                                  left: _colorSplitScreen
+                                                                      ? canvasW * _colorSplitPos.clamp(0.05, 0.95)
+                                                                      : 0,
+                                                                  top: 0,
+                                                                  right: 0,
+                                                                  bottom: 0,
+                                                                  child: IgnorePointer(
+                                                                    child: ClipRect(
+                                                                      child: Stack(
+                                                                        fit: StackFit.expand,
+                                                                        children: [
+                                                                          if (_softGlow > 0.02)
+                                                                            DecoratedBox(
+                                                                              decoration: BoxDecoration(
+                                                                                gradient: RadialGradient(
+                                                                                  radius: 0.95,
+                                                                                  colors: [
+                                                                                    Colors.white.withOpacity((_softGlow * 0.24).clamp(0.0, 0.28)),
+                                                                                    const Color(0xFFFFF7ED).withOpacity((_softGlow * 0.10).clamp(0.0, 0.12)),
+                                                                                    Colors.transparent,
+                                                                                  ],
+                                                                                  stops: const [0.0, 0.55, 1.0],
+                                                                                ),
+                                                                              ),
+                                                                            ),
+                                                                          if (_rgbSplit > 0.02)
+                                                                            DecoratedBox(
+                                                                              decoration: BoxDecoration(
+                                                                                gradient: LinearGradient(
+                                                                                  colors: [
+                                                                                    Colors.redAccent.withOpacity((_rgbSplit * 0.16).clamp(0.0, 0.20)),
+                                                                                    Colors.transparent,
+                                                                                    Colors.transparent,
+                                                                                    const Color(0xFF06B6D4).withOpacity((_rgbSplit * 0.16).clamp(0.0, 0.20)),
+                                                                                  ],
+                                                                                  stops: const [0.0, 0.12, 0.88, 1.0],
+                                                                                ),
+                                                                              ),
+                                                                            ),
+                                                                          if (_filmGrain > 0.02)
+                                                                            CustomPaint(
+                                                                              painter: _FilmGrainPainter(
+                                                                                intensity: _filmGrain,
+                                                                                seed: (_currentPos.inMilliseconds ~/ 60),
+                                                                              ),
+                                                                            ),
+                                                                          if (_colorVignette > 0.01)
+                                                                            DecoratedBox(
+                                                                              decoration: BoxDecoration(
+                                                                                gradient: RadialGradient(
+                                                                                  radius: (1.05 - _colorVignette * 0.35).clamp(0.55, 1.05),
+                                                                                  colors: [
+                                                                                    Colors.transparent,
+                                                                                    Colors.black.withOpacity((_colorVignette * 0.85).clamp(0.0, 0.90)),
+                                                                                  ],
+                                                                                  stops: const [0.48, 1.0],
+                                                                                ),
+                                                                              ),
+                                                                            ),
+                                                                        ],
                                                                       ),
                                                                     ),
                                                                   ),
@@ -13311,6 +13755,119 @@ class _HomeScreenState extends State<HomeScreen>
                                                                     ),
                                                                   ),
                                                                 ),
+                                                              () {
+                                                                final fadeOp = _computeLiveFadeOpacity();
+                                                                if (fadeOp <= 0.01) return const SizedBox.shrink();
+                                                                return Positioned.fill(
+                                                                  child: IgnorePointer(
+                                                                    child: Container(
+                                                                      color: (_fadeColor == 'white'
+                                                                              ? Colors.white
+                                                                              : Colors.black)
+                                                                          .withOpacity(fadeOp),
+                                                                    ),
+                                                                  ),
+                                                                );
+                                                              }(),
+                                                              if (_colorSplitScreen) ...[
+                                                                Positioned(
+                                                                  top: 8,
+                                                                  left: 8,
+                                                                  child: IgnorePointer(
+                                                                    child: Container(
+                                                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
+                                                                      decoration: BoxDecoration(
+                                                                        color: Colors.black.withAlpha(185),
+                                                                        borderRadius: BorderRadius.circular(4),
+                                                                        border: Border.all(color: Colors.white30),
+                                                                      ),
+                                                                      child: const Text(
+                                                                        'BEFORE',
+                                                                        style: TextStyle(
+                                                                          fontSize: 8.5,
+                                                                          fontWeight: FontWeight.bold,
+                                                                          color: Colors.white70,
+                                                                          letterSpacing: 0.6,
+                                                                        ),
+                                                                      ),
+                                                                    ),
+                                                                  ),
+                                                                ),
+                                                                Positioned(
+                                                                  top: 8,
+                                                                  right: 8,
+                                                                  child: IgnorePointer(
+                                                                    child: Container(
+                                                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
+                                                                      decoration: BoxDecoration(
+                                                                        color: const Color(0xFF06B6D4).withAlpha(210),
+                                                                        borderRadius: BorderRadius.circular(4),
+                                                                      ),
+                                                                      child: const Text(
+                                                                        'AFTER',
+                                                                        style: TextStyle(
+                                                                          fontSize: 8.5,
+                                                                          fontWeight: FontWeight.bold,
+                                                                          color: Colors.black,
+                                                                          letterSpacing: 0.6,
+                                                                        ),
+                                                                      ),
+                                                                    ),
+                                                                  ),
+                                                                ),
+                                                                Positioned(
+                                                                  left: (canvasW * _colorSplitPos.clamp(0.05, 0.95) - 14)
+                                                                      .clamp(0.0, math.max(0.0, canvasW - 28.0)),
+                                                                  top: 0,
+                                                                  bottom: 0,
+                                                                  width: 28,
+                                                                  child: MouseRegion(
+                                                                    cursor: SystemMouseCursors.resizeLeftRight,
+                                                                    child: GestureDetector(
+                                                                      behavior: HitTestBehavior.opaque,
+                                                                      onHorizontalDragUpdate: (d) {
+                                                                        setState(() {
+                                                                          _colorSplitPos =
+                                                                              (_colorSplitPos + d.delta.dx / canvasW)
+                                                                                  .clamp(0.05, 0.95);
+                                                                        });
+                                                                      },
+                                                                      child: Stack(
+                                                                        alignment: Alignment.center,
+                                                                        children: [
+                                                                          Container(
+                                                                            width: 2.2,
+                                                                            color: const Color(0xFF06B6D4),
+                                                                          ),
+                                                                          Container(
+                                                                            width: 22,
+                                                                            height: 22,
+                                                                            decoration: BoxDecoration(
+                                                                              color: const Color(0xFF06B6D4),
+                                                                              shape: BoxShape.circle,
+                                                                              border: Border.all(
+                                                                                color: Colors.white,
+                                                                                width: 1.5,
+                                                                              ),
+                                                                              boxShadow: const [
+                                                                                BoxShadow(
+                                                                                  color: Colors.black54,
+                                                                                  blurRadius: 6,
+                                                                                ),
+                                                                              ],
+                                                                            ),
+                                                                            child: const Icon(
+                                                                              Icons.code_rounded,
+                                                                              size: 13,
+                                                                              color: Colors.black,
+                                                                            ),
+                                                                          ),
+                                                                        ],
+                                                                      ),
+                                                                    ),
+                                                                  ),
+                                                                ),
+                                                              ],
                                                               if (_isAudioOnlyPreview)
                                                                 Container(
                                                                   color: const Color(
@@ -17296,13 +17853,66 @@ class _HomeScreenState extends State<HomeScreen>
               Row(
                 children: [
                   Expanded(
+                    child: Tooltip(
+                      message: 'Draggable Split-Screen Curtain (Left: Original | Right: Graded)',
+                      child: InkWell(
+                        onTap: () => setState(() {
+                          _colorSplitScreen = !_colorSplitScreen;
+                          if (_colorSplitScreen) _colorBeforeAfter = false;
+                        }),
+                        borderRadius: BorderRadius.circular(6),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 4.5),
+                          decoration: BoxDecoration(
+                            color: _colorSplitScreen
+                                ? const Color(0xFF06B6D4).withAlpha(42)
+                                : const Color(0xFF0B1120),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(
+                              color: _colorSplitScreen
+                                  ? const Color(0xFF06B6D4)
+                                  : Colors.white24,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(
+                                Icons.vertical_split_rounded,
+                                size: 12.5,
+                                color: _colorSplitScreen
+                                    ? const Color(0xFF22D3EE)
+                                    : Colors.white70,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                _colorSplitScreen ? 'Split ON' : 'Split View',
+                                style: TextStyle(
+                                  fontSize: 9.2,
+                                  fontWeight: FontWeight.bold,
+                                  color: _colorSplitScreen
+                                      ? const Color(0xFF67E8F9)
+                                      : Colors.white70,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Expanded(
                     child: InkWell(
-                      onTap: () => setState(
-                          () => _colorBeforeAfter = !_colorBeforeAfter),
+                      onTap: () => setState(() {
+                        _colorBeforeAfter = !_colorBeforeAfter;
+                        if (_colorBeforeAfter) _colorSplitScreen = false;
+                      }),
                       borderRadius: BorderRadius.circular(6),
                       child: Container(
                         padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 4.5),
+                            horizontal: 6, vertical: 4.5),
                         decoration: BoxDecoration(
                           color: _colorBeforeAfter
                               ? const Color(0xFFFACC15).withAlpha(38)
@@ -17326,13 +17936,11 @@ class _HomeScreenState extends State<HomeScreen>
                                   ? const Color(0xFFFDE047)
                                   : Colors.white70,
                             ),
-                            const SizedBox(width: 4),
+                            const SizedBox(width: 3),
                             Text(
-                              _colorBeforeAfter
-                                  ? 'Viewing Original (Before)'
-                                  : 'Before / After',
+                              _colorBeforeAfter ? 'Original' : 'Before/After',
                               style: TextStyle(
-                                fontSize: 9.5,
+                                fontSize: 9.2,
                                 fontWeight: FontWeight.bold,
                                 color: _colorBeforeAfter
                                     ? const Color(0xFFFDE047)
@@ -17344,39 +17952,165 @@ class _HomeScreenState extends State<HomeScreen>
                       ),
                     ),
                   ),
-                  const SizedBox(width: 5),
-                  OutlinedButton.icon(
-                    onPressed: _isProcessing
-                        ? null
-                        : () {
-                            _pushHistory();
-                            setState(() {
-                              _selectedColorPreset = 'Default (Reset)';
-                              _brightness = 0.0;
-                              _contrast = 1.0;
-                              _saturation = 1.0;
-                              _colorWarmth = 0.0;
-                              _colorVignette = 0.0;
-                              _colorSharpen = 0.0;
-                              _colorBeforeAfter = false;
-                              _customLutPath = null;
-                              _selectedBuiltInLutId = null;
-                              _activeLutPreviewMatrix = null;
-                              _lutIntensity = 1.0;
-                              _autoColorDiagnosis = null;
-                            });
-                          },
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 4.5),
-                      minimumSize: const Size(0, 26),
+                  const SizedBox(width: 4),
+                  Tooltip(
+                    message: 'Reset all Color Grading, LUT & Film FX',
+                    child: OutlinedButton(
+                      onPressed: _isProcessing
+                          ? null
+                          : () {
+                              _pushHistory();
+                              setState(() {
+                                _selectedColorPreset = 'Default (Reset)';
+                                _activeCustomColorPresetId = null;
+                                _brightness = 0.0;
+                                _contrast = 1.0;
+                                _saturation = 1.0;
+                                _colorWarmth = 0.0;
+                                _colorVignette = 0.0;
+                                _colorSharpen = 0.0;
+                                _filmGrain = 0.0;
+                                _softGlow = 0.0;
+                                _rgbSplit = 0.0;
+                                _colorBeforeAfter = false;
+                                _colorSplitScreen = false;
+                                _customLutPath = null;
+                                _selectedBuiltInLutId = null;
+                                _activeLutPreviewMatrix = null;
+                                _lutIntensity = 1.0;
+                                _autoColorDiagnosis = null;
+                              });
+                            },
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 7, vertical: 4.5),
+                        minimumSize: const Size(0, 26),
+                      ),
+                      child: const Icon(Icons.refresh_rounded, size: 13),
                     ),
-                    icon: const Icon(Icons.refresh_rounded, size: 12.5),
-                    label:
-                        const Text('Reset', style: TextStyle(fontSize: 9.5)),
                   ),
                 ],
               ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  const Icon(Icons.bookmarks_rounded,
+                      size: 11.5, color: Color(0xFF22D3EE)),
+                  const SizedBox(width: 4),
+                  Expanded(
+                    child: Text(
+                      _customColorPresets.isEmpty
+                          ? 'My Saved Grades'
+                          : 'My Saved Grades (${_customColorPresets.length})',
+                      style: const TextStyle(
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.white70,
+                      ),
+                    ),
+                  ),
+                  InkWell(
+                    onTap: _isAnyBusy ? null : _showSaveCustomColorPresetDialog,
+                    borderRadius: BorderRadius.circular(5),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 7, vertical: 2.5),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF06B6D4).withAlpha(34),
+                        borderRadius: BorderRadius.circular(5),
+                        border: Border.all(
+                            color: const Color(0xFF06B6D4).withAlpha(140)),
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.bookmark_add_rounded,
+                              size: 10.5, color: Color(0xFF22D3EE)),
+                          SizedBox(width: 3),
+                          Text(
+                            '+ Save Grade',
+                            style: TextStyle(
+                              fontSize: 8.8,
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFF67E8F9),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (_customColorPresets.isNotEmpty) ...[
+                const SizedBox(height: 5),
+                Wrap(
+                  spacing: 4,
+                  runSpacing: 4,
+                  children: [
+                    for (final cp in _customColorPresets)
+                      () {
+                        final isSel = _activeCustomColorPresetId == cp.id;
+                        return InkWell(
+                          onTap: _isProcessing
+                              ? null
+                              : () => _applyCustomColorPreset(cp),
+                          borderRadius: BorderRadius.circular(5),
+                          child: Container(
+                            padding: const EdgeInsets.fromLTRB(6, 3.5, 4, 3.5),
+                            decoration: BoxDecoration(
+                              color: isSel
+                                  ? const Color(0xFF06B6D4).withAlpha(42)
+                                  : const Color(0xFF0B1120),
+                              borderRadius: BorderRadius.circular(5),
+                              border: Border.all(
+                                color: isSel
+                                    ? const Color(0xFF06B6D4)
+                                    : Colors.white24,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.palette_rounded,
+                                  size: 10.5,
+                                  color: isSel
+                                      ? const Color(0xFF22D3EE)
+                                      : Colors.white54,
+                                ),
+                                const SizedBox(width: 4),
+                                ConstrainedBox(
+                                  constraints:
+                                      const BoxConstraints(maxWidth: 105),
+                                  child: Text(
+                                    cp.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 9.2,
+                                      fontWeight: isSel
+                                          ? FontWeight.bold
+                                          : FontWeight.w500,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 3),
+                                InkWell(
+                                  onTap: _isProcessing
+                                      ? null
+                                      : () => _deleteCustomColorPreset(cp),
+                                  child: const Icon(Icons.close_rounded,
+                                      size: 10.5, color: Colors.white54),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      }(),
+                  ],
+                ),
+              ],
               const SizedBox(height: 7),
               GridView.builder(
                 shrinkWrap: true,
@@ -17765,6 +18499,9 @@ class _HomeScreenState extends State<HomeScreen>
                             cinematicBarFocus: _cinematicBarsFocus,
                             lutPath: _customLutPath,
                             lutIntensity: _lutIntensity,
+                            filmGrain: _filmGrain,
+                            softGlow: _softGlow,
+                            rgbSplit: _rgbSplit,
                             onProgress: onProg,
                           ),
                           _customLutPath != null
@@ -17778,6 +18515,123 @@ class _HomeScreenState extends State<HomeScreen>
               ),
             ],
           ),
+        ),
+
+        // 2B. CINEMATIC FILM FX (Film Grain + Dreamy Soft Glow + RGB Chromatic Split)
+        _buildToolCard(
+          'Cinematic Film FX',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Film Grain (35mm Texture):',
+                      style: TextStyle(fontSize: 10, color: Colors.white70)),
+                  Text(
+                    '${(_filmGrain * 100).round()}%',
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'Consolas',
+                      color: Color(0xFFFBBF24),
+                    ),
+                  ),
+                ],
+              ),
+              Slider(
+                value: _filmGrain,
+                min: 0.0,
+                max: 1.0,
+                activeColor: const Color(0xFFF59E0B),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _filmGrain = v),
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Soft Glow / Dreamy Bloom:',
+                      style: TextStyle(fontSize: 10, color: Colors.white70)),
+                  Text(
+                    '${(_softGlow * 100).round()}%',
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'Consolas',
+                      color: Color(0xFFFDE047),
+                    ),
+                  ),
+                ],
+              ),
+              Slider(
+                value: _softGlow,
+                min: 0.0,
+                max: 1.0,
+                activeColor: const Color(0xFFFACC15),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _softGlow = v),
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('RGB Split (Chromatic Fringe):',
+                      style: TextStyle(fontSize: 10, color: Colors.white70)),
+                  Text(
+                    '${(_rgbSplit * 100).round()}%',
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'Consolas',
+                      color: Color(0xFFF472B6),
+                    ),
+                  ),
+                ],
+              ),
+              Slider(
+                value: _rgbSplit,
+                min: 0.0,
+                max: 1.0,
+                activeColor: const Color(0xFFEC4899),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _rgbSplit = v),
+              ),
+              Row(
+                children: [
+                  const Icon(Icons.check_circle_outline_rounded,
+                      size: 11.5, color: Color(0xFF4ADE80)),
+                  const SizedBox(width: 4),
+                  const Expanded(
+                    child: Text(
+                      'Live Preview + Auto-Included in Main Export',
+                      style: TextStyle(fontSize: 9.0, color: Color(0xFF86EFAC)),
+                    ),
+                  ),
+                  if (_filmGrain > 0.01 || _softGlow > 0.01 || _rgbSplit > 0.01)
+                    InkWell(
+                      onTap: _isProcessing
+                          ? null
+                          : () => setState(() {
+                                _filmGrain = 0.0;
+                                _softGlow = 0.0;
+                                _rgbSplit = 0.0;
+                              }),
+                      child: const Text(
+                        'Reset FX',
+                        style: TextStyle(
+                          fontSize: 9.2,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.redAccent,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ),
+          accent: const Color(0xFFEC4899),
         ),
 
         // 3. SUBJECT-SAFE CINEMATIC BLACK BARS (TOP & BOTTOM ONLY)
@@ -18239,6 +19093,277 @@ class _HomeScreenState extends State<HomeScreen>
             ],
           ),
           accent: const Color(0xFF38BDF8),
+        ),
+
+        // 7. 1-CLICK FADE IN / FADE OUT (VIDEO + AUDIO SYNC)
+        _buildToolCard(
+          'Fade In / Fade Out (Video + Audio)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  for (final colOpt in const [
+                    (id: 'black', label: 'Fade Black'),
+                    (id: 'white', label: 'Flash White'),
+                  ])
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 2),
+                        child: InkWell(
+                          onTap: _isProcessing
+                              ? null
+                              : () => setState(() => _fadeColor = colOpt.id),
+                          borderRadius: BorderRadius.circular(5),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(vertical: 4.5),
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: _fadeColor == colOpt.id
+                                  ? const Color(0xFF818CF8).withAlpha(42)
+                                  : const Color(0xFF0B1120),
+                              borderRadius: BorderRadius.circular(5),
+                              border: Border.all(
+                                color: _fadeColor == colOpt.id
+                                    ? const Color(0xFF818CF8)
+                                    : Colors.white24,
+                              ),
+                            ),
+                            child: Text(
+                              colOpt.label,
+                              style: TextStyle(
+                                fontSize: 9.5,
+                                fontWeight: _fadeColor == colOpt.id
+                                    ? FontWeight.bold
+                                    : FontWeight.w500,
+                                color: _fadeColor == colOpt.id
+                                    ? Colors.white
+                                    : Colors.white70,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Fade In (Start):',
+                      style: TextStyle(fontSize: 10)),
+                  Text(
+                    '${_fadeInSec.toStringAsFixed(1)}s',
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'Consolas',
+                      color: Color(0xFFA5B4FC),
+                    ),
+                  ),
+                ],
+              ),
+              Slider(
+                value: _fadeInSec,
+                min: 0.0,
+                max: 4.0,
+                divisions: 16,
+                activeColor: const Color(0xFF818CF8),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _fadeInSec = v),
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Fade Out (End):',
+                      style: TextStyle(fontSize: 10)),
+                  Text(
+                    '${_fadeOutSec.toStringAsFixed(1)}s',
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'Consolas',
+                      color: Color(0xFFA5B4FC),
+                    ),
+                  ),
+                ],
+              ),
+              Slider(
+                value: _fadeOutSec,
+                min: 0.0,
+                max: 4.0,
+                divisions: 16,
+                activeColor: const Color(0xFF818CF8),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _fadeOutSec = v),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(bottom: 5),
+                child: Row(
+                  children: [
+                    const Icon(Icons.check_circle_outline_rounded,
+                        size: 11.5, color: Color(0xFF4ADE80)),
+                    const SizedBox(width: 4),
+                    const Expanded(
+                      child: Text(
+                        'Live Preview + Auto-Included in Main Export',
+                        style: TextStyle(fontSize: 9.0, color: Color(0xFF86EFAC)),
+                      ),
+                    ),
+                    if (_fadeInSec > 0.01 || _fadeOutSec > 0.01)
+                      InkWell(
+                        onTap: _isProcessing
+                            ? null
+                            : () => setState(() {
+                                  _fadeInSec = 0.0;
+                                  _fadeOutSec = 0.0;
+                                }),
+                        child: const Text(
+                          'Reset',
+                          style: TextStyle(
+                            fontSize: 9.2,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.redAccent,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              OutlinedButton.icon(
+                onPressed: (_isProcessing ||
+                        !hasVideos ||
+                        (_fadeInSec <= 0.05 && _fadeOutSec <= 0.05))
+                    ? null
+                    : () => _runTool(
+                          (path, onProg) => FFmpegService.applyFadeInOut(
+                            path,
+                            fadeInSec: _fadeInSec,
+                            fadeOutSec: _fadeOutSec,
+                            fadeColor: _fadeColor,
+                            onProgress: onProg,
+                          ),
+                          'Fade In/Out',
+                        ),
+                icon: const Icon(Icons.gradient_rounded, size: 14),
+                label: const Text('Bake Fade to Clip (Optional)'),
+              ),
+            ],
+          ),
+          accent: const Color(0xFF818CF8),
+        ),
+
+        // 8. AUTO RETENTION PUNCH-IN ZOOM (YOUTUBE RETENTION BOOST)
+        _buildToolCard(
+          'Auto Retention Punch-In Zoom',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Automatically alternates 100% <-> Zoomed shots every few seconds (Head-Safe) to keep YouTube & Reels viewers hooked.',
+                style: TextStyle(fontSize: 9.5, color: Colors.white60),
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  for (final sec in const [5.0, 8.0, 12.0, 15.0])
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 2),
+                        child: InkWell(
+                          onTap: _isProcessing
+                              ? null
+                              : () => setState(() => _punchZoomIntervalSec = sec),
+                          borderRadius: BorderRadius.circular(5),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(vertical: 4.5),
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: (_punchZoomIntervalSec - sec).abs() < 0.1
+                                  ? const Color(0xFFFB7185).withAlpha(40)
+                                  : const Color(0xFF0B1120),
+                              borderRadius: BorderRadius.circular(5),
+                              border: Border.all(
+                                color: (_punchZoomIntervalSec - sec).abs() < 0.1
+                                    ? const Color(0xFFFB7185)
+                                    : Colors.white24,
+                              ),
+                            ),
+                            child: Text(
+                              'Every ${sec.round()}s',
+                              style: TextStyle(
+                                fontSize: 8.8,
+                                fontWeight:
+                                    (_punchZoomIntervalSec - sec).abs() < 0.1
+                                        ? FontWeight.bold
+                                        : FontWeight.w500,
+                                color: (_punchZoomIntervalSec - sec).abs() < 0.1
+                                    ? const Color(0xFFFDA4AF)
+                                    : Colors.white70,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Punch Zoom Depth:',
+                      style: TextStyle(fontSize: 10)),
+                  Text(
+                    '${(100 + _punchZoomPercent).round()}%',
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      fontFamily: 'Consolas',
+                      color: Color(0xFFFDA4AF),
+                    ),
+                  ),
+                ],
+              ),
+              Slider(
+                value: _punchZoomPercent,
+                min: 6.0,
+                max: 24.0,
+                divisions: 9,
+                activeColor: const Color(0xFFFB7185),
+                onChanged: _isProcessing
+                    ? null
+                    : (v) => setState(() => _punchZoomPercent = v),
+              ),
+              StudioCompactToggle(
+                label: 'Smooth Breathing Zoom (instead of Cut)',
+                subtitle: 'OFF = Fast YouTube Punch-Cut • ON = Smooth Wave',
+                value: _punchZoomSmooth,
+                activeColor: const Color(0xFFFB7185),
+                enabled: !_isProcessing,
+                onChanged: (v) => setState(() => _punchZoomSmooth = v),
+              ),
+              const SizedBox(height: 6),
+              ElevatedButton.icon(
+                onPressed: (_isAnyBusy || !hasVideos)
+                    ? null
+                    : _handleApplyRetentionPunchZoom,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFFFB7185),
+                  foregroundColor: Colors.black,
+                ),
+                icon: const Icon(Icons.center_focus_strong_rounded, size: 14),
+                label: Text(
+                  'Apply Retention Punch-In (${_punchZoomIntervalSec.round()}s)',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+          accent: const Color(0xFFFB7185),
         ),
       ],
     );
@@ -18902,5 +20027,52 @@ class _StudioMaskClipper extends CustomClipper<Path> {
         oldClipper.maskX != maskX ||
         oldClipper.maskY != maskY ||
         oldClipper.invert != invert;
+  }
+}
+
+class _FilmGrainPainter extends CustomPainter {
+  final double intensity;
+  final int seed;
+
+  const _FilmGrainPainter({
+    required this.intensity,
+    required this.seed,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (intensity <= 0.02 || size.width <= 1 || size.height <= 1) return;
+    final rng = math.Random(seed * 7919 + 13);
+    final count = (intensity.clamp(0.0, 1.0) * 900).round().clamp(40, 900);
+    final lightPts = <Offset>[];
+    final darkPts = <Offset>[];
+    for (int i = 0; i < count; i++) {
+      final pt = Offset(rng.nextDouble() * size.width, rng.nextDouble() * size.height);
+      if (i.isEven) {
+        lightPts.add(pt);
+      } else {
+        darkPts.add(pt);
+      }
+    }
+    final alpha = (intensity.clamp(0.0, 1.0) * 95).round().clamp(12, 110);
+    canvas.drawPoints(
+      ui.PointMode.points,
+      lightPts,
+      Paint()
+        ..color = Colors.white.withAlpha(alpha)
+        ..strokeWidth = 1.3,
+    );
+    canvas.drawPoints(
+      ui.PointMode.points,
+      darkPts,
+      Paint()
+        ..color = Colors.black.withAlpha(alpha)
+        ..strokeWidth = 1.3,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _FilmGrainPainter oldDelegate) {
+    return oldDelegate.intensity != intensity || oldDelegate.seed != seed;
   }
 }
