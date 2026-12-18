@@ -2087,9 +2087,10 @@ class FFmpegService {
 
   /// High-Speed Multi-Layer Timeline Export (Auto GPU, Smart Stream Copy,
   /// Fast Bilinear Scaling, Fast Alpha Circle Mask, Overlays, Captions & Audio)
-  /// Builds Subject-Safe Cinematic Black Bars (Top & Bottom ONLY — ZERO Left/Right Bars!)
-  /// subjectFocus: +1.0 = 100% Head/Cap Safe (shifts video down so top of frame sits right below top bar),
-  ///               +0.80 = Default Headroom Safe, 0.0 = Center, -1.0 = Bottom Safe.
+  /// Builds Pixel-Perfect, Subject-Safe Cinematic Black Bars (Top & Bottom ONLY — ZERO 1-2px Bottom Leak!)
+  /// Physically CROPS the video to the exact even-pixel visible window and centers it on a 100% pure black canvas,
+  /// eliminating float-rounding pixel slivers & YUV 4:2:0 chroma bleed at the very bottom/top edges!
+  /// subjectFocus: +1.0 = 100% Head/Cap Safe, +0.80 = Default Headroom Safe, 0.0 = Center, -1.0 = Bottom Safe.
   static List<String> buildCinematicBarsFilters(
     String inLabel,
     String outLabel, {
@@ -2098,24 +2099,19 @@ class FFmpegService {
     String tagPrefix = 'cb',
   }) {
     final bh = barRatio.clamp(0.04, 0.22);
-    final bhStr = bh.toStringAsFixed(3);
+    final visRatioStr = (1.0 - 2.0 * bh).clamp(0.40, 0.92).toStringAsFixed(4);
     final focus = subjectFocus.clamp(-1.0, 1.0);
-    final shiftRatio = bh * focus;
+    // +1.0 (Head Safe) -> cropFrac 0.00 (keeps top edge intact, head/cap never cut)
+    //  0.0 (Center)    -> cropFrac 0.50 (equal crop top & bottom)
+    // -1.0 (Bottom)    -> cropFrac 1.00 (keeps bottom edge intact)
+    final cropFracStr = ((1.0 - focus) / 2.0).clamp(0.0, 1.0).toStringAsFixed(4);
 
-    if (shiftRatio.abs() < 0.002) {
-      return [
-        '[$inLabel]drawbox=x=0:y=0:w=iw:h=ih*$bhStr:color=black:t=fill,'
-            'drawbox=x=0:y=ih*(1-$bhStr):w=iw:h=ih*$bhStr:color=black:t=fill[$outLabel]',
-      ];
-    }
-
-    final shiftStr = shiftRatio.toStringAsFixed(4);
     return [
       '[$inLabel]split=2[${tagPrefix}_bg][${tagPrefix}_fg]',
       '[${tagPrefix}_bg]drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill[${tagPrefix}_blk]',
-      '[${tagPrefix}_blk][${tagPrefix}_fg]overlay=x=0:y=H*($shiftStr):shortest=1,'
-          'drawbox=x=0:y=0:w=iw:h=ih*$bhStr:color=black:t=fill,'
-          'drawbox=x=0:y=ih*(1-$bhStr):w=iw:h=ih*$bhStr:color=black:t=fill[$outLabel]',
+      '[${tagPrefix}_fg]crop=iw:trunc(ih*$visRatioStr/2)*2:0:'
+          'trunc((ih-oh)*$cropFracStr/2)*2[${tagPrefix}_crop]',
+      '[${tagPrefix}_blk][${tagPrefix}_crop]overlay=x=0:y=trunc((H-h)/4)*2:shortest=1[$outLabel]',
     ];
   }
 
