@@ -20661,7 +20661,8 @@ class _HomeScreenState extends State<HomeScreen>
                               final sorted = List<VideoClipItem>.from(_clips)
                                 ..sort((a, b) => a.startSec.compareTo(b.startSec));
                               final cIdx = _selectedCutIndex
-                                  .clamp(0, math.max(0, sorted.length - 2));
+                                  .clamp(0, math.max(0, sorted.length - 2))
+                                  .toInt();
                               final seam = sorted[cIdx].endSec;
                               final jumpSec = (seam - 1.2)
                                   .clamp(0.0, _playableTimelineEndSec)
