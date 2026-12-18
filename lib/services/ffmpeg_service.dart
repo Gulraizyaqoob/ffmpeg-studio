@@ -2317,7 +2317,12 @@ class FFmpegService {
     final out = customOutputPath ?? _outPath(baseVideo, resSuffix, '.mp4');
 
     final visibleLayers = TimelineLayer.flattenVisible(layers);
-    final imageLayers = visibleLayers.where((l) => l.type == 'image').toList()
+    final imageLayers = visibleLayers
+        .where((l) =>
+            (l.type == 'image' || l.type == 'video') &&
+            l.content.isNotEmpty &&
+            File(l.content).existsSync())
+        .toList()
       ..sort((a, b) => a.trackLane.compareTo(b.trackLane));
     final shapeLayers = visibleLayers.where((l) => l.type == 'shape').toList();
     final textLayers = visibleLayers.where((l) => l.type == 'text').toList();
@@ -2443,6 +2448,13 @@ class FFmpegService {
             baseVideo,
           ];
           for (final img in imageLayers) {
+            if (img.type == 'video' && img.sourceOffsetSec > 0.02) {
+              args.addAll(['-ss', img.sourceOffsetSec.toStringAsFixed(3)]);
+            }
+            if (img.type == 'video') {
+              final ovDur = (img.endSec - img.startSec).clamp(0.1, 99999.0).toDouble();
+              args.addAll(['-t', ovDur.toStringAsFixed(3)]);
+            }
             args.addAll(['-i', img.content]);
           }
           for (final aud in audioLayers) {
@@ -2701,6 +2713,8 @@ class FFmpegService {
             final fitBoxH =
                 (((refOutH * effZoom).round() ~/ 2) * 2).clamp(16, 12000);
             final imgChain = <String>[
+              if (img.type == 'video')
+                'setpts=PTS-STARTPTS+${img.startSec.toStringAsFixed(3)}/TB',
               'scale=$fitBoxW:$fitBoxH:force_original_aspect_ratio=decrease:flags=bilinear',
             ];
             if (imgFx.chromaKeyEnabled) {
@@ -2736,10 +2750,11 @@ class FFmpegService {
                     for (final k in imgFx.keyframes) (t: k.timeSec, v: k.yPos)
                   ], timeVar: 't', easing: imgFx.easing)})-h/2'
                 : 'H*${img.yPos.toStringAsFixed(3)}-h/2';
+            final eofAction = img.type == 'video' ? ':eof_action=pass' : '';
             filters.add(
               "[$vLabel][$scaledTag]overlay="
               "x='$xPosExpr':"
-              "y='$yPosExpr':"
+              "y='$yPosExpr'$eofAction:"
               "enable='between(t,${img.startSec},${img.endSec})'[$nextV]",
             );
             vLabel = nextV;
