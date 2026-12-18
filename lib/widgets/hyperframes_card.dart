@@ -3,12 +3,14 @@ import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
 import '../services/ai_tools_service.dart';
 import '../services/hyperframes_service.dart';
+import 'color_picker_dialog.dart';
+import 'properties_panel.dart';
 
 class HyperFramesCard extends StatefulWidget {
   final bool isProcessing;
   final String projectAspectRatio; // 'auto', '16:9', '9:16', '1:1'
   final void Function(bool busy, String status, double progress) onStatusUpdate;
-  final Future<void> Function(String videoPath) onVideoReady;
+  final Future<void> Function(String videoPath, bool isGreenScreen) onVideoReady;
   final void Function(String outputPath) onOutputReady;
 
   const HyperFramesCard({
@@ -284,10 +286,11 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
 
       if (!mounted) return;
       widget.onOutputReady(outPath);
-      await widget.onVideoReady(outPath);
+      await widget.onVideoReady(outPath, _greenScreenBg);
 
-      final doneMsg =
-          'HyperFrames Ready ($genNote): ${p.basename(outPath)} — Added to Timeline!';
+      final doneMsg = _greenScreenBg
+          ? 'HyperFrames Overlay ($genNote): ${p.basename(outPath)} — Added to V2 with Auto Chroma Key!'
+          : 'HyperFrames Ready ($genNote): ${p.basename(outPath)} — Added to Timeline!';
       setState(() {
         _localStatus = doneMsg;
         _localProgress = 1.0;
@@ -720,7 +723,7 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
               Expanded(
                 child: Tooltip(
                   message:
-                      'Renders on #00FF00 Green Screen so you can move it to V2 and remove BG with Chroma Key!',
+                      'Auto-places on V2 above your video with Chroma Key (#00FF00) turned ON automatically!',
                   child: InkWell(
                     onTap: busy
                         ? null
@@ -755,7 +758,7 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
                           const SizedBox(width: 4),
                           const Expanded(
                             child: Text(
-                              'Green Screen',
+                              'Auto V2 + Key',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
