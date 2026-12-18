@@ -2253,6 +2253,12 @@ class FFmpegService {
     bool cinematicBars = false,
     double cinematicBarHeight = 0.10,
     double cinematicBarFocus = 0.80,
+    double filmGrain = 0.0,
+    double softGlow = 0.0,
+    double rgbSplit = 0.0,
+    double fadeInSec = 0.0,
+    double fadeOutSec = 0.0,
+    String fadeColor = 'black',
     void Function(double progress)? onProgress,
   }) async {
     final probedDur = await _probeDuration(baseVideo);
@@ -2576,6 +2582,29 @@ class FFmpegService {
           if (postColorParts.isNotEmpty) {
             filters.add('[$vLabel]${postColorParts.join(',')}[v_postcol]');
             vLabel = 'v_postcol';
+          }
+
+          if (softGlow > 0.02) {
+            final gSigma = (8.0 + softGlow.clamp(0.0, 1.0) * 14.0).toStringAsFixed(1);
+            final gOp = (softGlow.clamp(0.0, 1.0) * 0.45).clamp(0.04, 0.48).toStringAsFixed(2);
+            filters.add('[$vLabel]split=2[tl_gl_b][tl_gl_s]');
+            filters.add('[tl_gl_s]gblur=sigma=$gSigma[tl_gl_blur]');
+            filters.add('[tl_gl_b][tl_gl_blur]blend=all_mode=screen:all_opacity=$gOp[v_glow]');
+            vLabel = 'v_glow';
+          }
+
+          if (rgbSplit > 0.02) {
+            final pxShift = (rgbSplit.clamp(0.0, 1.0) * 8.0).round().clamp(1, 10);
+            filters.add(
+              '[$vLabel]format=rgba,rgbashift=rh=$pxShift:bh=-$pxShift,format=yuv420p[v_rgbs]',
+            );
+            vLabel = 'v_rgbs';
+          }
+
+          if (filmGrain > 0.02) {
+            final grainAmt = (filmGrain.clamp(0.0, 1.0) * 22.0).round().clamp(1, 25);
+            filters.add('[$vLabel]noise=alls=$grainAmt:allf=t+u[v_grain]');
+            vLabel = 'v_grain';
           }
 
           if (cinematicBars && cinematicBarHeight > 0.01) {
@@ -2937,6 +2966,44 @@ class FFmpegService {
               );
             }
             aLabel = 'a_out';
+          }
+
+          // 6. Synced Video + Audio Fade In / Fade Out (Black or White Flash)
+          final hasFadeIn = fadeInSec > 0.05;
+          final hasFadeOut = fadeOutSec > 0.05 && dur > (fadeOutSec + 0.10);
+          if (hasFadeIn || hasFadeOut) {
+            final fCol = fadeColor == 'white' ? 'white' : 'black';
+            final vFadeParts = <String>[];
+            if (hasFadeIn) {
+              vFadeParts.add(
+                'fade=t=in:st=0:d=${fadeInSec.clamp(0.1, 6.0).toStringAsFixed(2)}:color=$fCol',
+              );
+            }
+            if (hasFadeOut) {
+              final fOutStart = (dur - fadeOutSec).clamp(0.0, dur).toStringAsFixed(2);
+              vFadeParts.add(
+                'fade=t=out:st=$fOutStart:d=${fadeOutSec.clamp(0.1, 6.0).toStringAsFixed(2)}:color=$fCol',
+              );
+            }
+            filters.add('[$vLabel]${vFadeParts.join(',')}[v_fade]');
+            vLabel = 'v_fade';
+
+            if (aLabel != null) {
+              final aFadeParts = <String>[];
+              if (hasFadeIn) {
+                aFadeParts.add(
+                  'afade=t=in:st=0:d=${fadeInSec.clamp(0.1, 6.0).toStringAsFixed(2)}',
+                );
+              }
+              if (hasFadeOut) {
+                final fOutStart = (dur - fadeOutSec).clamp(0.0, dur).toStringAsFixed(2);
+                aFadeParts.add(
+                  'afade=t=out:st=$fOutStart:d=${fadeOutSec.clamp(0.1, 6.0).toStringAsFixed(2)}',
+                );
+              }
+              filters.add('[$aLabel]${aFadeParts.join(',')}[a_fade]');
+              aLabel = 'a_fade';
+            }
           }
 
           if (filters.isNotEmpty) {
@@ -3411,6 +3478,9 @@ class FFmpegService {
     double cinematicBarFocus = 0.80,
     String? lutPath,
     double lutIntensity = 1.0,
+    double filmGrain = 0.0,
+    double softGlow = 0.0,
+    double rgbSplit = 0.0,
     void Function(double progress)? onProgress,
   }) async {
     final dur = await _probeDuration(inputPath);
@@ -3456,8 +3526,9 @@ class FFmpegService {
       final useBlendedLut =
           hasLut && safeLut != null && clampedLutStrength < 0.98;
       final useShiftedBars = cinematicBars && cinematicBarHeight > 0.01;
+      final useFilmFx = filmGrain > 0.02 || softGlow > 0.02 || rgbSplit > 0.02;
 
-      if (!useBlendedLut && !useShiftedBars) {
+      if (!useBlendedLut && !useShiftedBars && !useFilmFx) {
         final vfParts = <String>[
           ...preParts,
           if (hasLut && safeLut != null) "lut3d=file='$safeLut'",
@@ -3502,6 +3573,27 @@ class FFmpegService {
         if (postParts.isNotEmpty) {
           fc.add('[$curLbl]${postParts.join(',')}[v_post]');
           curLbl = 'v_post';
+        }
+
+        if (softGlow > 0.02) {
+          final gSigma = (8.0 + softGlow.clamp(0.0, 1.0) * 14.0).toStringAsFixed(1);
+          final gOp = (softGlow.clamp(0.0, 1.0) * 0.45).clamp(0.04, 0.48).toStringAsFixed(2);
+          fc.add('[$curLbl]split=2[adj_gl_b][adj_gl_s]');
+          fc.add('[adj_gl_s]gblur=sigma=$gSigma[adj_gl_blur]');
+          fc.add('[adj_gl_b][adj_gl_blur]blend=all_mode=screen:all_opacity=$gOp[v_adj_glow]');
+          curLbl = 'v_adj_glow';
+        }
+
+        if (rgbSplit > 0.02) {
+          final pxShift = (rgbSplit.clamp(0.0, 1.0) * 8.0).round().clamp(1, 10);
+          fc.add('[$curLbl]format=rgba,rgbashift=rh=$pxShift:bh=-$pxShift,format=yuv420p[v_adj_rgb]');
+          curLbl = 'v_adj_rgb';
+        }
+
+        if (filmGrain > 0.02) {
+          final grainAmt = (filmGrain.clamp(0.0, 1.0) * 22.0).round().clamp(1, 25);
+          fc.add('[$curLbl]noise=alls=$grainAmt:allf=t+u[v_adj_grain]');
+          curLbl = 'v_adj_grain';
         }
 
         if (useShiftedBars) {
@@ -3681,6 +3773,152 @@ class FFmpegService {
         out,
       ],
       totalDurationSec: dur + hold,
+      onProgress: onProgress,
+    );
+    return out;
+  }
+
+  /// 1-Click Synced Video + Audio Fade In / Fade Out (Black or White Flash)
+  static Future<String> applyFadeInOut(
+    String inputPath, {
+    double fadeInSec = 1.0,
+    double fadeOutSec = 1.0,
+    String fadeColor = 'black',
+    void Function(double progress)? onProgress,
+  }) async {
+    final dur = await _probeDuration(inputPath);
+    if (dur <= 0.3) {
+      throw Exception('Video is too short for Fade In/Out.');
+    }
+    final hasAudio = await _probeHasAudio(inputPath);
+    final hasIn = fadeInSec > 0.05;
+    final hasOut = fadeOutSec > 0.05 && dur > (fadeOutSec + 0.1);
+    if (!hasIn && !hasOut) {
+      throw Exception('Set Fade In or Fade Out duration above 0.0s.');
+    }
+    final fCol = fadeColor == 'white' ? 'white' : 'black';
+    final vParts = <String>[];
+    final aParts = <String>[];
+    if (hasIn) {
+      final dStr = fadeInSec.clamp(0.1, 6.0).toStringAsFixed(2);
+      vParts.add('fade=t=in:st=0:d=$dStr:color=$fCol');
+      aParts.add('afade=t=in:st=0:d=$dStr');
+    }
+    if (hasOut) {
+      final dStr = fadeOutSec.clamp(0.1, 6.0).toStringAsFixed(2);
+      final stStr = (dur - fadeOutSec).clamp(0.0, dur).toStringAsFixed(2);
+      vParts.add('fade=t=out:st=$stStr:d=$dStr:color=$fCol');
+      aParts.add('afade=t=out:st=$stStr:d=$dStr');
+    }
+    final out = _outPath(inputPath, '_faded', '.mp4');
+    await _runWithGpuFallback(
+      (activeGpu) => [
+        '-y',
+        '-i',
+        inputPath,
+        '-vf',
+        vParts.join(','),
+        if (hasAudio) ...['-af', aParts.join(',')],
+        ..._videoEncodeArgs(activeGpu, 20),
+        if (hasAudio) ...['-c:a', 'aac', '-b:a', '192k'],
+        out,
+      ],
+      totalDurationSec: dur,
+      onProgress: onProgress,
+    );
+    return out;
+  }
+
+  /// 1-Click Auto Retention Punch-In Zoom (YouTube Retention Boost!)
+  /// Alternates 100% <-> (100+zoomPercent)% every [intervalSec] seconds with Head-Safe framing.
+  /// Instant mode uses ultra-fast split+overlay (10x realtime, zero jitter); Smooth mode uses breathing zoom.
+  static Future<String> applyRetentionPunchZoom(
+    String inputPath, {
+    double intervalSec = 8.0,
+    double zoomPercent = 12.0,
+    bool smooth = false,
+    void Function(double progress)? onProgress,
+  }) async {
+    final dur = await _probeDuration(inputPath);
+    if (dur <= 1.0) {
+      throw Exception('Video is too short for Retention Punch-In Zoom.');
+    }
+    final px = await _probeVideoPixelSize(inputPath);
+    final interval = intervalSec.clamp(2.0, 30.0);
+    final zoomFactor = 1.0 + (zoomPercent.clamp(5.0, 30.0) / 100.0);
+    final out = _outPath(
+      inputPath,
+      '_punch_${interval.round()}s_${zoomPercent.round()}pct',
+      '.mp4',
+    );
+
+    if (!smooth) {
+      final zoomW = (((px.width * zoomFactor).round()) ~/ 2) * 2;
+      final zoomH = (((px.height * zoomFactor).round()) ~/ 2) * 2;
+      final cycleStr = (interval * 2.0).toStringAsFixed(2);
+      final intStr = interval.toStringAsFixed(2);
+      // 0.28 vertical offset keeps subject's head/cap comfortably inside frame when punching in!
+      final fc = [
+        '[0:v]split=2[rp_base][rp_zsrc]',
+        '[rp_zsrc]scale=$zoomW:$zoomH:flags=bilinear,'
+            'crop=${px.width}:${px.height}:(iw-${px.width})/2:(ih-${px.height})*0.28,'
+            'setsar=1[rp_zoomed]',
+        "[rp_base][rp_zoomed]overlay=0:0:enable='gte(mod(t,$cycleStr),$intStr)'[v_rp]",
+      ];
+      await _runWithGpuFallback(
+        (activeGpu) => [
+          '-y',
+          '-i',
+          inputPath,
+          '-filter_complex',
+          fc.join(';'),
+          '-map',
+          '[v_rp]',
+          '-map',
+          '0:a?',
+          ..._videoEncodeArgs(activeGpu, 20),
+          '-c:a',
+          'copy',
+          out,
+        ],
+        totalDurationSec: dur,
+        onProgress: onProgress,
+      );
+      return out;
+    }
+
+    // Smooth breathing retention zoom
+    double fps = 30.0;
+    try {
+      final res = await Process.run(ffmpegPath, ['-i', inputPath]);
+      final fm = RegExp(r'(\d+(?:\.\d+)?)\s*fps').firstMatch(res.stderr.toString());
+      if (fm != null) {
+        final parsed = double.tryParse(fm.group(1)!);
+        if (parsed != null && parsed >= 10 && parsed <= 120) fps = parsed;
+      }
+    } catch (_) {}
+
+    final cycleFrames = math.max(30, (interval * 2.0 * fps).round());
+    final amtStr = (zoomFactor - 1.0).toStringAsFixed(3);
+    final zExpr = '1+$amtStr*(0.5-0.5*cos(2*PI*on/$cycleFrames))';
+    final vf =
+        "scale=iw*2:ih*2:flags=bilinear,"
+        "zoompan=z='$zExpr':x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*0.30':d=1:s=${px.width}x${px.height}:fps=${fps.toStringAsFixed(2)},"
+        "setsar=1";
+
+    await _runWithGpuFallback(
+      (activeGpu) => [
+        '-y',
+        '-i',
+        inputPath,
+        '-vf',
+        vf,
+        ..._videoEncodeArgs(activeGpu, 20),
+        '-c:a',
+        'copy',
+        out,
+      ],
+      totalDurationSec: dur,
       onProgress: onProgress,
     );
     return out;
