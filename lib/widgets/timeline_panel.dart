@@ -257,8 +257,10 @@ class _TimelinePanelState extends State<TimelinePanel> {
   final Set<String> _mutedAudioTracks = {};
   String? _soloAudioTrack;
 
-  // Premiere Pro Active Tool + Custom Floating Razor Blade Cursor State
+  // Premiere Pro Active Tool + Resizable 1-Col / 2-Col Tool Dock + Razor Blade Cursor State
   _TimelineTool _activeTool = _TimelineTool.select;
+  double _toolDockWidth = 60.0; // < 46px = 1-column vertical strip, >= 46px = 2-column grid
+  bool _isResizingToolDock = false;
   Offset? _razorHoverPos;
   double? _razorHoverSec;
 
@@ -1877,7 +1879,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
         widget.extraCaptionTracks.where((t) => t.captions.isNotEmpty).length;
     final hasExportables = realLayerCount > 0 ||
         widget.captions.isNotEmpty ||
-        extraCapTrackCount > 0;
+        extraCapTrackCount > 0 ||
+        widget.clips.length > 1 ||
+        widget.perCutTransitions.isNotEmpty;
     final exportBadgeCount = realLayerCount +
         (widget.captions.isNotEmpty ? 1 : 0) +
         extraCapTrackCount +
@@ -3856,7 +3860,15 @@ class _TimelinePanelState extends State<TimelinePanel> {
                   Container(
                     height: 12,
                     width: double.infinity,
-                    padding: const EdgeInsets.fromLTRB(148, 2, 28, 2),
+                    padding: EdgeInsets.fromLTRB(
+                      (_toolDockWidth < 46.0 ? 34.0 : 60.0) +
+                          5.0 +
+                          _trackHeaderWidth +
+                          2.0,
+                      2,
+                      28,
+                      2,
+                    ),
                     decoration: BoxDecoration(
                       color: th.bgInput,
                       border: Border(top: BorderSide(color: th.border)),
@@ -4042,8 +4054,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
     return const Color(0xFFFACC15); // Amber C1
   }
 
-  /// Premiere Pro 2-Column Vertical Tool Dock (V Select, A Track Forward, B Ripple Edit, C Razor Blade, H Hand, T Type)
+  /// Premiere Pro Draggable Tool Dock:
+  /// Drag right border LEFT -> 1-Column Straight Vertical Strip (top-to-bottom)!
+  /// Drag right border RIGHT -> 2-Column Compact Grid! (Double-click handle to toggle)
   Widget _buildPremiereToolDock(StudioThemePalette th) {
+    final isSingleColumn = _toolDockWidth < 46.0;
+    final dockWidth = isSingleColumn ? 34.0 : 60.0;
+
     Widget toolBtn({
       required _TimelineTool tool,
       required IconData icon,
@@ -4053,6 +4070,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
       Color activeBorder = const Color(0xFF60A5FA),
     }) {
       final active = _activeTool == tool;
+      final btnSize = isSingleColumn ? 24.0 : 25.0;
       return Tooltip(
         message: '$tooltip ($shortcut)',
         waitDuration: const Duration(milliseconds: 200),
@@ -4069,9 +4087,12 @@ class _TimelinePanelState extends State<TimelinePanel> {
           borderRadius: BorderRadius.circular(5),
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 110),
-            width: 25,
-            height: 25,
-            margin: const EdgeInsets.all(1.5),
+            width: btnSize,
+            height: btnSize,
+            margin: EdgeInsets.symmetric(
+              horizontal: isSingleColumn ? 0 : 1.5,
+              vertical: 1.5,
+            ),
             decoration: BoxDecoration(
               color: active ? activeBg : Colors.white.withAlpha(6),
               borderRadius: BorderRadius.circular(4.5),
@@ -4093,7 +4114,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
               children: [
                 Icon(
                   icon,
-                  size: 13.5,
+                  size: isSingleColumn ? 13.0 : 13.5,
                   color: active ? Colors.white : Colors.white70,
                 ),
                 Positioned(
@@ -4102,7 +4123,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                   child: Text(
                     shortcut,
                     style: TextStyle(
-                      fontSize: 6.2,
+                      fontSize: 6.0,
                       fontWeight: FontWeight.bold,
                       color: active ? Colors.white : Colors.white38,
                     ),
@@ -4115,114 +4136,196 @@ class _TimelinePanelState extends State<TimelinePanel> {
       );
     }
 
-    return Container(
-      width: 60,
-      padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
-      decoration: BoxDecoration(
-        color: const Color(0xFF0C121F),
-        border: Border(right: BorderSide(color: th.border)),
-      ),
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                toolBtn(
-                  tool: _TimelineTool.select,
-                  icon: Icons.near_me_rounded,
-                  shortcut: 'V',
-                  tooltip: 'Selection Tool — Drag, Trim & Select Clips',
-                ),
-                toolBtn(
-                  tool: _TimelineTool.trackForward,
-                  icon: Icons.fast_forward_rounded,
-                  shortcut: 'A',
-                  tooltip: 'Track Select Forward — Select All Clips Ahead',
-                ),
-              ],
+    final selectBtn = toolBtn(
+      tool: _TimelineTool.select,
+      icon: Icons.near_me_rounded,
+      shortcut: 'V',
+      tooltip: 'Selection Tool — Drag, Trim & Select Clips',
+    );
+    final trackFwdBtn = toolBtn(
+      tool: _TimelineTool.trackForward,
+      icon: Icons.fast_forward_rounded,
+      shortcut: 'A',
+      tooltip: 'Track Select Forward — Select All Clips Ahead',
+    );
+    final rippleEditBtn = toolBtn(
+      tool: _TimelineTool.rippleEdit,
+      icon: Icons.compare_arrows_rounded,
+      shortcut: 'B',
+      tooltip:
+          'Ripple Edit Tool — Trim Clip Edge & Auto-Shift Timeline (No Gaps!)',
+      activeBg: const Color(0xFFD97706),
+      activeBorder: const Color(0xFFFBBF24),
+    );
+    final razorBtn = toolBtn(
+      tool: _TimelineTool.razor,
+      icon: Icons.content_cut_rounded,
+      shortcut: 'C',
+      tooltip:
+          'Razor / Blade Tool — Instant Cut Anywhere (Shift+Click: Cut All Tracks)',
+    );
+    final handBtn = toolBtn(
+      tool: _TimelineTool.hand,
+      icon: Icons.pan_tool_rounded,
+      shortcut: 'H',
+      tooltip: 'Hand Tool — Pan Timeline Smoothly',
+    );
+    final typeBtn = toolBtn(
+      tool: _TimelineTool.type,
+      icon: Icons.title_rounded,
+      shortcut: 'T',
+      tooltip: 'Type Tool — Click Timeline to Add Text',
+    );
+
+    final rippleDelBtn = Tooltip(
+      message: 'Ripple Delete Selected Clip (Shift+Delete)',
+      child: InkWell(
+        onTap: widget.isProcessing ? null : _triggerRippleDeleteCurrent,
+        borderRadius: BorderRadius.circular(4.5),
+        child: Container(
+          width: isSingleColumn ? 24 : 52,
+          height: isSingleColumn ? 22 : 20,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: const Color(0xFFF97316).withAlpha(24),
+            borderRadius: BorderRadius.circular(4.5),
+            border: Border.all(
+              color: const Color(0xFFF97316).withAlpha(95),
+              width: 0.8,
             ),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                toolBtn(
-                  tool: _TimelineTool.rippleEdit,
-                  icon: Icons.compare_arrows_rounded,
-                  shortcut: 'B',
-                  tooltip:
-                      'Ripple Edit Tool — Trim Clip Edge & Auto-Shift Timeline (No Gaps!)',
-                  activeBg: const Color(0xFFD97706),
-                  activeBorder: const Color(0xFFFBBF24),
-                ),
-                toolBtn(
-                  tool: _TimelineTool.razor,
-                  icon: Icons.content_cut_rounded,
-                  shortcut: 'C',
-                  tooltip:
-                      'Razor / Blade Tool — Instant Cut Anywhere (Shift+Click: Cut All Tracks)',
-                ),
-              ],
-            ),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                toolBtn(
-                  tool: _TimelineTool.hand,
-                  icon: Icons.pan_tool_rounded,
-                  shortcut: 'H',
-                  tooltip: 'Hand Tool — Pan Timeline Smoothly',
-                ),
-                toolBtn(
-                  tool: _TimelineTool.type,
-                  icon: Icons.title_rounded,
-                  shortcut: 'T',
-                  tooltip: 'Type Tool — Click Timeline to Add Text',
-                ),
-              ],
-            ),
-            const SizedBox(height: 4),
-            Divider(height: 1, color: Colors.white.withAlpha(14)),
-            const SizedBox(height: 4),
-            Tooltip(
-              message: 'Ripple Delete Selected Clip (Shift+Delete)',
-              child: InkWell(
-                onTap: widget.isProcessing ? null : _triggerRippleDeleteCurrent,
-                borderRadius: BorderRadius.circular(4.5),
-                child: Container(
-                  width: 52,
-                  height: 20,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFF97316).withAlpha(24),
-                    borderRadius: BorderRadius.circular(4.5),
-                    border: Border.all(
-                      color: const Color(0xFFF97316).withAlpha(95),
-                      width: 0.8,
-                    ),
-                  ),
-                  child: const Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(Icons.delete_sweep_rounded,
-                          size: 11, color: Color(0xFFFDBA74)),
-                      SizedBox(width: 2),
-                      Text(
-                        'Ripple',
-                        style: TextStyle(
-                          fontSize: 7.5,
-                          fontWeight: FontWeight.bold,
-                          color: Color(0xFFFDBA74),
-                        ),
+          ),
+          child: isSingleColumn
+              ? const Icon(Icons.delete_sweep_rounded,
+                  size: 12.5, color: Color(0xFFFDBA74))
+              : const Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(Icons.delete_sweep_rounded,
+                        size: 11, color: Color(0xFFFDBA74)),
+                    SizedBox(width: 2),
+                    Text(
+                      'Ripple',
+                      style: TextStyle(
+                        fontSize: 7.5,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFFFDBA74),
                       ),
+                    ),
+                  ],
+                ),
+        ),
+      ),
+    );
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        AnimatedContainer(
+          duration: const Duration(milliseconds: 110),
+          width: dockWidth,
+          padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
+          color: const Color(0xFF0C121F),
+          child: SingleChildScrollView(
+            child: isSingleColumn
+                ? Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      selectBtn,
+                      trackFwdBtn,
+                      rippleEditBtn,
+                      razorBtn,
+                      handBtn,
+                      typeBtn,
+                      const SizedBox(height: 3),
+                      Divider(height: 1, color: Colors.white.withAlpha(14)),
+                      const SizedBox(height: 4),
+                      rippleDelBtn,
                     ],
+                  )
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [selectBtn, trackFwdBtn],
+                      ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [rippleEditBtn, razorBtn],
+                      ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [handBtn, typeBtn],
+                      ),
+                      const SizedBox(height: 4),
+                      Divider(height: 1, color: Colors.white.withAlpha(14)),
+                      const SizedBox(height: 4),
+                      rippleDelBtn,
+                    ],
+                  ),
+          ),
+        ),
+        // Draggable Resize Handle: Drag Left = 1-Column Strip, Drag Right = 2-Column Grid!
+        Tooltip(
+          message: isSingleColumn
+              ? 'Drag Right (or Double-Click) for 2-Column Tool Dock'
+              : 'Drag Left (or Double-Click) for 1-Column Vertical Tool Strip',
+          waitDuration: const Duration(milliseconds: 350),
+          child: MouseRegion(
+            cursor: SystemMouseCursors.resizeLeftRight,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onDoubleTap: () {
+                setState(() {
+                  _toolDockWidth = isSingleColumn ? 60.0 : 34.0;
+                });
+              },
+              onHorizontalDragStart: (_) {
+                setState(() => _isResizingToolDock = true);
+              },
+              onHorizontalDragUpdate: (d) {
+                setState(() {
+                  _toolDockWidth =
+                      (_toolDockWidth + d.delta.dx).clamp(30.0, 68.0).toDouble();
+                });
+              },
+              onHorizontalDragEnd: (_) {
+                setState(() {
+                  _isResizingToolDock = false;
+                  _toolDockWidth = _toolDockWidth < 46.0 ? 34.0 : 60.0;
+                });
+              },
+              onHorizontalDragCancel: () {
+                setState(() {
+                  _isResizingToolDock = false;
+                  _toolDockWidth = _toolDockWidth < 46.0 ? 34.0 : 60.0;
+                });
+              },
+              child: Container(
+                width: 5,
+                decoration: BoxDecoration(
+                  color: _isResizingToolDock
+                      ? const Color(0xFF06B6D4).withAlpha(45)
+                      : const Color(0xFF0C121F),
+                  border: Border(right: BorderSide(color: th.border)),
+                ),
+                alignment: Alignment.center,
+                child: Container(
+                  width: 2,
+                  height: 26,
+                  decoration: BoxDecoration(
+                    color: _isResizingToolDock
+                        ? const Color(0xFF22D3EE)
+                        : Colors.white.withAlpha(45),
+                    borderRadius: BorderRadius.circular(2),
                   ),
                 ),
               ),
             ),
-          ],
+          ),
         ),
-      ),
+      ],
     );
   }
 
