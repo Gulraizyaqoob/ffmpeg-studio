@@ -24,6 +24,50 @@ class HyperFramesEngineStatus {
   bool get isFullyReady => hasNode && hasCli && hasBrowser;
 }
 
+
+class CartoonSceneSpec {
+  final int index;
+  String title;
+  String visualPrompt;
+  String captionText;
+  String moodColor;
+  double durationSec;
+  String? generatedHtml;
+  String? renderedPath;
+  String status; // 'pending', 'generating', 'rendering', 'done', 'error'
+
+  CartoonSceneSpec({
+    required this.index,
+    required this.title,
+    required this.visualPrompt,
+    required this.captionText,
+    this.moodColor = '#22D3EE',
+    this.durationSec = 7.5,
+    this.generatedHtml,
+    this.renderedPath,
+    this.status = 'pending',
+  });
+}
+
+class CartoonStoryboardPlan {
+  final String storyTitle;
+  final String artStyleBible;
+  final String artStyleId;
+  final List<CartoonSceneSpec> scenes;
+  final bool usedGemini;
+
+  const CartoonStoryboardPlan({
+    required this.storyTitle,
+    required this.artStyleBible,
+    required this.artStyleId,
+    required this.scenes,
+    required this.usedGemini,
+  });
+
+  double get totalDurationSec =>
+      scenes.fold<double>(0.0, (sum, s) => sum + s.durationSec);
+}
+
 class HyperFramesService {
   static bool _cancelRequested = false;
   static Process? _activeProcess;
@@ -1056,4 +1100,513 @@ REQUIREMENTS (STRICT):
 </body>
 </html>''';
   }
+
+  static const Map<String, ({String label, String guide})> cartoonArtStyles = {
+    'flat_vector': (
+      label: 'Flat Vector',
+      guide:
+          'Modern 2D flat vector explainer cartoon (clean geometric shapes, crisp dark outlines, vibrant teal/amber/coral palette, smooth blinking eyes & expressive arm gestures).',
+    ),
+    'kurzgesagt': (
+      label: 'Kurzgesagt',
+      guide:
+          'Kurzgesagt-inspired colorful 2D science/story animation (rich deep space/midnight gradients, glowing neon accents, soft rounded geometric characters, floating particles, bold flat shading).',
+    ),
+    'stickman': (
+      label: 'Stickman',
+      guide:
+          'Clean animated 2D stickman comedy/explainer cartoon (high-contrast crisp thick dark ink lines on warm light/chalkboard paper backdrop, expressive oversized head/eyes, dynamic comic action lines & speech bubbles).',
+    ),
+    'anime_2d': (
+      label: 'Anime 2D',
+      guide:
+          'Stylized 2D cel-shaded anime illustration (dramatic lighting, expressive large eyes, dynamic speed lines, layered sky/cityscape SVG background, punchy motion).',
+    ),
+    'storybook': (
+      label: 'Storybook',
+      guide:
+          'Warm 2D kids storybook cartoon (friendly round characters, pastel sunny sky, lush hills/clouds, playful bouncy motion, cozy colors).',
+    ),
+  };
+
+  /// Low-level Gemini text generation helper shared by Storyboard Planner & Scene HTML Coder
+  static Future<String?> _callGeminiText({
+    required String apiKey,
+    required String promptText,
+    double temperature = 0.55,
+    int maxOutputTokens = 6144,
+    bool jsonMode = false,
+  }) async {
+    const models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+    for (final model in models) {
+      if (_cancelRequested) throw Exception('Cancelled');
+      final client = HttpClient();
+      _activeHttpClient = client;
+      try {
+        final uri = Uri.parse(
+          'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey',
+        );
+        final req =
+            await client.postUrl(uri).timeout(const Duration(seconds: 25));
+        req.headers.contentType = ContentType.json;
+        final genCfg = <String, dynamic>{
+          'temperature': temperature,
+          'maxOutputTokens': maxOutputTokens,
+        };
+        if (jsonMode) {
+          genCfg['responseMimeType'] = 'application/json';
+        }
+        req.add(utf8.encode(jsonEncode({
+          'contents': [
+            {
+              'role': 'user',
+              'parts': [
+                {'text': promptText}
+              ]
+            }
+          ],
+          'generationConfig': genCfg,
+        })));
+        final resp = await req.close().timeout(const Duration(seconds: 45));
+        final body = await resp.transform(utf8.decoder).join();
+        if (resp.statusCode != 200) continue;
+
+        final decoded = jsonDecode(body);
+        final candidates = decoded['candidates'];
+        if (candidates is List && candidates.isNotEmpty) {
+          final parts = candidates[0]['content']?['parts'];
+          if (parts is List && parts.isNotEmpty) {
+            final raw = parts
+                .map((e) => e['text']?.toString() ?? '')
+                .join('\n')
+                .trim();
+            if (raw.isNotEmpty) return raw;
+          }
+        }
+      } catch (_) {
+        if (_cancelRequested) rethrow;
+      } finally {
+        client.close(force: true);
+        if (_activeHttpClient == client) _activeHttpClient = null;
+      }
+    }
+    return null;
+  }
+
+  /// Step 1 of 1-Minute Auto 2D Cartoon Pipeline:
+  /// Turns a full story prompt (English or Urdu) into 6-8 cohesive cartoon scenes
+  /// sharing ONE consistent Character & Art Style Bible!
+  static Future<CartoonStoryboardPlan> planCartoonStoryboard({
+    required String storyPrompt,
+    int sceneCount = 8,
+    double totalDurationSec = 60.0,
+    String artStyleId = 'flat_vector',
+    bool preferGemini = true,
+    void Function(String msg)? onStatus,
+  }) async {
+    _cancelRequested = false;
+    final cleanStory = storyPrompt.trim();
+    final count = sceneCount.clamp(4, 10);
+    final perSceneDur =
+        double.parse((totalDurationSec / count).clamp(4.0, 12.0).toStringAsFixed(1));
+    final styleInfo =
+        cartoonArtStyles[artStyleId] ?? cartoonArtStyles['flat_vector']!;
+    final apiKey = AiToolsService.geminiApiKey.trim();
+
+    if (preferGemini && apiKey.isNotEmpty && cleanStory.isNotEmpty) {
+      onStatus?.call(
+        'Gemini AI is planning $count consistent 2D cartoon scenes (${totalDurationSec.round()}s)...',
+      );
+      final plannerPrompt = '''
+You are an expert 2D Cartoon Director and Storyboard Artist.
+Break the user's story into EXACTLY $count sequential animated 2D cartoon scenes totaling ~${totalDurationSec.round()} seconds (about ${perSceneDur.toStringAsFixed(1)}s per scene).
+
+STYLE REQUIREMENT:
+${styleInfo.guide}
+
+CRITICAL CONSISTENCY RULE:
+Write a concise "artStyleBible" (3-4 sentences) locking down:
+- Main character(s) exact appearance (hair, skin tone hex, outfit hex colors, proportions, face style)
+- Background palette & stroke style so ALL $count scenes look like frames from the EXACT SAME 2D cartoon!
+
+LANGUAGE RULE:
+- Write "storyTitle" and each scene's "captionText" (short punchy 6-14 word story/narrator line) in the SAME language as the user's story prompt (if Urdu, write natural Urdu; if English, write natural English).
+- Write "artStyleBible" and each scene's "visualPrompt" in clear English so the SVG animation coder draws rich, accurate cartoon scenes.
+
+Return ONLY valid JSON matching this exact schema (no markdown fences):
+{
+  "storyTitle": "Short catchy title",
+  "artStyleBible": "Exact consistent character design, hex color palette, outline thickness, and background style shared across all scenes.",
+  "scenes": [
+    {
+      "index": 1,
+      "title": "Short 2-4 word scene title",
+      "visualPrompt": "Detailed 2D cartoon scene description: setting/background, character pose, facial expression, props, and specific continuous animations (blinking, waving, walking, glowing objects, camera zoom/pan).",
+      "captionText": "Short subtitle/narrator line for this scene",
+      "moodColor": "#22D3EE",
+      "durationSec": $perSceneDur
+    }
+  ]
+}
+
+USER STORY PROMPT:
+$cleanStory
+''';
+
+      try {
+        final rawJson = await _callGeminiText(
+          apiKey: apiKey,
+          promptText: plannerPrompt,
+          temperature: 0.6,
+          maxOutputTokens: 4096,
+          jsonMode: true,
+        );
+        if (rawJson != null && rawJson.isNotEmpty) {
+          var cleaned = rawJson
+              .replaceAll(RegExp(r'^```(?:json)?\s*', multiLine: true), '')
+              .replaceAll(RegExp(r'\s*```$', multiLine: true), '')
+              .trim();
+          final braceStart = cleaned.indexOf('{');
+          final braceEnd = cleaned.lastIndexOf('}');
+          if (braceStart >= 0 && braceEnd > braceStart) {
+            cleaned = cleaned.substring(braceStart, braceEnd + 1);
+          }
+          final map = jsonDecode(cleaned);
+          if (map is Map && map['scenes'] is List) {
+            final rawScenes = map['scenes'] as List;
+            final parsedScenes = <CartoonSceneSpec>[];
+            for (int i = 0; i < rawScenes.length && i < 10; i++) {
+              final item = rawScenes[i];
+              if (item is! Map) continue;
+              final title = (item['title'] ?? 'Scene ${i + 1}').toString().trim();
+              final vPrompt = (item['visualPrompt'] ?? '').toString().trim();
+              final cap = (item['captionText'] ?? title).toString().trim();
+              final mood = (item['moodColor'] ?? '#22D3EE').toString().trim();
+              final rawDur = (item['durationSec'] is num)
+                  ? (item['durationSec'] as num).toDouble()
+                  : perSceneDur;
+              if (vPrompt.isEmpty) continue;
+              parsedScenes.add(CartoonSceneSpec(
+                index: parsedScenes.length + 1,
+                title: title.isEmpty ? 'Scene ${i + 1}' : title,
+                visualPrompt: vPrompt,
+                captionText: cap,
+                moodColor: RegExp(r'^#[0-9A-Fa-f]{6}$').hasMatch(mood)
+                    ? mood
+                    : '#22D3EE',
+                durationSec: rawDur.clamp(4.0, 12.0).toDouble(),
+              ));
+            }
+            if (parsedScenes.length >= 2) {
+              return CartoonStoryboardPlan(
+                storyTitle:
+                    (map['storyTitle'] ?? '2D Cartoon Story').toString().trim(),
+                artStyleBible: (map['artStyleBible'] ?? styleInfo.guide)
+                    .toString()
+                    .trim(),
+                artStyleId: artStyleId,
+                scenes: parsedScenes,
+                usedGemini: true,
+              );
+            }
+          }
+        }
+      } catch (_) {
+        if (_cancelRequested) rethrow;
+        onStatus?.call('Gemini storyboard unavailable — creating smart offline scenes...');
+      }
+    }
+
+    // Smart Offline Storyboard Fallback (splits story into N balanced scenes)
+    final rawChunks = cleanStory
+        .split(RegExp(r'[\n\.۔!؟?]+'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    final palette = [
+      '#22D3EE',
+      '#A855F7',
+      '#F59E0B',
+      '#10B981',
+      '#EC4899',
+      '#38BDF8',
+      '#F97316',
+      '#84CC16',
+    ];
+    final beatTitles = [
+      'The Beginning',
+      'The Spark',
+      'First Challenge',
+      'Working Hard',
+      'The Turning Point',
+      'Breakthrough',
+      'Celebration',
+      'Final Lesson',
+    ];
+    final offlineScenes = <CartoonSceneSpec>[];
+    for (int i = 0; i < count; i++) {
+      final line = rawChunks.isEmpty
+          ? 'Scene ${i + 1}: ${beatTitles[i % beatTitles.length]}'
+          : rawChunks[i % rawChunks.length];
+      offlineScenes.add(CartoonSceneSpec(
+        index: i + 1,
+        title: beatTitles[i % beatTitles.length],
+        visualPrompt:
+            '2D cartoon scene ${i + 1} of $count (${styleInfo.label}): $line. Expressive animated character with blinking eyes, hand gestures, and lively props.',
+        captionText: line,
+        moodColor: palette[i % palette.length],
+        durationSec: perSceneDur,
+      ));
+    }
+    return CartoonStoryboardPlan(
+      storyTitle: rawChunks.isNotEmpty ? rawChunks.first : '2D Cartoon Story',
+      artStyleBible: styleInfo.guide,
+      artStyleId: artStyleId,
+      scenes: offlineScenes,
+      usedGemini: false,
+    );
+  }
+
+  /// Step 2 of 1-Minute Auto 2D Cartoon Pipeline:
+  /// Generates deterministic HTML5 + rich inline SVG + CSS @keyframes code for ONE cartoon scene
+  /// adhering strictly to the shared Art Style Bible!
+  static Future<({String html, bool usedGemini})> generateCartoonSceneHtml({
+    required CartoonStoryboardPlan plan,
+    required CartoonSceneSpec scene,
+    required int width,
+    required int height,
+    required int fps,
+    bool includeSubtitleBar = true,
+    bool preferGemini = true,
+    void Function(String msg)? onStatus,
+  }) async {
+    final apiKey = AiToolsService.geminiApiKey.trim();
+    if (preferGemini && apiKey.isNotEmpty) {
+      onStatus?.call(
+        'Scene ${scene.index}/${plan.scenes.length}: Coding 2D SVG Cartoon with Gemini AI...',
+      );
+      final isRtl = _hasRtl(scene.captionText) || _hasRtl(plan.storyTitle);
+      final rtlNote = isRtl
+          ? 'set dir="rtl" and font-family: "Tahoma", "Segoe UI", sans-serif'
+          : 'clean bold sans-serif';
+      final captionInstruction = includeSubtitleBar &&
+              scene.captionText.trim().isNotEmpty
+          ? 'Include a sleek, readable cinematic cartoon subtitle bar near the bottom displaying EXACTLY this text: "${scene.captionText}" ($rtlNote), animated smoothly into view.'
+          : 'Do NOT show any bottom subtitle bar; keep the entire frame pure 2D cartoon artwork.';
+
+      final scenePrompt = '''
+You are a Master 2D Cartoon SVG Animator creating ONE deterministic HTML5 scene for the HyperFrames video engine (Headless Chrome frame capture).
+
+STRICT TECHNICAL RULES:
+1. Return ONLY valid complete HTML starting with <!DOCTYPE html> and ending with </html>. NO markdown fences, NO explanations.
+2. Exact viewport: width=${width}px, height=${height}px, overflow:hidden, margin:0, padding:0.
+3. Root wrapper MUST have:
+   <div id="root" data-composition-id="scene_${scene.index}" data-start="0" data-duration="${scene.durationSec.toStringAsFixed(2)}" data-width="$width" data-height="$height" data-fps="$fps" style="position:relative;width:${width}px;height:${height}px;overflow:hidden;">
+4. RICH INLINE SVG 2D CARTOON ARTWORK:
+   - Draw a full-frame <svg viewBox="0 0 $width $height" width="$width" height="$height"> with layered background scenery (sky/room/horizon/lighting/clouds/props), midground details, and expressive 2D cartoon character(s) built from clean SVG paths/shapes!
+   - Separate character body parts into named <g> groups (e.g., head, eyes/eyelids, mouth, left-arm, right-arm, body, props) with proper transform-origin & transform-box: fill-box so they animate smoothly!
+5. DETERMINISTIC CSS @keyframes ONLY:
+   - Animate continuous life throughout all ${scene.durationSec.toStringAsFixed(1)}s: subtle camera zoom/pan on the scene wrapper, eye blinking every ~2.5s, gentle body breathing/bounce, arm gesture or prop motion, talking mouth or floating thought/speech icons, and ambient background movement (drifting clouds, twinkling stars, glowing lamp/screen).
+   - NEVER use setInterval, requestAnimationFrame, Math.random(), external images, or web fonts.
+6. $captionInstruction
+
+SHARED ART STYLE BIBLE (MUST MATCH ALL OTHER SCENES):
+${plan.artStyleBible}
+
+STORY TITLE: ${plan.storyTitle}
+SCENE ${scene.index} OF ${plan.scenes.length}: ${scene.title}
+MOOD ACCENT COLOR: ${scene.moodColor}
+SCENE ACTION & VISUALS:
+${scene.visualPrompt}
+''';
+
+      try {
+        final raw = await _callGeminiText(
+          apiKey: apiKey,
+          promptText: scenePrompt,
+          temperature: 0.55,
+          maxOutputTokens: 8192,
+          jsonMode: false,
+        );
+        if (raw != null && raw.isNotEmpty) {
+          var cleaned = raw
+              .replaceAll(RegExp(r'^```(?:html)?\s*', multiLine: true), '')
+              .replaceAll(RegExp(r'\s*```$', multiLine: true), '')
+              .trim();
+          final docIdx = cleaned.toLowerCase().indexOf('<!doctype html');
+          final htmlIdx = cleaned.toLowerCase().indexOf('<html');
+          final startIdx = docIdx >= 0 ? docIdx : htmlIdx;
+          if (startIdx >= 0) cleaned = cleaned.substring(startIdx);
+          if (cleaned.contains('<body') &&
+              cleaned.contains('<svg') &&
+              cleaned.contains('</html>')) {
+            return (html: cleaned, usedGemini: true);
+          }
+        }
+      } catch (_) {
+        if (_cancelRequested) rethrow;
+      }
+    }
+
+    return (
+      html: buildOfflineCartoonSceneHtml(
+        plan: plan,
+        scene: scene,
+        width: width,
+        height: height,
+        fps: fps,
+        includeSubtitleBar: includeSubtitleBar,
+      ),
+      usedGemini: false,
+    );
+  }
+
+  /// Rich Built-In Offline 2D SVG Cartoon Scene Fallback (Blinking character, waving arm,
+  /// drifting clouds, glowing prop bubble, smooth Ken Burns camera & RTL/LTR caption bar)
+  static String buildOfflineCartoonSceneHtml({
+    required CartoonStoryboardPlan plan,
+    required CartoonSceneSpec scene,
+    required int width,
+    required int height,
+    required int fps,
+    bool includeSubtitleBar = true,
+  }) {
+    final durStr = scene.durationSec.toStringAsFixed(2);
+    final accent = scene.moodColor;
+    final isRtl = _hasRtl(scene.captionText) || _hasRtl(scene.title);
+    final dirAttr = isRtl ? 'rtl' : 'ltr';
+    final safeTitle = _escHtml(scene.title);
+    final safeCaption = _escHtml(scene.captionText);
+    final scaleFactor =
+        math.min(width / 1920.0, height / 1080.0).clamp(0.45, 2.0).toDouble();
+    final isStickman = plan.artStyleId == 'stickman';
+    final isStorybook = plan.artStyleId == 'storybook';
+
+    final skyTop = isStickman
+        ? '#FEFCE8'
+        : (isStorybook ? '#38BDF8' : '#0F172A');
+    final skyBot = isStickman
+        ? '#FEF3C7'
+        : (isStorybook ? '#BAE6FD' : '#1E293B');
+    final hillCol = isStickman
+        ? '#E5E7EB'
+        : (isStorybook ? '#22C55E' : '#0B1120');
+    final charShirt = accent;
+    final cx = (width * 0.5).round();
+    final cy = (height * 0.56).round();
+
+    return '''<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: ${width}px; height: ${height}px; overflow: hidden; background: $skyTop; font-family: "Segoe UI", "Tahoma", Arial, sans-serif; }
+  .stage { position: relative; width: ${width}px; height: ${height}px; overflow: hidden; }
+  .cam { width: 100%; height: 100%; animation: camZoom ${durStr}s ease-in-out both; transform-origin: center center; }
+  .cloud1 { animation: driftR ${durStr}s linear infinite; }
+  .cloud2 { animation: driftL ${durStr}s linear infinite; }
+  .char-body { transform-box: fill-box; transform-origin: bottom center; animation: bob 2.2s ease-in-out infinite; }
+  .char-head { transform-box: fill-box; transform-origin: bottom center; animation: headTilt 3.2s ease-in-out infinite; }
+  .char-eyes { transform-box: fill-box; transform-origin: center center; animation: blink 3.0s ease-in-out infinite; }
+  .char-mouth { transform-box: fill-box; transform-origin: center center; animation: talk 0.65s ease-in-out infinite; }
+  .arm-wave { transform-box: fill-box; transform-origin: top center; animation: wave 1.4s ease-in-out infinite; }
+  .idea-bubble { transform-box: fill-box; transform-origin: bottom left; animation: popBubble 0.8s cubic-bezier(.16,1,.3,1) 0.4s both, floatY 2.4s ease-in-out 1.2s infinite; }
+  .badge {
+    position: absolute; top: ${(38 * scaleFactor).round()}px; left: ${(44 * scaleFactor).round()}px;
+    background: rgba(15, 23, 42, 0.86); border: 2px solid $accent; color: #FFFFFF;
+    padding: ${(10 * scaleFactor).round()}px ${(22 * scaleFactor).round()}px;
+    border-radius: 999px; font-size: ${(24 * scaleFactor).round()}px; font-weight: 800;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.35);
+    animation: fadeIn 0.5s ease-out both;
+  }
+  .sub-bar {
+    position: absolute; left: 7%; right: 7%; bottom: ${(44 * scaleFactor).round()}px;
+    background: rgba(9, 14, 28, 0.90); border: 2px solid $accent;
+    border-radius: ${(20 * scaleFactor).round()}px;
+    padding: ${(20 * scaleFactor).round()}px ${(34 * scaleFactor).round()}px;
+    text-align: center; direction: $dirAttr;
+    color: #FFFFFF; font-size: ${(38 * scaleFactor).round()}px; font-weight: 800; line-height: 1.3;
+    box-shadow: 0 20px 50px rgba(0,0,0,0.55);
+    animation: slideUp 0.65s cubic-bezier(.16,1,.3,1) 0.2s both;
+  }
+  @keyframes camZoom { from { transform: scale(1.0); } to { transform: scale(1.07); } }
+  @keyframes driftR { from { transform: translateX(-40px); } to { transform: translateX(90px); } }
+  @keyframes driftL { from { transform: translateX(60px); } to { transform: translateX(-70px); } }
+  @keyframes bob { 0%,100% { transform: translateY(0px); } 50% { transform: translateY(-10px); } }
+  @keyframes headTilt { 0%,100% { transform: rotate(-2deg); } 50% { transform: rotate(3.5deg); } }
+  @keyframes blink { 0%,44%,52%,100% { transform: scaleY(1); } 48% { transform: scaleY(0.1); } }
+  @keyframes talk { 0%,100% { transform: scaleY(0.65); } 50% { transform: scaleY(1.35); } }
+  @keyframes wave { 0%,100% { transform: rotate(-18deg); } 50% { transform: rotate(22deg); } }
+  @keyframes popBubble { from { opacity: 0; transform: scale(0.3); } to { opacity: 1; transform: scale(1); } }
+  @keyframes floatY { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-12px); } }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(-14px); } to { opacity: 1; transform: translateY(0); } }
+  @keyframes slideUp { from { opacity: 0; transform: translateY(35px); } to { opacity: 1; transform: translateY(0); } }
+</style>
+</head>
+<body>
+  <div id="root" class="stage" data-composition-id="scene_${scene.index}" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+    <div class="cam">
+      <svg viewBox="0 0 $width $height" width="$width" height="$height" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="$skyTop"/>
+            <stop offset="100%" stop-color="$skyBot"/>
+          </linearGradient>
+          <radialGradient id="glow" cx="50%" cy="45%" r="48%">
+            <stop offset="0%" stop-color="$accent" stop-opacity="0.32"/>
+            <stop offset="100%" stop-color="$accent" stop-opacity="0"/>
+          </radialGradient>
+        </defs>
+        <rect width="$width" height="$height" fill="url(#sky)"/>
+        <rect width="$width" height="$height" fill="url(#glow)"/>
+
+        <g class="cloud1" opacity="${isStickman ? '0.65' : '0.28'}">
+          <ellipse cx="${(width * 0.22).round()}" cy="${(height * 0.20).round()}" rx="${(115 * scaleFactor).round()}" ry="${(40 * scaleFactor).round()}" fill="#FFFFFF"/>
+          <ellipse cx="${(width * 0.26).round()}" cy="${(height * 0.17).round()}" rx="${(70 * scaleFactor).round()}" ry="${(36 * scaleFactor).round()}" fill="#FFFFFF"/>
+        </g>
+        <g class="cloud2" opacity="${isStickman ? '0.55' : '0.22'}">
+          <ellipse cx="${(width * 0.78).round()}" cy="${(height * 0.24).round()}" rx="${(130 * scaleFactor).round()}" ry="${(44 * scaleFactor).round()}" fill="#FFFFFF"/>
+          <ellipse cx="${(width * 0.74).round()}" cy="${(height * 0.20).round()}" rx="${(74 * scaleFactor).round()}" ry="${(34 * scaleFactor).round()}" fill="#FFFFFF"/>
+        </g>
+
+        <path d="M0,${(height * 0.72).round()} Q${(width * 0.30).round()},${(height * 0.62).round()} ${(width * 0.62).round()},${(height * 0.72).round()} T$width,${(height * 0.68).round()} L$width,$height L0,$height Z" fill="$hillCol" opacity="0.92"/>
+
+        <g class="char-body" transform="translate($cx, $cy) scale(${scaleFactor.toStringAsFixed(2)})">
+          <ellipse cx="0" cy="215" rx="95" ry="20" fill="#000000" opacity="0.28"/>
+          <rect x="-52" y="125" width="38" height="86" rx="18" fill="#1E293B" stroke="#0B1120" stroke-width="5"/>
+          <rect x="14" y="125" width="38" height="86" rx="18" fill="#1E293B" stroke="#0B1120" stroke-width="5"/>
+          <g class="arm-wave">
+            <rect x="66" y="-22" width="34" height="118" rx="17" fill="$charShirt" stroke="#0B1120" stroke-width="5"/>
+            <circle cx="83" cy="96" r="18" fill="#FCD5B5" stroke="#0B1120" stroke-width="4"/>
+          </g>
+          <rect x="-100" y="-12" width="34" height="115" rx="17" fill="$charShirt" stroke="#0B1120" stroke-width="5" transform="rotate(14 -83 0)"/>
+          <rect x="-72" y="-34" width="144" height="175" rx="46" fill="$charShirt" stroke="#0B1120" stroke-width="6"/>
+          <g class="char-head">
+            <circle cx="0" cy="-112" r="76" fill="#FCD5B5" stroke="#0B1120" stroke-width="6"/>
+            <path d="M-74,-128 C-68,-196 68,-196 74,-128 C44,-154 -44,-154 -74,-128 Z" fill="#1E293B" stroke="#0B1120" stroke-width="5"/>
+            <g class="char-eyes">
+              <circle cx="-26" cy="-110" r="10" fill="#0F172A"/>
+              <circle cx="26" cy="-110" r="10" fill="#0F172A"/>
+              <circle cx="-22" cy="-114" r="3.5" fill="#FFFFFF"/>
+              <circle cx="30" cy="-114" r="3.5" fill="#FFFFFF"/>
+            </g>
+            <ellipse class="char-mouth" cx="0" cy="-76" rx="18" ry="11" fill="#EF4444" stroke="#0B1120" stroke-width="4"/>
+          </g>
+          <g class="idea-bubble" transform="translate(115, -210)">
+            <rect x="0" y="0" width="175" height="92" rx="24" fill="#FFFFFF" stroke="#0B1120" stroke-width="5"/>
+            <circle cx="20" cy="108" r="10" fill="#FFFFFF" stroke="#0B1120" stroke-width="4"/>
+            <circle cx="88" cy="46" r="24" fill="$accent"/>
+            <text x="88" y="55" text-anchor="middle" font-size="28" font-weight="900" fill="#0B1120">S${scene.index}</text>
+          </g>
+        </g>
+      </svg>
+    </div>
+    <div class="badge">Scene ${scene.index}/${plan.scenes.length} • $safeTitle</div>
+    ${includeSubtitleBar && safeCaption.isNotEmpty ? '<div class="sub-bar">$safeCaption</div>' : ''}
+  </div>
+</body>
+</html>''';
+  }
+
 }
