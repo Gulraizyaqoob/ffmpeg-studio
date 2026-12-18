@@ -13,10 +13,12 @@ import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
 import '../services/ffmpeg_service.dart';
 import '../services/ai_tools_service.dart';
+import '../services/hyperframes_service.dart';
 import '../widgets/color_picker_dialog.dart';
 import '../widgets/properties_panel.dart';
 import '../widgets/timeline_panel.dart';
 import '../widgets/ai_tools_tab.dart';
+import '../widgets/hyperframes_card.dart';
 import '../widgets/shortcut_handler.dart';
 
 class _MediaPoolItem {
@@ -4158,6 +4160,7 @@ class _HomeScreenState extends State<HomeScreen>
   @override
   void dispose() {
     AiToolsService.cancelActiveTask();
+    HyperFramesService.cancelActiveTask();
     _historyCoalesceTimer?.cancel();
     _spinCtrl.dispose();
     _virtualPlayTimer?.cancel();
@@ -10755,6 +10758,7 @@ class _HomeScreenState extends State<HomeScreen>
 
   void _handleCancelActiveAiTask() {
     AiToolsService.cancelActiveTask();
+    HyperFramesService.cancelActiveTask();
     StudioFontManager.cancelFontDownload();
     setState(() {
       _isDownloadingFonts = false;
@@ -17728,26 +17732,51 @@ class _HomeScreenState extends State<HomeScreen>
       case 6:
         return _buildProTab(hasVideos);
       default:
-        return AiToolsTab(
-          hasVideos: hasVideos,
-          isProcessing: _isAnyBusy,
-          activeVideoPath: _activePreviewClip?.path,
-          activeFontPath: _activeFontPath,
-          onStatusUpdate: (busy, status, prog) {
-            setState(() {
-              _isProcessing = busy;
-              _statusMessage = status;
-              _progress = prog;
-              _showStatusCard = true;
-            });
-            _syncSpinner();
-          },
-          onVideoReady: (path) async =>
-              await _addMediaToTimeline(path, autoPlay: true),
-          onOutputReady: (path) => setState(() {
-            _lastOutputPath = path;
-            _showStatusCard = true;
-          }),
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            HyperFramesCard(
+              isProcessing: _isAnyBusy,
+              projectAspectRatio: _aspectRatioMode,
+              onStatusUpdate: (busy, status, prog) {
+                setState(() {
+                  _isProcessing = busy;
+                  _statusMessage = status;
+                  _progress = prog;
+                  _showStatusCard = true;
+                });
+                _syncSpinner();
+              },
+              onVideoReady: (path) async =>
+                  await _addMediaToTimeline(path, autoPlay: true),
+              onOutputReady: (path) => setState(() {
+                _lastOutputPath = path;
+                _showStatusCard = true;
+              }),
+            ),
+            const SizedBox(height: 10),
+            AiToolsTab(
+              hasVideos: hasVideos,
+              isProcessing: _isAnyBusy,
+              activeVideoPath: _activePreviewClip?.path,
+              activeFontPath: _activeFontPath,
+              onStatusUpdate: (busy, status, prog) {
+                setState(() {
+                  _isProcessing = busy;
+                  _statusMessage = status;
+                  _progress = prog;
+                  _showStatusCard = true;
+                });
+                _syncSpinner();
+              },
+              onVideoReady: (path) async =>
+                  await _addMediaToTimeline(path, autoPlay: true),
+              onOutputReady: (path) => setState(() {
+                _lastOutputPath = path;
+                _showStatusCard = true;
+              }),
+            ),
+          ],
         );
     }
   }
