@@ -288,6 +288,15 @@ class _HomeScreenState extends State<HomeScreen>
   String _resourceViewMode = 'list'; // list, grid
   double _resourceZoom = 0.35; // 0.0..1.0 scales row height or grid card size
   String? _selectedResourceId;
+  final Set<String> _selectedResourceIds = {};
+
+  // Timeline Clipboard for Ctrl+C / Ctrl+V & Ctrl+D Duplicate
+  VideoClipItem? _copiedClip;
+  AdvancedEffectsData? _copiedClipFx;
+  TimelineLayer? _copiedLayer;
+  LayerStyle? _copiedLayerStyle;
+  AdvancedEffectsData? _copiedLayerFx;
+  CaptionItem? _copiedCaption;
   double _resourcesPanelWidth = 315.0;
   double _inspectorPanelWidth = 365.0;
   final ScrollController _resourceVerticalScrollCtrl = ScrollController();
@@ -340,6 +349,7 @@ class _HomeScreenState extends State<HomeScreen>
   bool _isDragging = false;
   bool _batchMode = true;
   bool _autoDucking = true;
+  bool _v1TrackVisible = true;
   bool _isFullScreen = false;
   bool _showResourcesPanel = true;
   bool _showStatusCard = false;
@@ -512,6 +522,10 @@ class _HomeScreenState extends State<HomeScreen>
       _layers.any((l) => l.type != 'empty_video' && l.type != 'empty_audio') ||
       _captions.isNotEmpty ||
       _extraCaptionTracks.any((t) => t.captions.isNotEmpty);
+
+  bool _isImagePath(String path) => FFmpegService.isImageFile(path);
+
+  bool _isImageClip(VideoClipItem clip) => FFmpegService.isImageFile(clip.path);
 
   bool _isBlackVideoClip(VideoClipItem clip) {
     final lower = p.basename(clip.path).toLowerCase();
@@ -6253,13 +6267,141 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+  /// Adds 1 or MANY media files (Images, Videos, Audio, SRT) sequentially to the Timeline!
+  /// Images & Videos line up cleanly in sequence on V1 so Drag & Drop Transitions work immediately!
+  Future<void> _addMultipleMediaToTimeline(
+    List<String> paths, {
+    bool autoPlay = false,
+  }) async {
+    final validPaths =
+        paths.where((pth) => pth.isNotEmpty && File(pth).existsSync()).toList();
+    if (validPaths.isEmpty) return;
+
+    if (validPaths.length == 1) {
+      await _addMediaToTimeline(validPaths.first, autoPlay: autoPlay);
+      return;
+    }
+
+    _pushHistory();
+    double v1Cursor = 0.0;
+    for (final c in _clips) {
+      if (c.endSec > v1Cursor) v1Cursor = c.endSec;
+    }
+    if (_currentSec > v1Cursor + 0.05) {
+      v1Cursor = _currentSec;
+    }
+    double audioCursor = _currentSec;
+
+    VideoClipItem? firstAddedClip;
+    int addedCount = 0;
+
+    for (final path in validPaths) {
+      _addFileToMediaPool(path);
+      final ext = p.extension(path).toLowerCase();
+      const audioExts = {'.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'};
+
+      if (ext == '.srt') {
+        await _loadSrtIntoCaptionsTrack(path);
+        addedCount++;
+        continue;
+      }
+
+      if (audioExts.contains(ext)) {
+        final dur = await ClipService.probeDurationSec(path);
+        final targetLane = _clips.isEmpty ? 'a1' : 'a2';
+        final newLayer = TimelineLayer(
+          id: 'aud_${DateTime.now().microsecondsSinceEpoch}_$addedCount',
+          type: 'audio',
+          name: p.basename(path),
+          content: path,
+          startSec: audioCursor,
+          endSec: audioCursor + dur,
+          position: targetLane,
+          trackLane: 0,
+        )..sourceDurationSec = dur;
+        audioCursor += dur;
+        setState(() {
+          _layers.add(newLayer);
+          _layerStyles.putIfAbsent(newLayer.id, () => LayerStyle());
+        });
+        addedCount++;
+        continue;
+      }
+
+      final isImg = _isImagePath(path);
+      final baseLower = p.basename(path).toLowerCase();
+      final isBlackMatte = !isImg &&
+          (baseLower.startsWith('black_video_') ||
+              baseLower.startsWith('color_matte_') ||
+              _mediaPool.any((m) => m.path == path && m.kind == 'black_video'));
+
+      final double initialDur;
+      final double maxStretchDur;
+      if (isImg) {
+        initialDur = 5.0;
+        maxStretchDur = 36000.0;
+      } else {
+        final probedDur = await ClipService.probeDurationSec(path);
+        initialDur = isBlackMatte ? math.max(probedDur, 30.0) : probedDur;
+        maxStretchDur = isBlackMatte ? 36000.0 : probedDur;
+      }
+
+      final newClip = VideoClipItem(
+        id: 'clip_${DateTime.now().microsecondsSinceEpoch}_$addedCount',
+        path: path,
+        name: isBlackMatte ? 'Black Video' : p.basename(path),
+        startSec: v1Cursor,
+        durationSec: initialDur,
+        sourceDurationSec: maxStretchDur,
+        hasAudio: !isImg && !isBlackMatte,
+        isAudioLinked: !isImg && !isBlackMatte,
+      );
+      v1Cursor += initialDur;
+      firstAddedClip ??= newClip;
+      setState(() {
+        _clips.add(newClip);
+      });
+      addedCount++;
+    }
+
+    if (firstAddedClip != null) {
+      setState(() {
+        _selectedClipId = firstAddedClip!.id;
+        _playingClipId = firstAddedClip.id;
+        _selectedClipTarget = 'video';
+        _selectedLayerId = null;
+        _selectedCaptionId = null;
+        _selectedTab = 0;
+        _currentPos =
+            Duration(milliseconds: (firstAddedClip.startSec * 1000).round());
+        _statusMessage =
+            'Added $addedCount items sequentially onto V1! Drop Transitions between any two clips.';
+        _showStatusCard = true;
+      });
+      await _loadPreview(
+        firstAddedClip.path,
+        autoPlay: autoPlay,
+        clipId: firstAddedClip.id,
+      );
+    }
+  }
+
   Future<void> _addMediaToTimeline(String path, {bool autoPlay = false}) async {
+    if (path.startsWith('multi:')) {
+      try {
+        final decoded = (jsonDecode(path.substring(6)) as List)
+            .map((e) => e.toString())
+            .toList();
+        await _addMultipleMediaToTimeline(decoded, autoPlay: autoPlay);
+      } catch (_) {}
+      return;
+    }
+
     if (!File(path).existsSync()) return;
     _addFileToMediaPool(path);
 
     final ext = p.extension(path).toLowerCase();
     const audioExts = {'.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'};
-    const imageExts = {'.png', '.jpg', '.jpeg', '.webp'};
 
     if (ext == '.srt') {
       await _loadSrtIntoCaptionsTrack(path);
@@ -6279,7 +6421,8 @@ class _HomeScreenState extends State<HomeScreen>
         startSec: _currentSec,
         endSec: _currentSec + dur,
         position: targetLane,
-      );
+        trackLane: 0,
+      )..sourceDurationSec = dur;
       setState(() {
         _layers.add(newLayer);
         _layerStyles.putIfAbsent(newLayer.id, () => LayerStyle());
@@ -6296,42 +6439,32 @@ class _HomeScreenState extends State<HomeScreen>
       return;
     }
 
-    if (imageExts.contains(ext)) {
-      final newLayer = TimelineLayer(
-        id: DateTime.now().microsecondsSinceEpoch.toString(),
-        type: 'image',
-        name: p.basename(path),
-        content: path,
-        startSec: _currentSec,
-        endSec: _currentSec + 5.0,
-        position: 'center',
-        size: 500,
-      );
-      setState(() {
-        _layers.add(newLayer);
-        _layerStyles[newLayer.id] = LayerStyle();
-        _selectedLayerId = newLayer.id;
-        _selectedClipId = null;
-        _selectedCaptionId = null;
-        _selectedTab = 0;
-        _statusMessage = 'Added Image to Timeline: ${p.basename(path)}';
-      });
-      return;
-    }
-
+    final isImg = _isImagePath(path);
     final baseLower = p.basename(path).toLowerCase();
-    final isBlackMatte = baseLower.startsWith('black_video_') ||
-        baseLower.startsWith('color_matte_') ||
-        _mediaPool.any((m) => m.path == path && m.kind == 'black_video');
+    final isBlackMatte = !isImg &&
+        (baseLower.startsWith('black_video_') ||
+            baseLower.startsWith('color_matte_') ||
+            _mediaPool.any((m) => m.path == path && m.kind == 'black_video'));
 
-    final probedDur = await ClipService.probeDurationSec(path);
-    final initialDur = isBlackMatte ? math.max(probedDur, 30.0) : probedDur;
-    final maxStretchDur = isBlackMatte ? 36000.0 : probedDur; // 10 hours stretchable!
-
-    double startAt = 0.0;
-    for (final c in _clips) {
-      if (c.endSec > startAt) startAt = c.endSec;
+    final double initialDur;
+    final double maxStretchDur;
+    if (isImg) {
+      initialDur = 5.0;
+      maxStretchDur = 36000.0; // Drag right edge to stretch image duration freely!
+    } else {
+      final probedDur = await ClipService.probeDurationSec(path);
+      initialDur = isBlackMatte ? math.max(probedDur, 30.0) : probedDur;
+      maxStretchDur = isBlackMatte ? 36000.0 : probedDur;
     }
+
+    double maxEnd = 0.0;
+    for (final c in _clips) {
+      if (c.endSec > maxEnd) maxEnd = c.endSec;
+    }
+    // Place at Playhead if Playhead is beyond existing V1 clips; otherwise append cleanly in sequence!
+    final startAt = _clips.isEmpty
+        ? (_currentSec >= 0.05 ? _currentSec : 0.0)
+        : (_currentSec > maxEnd + 0.05 ? _currentSec : maxEnd);
 
     final newClip = VideoClipItem(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
@@ -6340,8 +6473,8 @@ class _HomeScreenState extends State<HomeScreen>
       startSec: startAt,
       durationSec: initialDur,
       sourceDurationSec: maxStretchDur,
-      hasAudio: !isBlackMatte,
-      isAudioLinked: !isBlackMatte,
+      hasAudio: !isImg && !isBlackMatte,
+      isAudioLinked: !isImg && !isBlackMatte,
     );
 
     setState(() {
@@ -6353,7 +6486,9 @@ class _HomeScreenState extends State<HomeScreen>
       _selectedCaptionId = null;
       _selectedTab = 0;
       _currentPos = Duration(milliseconds: (newClip.startSec * 1000).round());
-      _statusMessage = 'Added to Timeline (V1 + A1): ${newClip.name}';
+      _statusMessage = isImg
+          ? 'Added Image to V1 (${initialDur.round()}s): ${newClip.name} — drag right edge to resize or add more for Transitions!'
+          : 'Added to Timeline (V1 + A1): ${newClip.name}';
     });
 
     await _loadPreview(path, autoPlay: autoPlay, clipId: newClip.id);
@@ -6413,31 +6548,35 @@ class _HomeScreenState extends State<HomeScreen>
     await _loadPreview(newPath, autoPlay: autoPlay, clipId: targetClip.id);
   }
 
-  /// Moves a V1 clip up to V2, or an A1 clip audio down to A2
+  /// Moves a V1 clip (Video or Image) up to V2, or an A1 clip audio down to A2
   void _handleMoveClipTrack(VideoClipItem clip, String target, int direction) {
     _pushHistory();
     if (target == 'video' && direction < 0) {
-      // Move Video from V1 -> V2 Overlay Track
+      final isImg = _isImageClip(clip);
       final newLayer = TimelineLayer(
         id: 'v2_${DateTime.now().microsecondsSinceEpoch}',
-        type: 'video',
+        type: isImg ? 'image' : 'video',
         name: clip.name,
         content: clip.path,
         startSec: clip.startSec,
         endSec: clip.endSec,
         position: 'center',
-        size: 320,
+        size: isImg ? 500 : 320,
+        trackLane: 0,
       );
       setState(() {
         _clips.removeWhere((c) => c.id == clip.id);
         _layers.add(newLayer);
-        _layerStyles[newLayer.id] = LayerStyle();
+        _layerStyles[newLayer.id] = LayerStyle(
+          scale: clip.scale,
+          rotation: clip.rotation,
+          opacity: clip.opacity,
+        );
         _selectedClipId = null;
         _selectedLayerId = newLayer.id;
         _statusMessage = 'Moved "${clip.name}" from V1 → V2';
       });
     } else if (target == 'audio' && direction > 0 && clip.hasAudio) {
-      // Move Audio from A1 -> A2 Audio Track
       final newAudio = TimelineLayer(
         id: 'a2_${DateTime.now().microsecondsSinceEpoch}',
         type: 'audio',
@@ -6446,6 +6585,7 @@ class _HomeScreenState extends State<HomeScreen>
         startSec: clip.startSec,
         endSec: clip.endSec,
         position: 'a2',
+        trackLane: 0,
       );
       setState(() {
         clip.hasAudio = false;
@@ -6459,20 +6599,7 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
-  /// Cleans up unused trailing empty_audio tracks when audio moves up
-  void _cleanupTrailingEmptyAudioTracks() {
-    while (_layers.isNotEmpty) {
-      final lastAudioIdx = _layers.lastIndexWhere(
-          (l) => (l.type == 'audio' && l.position != 'a1') || l.type == 'empty_audio');
-      if (lastAudioIdx != -1 && _layers[lastAudioIdx].type == 'empty_audio') {
-        _layers.removeAt(lastAudioIdx);
-      } else {
-        break;
-      }
-    }
-  }
-
-  /// Directly moves an audio layer to track A1, A2, A3, or A4
+  /// Directly moves an audio layer to track A1, A2, A3, or A4 without displacing other clips!
   void _handleMoveLayerToAudioTrack(int idx, int targetTrackNum) {
     if (idx < 0 || idx >= _layers.length) return;
     final layer = _layers[idx];
@@ -6482,180 +6609,123 @@ class _HomeScreenState extends State<HomeScreen>
     setState(() {
       if (targetTrackNum <= 1) {
         layer.position = 'a1';
-        _cleanupTrailingEmptyAudioTracks();
+        layer.trackLane = 0;
         _statusMessage = 'Moved "${layer.name}" → A1';
-        return;
+      } else {
+        layer.position = 'a2';
+        layer.trackLane = (targetTrackNum - 2).clamp(0, 8).toInt();
+        _statusMessage = 'Moved "${layer.name}" → A$targetTrackNum';
       }
-
-      layer.position = 'a2';
-      final item = _layers.removeAt(idx);
-      final targetSlotIndex = targetTrackNum - 2; // 0 => A2, 1 => A3, 2 => A4
-
-      // Count current A2+ audio entries
-      int currentA2PlusCount() => _layers
-          .where((l) =>
-              (l.type == 'audio' && l.position != 'a1') ||
-              l.type == 'empty_audio')
-          .length;
-
-      while (currentA2PlusCount() < targetSlotIndex) {
-        _layers.add(TimelineLayer(
-          id: 'open_a_${DateTime.now().microsecondsSinceEpoch}_${currentA2PlusCount()}',
-          type: 'empty_audio',
-          name: 'Open Audio Layer',
-          content: '',
-          startSec: 0,
-          endSec: 5,
-        ));
-      }
-
-      // Insert item at exact targetSlotIndex among A2+ audio entries
-      int seen = 0;
-      int insertPos = _layers.length;
-      for (int i = 0; i < _layers.length; i++) {
-        final l = _layers[i];
-        final isA2Plus =
-            (l.type == 'audio' && l.position != 'a1') || l.type == 'empty_audio';
-        if (isA2Plus) {
-          if (seen == targetSlotIndex) {
-            insertPos = i;
-            break;
-          }
-          seen++;
-        }
-      }
-      _layers.insert(insertPos, item);
-      // If we replaced an empty_audio slot right after it, remove that redundant empty slot
-      if (insertPos + 1 < _layers.length &&
-          _layers[insertPos + 1].type == 'empty_audio') {
-        _layers.removeAt(insertPos + 1);
-      }
-      _cleanupTrailingEmptyAudioTracks();
-      _statusMessage = 'Moved "${item.name}" → A$targetTrackNum';
     });
   }
 
-  /// Reorders V2 <-> V3 or A1 <-> A2 <-> A3 <-> A4 tracks vertically (and moves V2 video back down to V1)
+  /// Moves a layer cleanly between tracks (V1 <-> V2 <-> V3 <-> V4 / A1 <-> A2 <-> A3)
+  /// WITHOUT swapping or pushing other layers on the target track!
   void _handleMoveLayerTrack(int idx, int direction) {
     if (idx < 0 || idx >= _layers.length) return;
     final layer = _layers[idx];
     final isAudio = layer.type == 'audio' || layer.type == 'empty_audio';
 
-    // 1. Audio on A1 dragged DOWN -> move to A2 (top of A2+ list)
-    if (layer.type == 'audio' && layer.position == 'a1' && direction > 0) {
-      _pushHistory();
-      setState(() {
-        layer.position = 'a2';
-        final item = _layers.removeAt(idx);
-        final firstA2Idx = _layers.indexWhere((l) =>
-            (l.type == 'audio' && l.position != 'a1') ||
-            l.type == 'empty_audio');
-        if (firstA2Idx != -1) {
-          _layers.insert(firstA2Idx, item);
-          if (firstA2Idx + 1 < _layers.length &&
-              _layers[firstA2Idx + 1].type == 'empty_audio') {
-            _layers.removeAt(firstA2Idx + 1);
-          }
-        } else {
-          _layers.add(item);
-        }
-        _statusMessage = 'Moved "${item.name}" from A1 → A2';
-      });
-      return;
-    }
-
-    // 2. Find nearest track in same group (visual or A2+ audio, skipping A1 audio)
-    int step = isAudio ? direction : -direction;
-    int target = idx + step;
-    while (target >= 0 && target < _layers.length) {
-      final targetLayer = _layers[target];
-      final targetIsAudio = targetLayer.type == 'audio' ||
-          targetLayer.type == 'empty_audio';
-      final targetIsA1 =
-          targetLayer.type == 'audio' && targetLayer.position == 'a1';
-      if (targetIsAudio == isAudio && !targetIsA1) {
+    if (isAudio) {
+      if (layer.type == 'audio' && layer.position == 'a1' && direction > 0) {
         _pushHistory();
         setState(() {
-          final item = _layers.removeAt(idx);
-          _layers.insert(target, item);
-          if (isAudio && direction < 0) {
-            _cleanupTrailingEmptyAudioTracks();
-          }
-          _statusMessage =
-              'Moved "${item.name}" track ${direction < 0 ? "Up" : "Down"}';
+          layer.position = 'a2';
+          layer.trackLane = 0;
+          _statusMessage = 'Moved "${layer.name}" from A1 → A2';
         });
         return;
       }
-      target += step;
-    }
-
-    // 3. Audio on A2+ dragged DOWN when no track exists below it -> create empty slot above so it moves to A3 / A4
-    if (layer.type == 'audio' && layer.position != 'a1' && direction > 0) {
-      final a2PlusList = _layers
-          .where((l) =>
-              (l.type == 'audio' && l.position != 'a1') ||
-              l.type == 'empty_audio')
-          .toList();
-      final currentSlot = a2PlusList.indexOf(layer); // 0 => A2, 1 => A3, 2 => A4
-      final nextTrackNum = currentSlot + 3; // A3, A4, ...
-      if (nextTrackNum <= 6) {
+      if (direction > 0) {
+        if (layer.trackLane < 6) {
+          _pushHistory();
+          setState(() {
+            layer.trackLane = layer.trackLane + 1;
+            _statusMessage = 'Moved "${layer.name}" → A${layer.trackLane + 2}';
+          });
+        }
+        return;
+      }
+      if (direction < 0) {
         _pushHistory();
         setState(() {
-          _layers.insert(
-            idx,
-            TimelineLayer(
-              id: 'open_a_${DateTime.now().microsecondsSinceEpoch}',
-              type: 'empty_audio',
-              name: 'Open Audio Layer',
-              content: '',
-              startSec: 0,
-              endSec: 5,
-            ),
-          );
-          _statusMessage = 'Moved "${layer.name}" → A$nextTrackNum';
+          if (layer.trackLane > 0) {
+            layer.trackLane = layer.trackLane - 1;
+            _statusMessage = 'Moved "${layer.name}" → A${layer.trackLane + 2}';
+          } else if (layer.type == 'audio') {
+            layer.position = 'a1';
+            _statusMessage = 'Moved "${layer.name}" from A2 → A1';
+          }
+        });
+        return;
+      }
+      return;
+    }
+
+    // Visual layers (V2, V3, V4...): drag UP increments trackLane, drag DOWN decrements trackLane!
+    if (direction < 0) {
+      if (layer.trackLane < 6) {
+        _pushHistory();
+        setState(() {
+          layer.trackLane = layer.trackLane + 1;
+          _statusMessage = 'Moved "${layer.name}" → V${layer.trackLane + 2}';
         });
       }
       return;
     }
 
-    // 4. Topmost A2 audio layer dragged UP -> move into A1 track
-    if (layer.type == 'audio' && layer.position != 'a1' && direction < 0) {
-      _pushHistory();
-      setState(() {
-        layer.position = 'a1';
-        _cleanupTrailingEmptyAudioTracks();
-        _statusMessage = 'Moved "${layer.name}" from A2 → A1';
-      });
-      return;
-    }
+    if (direction > 0) {
+      if (layer.trackLane > 0) {
+        _pushHistory();
+        setState(() {
+          layer.trackLane = layer.trackLane - 1;
+          _statusMessage = 'Moved "${layer.name}" → V${layer.trackLane + 2}';
+        });
+        return;
+      }
 
-    // 5. V2 video layer dragged DOWN past bottom visual track -> put back on V1
-    if (!isAudio && direction > 0 && layer.type == 'video') {
-      _pushHistory();
-      final dur = (layer.endSec - layer.startSec).clamp(0.5, 99999.0);
-      final restoredClip = VideoClipItem(
-        id: 'v1_${DateTime.now().microsecondsSinceEpoch}',
-        path: layer.content,
-        name: layer.name,
-        startSec: layer.startSec,
-        durationSec: dur,
-        sourceDurationSec: dur,
-        hasAudio: true,
-        isAudioLinked: true,
-      );
-      setState(() {
-        _layers.removeAt(idx);
-        _clips.add(restoredClip);
-        _selectedLayerId = null;
-        _selectedClipId = restoredClip.id;
-        _selectedClipTarget = 'video';
-        _statusMessage = 'Moved "${layer.name}" back to V1';
-      });
+      // Already on V2 (trackLane == 0) & dragged DOWN -> move Video OR Image onto V1!
+      if (layer.type == 'video' || layer.type == 'image') {
+        _pushHistory();
+        final dur = (layer.endSec - layer.startSec).clamp(0.5, 99999.0).toDouble();
+        final isImg = layer.type == 'image' || _isImagePath(layer.content);
+        final prevStyle = _layerStyles[layer.id];
+        final restoredClip = VideoClipItem(
+          id: 'v1_${DateTime.now().microsecondsSinceEpoch}',
+          path: layer.content,
+          name: layer.name,
+          startSec: layer.startSec,
+          durationSec: dur,
+          sourceDurationSec: isImg ? 36000.0 : dur,
+          hasAudio: !isImg,
+          isAudioLinked: !isImg,
+          scale: prevStyle?.scale ?? 1.0,
+          rotation: prevStyle?.rotation ?? 0.0,
+          opacity: prevStyle?.opacity ?? 1.0,
+        );
+        setState(() {
+          _layers.removeAt(idx);
+          _layerStyles.remove(layer.id);
+          _clips.add(restoredClip);
+          _selectedLayerId = null;
+          _selectedClipId = restoredClip.id;
+          _selectedClipTarget = 'video';
+          _statusMessage = 'Moved "${layer.name}" from V2 → V1';
+        });
+      }
     }
   }
 
   void _handleAddLayerAction(String type) {
     if (type == 'video_track') {
+      final usedLanes = _layers
+          .where((l) => l.type != 'audio' && l.type != 'empty_audio')
+          .map((l) => l.trackLane)
+          .toSet();
+      int nextLane = 0;
+      while (usedLanes.contains(nextLane)) {
+        nextLane++;
+      }
       _pushHistory();
       setState(() {
         _layers.add(TimelineLayer(
@@ -6665,12 +6735,23 @@ class _HomeScreenState extends State<HomeScreen>
           content: '',
           startSec: 0,
           endSec: 5,
+          trackLane: nextLane,
         ));
-        _statusMessage = 'Added Video Layer (V2+)';
+        _statusMessage = 'Added Video Layer (V${nextLane + 2})';
       });
       return;
     }
     if (type == 'audio_track') {
+      final usedLanes = _layers
+          .where((l) =>
+              (l.type == 'audio' && l.position != 'a1') ||
+              l.type == 'empty_audio')
+          .map((l) => l.trackLane)
+          .toSet();
+      int nextLane = 0;
+      while (usedLanes.contains(nextLane)) {
+        nextLane++;
+      }
       _pushHistory();
       setState(() {
         _layers.add(TimelineLayer(
@@ -6680,8 +6761,9 @@ class _HomeScreenState extends State<HomeScreen>
           content: '',
           startSec: 0,
           endSec: 5,
+          trackLane: nextLane,
         ));
-        _statusMessage = 'Added Audio Layer (A2+)';
+        _statusMessage = 'Added Audio Layer (A${nextLane + 2})';
       });
       return;
     }
@@ -6691,6 +6773,7 @@ class _HomeScreenState extends State<HomeScreen>
   Future<void> _populateEmptyTrack(int idx, String itemType) async {
     if (idx < 0 || idx >= _layers.length) return;
     final id = _layers[idx].id;
+    final lane = _layers[idx].trackLane;
 
     if (itemType == 'video') {
       final res = await FilePicker.platform.pickFiles(type: FileType.video);
@@ -6715,6 +6798,7 @@ class _HomeScreenState extends State<HomeScreen>
         startSec: _currentSec,
         endSec: _currentSec + dur,
         position: 'a2',
+        trackLane: lane,
       );
       setState(() {
         _layers[idx] = filled;
@@ -6738,6 +6822,7 @@ class _HomeScreenState extends State<HomeScreen>
         endSec: _currentSec + 5.0,
         position: 'center',
         size: 500,
+        trackLane: lane,
       );
       setState(() {
         _layers[idx] = filled;
@@ -7046,6 +7131,11 @@ class _HomeScreenState extends State<HomeScreen>
         _currentPos = Duration(milliseconds: (targetGlobal * 1000).round());
       });
     }
+    if (_isImageClip(clip)) {
+      await _player.pause();
+      await _loadPreview(clip.path, autoPlay: false, clipId: clip.id);
+      return;
+    }
     if (_previewPath != clip.path || _playingClipId != clip.id) {
       await _loadPreview(
         clip.path,
@@ -7143,16 +7233,723 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+  void _copyEffectsTo(String srcId, String dstId) {
+    final srcFx = EffectsStore.of(srcId);
+    final dstFx = EffectsStore.of(dstId);
+    dstFx.blurType = srcFx.blurType;
+    dstFx.blurStrength = srcFx.blurStrength;
+    dstFx.maskType = srcFx.maskType;
+    dstFx.maskSize = srcFx.maskSize;
+    dstFx.maskX = srcFx.maskX;
+    dstFx.maskY = srcFx.maskY;
+    dstFx.maskInvert = srcFx.maskInvert;
+    dstFx.blendMode = srcFx.blendMode;
+    dstFx.easing = srcFx.easing;
+    dstFx.chromaKeyEnabled = srcFx.chromaKeyEnabled;
+    dstFx.chromaKeyColor = srcFx.chromaKeyColor;
+    dstFx.chromaSimilarity = srcFx.chromaSimilarity;
+    dstFx.chromaBlend = srcFx.chromaBlend;
+    dstFx.chromaDespill = srcFx.chromaDespill;
+  }
+
+  TimelineLayer _cloneLayerObject(
+    TimelineLayer src, {
+    required String newId,
+    required double newStartSec,
+  }) {
+    final dur = (src.endSec - src.startSec).clamp(0.4, 99999.0).toDouble();
+    final clonedChildren = src.nestedChildren.map((child) {
+      final cid = 'ch_${DateTime.now().microsecondsSinceEpoch}_${child.id.hashCode}';
+      final childCopy = _cloneLayerObject(
+        child,
+        newId: cid,
+        newStartSec: child.startSec + (newStartSec - src.startSec),
+      );
+      return childCopy;
+    }).toList();
+    final cloned = TimelineLayer(
+      id: newId,
+      type: src.type,
+      name: src.name,
+      content: src.content,
+      startSec: newStartSec,
+      endSec: newStartSec + dur,
+      position: src.position,
+      xPos: src.xPos,
+      yPos: src.yPos,
+      size: src.size,
+      color: src.color,
+      fontPath: src.fontPath,
+      isVisible: src.isVisible,
+      align: src.align,
+      textCase: src.textCase,
+      letterSpacing: src.letterSpacing,
+      lineSpacing: src.lineSpacing,
+      bgOpacity: src.bgOpacity,
+      isBold: src.isBold,
+      trackLane: src.trackLane,
+      nestedChildren: clonedChildren,
+    );
+    cloned.sourceOffsetSec = src.sourceOffsetSec;
+    cloned.sourceDurationSec = src.sourceDurationSec;
+    return cloned;
+  }
+
+  void _copySelected() {
+    if (_selectedClip != null) {
+      final c = _selectedClip!;
+      setState(() {
+        _copiedClip = c.copy();
+        _copiedClipFx = EffectsStore.of(c.id);
+        _copiedLayer = null;
+        _copiedLayerStyle = null;
+        _copiedLayerFx = null;
+        _copiedCaption = null;
+        _statusMessage = 'Copied "${c.name}" (Press Ctrl+V to paste at Playhead)';
+        _showStatusCard = true;
+      });
+      return;
+    }
+    if (_selectedLayer != null &&
+        _selectedLayer!.type != 'empty_video' &&
+        _selectedLayer!.type != 'empty_audio') {
+      final l = _selectedLayer!;
+      setState(() {
+        _copiedLayer = _cloneLayerObject(l, newId: l.id, newStartSec: l.startSec);
+        _copiedLayerStyle = (_layerStyles[l.id] ?? LayerStyle()).copy();
+        _copiedLayerFx = EffectsStore.of(l.id);
+        _copiedClip = null;
+        _copiedClipFx = null;
+        _copiedCaption = null;
+        _statusMessage = 'Copied layer "${l.name}" (Press Ctrl+V to paste at Playhead)';
+        _showStatusCard = true;
+      });
+      return;
+    }
+    if (_selectedCaption != null) {
+      final cap = _selectedCaption!;
+      setState(() {
+        _copiedCaption = cap.copy();
+        _copiedClip = null;
+        _copiedLayer = null;
+        _statusMessage = 'Copied caption (Press Ctrl+V to paste at Playhead)';
+        _showStatusCard = true;
+      });
+      return;
+    }
+    _setStatus('Select a clip, image, layer, or caption first to copy (Ctrl+C).');
+  }
+
+  void _pasteAtPlayhead() {
+    if (_isProcessing) return;
+
+    if (_copiedClip != null) {
+      final src = _copiedClip!;
+      _pushHistory();
+      final newId = 'paste_${DateTime.now().microsecondsSinceEpoch}';
+      final pasted = src.copy(newId: newId, newStartSec: _currentSec);
+      if (_copiedClipFx != null) {
+        _copyEffectsTo(src.id, newId);
+      }
+      setState(() {
+        _clips.add(pasted);
+        _selectedClipId = pasted.id;
+        _selectedClipTarget = 'video';
+        _selectedLayerId = null;
+        _selectedCaptionId = null;
+        _currentPos =
+            Duration(milliseconds: (pasted.endSec * 1000).round());
+        _statusMessage =
+            'Pasted "${pasted.name}" on V1 at ${pasted.startSec.toStringAsFixed(1)}s (Press Ctrl+V again to chain!)';
+        _showStatusCard = true;
+      });
+      return;
+    }
+
+    if (_copiedLayer != null) {
+      final src = _copiedLayer!;
+      _pushHistory();
+      final newId = 'pastel_${DateTime.now().microsecondsSinceEpoch}';
+      final pasted = _cloneLayerObject(src, newId: newId, newStartSec: _currentSec);
+      if (_copiedLayerFx != null) {
+        _copyEffectsTo(src.id, newId);
+      }
+      setState(() {
+        _layers.add(pasted);
+        _layerStyles[newId] = (_copiedLayerStyle ?? LayerStyle()).copy();
+        final fam = _layerFontFamilies[src.id];
+        if (fam != null) _layerFontFamilies[newId] = fam;
+        _selectedLayerId = pasted.id;
+        _selectedClipId = null;
+        _selectedCaptionId = null;
+        _currentPos =
+            Duration(milliseconds: (pasted.endSec * 1000).round());
+        _statusMessage =
+            'Pasted "${pasted.name}" on V${pasted.trackLane + 2} at ${pasted.startSec.toStringAsFixed(1)}s';
+        _showStatusCard = true;
+      });
+      return;
+    }
+
+    if (_copiedCaption != null) {
+      final src = _copiedCaption!;
+      final dur = (src.endSec - src.startSec).clamp(0.4, 999.0).toDouble();
+      final pasted = CaptionItem(
+        id: 'cap_p_${DateTime.now().microsecondsSinceEpoch}',
+        startSec: _currentSec,
+        endSec: _currentSec + dur,
+        text: src.text,
+      );
+      _pushHistory();
+      final list = _editingCaptions;
+      setState(() {
+        list.add(pasted);
+        list.sort((a, b) => a.startSec.compareTo(b.startSec));
+        _selectedCaptionId = pasted.id;
+        _currentPos = Duration(milliseconds: (pasted.endSec * 1000).round());
+        _captionListRev++;
+        _statusMessage = 'Pasted caption at ${pasted.startSec.toStringAsFixed(1)}s';
+      });
+      return;
+    }
+
+    _setStatus('Clipboard is empty — select any item and press Ctrl+C first.');
+  }
+
+  void _duplicateSelected() {
+    if (_isProcessing) return;
+    if (_selectedClip != null) {
+      _duplicateClip(_selectedClip!);
+      return;
+    }
+    if (_selectedLayer != null) {
+      final idx = _layers.indexWhere((l) => l.id == _selectedLayer!.id);
+      if (idx != -1) _duplicateLayer(idx);
+      return;
+    }
+    if (_selectedCaption != null) {
+      _copySelected();
+      _seekToSeconds(_selectedCaption!.endSec);
+      _pasteAtPlayhead();
+    }
+  }
+
   void _duplicateClip(VideoClipItem clip) {
     _pushHistory();
+    final newId = 'dup_${DateTime.now().microsecondsSinceEpoch}';
     final dup = clip.copy(
-      newId: 'dup_${DateTime.now().microsecondsSinceEpoch}',
-      newStartSec: clip.endSec + 0.1,
+      newId: newId,
+      newStartSec: clip.endSec,
     );
+    _copyEffectsTo(clip.id, newId);
     setState(() {
       _clips.add(dup);
       _selectedClipId = dup.id;
-      _statusMessage = 'Duplicated clip: ${clip.name}';
+      _statusMessage = 'Duplicated "${clip.name}" right after on V1';
+      _showStatusCard = true;
+    });
+  }
+
+  void _duplicateLayer(int idx) {
+    if (idx < 0 || idx >= _layers.length) return;
+    final src = _layers[idx];
+    if (src.type == 'empty_video' || src.type == 'empty_audio') return;
+    _pushHistory();
+    final newId = 'dupl_${DateTime.now().microsecondsSinceEpoch}';
+    final dup = _cloneLayerObject(src, newId: newId, newStartSec: src.endSec);
+    _copyEffectsTo(src.id, newId);
+    setState(() {
+      _layers.add(dup);
+      _layerStyles[newId] = (_layerStyles[src.id] ?? LayerStyle()).copy();
+      final fam = _layerFontFamilies[src.id];
+      if (fam != null) _layerFontFamilies[newId] = fam;
+      _selectedLayerId = dup.id;
+      _selectedClipId = null;
+      _selectedCaptionId = null;
+      _statusMessage = 'Duplicated "${src.name}" on same track';
+      _showStatusCard = true;
+    });
+  }
+
+  /// Premiere Pro-Style Audio & Video Synchronization:
+  /// - 'audio': Offline FFmpeg PCM + 3-Stage Cross-Correlation Waveform Match (2ms precision!)
+  /// - 'start': Aligns selected audio/video clips to exact same start timestamp
+  /// - 'end': Aligns selected audio/video clips to exact same end timestamp
+  Future<void> _handleTimelineSynchronize(
+    List<String> selectedClipIds,
+    List<String> selectedLayerIds, {
+    String? mode,
+  }) async {
+    if (_isAnyBusy) return;
+
+    // Resolve target clips & layers: use selection if 2+ items selected, else include all V1 clips + audio layers!
+    final selClips = _clips
+        .where((c) => selectedClipIds.contains(c.id))
+        .toList();
+    final selLayers = _layers
+        .where((l) =>
+            selectedLayerIds.contains(l.id) &&
+            l.type != 'empty_video' &&
+            l.type != 'empty_audio')
+        .toList();
+
+    final useSelection = (selClips.length + selLayers.length) >= 2;
+    final targetClips = useSelection ? selClips : List<VideoClipItem>.from(_clips);
+    final targetLayers = useSelection
+        ? selLayers
+        : _layers
+            .where((l) => l.type == 'audio')
+            .toList();
+
+    final totalItems = targetClips.length + targetLayers.length;
+    if (totalItems < 2) {
+      _setStatus(
+        'Synchronize ke liye Timeline par kam az kam 1 Video + 1 Audio (ya 2 clips) hona zaroori hai.',
+      );
+      return;
+    }
+
+    String chosenMode = mode ?? 'audio';
+    bool muteScratchV1 = false;
+    String refClipId = targetClips.isNotEmpty
+        ? targetClips.first.id
+        : (targetLayers.isNotEmpty ? targetLayers.first.id : '');
+
+    // If opened via "Synchronize..." menu / dialog, show clean Premiere Pro-style Synchronize Dialog
+    if (mode == null) {
+      final audioLayersCount =
+          targetLayers.where((l) => l.type == 'audio').length;
+      final defaultMode =
+          (targetClips.isNotEmpty && audioLayersCount > 0) ? 'audio' : 'start';
+      chosenMode = defaultMode;
+
+      final picked = await showDialog<
+          ({String mode, String refId, bool muteV1})?>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final th = StudioTheme.current;
+            return AlertDialog(
+              backgroundColor: th.bgPanel,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+                side: BorderSide(color: th.borderStrong),
+              ),
+              title: const Row(
+                children: [
+                  Icon(Icons.sync_rounded, size: 18, color: Color(0xFF22D3EE)),
+                  SizedBox(width: 8),
+                  Text('Synchronize Audio & Video',
+                      style: TextStyle(fontSize: 13.5)),
+                ],
+              ),
+              content: SizedBox(
+                width: 380,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 9, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF06B6D4).withAlpha(20),
+                        borderRadius: BorderRadius.circular(7),
+                        border: Border.all(
+                            color: const Color(0xFF06B6D4).withAlpha(80)),
+                      ),
+                      child: Text(
+                        'Items to Sync: ${targetClips.length} Video Clip(s) + ${targetLayers.length} Track Layer(s)',
+                        style: const TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF67E8F9),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    if (targetClips.length > 1) ...[
+                      DropdownButtonFormField<String>(
+                        value: refClipId,
+                        isDense: true,
+                        dropdownColor: const Color(0xFF0F172A),
+                        style:
+                            const TextStyle(fontSize: 11.5, color: Colors.white),
+                        decoration: const InputDecoration(
+                          labelText: 'Reference Video (Anchor)',
+                          isDense: true,
+                        ),
+                        items: [
+                          for (final c in targetClips)
+                            DropdownMenuItem(
+                              value: c.id,
+                              child: Text(
+                                '${c.name} (${c.startSec.toStringAsFixed(1)}s)',
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                        ],
+                        onChanged: (v) {
+                          if (v != null) setDialogState(() => refClipId = v);
+                        },
+                      ),
+                      const SizedBox(height: 10),
+                    ],
+                    const Text(
+                      'Synchronize Point:',
+                      style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white70),
+                    ),
+                    const SizedBox(height: 6),
+                    RadioListTile<String>(
+                      dense: true,
+                      visualDensity: VisualDensity.compact,
+                      contentPadding: EdgeInsets.zero,
+                      activeColor: const Color(0xFF22D3EE),
+                      value: 'audio',
+                      groupValue: chosenMode,
+                      title: const Text(
+                        'Audio Waveform (Auto Match — Premiere Style)',
+                        style: TextStyle(
+                            fontSize: 11.5, fontWeight: FontWeight.w600),
+                      ),
+                      subtitle: const Text(
+                        'Matches camera audio & external mic/voiceover waveform to exact millisecond',
+                        style: TextStyle(fontSize: 9.5, color: Colors.white54),
+                      ),
+                      onChanged: (v) =>
+                          setDialogState(() => chosenMode = v ?? 'audio'),
+                    ),
+                    RadioListTile<String>(
+                      dense: true,
+                      visualDensity: VisualDensity.compact,
+                      contentPadding: EdgeInsets.zero,
+                      activeColor: const Color(0xFF4ADE80),
+                      value: 'start',
+                      groupValue: chosenMode,
+                      title: const Text(
+                        'Clip Start (Snap Directly Under Each Other)',
+                        style: TextStyle(
+                            fontSize: 11.5, fontWeight: FontWeight.w600),
+                      ),
+                      subtitle: const Text(
+                        'Aligns all selected video & audio tracks to exact same start time',
+                        style: TextStyle(fontSize: 9.5, color: Colors.white54),
+                      ),
+                      onChanged: (v) =>
+                          setDialogState(() => chosenMode = v ?? 'start'),
+                    ),
+                    RadioListTile<String>(
+                      dense: true,
+                      visualDensity: VisualDensity.compact,
+                      contentPadding: EdgeInsets.zero,
+                      activeColor: const Color(0xFFA855F7),
+                      value: 'end',
+                      groupValue: chosenMode,
+                      title: const Text(
+                        'Clip End (Align Endings Together)',
+                        style: TextStyle(
+                            fontSize: 11.5, fontWeight: FontWeight.w600),
+                      ),
+                      onChanged: (v) =>
+                          setDialogState(() => chosenMode = v ?? 'end'),
+                    ),
+                    if (chosenMode == 'audio' && targetClips.isNotEmpty) ...[
+                      const SizedBox(height: 6),
+                      StudioCompactToggle(
+                        label: 'Mute V1 Camera Audio after Sync',
+                        subtitle:
+                            'Keeps only your clean external synced audio audible',
+                        value: muteScratchV1,
+                        activeColor: const Color(0xFF22D3EE),
+                        boxed: true,
+                        onChanged: (v) =>
+                            setDialogState(() => muteScratchV1 = v),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, null),
+                  child: const Text('Cancel'),
+                ),
+                ElevatedButton.icon(
+                  onPressed: () => Navigator.pop(
+                    ctx,
+                    (
+                      mode: chosenMode,
+                      refId: refClipId,
+                      muteV1: muteScratchV1,
+                    ),
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF06B6D4),
+                    foregroundColor: Colors.black,
+                  ),
+                  icon: const Icon(Icons.sync_rounded, size: 15),
+                  label: const Text('Synchronize'),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+      if (picked == null) return;
+      chosenMode = picked.mode;
+      refClipId = picked.refId;
+      muteScratchV1 = picked.muteV1;
+    }
+
+    // -------------------------------------------------------------------------
+    // MODE 1: Instant Clip Start Alignment (Stack Video & Audio Under Each Other)
+    // -------------------------------------------------------------------------
+    if (chosenMode == 'start') {
+      final VideoClipItem? anchorClip = targetClips.isNotEmpty
+          ? targetClips.firstWhere(
+              (c) => c.id == refClipId,
+              orElse: () => targetClips.first,
+            )
+          : null;
+      final double anchorStart = anchorClip != null
+          ? anchorClip.startSec
+          : targetLayers.first.startSec;
+
+      _pushHistory();
+      setState(() {
+        for (final c in targetClips) {
+          c.startSec = anchorStart;
+        }
+        for (final l in targetLayers) {
+          final dur = (l.endSec - l.startSec).clamp(0.4, 99999.0).toDouble();
+          if (l.type == 'nest') {
+            l.shiftTiming(anchorStart - l.startSec);
+          } else {
+            l.startSec = anchorStart;
+            l.endSec = anchorStart + dur;
+          }
+        }
+        _statusMessage =
+            'Aligned $totalItems item(s) to exact start ${anchorStart.toStringAsFixed(2)}s (Ctrl+Z Undo)';
+        _showStatusCard = true;
+      });
+      return;
+    }
+
+    // -------------------------------------------------------------------------
+    // MODE 2: Instant Clip End Alignment
+    // -------------------------------------------------------------------------
+    if (chosenMode == 'end') {
+      final VideoClipItem? anchorClip = targetClips.isNotEmpty
+          ? targetClips.firstWhere(
+              (c) => c.id == refClipId,
+              orElse: () => targetClips.first,
+            )
+          : null;
+      final double anchorEnd = anchorClip != null
+          ? anchorClip.endSec
+          : targetLayers.first.endSec;
+
+      _pushHistory();
+      double minStart = 0.0;
+      setState(() {
+        for (final c in targetClips) {
+          final nextStart = anchorEnd - c.durationSec;
+          if (nextStart < minStart) minStart = nextStart;
+          c.startSec = nextStart;
+        }
+        for (final l in targetLayers) {
+          final dur = (l.endSec - l.startSec).clamp(0.4, 99999.0).toDouble();
+          final nextStart = anchorEnd - dur;
+          if (nextStart < minStart) minStart = nextStart;
+          if (l.type == 'nest') {
+            l.shiftTiming(nextStart - l.startSec);
+          } else {
+            l.startSec = nextStart;
+            l.endSec = anchorEnd;
+          }
+        }
+        if (minStart < 0.0) {
+          final shiftRight = -minStart;
+          for (final c in targetClips) {
+            c.startSec += shiftRight;
+          }
+          for (final l in targetLayers) {
+            if (l.type == 'nest') {
+              l.shiftTiming(shiftRight);
+            } else {
+              l.startSec += shiftRight;
+              l.endSec += shiftRight;
+            }
+          }
+        }
+        _statusMessage =
+            'Aligned $totalItems item(s) to exact end (Ctrl+Z Undo)';
+        _showStatusCard = true;
+      });
+      return;
+    }
+
+    // -------------------------------------------------------------------------
+    // MODE 3: Audio Waveform Auto-Synchronization (FFmpeg Cross-Correlation!)
+    // -------------------------------------------------------------------------
+    final audioLayersToSync = targetLayers
+        .where((l) =>
+            (l.type == 'audio' || l.type == 'video') &&
+            File(l.content).existsSync())
+        .toList();
+
+    final VideoClipItem? refClip = targetClips.isNotEmpty
+        ? targetClips.firstWhere(
+            (c) => c.id == refClipId && !_isImageClip(c),
+            orElse: () => targetClips.first,
+          )
+        : null;
+
+    if (refClip == null || _isImageClip(refClip) || audioLayersToSync.isEmpty) {
+      // Fallback: if no audio-bearing video clip + external audio pair, align starts cleanly!
+      await _handleTimelineSynchronize(
+        selectedClipIds,
+        selectedLayerIds,
+        mode: 'start',
+      );
+      return;
+    }
+
+    setState(() {
+      _isProcessing = true;
+      _showStatusCard = true;
+      _progress = 0.08;
+      _statusMessage =
+          'Analyzing audio waveforms to sync ${audioLayersToSync.length} track(s) with "${refClip.name}"...';
+    });
+    _syncSpinner();
+
+    try {
+      final plannedStarts = <TimelineLayer, double>{};
+      final confidences = <double>[];
+      bool missingRefAudio = false;
+
+      for (int i = 0; i < audioLayersToSync.length; i++) {
+        final aud = audioLayersToSync[i];
+        final res = await FFmpegService.findAudioSyncOffsetSec(
+          refClip.path,
+          aud.content,
+          onProgress: (pVal) {
+            if (mounted) {
+              setState(() {
+                _progress = ((i + pVal) / audioLayersToSync.length)
+                    .clamp(0.05, 0.98)
+                    .toDouble();
+              });
+            }
+          },
+        );
+
+        if (!res.hasReferenceAudio) {
+          missingRefAudio = true;
+          break;
+        }
+        if (!res.hasTargetAudio) continue;
+
+        final targetStart =
+            refClip.startSec - refClip.trimStartSec + res.offsetSec;
+        plannedStarts[aud] = targetStart;
+        confidences.add(res.confidence);
+      }
+
+      if (!mounted) return;
+
+      if (missingRefAudio || plannedStarts.isEmpty) {
+        // Video has no scratch audio -> snap starts directly underneath each other cleanly!
+        _pushHistory();
+        setState(() {
+          for (final aud in audioLayersToSync) {
+            final dur = (aud.endSec - aud.startSec).clamp(0.4, 99999.0).toDouble();
+            aud.startSec = refClip.startSec;
+            aud.endSec = refClip.startSec + dur;
+          }
+          _statusMessage =
+              'Reference video has no scratch audio — snapped ${audioLayersToSync.length} audio track(s) to exact start of "${refClip.name}" (Ctrl+Z Undo)';
+          _showStatusCard = true;
+        });
+        return;
+      }
+
+      // If external audio started BEFORE the video (negative start), shift BOTH forward so nothing clips < 0s!
+      double minPlanned = refClip.startSec;
+      for (final st in plannedStarts.values) {
+        if (st < minPlanned) minPlanned = st;
+      }
+      final globalShift = minPlanned < 0.0 ? -minPlanned : 0.0;
+
+      _pushHistory();
+      setState(() {
+        if (globalShift > 0.001) {
+          refClip.startSec += globalShift;
+        }
+        for (final entry in plannedStarts.entries) {
+          final aud = entry.key;
+          final dur = (aud.endSec - aud.startSec).clamp(0.4, 99999.0).toDouble();
+          final newStart = (entry.value + globalShift).clamp(0.0, 99999.0).toDouble();
+          aud.startSec = newStart;
+          aud.endSec = newStart + dur;
+        }
+        if (muteScratchV1 && refClip.hasAudio) {
+          refClip.isAudioMuted = true;
+          if (_activePreviewClip?.id == refClip.id) {
+            _player.setVolume(0.0);
+          }
+        }
+        final avgConf = confidences.isEmpty
+            ? 0
+            : ((confidences.reduce((a, b) => a + b) / confidences.length) * 100)
+                .round();
+        final firstAud = plannedStarts.keys.first;
+        _statusMessage =
+            'Synced "${firstAud.name}" with "${refClip.name}" @ ${firstAud.startSec.toStringAsFixed(2)}s ($avgConf% waveform match • Ctrl+Z Undo)';
+        _showStatusCard = true;
+      });
+    } catch (e) {
+      if (mounted) _setStatus('Synchronize Error: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _isProcessing = false);
+        _syncSpinner();
+      }
+    }
+  }
+
+  /// Premiere Pro Alt+Drag Duplicate: leaves an exact stationary copy behind while user drags the clip!
+  void _altDuplicateClip(VideoClipItem clip) {
+    _pushHistory();
+    final cloneId = 'altc_${DateTime.now().microsecondsSinceEpoch}';
+    final stationaryCopy = clip.copy(newId: cloneId, newStartSec: clip.startSec);
+    _copyEffectsTo(clip.id, cloneId);
+    setState(() {
+      _clips.add(stationaryCopy);
+      _selectedClipId = clip.id;
+      _statusMessage = 'Alt+Drag Duplicated "${clip.name}"';
+    });
+  }
+
+  /// Premiere Pro Alt+Drag Duplicate for V2+/A1+ Layers: leaves a stationary copy behind on same trackLane!
+  void _altDuplicateLayer(TimelineLayer layer) {
+    _pushHistory();
+    final cloneId = 'altl_${DateTime.now().microsecondsSinceEpoch}';
+    final stationaryCopy =
+        _cloneLayerObject(layer, newId: cloneId, newStartSec: layer.startSec);
+    _copyEffectsTo(layer.id, cloneId);
+    setState(() {
+      _layers.add(stationaryCopy);
+      _layerStyles[cloneId] = (_layerStyles[layer.id] ?? LayerStyle()).copy();
+      final fam = _layerFontFamilies[layer.id];
+      if (fam != null) _layerFontFamilies[cloneId] = fam;
+      _selectedLayerId = layer.id;
+      _statusMessage = 'Alt+Drag Duplicated "${layer.name}"';
     });
   }
 
@@ -7494,6 +8291,18 @@ class _HomeScreenState extends State<HomeScreen>
       }
     });
 
+    if (_isImagePath(path)) {
+      try {
+        await _player.pause();
+        if (autoPlay && mounted) {
+          _startVirtualPlayback();
+        }
+      } finally {
+        _isSwitchingClip = false;
+      }
+      return;
+    }
+
     try {
       await WidgetsBinding.instance.endOfFrame;
       if (wasEmpty) {
@@ -7571,24 +8380,30 @@ class _HomeScreenState extends State<HomeScreen>
       final nextSec = nextMs / 1000.0;
       final maxMs = (endSec * 1000).round();
 
-      // If playhead enters a V1 clip after a gap, hand off back to real video player!
+      // Hand off to real video player when entering a V1 VIDEO clip; keep virtual timer for V1 IMAGE / Black Video clips!
       if (_clips.isNotEmpty && !_isSwitchingClip) {
         final enteredClip = _clipAtTime(nextSec);
-        if (enteredClip != null &&
-            (enteredClip.sourceDurationSec >= enteredClip.durationSec - 0.15)) {
-          timer.cancel();
-          _virtualPlayTimer = null;
-          setState(() => _currentPos = Duration(milliseconds: nextMs));
-          final localSec = (nextSec - enteredClip.startSec + enteredClip.trimStartSec)
-              .clamp(0.0, math.max<double>(0.0, enteredClip.sourceDurationSec - 0.05))
-              .toDouble();
-          _loadPreview(
-            enteredClip.path,
-            autoPlay: true,
-            clipId: enteredClip.id,
-            seekLocalSec: localSec,
-          );
-          return;
+        if (enteredClip != null) {
+          if (_isImageClip(enteredClip) || _isBlackVideoClip(enteredClip)) {
+            if (_playingClipId != enteredClip.id || _previewPath != enteredClip.path) {
+              _playingClipId = enteredClip.id;
+              _previewPath = enteredClip.path;
+            }
+          } else if (enteredClip.sourceDurationSec >= enteredClip.durationSec - 0.15) {
+            timer.cancel();
+            _virtualPlayTimer = null;
+            setState(() => _currentPos = Duration(milliseconds: nextMs));
+            final localSec = (nextSec - enteredClip.startSec + enteredClip.trimStartSec)
+                .clamp(0.0, math.max<double>(0.0, enteredClip.sourceDurationSec - 0.05))
+                .toDouble();
+            _loadPreview(
+              enteredClip.path,
+              autoPlay: true,
+              clipId: enteredClip.id,
+              seekLocalSec: localSec,
+            );
+            return;
+          }
         }
       }
 
@@ -7628,6 +8443,15 @@ class _HomeScreenState extends State<HomeScreen>
 
       final clip = _clipAtTime(playAtSec);
       if (clip != null) {
+        if (_isImageClip(clip)) {
+          await _player.pause();
+          setState(() {
+            _playingClipId = clip.id;
+            _previewPath = clip.path;
+          });
+          _startVirtualPlayback();
+          return;
+        }
         final isStretchedBlack =
             clip.durationSec > clip.sourceDurationSec + 0.35;
         final rawLocal = playAtSec - clip.startSec + clip.trimStartSec;
@@ -7715,6 +8539,16 @@ class _HomeScreenState extends State<HomeScreen>
     if (_clips.isNotEmpty) {
       final clip = _clipAtTime(clamped);
       if (clip != null) {
+        if (_isImageClip(clip)) {
+          await _player.pause();
+          if (mounted) {
+            setState(() {
+              _playingClipId = clip.id;
+              _previewPath = clip.path;
+            });
+          }
+          return;
+        }
         final rawLocal = clamped - clip.startSec + clip.trimStartSec;
         final localSec = ((clip.durationSec > clip.sourceDurationSec + 0.35 &&
                 clip.sourceDurationSec > 0.2)
@@ -7808,69 +8642,509 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+  /// Instant 0-Second Non-Destructive Split at current Playhead (`Ctrl+B` or Toolbar Split)!
   Future<void> _runBladeSplit() async {
-    final targetClip = _activePreviewClip;
-    if (targetClip == null || _isProcessing) return;
-    if (_currentPos.inMilliseconds <= 100) {
-      _setStatus('Move the Cyan Playhead forward before clicking Split.');
+    if (_isProcessing) return;
+    final splitSec = _currentSec;
+    if (_selectedLayer != null &&
+        _selectedLayer!.type != 'empty_video' &&
+        _selectedLayer!.type != 'empty_audio' &&
+        splitSec > _selectedLayer!.startSec + 0.15 &&
+        splitSec < _selectedLayer!.endSec - 0.15) {
+      _handleRazorSplitAt(splitSec, targetLayerId: _selectedLayer!.id);
       return;
     }
-    _pushHistory();
-    final splitTime = _formatFfmpegDuration(_currentPos);
-    setState(() {
-      _isProcessing = true;
-      _showStatusCard = true;
-      _progress = 0.0;
-      _statusMessage = 'Blade splitting at $splitTime...';
-    });
-    _syncSpinner();
-    try {
-      final parts = await FFmpegService.bladeSplitAt(
-        targetClip.path,
-        splitTime,
-        onProgress: (val) => setState(() => _progress = val),
-      );
-      final dur1 = await ClipService.probeDurationSec(parts[0]);
-      final dur2 = await ClipService.probeDurationSec(parts[1]);
-
-      setState(() {
-        final idx = _clips.indexOf(targetClip);
-        final c1 = VideoClipItem(
-          id: '${DateTime.now().microsecondsSinceEpoch}_1',
-          path: parts[0],
-          name: p.basename(parts[0]),
-          startSec: targetClip.startSec,
-          durationSec: dur1,
-          sourceDurationSec: dur1,
-          hasAudio: targetClip.hasAudio,
-          isAudioLinked: targetClip.isAudioLinked,
-        );
-        final c2 = VideoClipItem(
-          id: '${DateTime.now().microsecondsSinceEpoch}_2',
-          path: parts[1],
-          name: p.basename(parts[1]),
-          startSec: targetClip.startSec + dur1,
-          durationSec: dur2,
-          sourceDurationSec: dur2,
-          hasAudio: targetClip.hasAudio,
-          isAudioLinked: targetClip.isAudioLinked,
-        );
-        if (idx != -1) {
-          _clips.removeAt(idx);
-          _clips.insertAll(idx, [c1, c2]);
-        } else {
-          _clips.addAll([c1, c2]);
-        }
-        _selectedClipId = c1.id;
-        _lastOutputPath = parts.first;
-        _statusMessage = 'Split complete at $splitTime!';
-      });
-    } catch (e) {
-      _setStatus('Error: $e');
-    } finally {
-      setState(() => _isProcessing = false);
-      _syncSpinner();
+    if (_selectedCaption != null &&
+        splitSec > _selectedCaption!.startSec + 0.15 &&
+        splitSec < _selectedCaption!.endSec - 0.15) {
+      _handleRazorSplitAt(splitSec, targetCaptionId: _selectedCaption!.id);
+      return;
     }
+    VideoClipItem? targetClip;
+    if (_selectedClip != null &&
+        splitSec > _selectedClip!.startSec + 0.15 &&
+        splitSec < _selectedClip!.endSec - 0.15) {
+      targetClip = _selectedClip;
+    } else {
+      for (final c in _clips) {
+        if (splitSec > c.startSec + 0.15 && splitSec < c.endSec - 0.15) {
+          targetClip = c;
+          break;
+        }
+      }
+    }
+    if (targetClip != null) {
+      _handleRazorSplitAt(splitSec, targetClipId: targetClip.id);
+      return;
+    }
+    for (final l in _layers) {
+      if (l.type != 'empty_video' &&
+          l.type != 'empty_audio' &&
+          splitSec > l.startSec + 0.15 &&
+          splitSec < l.endSec - 0.15) {
+        _handleRazorSplitAt(splitSec, targetLayerId: l.id);
+        return;
+      }
+    }
+    _setStatus(
+      'Move Playhead inside a clip (or select Razor Tool [C] and click anywhere on a clip to cut instantly!).',
+    );
+  }
+
+  /// Premiere Pro-Style Instant 0-Second Non-Destructive Razor Split!
+  void _handleRazorSplitAt(
+    double splitSec, {
+    String? targetClipId,
+    String? targetLayerId,
+    String? targetCaptionId,
+    bool cutAllTracks = false,
+  }) {
+    if (_isProcessing) return;
+    const minSlice = 0.15;
+    int cutCount = 0;
+    String? newlySelectedClipId;
+    String? newlySelectedLayerId;
+
+    final clipsToCut = _clips.where((c) {
+      if (!cutAllTracks && targetClipId != null && c.id != targetClipId) {
+        return false;
+      }
+      if (!cutAllTracks && targetClipId == null) return false;
+      return splitSec > (c.startSec + minSlice) &&
+          splitSec < (c.endSec - minSlice);
+    }).toList();
+
+    final layersToCut = _layers.where((l) {
+      if (l.type == 'empty_video' || l.type == 'empty_audio' || l.type == 'nest') {
+        return false;
+      }
+      if (!cutAllTracks && targetLayerId != null && l.id != targetLayerId) {
+        return false;
+      }
+      if (!cutAllTracks && targetLayerId == null) return false;
+      return splitSec > (l.startSec + minSlice) &&
+          splitSec < (l.endSec - minSlice);
+    }).toList();
+
+    final capsToCut = <({List<CaptionItem> list, CaptionItem cap})>[];
+    void scanCapList(List<CaptionItem> list) {
+      for (final cap in list) {
+        if (!cutAllTracks &&
+            targetCaptionId != null &&
+            cap.id != targetCaptionId) {
+          continue;
+        }
+        if (!cutAllTracks && targetCaptionId == null) continue;
+        if (splitSec > (cap.startSec + 0.12) &&
+            splitSec < (cap.endSec - 0.12)) {
+          capsToCut.add((list: list, cap: cap));
+        }
+      }
+    }
+    scanCapList(_captions);
+    for (final tr in _extraCaptionTracks) {
+      scanCapList(tr.captions);
+    }
+
+    if (clipsToCut.isEmpty && layersToCut.isEmpty && capsToCut.isEmpty) {
+      _setStatus(
+        'Click further inside the clip (at least 0.15s away from clip edges) to split.',
+      );
+      return;
+    }
+
+    _pushHistory();
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+
+    setState(() {
+      for (int i = 0; i < clipsToCut.length; i++) {
+        final orig = clipsToCut[i];
+        final idx = _clips.indexWhere((c) => c.id == orig.id);
+        if (idx == -1) continue;
+
+        final leftDur = (splitSec - orig.startSec)
+            .clamp(0.1, orig.durationSec - 0.1)
+            .toDouble();
+        final rightDur = (orig.durationSec - leftDur)
+            .clamp(0.1, 99999.0)
+            .toDouble();
+        final isImgOrBlack = _isImageClip(orig) || _isBlackVideoClip(orig);
+
+        final rightId = '${orig.id}_r_${stamp}_$i';
+        final rightClip = orig.copy(
+          newId: rightId,
+          newStartSec: splitSec,
+        );
+        rightClip.durationSec = rightDur;
+        rightClip.trimStartSec = isImgOrBlack
+            ? 0.0
+            : (orig.trimStartSec + leftDur)
+                .clamp(0.0, math.max<double>(0.0, orig.sourceDurationSec - 0.1))
+                .toDouble();
+        rightClip.sourceDurationSec = orig.sourceDurationSec;
+
+        orig.durationSec = leftDur;
+        _copyEffectsTo(orig.id, rightId);
+        _clips.insert(idx + 1, rightClip);
+        newlySelectedClipId = rightId;
+        cutCount++;
+      }
+
+      for (int i = 0; i < layersToCut.length; i++) {
+        final orig = layersToCut[i];
+        final idx = _layers.indexWhere((l) => l.id == orig.id);
+        if (idx == -1) continue;
+
+        final origEnd = orig.endSec;
+        final leftDur = (splitSec - orig.startSec).clamp(0.05, 99999.0).toDouble();
+        final rightId = '${orig.id}_lr_${stamp}_$i';
+        final rightLayer = _cloneLayerObject(
+          orig,
+          newId: rightId,
+          newStartSec: splitSec,
+        );
+        rightLayer.startSec = splitSec;
+        rightLayer.endSec = origEnd;
+        rightLayer.sourceOffsetSec = orig.sourceOffsetSec + leftDur;
+        rightLayer.sourceDurationSec = orig.sourceDurationSec;
+        orig.endSec = splitSec;
+
+        _layerStyles[rightId] = (_layerStyles[orig.id] ?? LayerStyle()).copy();
+        final fam = _layerFontFamilies[orig.id];
+        if (fam != null) _layerFontFamilies[rightId] = fam;
+        _copyEffectsTo(orig.id, rightId);
+
+        _layers.insert(idx + 1, rightLayer);
+        newlySelectedLayerId = rightId;
+        cutCount++;
+      }
+
+      for (int i = 0; i < capsToCut.length; i++) {
+        final item = capsToCut[i];
+        final cap = item.cap;
+        final list = item.list;
+        final idx = list.indexWhere((c) => c.id == cap.id);
+        if (idx == -1) continue;
+
+        final dur = (cap.endSec - cap.startSec).clamp(0.1, 99999.0);
+        final ratio = ((splitSec - cap.startSec) / dur).clamp(0.15, 0.85);
+        final words = cap.text
+            .replaceAll('\n', ' ')
+            .trim()
+            .split(RegExp(r'\s+'))
+            .where((w) => w.isNotEmpty)
+            .toList();
+        String leftText = cap.text.trim();
+        String rightText = cap.text.trim();
+        if (words.length >= 2) {
+          final splitW = (words.length * ratio).round().clamp(1, words.length - 1);
+          leftText = words.sublist(0, splitW).join(' ');
+          rightText = words.sublist(splitW).join(' ');
+        }
+        final origEnd = cap.endSec;
+        cap.endSec = splitSec;
+        cap.text = leftText;
+        list.insert(
+          idx + 1,
+          CaptionItem(
+            id: 'cap_rz_${stamp}_$i',
+            startSec: splitSec,
+            endSec: origEnd,
+            text: rightText,
+          ),
+        );
+        _captionListRev++;
+        cutCount++;
+      }
+
+      if (newlySelectedClipId != null) {
+        _selectedClipId = newlySelectedClipId;
+        _selectedLayerId = null;
+        _selectedCaptionId = null;
+      } else if (newlySelectedLayerId != null) {
+        _selectedLayerId = newlySelectedLayerId;
+        _selectedClipId = null;
+        _selectedCaptionId = null;
+      }
+
+      final tStr = _formatDuration(
+        Duration(milliseconds: (splitSec * 1000).round()),
+      );
+      _statusMessage = cutAllTracks
+          ? 'Razor Split ALL Tracks: $cutCount cut(s) at $tStr (Instant • Ctrl+Z Undo)'
+          : 'Instant Non-Destructive Split at $tStr ($cutCount cut • Ctrl+Z Undo)';
+      _showStatusCard = true;
+    });
+  }
+
+  /// Premiere Pro-Style Ripple Delete for V1 Clip (removes clip & closes gap across downstream tracks!)
+  void _rippleDeleteClip(VideoClipItem clip) {
+    if (_isProcessing) return;
+    final idx = _clips.indexWhere((c) => c.id == clip.id);
+    if (idx == -1) return;
+
+    final delStart = clip.startSec;
+    final delEnd = clip.endSec;
+    final shiftDur = (delEnd - delStart).clamp(0.0, 99999.0).toDouble();
+
+    _pushHistory();
+    setState(() {
+      _clips.removeAt(idx);
+      for (final c in _clips) {
+        if (c.startSec >= delEnd - 0.05) {
+          c.startSec = (c.startSec - shiftDur).clamp(0.0, 99999.0).toDouble();
+        }
+      }
+      for (final l in _layers) {
+        if (l.type == 'empty_video' || l.type == 'empty_audio') continue;
+        if (l.startSec >= delEnd - 0.05) {
+          if (l.type == 'nest') {
+            l.shiftTiming(-shiftDur);
+          } else {
+            final dur = l.endSec - l.startSec;
+            l.startSec = (l.startSec - shiftDur).clamp(0.0, 99999.0).toDouble();
+            l.endSec = l.startSec + dur;
+          }
+        }
+      }
+      void shiftCaps(List<CaptionItem> list) {
+        for (final cap in list) {
+          if (cap.startSec >= delEnd - 0.05) {
+            final dur = cap.endSec - cap.startSec;
+            cap.startSec =
+                (cap.startSec - shiftDur).clamp(0.0, 99999.0).toDouble();
+            cap.endSec = cap.startSec + dur;
+          }
+        }
+      }
+      shiftCaps(_captions);
+      for (final tr in _extraCaptionTracks) {
+        shiftCaps(tr.captions);
+      }
+      for (final mk in _markers) {
+        if (mk.timeSec >= delEnd - 0.05) {
+          mk.timeSec = (mk.timeSec - shiftDur).clamp(0.0, 99999.0).toDouble();
+        }
+      }
+
+      if (_selectedClipId == clip.id) {
+        _selectedClipId = _clips.isNotEmpty ? _clips.first.id : null;
+      }
+      if (_clips.isEmpty) {
+        _previewPath = null;
+        _videoResolutionBadge = '';
+        _player.stop();
+      }
+      _captionListRev++;
+      _statusMessage =
+          'Ripple Deleted "${clip.name}" — closed ${shiftDur.toStringAsFixed(1)}s gap (Ctrl+Z Undo)';
+      _showStatusCard = true;
+    });
+  }
+
+  /// Premiere Pro-Style Ripple Delete for V2+/A1/A2+ Layer
+  void _rippleDeleteLayer(int idx) {
+    if (_isProcessing || idx < 0 || idx >= _layers.length) return;
+    final target = _layers[idx];
+    if (target.type == 'empty_video' || target.type == 'empty_audio') return;
+
+    final delEnd = target.endSec;
+    final shiftDur = (target.endSec - target.startSec).clamp(0.0, 99999.0).toDouble();
+    final isAudio = target.type == 'audio';
+    final isA1 = isAudio && target.position == 'a1';
+    final lane = target.trackLane;
+
+    _pushHistory();
+    setState(() {
+      _layers.removeAt(idx);
+      _layerStyles.remove(target.id);
+      _layerFontFamilies.remove(target.id);
+      if (_selectedLayerId == target.id) _selectedLayerId = null;
+
+      for (final l in _layers) {
+        if (l.type == 'empty_video' || l.type == 'empty_audio') continue;
+        final lIsAudio = l.type == 'audio';
+        final lIsA1 = lIsAudio && l.position == 'a1';
+        final sameTrack = (isA1 && lIsA1) ||
+            (!isA1 && !lIsA1 && lIsAudio == isAudio && l.trackLane == lane);
+        if (sameTrack && l.startSec >= delEnd - 0.05) {
+          if (l.type == 'nest') {
+            l.shiftTiming(-shiftDur);
+          } else {
+            final dur = l.endSec - l.startSec;
+            l.startSec = (l.startSec - shiftDur).clamp(0.0, 99999.0).toDouble();
+            l.endSec = l.startSec + dur;
+          }
+        }
+      }
+      _statusMessage =
+          'Ripple Deleted "${target.name}" — closed ${shiftDur.toStringAsFixed(1)}s gap (Ctrl+Z Undo)';
+      _showStatusCard = true;
+    });
+  }
+
+  /// Premiere Pro-Style "Ripple Delete Gap" — right-click empty gap on V1 to close it instantly!
+  void _rippleDeleteGap(double gapStartSec, double gapEndSec) {
+    if (_isProcessing) return;
+    final shiftDur = (gapEndSec - gapStartSec).clamp(0.0, 99999.0).toDouble();
+    if (shiftDur < 0.05) return;
+
+    _pushHistory();
+    setState(() {
+      for (final c in _clips) {
+        if (c.startSec >= gapEndSec - 0.05) {
+          c.startSec = (c.startSec - shiftDur).clamp(0.0, 99999.0).toDouble();
+        }
+      }
+      for (final l in _layers) {
+        if (l.type == 'empty_video' || l.type == 'empty_audio') continue;
+        if (l.startSec >= gapEndSec - 0.05) {
+          if (l.type == 'nest') {
+            l.shiftTiming(-shiftDur);
+          } else {
+            final dur = l.endSec - l.startSec;
+            l.startSec = (l.startSec - shiftDur).clamp(0.0, 99999.0).toDouble();
+            l.endSec = l.startSec + dur;
+          }
+        }
+      }
+      for (final cap in _captions) {
+        if (cap.startSec >= gapEndSec - 0.05) {
+          final dur = cap.endSec - cap.startSec;
+          cap.startSec =
+              (cap.startSec - shiftDur).clamp(0.0, 99999.0).toDouble();
+          cap.endSec = cap.startSec + dur;
+        }
+      }
+      for (final tr in _extraCaptionTracks) {
+        for (final cap in tr.captions) {
+          if (cap.startSec >= gapEndSec - 0.05) {
+            final dur = cap.endSec - cap.startSec;
+            cap.startSec =
+                (cap.startSec - shiftDur).clamp(0.0, 99999.0).toDouble();
+            cap.endSec = cap.startSec + dur;
+          }
+        }
+      }
+      for (final mk in _markers) {
+        if (mk.timeSec >= gapEndSec - 0.05) {
+          mk.timeSec = (mk.timeSec - shiftDur).clamp(0.0, 99999.0).toDouble();
+        }
+      }
+      _captionListRev++;
+      _statusMessage =
+          'Closed ${shiftDur.toStringAsFixed(1)}s empty gap on Timeline (Ctrl+Z Undo)';
+      _showStatusCard = true;
+    });
+  }
+
+
+  /// Premiere Pro-Style Ripple Edit Shift (Tool [B]):
+  /// Shifts all downstream clips/layers/captions/markers by [deltaSec] when trimming in Ripple Edit mode!
+  void _rippleShiftDownstream(
+    double afterSec,
+    double deltaSec, {
+    String? excludeClipId,
+    String? excludeLayerId,
+    String? excludeCaptionId,
+    bool rippleAllTracks = true,
+  }) {
+    if (deltaSec.abs() < 0.0005) return;
+    setState(() {
+      if (rippleAllTracks || excludeClipId != null) {
+        for (final c in _clips) {
+          if (c.id == excludeClipId) continue;
+          if (c.startSec >= afterSec - 0.06) {
+            c.startSec = (c.startSec + deltaSec).clamp(0.0, 99999.0).toDouble();
+          }
+        }
+      }
+      for (final l in _layers) {
+        if (l.id == excludeLayerId ||
+            l.type == 'empty_video' ||
+            l.type == 'empty_audio') {
+          continue;
+        }
+        if (rippleAllTracks && l.startSec >= afterSec - 0.06) {
+          if (l.type == 'nest') {
+            l.shiftTiming(deltaSec);
+          } else {
+            final dur = l.endSec - l.startSec;
+            l.startSec = (l.startSec + deltaSec).clamp(0.0, 99999.0).toDouble();
+            l.endSec = l.startSec + dur;
+          }
+        }
+      }
+      if (rippleAllTracks || excludeCaptionId != null) {
+        void shiftCaps(List<CaptionItem> list) {
+          for (final cap in list) {
+            if (cap.id == excludeCaptionId) continue;
+            if (cap.startSec >= afterSec - 0.06) {
+              final dur = cap.endSec - cap.startSec;
+              cap.startSec =
+                  (cap.startSec + deltaSec).clamp(0.0, 99999.0).toDouble();
+              cap.endSec = cap.startSec + dur;
+            }
+          }
+        }
+        shiftCaps(_captions);
+        for (final tr in _extraCaptionTracks) {
+          shiftCaps(tr.captions);
+        }
+      }
+      if (rippleAllTracks) {
+        for (final mk in _markers) {
+          if (mk.timeSec >= afterSec - 0.06) {
+            mk.timeSec = (mk.timeSec + deltaSec).clamp(0.0, 99999.0).toDouble();
+          }
+        }
+      }
+    });
+    _markHistoryDirty();
+  }
+
+  /// Drops a fresh Text Layer right at [atSec] when clicking with the Type Tool (T)
+  void _addTextLayerAtTime(double atSec) {
+    if (_isProcessing) return;
+    _pushHistory();
+    final defaultTxt = _textController.text.trim().isEmpty
+        ? 'New Title Text'
+        : _textController.text.trim();
+    final newLayer = TimelineLayer(
+      id: 'txt_${DateTime.now().microsecondsSinceEpoch}',
+      type: 'text',
+      name: defaultTxt,
+      content: defaultTxt,
+      startSec: atSec.clamp(0.0, 99999.0).toDouble(),
+      endSec: (atSec + 4.0).clamp(0.5, 99999.0).toDouble(),
+      position: 'center',
+      size: _textSize.round(),
+      color: _textColor,
+      fontPath: _activeFontPath,
+      align: _textAlign,
+      textCase: _textCase,
+      letterSpacing: _letterSpacing,
+      lineSpacing: _lineSpacing,
+      bgOpacity: _textBgOpacity,
+      isBold: _textIsBold,
+    );
+    setState(() {
+      _layers.add(newLayer);
+      _layerStyles[newLayer.id] = LayerStyle(
+        hasStroke: _textHasStroke,
+        strokeColor: _textStrokeColor,
+        strokeWidth: _textStrokeWidth,
+      );
+      if (_loadedTextFontFamily != null) {
+        _layerFontFamilies[newLayer.id] = _loadedTextFontFamily!;
+      }
+      _selectedLayerId = newLayer.id;
+      _selectedClipId = null;
+      _selectedCaptionId = null;
+      _propTextController.text = defaultTxt;
+      _statusMessage =
+          'Added Text "$defaultTxt" at ${atSec.toStringAsFixed(1)}s';
+    });
   }
 
   Future<void> _applySelectedClipEdits() async {
@@ -8330,6 +9604,7 @@ class _HomeScreenState extends State<HomeScreen>
     try {
       String baseVideoPath = activeClip.path;
       double? baseDurOverride = activeClip.durationSec;
+      double baseTrimStartOverride = activeClip.trimStartSec;
 
       if (_clips.length >= 2) {
         final sortedClips = List<VideoClipItem>.from(_clips)
@@ -8350,6 +9625,11 @@ class _HomeScreenState extends State<HomeScreen>
           duration: _transitionDuration,
           perCutTransitions: cutTransList,
           perCutDurations: cutDurList,
+          clipDurations: sortedClips.map((c) => c.durationSec).toList(),
+          clipTrimStarts: sortedClips.map((c) => c.trimStartSec).toList(),
+          clipAudioMuted: sortedClips
+              .map((c) => !c.hasAudio || c.isAudioMuted)
+              .toList(),
           customOutputPath: tempStitchedPath,
           onProgress: (val) {
             if (mounted) {
@@ -8362,6 +9642,7 @@ class _HomeScreenState extends State<HomeScreen>
           },
         );
         baseDurOverride = null;
+        baseTrimStartOverride = 0.0;
         if (mounted) {
           setState(() => _statusMessage = 'Finalizing Export ($resLabel)...');
         }
@@ -8379,6 +9660,9 @@ class _HomeScreenState extends State<HomeScreen>
         aspectRatioMode: chosenRatio,
         aspectFitMode: chosenFit,
         baseClipDurationSec: baseDurOverride,
+        baseClipTrimStartSec: baseTrimStartOverride,
+        baseAudioMuted: _clips.length == 1 &&
+            (!activeClip.hasAudio || activeClip.isAudioMuted),
         clipEffects: activeFx,
         brightness: _brightness,
         contrast: _contrast,
@@ -8490,6 +9774,8 @@ class _HomeScreenState extends State<HomeScreen>
     });
     _syncSpinner();
     try {
+      final clipDurs = sortedClips.map((c) => c.durationSec).toList();
+      final clipTrims = sortedClips.map((c) => c.trimStartSec).toList();
       final output = withTransition
           ? await FFmpegService.mergeWithTransition(
               sortedPaths,
@@ -8497,10 +9783,14 @@ class _HomeScreenState extends State<HomeScreen>
               duration: _transitionDuration,
               perCutTransitions: cutTransList,
               perCutDurations: cutDurList,
+              clipDurations: clipDurs,
+              clipTrimStarts: clipTrims,
               onProgress: (val) => setState(() => _progress = val),
             )
           : await FFmpegService.mergeVideos(
               sortedPaths,
+              clipDurations: clipDurs,
+              clipTrimStarts: clipTrims,
               onProgress: (val) => setState(() => _progress = val),
             );
       _addFileToMediaPool(output);
@@ -8973,31 +10263,53 @@ class _HomeScreenState extends State<HomeScreen>
       return;
     }
 
-    // 2. VIDEO KEN BURNS (Applies smooth slow zoom/pan directly to the selected V1 video clip!)
+    // 2. V1 IMAGE CLIP OR VIDEO CLIP KEN BURNS!
     if (activeClip == null) return;
     if (_isBlackVideoClip(activeClip)) {
       _setStatus(
-        'Select an Image layer (or a real Video clip) first — Ken Burns on a blank Black Video stays black!',
+        'Select an Image or real Video clip first — Ken Burns on a blank Black Video stays black!',
       );
       return;
     }
+    final isV1Img = _isImageClip(activeClip);
     setState(() {
       _isProcessing = true;
       _showStatusCard = true;
       _progress = 0.05;
-      _statusMessage =
-          'Applying Ken Burns ($_kenBurnsMode • ${_kenBurnsAmount.round()}%)...';
+      _statusMessage = isV1Img
+          ? 'Animating V1 Image "${activeClip.name}" ($_kenBurnsMode • ${activeClip.durationSec.toStringAsFixed(1)}s)...'
+          : 'Applying Ken Burns ($_kenBurnsMode • ${_kenBurnsAmount.round()}%)...';
     });
     _syncSpinner();
     try {
-      final out = await FFmpegService.applyKenBurnsZoom(
-        activeClip.path,
-        mode: _kenBurnsMode,
-        zoomPercent: _kenBurnsAmount,
-        onProgress: (v) {
-          if (mounted) setState(() => _progress = v);
-        },
-      );
+      final String out;
+      if (isV1Img) {
+        final canvas = FFmpegService.resolveTargetCanvas(
+          1080,
+          _aspectRatioMode == 'auto' ? '16:9' : _aspectRatioMode,
+        );
+        out = await FFmpegService.applyKenBurnsToImage(
+          activeClip.path,
+          durationSec: activeClip.durationSec.clamp(1.0, 60.0).toDouble(),
+          mode: _kenBurnsMode,
+          zoomPercent: _kenBurnsAmount,
+          width: canvas?.width ?? 1920,
+          height: canvas?.height ?? 1080,
+          fps: 30,
+          onProgress: (v) {
+            if (mounted) setState(() => _progress = v);
+          },
+        );
+      } else {
+        out = await FFmpegService.applyKenBurnsZoom(
+          activeClip.path,
+          mode: _kenBurnsMode,
+          zoomPercent: _kenBurnsAmount,
+          onProgress: (v) {
+            if (mounted) setState(() => _progress = v);
+          },
+        );
+      }
       if (!mounted) return;
       _addFileToMediaPool(out);
       setState(() {
@@ -11291,6 +12603,14 @@ class _HomeScreenState extends State<HomeScreen>
       }
     }
 
+    final selectedPoolItems = visibleItems
+        .where((m) => _selectedResourceIds.contains(m.id))
+        .toList();
+    final selectedDraggablePaths = selectedPoolItems
+        .where((m) => m.kind != 'sequence')
+        .map((m) => m.path)
+        .toList();
+
     final isFiltering = q.isNotEmpty || _resourceKindFilter != 'all';
     final countLabel = isFiltering
         ? '${visibleItems.length}/${_mediaPool.length}'
@@ -11332,14 +12652,57 @@ class _HomeScreenState extends State<HomeScreen>
                   ),
                 ),
                 Text(
-                  countLabel,
-                  style: const TextStyle(
+                  _selectedResourceIds.length > 1
+                      ? '${_selectedResourceIds.length}/$countLabel'
+                      : countLabel,
+                  style: TextStyle(
                     fontSize: 9.5,
                     fontFamily: 'Consolas',
-                    color: Colors.white54,
+                    fontWeight: _selectedResourceIds.length > 1
+                        ? FontWeight.bold
+                        : FontWeight.normal,
+                    color: _selectedResourceIds.length > 1
+                        ? const Color(0xFF22D3EE)
+                        : Colors.white54,
                   ),
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 4),
+                if (visibleItems.isNotEmpty)
+                  Tooltip(
+                    message: _selectedResourceIds.length == visibleItems.length
+                        ? 'Clear Selection'
+                        : 'Select All Visible (${visibleItems.length}) • Shift+Click for range, Ctrl+Click for multi',
+                    child: InkWell(
+                      onTap: () {
+                        setState(() {
+                          if (_selectedResourceIds.length ==
+                              visibleItems.length) {
+                            _selectedResourceIds.clear();
+                            _selectedResourceId = null;
+                          } else {
+                            _selectedResourceIds
+                              ..clear()
+                              ..addAll(visibleItems.map((m) => m.id));
+                            _selectedResourceId = visibleItems.first.id;
+                          }
+                        });
+                      },
+                      borderRadius: BorderRadius.circular(4),
+                      child: Padding(
+                        padding: const EdgeInsets.all(2.5),
+                        child: Icon(
+                          _selectedResourceIds.length == visibleItems.length
+                              ? Icons.deselect_rounded
+                              : Icons.select_all_rounded,
+                          size: 13,
+                          color: _selectedResourceIds.length > 1
+                              ? const Color(0xFF22D3EE)
+                              : Colors.white54,
+                        ),
+                      ),
+                    ),
+                  ),
+                const SizedBox(width: 4),
                 Tooltip(
                   message: 'Create New Top-Level Bin',
                   child: InkWell(
@@ -11739,8 +13102,71 @@ class _HomeScreenState extends State<HomeScreen>
             ),
           ),
 
-          // SELECTED CLIP FULL DETAILS STRIP
-          if (selectedResItem != null)
+          // SELECTED CLIP(S) DETAILS / MULTI-SELECT ACTION STRIP
+          if (selectedPoolItems.length > 1)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+              decoration: BoxDecoration(
+                color: const Color(0xFF06B6D4).withAlpha(24),
+                border: Border(
+                  top: BorderSide(color: const Color(0xFF06B6D4).withAlpha(110)),
+                ),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.layers_rounded,
+                      size: 12, color: Color(0xFF22D3EE)),
+                  const SizedBox(width: 5),
+                  Expanded(
+                    child: Text(
+                      '${selectedPoolItems.length} selected (Drag any to Timeline)',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 9.2,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF67E8F9),
+                      ),
+                    ),
+                  ),
+                  if (selectedDraggablePaths.isNotEmpty)
+                    InkWell(
+                      onTap: _isProcessing
+                          ? null
+                          : () => _addMultipleMediaToTimeline(
+                              selectedDraggablePaths),
+                      borderRadius: BorderRadius.circular(4),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF06B6D4),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          '+ Add ${selectedDraggablePaths.length}',
+                          style: const TextStyle(
+                            fontSize: 9,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.black,
+                          ),
+                        ),
+                      ),
+                    ),
+                  const SizedBox(width: 4),
+                  InkWell(
+                    onTap: () => setState(() {
+                      _selectedResourceIds.clear();
+                      _selectedResourceId = null;
+                    }),
+                    child: const Icon(Icons.close_rounded,
+                        size: 13, color: Colors.white60),
+                  ),
+                ],
+              ),
+            )
+          else if (selectedResItem != null)
             Container(
               width: double.infinity,
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -11874,17 +13300,26 @@ class _HomeScreenState extends State<HomeScreen>
                       ),
                     ),
                     Tooltip(
-                      message: selectedResItem != null
-                          ? 'Remove "${selectedResItem.name}" from Resources'
-                          : 'Select an item to remove',
+                      message: _selectedResourceIds.length > 1
+                          ? 'Remove ${_selectedResourceIds.length} selected items from Resources'
+                          : (selectedResItem != null
+                              ? 'Remove "${selectedResItem.name}" from Resources'
+                              : 'Select item(s) to remove'),
                       child: InkWell(
-                        onTap: (_isProcessing || selectedResItem == null)
+                        onTap: (_isProcessing ||
+                                (selectedResItem == null &&
+                                    _selectedResourceIds.isEmpty))
                             ? null
                             : () {
-                                final targetId = selectedResItem!.id;
+                                final toRemove = Set<String>.from(
+                                    _selectedResourceIds);
+                                if (selectedResItem != null) {
+                                  toRemove.add(selectedResItem.id);
+                                }
                                 setState(() {
-                                  _mediaPool
-                                      .removeWhere((m) => m.id == targetId);
+                                  _mediaPool.removeWhere(
+                                      (m) => toRemove.contains(m.id));
+                                  _selectedResourceIds.clear();
                                   _selectedResourceId = null;
                                 });
                               },
@@ -12069,7 +13504,7 @@ class _HomeScreenState extends State<HomeScreen>
                           child: _subBinFolderTile(sb),
                         ),
                       for (int i = 0; i < visibleItems.length; i++)
-                        _draggableMediaRow(visibleItems[i], i, rowPadV),
+                        _draggableMediaRow(visibleItems[i], i, rowPadV, visibleItems),
                     ],
                   ),
                 ),
@@ -12119,7 +13554,7 @@ class _HomeScreenState extends State<HomeScreen>
                 childAspectRatio: aspect,
               ),
               delegate: SliverChildBuilderDelegate(
-                (ctx, i) => _draggableMediaCard(visibleItems[i]),
+                (ctx, i) => _draggableMediaCard(visibleItems[i], visibleItems),
                 childCount: visibleItems.length,
               ),
             ),
@@ -12129,12 +13564,78 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  Widget _draggableMediaRow(_MediaPoolItem item, int rowIndex, double padV) {
+  void _handleResourceTap(
+    _MediaPoolItem item,
+    List<_MediaPoolItem> visibleItems,
+  ) {
+    final isShift = HardwareKeyboard.instance.isShiftPressed;
+    final isCtrl = HardwareKeyboard.instance.isControlPressed;
+    setState(() {
+      if (isShift && _selectedResourceId != null) {
+        final anchorIdx =
+            visibleItems.indexWhere((m) => m.id == _selectedResourceId);
+        final clickedIdx = visibleItems.indexWhere((m) => m.id == item.id);
+        if (anchorIdx != -1 && clickedIdx != -1) {
+          final start = math.min(anchorIdx, clickedIdx);
+          final end = math.max(anchorIdx, clickedIdx);
+          if (!isCtrl) _selectedResourceIds.clear();
+          for (int i = start; i <= end; i++) {
+            _selectedResourceIds.add(visibleItems[i].id);
+          }
+          return;
+        }
+      }
+      if (isCtrl) {
+        if (_selectedResourceIds.contains(item.id)) {
+          _selectedResourceIds.remove(item.id);
+          if (_selectedResourceId == item.id) {
+            _selectedResourceId = _selectedResourceIds.isNotEmpty
+                ? _selectedResourceIds.last
+                : null;
+          }
+        } else {
+          _selectedResourceIds.add(item.id);
+          _selectedResourceId = item.id;
+        }
+        return;
+      }
+      _selectedResourceIds
+        ..clear()
+        ..add(item.id);
+      _selectedResourceId = item.id;
+    });
+  }
+
+  ({String payload, int count}) _buildResourceDragPayload(
+    _MediaPoolItem item,
+    List<_MediaPoolItem> visibleItems,
+  ) {
+    if (_selectedResourceIds.contains(item.id) &&
+        _selectedResourceIds.length > 1) {
+      final paths = visibleItems
+          .where((m) =>
+              _selectedResourceIds.contains(m.id) && m.kind != 'sequence')
+          .map((m) => m.path)
+          .toList();
+      if (paths.length > 1) {
+        return (payload: 'multi:${jsonEncode(paths)}', count: paths.length);
+      }
+    }
+    return (payload: item.path, count: 1);
+  }
+
+  Widget _draggableMediaRow(
+    _MediaPoolItem item,
+    int rowIndex,
+    double padV,
+    List<_MediaPoolItem> visibleItems,
+  ) {
     final vis = _mediaItemVisuals(item.kind);
-    final isSelected = _selectedResourceId == item.id;
+    final isSelected =
+        _selectedResourceIds.contains(item.id) || _selectedResourceId == item.id;
 
     final rowContent = GestureDetector(
-      onTap: () => setState(() => _selectedResourceId = item.id),
+      onTap: () => _handleResourceTap(item, visibleItems),
       onDoubleTap: () {
         if (item.kind == 'sequence') {
           final id = item.path.replaceFirst('sequence://', '');
@@ -12352,6 +13853,7 @@ class _HomeScreenState extends State<HomeScreen>
                         ? null
                         : () => setState(() {
                               _mediaPool.removeWhere((m) => m.id == item.id);
+                              _selectedResourceIds.remove(item.id);
                               if (_selectedResourceId == item.id) {
                                 _selectedResourceId = null;
                               }
@@ -12372,22 +13874,28 @@ class _HomeScreenState extends State<HomeScreen>
 
     if (item.kind == 'sequence') return rowContent;
 
+    final dragInfo = _buildResourceDragPayload(item, visibleItems);
     return Draggable<String>(
-      data: item.path,
-      feedback: _dragFeedbackBadge(item, vis.icon, vis.accent),
+      data: dragInfo.payload,
+      feedback: _dragFeedbackBadge(item, vis.icon, vis.accent,
+          multiCount: dragInfo.count),
       childWhenDragging: Opacity(opacity: 0.35, child: rowContent),
       child: rowContent,
     );
   }
 
-  Widget _draggableMediaCard(_MediaPoolItem item) {
+  Widget _draggableMediaCard(
+    _MediaPoolItem item,
+    List<_MediaPoolItem> visibleItems,
+  ) {
     final vis = _mediaItemVisuals(item.kind);
-    final isSelected = _selectedResourceId == item.id;
+    final isSelected =
+        _selectedResourceIds.contains(item.id) || _selectedResourceId == item.id;
     final canPreviewImage =
         item.kind == 'image' && File(item.path).existsSync();
 
     final cardContent = GestureDetector(
-      onTap: () => setState(() => _selectedResourceId = item.id),
+      onTap: () => _handleResourceTap(item, visibleItems),
       onDoubleTap: () {
         if (item.kind == 'sequence') {
           final id = item.path.replaceFirst('sequence://', '');
@@ -12533,34 +14041,49 @@ class _HomeScreenState extends State<HomeScreen>
 
     if (item.kind == 'sequence') return cardContent;
 
+    final dragInfo = _buildResourceDragPayload(item, visibleItems);
     return Draggable<String>(
-      data: item.path,
-      feedback: _dragFeedbackBadge(item, vis.icon, vis.accent),
+      data: dragInfo.payload,
+      feedback: _dragFeedbackBadge(item, vis.icon, vis.accent,
+          multiCount: dragInfo.count),
       childWhenDragging: Opacity(opacity: 0.35, child: cardContent),
       child: cardContent,
     );
   }
 
   Widget _dragFeedbackBadge(
-      _MediaPoolItem item, IconData icon, Color accent) {
+    _MediaPoolItem item,
+    IconData icon,
+    Color accent, {
+    int multiCount = 1,
+  }) {
     return Material(
       color: Colors.transparent,
       child: Container(
-        width: 210,
+        width: 225,
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         decoration: BoxDecoration(
-          color: const Color(0xFF0F172A).withAlpha(240),
+          color: const Color(0xFF0F172A).withAlpha(245),
           borderRadius: BorderRadius.circular(7),
-          border: Border.all(color: accent, width: 1.4),
+          border: Border.all(
+            color: multiCount > 1 ? const Color(0xFF06B6D4) : accent,
+            width: 1.5,
+          ),
           boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 10)],
         ),
         child: Row(
           children: [
-            Icon(icon, size: 14, color: accent),
+            Icon(
+              multiCount > 1 ? Icons.filter_none_rounded : icon,
+              size: 14,
+              color: multiCount > 1 ? const Color(0xFF22D3EE) : accent,
+            ),
             const SizedBox(width: 6),
             Expanded(
               child: Text(
-                '${item.name} (${item.formattedDuration})',
+                multiCount > 1
+                    ? '$multiCount Selected Items → Timeline'
+                    : '${item.name} (${item.formattedDuration})',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
@@ -14165,33 +15688,42 @@ class _HomeScreenState extends State<HomeScreen>
                                                                             maskX,
                                                                         maskY:
                                                                             maskY,
-                                                                        child: _previewPath == null
-                                                                            ? const ColoredBox(color: Colors.black)
-                                                                            : (_colorSplitScreen
-                                                                                ? Video(
-                                                                                    controller:
-                                                                                        _videoController,
-                                                                                    fit: (_aspectRatioMode != 'auto' &&
-                                                                                            _aspectFitMode == 'crop')
-                                                                                        ? BoxFit.cover
-                                                                                        : BoxFit.contain,
-                                                                                    controls: (state) =>
-                                                                                        const SizedBox.shrink(),
-                                                                                  )
-                                                                                : ColorFiltered(
-                                                                                    colorFilter:
-                                                                                        ColorFilter.matrix(_buildColorMatrix()),
-                                                                                    child: Video(
-                                                                                      controller:
-                                                                                          _videoController,
-                                                                                      fit: (_aspectRatioMode != 'auto' &&
-                                                                                              _aspectFitMode == 'crop')
-                                                                                          ? BoxFit.cover
-                                                                                          : BoxFit.contain,
-                                                                                      controls: (state) =>
-                                                                                          const SizedBox.shrink(),
-                                                                                    ),
-                                                                                  )),
+                                                                        child: () {
+                                                                          final v1AtPlayhead = _clips.isNotEmpty
+                                                                              ? _clipAtTime(_currentSec)
+                                                                              : null;
+                                                                          final v1MediaPath = _clips.isNotEmpty
+                                                                              ? v1AtPlayhead?.path
+                                                                              : _previewPath;
+                                                                          if (!_v1TrackVisible ||
+                                                                              v1MediaPath == null ||
+                                                                              !File(v1MediaPath).existsSync()) {
+                                                                            return const ColoredBox(color: Colors.black);
+                                                                          }
+                                                                          final fitMode = (_aspectRatioMode != 'auto' &&
+                                                                                  _aspectFitMode == 'crop')
+                                                                              ? BoxFit.cover
+                                                                              : BoxFit.contain;
+                                                                          final Widget baseMedia = _isImagePath(v1MediaPath)
+                                                                              ? Image.file(
+                                                                                  File(v1MediaPath),
+                                                                                  fit: fitMode,
+                                                                                  filterQuality: FilterQuality.medium,
+                                                                                )
+                                                                              : Video(
+                                                                                  controller: _videoController,
+                                                                                  fit: fitMode,
+                                                                                  controls: (state) =>
+                                                                                      const SizedBox.shrink(),
+                                                                                );
+                                                                          return _colorSplitScreen
+                                                                              ? baseMedia
+                                                                              : ColorFiltered(
+                                                                                  colorFilter: ColorFilter.matrix(
+                                                                                      _buildColorMatrix()),
+                                                                                  child: baseMedia,
+                                                                                );
+                                                                        }(),
                                                                       ),
                                                                     ),
                                                                   ),
@@ -14498,16 +16030,19 @@ class _HomeScreenState extends State<HomeScreen>
                                                                     ],
                                                                   ),
                                                                 ),
-                                                              ...TimelineLayer.flattenVisible(_layers)
-                                                                  .where((l) =>
-                                                                      l.type !=
-                                                                          'audio' &&
-                                                                      l.type !=
-                                                                          'video' &&
-                                                                      _currentSec >=
-                                                                          l.startSec &&
-                                                                      _currentSec <=
-                                                                          l.endSec)
+                                                              ...(TimelineLayer.flattenVisible(_layers)
+                                                                    .where((l) =>
+                                                                        l.type !=
+                                                                            'audio' &&
+                                                                        l.type !=
+                                                                            'video' &&
+                                                                        _currentSec >=
+                                                                            l.startSec &&
+                                                                        _currentSec <=
+                                                                            l.endSec)
+                                                                    .toList()
+                                                                  ..sort((a, b) => a.trackLane
+                                                                      .compareTo(b.trackLane)))
                                                                   .map((layer) {
                                                                 final isSel =
                                                                     layer.id ==
@@ -15439,6 +16974,24 @@ class _HomeScreenState extends State<HomeScreen>
                                 _unnestLayer(_layers[idx]);
                               }
                             },
+                            onCopySelected: _copySelected,
+                            onPasteAtPlayhead: _pasteAtPlayhead,
+                            onDuplicateSelected: _duplicateSelected,
+                            onDuplicateLayer: _duplicateLayer,
+                            onAltDuplicateClip: _altDuplicateClip,
+                            onAltDuplicateLayer: _altDuplicateLayer,
+                            onSynchronize: _handleTimelineSynchronize,
+                            onRazorSplitAt: _handleRazorSplitAt,
+                            onRippleDeleteClip: _rippleDeleteClip,
+                            onRippleDeleteLayer: _rippleDeleteLayer,
+                            onRippleDeleteGap: _rippleDeleteGap,
+                            onRippleShift: _rippleShiftDownstream,
+                            onAddTextAtTime: _addTextLayerAtTime,
+                            v1TrackVisible: _v1TrackVisible,
+                            onToggleV1Visibility: () {
+                              setState(() => _v1TrackVisible = !_v1TrackVisible);
+                            },
+                            fps: _currentVideoFps,
                           ),
                               ),
                             ],
