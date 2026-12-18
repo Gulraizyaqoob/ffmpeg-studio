@@ -45,6 +45,17 @@ class TimelineLayer {
     savedTrackLanes[id] = safe;
   }
 
+  // Non-Destructive Source In-Point & Source Duration for Split/Trimmed Audio & Video Layers!
+  static final Map<String, double> savedSourceOffsets = {};
+  static final Map<String, double> savedSourceDurations = {};
+  double get sourceOffsetSec => savedSourceOffsets[id] ?? 0.0;
+  set sourceOffsetSec(double v) =>
+      savedSourceOffsets[id] = v.clamp(0.0, 99999.0).toDouble();
+  double get sourceDurationSec =>
+      savedSourceDurations[id] ?? (endSec - startSec).clamp(0.1, 99999.0).toDouble();
+  set sourceDurationSec(double v) =>
+      savedSourceDurations[id] = v.clamp(0.1, 99999.0).toDouble();
+
   TimelineLayer({
     required this.id,
     required this.type,
@@ -2256,6 +2267,8 @@ class FFmpegService {
     String aspectRatioMode = 'auto',
     String aspectFitMode = 'fit',
     double? baseClipDurationSec,
+    double baseClipTrimStartSec = 0.0,
+    bool baseAudioMuted = false,
     AdvancedEffectsData? clipEffects,
     double brightness = 0.0,
     double contrast = 1.0,
@@ -2292,7 +2305,8 @@ class FFmpegService {
         : ((isStretchedLoop || isShortenedTrim)
             ? baseClipDurationSec
             : probedDur);
-    final hasBaseAudio = isBaseImage ? false : await _probeHasAudio(baseVideo);
+    final hasBaseAudio =
+        (isBaseImage || baseAudioMuted) ? false : await _probeHasAudio(baseVideo);
     final ratioSuffix = aspectRatioMode != 'auto'
         ? '_${aspectRatioMode.replaceAll(':', 'x')}'
         : '';
@@ -2414,9 +2428,15 @@ class FFmpegService {
               '-1',
               '-t',
               baseClipDurationSec.toStringAsFixed(3),
-            ] else if (isShortenedTrim) ...[
-              '-t',
-              baseClipDurationSec.toStringAsFixed(3),
+            ] else if (isShortenedTrim || baseClipTrimStartSec > 0.05) ...[
+              if (baseClipTrimStartSec > 0.05) ...[
+                '-ss',
+                baseClipTrimStartSec.toStringAsFixed(3),
+              ],
+              if (baseClipDurationSec != null && baseClipDurationSec > 0.2) ...[
+                '-t',
+                baseClipDurationSec.toStringAsFixed(3),
+              ],
             ],
             '-i',
             baseVideo,
@@ -2425,7 +2445,12 @@ class FFmpegService {
             args.addAll(['-i', img.content]);
           }
           for (final aud in audioLayers) {
-            args.addAll(['-i', aud.content]);
+            final audOffset = aud.sourceOffsetSec;
+            final audDur = (aud.endSec - aud.startSec).clamp(0.1, 99999.0).toDouble();
+            if (audOffset > 0.02) {
+              args.addAll(['-ss', audOffset.toStringAsFixed(3)]);
+            }
+            args.addAll(['-t', audDur.toStringAsFixed(3), '-i', aud.content]);
           }
           final int? emojiInputIdx = colorEmojiOverlay != null
               ? (1 + imageLayers.length + audioLayers.length)
@@ -3068,8 +3093,12 @@ class FFmpegService {
             args.addAll(['-filter_complex', filters.join(';')]);
           }
 
-          // Smart Stream Copy when video has zero visual filters (skip copy for images or stretched loop)
-          if (vLabel == '0:v' && !isStretchedLoop && !isBaseImage) {
+          // Smart Stream Copy when video has zero visual filters (skip copy for images, stretched loop, or non-destructive trim)
+          if (vLabel == '0:v' &&
+              !isStretchedLoop &&
+              !isBaseImage &&
+              baseClipTrimStartSec <= 0.05 &&
+              !isShortenedTrim) {
             args.addAll(['-map', '0:v', '-c:v', 'copy']);
           } else if (vLabel == '0:v' && isBaseImage) {
             args.addAll([
@@ -3124,18 +3153,22 @@ class FFmpegService {
     }
   }
 
-  /// Merge Videos (Lossless, auto-encodes seamlessly if any input is an Image)
+  /// Merge Videos (Lossless, auto-encodes seamlessly if any input is an Image or Non-Destructively Trimmed)
   static Future<String> mergeVideos(
     List<String> paths, {
     List<double>? clipDurations,
+    List<double>? clipTrimStarts,
     void Function(double progress)? onProgress,
   }) async {
-    if (paths.any(isImageFile)) {
+    final hasNonDestructiveTrim =
+        clipTrimStarts != null && clipTrimStarts.any((t) => t > 0.02);
+    if (paths.any(isImageFile) || hasNonDestructiveTrim) {
       return mergeWithTransition(
         paths,
         transition: 'none',
         duration: 0.03,
         clipDurations: clipDurations,
+        clipTrimStarts: clipTrimStarts,
         onProgress: onProgress,
       );
     }
@@ -3179,6 +3212,8 @@ class FFmpegService {
     List<String>? perCutTransitions,
     List<double>? perCutDurations,
     List<double>? clipDurations,
+    List<double>? clipTrimStarts,
+    List<bool>? clipAudioMuted,
     String? customOutputPath,
     void Function(double progress)? onProgress,
   }) async {
@@ -3216,7 +3251,10 @@ class FFmpegService {
       } else {
         final d = customDur ?? await _probeDuration(path);
         durs.add(d > 0.2 ? d : 3.0);
-        hasAudios.add(await _probeHasAudio(path));
+        final isMuted = clipAudioMuted != null &&
+            i < clipAudioMuted.length &&
+            clipAudioMuted[i];
+        hasAudios.add(isMuted ? false : await _probeHasAudio(path));
       }
     }
     final anyAudio = hasAudios.any((h) => h);
@@ -3264,6 +3302,19 @@ class FFmpegService {
               paths[i],
             ]);
           } else {
+            final tStart = (clipTrimStarts != null &&
+                    i < clipTrimStarts.length &&
+                    clipTrimStarts[i] > 0.02)
+                ? clipTrimStarts[i]
+                : 0.0;
+            if (tStart > 0.02) {
+              args.addAll(['-ss', tStart.toStringAsFixed(3)]);
+            }
+            if (clipDurations != null &&
+                i < clipDurations.length &&
+                clipDurations[i] > 0.2) {
+              args.addAll(['-t', clipDurations[i].toStringAsFixed(3)]);
+            }
             args.addAll(['-i', paths[i]]);
           }
         }
@@ -4878,6 +4929,298 @@ class FFmpegService {
         await tempDir.delete(recursive: true);
       }
     }
+  }
+
+
+
+  // Real FFmpeg Audio Waveform Cache (path -> normalized 0.0..1.0 peaks)
+  static final Map<String, List<double>> _waveformCache = {};
+  static final Map<String, Future<List<double>>> _waveformInFlight = {};
+
+  /// Synchronous lookup for cached real audio waveform peaks
+  static List<double>? getCachedWaveformPeaks(String mediaPath) =>
+      _waveformCache[mediaPath];
+
+  /// Extracts real audio waveform peaks asynchronously via FFmpeg (cached in memory per file).
+  static Future<List<double>> extractAudioWaveformPeaks(
+    String mediaPath, {
+    int barCount = 360,
+  }) async {
+    final cached = _waveformCache[mediaPath];
+    if (cached != null) return cached;
+
+    final inflight = _waveformInFlight[mediaPath];
+    if (inflight != null) return inflight;
+
+    final future = () async {
+      try {
+        if (mediaPath.isEmpty ||
+            isImageFile(mediaPath) ||
+            !File(mediaPath).existsSync()) {
+          _waveformCache[mediaPath] = const <double>[];
+          return const <double>[];
+        }
+        final pcm = await _extractMonoPcmSamples(
+          mediaPath,
+          sampleRate: 2000,
+          maxSec: 600.0,
+        );
+        if (pcm.length < 40) {
+          _waveformCache[mediaPath] = const <double>[];
+          return const <double>[];
+        }
+
+        final targetBars = barCount.clamp(60, 720);
+        final peaks = List<double>.filled(targetBars, 0.0);
+        final samplesPerBar = pcm.length / targetBars;
+        double maxPeak = 0.001;
+
+        for (int b = 0; b < targetBars; b++) {
+          final start = (b * samplesPerBar).floor().clamp(0, pcm.length - 1);
+          final end =
+              ((b + 1) * samplesPerBar).ceil().clamp(start + 1, pcm.length);
+          double peak = 0.0;
+          for (int i = start; i < end; i++) {
+            final v = pcm[i].abs();
+            if (v > peak) peak = v;
+          }
+          peaks[b] = peak;
+          if (peak > maxPeak) maxPeak = peak;
+        }
+
+        for (int b = 0; b < targetBars; b++) {
+          final norm = (peaks[b] / maxPeak).clamp(0.0, 1.0);
+          peaks[b] = (norm * 0.55 + math.sqrt(norm) * 0.45).clamp(0.04, 1.0);
+        }
+
+        _waveformCache[mediaPath] = peaks;
+        return peaks;
+      } catch (_) {
+        _waveformCache[mediaPath] = const <double>[];
+        return const <double>[];
+      } finally {
+        _waveformInFlight.remove(mediaPath);
+      }
+    }();
+
+    _waveformInFlight[mediaPath] = future;
+    return future;
+  }
+
+  /// Extracts mono 16-bit signed PCM samples at [sampleRate] Hz (capped at [maxSec]) via FFmpeg.
+  static Future<Float64List> _extractMonoPcmSamples(
+    String mediaPath, {
+    int sampleRate = 2000,
+    double maxSec = 300.0,
+  }) async {
+    final res = await Process.run(
+      ffmpegPath,
+      [
+        '-v',
+        'error',
+        '-i',
+        mediaPath,
+        '-vn',
+        '-t',
+        maxSec.toStringAsFixed(1),
+        '-ac',
+        '1',
+        '-ar',
+        '$sampleRate',
+        '-f',
+        's16le',
+        'pipe:1',
+      ],
+      stdoutEncoding: null,
+    ).timeout(const Duration(seconds: 30));
+
+    if (res.exitCode != 0 || res.stdout is! List<int>) {
+      return Float64List(0);
+    }
+    final rawBytes = res.stdout is Uint8List
+        ? res.stdout as Uint8List
+        : Uint8List.fromList(res.stdout as List<int>);
+    final sampleCount = rawBytes.length ~/ 2;
+    if (sampleCount < 20) return Float64List(0);
+
+    final bd = ByteData.sublistView(rawBytes);
+    final out = Float64List(sampleCount);
+    for (int i = 0; i < sampleCount; i++) {
+      out[i] = bd.getInt16(i * 2, Endian.little) / 32768.0;
+    }
+    return out;
+  }
+
+  static Float64List _computeZeroMeanRmsEnvelope(Float64List samples, int win) {
+    final n = samples.length ~/ win;
+    if (n <= 0) return Float64List(0);
+    final out = Float64List(n);
+    double sum = 0.0;
+    for (int i = 0; i < n; i++) {
+      double acc = 0.0;
+      final base = i * win;
+      for (int j = 0; j < win; j++) {
+        final v = samples[base + j];
+        acc += v * v;
+      }
+      final rms = math.sqrt(acc / win);
+      out[i] = rms;
+      sum += rms;
+    }
+    final mean = sum / n;
+    for (int i = 0; i < n; i++) {
+      out[i] -= mean;
+    }
+    return out;
+  }
+
+  static double _normalizedCorrAtLag(Float64List a, Float64List b, int lag) {
+    final startA = lag > 0 ? lag : 0;
+    final endA = math.min(a.length, b.length + lag);
+    final overlap = endA - startA;
+    if (overlap < 5) return -1.0;
+
+    double dot = 0.0;
+    double na = 0.0;
+    double nb = 0.0;
+    for (int i = startA; i < endA; i++) {
+      final va = a[i];
+      final vb = b[i - lag];
+      dot += va * vb;
+      na += va * va;
+      nb += vb * vb;
+    }
+    final denom = math.sqrt(na * nb);
+    return denom > 1e-9 ? (dot / denom) : 0.0;
+  }
+
+  /// Premiere Pro-Style Audio Waveform Auto-Synchronization (100% Offline, 2ms precision!)
+  /// Compares [referenceMediaPath] (e.g. V1 Video) against [targetMediaPath] (e.g. A1/A2 Audio)
+  /// using a fast 3-stage coarse-to-fine normalized RMS cross-correlation pyramid (10Hz -> 50Hz -> 500Hz).
+  /// Returns `offsetSec` such that `ref[t]` matches `target[t - offsetSec]`, meaning on the timeline:
+  /// `target.startSec = ref.startSec - ref.trimStartSec + offsetSec`.
+  static Future<({
+    double offsetSec,
+    double confidence,
+    bool hasReferenceAudio,
+    bool hasTargetAudio,
+  })> findAudioSyncOffsetSec(
+    String referenceMediaPath,
+    String targetMediaPath, {
+    double maxAnalyzeSec = 300.0,
+    void Function(double progress)? onProgress,
+  }) async {
+    if (isImageFile(referenceMediaPath)) {
+      return (
+        offsetSec: 0.0,
+        confidence: 0.0,
+        hasReferenceAudio: false,
+        hasTargetAudio: await _probeHasAudio(targetMediaPath),
+      );
+    }
+    onProgress?.call(0.10);
+    final hasRef = await _probeHasAudio(referenceMediaPath);
+    final hasTgt = await _probeHasAudio(targetMediaPath);
+    if (!hasRef || !hasTgt) {
+      return (
+        offsetSec: 0.0,
+        confidence: 0.0,
+        hasReferenceAudio: hasRef,
+        hasTargetAudio: hasTgt,
+      );
+    }
+
+    const int sr = 2000;
+    onProgress?.call(0.25);
+    final refPcm = await _extractMonoPcmSamples(
+      referenceMediaPath,
+      sampleRate: sr,
+      maxSec: maxAnalyzeSec,
+    );
+    onProgress?.call(0.50);
+    final tgtPcm = await _extractMonoPcmSamples(
+      targetMediaPath,
+      sampleRate: sr,
+      maxSec: maxAnalyzeSec,
+    );
+
+    if (refPcm.length < 400 || tgtPcm.length < 400) {
+      return (
+        offsetSec: 0.0,
+        confidence: 0.0,
+        hasReferenceAudio: refPcm.length >= 400,
+        hasTargetAudio: tgtPcm.length >= 400,
+      );
+    }
+
+    // Stage 1: 10 Hz RMS envelope (100ms per bin) — full-timeline coarse search
+    onProgress?.call(0.65);
+    final e1Ref = _computeZeroMeanRmsEnvelope(refPcm, 200);
+    final e1Tgt = _computeZeroMeanRmsEnvelope(tgtPcm, 200);
+    final minOv1 = math.max(5, (math.min(e1Ref.length, e1Tgt.length) * 0.15).round());
+    final minLag1 = -(e1Tgt.length - minOv1);
+    final maxLag1 = e1Ref.length - minOv1;
+
+    final topCandidates = <({double score, int lag})>[];
+    for (int lag = minLag1; lag <= maxLag1; lag++) {
+      final score = _normalizedCorrAtLag(e1Ref, e1Tgt, lag);
+      if (topCandidates.length < 6 || score > topCandidates.last.score) {
+        topCandidates.add((score: score, lag: lag));
+        topCandidates.sort((a, b) => b.score.compareTo(a.score));
+        if (topCandidates.length > 6) topCandidates.removeLast();
+      }
+    }
+
+    if (topCandidates.isEmpty) {
+      return (
+        offsetSec: 0.0,
+        confidence: 0.0,
+        hasReferenceAudio: true,
+        hasTargetAudio: true,
+      );
+    }
+
+    // Stage 2: 50 Hz RMS envelope (20ms per bin) — refine around top 6 coarse peaks
+    onProgress?.call(0.82);
+    final e2Ref = _computeZeroMeanRmsEnvelope(refPcm, 40);
+    final e2Tgt = _computeZeroMeanRmsEnvelope(tgtPcm, 40);
+    double bestScore2 = -2.0;
+    int bestLag2 = 0;
+    for (final cand in topCandidates) {
+      final center = cand.lag * 5;
+      for (int lag = center - 15; lag <= center + 15; lag++) {
+        final s = _normalizedCorrAtLag(e2Ref, e2Tgt, lag);
+        if (s > bestScore2) {
+          bestScore2 = s;
+          bestLag2 = lag;
+        }
+      }
+    }
+
+    // Stage 3: 500 Hz RMS envelope (2ms per bin — better than 1/15th of a 30fps video frame!)
+    onProgress?.call(0.94);
+    final e3Ref = _computeZeroMeanRmsEnvelope(refPcm, 4);
+    final e3Tgt = _computeZeroMeanRmsEnvelope(tgtPcm, 4);
+    double bestScore3 = -2.0;
+    int bestLag3 = bestLag2 * 10;
+    final center3 = bestLag2 * 10;
+    for (int lag = center3 - 25; lag <= center3 + 25; lag++) {
+      final s = _normalizedCorrAtLag(e3Ref, e3Tgt, lag);
+      if (s > bestScore3) {
+        bestScore3 = s;
+        bestLag3 = lag;
+      }
+    }
+
+    onProgress?.call(1.0);
+    final offsetSec = bestLag3 * (4.0 / sr);
+    final confidence = math.max(bestScore2, bestScore3).clamp(0.0, 1.0).toDouble();
+    return (
+      offsetSec: offsetSec,
+      confidence: confidence,
+      hasReferenceAudio: true,
+      hasTargetAudio: true,
+    );
   }
 
   /// Extract Frame (JPG)
