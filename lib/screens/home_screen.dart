@@ -6617,6 +6617,35 @@ class _HomeScreenState extends State<HomeScreen>
     });
   }
 
+  /// Joins multiple rendered HyperFrames 2D Cartoon scenes sequentially onto V1 Timeline
+  /// and optionally applies smooth 0.5s Dissolve transitions between every scene cut!
+  Future<void> _addHyperFramesCartoonScenesToTimeline(
+    List<String> paths, {
+    bool autoTransitions = true,
+  }) async {
+    final valid =
+        paths.where((pth) => pth.isNotEmpty && File(pth).existsSync()).toList();
+    if (valid.isEmpty) return;
+
+    final startClipIndex = _clips.length;
+    await _addMultipleMediaToTimeline(valid, autoPlay: true);
+    if (!mounted) return;
+
+    if (autoTransitions && valid.length >= 2) {
+      setState(() {
+        final firstCut = startClipIndex;
+        final lastCut = startClipIndex + valid.length - 2;
+        for (int cut = firstCut; cut <= lastCut; cut++) {
+          _perCutTransitions[cut] = 'dissolve';
+          _perCutDurations[cut] = 0.5;
+        }
+        _statusMessage =
+            'Joined ${valid.length} 2D Cartoon Scenes on V1 with smooth Dissolve transitions!';
+        _showStatusCard = true;
+      });
+    }
+  }
+
   /// Moves a V1 clip (Video or Image) up to V2, or an A1 clip audio down to A2
   void _handleMoveClipTrack(VideoClipItem clip, String target, int direction) {
     _pushHistory();
@@ -17854,6 +17883,11 @@ class _HomeScreenState extends State<HomeScreen>
                   await _addHyperFramesGraphicToTimeline(
                     path,
                     isGreenScreen: isGreen,
+                  ),
+              onMultiVideosReady: (paths, autoTransitions) async =>
+                  await _addHyperFramesCartoonScenesToTimeline(
+                    paths,
+                    autoTransitions: autoTransitions,
                   ),
               onOutputReady: (path) => setState(() {
                 _lastOutputPath = path;
