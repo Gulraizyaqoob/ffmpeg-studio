@@ -27,6 +27,13 @@ class TimelinePanel extends StatefulWidget {
   final bool isProcessing;
   final double pixelsPerSecond;
   final String selectedTransition;
+  final Map<int, String> perCutTransitions;
+  final Map<int, double> perCutDurations;
+  final int selectedCutIndex;
+  final bool isDraggingTransition;
+  final void Function(int cutIdx, String transitionId)? onDropCutTransition;
+  final void Function(int cutIdx)? onSelectCutTransition;
+  final void Function(int cutIdx)? onRemoveCutTransition;
 
   final bool canUndo;
   final bool canRedo;
@@ -103,6 +110,13 @@ class TimelinePanel extends StatefulWidget {
     required this.isProcessing,
     required this.pixelsPerSecond,
     required this.selectedTransition,
+    this.perCutTransitions = const {},
+    this.perCutDurations = const {},
+    this.selectedCutIndex = 0,
+    this.isDraggingTransition = false,
+    this.onDropCutTransition,
+    this.onSelectCutTransition,
+    this.onRemoveCutTransition,
     required this.canUndo,
     required this.canRedo,
     required this.autoDucking,
@@ -1115,8 +1129,11 @@ class _TimelinePanelState extends State<TimelinePanel> {
   @override
   Widget build(BuildContext context) {
     final hasVideos = widget.clips.isNotEmpty;
-    final hasAnyMedia =
-        hasVideos || widget.layers.any((l) => l.type == 'audio');
+    final hasAnyMedia = hasVideos ||
+        widget.layers.any(
+            (l) => l.type != 'empty_video' && l.type != 'empty_audio') ||
+        widget.captions.isNotEmpty ||
+        widget.extraCaptionTracks.any((t) => t.captions.isNotEmpty);
     final currentSec =
         _scrubSec ?? (widget.currentPos.inMilliseconds / 1000.0);
     final pps = widget.pixelsPerSecond.clamp(_minPps, _maxPps);
@@ -1156,10 +1173,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
 
     return DragTarget<String>(
       onWillAcceptWithDetails: (details) {
+        if (details.data.isEmpty || details.data.startsWith('transition:')) {
+          return false;
+        }
         if (!_isResourceHovering) {
           setState(() => _isResourceHovering = true);
         }
-        return details.data.isNotEmpty;
+        return true;
       },
       onLeave: (_) {
         if (_isResourceHovering) {
@@ -2273,6 +2293,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                                 .withAlpha(8))),
                                                   ),
                                                   child: Stack(
+                                                    clipBehavior: Clip.none,
                                                     children: [
                                                       for (final clip
                                                           in widget.clips)
@@ -2281,6 +2302,11 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                             clip,
                                                             timelineWidth,
                                                             pps),
+                                                      ..._buildCutTransitionZones(
+                                                        context,
+                                                        timelineWidth,
+                                                        pps,
+                                                      ),
                                                     ],
                                                   ),
                                                 ),
@@ -3290,6 +3316,333 @@ class _TimelinePanelState extends State<TimelinePanel> {
       );
     }
     return markers;
+  }
+
+  String _prettyTransitionLabel(String id) {
+    const names = <String, String>{
+      'dissolve': 'Dissolve',
+      'fade': 'Crossfade',
+      'fadeblack': 'Fade Black',
+      'fadewhite': 'Flash White',
+      'fadegrays': 'Fade Grays',
+      'slideleft': 'Slide Left',
+      'slideright': 'Slide Right',
+      'slideup': 'Slide Up',
+      'slidedown': 'Slide Down',
+      'smoothleft': 'Smooth Left',
+      'smoothright': 'Smooth Right',
+      'smoothup': 'Smooth Up',
+      'smoothdown': 'Smooth Down',
+      'wipeleft': 'Wipe Left',
+      'wiperight': 'Wipe Right',
+      'wipeup': 'Wipe Up',
+      'wipedown': 'Wipe Down',
+      'wipetl': 'Wipe TL',
+      'wipetr': 'Wipe TR',
+      'wipebl': 'Wipe BL',
+      'wipebr': 'Wipe BR',
+      'diagtl': 'Diag TL',
+      'diagtr': 'Diag TR',
+      'diagbl': 'Diag BL',
+      'diagbr': 'Diag BR',
+      'zoomin': 'Zoom In',
+      'circleopen': 'Circle Open',
+      'circleclose': 'Circle Close',
+      'circlecrop': 'Circle Crop',
+      'rectcrop': 'Rect Crop',
+      'radial': 'Radial',
+      'horzopen': 'Horz Open',
+      'horzclose': 'Horz Close',
+      'vertopen': 'Vert Open',
+      'vertclose': 'Vert Close',
+      'pixelize': 'Pixelize',
+      'hblur': 'Blur Morph',
+      'distance': 'Color Morph',
+      'squeezeh': 'Squeeze H',
+      'squeezev': 'Squeeze V',
+      'hlslice': 'Slice Left',
+      'hrslice': 'Slice Right',
+      'hlwind': 'Wind Left',
+      'hrwind': 'Wind Right',
+    };
+    return names[id] ?? id;
+  }
+
+  Future<void> _showCutTransitionContextMenu(
+    BuildContext context,
+    Offset globalPos,
+    int cutIdx,
+    String? assignedId,
+  ) async {
+    final choice = await showMenu<String>(
+      context: context,
+      color: const Color(0xFF151E32),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: Colors.white.withAlpha(28)),
+      ),
+      position: RelativeRect.fromLTRB(
+        globalPos.dx,
+        globalPos.dy,
+        globalPos.dx + 1,
+        globalPos.dy + 1,
+      ),
+      items: [
+        PopupMenuItem(
+          value: 'edit',
+          child: Row(children: [
+            const Icon(Icons.tune_rounded, size: 15, color: Color(0xFF06B6D4)),
+            const SizedBox(width: 8),
+            Text('Edit Cut ${cutIdx + 1}↔${cutIdx + 2} in Edit Tab',
+                style: const TextStyle(fontSize: 12)),
+          ]),
+        ),
+        const PopupMenuDivider(),
+        for (final quick in const [
+          (id: 'dissolve', label: 'Dissolve'),
+          (id: 'fadeblack', label: 'Fade Black'),
+          (id: 'zoomin', label: 'Zoom In'),
+          (id: 'smoothleft', label: 'Smooth Left'),
+          (id: 'wipeleft', label: 'Wipe Left'),
+          (id: 'hblur', label: 'Blur Morph'),
+        ])
+          PopupMenuItem(
+            value: 'set_${quick.id}',
+            child: Row(children: [
+              const Icon(Icons.auto_awesome_motion_rounded,
+                  size: 14, color: Color(0xFFFACC15)),
+              const SizedBox(width: 8),
+              Text(
+                'Set: ${quick.label}${assignedId == quick.id ? " ✓" : ""}',
+                style: const TextStyle(fontSize: 11.5),
+              ),
+            ]),
+          ),
+        if (assignedId != null && assignedId != 'none') ...[
+          const PopupMenuDivider(),
+          PopupMenuItem(
+            value: 'remove',
+            child: Row(children: [
+              const Icon(Icons.delete_outline_rounded,
+                  size: 15, color: Colors.redAccent),
+              const SizedBox(width: 8),
+              Text('Remove Transition (Cut ${cutIdx + 1}↔${cutIdx + 2})',
+                  style:
+                      const TextStyle(fontSize: 12, color: Colors.redAccent)),
+            ]),
+          ),
+        ],
+      ],
+    );
+    if (choice == null || widget.isProcessing) return;
+    if (choice == 'edit') {
+      widget.onSelectCutTransition?.call(cutIdx);
+    } else if (choice == 'remove') {
+      widget.onRemoveCutTransition?.call(cutIdx);
+    } else if (choice.startsWith('set_')) {
+      widget.onDropCutTransition?.call(cutIdx, choice.substring(4));
+    }
+  }
+
+  /// Renders Premiere Pro / CapCut style Drag-and-Drop Transition Zones + Bowtie Badges
+  /// directly on every cut seam between adjacent clips on V1!
+  List<Widget> _buildCutTransitionZones(
+    BuildContext context,
+    double timelineWidth,
+    double pps,
+  ) {
+    if (widget.clips.length < 2) return const [];
+    final sorted = List<VideoClipItem>.from(widget.clips)
+      ..sort((a, b) => a.startSec.compareTo(b.startSec));
+
+    final zones = <Widget>[];
+    for (int i = 0; i < sorted.length - 1; i++) {
+      final clipA = sorted[i];
+      final clipB = sorted[i + 1];
+      final gapSec = clipB.startSec - clipA.endSec;
+      final seamSec =
+          (gapSec >= -0.2 && gapSec <= 2.5)
+              ? ((clipA.endSec + clipB.startSec) / 2.0)
+              : clipA.endSec;
+      final seamX = (seamSec * pps).clamp(0.0, timelineWidth).toDouble();
+
+      final assignedRaw = widget.perCutTransitions[i];
+      final hasAssigned =
+          assignedRaw != null && assignedRaw.isNotEmpty && assignedRaw != 'none';
+      final cutDur = widget.perCutDurations[i] ?? 1.0;
+      final isSelectedCut = widget.selectedCutIndex == i && hasAssigned;
+
+      // Wide comfortable hit zone (56px when dragging, or scaled to transition duration when assigned)
+      final badgeWidth = widget.isDraggingTransition
+          ? 64.0
+          : (hasAssigned
+              ? (cutDur * pps).clamp(32.0, 96.0).toDouble()
+              : 24.0);
+      final leftPx = (seamX - badgeWidth / 2.0)
+          .clamp(0.0, math.max<double>(0.0, timelineWidth - badgeWidth))
+          .toDouble();
+
+      zones.add(
+        Positioned(
+          left: leftPx,
+          top: 0,
+          bottom: 0,
+          width: badgeWidth,
+          child: DragTarget<String>(
+            onWillAcceptWithDetails: (details) =>
+                !widget.isProcessing && details.data.startsWith('transition:'),
+            onAcceptWithDetails: (details) {
+              final trId = details.data.replaceFirst('transition:', '').trim();
+              if (trId.isNotEmpty) {
+                widget.onDropCutTransition?.call(i, trId);
+              }
+            },
+            builder: (ctx, candidateData, rejectedData) {
+              final isHovering = candidateData.isNotEmpty;
+              final hoverId = isHovering
+                  ? candidateData.first!.replaceFirst('transition:', '').trim()
+                  : null;
+              final label = hasAssigned
+                  ? _prettyTransitionLabel(assignedRaw)
+                  : (hoverId != null ? _prettyTransitionLabel(hoverId) : '');
+
+              return Tooltip(
+                message: hasAssigned
+                    ? 'Cut ${i + 1}↔${i + 2}: $label (${cutDur.toStringAsFixed(1)}s)\nClick: Edit • Drag transition here to replace • Right-click: Remove'
+                    : 'Cut ${i + 1}↔${i + 2}: Drag any Transition from Edit Tab & Drop Here',
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.click,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      widget.onSelectCutTransition?.call(i);
+                      widget.onSeek((seamSec - 1.2).clamp(0.0, widget.totalSec).toDouble());
+                    },
+                    onSecondaryTapUp: (d) => _showCutTransitionContextMenu(
+                      context,
+                      d.globalPosition,
+                      i,
+                      hasAssigned ? assignedRaw : null,
+                    ),
+                    child: Center(
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 110),
+                        height: isHovering
+                            ? (_trackHeight - 1.0).clamp(18.0, 64.0).toDouble()
+                            : (hasAssigned || widget.isDraggingTransition)
+                                ? (_trackHeight - 4.0).clamp(16.0, 56.0).toDouble()
+                                : 16.0,
+                        width: isHovering
+                            ? badgeWidth
+                            : (hasAssigned
+                                ? badgeWidth
+                                : (widget.isDraggingTransition ? 46.0 : 16.0)),
+                        padding: EdgeInsets.symmetric(
+                          horizontal: (hasAssigned || isHovering) ? 3 : 0,
+                        ),
+                        decoration: BoxDecoration(
+                          gradient: isHovering
+                              ? const LinearGradient(
+                                  colors: [Color(0xFFFACC15), Color(0xFF06B6D4)],
+                                )
+                              : hasAssigned
+                                  ? LinearGradient(
+                                      colors: isSelectedCut
+                                          ? const [
+                                              Color(0xFF06B6D4),
+                                              Color(0xFF8B5CF6),
+                                            ]
+                                          : const [
+                                              Color(0xFF0E7490),
+                                              Color(0xFF6D28D9),
+                                            ],
+                                    )
+                                  : null,
+                          color: isHovering || hasAssigned
+                              ? null
+                              : (widget.isDraggingTransition
+                                  ? const Color(0xFF06B6D4).withAlpha(65)
+                                  : const Color(0xFF0F172A).withAlpha(200)),
+                          borderRadius: BorderRadius.circular(
+                              (hasAssigned || isHovering || widget.isDraggingTransition)
+                                  ? 5
+                                  : 8),
+                          border: Border.all(
+                            color: isHovering
+                                ? Colors.white
+                                : isSelectedCut
+                                    ? const Color(0xFFFACC15)
+                                    : (hasAssigned
+                                        ? const Color(0xFF22D3EE)
+                                        : (widget.isDraggingTransition
+                                            ? const Color(0xFF22D3EE)
+                                            : Colors.white38)),
+                            width: isHovering
+                                ? 1.8
+                                : (isSelectedCut ? 1.5 : 1.0),
+                          ),
+                          boxShadow: (isHovering || hasAssigned)
+                              ? [
+                                  BoxShadow(
+                                    color: (isHovering
+                                            ? const Color(0xFFFACC15)
+                                            : const Color(0xFF06B6D4))
+                                        .withAlpha(110),
+                                    blurRadius: isHovering ? 8 : 4,
+                                  ),
+                                ]
+                              : null,
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              isHovering
+                                  ? Icons.add_circle_rounded
+                                  : (hasAssigned
+                                      ? Icons.auto_awesome_motion_rounded
+                                      : Icons.compare_arrows_rounded),
+                              size: (hasAssigned || isHovering) ? 10.5 : 10,
+                              color: isHovering
+                                  ? Colors.black
+                                  : (hasAssigned
+                                      ? Colors.white
+                                      : (widget.isDraggingTransition
+                                          ? const Color(0xFF67E8F9)
+                                          : Colors.white60)),
+                            ),
+                            if ((hasAssigned && badgeWidth >= 46) ||
+                                isHovering) ...[
+                              const SizedBox(width: 2.5),
+                              Flexible(
+                                child: Text(
+                                  isHovering ? 'Drop' : label,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 8.2,
+                                    fontWeight: FontWeight.bold,
+                                    color: isHovering
+                                        ? Colors.black
+                                        : Colors.white,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      );
+    }
+    return zones;
   }
 
   Widget _buildVideoClipBlock(
