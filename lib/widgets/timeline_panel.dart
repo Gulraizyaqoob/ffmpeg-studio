@@ -8,6 +8,64 @@ import '../services/ffmpeg_service.dart';
 import 'color_picker_dialog.dart';
 import 'properties_panel.dart';
 
+
+/// Controller bridging global editable ShortcutHandler commands to TimelinePanel state.
+class TimelineController {
+  void Function(String toolId)? _setTool;
+  VoidCallback? _toggleSnap;
+  VoidCallback? _fitToScreen;
+  VoidCallback? _toggleSelectAll;
+  bool Function()? _triggerRippleDelete;
+  bool Function()? _deleteMultiSelectedIfAny;
+  List<String> Function()? _getSelectedClipIds;
+  List<String> Function()? _getSelectedLayerIds;
+  VoidCallback? _clearMultiSelection;
+
+  void setTool(String toolId) => _setTool?.call(toolId);
+  void toggleSnap() => _toggleSnap?.call();
+  void fitToScreen() => _fitToScreen?.call();
+  void toggleSelectAll() => _toggleSelectAll?.call();
+  bool triggerRippleDelete() => _triggerRippleDelete?.call() ?? false;
+  bool deleteMultiSelectedIfAny() => _deleteMultiSelectedIfAny?.call() ?? false;
+  List<String> get selectedClipIds => _getSelectedClipIds?.call() ?? const [];
+  List<String> get selectedLayerIds => _getSelectedLayerIds?.call() ?? const [];
+  void clearMultiSelection() => _clearMultiSelection?.call();
+
+  void _attach({
+    required void Function(String toolId) setTool,
+    required VoidCallback toggleSnap,
+    required VoidCallback fitToScreen,
+    required VoidCallback toggleSelectAll,
+    required bool Function() triggerRippleDelete,
+    required bool Function() deleteMultiSelectedIfAny,
+    required List<String> Function() getSelectedClipIds,
+    required List<String> Function() getSelectedLayerIds,
+    required VoidCallback clearMultiSelection,
+  }) {
+    _setTool = setTool;
+    _toggleSnap = toggleSnap;
+    _fitToScreen = fitToScreen;
+    _toggleSelectAll = toggleSelectAll;
+    _triggerRippleDelete = triggerRippleDelete;
+    _deleteMultiSelectedIfAny = deleteMultiSelectedIfAny;
+    _getSelectedClipIds = getSelectedClipIds;
+    _getSelectedLayerIds = getSelectedLayerIds;
+    _clearMultiSelection = clearMultiSelection;
+  }
+
+  void _detach() {
+    _setTool = null;
+    _toggleSnap = null;
+    _fitToScreen = null;
+    _toggleSelectAll = null;
+    _triggerRippleDelete = null;
+    _deleteMultiSelectedIfAny = null;
+    _getSelectedClipIds = null;
+    _getSelectedLayerIds = null;
+    _clearMultiSelection = null;
+  }
+}
+
 enum _TimelineTool { select, trackForward, rippleEdit, razor, hand, type }
 
 class TimelinePanel extends StatefulWidget {
@@ -111,6 +169,8 @@ class TimelinePanel extends StatefulWidget {
   })? onRazorSplitAt;
   final void Function(VideoClipItem clip)? onRippleDeleteClip;
   final void Function(int layerIdx)? onRippleDeleteLayer;
+  final void Function(VideoClipItem clip)? onRemoveClipGreenScreen;
+  final void Function(int layerIdx)? onRemoveLayerGreenScreen;
   final void Function(double gapStartSec, double gapEndSec)? onRippleDeleteGap;
   final void Function(
     double afterSec,
@@ -124,6 +184,7 @@ class TimelinePanel extends StatefulWidget {
   final bool v1TrackVisible;
   final VoidCallback? onToggleV1Visibility;
   final double fps;
+  final TimelineController? controller;
 
   const TimelinePanel({
     super.key,
@@ -211,12 +272,15 @@ class TimelinePanel extends StatefulWidget {
     this.onRazorSplitAt,
     this.onRippleDeleteClip,
     this.onRippleDeleteLayer,
+    this.onRemoveClipGreenScreen,
+    this.onRemoveLayerGreenScreen,
     this.onRippleDeleteGap,
     this.onRippleShift,
     this.onAddTextAtTime,
     this.v1TrackVisible = true,
     this.onToggleV1Visibility,
     this.fps = 30.0,
+    this.controller,
   });
 
   @override
@@ -283,15 +347,110 @@ class _TimelinePanelState extends State<TimelinePanel> {
       _multiSelectedClipIds.length +
       _multiSelectedLayerIds.length;
 
+  void _attachController(TimelineController? ctrl) {
+    ctrl?._attach(
+      setTool: _setActiveToolById,
+      toggleSnap: () {
+        if (!mounted) return;
+        setState(() => _snapEnabled = !_snapEnabled);
+      },
+      fitToScreen: _fitTimelineToViewport,
+      toggleSelectAll: _toggleSelectAllTimelineItems,
+      triggerRippleDelete: _triggerRippleDeleteCurrent,
+      deleteMultiSelectedIfAny: () {
+        if (_totalMultiSelected > 0) {
+          _deleteMultiSelected();
+          return true;
+        }
+        return false;
+      },
+      getSelectedClipIds: () => _multiSelectedClipIds.toList(),
+      getSelectedLayerIds: () => _multiSelectedLayerIds.toList(),
+      clearMultiSelection: _clearMultiSelection,
+    );
+  }
+
+  void _setActiveToolById(String toolId) {
+    if (!mounted) return;
+    _TimelineTool next = _TimelineTool.select;
+    switch (toolId) {
+      case 'trackForward':
+        next = _TimelineTool.trackForward;
+        break;
+      case 'rippleEdit':
+        next = _TimelineTool.rippleEdit;
+        break;
+      case 'razor':
+        next = _TimelineTool.razor;
+        break;
+      case 'hand':
+        next = _TimelineTool.hand;
+        break;
+      case 'type':
+        next = _TimelineTool.type;
+        break;
+      case 'select':
+      default:
+        next = _TimelineTool.select;
+        break;
+    }
+    setState(() {
+      _activeTool = next;
+      if (next != _TimelineTool.razor) {
+        _razorHoverPos = null;
+        _razorHoverSec = null;
+      }
+    });
+  }
+
+  void _toggleSelectAllTimelineItems() {
+    if (!mounted || widget.isProcessing) return;
+    final realLayers = widget.layers
+        .where((l) => l.type != 'empty_video' && l.type != 'empty_audio')
+        .toList();
+    final totalAvailable =
+        widget.captions.length + widget.clips.length + realLayers.length;
+    if (totalAvailable == 0) return;
+
+    setState(() {
+      if (_totalMultiSelected == totalAvailable) {
+        _multiSelectedCaptionIds.clear();
+        _multiSelectedClipIds.clear();
+        _multiSelectedLayerIds.clear();
+      } else {
+        _multiSelectedCaptionIds
+          ..clear()
+          ..addAll(widget.captions.map((c) => c.id));
+        _multiSelectedClipIds
+          ..clear()
+          ..addAll(widget.clips.map((c) => c.id));
+        _multiSelectedLayerIds
+          ..clear()
+          ..addAll(realLayers.map((l) => l.id));
+      }
+    });
+  }
+
   @override
   void initState() {
     super.initState();
+    _attachController(widget.controller);
     HardwareKeyboard.instance.addHandler(_handleTimelineKey);
     _horizontalCtrl.addListener(_syncBottomScrollbar);
   }
 
   @override
+  void didUpdateWidget(covariant TimelinePanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller?._detach();
+      _attachController(widget.controller);
+    }
+  }
+
+  @override
   void dispose() {
+    widget.controller?._detach();
     _horizontalCtrl.removeListener(_syncBottomScrollbar);
     HardwareKeyboard.instance.removeHandler(_handleTimelineKey);
     _horizontalCtrl.dispose();
@@ -425,140 +584,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
     if (event is! KeyDownEvent) return false;
     if (_isTypingInTextField()) return false;
 
-    final key = event.logicalKey;
-    final isCtrl = HardwareKeyboard.instance.isControlPressed;
-
-    if (isCtrl && key == LogicalKeyboardKey.keyA) {
-      final realLayers = widget.layers
-          .where((l) => l.type != 'empty_video' && l.type != 'empty_audio')
-          .toList();
-      final totalAvailable =
-          widget.captions.length + widget.clips.length + realLayers.length;
-      if (totalAvailable == 0) return false;
-
-      setState(() {
-        if (_totalMultiSelected == totalAvailable) {
-          _multiSelectedCaptionIds.clear();
-          _multiSelectedClipIds.clear();
-          _multiSelectedLayerIds.clear();
-        } else {
-          _multiSelectedCaptionIds
-            ..clear()
-            ..addAll(widget.captions.map((c) => c.id));
-          _multiSelectedClipIds
-            ..clear()
-            ..addAll(widget.clips.map((c) => c.id));
-          _multiSelectedLayerIds
-            ..clear()
-            ..addAll(realLayers.map((l) => l.id));
-        }
-      });
-      return true;
-    }
-
-    final isShift = HardwareKeyboard.instance.isShiftPressed;
-    final isAlt = HardwareKeyboard.instance.isAltPressed;
-
-    // Ctrl + K = Premiere Pro Instant Split at Playhead (alongside Ctrl + B)
-    if (isCtrl && !isAlt && key == LogicalKeyboardKey.keyK) {
-      widget.onBladeSplit();
-      return true;
-    }
-
-    // Premiere Pro Single-Key Tool & Utility Shortcuts (V / A / B / C / H / T / S / M)
-    if (!isCtrl && !isAlt && !isShift) {
-      if (key == LogicalKeyboardKey.keyV) {
-        setState(() {
-          _activeTool = _TimelineTool.select;
-          _razorHoverPos = null;
-          _razorHoverSec = null;
-        });
-        return true;
-      }
-      if (key == LogicalKeyboardKey.keyA) {
-        setState(() {
-          _activeTool = _TimelineTool.trackForward;
-          _razorHoverPos = null;
-          _razorHoverSec = null;
-        });
-        return true;
-      }
-      if (key == LogicalKeyboardKey.keyB) {
-        setState(() {
-          _activeTool = _TimelineTool.rippleEdit;
-          _razorHoverPos = null;
-          _razorHoverSec = null;
-        });
-        return true;
-      }
-      if (key == LogicalKeyboardKey.keyC) {
-        setState(() => _activeTool = _TimelineTool.razor);
-        return true;
-      }
-      if (key == LogicalKeyboardKey.keyH) {
-        setState(() {
-          _activeTool = _TimelineTool.hand;
-          _razorHoverPos = null;
-          _razorHoverSec = null;
-        });
-        return true;
-      }
-      if (key == LogicalKeyboardKey.keyT) {
-        setState(() {
-          _activeTool = _TimelineTool.type;
-          _razorHoverPos = null;
-          _razorHoverSec = null;
-        });
-        return true;
-      }
-      if (key == LogicalKeyboardKey.keyS) {
-        setState(() => _snapEnabled = !_snapEnabled);
-        return true;
-      }
-      if (key == LogicalKeyboardKey.keyM && widget.onAddMarker != null) {
-        final curSec =
-            _scrubSec ?? (widget.currentPos.inMilliseconds / 1000.0);
-        widget.onAddMarker!(curSec);
-        return true;
-      }
-    }
-
-    // Shift + Delete / Shift + Backspace = Premiere Pro Ripple Delete!
-    if (isShift &&
-        (key == LogicalKeyboardKey.delete ||
-            key == LogicalKeyboardKey.backspace)) {
-      if (_triggerRippleDeleteCurrent()) return true;
-    }
-
     if (_totalMultiSelected > 0 &&
-        (key == LogicalKeyboardKey.delete ||
-            key == LogicalKeyboardKey.backspace)) {
-      _deleteMultiSelected();
-      return true;
-    }
-
-    if (isCtrl && key == LogicalKeyboardKey.keyC) {
-      if (widget.onCopySelected != null) {
-        widget.onCopySelected!();
-        return true;
-      }
-    }
-
-    if (isCtrl && key == LogicalKeyboardKey.keyV) {
-      if (widget.onPasteAtPlayhead != null) {
-        widget.onPasteAtPlayhead!();
-        return true;
-      }
-    }
-
-    if (isCtrl && key == LogicalKeyboardKey.keyD) {
-      if (widget.onDuplicateSelected != null) {
-        widget.onDuplicateSelected!();
-        return true;
-      }
-    }
-
-    if (_totalMultiSelected > 0 && key == LogicalKeyboardKey.escape) {
+        event.logicalKey == LogicalKeyboardKey.escape) {
       _clearMultiSelection();
       return true;
     }
@@ -821,7 +848,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
       case _TimelineTool.type:
         return 'Type Tool [T]: Click anywhere on the Timeline to drop a new Text layer at that exact time. Press V for Select.';
       case _TimelineTool.select:
-        return '[V] Select • [A] Track Forward • [B] Ripple Edit • [C] Razor Blade • [H] Hand • [T] Type • [S] Snap • [Ctrl+K] Split • [Shift+Del] Ripple Delete';
+        return '[V] Select • [A] Track Fwd • [B] Ripple • [C] Razor • [H] Hand • [T] Type • [S] Snap • [Ctrl+D] Default Transition • [Ctrl+K] Split • [Shift+Del] Ripple Del';
     }
   }
 
@@ -1285,6 +1312,25 @@ class _TimelinePanelState extends State<TimelinePanel> {
             Text('Split at Playhead (Ctrl+B)', style: TextStyle(fontSize: 12)),
           ]),
         ),
+        if (target == 'video' &&
+            widget.onRemoveClipGreenScreen != null &&
+            !FFmpegService.isImageFile(clip.path))
+          const PopupMenuItem(
+            value: 'remove_green_clip',
+            child: Row(children: [
+              Icon(Icons.auto_fix_high_rounded,
+                  size: 15, color: Color(0xFF4ADE80)),
+              SizedBox(width: 8),
+              Text(
+                'Remove Green Screen (Transparent)',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF4ADE80),
+                ),
+              ),
+            ]),
+          ),
         if (target == 'video')
           const PopupMenuItem(
             value: 'move_track_up',
@@ -1379,7 +1425,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
             child: Row(children: [
               Icon(Icons.copy_all_rounded, size: 15, color: Colors.white70),
               SizedBox(width: 8),
-              Text('Duplicate Clip (Ctrl+D / Alt+Drag)', style: TextStyle(fontSize: 12)),
+              Text('Duplicate Clip (Ctrl+Shift+D / Alt+Drag)', style: TextStyle(fontSize: 12)),
             ]),
           ),
         if (clip.hasAudio)
@@ -1427,6 +1473,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
         break;
       case 'split':
         widget.onBladeSplit();
+        break;
+      case 'remove_green_clip':
+        widget.onRemoveClipGreenScreen?.call(clip);
         break;
       case 'move_track_up':
         widget.onMoveClipTrack?.call(clip, 'video', -1);
@@ -1578,6 +1627,25 @@ class _TimelinePanelState extends State<TimelinePanel> {
         globalPos.dy + 1,
       ),
       items: [
+        if (layer.type == 'video' && widget.onRemoveLayerGreenScreen != null) ...[
+          const PopupMenuItem(
+            value: 'remove_green_layer',
+            child: Row(children: [
+              Icon(Icons.auto_fix_high_rounded,
+                  size: 15, color: Color(0xFF4ADE80)),
+              SizedBox(width: 8),
+              Text(
+                'Remove Green Screen (Transparent)',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF4ADE80),
+                ),
+              ),
+            ]),
+          ),
+          const PopupMenuDivider(),
+        ],
         if (layer.type == 'nest' && widget.onUnnestLayer != null)
           const PopupMenuItem(
             value: 'unnest',
@@ -1687,7 +1755,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
             child: Row(children: [
               Icon(Icons.copy_all_rounded, size: 15, color: Colors.white70),
               SizedBox(width: 8),
-              Text('Duplicate Layer (Ctrl+D / Alt+Drag)', style: TextStyle(fontSize: 12)),
+              Text('Duplicate Layer (Ctrl+Shift+D / Alt+Drag)', style: TextStyle(fontSize: 12)),
             ]),
           ),
         const PopupMenuDivider(),
@@ -1731,7 +1799,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
         ),
       ],
     );
-    if (choice == 'unnest') {
+    if (choice == 'remove_green_layer') {
+      widget.onRemoveLayerGreenScreen?.call(idx);
+    } else if (choice == 'unnest') {
       widget.onUnnestLayer?.call(idx);
     } else if (choice == 'nest_selected') {
       final ids = _multiSelectedLayerIds.toList();
@@ -2522,6 +2592,94 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                 ),
                               ),
                             ),
+                          ],
+                          if (widget.onRemoveClipGreenScreen != null ||
+                              widget.onRemoveLayerGreenScreen != null) ...[
+                            const SizedBox(width: 5),
+                            () {
+                              VideoClipItem? selVidClip;
+                              if (widget.selectedClipId != null) {
+                                for (final c in widget.clips) {
+                                  if (c.id == widget.selectedClipId &&
+                                      !FFmpegService.isImageFile(c.path)) {
+                                    selVidClip = c;
+                                    break;
+                                  }
+                                }
+                              }
+                              int selVidLayerIdx = -1;
+                              if (selVidClip == null &&
+                                  widget.selectedLayerId != null) {
+                                for (int i = 0; i < widget.layers.length; i++) {
+                                  if (widget.layers[i].id ==
+                                          widget.selectedLayerId &&
+                                      widget.layers[i].type == 'video') {
+                                    selVidLayerIdx = i;
+                                    break;
+                                  }
+                                }
+                              }
+                              final canKey = !widget.isProcessing &&
+                                  (selVidClip != null || selVidLayerIdx != -1);
+                              return Tooltip(
+                                message: canKey
+                                    ? '1-Click Remove Green Screen from Selected Video (Auto Transparent Overlay)'
+                                    : 'Select any Video Clip (V1 or V2) to 1-Click Remove Green Screen',
+                                child: InkWell(
+                                  onTap: !canKey
+                                      ? null
+                                      : () {
+                                          if (selVidClip != null) {
+                                            widget.onRemoveClipGreenScreen
+                                                ?.call(selVidClip);
+                                          } else if (selVidLayerIdx != -1) {
+                                            widget.onRemoveLayerGreenScreen
+                                                ?.call(selVidLayerIdx);
+                                          }
+                                        },
+                                  borderRadius: BorderRadius.circular(5),
+                                  child: Container(
+                                    height: 20,
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 6),
+                                    decoration: BoxDecoration(
+                                      color: canKey
+                                          ? const Color(0xFF22C55E).withAlpha(36)
+                                          : th.bgSurface,
+                                      borderRadius: BorderRadius.circular(5),
+                                      border: Border.all(
+                                        color: canKey
+                                            ? const Color(0xFF4ADE80)
+                                                .withAlpha(155)
+                                            : th.border,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          Icons.auto_fix_high_rounded,
+                                          size: 11.5,
+                                          color: canKey
+                                              ? const Color(0xFF4ADE80)
+                                              : th.textMuted,
+                                        ),
+                                        const SizedBox(width: 3),
+                                        Text(
+                                          'NoGreen',
+                                          style: TextStyle(
+                                            fontSize: 9.8,
+                                            fontWeight: FontWeight.bold,
+                                            color: canKey
+                                                ? const Color(0xFF86EFAC)
+                                                : th.textMuted,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }(),
                           ],
                           if (_totalMultiSelected > 0) ...[
                             _divider(),
