@@ -2507,7 +2507,7 @@ class FFmpegService {
             vLabel = 'v_fx';
           }
 
-          // 0b. Chroma Key (Green / Blue Screen Removal + Optional Despill)
+          // 0b. Chroma Key (Exact RGB Green / Blue Screen Removal + Optional Despill)
           if (clipEffects != null && clipEffects.chromaKeyEnabled) {
             final ckHex =
                 clipEffects.chromaKeyColor == 'blue' ? '0x0000FF' : '0x00FF00';
@@ -2517,10 +2517,11 @@ class FFmpegService {
                 clipEffects.chromaSimilarity.clamp(0.05, 0.80).toStringAsFixed(2);
             final blend =
                 clipEffects.chromaBlend.clamp(0.0, 0.60).toStringAsFixed(2);
-            final despillPart =
-                clipEffects.chromaDespill ? ',despill=type=$despillType' : '';
+            final despillPart = clipEffects.chromaDespill
+                ? ',despill=type=$despillType:mix=0.45:expand=0,format=rgba'
+                : ',format=rgba';
             filters.add(
-                '[$vLabel]chromakey=$ckHex:$sim:$blend$despillPart[v_ck_alpha]');
+                '[$vLabel]format=rgba,colorkey=$ckHex:$sim:$blend$despillPart[v_ck_alpha]');
             filters.add('color=c=black:s=16x16[ck_bg_raw]');
             filters.add('[ck_bg_raw][v_ck_alpha]scale2ref[ck_bg_s][v_ck_ref]');
             filters.add(
@@ -2715,6 +2716,7 @@ class FFmpegService {
             final imgChain = <String>[
               if (img.type == 'video')
                 'setpts=PTS-STARTPTS+${img.startSec.toStringAsFixed(3)}/TB',
+              'format=rgba',
               'scale=$fitBoxW:$fitBoxH:force_original_aspect_ratio=decrease:flags=bilinear',
             ];
             if (imgFx.chromaKeyEnabled) {
@@ -2726,10 +2728,11 @@ class FFmpegService {
                   imgFx.chromaSimilarity.clamp(0.05, 0.80).toStringAsFixed(2);
               final blend =
                   imgFx.chromaBlend.clamp(0.0, 0.60).toStringAsFixed(2);
-              imgChain.add('chromakey=$ckHex:$sim:$blend');
+              imgChain.add('colorkey=$ckHex:$sim:$blend');
               if (imgFx.chromaDespill) {
-                imgChain.add('despill=type=$despillType');
+                imgChain.add('despill=type=$despillType:mix=0.45:expand=0');
               }
+              imgChain.add('format=rgba');
             }
             if (st.rotation.abs() > 0.1) {
               final rad = (st.rotation * math.pi / 180.0).toStringAsFixed(4);
@@ -2750,11 +2753,12 @@ class FFmpegService {
                     for (final k in imgFx.keyframes) (t: k.timeSec, v: k.yPos)
                   ], timeVar: 't', easing: imgFx.easing)})-h/2'
                 : 'H*${img.yPos.toStringAsFixed(3)}-h/2';
-            final eofAction = img.type == 'video' ? ':eof_action=pass' : '';
+            final eofAction =
+                img.type == 'video' ? ':eof_action=pass:shortest=0' : '';
             filters.add(
               "[$vLabel][$scaledTag]overlay="
               "x='$xPosExpr':"
-              "y='$yPosExpr'$eofAction:"
+              "y='$yPosExpr'$eofAction:format=auto:"
               "enable='between(t,${img.startSec},${img.endSec})'[$nextV]",
             );
             vLabel = nextV;
@@ -5237,6 +5241,136 @@ class FFmpegService {
       hasReferenceAudio: true,
       hasTargetAudio: true,
     );
+  }
+
+
+  /// Samples corner pixels of an imported video via a tiny 16x16 raw RGB frame
+  /// to auto-detect the EXACT chroma green shade (e.g. #00FF00, #00B140, #04F404, studio green).
+  static Future<String> _detectCornerGreenScreenHex(String inputPath) async {
+    try {
+      final dur = await _probeDuration(inputPath);
+      final probeSec = dur > 1.2 ? 0.5 : 0.0;
+      final res = await Process.run(
+        ffmpegPath,
+        [
+          '-v',
+          'error',
+          if (probeSec > 0) ...['-ss', probeSec.toStringAsFixed(2)],
+          '-i',
+          inputPath,
+          '-frames:v',
+          '1',
+          '-vf',
+          'scale=16:16:flags=bilinear,format=rgb24',
+          '-f',
+          'rawvideo',
+          'pipe:1',
+        ],
+        stdoutEncoding: null,
+      ).timeout(const Duration(seconds: 8));
+
+      if (res.exitCode != 0 || res.stdout is! List<int>) return '0x00FF00';
+      final bytes = res.stdout as List<int>;
+      if (bytes.length < 16 * 16 * 3) return '0x00FF00';
+
+      // Sample 4 corner pixels (slightly inset from very border to dodge compression edges)
+      const sampleCoords = <(int, int)>[(1, 1), (14, 1), (1, 14), (14, 14)];
+      int sumR = 0, sumG = 0, sumB = 0, greenHits = 0;
+
+      for (final (x, y) in sampleCoords) {
+        final off = (y * 16 + x) * 3;
+        final r = bytes[off];
+        final g = bytes[off + 1];
+        final b = bytes[off + 2];
+        // Clear green screen pixel: green dominates both red & blue strongly
+        if (g >= 80 && g > r + 30 && g > b + 30) {
+          sumR += r;
+          sumG += g;
+          sumB += b;
+          greenHits++;
+        }
+      }
+
+      if (greenHits >= 2) {
+        final avgR = (sumR ~/ greenHits).clamp(0, 255);
+        final avgG = (sumG ~/ greenHits).clamp(0, 255);
+        final avgB = (sumB ~/ greenHits).clamp(0, 255);
+        String h2(int v) => v.toRadixString(16).padLeft(2, '0').toUpperCase();
+        return '0x${h2(avgR)}${h2(avgG)}${h2(avgB)}';
+      }
+    } catch (_) {}
+    return '0x00FF00';
+  }
+
+  /// 1-Click Remove Green Screen for ANY externally imported green screen video!
+  /// Auto-detects the exact green shade, applies exact RGB FFmpeg colorkey + despill,
+  /// preserves audio (if present), and exports a 100% transparent RGBA `.mov` overlay!
+  static Future<({String outputPath, String detectedHex})>
+      removeVideoGreenScreen(
+    String inputPath, {
+    String? keyColorHex,
+    double similarity = 0.30,
+    double blend = 0.08,
+    bool despill = true,
+    void Function(double progress)? onProgress,
+  }) async {
+    final dur = await _probeDuration(inputPath);
+    final hasAudio = await _probeHasAudio(inputPath);
+    final hex = (keyColorHex != null && keyColorHex.isNotEmpty)
+        ? keyColorHex
+        : await _detectCornerGreenScreenHex(inputPath);
+    final out = _outPath(inputPath, '_transparent', '.mov');
+    final simStr = similarity.clamp(0.08, 0.70).toStringAsFixed(2);
+    final blendStr = blend.clamp(0.0, 0.40).toStringAsFixed(2);
+
+    final vfPrimary = despill
+        ? 'format=rgba,colorkey=$hex:$simStr:$blendStr,despill=type=green:mix=0.45:expand=0,format=rgba'
+        : 'format=rgba,colorkey=$hex:$simStr:$blendStr,format=rgba';
+
+    try {
+      await _runWithProgress(
+        [
+          '-y',
+          '-i',
+          inputPath,
+          '-vf',
+          vfPrimary,
+          '-c:v',
+          'qtrle',
+          '-pix_fmt',
+          'rgba',
+          if (hasAudio) ...['-c:a', 'aac', '-b:a', '192k'] else '-an',
+          out,
+        ],
+        totalDurationSec: dur > 0.1 ? dur : null,
+        onProgress: onProgress,
+      );
+    } catch (_) {
+      // Fallback for minimal FFmpeg builds: PNG RGBA codec without despill
+      await _runWithProgress(
+        [
+          '-y',
+          '-i',
+          inputPath,
+          '-vf',
+          'format=rgba,colorkey=$hex:$simStr:$blendStr,format=rgba',
+          '-c:v',
+          'png',
+          '-pix_fmt',
+          'rgba',
+          if (hasAudio) ...['-c:a', 'aac', '-b:a', '192k'] else '-an',
+          out,
+        ],
+        totalDurationSec: dur > 0.1 ? dur : null,
+        onProgress: onProgress,
+      );
+    }
+
+    if (!File(out).existsSync() || File(out).lengthSync() < 1024) {
+      throw Exception('Failed to generate transparent overlay video.');
+    }
+
+    return (outputPath: out, detectedHex: hex);
   }
 
   /// Extract Frame (JPG)
