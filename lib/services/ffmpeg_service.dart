@@ -3245,9 +3245,9 @@ class FFmpegService {
           if (filters.isNotEmpty) {
             final fcJoined = filters.join(';\n');
             if (filters.length > 6 || fcJoined.length > 2000) {
-              tempFilterScriptDir ??=
+              final fcDir = tempFilterScriptDir ??=
                   Directory.systemTemp.createTempSync('ff_tl_fc_');
-              final fcFile = File(p.join(tempFilterScriptDir!.path, 'filtergraph.txt'));
+              final fcFile = File(p.join(fcDir.path, 'filtergraph.txt'));
               fcFile.writeAsStringSync(fcJoined, encoding: utf8);
               args.addAll(['-filter_complex_script', fcFile.path]);
             } else {
@@ -3318,9 +3318,10 @@ class FFmpegService {
           await tempTlLutDir.delete(recursive: true);
         } catch (_) {}
       }
-      if (tempFilterScriptDir != null && await tempFilterScriptDir.exists()) {
+      final fcDir = tempFilterScriptDir;
+      if (fcDir != null && await fcDir.exists()) {
         try {
-          await tempFilterScriptDir.delete(recursive: true);
+          await fcDir.delete(recursive: true);
         } catch (_) {}
       }
     }
