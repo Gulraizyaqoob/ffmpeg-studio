@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
-/// Editable keyboard shortcut binding (supports single keys like B, S, E OR Ctrl/Shift/Alt combos)
+/// Editable keyboard shortcut binding (supports single keys like V, C, S OR Ctrl/Shift/Alt combos)
 class ShortcutBinding {
   final String id;
   final String label;
@@ -34,10 +34,21 @@ class ShortcutBinding {
   }) {
     if (isCtrl != ctrl || isShift != shift || isAlt != alt) return false;
     if (pressedKey.keyId == keyId) return true;
-    // Also allow Delete key when action is bound to Backspace (with same modifiers)
-    if (id == 'delete_selected' &&
-        keyId == LogicalKeyboardKey.backspace.keyId &&
-        pressedKey == LogicalKeyboardKey.delete) {
+    // Allow Delete <-> Backspace seamlessly for Delete & Ripple Delete actions
+    if ((id == 'delete_selected' || id == 'ripple_delete') &&
+        ((keyId == LogicalKeyboardKey.backspace.keyId &&
+                pressedKey == LogicalKeyboardKey.delete) ||
+            (keyId == LogicalKeyboardKey.delete.keyId &&
+                pressedKey == LogicalKeyboardKey.backspace))) {
+      return true;
+    }
+    // Allow Premiere Pro Ctrl+K alias alongside default Ctrl+B for Split at Playhead
+    if (id == 'blade_split' &&
+        ctrl &&
+        !shift &&
+        !alt &&
+        keyId == LogicalKeyboardKey.keyB.keyId &&
+        pressedKey == LogicalKeyboardKey.keyK) {
       return true;
     }
     // Also allow Numpad Add/Subtract for Zoom In/Out
@@ -83,7 +94,110 @@ class ShortcutRegistry {
   static final List<ShortcutBinding> bindings = _createDefaults();
 
   static List<ShortcutBinding> _createDefaults() => [
-        // Playback
+        // 1. Timeline Tools
+        ShortcutBinding(
+          id: 'tool_select',
+          label: 'Selection / Move Tool',
+          category: 'Timeline Tools',
+          keyId: LogicalKeyboardKey.keyV.keyId,
+        ),
+        ShortcutBinding(
+          id: 'tool_track_forward',
+          label: 'Track Select Forward Tool',
+          category: 'Timeline Tools',
+          keyId: LogicalKeyboardKey.keyA.keyId,
+        ),
+        ShortcutBinding(
+          id: 'tool_ripple_edit',
+          label: 'Ripple Edit Tool (Trim & Close Gap)',
+          category: 'Timeline Tools',
+          keyId: LogicalKeyboardKey.keyB.keyId,
+        ),
+        ShortcutBinding(
+          id: 'tool_razor',
+          label: 'Razor / Blade Tool',
+          category: 'Timeline Tools',
+          keyId: LogicalKeyboardKey.keyC.keyId,
+        ),
+        ShortcutBinding(
+          id: 'tool_hand',
+          label: 'Hand / Pan Timeline Tool',
+          category: 'Timeline Tools',
+          keyId: LogicalKeyboardKey.keyH.keyId,
+        ),
+        ShortcutBinding(
+          id: 'tool_type',
+          label: 'Type / Add Text Tool',
+          category: 'Timeline Tools',
+          keyId: LogicalKeyboardKey.keyT.keyId,
+        ),
+
+        // 2. Editing & Transitions
+        ShortcutBinding(
+          id: 'apply_default_transition',
+          label: 'Apply Default Transition Between Clips',
+          category: 'Editing & Transitions',
+          keyId: LogicalKeyboardKey.keyD.keyId,
+          ctrl: true,
+        ),
+        ShortcutBinding(
+          id: 'blade_split',
+          label: 'Split Clip at Playhead (Also Ctrl+K)',
+          category: 'Editing & Transitions',
+          keyId: LogicalKeyboardKey.keyB.keyId,
+          ctrl: true,
+        ),
+        ShortcutBinding(
+          id: 'ripple_delete',
+          label: 'Ripple Delete (Delete & Close Gap)',
+          category: 'Editing & Transitions',
+          keyId: LogicalKeyboardKey.delete.keyId,
+          shift: true,
+        ),
+        ShortcutBinding(
+          id: 'delete_selected',
+          label: 'Delete Selected Clip / Layer',
+          category: 'Editing & Transitions',
+          keyId: LogicalKeyboardKey.backspace.keyId,
+        ),
+        ShortcutBinding(
+          id: 'copy_selected',
+          label: 'Copy Selected Clip / Layer / Caption',
+          category: 'Editing & Transitions',
+          keyId: LogicalKeyboardKey.keyC.keyId,
+          ctrl: true,
+        ),
+        ShortcutBinding(
+          id: 'paste_at_playhead',
+          label: 'Paste at Playhead',
+          category: 'Editing & Transitions',
+          keyId: LogicalKeyboardKey.keyV.keyId,
+          ctrl: true,
+        ),
+        ShortcutBinding(
+          id: 'duplicate_selected',
+          label: 'Duplicate Selected Clip / Layer',
+          category: 'Editing & Transitions',
+          keyId: LogicalKeyboardKey.keyD.keyId,
+          ctrl: true,
+          shift: true,
+        ),
+        ShortcutBinding(
+          id: 'undo',
+          label: 'Undo',
+          category: 'Editing & Transitions',
+          keyId: LogicalKeyboardKey.keyZ.keyId,
+          ctrl: true,
+        ),
+        ShortcutBinding(
+          id: 'redo',
+          label: 'Redo',
+          category: 'Editing & Transitions',
+          keyId: LogicalKeyboardKey.keyY.keyId,
+          ctrl: true,
+        ),
+
+        // 3. Playback
         ShortcutBinding(
           id: 'play_pause',
           label: 'Play / Pause',
@@ -123,78 +237,122 @@ class ShortcutRegistry {
           keyId: LogicalKeyboardKey.keyM.keyId,
         ),
 
-        // Editing
+        // 4. Timeline & Sync
         ShortcutBinding(
-          id: 'blade_split',
-          label: 'Split Clip at Playhead',
-          category: 'Editing',
-          keyId: LogicalKeyboardKey.keyB.keyId,
+          id: 'toggle_snap',
+          label: 'Toggle Magnetic Snap ON / OFF',
+          category: 'Timeline & Sync',
+          keyId: LogicalKeyboardKey.keyS.keyId,
+        ),
+        ShortcutBinding(
+          id: 'synchronize_tracks',
+          label: 'Synchronize Audio & Video (Waveform)',
+          category: 'Timeline & Sync',
+          keyId: LogicalKeyboardKey.keyS.keyId,
+          shift: true,
+        ),
+        ShortcutBinding(
+          id: 'select_all',
+          label: 'Select All Timeline Items',
+          category: 'Timeline & Sync',
+          keyId: LogicalKeyboardKey.keyA.keyId,
           ctrl: true,
         ),
         ShortcutBinding(
-          id: 'delete_selected',
-          label: 'Delete Selected Clip / Layer',
-          category: 'Editing',
-          keyId: LogicalKeyboardKey.backspace.keyId,
-        ),
-        ShortcutBinding(
-          id: 'undo',
-          label: 'Undo',
-          category: 'Editing',
+          id: 'fit_timeline',
+          label: 'Fit Entire Timeline to Screen',
+          category: 'Timeline & Sync',
           keyId: LogicalKeyboardKey.keyZ.keyId,
-          ctrl: true,
+          shift: true,
         ),
-        ShortcutBinding(
-          id: 'redo',
-          label: 'Redo',
-          category: 'Editing',
-          keyId: LogicalKeyboardKey.keyY.keyId,
-          ctrl: true,
-        ),
-
-        // Timeline & Markers
         ShortcutBinding(
           id: 'add_marker',
           label: 'Add Timeline Marker',
-          category: 'Timeline',
+          category: 'Timeline & Sync',
           keyId: LogicalKeyboardKey.keyM.keyId,
           shift: true,
         ),
         ShortcutBinding(
           id: 'prev_marker',
           label: 'Jump to Previous Marker',
-          category: 'Timeline',
+          category: 'Timeline & Sync',
           keyId: LogicalKeyboardKey.bracketLeft.keyId,
         ),
         ShortcutBinding(
           id: 'next_marker',
           label: 'Jump to Next Marker',
-          category: 'Timeline',
+          category: 'Timeline & Sync',
           keyId: LogicalKeyboardKey.bracketRight.keyId,
         ),
         ShortcutBinding(
           id: 'nest_layers',
           label: 'Nest Selected Layers',
-          category: 'Timeline',
+          category: 'Timeline & Sync',
           keyId: LogicalKeyboardKey.keyG.keyId,
           ctrl: true,
         ),
         ShortcutBinding(
           id: 'zoom_in',
           label: 'Timeline Zoom In',
-          category: 'Timeline',
+          category: 'Timeline & Sync',
           keyId: LogicalKeyboardKey.equal.keyId,
           ctrl: true,
         ),
         ShortcutBinding(
           id: 'zoom_out',
           label: 'Timeline Zoom Out',
-          category: 'Timeline',
+          category: 'Timeline & Sync',
           keyId: LogicalKeyboardKey.minus.keyId,
           ctrl: true,
         ),
 
-        // Project & View
+        // 5. Green Screen & FX
+        ShortcutBinding(
+          id: 'remove_green_screen',
+          label: '1-Click Remove Green Screen (NoGreen)',
+          category: 'Green Screen & FX',
+          keyId: LogicalKeyboardKey.keyG.keyId,
+          ctrl: true,
+          shift: true,
+        ),
+        ShortcutBinding(
+          id: 'auto_color_enhance',
+          label: '1-Click Auto Color Enhance',
+          category: 'Green Screen & FX',
+          keyId: LogicalKeyboardKey.keyC.keyId,
+          ctrl: true,
+          shift: true,
+        ),
+        ShortcutBinding(
+          id: 'toggle_cinematic_bars',
+          label: 'Toggle Cinematic Black Bars',
+          category: 'Green Screen & FX',
+          keyId: LogicalKeyboardKey.keyB.keyId,
+          alt: true,
+        ),
+        ShortcutBinding(
+          id: 'insert_freeze_frame',
+          label: 'Insert Freeze Frame at Playhead',
+          category: 'Green Screen & FX',
+          keyId: LogicalKeyboardKey.keyF.keyId,
+          alt: true,
+        ),
+
+        // 6. Project & View
+        ShortcutBinding(
+          id: 'save_project',
+          label: 'Save Project (.ffproj)',
+          category: 'Project & View',
+          keyId: LogicalKeyboardKey.keyS.keyId,
+          ctrl: true,
+        ),
+        ShortcutBinding(
+          id: 'load_project',
+          label: 'Open / Load Project (.ffproj)',
+          category: 'Project & View',
+          keyId: LogicalKeyboardKey.keyO.keyId,
+          ctrl: true,
+        ),
         ShortcutBinding(
           id: 'export_timeline',
           label: 'Export Timeline',
@@ -278,7 +436,7 @@ class ShortcutRegistry {
         cur.alt != def.alt;
   }
 
-  /// Updates a binding and detects any conflicting shortcut (swaps/replaces cleanly)
+  /// Updates a binding and detects any conflicting shortcut (swaps cleanly so no action breaks)
   static String? updateBinding({
     required String id,
     required int keyId,
@@ -296,7 +454,6 @@ class ShortcutRegistry {
           other.ctrl == ctrl &&
           other.shift == shift &&
           other.alt == alt) {
-        // Swap the old key onto the conflicting action so no action breaks
         conflictLabel = other.label;
         other.keyId = target.keyId;
         other.ctrl = target.ctrl;
@@ -396,6 +553,25 @@ class ShortcutHandler extends StatefulWidget {
   final VoidCallback? onPrevMarker;
   final VoidCallback? onNextMarker;
   final VoidCallback? onNestLayers;
+
+  // New Tool, Transition, Clipboard, Sync, Green Screen & Project Callbacks
+  final void Function(String toolId)? onSelectTimelineTool;
+  final VoidCallback? onApplyDefaultTransition;
+  final VoidCallback? onRippleDelete;
+  final VoidCallback? onCopySelected;
+  final VoidCallback? onPasteAtPlayhead;
+  final VoidCallback? onDuplicateSelected;
+  final VoidCallback? onToggleSnap;
+  final VoidCallback? onSynchronizeTracks;
+  final VoidCallback? onSelectAllTimeline;
+  final VoidCallback? onFitTimeline;
+  final VoidCallback? onRemoveGreenScreen;
+  final VoidCallback? onAutoColorEnhance;
+  final VoidCallback? onToggleCinematicBars;
+  final VoidCallback? onInsertFreezeFrame;
+  final VoidCallback? onSaveProject;
+  final VoidCallback? onLoadProject;
+
   final Widget child;
 
   const ShortcutHandler({
@@ -418,6 +594,22 @@ class ShortcutHandler extends StatefulWidget {
     this.onPrevMarker,
     this.onNextMarker,
     this.onNestLayers,
+    this.onSelectTimelineTool,
+    this.onApplyDefaultTransition,
+    this.onRippleDelete,
+    this.onCopySelected,
+    this.onPasteAtPlayhead,
+    this.onDuplicateSelected,
+    this.onToggleSnap,
+    this.onSynchronizeTracks,
+    this.onSelectAllTimeline,
+    this.onFitTimeline,
+    this.onRemoveGreenScreen,
+    this.onAutoColorEnhance,
+    this.onToggleCinematicBars,
+    this.onInsertFreezeFrame,
+    this.onSaveProject,
+    this.onLoadProject,
     required this.child,
   });
 
@@ -482,14 +674,58 @@ class _ShortcutHandlerState extends State<ShortcutHandler> {
         isAlt: isAlt,
       )) {
         switch (b.id) {
-          case 'play_pause':
-            widget.onPlayPause();
+          // Timeline Tools
+          case 'tool_select':
+            widget.onSelectTimelineTool?.call('select');
+            return true;
+          case 'tool_track_forward':
+            widget.onSelectTimelineTool?.call('trackForward');
+            return true;
+          case 'tool_ripple_edit':
+            widget.onSelectTimelineTool?.call('rippleEdit');
+            return true;
+          case 'tool_razor':
+            widget.onSelectTimelineTool?.call('razor');
+            return true;
+          case 'tool_hand':
+            widget.onSelectTimelineTool?.call('hand');
+            return true;
+          case 'tool_type':
+            widget.onSelectTimelineTool?.call('type');
+            return true;
+
+          // Editing & Transitions
+          case 'apply_default_transition':
+            widget.onApplyDefaultTransition?.call();
             return true;
           case 'blade_split':
             widget.onBladeSplit();
             return true;
+          case 'ripple_delete':
+            widget.onRippleDelete?.call();
+            return true;
           case 'delete_selected':
             widget.onDeleteSelected();
+            return true;
+          case 'copy_selected':
+            widget.onCopySelected?.call();
+            return true;
+          case 'paste_at_playhead':
+            widget.onPasteAtPlayhead?.call();
+            return true;
+          case 'duplicate_selected':
+            widget.onDuplicateSelected?.call();
+            return true;
+          case 'undo':
+            widget.onUndo();
+            return true;
+          case 'redo':
+            widget.onRedo();
+            return true;
+
+          // Playback
+          case 'play_pause':
+            widget.onPlayPause();
             return true;
           case 'prev_frame':
             widget.onSeekBackward();
@@ -506,23 +742,19 @@ class _ShortcutHandlerState extends State<ShortcutHandler> {
           case 'toggle_mute':
             widget.onToggleMute();
             return true;
-          case 'export_timeline':
-            widget.onExportTimeline();
+
+          // Timeline & Sync
+          case 'toggle_snap':
+            widget.onToggleSnap?.call();
             return true;
-          case 'zoom_in':
-            widget.onZoomIn();
+          case 'synchronize_tracks':
+            widget.onSynchronizeTracks?.call();
             return true;
-          case 'zoom_out':
-            widget.onZoomOut();
+          case 'select_all':
+            widget.onSelectAllTimeline?.call();
             return true;
-          case 'undo':
-            widget.onUndo();
-            return true;
-          case 'redo':
-            widget.onRedo();
-            return true;
-          case 'toggle_fullscreen':
-            widget.onToggleFullScreen();
+          case 'fit_timeline':
+            widget.onFitTimeline?.call();
             return true;
           case 'add_marker':
             widget.onAddMarker?.call();
@@ -536,6 +768,40 @@ class _ShortcutHandlerState extends State<ShortcutHandler> {
           case 'nest_layers':
             widget.onNestLayers?.call();
             return true;
+          case 'zoom_in':
+            widget.onZoomIn();
+            return true;
+          case 'zoom_out':
+            widget.onZoomOut();
+            return true;
+
+          // Green Screen & FX
+          case 'remove_green_screen':
+            widget.onRemoveGreenScreen?.call();
+            return true;
+          case 'auto_color_enhance':
+            widget.onAutoColorEnhance?.call();
+            return true;
+          case 'toggle_cinematic_bars':
+            widget.onToggleCinematicBars?.call();
+            return true;
+          case 'insert_freeze_frame':
+            widget.onInsertFreezeFrame?.call();
+            return true;
+
+          // Project & View
+          case 'save_project':
+            widget.onSaveProject?.call();
+            return true;
+          case 'load_project':
+            widget.onLoadProject?.call();
+            return true;
+          case 'export_timeline':
+            widget.onExportTimeline();
+            return true;
+          case 'toggle_fullscreen':
+            widget.onToggleFullScreen();
+            return true;
         }
       }
     }
@@ -547,7 +813,7 @@ class _ShortcutHandlerState extends State<ShortcutHandler> {
   Widget build(BuildContext context) => widget.child;
 }
 
-/// Interactive Keyboard Shortcuts Manager Dialog (View, Search, Edit to Single-Key or Combo & Reset)
+/// Interactive Keyboard Shortcuts Manager Dialog (View, Filter by Category, Search, Edit & Reset)
 Future<void> showShortcutManagerDialog(
   BuildContext context, {
   VoidCallback? onUpdated,
@@ -573,6 +839,7 @@ class _ShortcutManagerDialog extends StatefulWidget {
 class _ShortcutManagerDialogState extends State<_ShortcutManagerDialog> {
   final TextEditingController _searchCtrl = TextEditingController();
   String _query = '';
+  String _selectedCategory = 'All';
   String? _capturingId;
   String? _noticeText;
 
@@ -595,7 +862,7 @@ class _ShortcutManagerDialogState extends State<_ShortcutManagerDialog> {
     setState(() {
       _capturingId = id;
       _noticeText =
-          'Press any single key (e.g. B, S, E) or combination (e.g. Ctrl+B). Press Esc to cancel.';
+          'Press any single key (e.g. V, C, S) or combination (e.g. Ctrl+D). Press Esc to cancel.';
     });
     ShortcutRegistry.isCapturingKey = true;
   }
@@ -648,8 +915,18 @@ class _ShortcutManagerDialogState extends State<_ShortcutManagerDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final allCategories = <String>['All'];
+    for (final b in ShortcutRegistry.bindings) {
+      if (!allCategories.contains(b.category)) {
+        allCategories.add(b.category);
+      }
+    }
+
     final q = _query.trim().toLowerCase();
     final filtered = ShortcutRegistry.bindings.where((b) {
+      if (_selectedCategory != 'All' && b.category != _selectedCategory) {
+        return false;
+      }
       if (q.isEmpty) return true;
       return b.label.toLowerCase().contains(q) ||
           b.category.toLowerCase().contains(q) ||
@@ -683,16 +960,17 @@ class _ShortcutManagerDialogState extends State<_ShortcutManagerDialog> {
                 size: 15, color: Colors.white),
           ),
           const SizedBox(width: 9),
-          const Expanded(
+          Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  'Keyboard Shortcuts',
-                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.bold),
+                  'Keyboard Shortcuts (${ShortcutRegistry.bindings.length})',
+                  style: const TextStyle(
+                      fontSize: 13.5, fontWeight: FontWeight.bold),
                 ),
-                Text(
-                  'Click any key badge to customize (Single key like B / S / E or Ctrl combo)',
+                const Text(
+                  'Click any key badge to customize (Single key like V / C / S or Ctrl+D combo)',
                   style: TextStyle(fontSize: 9.5, color: Colors.white54),
                 ),
               ],
@@ -707,8 +985,8 @@ class _ShortcutManagerDialogState extends State<_ShortcutManagerDialog> {
         ],
       ),
       content: SizedBox(
-        width: 500,
-        height: 430,
+        width: 560,
+        height: 490,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -722,7 +1000,8 @@ class _ShortcutManagerDialogState extends State<_ShortcutManagerDialog> {
                   isDense: true,
                   filled: true,
                   fillColor: const Color(0xFF090E1A),
-                  hintText: 'Search action or key (e.g. Split, Export, B)...',
+                  hintText:
+                      'Search action or key (e.g. Transition, Razor, Green Screen, Ctrl+D)...',
                   hintStyle:
                       const TextStyle(fontSize: 10.5, color: Colors.white38),
                   prefixIcon: const Icon(Icons.search_rounded,
@@ -756,6 +1035,53 @@ class _ShortcutManagerDialogState extends State<_ShortcutManagerDialog> {
                   ),
                 ),
                 onChanged: (v) => setState(() => _query = v),
+              ),
+            ),
+            const SizedBox(height: 7),
+
+            // Category Filter Chips
+            SizedBox(
+              height: 24,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                children: [
+                  for (final cat in allCategories)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 5),
+                      child: InkWell(
+                        onTap: () => setState(() => _selectedCategory = cat),
+                        borderRadius: BorderRadius.circular(5),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: _selectedCategory == cat
+                                ? const Color(0xFF06B6D4).withAlpha(38)
+                                : const Color(0xFF090E1A),
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(
+                              color: _selectedCategory == cat
+                                  ? const Color(0xFF22D3EE)
+                                  : Colors.white12,
+                              width: _selectedCategory == cat ? 1.1 : 0.8,
+                            ),
+                          ),
+                          child: Text(
+                            cat,
+                            style: TextStyle(
+                              fontSize: 9.2,
+                              fontWeight: _selectedCategory == cat
+                                  ? FontWeight.bold
+                                  : FontWeight.w500,
+                              color: _selectedCategory == cat
+                                  ? const Color(0xFF67E8F9)
+                                  : Colors.white60,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
               ),
             ),
 
@@ -809,28 +1135,35 @@ class _ShortcutManagerDialogState extends State<_ShortcutManagerDialog> {
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(color: Colors.white.withAlpha(16)),
                 ),
-                child: ListView(
-                  padding: const EdgeInsets.all(8),
-                  children: [
-                    for (final entry in grouped.entries) ...[
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(4, 4, 4, 5),
+                child: filtered.isEmpty
+                    ? Center(
                         child: Text(
-                          entry.key.toUpperCase(),
+                          'No shortcuts match "$_query"',
                           style: const TextStyle(
-                            fontSize: 9.5,
-                            fontWeight: FontWeight.bold,
-                            letterSpacing: 0.7,
-                            color: Color(0xFF06B6D4),
-                          ),
+                              fontSize: 11.5, color: Colors.white54),
                         ),
+                      )
+                    : ListView(
+                        padding: const EdgeInsets.all(8),
+                        children: [
+                          for (final entry in grouped.entries) ...[
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(4, 4, 4, 5),
+                              child: Text(
+                                entry.key.toUpperCase(),
+                                style: const TextStyle(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.bold,
+                                  letterSpacing: 0.7,
+                                  color: Color(0xFF06B6D4),
+                                ),
+                              ),
+                            ),
+                            for (final b in entry.value) _buildShortcutRow(b),
+                            const SizedBox(height: 6),
+                          ],
+                        ],
                       ),
-                      for (final b in entry.value)
-                        _buildShortcutRow(b),
-                      const SizedBox(height: 6),
-                    ],
-                  ],
-                ),
               ),
             ),
           ],
