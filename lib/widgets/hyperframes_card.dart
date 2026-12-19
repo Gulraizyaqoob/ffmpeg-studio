@@ -894,6 +894,113 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
     }
   }
 
+  /// Renders ONLY ONE selected cartoon scene without running the remaining scenes
+  Future<void> _handleRenderSingleCartoonScene(CartoonSceneSpec scene) async {
+    if (_localBusy || widget.isProcessing) return;
+    final ready =
+        _engineStatus?.isFullyReady ?? HyperFramesService.isEngineInstalledSync;
+    if (!ready) {
+      widget.onStatusUpdate(
+        false,
+        'Please click "Download HyperFrames Engine" above first.',
+        0.0,
+      );
+      return;
+    }
+    final plan = _activeStoryboard;
+    if (plan == null) return;
+
+    final dims = _resolveDimensions();
+    setState(() {
+      _localBusy = true;
+      _localProgress = 0.08;
+      scene.status = 'generating';
+      _localStatus =
+          'Scene ${scene.index}/${plan.scenes.length} ("${scene.title}"): Generating single scene...';
+    });
+    widget.onStatusUpdate(true, _localStatus, 0.08);
+
+    try {
+      final gen = await HyperFramesService.generateCartoonSceneHtml(
+        plan: plan,
+        scene: scene,
+        width: dims.width,
+        height: dims.height,
+        fps: _fps,
+        includeSubtitleBar: _cartoonIncludeCaptions,
+        preferGemini: _cartoonUseGeminiAi,
+        onStatus: (m) {
+          if (mounted) setState(() => _localStatus = m);
+          widget.onStatusUpdate(true, m, 0.28);
+        },
+      );
+      if (HyperFramesService.isCancelRequested) {
+        scene.status = 'pending';
+        if (mounted) {
+          setState(() {
+            _localStatus = 'Single scene render cancelled.';
+            _localProgress = 0.0;
+          });
+        }
+        widget.onStatusUpdate(false, 'Single scene render cancelled.', 0.0);
+        return;
+      }
+
+      scene.generatedHtml = gen.html;
+      scene.usedGemini = gen.usedGemini;
+      scene.status = 'rendering';
+
+      final mp4Path = await HyperFramesService.renderHtmlToVideo(
+        htmlContent: gen.html,
+        durationSec: scene.durationSec,
+        width: dims.width,
+        height: dims.height,
+        fps: _fps,
+        namePrefix: 'cartoon_s${scene.index.toString().padLeft(2, '0')}',
+        onProgress: (msg, prog) {
+          if (!mounted) return;
+          final overall = (0.30 + prog * 0.68).clamp(0.30, 0.98);
+          final label =
+              'Scene ${scene.index} (${(prog * 100).round()}% @ $_fps fps) — ${scene.title}';
+          setState(() {
+            _localStatus = label;
+            _localProgress = overall;
+          });
+          widget.onStatusUpdate(true, label, overall);
+        },
+      );
+
+      scene.renderedPath = mp4Path;
+      scene.status = 'done';
+      final doneMsg =
+          'Scene ${scene.index} Ready ($_fps FPS): ${p.basename(mp4Path)} — Added to Timeline!';
+      if (mounted) {
+        setState(() {
+          _localStatus = doneMsg;
+          _localProgress = 1.0;
+          _localBusy = false;
+        });
+      }
+      widget.onStatusUpdate(false, doneMsg, 1.0);
+      widget.onOutputReady(mp4Path);
+      await widget.onVideoReady(mp4Path, false);
+    } catch (e) {
+      scene.status = 'error';
+      final errMsg = HyperFramesService.isCancelRequested
+          ? 'Single scene render cancelled.'
+          : 'Scene ${scene.index} Error: $e';
+      if (mounted) {
+        setState(() {
+          _localStatus = errMsg;
+          _localProgress = 0.0;
+        });
+      }
+      widget.onStatusUpdate(false, errMsg, 0.0);
+    } finally {
+      if (mounted) setState(() => _localBusy = false);
+    }
+  }
+
   /// Full 1-Click Pipeline: Plans 6-8 consistent scenes (or uses edited storyboard),
   /// codes & renders each 2D SVG cartoon scene sequentially at selected FPS (24/30/60), and joins them on V1!
   Future<void> _handleAutoGenerateAndRenderCartoon({
@@ -2105,7 +2212,19 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
                             ],
                           ),
                         ),
-                        if (!busy)
+                        if (!busy) ...[
+                          Tooltip(
+                            message: 'Render Only Scene ${sc.index}',
+                            child: InkWell(
+                              onTap: () => _handleRenderSingleCartoonScene(sc),
+                              borderRadius: BorderRadius.circular(4),
+                              child: const Padding(
+                                padding: EdgeInsets.all(3),
+                                child: Icon(Icons.play_circle_outline_rounded,
+                                    size: 14, color: Color(0xFF34D399)),
+                              ),
+                            ),
+                          ),
                           Tooltip(
                             message: 'Edit Scene ${sc.index}',
                             child: InkWell(
@@ -2118,6 +2237,7 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
                               ),
                             ),
                           ),
+                        ],
                       ],
                     ),
                   ),
