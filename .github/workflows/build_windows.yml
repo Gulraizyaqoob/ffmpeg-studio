@@ -71,7 +71,7 @@ jobs:
       - name: Build Windows Release
         run: flutter build windows --release
 
-      - name: Bundle FFmpeg, yt-dlp, whisper.cpp & Portable Python
+      - name: Bundle FFmpeg, yt-dlp, whisper.cpp (GPU/CPU) & Portable Python
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -91,12 +91,17 @@ jobs:
           # 2. Bundle yt-dlp
           Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "$releaseDir/yt-dlp.exe" -UseBasicParsing
 
-          # 3. Bundle whisper.cpp
+          # 3. Bundle whisper.cpp (Prefer Vulkan GPU+CPU build if published, fallback to fast x64 CPU build)
           $whisperBundled = $false
           try {
             $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=10" -UseBasicParsing
-            $asset = $releases.assets | Where-Object { $_.name -match "bin-x64\.zip$" } | Select-Object -First 1
+            $allAssets = $releases | ForEach-Object { $_.assets }
+            $asset = $allAssets | Where-Object { $_.name -match "(vulkan.*x64|x64.*vulkan)\.zip$" } | Select-Object -First 1
+            if (-not $asset) {
+              $asset = $allAssets | Where-Object { $_.name -match "whisper-bin-x64\.zip$|bin-x64\.zip$" -and $_.name -notmatch "cublas|cuda" } | Select-Object -First 1
+            }
             if ($asset) {
+              Write-Host "Downloading whisper.cpp asset: $($asset.name)"
               Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "whisper.zip" -UseBasicParsing
               Expand-Archive -Path "whisper.zip" -DestinationPath "whisper_temp" -Force
               Get-ChildItem -Path "whisper_temp" -Include "whisper-cli.exe", "main.exe", "*.dll" -Recurse | Copy-Item -Destination $releaseDir -Force
@@ -108,9 +113,13 @@ jobs:
 
           if (-not $whisperBundled) {
             git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git whisper_src
-            cmake -S whisper_src -B whisper_build -DBUILD_SHARED_LIBS=OFF -DWHISPER_BUILD_EXAMPLES=ON
+            $cmakeArgs = @("-S", "whisper_src", "-B", "whisper_build", "-DBUILD_SHARED_LIBS=OFF", "-DWHISPER_BUILD_EXAMPLES=ON")
+            if ($env:VULKAN_SDK) {
+              $cmakeArgs += "-DGGML_VULKAN=ON"
+            }
+            & cmake @cmakeArgs
             cmake --build whisper_build --config Release -j
-            Get-ChildItem -Path "whisper_build" -Include "whisper-cli.exe", "main.exe" -Recurse | Copy-Item -Destination $releaseDir -Force
+            Get-ChildItem -Path "whisper_build" -Include "whisper-cli.exe", "main.exe", "*.dll" -Recurse | Copy-Item -Destination $releaseDir -Force
           }
 
           # 4. Bundle Offline RNNoise Neural Model (~85 KB) for AI Voice Noise Removal
@@ -131,10 +140,93 @@ jobs:
           & "$pyDir/python.exe" get-pip.py --no-warn-script-location
           & "$pyDir/python.exe" -m pip install --no-warn-script-location kokoro-onnx soundfile edge-tts
 
+      - name: Sign App Executable (Before Packaging)
+        shell: pwsh
+        env:
+          WIN_CERT_BASE64: ${{ secrets.WIN_CERT_BASE64 }}
+          WIN_CERT_PASSWORD: ${{ secrets.WIN_CERT_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WIN_CERT_BASE64) -or [string]::IsNullOrWhiteSpace($env:WIN_CERT_PASSWORD)) {
+            Write-Host "Skipping app signing: WIN_CERT_BASE64 or WIN_CERT_PASSWORD secret is not set yet."
+            exit 0
+          }
+          $ErrorActionPreference = "Stop"
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*\x64\signtool.exe" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $signtool) {
+            Write-Warning "signtool.exe not found in Windows Kits; skipping app signing."
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "ffmpeg_studio_codesign.pfx"
+          try {
+            $cleanB64 = ($env:WIN_CERT_BASE64 -replace '\s+', '')
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($cleanB64))
+            $appExes = Get-ChildItem "build/windows/x64/runner/Release" -Filter "*.exe" |
+              Where-Object { $_.Name -notin @("ffmpeg.exe", "yt-dlp.exe", "whisper-cli.exe", "main.exe") }
+            foreach ($exe in $appExes) {
+              Write-Host "Signing $($exe.Name)..."
+              $signed = $false
+              foreach ($ts in @("http://timestamp.digicert.com", "http://timestamp.sectigo.com")) {
+                & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $env:WIN_CERT_PASSWORD /tr $ts /td SHA256 $exe.FullName
+                if ($LASTEXITCODE -eq 0) { $signed = $true; break }
+              }
+              if (-not $signed) {
+                & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $env:WIN_CERT_PASSWORD $exe.FullName
+                if ($LASTEXITCODE -ne 0) { throw "Failed to sign $($exe.Name)" }
+              }
+            }
+            Write-Host "App executable(s) signed successfully!"
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue }
+          }
+
       - name: Compile Windows Setup Installer (.exe)
         shell: pwsh
         run: |
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer/setup.iss
+
+      - name: Sign Windows Setup Installer (.exe)
+        shell: pwsh
+        env:
+          WIN_CERT_BASE64: ${{ secrets.WIN_CERT_BASE64 }}
+          WIN_CERT_PASSWORD: ${{ secrets.WIN_CERT_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WIN_CERT_BASE64) -or [string]::IsNullOrWhiteSpace($env:WIN_CERT_PASSWORD)) {
+            Write-Host "Skipping installer signing: WIN_CERT_BASE64 or WIN_CERT_PASSWORD secret is not set yet."
+            exit 0
+          }
+          $ErrorActionPreference = "Stop"
+          $installerPath = "installer_output/FFmpegStudio-Setup.exe"
+          if (-not (Test-Path $installerPath)) {
+            throw "Installer not found at $installerPath"
+          }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*\x64\signtool.exe" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $signtool) {
+            Write-Warning "signtool.exe not found in Windows Kits; skipping installer signing."
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "ffmpeg_studio_codesign.pfx"
+          try {
+            $cleanB64 = ($env:WIN_CERT_BASE64 -replace '\s+', '')
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($cleanB64))
+            $signed = $false
+            foreach ($ts in @("http://timestamp.digicert.com", "http://timestamp.sectigo.com")) {
+              & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $env:WIN_CERT_PASSWORD /tr $ts /td SHA256 /d "FFmpeg Studio Pro Setup" $installerPath
+              if ($LASTEXITCODE -eq 0) { $signed = $true; break }
+            }
+            if (-not $signed) {
+              & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $env:WIN_CERT_PASSWORD /d "FFmpeg Studio Pro Setup" $installerPath
+              if ($LASTEXITCODE -ne 0) { throw "Failed to sign $installerPath" }
+            }
+            Write-Host "FFmpegStudio-Setup.exe signed successfully!"
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue }
+          }
 
       - name: Upload Windows Setup Installer to Releases
         uses: softprops/action-gh-release@v2
