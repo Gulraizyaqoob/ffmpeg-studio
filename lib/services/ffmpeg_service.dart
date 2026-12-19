@@ -2448,10 +2448,18 @@ class FFmpegService {
             baseVideo,
           ];
           for (final img in imageLayers) {
-            if (img.type == 'video' && img.sourceOffsetSec > 0.02) {
-              args.addAll(['-ss', img.sourceOffsetSec.toStringAsFixed(3)]);
-            }
             if (img.type == 'video') {
+              final lowerOv = img.content.toLowerCase();
+              // CRITICAL: FFmpeg requires explicit libvpx-vp9/libvpx input decoder to read WebM Alpha!
+              if (lowerOv.endsWith('.webm')) {
+                args.addAll([
+                  '-c:v',
+                  lowerOv.contains('_vp8.webm') ? 'libvpx' : 'libvpx-vp9',
+                ]);
+              }
+              if (img.sourceOffsetSec > 0.02) {
+                args.addAll(['-ss', img.sourceOffsetSec.toStringAsFixed(3)]);
+              }
               final ovDur = (img.endSec - img.startSec).clamp(0.1, 99999.0).toDouble();
               args.addAll(['-t', ovDur.toStringAsFixed(3)]);
             }
@@ -5319,13 +5327,13 @@ class FFmpegService {
     final hex = (keyColorHex != null && keyColorHex.isNotEmpty)
         ? keyColorHex
         : await _detectCornerGreenScreenHex(inputPath);
-    final out = _outPath(inputPath, '_transparent', '.mov');
+    final out = _outPath(inputPath, '_transparent', '.webm');
     final simStr = similarity.clamp(0.08, 0.70).toStringAsFixed(2);
     final blendStr = blend.clamp(0.0, 0.40).toStringAsFixed(2);
 
     final vfPrimary = despill
-        ? 'format=rgba,colorkey=$hex:$simStr:$blendStr,despill=type=green:mix=0.45:expand=0,format=rgba'
-        : 'format=rgba,colorkey=$hex:$simStr:$blendStr,format=rgba';
+        ? 'format=rgba,colorkey=$hex:$simStr:$blendStr,despill=type=green:mix=0.45:expand=0,format=yuva420p'
+        : 'format=rgba,colorkey=$hex:$simStr:$blendStr,format=yuva420p';
 
     try {
       await _runWithProgress(
@@ -5336,29 +5344,51 @@ class FFmpegService {
           '-vf',
           vfPrimary,
           '-c:v',
-          'qtrle',
+          'libvpx-vp9',
           '-pix_fmt',
-          'rgba',
-          if (hasAudio) ...['-c:a', 'aac', '-b:a', '192k'] else '-an',
+          'yuva420p',
+          '-auto-alt-ref',
+          '0',
+          '-b:v',
+          '0',
+          '-crf',
+          '24',
+          '-deadline',
+          'realtime',
+          '-cpu-used',
+          '4',
+          '-row-mt',
+          '1',
+          if (hasAudio) ...['-c:a', 'libopus', '-b:a', '128k'] else '-an',
           out,
         ],
         totalDurationSec: dur > 0.1 ? dur : null,
         onProgress: onProgress,
       );
     } catch (_) {
-      // Fallback for minimal FFmpeg builds: PNG RGBA codec without despill
+      // Compatibility fallback without despill
       await _runWithProgress(
         [
           '-y',
           '-i',
           inputPath,
           '-vf',
-          'format=rgba,colorkey=$hex:$simStr:$blendStr,format=rgba',
+          'format=rgba,colorkey=$hex:$simStr:$blendStr,format=yuva420p',
           '-c:v',
-          'png',
+          'libvpx-vp9',
           '-pix_fmt',
-          'rgba',
-          if (hasAudio) ...['-c:a', 'aac', '-b:a', '192k'] else '-an',
+          'yuva420p',
+          '-auto-alt-ref',
+          '0',
+          '-b:v',
+          '0',
+          '-crf',
+          '24',
+          '-deadline',
+          'realtime',
+          '-cpu-used',
+          '5',
+          if (hasAudio) ...['-c:a', 'libopus', '-b:a', '128k'] else '-an',
           out,
         ],
         totalDurationSec: dur > 0.1 ? dur : null,
