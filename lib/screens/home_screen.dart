@@ -82,6 +82,76 @@ class _MediaPoolItem {
     if (parts.isEmpty) return kind.toUpperCase();
     return parts.join(' • ');
   }
+
+  /// Human-friendly clean display name for clutter-free Resources listing
+  /// (e.g. `broll_01_counter_625224_transparent.webm` -> `B-Roll 01 • Counter`)
+  String get displayName {
+    String capWords(String raw) {
+      return raw
+          .split(RegExp(r'[_\-\s]+'))
+          .where((w) => w.isNotEmpty)
+          .map((w) => w.length == 1
+              ? w.toUpperCase()
+              : '${w[0].toUpperCase()}${w.substring(1)}')
+          .join(' ');
+    }
+
+    final lower = name.toLowerCase();
+    // 1. Auto B-Rolls: broll_01_counter_625224_transparent.webm
+    final brollM = RegExp(
+      r'^broll[_\-](\d+)[_\-]([a-z0-9_\-]+?)(?:[_\-]\d{4,})?(?:[_\-]transparent(?:_vp8)?)?\.[a-z0-9]+$',
+      caseSensitive: false,
+    ).firstMatch(name);
+    if (brollM != null) {
+      final numStr = brollM.group(1)!.padLeft(2, '0');
+      final kindStr = capWords(brollM.group(2)!);
+      return 'B-Roll $numStr • $kindStr';
+    }
+
+    // 2. 2D Cartoon Scenes: cartoon_scene_01_123456.mp4
+    final cartM = RegExp(
+      r'^cartoon[_\-]?scene[_\-]?(\d+)(?:[_\-]([a-z0-9_\-]+?))?(?:[_\-]\d{4,})?\.[a-z0-9]+$',
+      caseSensitive: false,
+    ).firstMatch(name);
+    if (cartM != null) {
+      final numStr = cartM.group(1)!.padLeft(2, '0');
+      final sub = (cartM.group(2) ?? '').trim();
+      return sub.isEmpty
+          ? 'Cartoon Scene $numStr'
+          : 'Scene $numStr • ${capWords(sub)}';
+    }
+
+    // 3. HyperFrames Graphics: hf_subscribe_123456_transparent.webm
+    final hfM = RegExp(
+      r'^hf[_\-]([a-z0-9_\-]+?)(?:[_\-]\d{4,})?(?:[_\-]transparent(?:_vp8)?)?\.[a-z0-9]+$',
+      caseSensitive: false,
+    ).firstMatch(name);
+    if (hfM != null) {
+      return 'HF • ${capWords(hfM.group(1)!)}';
+    }
+
+    // 4. SFX Studio files: sfx_synth_whoosh_12345.wav / sfx_click_12345.mp3
+    final sfxM = RegExp(
+      r'^sfx[_\-](?:synth[_\-])?([a-z0-9_\-]+?)(?:[_\-]\d{4,})?\.[a-z0-9]+$',
+      caseSensitive: false,
+    ).firstMatch(name);
+    if (sfxM != null) {
+      return 'SFX • ${capWords(sfxM.group(1)!)}';
+    }
+
+    // 5. Transparent green-screen stripped videos: clip_transparent.webm -> clip (Alpha)
+    if (lower.endsWith('_transparent_vp8.webm') ||
+        lower.endsWith('_transparent.webm') ||
+        lower.endsWith('_transparent.mov')) {
+      final cleaned = name.replaceFirst(
+        RegExp(r'_transparent(?:_vp8)?\.(?:webm|mov)$', caseSensitive: false),
+        '',
+      );
+      return '$cleaned (Alpha)';
+    }
+
+    return name;
+  }
 }
 
 class _SequenceData {
@@ -279,10 +349,28 @@ class _HomeScreenState extends State<HomeScreen>
   final Map<String, String> _layerFontFamilies = {};
   String? _selectedLayerId;
 
-  // Isolated Project Media Pool (Resources Panel) & Bins (Premiere Pro Style)
+  // Isolated Project Media Pool (Resources Panel) & Smart Auto-Folders (Premiere Pro Style)
+  static const List<String> _autoFolderOrder = [
+    'Videos',
+    'Auto B-Rolls',
+    'Motion Graphics',
+    'Audio & SFX',
+    'Images & SRT',
+    'Main Bin',
+  ];
   final List<_MediaPoolItem> _mediaPool = [];
-  final List<String> _bins = ['Main Bin'];
+  final List<String> _bins = [
+    'Videos',
+    'Auto B-Rolls',
+    'Motion Graphics',
+    'Audio & SFX',
+    'Images & SRT',
+    'Main Bin',
+  ];
   String _activeBinFilter = 'ALL';
+  bool _resourceFolderView = true; // Root shows clean Auto-Folders vs Flat list
+  bool _resourcesExpanded = false; // 1-Click Expand full top width (Premiere ~ style)
+  String? _hoveredResourceId;
   final TextEditingController _resourceSearchController =
       TextEditingController();
   String _resourceSearchQuery = '';
@@ -4832,7 +4920,7 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   void _deleteBin(String binPath) {
-    if (binPath == 'ALL' || binPath == 'Main Bin') return;
+    if (binPath == 'ALL' || _autoFolderOrder.contains(binPath)) return;
     setState(() {
       // Safely move any media items inside this bin or its sub-bins to Main Bin
       int movedCount = 0;
@@ -6263,6 +6351,7 @@ class _HomeScreenState extends State<HomeScreen>
         _statusMessage = 'Project loaded: ${p.basename(projPath)}';
         _showStatusCard = true;
       });
+      _restoreMediaPoolFromTimeline();
       await _syncCaptionFontPreview();
       if (_clips.isNotEmpty) {
         await _loadPreview(_clips.first.path, autoPlay: false);
@@ -6272,8 +6361,112 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+  /// Determines the cleanest Smart Auto-Folder for any imported, generated, or reloaded file
+  String _resolveAutoBinForPath(String path, String kind) {
+    final baseLower = p.basename(path).toLowerCase();
+    final fullLower = path.toLowerCase();
+    if (baseLower.startsWith('broll_') || baseLower.contains('_broll_')) {
+      return 'Auto B-Rolls';
+    }
+    if (kind == 'audio' || baseLower.startsWith('sfx_')) {
+      return 'Audio & SFX';
+    }
+    if (kind == 'image' || kind == 'srt') {
+      return 'Images & SRT';
+    }
+    if (baseLower.startsWith('hf_') ||
+        baseLower.startsWith('cartoon_') ||
+        baseLower.startsWith('scene_') ||
+        baseLower.startsWith('hyperframes_') ||
+        fullLower.contains('hyperframes')) {
+      return 'Motion Graphics';
+    }
+    return 'Videos';
+  }
+
+  /// Collects all media file paths currently used anywhere on the active Timeline (V1, V2+, A1+, Nests, SRT)
+  Set<String> _collectTimelineUsedPaths() {
+    final used = <String>{};
+    for (final c in _clips) {
+      if (c.path.isNotEmpty) used.add(c.path);
+    }
+    void collectLayers(List<TimelineLayer> list) {
+      for (final l in list) {
+        if (l.type == 'nest') {
+          collectLayers(l.nestedChildren);
+        } else if ((l.type == 'video' || l.type == 'image' || l.type == 'audio') &&
+            l.content.isNotEmpty) {
+          used.add(l.content);
+        }
+      }
+    }
+    collectLayers(_layers);
+    if (_activeSrtPath != null && _activeSrtPath!.isNotEmpty) {
+      used.add(_activeSrtPath!);
+    }
+    for (final tr in _extraCaptionTracks) {
+      if (tr.srtPath != null && tr.srtPath!.isNotEmpty) {
+        used.add(tr.srtPath!);
+      }
+    }
+    return used;
+  }
+
+  /// Auto-Restores all project files from V1 Clips, V2+/A2+ Layers (including Nests), and SRTs
+  /// into their Smart Auto-Folders whenever a saved `.ffproj` project is reloaded!
+  void _restoreMediaPoolFromTimeline() {
+    final pathsToRestore = <String>[];
+    final seen = <String>{};
+    void queuePath(String? raw) {
+      if (raw == null || raw.isEmpty) return;
+      if (seen.add(raw) && File(raw).existsSync()) {
+        pathsToRestore.add(raw);
+      }
+    }
+
+    for (final c in _clips) {
+      queuePath(c.path);
+    }
+    void scanLayers(List<TimelineLayer> list) {
+      for (final l in list) {
+        if (l.type == 'nest') {
+          scanLayers(l.nestedChildren);
+        } else if (l.type == 'video' || l.type == 'image' || l.type == 'audio') {
+          queuePath(l.content);
+        }
+      }
+    }
+    scanLayers(_layers);
+    queuePath(_activeSrtPath);
+    for (final tr in _extraCaptionTracks) {
+      queuePath(tr.srtPath);
+    }
+
+    if (pathsToRestore.isEmpty) return;
+    int restored = 0;
+    for (final path in pathsToRestore) {
+      if (!_mediaPool.any((m) => m.path == path)) {
+        _addFileToMediaPool(path, silent: true, forceAutoBin: true);
+        restored++;
+      }
+    }
+    if (restored > 0 && mounted) {
+      setState(() {
+        _activeBinFilter = 'ALL';
+        _resourceFolderView = true;
+        _statusMessage =
+            'Project loaded & restored $restored file(s) into Auto-Folders!';
+        _showStatusCard = true;
+      });
+    }
+  }
+
   /// Adds media ONLY to the Resources Media Pool (does NOT auto-insert into Timeline)
-  void _addFileToMediaPool(String path) {
+  void _addFileToMediaPool(
+    String path, {
+    bool silent = false,
+    bool forceAutoBin = false,
+  }) {
     if (!File(path).existsSync()) return;
     if (_mediaPool.any((m) => m.path == path)) return;
 
@@ -6298,7 +6491,21 @@ class _HomeScreenState extends State<HomeScreen>
       fileBytes = File(path).lengthSync();
     } catch (_) {}
 
-    final targetBin = _activeBinFilter == 'ALL' ? _bins.first : _activeBinFilter;
+    final autoBin = _resolveAutoBinForPath(path, kind);
+    final isGeneratedAutoAsset = autoBin == 'Auto B-Rolls' ||
+        autoBin == 'Motion Graphics' ||
+        baseLower.startsWith('sfx_');
+    final isInsideCustomUserBin = _activeBinFilter != 'ALL' &&
+        !_autoFolderOrder.contains(_activeBinFilter);
+
+    final targetBin = (forceAutoBin || isGeneratedAutoAsset || !isInsideCustomUserBin)
+        ? autoBin
+        : _activeBinFilter;
+
+    if (!_bins.contains(targetBin)) {
+      _bins.add(targetBin);
+    }
+
     final newItem = _MediaPoolItem(
       id: 'res_${DateTime.now().microsecondsSinceEpoch}_${_mediaPool.length}',
       path: path,
@@ -6309,8 +6516,10 @@ class _HomeScreenState extends State<HomeScreen>
     );
     setState(() {
       _mediaPool.add(newItem);
-      _statusMessage =
-          'Imported to Resources: ${p.basename(path)} (Drag to Timeline to use)';
+      if (!silent) {
+        _statusMessage =
+            'Imported to "$targetBin": ${newItem.displayName} (Drag to Timeline)';
+      }
     });
     _probeMediaPoolMetadata(newItem);
   }
@@ -13652,8 +13861,41 @@ class _HomeScreenState extends State<HomeScreen>
   /// Search Bar, Clip Details (Duration, Resolution, FPS, File Size),
   /// Sortable List View + Icon/Grid View, Horizontal & Vertical Scrollbars,
   /// Zoom Slider, Nested Bins, + Sequence & + Black Video.
-  Widget _buildProjectResourcesPanel() {
-    // 1. Filter by Bin
+  ({IconData icon, Color accent}) _folderVisuals(String binPath) {
+    final name = binPath.split('/').last;
+    switch (name) {
+      case 'Videos':
+        return (icon: Icons.video_library_rounded, accent: const Color(0xFF06B6D4));
+      case 'Auto B-Rolls':
+        return (icon: Icons.auto_awesome_motion_rounded, accent: const Color(0xFF4ADE80));
+      case 'Motion Graphics':
+        return (icon: Icons.animation_rounded, accent: const Color(0xFFA855F7));
+      case 'Audio & SFX':
+        return (icon: Icons.library_music_rounded, accent: const Color(0xFF34D399));
+      case 'Images & SRT':
+        return (icon: Icons.collections_rounded, accent: const Color(0xFFFACC15));
+      default:
+        return (icon: Icons.folder_rounded, accent: Colors.amberAccent);
+    }
+  }
+
+  /// Spacious Premiere Pro / CapCut-Inspired Project Resources Panel:
+  /// - Smart Auto-Folders (`Videos`, `Auto B-Rolls`, `Motion Graphics`, `Audio & SFX`, `Images & SRT`)
+  /// - Folders / Flat Toggle + 1-Click Expand (`⤢`) Full-Width Mode
+  /// - Clean Display Names + Used Green Dot + Hover-Only Actions
+  /// - Auto-Restores all files into folders when reloading `.ffproj` projects!
+  Widget _buildProjectResourcesPanel({
+    bool isExpandedMode = false,
+    double? availableWidth,
+  }) {
+    final usedPaths = _collectTimelineUsedPaths();
+    final q = _resourceSearchQuery.trim().toLowerCase();
+    final isFiltering = q.isNotEmpty || _resourceKindFilter != 'all';
+
+    // When searching or filtering by type from ALL, search across ALL folders immediately
+    final showRootFolders =
+        _activeBinFilter == 'ALL' && _resourceFolderView && !isFiltering;
+
     var visibleItems = _activeBinFilter == 'ALL'
         ? List<_MediaPoolItem>.from(_mediaPool)
         : _mediaPool
@@ -13662,7 +13904,6 @@ class _HomeScreenState extends State<HomeScreen>
                 m.binName.startsWith('$_activeBinFilter/'))
             .toList();
 
-    // 2. Filter by Media Type
     if (_resourceKindFilter != 'all') {
       visibleItems = visibleItems.where((m) {
         if (_resourceKindFilter == 'video') {
@@ -13672,11 +13913,10 @@ class _HomeScreenState extends State<HomeScreen>
       }).toList();
     }
 
-    // 3. Filter by Search Query (matches Name, Kind, Resolution, Bin, Extra Info)
-    final q = _resourceSearchQuery.trim().toLowerCase();
     if (q.isNotEmpty) {
       visibleItems = visibleItems.where((m) {
         return m.name.toLowerCase().contains(q) ||
+            m.displayName.toLowerCase().contains(q) ||
             m.kind.toLowerCase().contains(q) ||
             m.resolution.toLowerCase().contains(q) ||
             m.binName.toLowerCase().contains(q) ||
@@ -13684,7 +13924,6 @@ class _HomeScreenState extends State<HomeScreen>
       }).toList();
     }
 
-    // 4. Sort items
     visibleItems.sort((a, b) {
       int cmp;
       switch (_resourceSortBy) {
@@ -13696,25 +13935,53 @@ class _HomeScreenState extends State<HomeScreen>
           break;
         case 'kind':
           cmp = a.kind.compareTo(b.kind);
-          if (cmp == 0) cmp = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+          if (cmp == 0) {
+            cmp = a.displayName
+                .toLowerCase()
+                .compareTo(b.displayName.toLowerCase());
+          }
           break;
         case 'name':
         default:
-          cmp = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+          cmp = a.displayName
+              .toLowerCase()
+              .compareTo(b.displayName.toLowerCase());
           break;
       }
       return _resourceSortAsc ? cmp : -cmp;
     });
 
-    final directSubBins = _activeBinFilter == 'ALL'
-        ? <String>[]
-        : _bins.where((b) {
-            if (!b.startsWith('$_activeBinFilter/')) return false;
-            final rest = b.substring(_activeBinFilter.length + 1);
-            if (rest.contains('/')) return false;
-            if (q.isNotEmpty && !rest.toLowerCase().contains(q)) return false;
-            return true;
-          }).toList();
+    // Root Smart Auto-Folders (only non-empty auto-folders + any user-created custom bins!)
+    final List<String> directSubBins;
+    final List<_MediaPoolItem> itemsToShow;
+    if (showRootFolders) {
+      final rootTopBins = <String>[];
+      for (final b in _bins) {
+        if (b.contains('/')) continue;
+        final isAuto = _autoFolderOrder.contains(b);
+        final hasItems = _mediaPool
+            .any((m) => m.binName == b || m.binName.startsWith('$b/'));
+        if (hasItems || !isAuto) {
+          rootTopBins.add(b);
+        }
+      }
+      directSubBins = rootTopBins;
+      itemsToShow = <_MediaPoolItem>[];
+    } else if (_activeBinFilter == 'ALL') {
+      directSubBins = <String>[];
+      itemsToShow = visibleItems;
+    } else {
+      directSubBins = _bins.where((b) {
+        if (!b.startsWith('$_activeBinFilter/')) return false;
+        final rest = b.substring(_activeBinFilter.length + 1);
+        if (rest.contains('/')) return false;
+        if (q.isNotEmpty && !rest.toLowerCase().contains(q)) return false;
+        return true;
+      }).toList();
+      itemsToShow = visibleItems
+          .where((m) => m.binName == _activeBinFilter || isFiltering)
+          .toList();
+    }
 
     _MediaPoolItem? selectedResItem;
     if (_selectedResourceId != null) {
@@ -13726,7 +13993,7 @@ class _HomeScreenState extends State<HomeScreen>
       }
     }
 
-    final selectedPoolItems = visibleItems
+    final selectedPoolItems = itemsToShow
         .where((m) => _selectedResourceIds.contains(m.id))
         .toList();
     final selectedDraggablePaths = selectedPoolItems
@@ -13734,16 +14001,20 @@ class _HomeScreenState extends State<HomeScreen>
         .map((m) => m.path)
         .toList();
 
-    final isFiltering = q.isNotEmpty || _resourceKindFilter != 'all';
+    final effectivePanelW = isExpandedMode
+        ? (availableWidth ?? 960.0)
+        : _resourcesPanelWidth;
+    final listTableWidth = math.max(effectivePanelW - 10.0, 290.0);
+
     final countLabel = isFiltering
         ? '${visibleItems.length}/${_mediaPool.length}'
-        : '${visibleItems.length} ${visibleItems.length == 1 ? "item" : "items"}';
-
-    final listTableWidth = math.max(_resourcesPanelWidth - 10.0, 340.0);
+        : showRootFolders
+            ? '${directSubBins.length} ${directSubBins.length == 1 ? "folder" : "folders"} • ${_mediaPool.length}'
+            : '${itemsToShow.length}';
 
     final th = StudioTheme.current;
-    final kindLabels = const {
-      'all': 'All Types',
+    const kindLabels = {
+      'all': 'All',
       'video': 'Video',
       'audio': 'Audio',
       'image': 'Image',
@@ -13752,19 +14023,24 @@ class _HomeScreenState extends State<HomeScreen>
     };
 
     return Container(
-      width: _resourcesPanelWidth,
-      margin: const EdgeInsets.fromLTRB(10, 8, 0, 2),
+      width: isExpandedMode ? null : _resourcesPanelWidth,
+      margin: isExpandedMode
+          ? const EdgeInsets.fromLTRB(10, 8, 10, 2)
+          : const EdgeInsets.fromLTRB(10, 8, 0, 2),
       decoration: BoxDecoration(
         color: th.bgPanel,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: th.border),
+        border: Border.all(
+          color: isExpandedMode ? th.accent.withAlpha(150) : th.border,
+          width: isExpandedMode ? 1.3 : 1.0,
+        ),
       ),
       child: Column(
         children: [
-          // 1. SLEEK UNIFIED HEADER (Title + Count + Compact Bin Dropdown + Import Menu)
+          // 1. ULTRA-SLIM SPACIOUS HEADER (29px): Title + Count + Folders/Flat + Bins + Import + Expand
           Container(
-            height: 32,
-            padding: const EdgeInsets.symmetric(horizontal: 8),
+            height: 29,
+            padding: const EdgeInsets.symmetric(horizontal: 7),
             decoration: BoxDecoration(
               color: th.bgHeader,
               borderRadius:
@@ -13774,11 +14050,11 @@ class _HomeScreenState extends State<HomeScreen>
             child: Row(
               children: [
                 const Icon(Icons.perm_media_rounded,
-                    size: 13.5, color: Color(0xFF06B6D4)),
-                const SizedBox(width: 5),
+                    size: 13, color: Color(0xFF06B6D4)),
+                const SizedBox(width: 4),
                 const Text(
                   'Resources',
-                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
+                  style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(width: 5),
                 Container(
@@ -13792,10 +14068,10 @@ class _HomeScreenState extends State<HomeScreen>
                   ),
                   child: Text(
                     _selectedResourceIds.length > 1
-                        ? '${_selectedResourceIds.length}/$countLabel'
+                        ? '${_selectedResourceIds.length} sel'
                         : countLabel,
                     style: TextStyle(
-                      fontSize: 9,
+                      fontSize: 8.8,
                       fontFamily: 'Consolas',
                       fontWeight: FontWeight.w600,
                       color: _selectedResourceIds.length > 1
@@ -13805,34 +14081,88 @@ class _HomeScreenState extends State<HomeScreen>
                   ),
                 ),
                 const Spacer(),
-                if (visibleItems.isNotEmpty)
+                // Folders / Flat Quick Switch
+                Tooltip(
+                  message: _resourceFolderView
+                      ? 'Showing Auto-Folders — Click for Flat All-Files View'
+                      : 'Showing Flat List — Click for Auto-Folders View',
+                  child: InkWell(
+                    onTap: () => setState(() {
+                      _resourceFolderView = !_resourceFolderView;
+                      if (_resourceFolderView) _activeBinFilter = 'ALL';
+                    }),
+                    borderRadius: BorderRadius.circular(4),
+                    child: Container(
+                      height: 20,
+                      padding: const EdgeInsets.symmetric(horizontal: 5),
+                      decoration: BoxDecoration(
+                        color: _resourceFolderView
+                            ? Colors.amberAccent.withAlpha(24)
+                            : th.bgSurface,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(
+                          color: _resourceFolderView
+                              ? Colors.amberAccent.withAlpha(110)
+                              : th.border,
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _resourceFolderView
+                                ? Icons.folder_rounded
+                                : Icons.format_list_bulleted_rounded,
+                            size: 10.5,
+                            color: _resourceFolderView
+                                ? Colors.amberAccent
+                                : th.textMuted,
+                          ),
+                          const SizedBox(width: 2.5),
+                          Text(
+                            _resourceFolderView ? 'Folders' : 'Flat',
+                            style: TextStyle(
+                              fontSize: 8.8,
+                              fontWeight: FontWeight.w600,
+                              color: _resourceFolderView
+                                  ? Colors.amberAccent
+                                  : th.textPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                if (itemsToShow.isNotEmpty)
                   Tooltip(
-                    message: _selectedResourceIds.length == visibleItems.length
+                    message: _selectedResourceIds.length == itemsToShow.length
                         ? 'Clear Selection'
-                        : 'Select All Visible (${visibleItems.length})',
+                        : 'Select All (${itemsToShow.length})',
                     child: InkWell(
                       onTap: () {
                         setState(() {
                           if (_selectedResourceIds.length ==
-                              visibleItems.length) {
+                              itemsToShow.length) {
                             _selectedResourceIds.clear();
                             _selectedResourceId = null;
                           } else {
                             _selectedResourceIds
                               ..clear()
-                              ..addAll(visibleItems.map((m) => m.id));
-                            _selectedResourceId = visibleItems.first.id;
+                              ..addAll(itemsToShow.map((m) => m.id));
+                            _selectedResourceId = itemsToShow.first.id;
                           }
                         });
                       },
                       borderRadius: BorderRadius.circular(4),
                       child: Padding(
-                        padding: const EdgeInsets.all(3),
+                        padding: const EdgeInsets.all(2.5),
                         child: Icon(
-                          _selectedResourceIds.length == visibleItems.length
+                          _selectedResourceIds.length == itemsToShow.length
                               ? Icons.deselect_rounded
                               : Icons.select_all_rounded,
-                          size: 13.5,
+                          size: 13,
                           color: _selectedResourceIds.length > 1
                               ? const Color(0xFF22D3EE)
                               : Colors.white54,
@@ -13840,10 +14170,10 @@ class _HomeScreenState extends State<HomeScreen>
                       ),
                     ),
                   ),
-                const SizedBox(width: 4),
-                // Compact Bin Switcher + New/Sub/Delete Bin Menu (Saves a full 34px row!)
+                const SizedBox(width: 3),
+                // Compact Bin Manager Menu
                 PopupMenuButton<String>(
-                  tooltip: 'Switch Bin or Create / Manage Bins',
+                  tooltip: 'Jump to Folder or Create / Manage Bins',
                   color: th.bgPanel,
                   onSelected: (val) {
                     if (val == '__new_bin__') {
@@ -13868,28 +14198,35 @@ class _HomeScreenState extends State<HomeScreen>
                               : Colors.white60,
                         ),
                         const SizedBox(width: 8),
-                        Text('All Bins (${_mediaPool.length})',
+                        Text('All Folders (${_mediaPool.length})',
                             style: const TextStyle(fontSize: 11.5)),
                       ]),
                     ),
                     for (final b in _bins)
-                      PopupMenuItem(
-                        value: b,
-                        child: Row(children: [
-                          Icon(
-                            Icons.folder_rounded,
-                            size: 14,
-                            color: _activeBinFilter == b
-                                ? Colors.amberAccent
-                                : Colors.white54,
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            '${b.contains('/') ? '↳ ' : ''}${b.split('/').last} (${_mediaPool.where((m) => m.binName == b || m.binName.startsWith('$b/')).length})',
-                            style: const TextStyle(fontSize: 11.5),
-                          ),
-                        ]),
-                      ),
+                      () {
+                        final cnt = _mediaPool
+                            .where((m) =>
+                                m.binName == b || m.binName.startsWith('$b/'))
+                            .length;
+                        final fv = _folderVisuals(b);
+                        return PopupMenuItem(
+                          value: b,
+                          child: Row(children: [
+                            Icon(
+                              fv.icon,
+                              size: 14,
+                              color: _activeBinFilter == b
+                                  ? fv.accent
+                                  : fv.accent.withAlpha(180),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              '${b.contains('/') ? '↳ ' : ''}${b.split('/').last} ($cnt)',
+                              style: const TextStyle(fontSize: 11.5),
+                            ),
+                          ]),
+                        );
+                      }(),
                     const PopupMenuDivider(),
                     const PopupMenuItem(
                       value: '__new_bin__',
@@ -13897,7 +14234,8 @@ class _HomeScreenState extends State<HomeScreen>
                         Icon(Icons.create_new_folder_rounded,
                             size: 14, color: Color(0xFF22D3EE)),
                         SizedBox(width: 8),
-                        Text('+ New Bin', style: TextStyle(fontSize: 11.5)),
+                        Text('+ New Folder / Bin',
+                            style: TextStyle(fontSize: 11.5)),
                       ]),
                     ),
                     if (_activeBinFilter != 'ALL')
@@ -13908,13 +14246,13 @@ class _HomeScreenState extends State<HomeScreen>
                               size: 14, color: Color(0xFF22D3EE)),
                           const SizedBox(width: 8),
                           Text(
-                            '+ Sub-Bin in "${_activeBinFilter.split('/').last}"',
+                            '+ Sub-Folder in "${_activeBinFilter.split('/').last}"',
                             style: const TextStyle(fontSize: 11.5),
                           ),
                         ]),
                       ),
                     if (_activeBinFilter != 'ALL' &&
-                        _activeBinFilter != 'Main Bin')
+                        !_autoFolderOrder.contains(_activeBinFilter))
                       PopupMenuItem(
                         value: '__del_bin__',
                         child: Row(children: [
@@ -13930,58 +14268,23 @@ class _HomeScreenState extends State<HomeScreen>
                       ),
                   ],
                   child: Container(
-                    height: 22,
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    height: 20,
+                    padding: const EdgeInsets.symmetric(horizontal: 4.5),
                     decoration: BoxDecoration(
-                      color: _activeBinFilter != 'ALL'
-                          ? Colors.amberAccent.withAlpha(24)
-                          : th.bgSurface,
-                      borderRadius: BorderRadius.circular(5),
-                      border: Border.all(
-                        color: _activeBinFilter != 'ALL'
-                            ? Colors.amberAccent.withAlpha(110)
-                            : th.border,
-                      ),
+                      color: th.bgSurface,
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: th.border),
                     ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.folder_rounded,
-                          size: 11,
-                          color: _activeBinFilter != 'ALL'
-                              ? Colors.amberAccent
-                              : th.textMuted,
-                        ),
-                        const SizedBox(width: 3),
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 68),
-                          child: Text(
-                            _activeBinFilter == 'ALL'
-                                ? 'All Bins'
-                                : _activeBinFilter.split('/').last,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 9.2,
-                              fontWeight: FontWeight.w600,
-                              color: _activeBinFilter != 'ALL'
-                                  ? Colors.amberAccent
-                                  : th.textPrimary,
-                            ),
-                          ),
-                        ),
-                        const Icon(Icons.arrow_drop_down_rounded,
-                            size: 13, color: Colors.white54),
-                      ],
-                    ),
+                    child: const Icon(Icons.create_new_folder_outlined,
+                        size: 12, color: Colors.white70),
                   ),
                 ),
                 const SizedBox(width: 4),
-                // Unified + Import Menu (Video / Audio / Image / SRT / Sequence / Black Video!)
+                // Unified + Import Menu
                 PopupMenuButton<String>(
                   enabled: !_isProcessing,
-                  tooltip: 'Import Media, Video, Audio, Image, SRT or Create Sequence',
+                  tooltip:
+                      'Import Media (Video, Audio, Image, SRT) or New Sequence',
                   color: th.bgPanel,
                   onSelected: (val) {
                     switch (val) {
@@ -14077,11 +14380,11 @@ class _HomeScreenState extends State<HomeScreen>
                     ),
                   ],
                   child: Container(
-                    height: 22,
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    height: 20,
+                    padding: const EdgeInsets.symmetric(horizontal: 5.5),
                     decoration: BoxDecoration(
                       color: const Color(0xFF06B6D4).withAlpha(42),
-                      borderRadius: BorderRadius.circular(5),
+                      borderRadius: BorderRadius.circular(4),
                       border: Border.all(
                           color: const Color(0xFF06B6D4).withAlpha(140)),
                     ),
@@ -14089,12 +14392,12 @@ class _HomeScreenState extends State<HomeScreen>
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Icon(Icons.add_rounded,
-                            size: 13, color: Color(0xFF67E8F9)),
-                        SizedBox(width: 2),
+                            size: 12, color: Color(0xFF67E8F9)),
+                        SizedBox(width: 1.5),
                         Text(
                           'Import',
                           style: TextStyle(
-                            fontSize: 9.5,
+                            fontSize: 9,
                             fontWeight: FontWeight.bold,
                             color: Colors.white,
                           ),
@@ -14103,13 +14406,50 @@ class _HomeScreenState extends State<HomeScreen>
                     ),
                   ),
                 ),
+                const SizedBox(width: 4),
+                // 1-Click Expand / Collapse Resources Panel (Full Top Width!)
+                Tooltip(
+                  message: isExpandedMode
+                      ? 'Restore Normal Side Panel'
+                      : 'Expand Resources Full Width (Spacious View)',
+                  child: InkWell(
+                    onTap: () => setState(
+                        () => _resourcesExpanded = !_resourcesExpanded),
+                    borderRadius: BorderRadius.circular(4),
+                    child: Container(
+                      height: 20,
+                      width: 22,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: isExpandedMode
+                            ? const Color(0xFF06B6D4).withAlpha(55)
+                            : th.bgSurface,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(
+                          color: isExpandedMode
+                              ? const Color(0xFF06B6D4)
+                              : th.border,
+                        ),
+                      ),
+                      child: Icon(
+                        isExpandedMode
+                            ? Icons.close_fullscreen_rounded
+                            : Icons.open_in_full_rounded,
+                        size: 11.5,
+                        color: isExpandedMode
+                            ? const Color(0xFF67E8F9)
+                            : Colors.white70,
+                      ),
+                    ),
+                  ),
+                ),
               ],
             ),
           ),
 
-          // 2. SINGLE SLIM SEARCH + TYPE FILTER BAR (Replaces 3 stacked filter/import rows!)
+          // 2. SLIM SEARCH + TYPE FILTER BAR (24px compact row)
           Container(
-            padding: const EdgeInsets.fromLTRB(7, 5, 7, 5),
+            padding: const EdgeInsets.fromLTRB(6, 4, 6, 4),
             decoration: BoxDecoration(
               color: th.bgPanel,
               border: Border(bottom: BorderSide(color: th.border)),
@@ -14118,22 +14458,22 @@ class _HomeScreenState extends State<HomeScreen>
               children: [
                 Expanded(
                   child: SizedBox(
-                    height: 25,
+                    height: 23,
                     child: TextField(
                       controller: _resourceSearchController,
                       style:
-                          const TextStyle(fontSize: 10.5, color: Colors.white),
+                          const TextStyle(fontSize: 10, color: Colors.white),
                       decoration: InputDecoration(
                         isDense: true,
                         filled: true,
                         fillColor: th.bgInput,
-                        hintText: 'Search media...',
+                        hintText: 'Search media or B-Roll...',
                         hintStyle: const TextStyle(
-                            fontSize: 10, color: Colors.white38),
+                            fontSize: 9.5, color: Colors.white38),
                         prefixIcon: const Icon(Icons.search_rounded,
-                            size: 13.5, color: Colors.white54),
+                            size: 13, color: Colors.white54),
                         prefixIconConstraints:
-                            const BoxConstraints(minWidth: 24, minHeight: 24),
+                            const BoxConstraints(minWidth: 22, minHeight: 22),
                         suffixIcon: _resourceSearchQuery.isNotEmpty
                             ? InkWell(
                                 onTap: () {
@@ -14141,25 +14481,25 @@ class _HomeScreenState extends State<HomeScreen>
                                   setState(() => _resourceSearchQuery = '');
                                 },
                                 child: const Icon(Icons.close_rounded,
-                                    size: 13, color: Colors.white54),
+                                    size: 12.5, color: Colors.white54),
                               )
                             : null,
                         suffixIconConstraints:
-                            const BoxConstraints(minWidth: 22, minHeight: 24),
+                            const BoxConstraints(minWidth: 20, minHeight: 22),
                         contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 6, vertical: 4),
+                            horizontal: 5, vertical: 3),
                         border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(6),
+                          borderRadius: BorderRadius.circular(5),
                           borderSide:
                               BorderSide(color: Colors.white.withAlpha(20)),
                         ),
                         enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(6),
+                          borderRadius: BorderRadius.circular(5),
                           borderSide:
                               BorderSide(color: Colors.white.withAlpha(20)),
                         ),
                         focusedBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(6),
+                          borderRadius: BorderRadius.circular(5),
                           borderSide: const BorderSide(
                               color: Color(0xFF06B6D4), width: 1.1),
                         ),
@@ -14185,13 +14525,13 @@ class _HomeScreenState extends State<HomeScreen>
                       ),
                   ],
                   child: Container(
-                    height: 25,
-                    padding: const EdgeInsets.symmetric(horizontal: 7),
+                    height: 23,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
                     decoration: BoxDecoration(
                       color: _resourceKindFilter != 'all'
                           ? const Color(0xFF06B6D4).withAlpha(32)
                           : th.bgInput,
-                      borderRadius: BorderRadius.circular(6),
+                      borderRadius: BorderRadius.circular(5),
                       border: Border.all(
                         color: _resourceKindFilter != 'all'
                             ? const Color(0xFF06B6D4)
@@ -14203,7 +14543,7 @@ class _HomeScreenState extends State<HomeScreen>
                       children: [
                         Icon(
                           Icons.filter_list_rounded,
-                          size: 12,
+                          size: 11.5,
                           color: _resourceKindFilter != 'all'
                               ? const Color(0xFF22D3EE)
                               : Colors.white60,
@@ -14212,7 +14552,7 @@ class _HomeScreenState extends State<HomeScreen>
                         Text(
                           kindLabels[_resourceKindFilter] ?? 'All',
                           style: TextStyle(
-                            fontSize: 9.5,
+                            fontSize: 9.2,
                             fontWeight: FontWeight.w600,
                             color: _resourceKindFilter != 'all'
                                 ? const Color(0xFF67E8F9)
@@ -14227,19 +14567,55 @@ class _HomeScreenState extends State<HomeScreen>
             ),
           ),
 
+          // 3. ONE-CLICK BACK + BREADCRUMB BAR (Only when inside a Folder!)
           if (_activeBinFilter != 'ALL')
             Container(
               width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3.5),
               decoration: BoxDecoration(
                 color: th.bgHeader,
                 border: Border(bottom: BorderSide(color: th.border)),
               ),
               child: Row(
                 children: [
-                  const Icon(Icons.folder_open_rounded,
-                      size: 11, color: Colors.amberAccent),
-                  const SizedBox(width: 4),
+                  InkWell(
+                    onTap: () {
+                      final slashIdx = _activeBinFilter.lastIndexOf('/');
+                      setState(() {
+                        _activeBinFilter = slashIdx == -1
+                            ? 'ALL'
+                            : _activeBinFilter.substring(0, slashIdx);
+                      });
+                    },
+                    borderRadius: BorderRadius.circular(4),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 5, vertical: 1.5),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF06B6D4).withAlpha(28),
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(
+                            color: const Color(0xFF06B6D4).withAlpha(90)),
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.arrow_back_rounded,
+                              size: 10.5, color: Color(0xFF67E8F9)),
+                          SizedBox(width: 2.5),
+                          Text(
+                            'Back',
+                            style: TextStyle(
+                              fontSize: 8.8,
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFF67E8F9),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
                   Expanded(
                     child: SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
@@ -14249,7 +14625,7 @@ class _HomeScreenState extends State<HomeScreen>
                             onTap: () =>
                                 setState(() => _activeBinFilter = 'ALL'),
                             child: const Text(
-                              'All',
+                              'Folders',
                               style: TextStyle(
                                 fontSize: 9,
                                 color: Color(0xFF06B6D4),
@@ -14265,7 +14641,8 @@ class _HomeScreenState extends State<HomeScreen>
                               acc = i == 0 ? parts[i] : '$acc/${parts[i]}';
                               final target = acc;
                               final isLast = i == parts.length - 1;
-                              widgets.add(const Text(' > ',
+                              final fv = _folderVisuals(target);
+                              widgets.add(const Text(' / ',
                                   style: TextStyle(
                                       fontSize: 9, color: Colors.white38)));
                               widgets.add(InkWell(
@@ -14276,12 +14653,12 @@ class _HomeScreenState extends State<HomeScreen>
                                 child: Text(
                                   parts[i],
                                   style: TextStyle(
-                                    fontSize: 9,
+                                    fontSize: 9.2,
                                     fontWeight: isLast
                                         ? FontWeight.bold
                                         : FontWeight.normal,
                                     color: isLast
-                                        ? Colors.amberAccent
+                                        ? fv.accent
                                         : const Color(0xFF06B6D4),
                                   ),
                                 ),
@@ -14297,12 +14674,12 @@ class _HomeScreenState extends State<HomeScreen>
               ),
             ),
 
-          // MAIN MEDIA AREA: LIST VIEW (Sortable + Horizontal & Vertical Scroll) OR GRID VIEW
+          // 4. MAIN MEDIA AREA: SMART AUTO-FOLDERS / LIST VIEW / GRID VIEW
           Expanded(
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onDoubleTap: _isProcessing ? null : _importAnyResource,
-              child: (visibleItems.isEmpty && directSubBins.isEmpty)
+              child: (itemsToShow.isEmpty && directSubBins.isEmpty)
                   ? Center(
                       child: Padding(
                         padding: const EdgeInsets.all(12),
@@ -14331,7 +14708,7 @@ class _HomeScreenState extends State<HomeScreen>
                             Text(
                               isFiltering
                                   ? 'Clear search or switch filter above'
-                                  : 'Then Drag & Drop items onto Timeline',
+                                  : 'Auto-organizes into Videos, B-Rolls, Audio & Images',
                               textAlign: TextAlign.center,
                               style: const TextStyle(
                                   fontSize: 9, color: Colors.white38),
@@ -14341,17 +14718,28 @@ class _HomeScreenState extends State<HomeScreen>
                       ),
                     )
                   : _resourceViewMode == 'grid'
-                      ? _buildResourcesGridView(directSubBins, visibleItems)
+                      ? _buildResourcesGridView(
+                          directSubBins,
+                          itemsToShow,
+                          usedPaths: usedPaths,
+                          panelWidth: effectivePanelW,
+                        )
                       : _buildResourcesListView(
-                          directSubBins, visibleItems, listTableWidth),
+                          directSubBins,
+                          itemsToShow,
+                          listTableWidth,
+                          usedPaths: usedPaths,
+                          showFolderColumn:
+                              _activeBinFilter == 'ALL' && !showRootFolders,
+                        ),
             ),
           ),
 
-          // SELECTED CLIP(S) DETAILS / MULTI-SELECT ACTION STRIP
+          // 5. SELECTED CLIP(S) DETAILS / MULTI-SELECT ACTION STRIP
           if (selectedPoolItems.length > 1)
             Container(
               width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3.5),
               decoration: BoxDecoration(
                 color: const Color(0xFF06B6D4).withAlpha(24),
                 border: Border(
@@ -14361,15 +14749,15 @@ class _HomeScreenState extends State<HomeScreen>
               child: Row(
                 children: [
                   const Icon(Icons.layers_rounded,
-                      size: 12, color: Color(0xFF22D3EE)),
+                      size: 11.5, color: Color(0xFF22D3EE)),
                   const SizedBox(width: 5),
                   Expanded(
                     child: Text(
-                      '${selectedPoolItems.length} selected (Drag any to Timeline)',
+                      '${selectedPoolItems.length} selected (Drag to Timeline)',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
-                        fontSize: 9.2,
+                        fontSize: 9,
                         fontWeight: FontWeight.bold,
                         color: Color(0xFF67E8F9),
                       ),
@@ -14384,7 +14772,7 @@ class _HomeScreenState extends State<HomeScreen>
                       borderRadius: BorderRadius.circular(4),
                       child: Container(
                         padding: const EdgeInsets.symmetric(
-                            horizontal: 6, vertical: 2),
+                            horizontal: 6, vertical: 1.5),
                         decoration: BoxDecoration(
                           color: const Color(0xFF06B6D4),
                           borderRadius: BorderRadius.circular(4),
@@ -14392,7 +14780,7 @@ class _HomeScreenState extends State<HomeScreen>
                         child: Text(
                           '+ Add ${selectedDraggablePaths.length}',
                           style: const TextStyle(
-                            fontSize: 9,
+                            fontSize: 8.8,
                             fontWeight: FontWeight.bold,
                             color: Colors.black,
                           ),
@@ -14406,7 +14794,7 @@ class _HomeScreenState extends State<HomeScreen>
                       _selectedResourceId = null;
                     }),
                     child: const Icon(Icons.close_rounded,
-                        size: 13, color: Colors.white60),
+                        size: 12.5, color: Colors.white60),
                   ),
                 ],
               ),
@@ -14414,7 +14802,7 @@ class _HomeScreenState extends State<HomeScreen>
           else if (selectedResItem != null)
             Container(
               width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
               decoration: BoxDecoration(
                 color: const Color(0xFF0A1020),
                 border: Border(
@@ -14424,22 +14812,29 @@ class _HomeScreenState extends State<HomeScreen>
               child: Row(
                 children: [
                   Container(
-                    width: 8,
-                    height: 8,
+                    width: 7,
+                    height: 7,
                     decoration: BoxDecoration(
-                      color: _mediaItemVisuals(selectedResItem.kind).labelBox,
-                      borderRadius: BorderRadius.circular(2),
+                      color: usedPaths.contains(selectedResItem.path)
+                          ? const Color(0xFF4ADE80)
+                          : _mediaItemVisuals(selectedResItem.kind).labelBox,
+                      shape: usedPaths.contains(selectedResItem.path)
+                          ? BoxShape.circle
+                          : BoxShape.rectangle,
+                      borderRadius: usedPaths.contains(selectedResItem.path)
+                          ? null
+                          : BorderRadius.circular(2),
                     ),
                   ),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 5),
                   Expanded(
                     child: Text(
-                      '${selectedResItem.name}  •  ${selectedResItem.formattedDuration}  •  ${selectedResItem.specsSummary}'
+                      '${selectedResItem.displayName}  •  ${selectedResItem.formattedDuration}  •  ${selectedResItem.specsSummary}'
                       '${selectedResItem.fileSizeBytes > 0 ? "  •  ${selectedResItem.formattedSize}" : ""}',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
-                        fontSize: 9,
+                        fontSize: 8.8,
                         fontFamily: 'Consolas',
                         color: Colors.white70,
                       ),
@@ -14449,11 +14844,11 @@ class _HomeScreenState extends State<HomeScreen>
               ),
             ),
 
-          // COMPACT SINGLE-ROW BOTTOM TOOLBAR (List/Grid + Zoom + Seq + Black Video + Delete)
+          // 6. COMPACT SINGLE-ROW BOTTOM TOOLBAR (List/Grid + Zoom + Seq + Black + Delete)
           Container(
-            height: 29,
+            height: 27,
             width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 7),
+            padding: const EdgeInsets.symmetric(horizontal: 6),
             decoration: BoxDecoration(
               color: th.bgHeader,
               borderRadius:
@@ -14463,12 +14858,12 @@ class _HomeScreenState extends State<HomeScreen>
             child: Row(
               children: [
                 Tooltip(
-                  message: 'List View (Details)',
+                  message: 'List View',
                   child: InkWell(
                     onTap: () => setState(() => _resourceViewMode = 'list'),
                     borderRadius: BorderRadius.circular(4),
                     child: Container(
-                      padding: const EdgeInsets.all(3),
+                      padding: const EdgeInsets.all(2.5),
                       decoration: BoxDecoration(
                         color: _resourceViewMode == 'list'
                             ? const Color(0xFF06B6D4).withAlpha(45)
@@ -14482,7 +14877,7 @@ class _HomeScreenState extends State<HomeScreen>
                       ),
                       child: Icon(
                         Icons.view_list_rounded,
-                        size: 12.5,
+                        size: 12,
                         color: _resourceViewMode == 'list'
                             ? const Color(0xFF06B6D4)
                             : Colors.white54,
@@ -14490,14 +14885,14 @@ class _HomeScreenState extends State<HomeScreen>
                     ),
                   ),
                 ),
-                const SizedBox(width: 4),
+                const SizedBox(width: 3.5),
                 Tooltip(
-                  message: 'Grid / Thumbnail View',
+                  message: 'Grid / Visual Card View',
                   child: InkWell(
                     onTap: () => setState(() => _resourceViewMode = 'grid'),
                     borderRadius: BorderRadius.circular(4),
                     child: Container(
-                      padding: const EdgeInsets.all(3),
+                      padding: const EdgeInsets.all(2.5),
                       decoration: BoxDecoration(
                         color: _resourceViewMode == 'grid'
                             ? const Color(0xFF06B6D4).withAlpha(45)
@@ -14511,7 +14906,7 @@ class _HomeScreenState extends State<HomeScreen>
                       ),
                       child: Icon(
                         Icons.grid_view_rounded,
-                        size: 12.5,
+                        size: 12,
                         color: _resourceViewMode == 'grid'
                             ? const Color(0xFF06B6D4)
                             : Colors.white54,
@@ -14519,15 +14914,15 @@ class _HomeScreenState extends State<HomeScreen>
                     ),
                   ),
                 ),
-                const SizedBox(width: 5),
+                const SizedBox(width: 4),
                 Expanded(
                   child: SliderTheme(
                     data: const SliderThemeData(
                       trackHeight: 2.0,
                       thumbShape:
-                          RoundSliderThumbShape(enabledThumbRadius: 4.0),
+                          RoundSliderThumbShape(enabledThumbRadius: 3.8),
                       overlayShape:
-                          RoundSliderOverlayShape(overlayRadius: 7),
+                          RoundSliderOverlayShape(overlayRadius: 6.5),
                     ),
                     child: Slider(
                       value: _resourceZoom,
@@ -14539,7 +14934,7 @@ class _HomeScreenState extends State<HomeScreen>
                     ),
                   ),
                 ),
-                const SizedBox(width: 4),
+                const SizedBox(width: 3),
                 Tooltip(
                   message: 'New Sequence (Ratio, Resolution & FPS)',
                   child: InkWell(
@@ -14547,7 +14942,7 @@ class _HomeScreenState extends State<HomeScreen>
                     borderRadius: BorderRadius.circular(4),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 5, vertical: 3),
+                          horizontal: 4.5, vertical: 2),
                       decoration: BoxDecoration(
                         color: th.bgSurface,
                         borderRadius: BorderRadius.circular(4),
@@ -14557,11 +14952,11 @@ class _HomeScreenState extends State<HomeScreen>
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(Icons.video_settings_rounded,
-                              size: 11, color: th.accentSoft),
-                          const SizedBox(width: 2.5),
+                              size: 10.5, color: th.accentSoft),
+                          const SizedBox(width: 2),
                           Text('Seq',
                               style: TextStyle(
-                                  fontSize: 8.8,
+                                  fontSize: 8.5,
                                   fontWeight: FontWeight.w600,
                                   color: th.textPrimary)),
                         ],
@@ -14569,7 +14964,7 @@ class _HomeScreenState extends State<HomeScreen>
                     ),
                   ),
                 ),
-                const SizedBox(width: 4),
+                const SizedBox(width: 3.5),
                 Tooltip(
                   message: 'New Stretchable Black Video / Matte',
                   child: InkWell(
@@ -14577,7 +14972,7 @@ class _HomeScreenState extends State<HomeScreen>
                     borderRadius: BorderRadius.circular(4),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 5, vertical: 3),
+                          horizontal: 4.5, vertical: 2),
                       decoration: BoxDecoration(
                         color: th.bgSurface,
                         borderRadius: BorderRadius.circular(4),
@@ -14587,11 +14982,11 @@ class _HomeScreenState extends State<HomeScreen>
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(Icons.crop_din_rounded,
-                              size: 11, color: th.textMuted),
-                          const SizedBox(width: 2.5),
+                              size: 10.5, color: th.textMuted),
+                          const SizedBox(width: 2),
                           Text('Black',
                               style: TextStyle(
-                                  fontSize: 8.8,
+                                  fontSize: 8.5,
                                   fontWeight: FontWeight.w600,
                                   color: th.textPrimary)),
                         ],
@@ -14599,12 +14994,12 @@ class _HomeScreenState extends State<HomeScreen>
                     ),
                   ),
                 ),
-                const SizedBox(width: 4),
+                const SizedBox(width: 3.5),
                 Tooltip(
                   message: _selectedResourceIds.length > 1
                       ? 'Remove ${_selectedResourceIds.length} selected items from Resources'
                       : (selectedResItem != null
-                          ? 'Remove "${selectedResItem.name}" from Resources'
+                          ? 'Remove "${selectedResItem.displayName}" from Resources'
                           : 'Select item(s) to remove'),
                   child: InkWell(
                     onTap: (_isProcessing ||
@@ -14626,10 +15021,10 @@ class _HomeScreenState extends State<HomeScreen>
                           },
                     borderRadius: BorderRadius.circular(4),
                     child: Padding(
-                      padding: const EdgeInsets.all(3),
+                      padding: const EdgeInsets.all(2.5),
                       child: Icon(
                         Icons.delete_outline_rounded,
-                        size: 13.5,
+                        size: 13,
                         color: (selectedResItem != null ||
                                 _selectedResourceIds.isNotEmpty)
                             ? Colors.redAccent
@@ -14646,109 +15041,101 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  /// Premiere Pro-style Sortable Table List View with BOTH Horizontal & Vertical Scrollbars
+  /// Spacious Sortable List View (Hover-Only Actions give ~100px more space to Clean File Names!)
   Widget _buildResourcesListView(
     List<String> directSubBins,
     List<_MediaPoolItem> visibleItems,
-    double tableWidth,
-  ) {
-    final rowPadV = 4.0 + (_resourceZoom * 5.0);
+    double tableWidth, {
+    required Set<String> usedPaths,
+    bool showFolderColumn = false,
+  }) {
+    final rowPadV = 3.5 + (_resourceZoom * 4.5);
+    final showColumnHeader = visibleItems.isNotEmpty;
+
     return Scrollbar(
-      controller: _resourceHorizontalScrollCtrl,
+      controller: _resourceVerticalScrollCtrl,
       thumbVisibility: true,
-      trackVisibility: true,
-      thickness: 6,
+      thickness: 5,
       radius: const Radius.circular(4),
-      notificationPredicate: (n) => n.metrics.axis == Axis.horizontal,
-      child: SingleChildScrollView(
-        controller: _resourceHorizontalScrollCtrl,
-        scrollDirection: Axis.horizontal,
-        child: SizedBox(
-          width: tableWidth,
-          child: Column(
-            children: [
-              // Sticky Sortable Column Header Row
-              Container(
-                decoration: BoxDecoration(
-                  color: const Color(0xFF0A1020),
-                  border: Border(
-                    bottom: BorderSide(color: Colors.white.withAlpha(20)),
-                  ),
+      child: Column(
+        children: [
+          if (showColumnHeader)
+            Container(
+              height: 22,
+              decoration: BoxDecoration(
+                color: const Color(0xFF0A1020),
+                border: Border(
+                  bottom: BorderSide(color: Colors.white.withAlpha(20)),
                 ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      flex: 4,
-                      child: _resourceSortHeaderCell('Name', 'name', width: 150),
-                    ),
-                    _resourceSortHeaderCell('Dur', 'duration', width: 48),
-                    if (tableWidth >= 430)
-                      _resourceSortHeaderCell('Info', 'kind', width: 96),
-                    if (tableWidth >= 500)
-                      _resourceSortHeaderCell('Size', 'size', width: 52),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    flex: 5,
+                    child: _resourceSortHeaderCell('Name', 'name', width: 120),
+                  ),
+                  if (showFolderColumn && tableWidth >= 460)
                     const SizedBox(
-                      width: 108,
+                      width: 88,
                       child: Padding(
-                        padding:
-                            EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                        padding: EdgeInsets.symmetric(horizontal: 4),
                         child: Text(
-                          'Actions',
-                          textAlign: TextAlign.right,
+                          'Folder',
                           style: TextStyle(
-                            fontSize: 9.5,
+                            fontSize: 9,
                             fontWeight: FontWeight.w600,
                             color: Colors.white54,
                           ),
                         ),
                       ),
                     ),
-                  ],
-                ),
+                  _resourceSortHeaderCell('Dur', 'duration', width: 46),
+                  if (tableWidth >= 430)
+                    _resourceSortHeaderCell('Specs', 'kind', width: 92),
+                  if (tableWidth >= 540)
+                    _resourceSortHeaderCell('Size', 'size', width: 54),
+                ],
               ),
-              // Vertically Scrollable Rows with Visible Scrollbar
-              Expanded(
-                child: Scrollbar(
-                  controller: _resourceVerticalScrollCtrl,
-                  thumbVisibility: true,
-                  thickness: 5,
-                  radius: const Radius.circular(4),
-                  child: ListView(
-                    controller: _resourceVerticalScrollCtrl,
-                    padding: const EdgeInsets.only(bottom: 14),
-                    children: [
-                      for (final sb in directSubBins)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(5, 4, 5, 0),
-                          child: _subBinFolderTile(sb),
-                        ),
-                      for (int i = 0; i < visibleItems.length; i++)
-                        _draggableMediaRow(
-                          visibleItems[i],
-                          i,
-                          rowPadV,
-                          visibleItems,
-                          tableWidth: tableWidth,
-                        ),
-                    ],
+            ),
+          Expanded(
+            child: ListView(
+              controller: _resourceVerticalScrollCtrl,
+              padding: const EdgeInsets.only(bottom: 12),
+              children: [
+                for (final sb in directSubBins)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(6, 5, 6, 0),
+                    child: _subBinFolderTile(sb, usedPaths: usedPaths),
                   ),
-                ),
-              ),
-            ],
+                for (int i = 0; i < visibleItems.length; i++)
+                  _draggableMediaRow(
+                    visibleItems[i],
+                    i,
+                    rowPadV,
+                    visibleItems,
+                    tableWidth: tableWidth,
+                    usedPaths: usedPaths,
+                    showFolderColumn: showFolderColumn,
+                  ),
+              ],
+            ),
           ),
-        ),
+        ],
       ),
     );
   }
 
-  /// Premiere Pro-style Grid / Icon Thumbnail View with Vertical Scrollbar
+  /// Spacious Visual Grid View (Auto-scales up to 5 columns when Expanded!)
   Widget _buildResourcesGridView(
     List<String> directSubBins,
-    List<_MediaPoolItem> visibleItems,
-  ) {
-    final crossAxisCount = _resourceZoom > 0.65
-        ? 1
-        : (_resourcesPanelWidth > 410 && _resourceZoom < 0.35 ? 3 : 2);
-    final aspect = _resourceZoom > 0.65 ? 2.1 : 1.05;
+    List<_MediaPoolItem> visibleItems, {
+    required Set<String> usedPaths,
+    double panelWidth = 360.0,
+  }) {
+    final targetCardW = 115.0 + (_resourceZoom * 110.0);
+    final crossAxisCount =
+        (panelWidth / targetCardW).floor().clamp(1, 6);
+    final aspect = _resourceZoom > 0.72 ? 1.85 : 1.12;
 
     return Scrollbar(
       controller: _resourceVerticalScrollCtrl,
@@ -14761,28 +15148,44 @@ class _HomeScreenState extends State<HomeScreen>
           if (directSubBins.isNotEmpty)
             SliverPadding(
               padding: const EdgeInsets.fromLTRB(6, 6, 6, 2),
-              sliver: SliverList(
+              sliver: SliverGrid(
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount:
+                      panelWidth >= 700 ? 4 : (panelWidth >= 460 ? 2 : 1),
+                  mainAxisSpacing: 6,
+                  crossAxisSpacing: 6,
+                  mainAxisExtent: 46,
+                ),
                 delegate: SliverChildBuilderDelegate(
-                  (ctx, i) => _subBinFolderTile(directSubBins[i]),
+                  (ctx, i) => _subBinFolderTile(
+                    directSubBins[i],
+                    usedPaths: usedPaths,
+                    compactGridCard: true,
+                  ),
                   childCount: directSubBins.length,
                 ),
               ),
             ),
-          SliverPadding(
-            padding: const EdgeInsets.all(6),
-            sliver: SliverGrid(
-              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: crossAxisCount,
-                mainAxisSpacing: 6,
-                crossAxisSpacing: 6,
-                childAspectRatio: aspect,
-              ),
-              delegate: SliverChildBuilderDelegate(
-                (ctx, i) => _draggableMediaCard(visibleItems[i], visibleItems),
-                childCount: visibleItems.length,
+          if (visibleItems.isNotEmpty)
+            SliverPadding(
+              padding: const EdgeInsets.all(6),
+              sliver: SliverGrid(
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: crossAxisCount,
+                  mainAxisSpacing: 6,
+                  crossAxisSpacing: 6,
+                  childAspectRatio: aspect,
+                ),
+                delegate: SliverChildBuilderDelegate(
+                  (ctx, i) => _draggableMediaCard(
+                    visibleItems[i],
+                    visibleItems,
+                    usedPaths: usedPaths,
+                  ),
+                  childCount: visibleItems.length,
+                ),
               ),
             ),
-          ),
         ],
       ),
     );
@@ -14821,12 +15224,12 @@ class _HomeScreenState extends State<HomeScreen>
           _selectedResourceIds.add(item.id);
           _selectedResourceId = item.id;
         }
-        return;
+      } else {
+        _selectedResourceIds
+          ..clear()
+          ..add(item.id);
+        _selectedResourceId = item.id;
       }
-      _selectedResourceIds
-        ..clear()
-        ..add(item.id);
-      _selectedResourceId = item.id;
     });
   }
 
@@ -14834,8 +15237,8 @@ class _HomeScreenState extends State<HomeScreen>
     _MediaPoolItem item,
     List<_MediaPoolItem> visibleItems,
   ) {
-    if (_selectedResourceIds.contains(item.id) &&
-        _selectedResourceIds.length > 1) {
+    if (_selectedResourceIds.length > 1 &&
+        _selectedResourceIds.contains(item.id)) {
       final paths = visibleItems
           .where((m) =>
               _selectedResourceIds.contains(m.id) && m.kind != 'sequence')
@@ -14854,249 +15257,255 @@ class _HomeScreenState extends State<HomeScreen>
     double padV,
     List<_MediaPoolItem> visibleItems, {
     double tableWidth = 350.0,
+    required Set<String> usedPaths,
+    bool showFolderColumn = false,
   }) {
     final vis = _mediaItemVisuals(item.kind);
     final isSelected =
         _selectedResourceIds.contains(item.id) || _selectedResourceId == item.id;
+    final isHovered = _hoveredResourceId == item.id;
+    final isUsed = usedPaths.contains(item.path);
+    final showHoverActions = isHovered || isSelected;
+    final isTransparentOverlay =
+        item.name.toLowerCase().endsWith('_transparent.mov') ||
+            item.name.toLowerCase().endsWith('_transparent.webm') ||
+            item.name.toLowerCase().endsWith('_transparent_vp8.webm');
 
-    final rowContent = GestureDetector(
-      onTap: () => _handleResourceTap(item, visibleItems),
-      onDoubleTap: () {
-        if (item.kind == 'sequence') {
-          final id = item.path.replaceFirst('sequence://', '');
-          _openSequenceById(id);
-        } else if (!_isProcessing) {
-          _addMediaToTimeline(item.path, autoPlay: false);
+    final rowContent = MouseRegion(
+      onEnter: (_) {
+        if (_hoveredResourceId != item.id) {
+          setState(() => _hoveredResourceId = item.id);
         }
       },
-      child: Container(
-        padding: EdgeInsets.symmetric(horizontal: 5, vertical: padV),
-        decoration: BoxDecoration(
-          color: isSelected
-              ? const Color(0xFF06B6D4).withAlpha(36)
-              : (rowIndex.isEven
-                  ? const Color(0xFF0F172A)
-                  : const Color(0xFF121B2E)),
-          border: Border(
-            bottom: BorderSide(color: Colors.white.withAlpha(10)),
-            left: BorderSide(
-              color: isSelected ? const Color(0xFF06B6D4) : Colors.transparent,
-              width: 2.5,
+      onExit: (_) {
+        if (_hoveredResourceId == item.id) {
+          setState(() => _hoveredResourceId = null);
+        }
+      },
+      child: GestureDetector(
+        onTap: () => _handleResourceTap(item, visibleItems),
+        onDoubleTap: () {
+          if (item.kind == 'sequence') {
+            final id = item.path.replaceFirst('sequence://', '');
+            _openSequenceById(id);
+          } else if (!_isProcessing) {
+            _addMediaToTimeline(item.path, autoPlay: false);
+          }
+        },
+        child: Container(
+          padding: EdgeInsets.symmetric(horizontal: 6, vertical: padV),
+          decoration: BoxDecoration(
+            color: isSelected
+                ? const Color(0xFF06B6D4).withAlpha(36)
+                : isHovered
+                    ? Colors.white.withAlpha(14)
+                    : (rowIndex.isEven
+                        ? const Color(0xFF0F172A)
+                        : const Color(0xFF121B2E)),
+            border: Border(
+              bottom: BorderSide(color: Colors.white.withAlpha(10)),
+              left: BorderSide(
+                color:
+                    isSelected ? const Color(0xFF06B6D4) : Colors.transparent,
+                width: 2.5,
+              ),
             ),
           ),
-        ),
-        child: Row(
-          children: [
-            // 1. Color Label Box + Icon + Name (Expands cleanly!)
-            Expanded(
-              flex: 4,
-              child: Row(
-                children: [
-                  Container(
-                    width: 8.5,
-                    height: 8.5,
-                    decoration: BoxDecoration(
-                      color: vis.labelBox.withAlpha(210),
-                      borderRadius: BorderRadius.circular(2),
-                      border: Border.all(color: Colors.white24, width: 0.7),
+          child: Row(
+            children: [
+              // 1. Color Label + Icon + Clean Display Name + Used Green Dot
+              Expanded(
+                flex: 5,
+                child: Row(
+                  children: [
+                    Container(
+                      width: 7.5,
+                      height: 7.5,
+                      decoration: BoxDecoration(
+                        color: vis.labelBox.withAlpha(215),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 5),
-                  Icon(vis.icon, size: 13.5, color: vis.accent),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Tooltip(
-                      message:
-                          '${item.name}\n${item.formattedDuration} • ${item.specsSummary} • ${item.formattedSize}\nBin: ${item.binName}',
-                      child: Text(
-                        item.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 10.8,
-                          fontWeight:
-                              isSelected ? FontWeight.bold : FontWeight.w500,
-                          color: Colors.white,
+                    const SizedBox(width: 5),
+                    Icon(vis.icon, size: 13, color: vis.accent),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Tooltip(
+                        message:
+                            '${item.displayName}\nFile: ${item.name}\n${item.formattedDuration} • ${item.specsSummary} • ${item.formattedSize}\nFolder: ${item.binName}${isUsed ? " • Used on Timeline" : ""}',
+                        child: Text(
+                          item.displayName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 10.6,
+                            fontWeight:
+                                isSelected ? FontWeight.bold : FontWeight.w500,
+                            color: Colors.white,
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                ],
-              ),
-            ),
-            // 2. Duration (48px)
-            SizedBox(
-              width: 48,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 3),
-                child: Text(
-                  item.formattedDuration,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 9.5,
-                    fontFamily: 'Consolas',
-                    color: Colors.white70,
-                  ),
-                ),
-              ),
-            ),
-            // 3. Info / Specs (Shown cleanly when panel >= 430px)
-            if (tableWidth >= 430)
-              SizedBox(
-                width: 96,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 4),
-                  child: Text(
-                    item.specsSummary,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 9,
-                      color: Colors.white54,
-                    ),
-                  ),
-                ),
-              ),
-            // 4. File Size (Shown cleanly when panel >= 500px)
-            if (tableWidth >= 500)
-              SizedBox(
-                width: 52,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 4),
-                  child: Text(
-                    item.formattedSize,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 9,
-                      fontFamily: 'Consolas',
-                      color: Colors.white54,
-                    ),
-                  ),
-                ),
-              ),
-            // 5. Actions (Always visible without horizontal scrolling!)
-            SizedBox(
-              width: 108,
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  if (item.kind == 'image')
-                    Tooltip(
-                      message: 'Remove Background (HD AI)',
-                      child: InkWell(
-                        onTap: _isAnyBusy
-                            ? null
-                            : () => _handleRemoveImageBackground(item.path),
-                        borderRadius: BorderRadius.circular(4),
-                        child: Container(
-                          margin: const EdgeInsets.only(right: 3),
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 4, vertical: 1.5),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFA855F7).withAlpha(42),
-                            borderRadius: BorderRadius.circular(4),
-                            border: Border.all(
-                                color: const Color(0xFFA855F7).withAlpha(130)),
+                    if (isUsed)
+                      const Tooltip(
+                        message: 'Used on Timeline',
+                        child: Padding(
+                          padding: EdgeInsets.only(left: 5, right: 2),
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: Color(0xFF4ADE80),
+                              shape: BoxShape.circle,
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Color(0x884ADE80),
+                                  blurRadius: 4,
+                                ),
+                              ],
+                            ),
+                            child: SizedBox(width: 6.5, height: 6.5),
                           ),
-                          child: const Text(
-                            'NoBG',
-                            style: TextStyle(
-                              fontSize: 8,
-                              fontWeight: FontWeight.bold,
-                              color: Colors.white,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+
+              // 2. Folder Tag (only in Flat wide view when not hovered)
+              if (showFolderColumn && tableWidth >= 460 && !showHoverActions)
+                SizedBox(
+                  width: 88,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: Text(
+                      item.binName.split('/').last,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 8.8,
+                        color: _folderVisuals(item.binName).accent.withAlpha(210),
+                      ),
+                    ),
+                  ),
+                ),
+
+              // 3. Hover-Only Actions OR Clean Duration/Specs/Size Metadata!
+              if (showHoverActions)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (item.kind == 'image')
+                      Tooltip(
+                        message: 'Remove Background (HD AI)',
+                        child: InkWell(
+                          onTap: _isAnyBusy
+                              ? null
+                              : () => _handleRemoveImageBackground(item.path),
+                          borderRadius: BorderRadius.circular(4),
+                          child: Container(
+                            margin: const EdgeInsets.only(right: 3),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 4, vertical: 1.5),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFA855F7).withAlpha(42),
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(
+                                  color: const Color(0xFFA855F7).withAlpha(130)),
+                            ),
+                            child: const Text(
+                              'NoBG',
+                              style: TextStyle(
+                                fontSize: 7.8,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.white,
+                              ),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                  if (item.kind == 'video' &&
-                      (!item.name.toLowerCase().endsWith('_transparent.mov') && !item.name.toLowerCase().endsWith('_transparent.webm') && !item.name.toLowerCase().endsWith('_transparent_vp8.webm')))
-                    Tooltip(
-                      message:
-                          '1-Click Remove Green Screen (Auto Transparent V2 Overlay)',
-                      child: InkWell(
-                        onTap: _isAnyBusy
-                            ? null
-                            : () => _handleRemoveVideoGreenScreen(item.path),
-                        borderRadius: BorderRadius.circular(4),
-                        child: Container(
-                          margin: const EdgeInsets.only(right: 3),
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 4, vertical: 1.5),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF22C55E).withAlpha(42),
-                            borderRadius: BorderRadius.circular(4),
-                            border: Border.all(
-                                color: const Color(0xFF4ADE80).withAlpha(140)),
-                          ),
-                          child: const Text(
-                            'NoGreen',
-                            style: TextStyle(
-                              fontSize: 7.6,
-                              fontWeight: FontWeight.bold,
-                              color: Color(0xFF86EFAC),
+                    if (item.kind == 'video' && !isTransparentOverlay)
+                      Tooltip(
+                        message:
+                            '1-Click Remove Green Screen (Auto Transparent V2)',
+                        child: InkWell(
+                          onTap: _isAnyBusy
+                              ? null
+                              : () => _handleRemoveVideoGreenScreen(item.path),
+                          borderRadius: BorderRadius.circular(4),
+                          child: Container(
+                            margin: const EdgeInsets.only(right: 3),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 4, vertical: 1.5),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF22C55E).withAlpha(42),
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(
+                                  color: const Color(0xFF4ADE80).withAlpha(140)),
+                            ),
+                            child: const Text(
+                              'NoGreen',
+                              style: TextStyle(
+                                fontSize: 7.5,
+                                fontWeight: FontWeight.bold,
+                                color: Color(0xFF86EFAC),
+                              ),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                  if (item.kind == 'sequence')
-                    Tooltip(
-                      message: 'Open / Switch to this Sequence Tab',
-                      child: InkWell(
-                        onTap: _isAnyBusy
-                            ? null
-                            : () {
-                                final id =
-                                    item.path.replaceFirst('sequence://', '');
-                                _openSequenceById(id);
-                              },
-                        borderRadius: BorderRadius.circular(4),
-                        child: Container(
-                          margin: const EdgeInsets.only(right: 3),
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 5, vertical: 1.5),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF06B6D4).withAlpha(32),
-                            borderRadius: BorderRadius.circular(4),
-                            border: Border.all(
-                                color: const Color(0xFF06B6D4).withAlpha(120)),
-                          ),
-                          child: const Text(
-                            'Open',
-                            style: TextStyle(
-                              fontSize: 8,
-                              fontWeight: FontWeight.bold,
-                              color: Color(0xFF06B6D4),
+                    if (item.kind == 'sequence')
+                      Tooltip(
+                        message: 'Open / Switch to this Sequence Tab',
+                        child: InkWell(
+                          onTap: _isAnyBusy
+                              ? null
+                              : () {
+                                  final id =
+                                      item.path.replaceFirst('sequence://', '');
+                                  _openSequenceById(id);
+                                },
+                          borderRadius: BorderRadius.circular(4),
+                          child: Container(
+                            margin: const EdgeInsets.only(right: 3),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 5, vertical: 1.5),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF06B6D4).withAlpha(32),
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(
+                                  color: const Color(0xFF06B6D4).withAlpha(120)),
+                            ),
+                            child: const Text(
+                              'Open',
+                              style: TextStyle(
+                                fontSize: 8,
+                                fontWeight: FontWeight.bold,
+                                color: Color(0xFF06B6D4),
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                    )
-                  else
-                    Tooltip(
-                      message: 'Add to Timeline',
-                      child: InkWell(
-                        onTap: _isProcessing
-                            ? null
-                            : () =>
-                                _addMediaToTimeline(item.path, autoPlay: false),
-                        child: const Padding(
-                          padding: EdgeInsets.all(2),
-                          child: Icon(Icons.add_circle_outline_rounded,
-                              size: 13, color: Color(0xFF06B6D4)),
+                      )
+                    else
+                      Tooltip(
+                        message: 'Add to Timeline',
+                        child: InkWell(
+                          onTap: _isProcessing
+                              ? null
+                              : () => _addMediaToTimeline(item.path,
+                                  autoPlay: false),
+                          child: const Padding(
+                            padding: EdgeInsets.all(2),
+                            child: Icon(Icons.add_circle_outline_rounded,
+                                size: 13.5, color: Color(0xFF06B6D4)),
+                          ),
                         ),
                       ),
-                    ),
-                  if (_bins.length > 1)
                     PopupMenuButton<String>(
                       padding: EdgeInsets.zero,
-                      tooltip: 'Move to Bin',
+                      tooltip: 'Move to Folder',
                       color: const Color(0xFF151E32),
                       icon: const Icon(Icons.drive_file_move_rounded,
-                          size: 12, color: Colors.amberAccent),
+                          size: 12.5, color: Colors.amberAccent),
                       onSelected: (targetBin) =>
                           setState(() => item.binName = targetBin),
                       itemBuilder: (_) => _bins
@@ -15107,26 +15516,83 @@ class _HomeScreenState extends State<HomeScreen>
                               ))
                           .toList(),
                     ),
-                  InkWell(
-                    onTap: _isProcessing
-                        ? null
-                        : () => setState(() {
-                              _mediaPool.removeWhere((m) => m.id == item.id);
-                              _selectedResourceIds.remove(item.id);
-                              if (_selectedResourceId == item.id) {
-                                _selectedResourceId = null;
-                              }
-                            }),
-                    child: const Padding(
-                      padding: EdgeInsets.all(2),
-                      child: Icon(Icons.close_rounded,
-                          size: 12, color: Colors.white38),
+                    Tooltip(
+                      message: 'Remove from Resources',
+                      child: InkWell(
+                        onTap: _isProcessing
+                            ? null
+                            : () => setState(() {
+                                  _mediaPool
+                                      .removeWhere((m) => m.id == item.id);
+                                  _selectedResourceIds.remove(item.id);
+                                  if (_selectedResourceId == item.id) {
+                                    _selectedResourceId = null;
+                                  }
+                                }),
+                        child: const Padding(
+                          padding: EdgeInsets.all(2),
+                          child: Icon(Icons.close_rounded,
+                              size: 12.5, color: Colors.white54),
+                        ),
+                      ),
+                    ),
+                  ],
+                )
+              else ...[
+                SizedBox(
+                  width: 46,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 3),
+                    child: Text(
+                      item.formattedDuration,
+                      maxLines: 1,
+                      textAlign: TextAlign.right,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 9.2,
+                        fontFamily: 'Consolas',
+                        color: Colors.white60,
+                      ),
                     ),
                   ),
-                ],
-              ),
-            ),
-          ],
+                ),
+                if (tableWidth >= 430)
+                  SizedBox(
+                    width: 92,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      child: Text(
+                        item.specsSummary,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 8.8,
+                          color: Colors.white54,
+                        ),
+                      ),
+                    ),
+                  ),
+                if (tableWidth >= 540)
+                  SizedBox(
+                    width: 54,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      child: Text(
+                        item.formattedSize,
+                        maxLines: 1,
+                        textAlign: TextAlign.right,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 8.8,
+                          fontFamily: 'Consolas',
+                          color: Colors.white54,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ],
+          ),
         ),
       ),
     );
@@ -15145,180 +15611,233 @@ class _HomeScreenState extends State<HomeScreen>
 
   Widget _draggableMediaCard(
     _MediaPoolItem item,
-    List<_MediaPoolItem> visibleItems,
-  ) {
+    List<_MediaPoolItem> visibleItems, {
+    required Set<String> usedPaths,
+  }) {
     final vis = _mediaItemVisuals(item.kind);
     final isSelected =
         _selectedResourceIds.contains(item.id) || _selectedResourceId == item.id;
+    final isHovered = _hoveredResourceId == item.id;
+    final isUsed = usedPaths.contains(item.path);
+    final showHoverActions = isHovered || isSelected;
     final canPreviewImage =
         item.kind == 'image' && File(item.path).existsSync();
+    final isTransparentOverlay =
+        item.name.toLowerCase().endsWith('_transparent.mov') ||
+            item.name.toLowerCase().endsWith('_transparent.webm') ||
+            item.name.toLowerCase().endsWith('_transparent_vp8.webm');
 
-    final cardContent = GestureDetector(
-      onTap: () => _handleResourceTap(item, visibleItems),
-      onDoubleTap: () {
-        if (item.kind == 'sequence') {
-          final id = item.path.replaceFirst('sequence://', '');
-          _openSequenceById(id);
-        } else if (!_isProcessing) {
-          _addMediaToTimeline(item.path, autoPlay: false);
+    final cardContent = MouseRegion(
+      onEnter: (_) {
+        if (_hoveredResourceId != item.id) {
+          setState(() => _hoveredResourceId = item.id);
         }
       },
-      child: Container(
-        decoration: BoxDecoration(
-          color: const Color(0xFF0F172A),
-          borderRadius: BorderRadius.circular(7),
-          border: Border.all(
-            color: isSelected
-                ? const Color(0xFF06B6D4)
-                : Colors.white.withAlpha(18),
-            width: isSelected ? 1.5 : 1.0,
+      onExit: (_) {
+        if (_hoveredResourceId == item.id) {
+          setState(() => _hoveredResourceId = null);
+        }
+      },
+      child: GestureDetector(
+        onTap: () => _handleResourceTap(item, visibleItems),
+        onDoubleTap: () {
+          if (item.kind == 'sequence') {
+            final id = item.path.replaceFirst('sequence://', '');
+            _openSequenceById(id);
+          } else if (!_isProcessing) {
+            _addMediaToTimeline(item.path, autoPlay: false);
+          }
+        },
+        child: Container(
+          decoration: BoxDecoration(
+            color: const Color(0xFF0F172A),
+            borderRadius: BorderRadius.circular(7),
+            border: Border.all(
+              color: isSelected
+                  ? const Color(0xFF06B6D4)
+                  : isHovered
+                      ? Colors.white38
+                      : Colors.white.withAlpha(18),
+              width: isSelected ? 1.5 : 1.0,
+            ),
           ),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Expanded(
-              child: ClipRRect(
-                borderRadius:
-                    const BorderRadius.vertical(top: Radius.circular(6)),
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    if (canPreviewImage)
-                      Image.file(File(item.path), fit: BoxFit.cover)
-                    else
-                      Container(
-                        color: const Color(0xFF090E1A),
-                        alignment: Alignment.center,
-                        child: Icon(vis.icon, size: 26, color: vis.accent),
-                      ),
-                    // Top-left label dot
-                    Positioned(
-                      left: 5,
-                      top: 5,
-                      child: Container(
-                        width: 8,
-                        height: 8,
-                        decoration: BoxDecoration(
-                          color: vis.labelBox,
-                          borderRadius: BorderRadius.circular(2),
-                          border: Border.all(color: Colors.black54, width: 0.7),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(
+                child: ClipRRect(
+                  borderRadius:
+                      const BorderRadius.vertical(top: Radius.circular(6)),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      if (canPreviewImage)
+                        Image.file(File(item.path), fit: BoxFit.cover)
+                      else
+                        Container(
+                          color: const Color(0xFF090E1A),
+                          alignment: Alignment.center,
+                          child: Icon(vis.icon, size: 26, color: vis.accent),
                         ),
-                      ),
-                    ),
-                    // Bottom-right duration / type badge
-                    Positioned(
-                      right: 4,
-                      bottom: 4,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 4.5, vertical: 1),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withAlpha(190),
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: Text(
-                          item.formattedDuration,
-                          style: const TextStyle(
-                            fontSize: 8.5,
-                            fontFamily: 'Consolas',
-                            fontWeight: FontWeight.bold,
-                            color: Colors.white,
+                      // Top-left label dot
+                      Positioned(
+                        left: 5,
+                        top: 5,
+                        child: Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: vis.labelBox,
+                            borderRadius: BorderRadius.circular(2),
+                            border:
+                                Border.all(color: Colors.black54, width: 0.7),
                           ),
                         ),
                       ),
+                      // Top-right Used Green Dot
+                      if (isUsed)
+                        const Positioned(
+                          right: 5,
+                          top: 5,
+                          child: Tooltip(
+                            message: 'Used on Timeline',
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: Color(0xFF4ADE80),
+                                shape: BoxShape.circle,
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: Color(0xAA4ADE80),
+                                    blurRadius: 5,
+                                  ),
+                                ],
+                              ),
+                              child: SizedBox(width: 8, height: 8),
+                            ),
+                          ),
+                        ),
+                      // Bottom-right duration / type badge
+                      Positioned(
+                        right: 4,
+                        bottom: 4,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 4.5, vertical: 1),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withAlpha(195),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Text(
+                            item.formattedDuration,
+                            style: const TextStyle(
+                              fontSize: 8.5,
+                              fontFamily: 'Consolas',
+                              fontWeight: FontWeight.bold,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(6, 4, 5, 4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Tooltip(
+                      message: '${item.displayName}\n${item.name}',
+                      child: Text(
+                        item.displayName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 1.5),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            item.specsSummary,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                fontSize: 8, color: Colors.white54),
+                          ),
+                        ),
+                        if (showHoverActions) ...[
+                          if (item.kind == 'image')
+                            InkWell(
+                              onTap: _isAnyBusy
+                                  ? null
+                                  : () =>
+                                      _handleRemoveImageBackground(item.path),
+                              child: Container(
+                                margin: const EdgeInsets.only(right: 3),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 3.5, vertical: 1),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFA855F7).withAlpha(45),
+                                  borderRadius: BorderRadius.circular(3),
+                                ),
+                                child: const Text('NoBG',
+                                    style: TextStyle(
+                                        fontSize: 7.5,
+                                        fontWeight: FontWeight.bold,
+                                        color: Colors.white)),
+                              ),
+                            ),
+                          if (item.kind == 'video' && !isTransparentOverlay)
+                            Tooltip(
+                              message: '1-Click Remove Green Screen',
+                              child: InkWell(
+                                onTap: _isAnyBusy
+                                    ? null
+                                    : () => _handleRemoveVideoGreenScreen(
+                                        item.path),
+                                child: Container(
+                                  margin: const EdgeInsets.only(right: 3),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 3.5, vertical: 1),
+                                  decoration: BoxDecoration(
+                                    color:
+                                        const Color(0xFF22C55E).withAlpha(46),
+                                    borderRadius: BorderRadius.circular(3),
+                                  ),
+                                  child: const Text('NoGreen',
+                                      style: TextStyle(
+                                          fontSize: 7.2,
+                                          fontWeight: FontWeight.bold,
+                                          color: Color(0xFF86EFAC))),
+                                ),
+                              ),
+                            ),
+                          if (item.kind != 'sequence')
+                            InkWell(
+                              onTap: _isProcessing
+                                  ? null
+                                  : () => _addMediaToTimeline(item.path,
+                                      autoPlay: false),
+                              child: const Icon(
+                                  Icons.add_circle_outline_rounded,
+                                  size: 12.5,
+                                  color: Color(0xFF06B6D4)),
+                            ),
+                        ],
+                      ],
                     ),
                   ],
                 ),
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(6, 4, 5, 4),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    item.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 9.5,
-                      fontWeight: FontWeight.w600,
-                      color: Colors.white,
-                    ),
-                  ),
-                  const SizedBox(height: 1.5),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          item.specsSummary,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              fontSize: 8, color: Colors.white54),
-                        ),
-                      ),
-                      if (item.kind == 'image')
-                        InkWell(
-                          onTap: _isAnyBusy
-                              ? null
-                              : () => _handleRemoveImageBackground(item.path),
-                          child: Container(
-                            margin: const EdgeInsets.only(right: 3),
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 3.5, vertical: 1),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFFA855F7).withAlpha(45),
-                              borderRadius: BorderRadius.circular(3),
-                            ),
-                            child: const Text('NoBG',
-                                style: TextStyle(
-                                    fontSize: 7.5,
-                                    fontWeight: FontWeight.bold,
-                                    color: Colors.white)),
-                          ),
-                        ),
-                      if (item.kind == 'video' &&
-                          (!item.name.toLowerCase().endsWith('_transparent.mov') && !item.name.toLowerCase().endsWith('_transparent.webm') && !item.name.toLowerCase().endsWith('_transparent_vp8.webm')))
-                        Tooltip(
-                          message: '1-Click Remove Green Screen (Transparent)',
-                          child: InkWell(
-                            onTap: _isAnyBusy
-                                ? null
-                                : () =>
-                                    _handleRemoveVideoGreenScreen(item.path),
-                            child: Container(
-                              margin: const EdgeInsets.only(right: 3),
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 3.5, vertical: 1),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF22C55E).withAlpha(46),
-                                borderRadius: BorderRadius.circular(3),
-                              ),
-                              child: const Text('NoGreen',
-                                  style: TextStyle(
-                                      fontSize: 7.2,
-                                      fontWeight: FontWeight.bold,
-                                      color: Color(0xFF86EFAC))),
-                            ),
-                          ),
-                        ),
-                      if (item.kind != 'sequence')
-                        InkWell(
-                          onTap: _isProcessing
-                              ? null
-                              : () => _addMediaToTimeline(item.path,
-                                  autoPlay: false),
-                          child: const Icon(Icons.add_circle_outline_rounded,
-                              size: 12, color: Color(0xFF06B6D4)),
-                        ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -15367,7 +15886,7 @@ class _HomeScreenState extends State<HomeScreen>
               child: Text(
                 multiCount > 1
                     ? '$multiCount Selected Items → Timeline'
-                    : '${item.name} (${item.formattedDuration})',
+                    : '${item.displayName} (${item.formattedDuration})',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
@@ -15421,65 +15940,111 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  Widget _subBinFolderTile(String subBinPath) {
+  Widget _subBinFolderTile(
+    String subBinPath, {
+    Set<String> usedPaths = const {},
+    bool compactGridCard = false,
+  }) {
     final shortName = subBinPath.split('/').last;
-    final count = _mediaPool
+    final binItems = _mediaPool
         .where((m) =>
             m.binName == subBinPath || m.binName.startsWith('$subBinPath/'))
-        .length;
+        .toList();
+    final count = binItems.length;
+    final usedCount =
+        binItems.where((m) => usedPaths.contains(m.path)).length;
+    final fv = _folderVisuals(subBinPath);
+    final isProtectedAuto = _autoFolderOrder.contains(subBinPath);
+
     return Container(
-      margin: const EdgeInsets.only(bottom: 4),
+      margin: compactGridCard ? EdgeInsets.zero : const EdgeInsets.only(bottom: 4),
       decoration: BoxDecoration(
-        color: Colors.amberAccent.withAlpha(16),
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: Colors.amberAccent.withAlpha(65)),
+        color: fv.accent.withAlpha(18),
+        borderRadius: BorderRadius.circular(7),
+        border: Border.all(color: fv.accent.withAlpha(72)),
       ),
       child: InkWell(
         onTap: () => setState(() => _activeBinFilter = subBinPath),
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BorderRadius.circular(7),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
           child: Row(
             children: [
-              const Icon(Icons.folder_rounded,
-                  size: 14, color: Colors.amberAccent),
-              const SizedBox(width: 6),
+              Container(
+                width: 24,
+                height: 24,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: fv.accent.withAlpha(32),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Icon(fv.icon, size: 14, color: fv.accent),
+              ),
+              const SizedBox(width: 8),
               Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      shortName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 10.8,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.white,
+                      ),
+                    ),
+                    Text(
+                      '$count ${count == 1 ? "item" : "items"}${usedCount > 0 ? " • $usedCount on timeline" : ""}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 8.6,
+                        color: usedCount > 0
+                            ? const Color(0xFF86EFAC)
+                            : Colors.white54,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                decoration: BoxDecoration(
+                  color: fv.accent.withAlpha(34),
+                  borderRadius: BorderRadius.circular(10),
+                ),
                 child: Text(
-                  '$shortName ($count)',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w600,
-                    color: Colors.amberAccent,
+                  '$count',
+                  style: TextStyle(
+                    fontSize: 9.5,
+                    fontFamily: 'Consolas',
+                    fontWeight: FontWeight.bold,
+                    color: fv.accent,
                   ),
                 ),
               ),
-              Tooltip(
-                message: 'Create Sub-Bin inside "$shortName"',
-                child: InkWell(
-                  onTap: () =>
-                      _showCreateBinDialog(defaultParent: subBinPath),
-                  child: const Padding(
-                    padding: EdgeInsets.all(2),
-                    child: Icon(Icons.create_new_folder_rounded,
-                        size: 12.5, color: Color(0xFF06B6D4)),
+              if (!isProtectedAuto) ...[
+                const SizedBox(width: 4),
+                Tooltip(
+                  message: 'Delete Folder "$shortName"',
+                  child: InkWell(
+                    onTap: () => _deleteBin(subBinPath),
+                    child: const Padding(
+                      padding: EdgeInsets.all(2),
+                      child: Icon(Icons.delete_outline_rounded,
+                          size: 12.5, color: Colors.redAccent),
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 3),
-              Tooltip(
-                message: 'Delete Bin "$shortName"',
-                child: InkWell(
-                  onTap: () => _deleteBin(subBinPath),
-                  child: const Padding(
-                    padding: EdgeInsets.all(2),
-                    child: Icon(Icons.delete_outline_rounded,
-                        size: 12.5, color: Colors.redAccent),
-                  ),
-                ),
-              ),
+              ] else ...[
+                const SizedBox(width: 3),
+                Icon(Icons.chevron_right_rounded,
+                    size: 15, color: fv.accent.withAlpha(180)),
+              ],
             ],
           ),
         ),
@@ -16556,7 +17121,20 @@ class _HomeScreenState extends State<HomeScreen>
                         child: Row(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            if (!_isFullScreen && _showResourcesPanel) ...[
+                            if (!_isFullScreen &&
+                                _showResourcesPanel &&
+                                _resourcesExpanded)
+                              Expanded(
+                                child: _buildProjectResourcesPanel(
+                                  isExpandedMode: true,
+                                  availableWidth:
+                                      (bodyConstraints.maxWidth - 20.0)
+                                          .clamp(400.0, 3840.0),
+                                ),
+                              ),
+                            if (!_isFullScreen &&
+                                _showResourcesPanel &&
+                                !_resourcesExpanded) ...[
                               _buildProjectResourcesPanel(),
                               MouseRegion(
                                 cursor: SystemMouseCursors.resizeLeftRight,
@@ -16588,7 +17166,10 @@ class _HomeScreenState extends State<HomeScreen>
                               ),
                             ],
 
-                            Expanded(
+                            if (_isFullScreen ||
+                                !_showResourcesPanel ||
+                                !_resourcesExpanded)
+                              Expanded(
                               child: Container(
                                 margin: _isFullScreen
                                     ? const EdgeInsets.all(6)
@@ -18033,7 +18614,9 @@ class _HomeScreenState extends State<HomeScreen>
                               ),
                             ),
 
-                            if (!_isFullScreen) ...[
+                            if (!_isFullScreen &&
+                                !(_showResourcesPanel &&
+                                    _resourcesExpanded)) ...[
                               MouseRegion(
                                 cursor: SystemMouseCursors.resizeLeftRight,
                                 child: GestureDetector(
