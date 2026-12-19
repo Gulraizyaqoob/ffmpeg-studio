@@ -422,6 +422,9 @@ class _HomeScreenState extends State<HomeScreen>
   final Map<String, ({List<String> frames, double fps, String sig})>
       _v2OverlayPreviewCache = {};
   final Set<String> _v2OverlayPreviewLoading = {};
+  final List<({TimelineLayer layer, AdvancedEffectsData fx, String sig, String loadKey})>
+      _v2OverlayPreviewQueue = [];
+  int _v2OverlayPreviewActiveWorkers = 0;
 
   final _textController = TextEditingController(text: 'FFmpeg Studio');
   String _textPosition = 'bottom';
@@ -6741,127 +6744,169 @@ class _HomeScreenState extends State<HomeScreen>
   /// displays the ACTUAL transparent animated graphic directly over V1 video — zero green screen!
   void _ensureV2OverlayPreviewFrames(
     TimelineLayer layer,
-    AdvancedEffectsData fx,
-  ) {
+    AdvancedEffectsData fx, {
+    bool prioritize = false,
+  }) {
     if (layer.type != 'video' || !File(layer.content).existsSync()) return;
     final sig =
-        '${layer.content}|${fx.chromaKeyEnabled}|${fx.chromaKeyColor}|${fx.chromaSimilarity.toStringAsFixed(2)}|${fx.chromaBlend.toStringAsFixed(2)}|${fx.chromaDespill}';
+        '${layer.content}|${layer.sourceOffsetSec.toStringAsFixed(2)}|${fx.chromaKeyEnabled}|${fx.chromaKeyColor}|${fx.chromaSimilarity.toStringAsFixed(2)}|${fx.chromaBlend.toStringAsFixed(2)}|${fx.chromaDespill}';
     final existing = _v2OverlayPreviewCache[layer.id];
     if (existing != null && existing.sig == sig) return;
     final loadKey = '${layer.id}|$sig';
-    if (_v2OverlayPreviewLoading.contains(loadKey)) return;
-    _v2OverlayPreviewLoading.add(loadKey);
 
-    () async {
-      try {
-        const previewFps = 10.0;
-        final cacheRoot = Directory(
-          p.join(
-            Directory.systemTemp.path,
-            'ff_studio_v2_prev',
-            'v2_${sig.hashCode.abs()}',
-          ),
-        );
-        if (!cacheRoot.existsSync()) {
-          cacheRoot.createSync(recursive: true);
+    if (_v2OverlayPreviewLoading.contains(loadKey)) {
+      if (prioritize) {
+        final qIdx =
+            _v2OverlayPreviewQueue.indexWhere((e) => e.loadKey == loadKey);
+        if (qIdx > 0) {
+          final item = _v2OverlayPreviewQueue.removeAt(qIdx);
+          _v2OverlayPreviewQueue.insert(0, item);
+        }
+      }
+      return;
+    }
+
+    _v2OverlayPreviewLoading.add(loadKey);
+    final task = (layer: layer, fx: fx, sig: sig, loadKey: loadKey);
+    if (prioritize) {
+      _v2OverlayPreviewQueue.insert(0, task);
+    } else {
+      _v2OverlayPreviewQueue.add(task);
+    }
+    _pumpV2OverlayPreviewQueue();
+  }
+
+  void _pumpV2OverlayPreviewQueue() {
+    while (_v2OverlayPreviewActiveWorkers < 2 &&
+        _v2OverlayPreviewQueue.isNotEmpty) {
+      final job = _v2OverlayPreviewQueue.removeAt(0);
+      _v2OverlayPreviewActiveWorkers++;
+      _runV2OverlayPreviewExtraction(job).whenComplete(() {
+        _v2OverlayPreviewActiveWorkers =
+            math.max(0, _v2OverlayPreviewActiveWorkers - 1);
+        _v2OverlayPreviewLoading.remove(job.loadKey);
+        if (mounted) _pumpV2OverlayPreviewQueue();
+      });
+    }
+  }
+
+  Future<void> _runV2OverlayPreviewExtraction(
+    ({TimelineLayer layer, AdvancedEffectsData fx, String sig, String loadKey})
+        job,
+  ) async {
+    final layer = job.layer;
+    final fx = job.fx;
+    final sig = job.sig;
+    try {
+      const previewFps = 10.0;
+      final cacheRoot = Directory(
+        p.join(
+          Directory.systemTemp.path,
+          'ff_studio_v2_prev',
+          'v2_${sig.hashCode.abs()}',
+        ),
+      );
+      if (!cacheRoot.existsSync()) {
+        cacheRoot.createSync(recursive: true);
+      }
+
+      List<String> existingPngs = cacheRoot
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.toLowerCase().endsWith('.png'))
+          .map((f) => f.path)
+          .toList()
+        ..sort();
+
+      if (existingPngs.isEmpty) {
+        final vfParts = <String>[
+          'fps=${previewFps.round()}',
+          'scale=640:-2:flags=bilinear',
+          'format=rgba',
+        ];
+        if (fx.chromaKeyEnabled) {
+          final ckHex =
+              fx.chromaKeyColor == 'blue' ? '0x0000FF' : '0x00FF00';
+          final sim =
+              fx.chromaSimilarity.clamp(0.05, 0.80).toStringAsFixed(2);
+          final blend =
+              fx.chromaBlend.clamp(0.0, 0.60).toStringAsFixed(2);
+          vfParts.add('colorkey=$ckHex:$sim:$blend');
+          if (fx.chromaDespill) {
+            final dType = fx.chromaKeyColor == 'blue' ? 'blue' : 'green';
+            vfParts.add('despill=type=$dType:mix=0.45:expand=0');
+          }
+          vfParts.add('format=rgba');
         }
 
-        List<String> existingPngs = cacheRoot
+        final outPattern = p.join(cacheRoot.path, 'f_%04d.png');
+        final maxDur =
+            (layer.endSec - layer.startSec).clamp(0.5, 30.0).toDouble();
+        final lowerSrc = layer.content.toLowerCase();
+        final webmDecoderArgs = lowerSrc.endsWith('.webm')
+            ? <String>[
+                '-c:v',
+                lowerSrc.contains('_vp8.webm') ? 'libvpx' : 'libvpx-vp9',
+              ]
+            : const <String>[];
+        final offsetArgs = layer.sourceOffsetSec > 0.02
+            ? <String>['-ss', layer.sourceOffsetSec.toStringAsFixed(2)]
+            : const <String>[];
+
+        var res = await Process.run(FFmpegService.ffmpegPath, [
+          '-y',
+          ...webmDecoderArgs,
+          ...offsetArgs,
+          '-t',
+          maxDur.toStringAsFixed(2),
+          '-i',
+          layer.content,
+          '-vf',
+          vfParts.join(','),
+          '-pix_fmt',
+          'rgba',
+          outPattern,
+        ]).timeout(const Duration(seconds: 30));
+
+        // Fallback without despill if needed
+        if (res.exitCode != 0 && fx.chromaKeyEnabled && fx.chromaDespill) {
+          final simpleVf =
+              vfParts.where((s) => !s.startsWith('despill=')).join(',');
+          await Process.run(FFmpegService.ffmpegPath, [
+            '-y',
+            ...webmDecoderArgs,
+            ...offsetArgs,
+            '-t',
+            maxDur.toStringAsFixed(2),
+            '-i',
+            layer.content,
+            '-vf',
+            simpleVf,
+            '-pix_fmt',
+            'rgba',
+            outPattern,
+          ]).timeout(const Duration(seconds: 30));
+        }
+
+        existingPngs = cacheRoot
             .listSync()
             .whereType<File>()
             .where((f) => f.path.toLowerCase().endsWith('.png'))
             .map((f) => f.path)
             .toList()
           ..sort();
-
-        if (existingPngs.isEmpty) {
-          final vfParts = <String>[
-            'fps=${previewFps.round()}',
-            'scale=640:-2:flags=bilinear',
-            'format=rgba',
-          ];
-          if (fx.chromaKeyEnabled) {
-            final ckHex =
-                fx.chromaKeyColor == 'blue' ? '0x0000FF' : '0x00FF00';
-            final sim =
-                fx.chromaSimilarity.clamp(0.05, 0.80).toStringAsFixed(2);
-            final blend =
-                fx.chromaBlend.clamp(0.0, 0.60).toStringAsFixed(2);
-            vfParts.add('colorkey=$ckHex:$sim:$blend');
-            if (fx.chromaDespill) {
-              final dType = fx.chromaKeyColor == 'blue' ? 'blue' : 'green';
-              vfParts.add('despill=type=$dType:mix=0.45:expand=0');
-            }
-            vfParts.add('format=rgba');
-          }
-
-          final outPattern = p.join(cacheRoot.path, 'f_%04d.png');
-          final maxDur =
-              (layer.endSec - layer.startSec).clamp(0.5, 30.0).toDouble();
-          final lowerSrc = layer.content.toLowerCase();
-          final webmDecoderArgs = lowerSrc.endsWith('.webm')
-              ? <String>[
-                  '-c:v',
-                  lowerSrc.contains('_vp8.webm') ? 'libvpx' : 'libvpx-vp9',
-                ]
-              : const <String>[];
-          var res = await Process.run(FFmpegService.ffmpegPath, [
-            '-y',
-            ...webmDecoderArgs,
-            '-t',
-            maxDur.toStringAsFixed(2),
-            '-i',
-            layer.content,
-            '-vf',
-            vfParts.join(','),
-            '-pix_fmt',
-            'rgba',
-            outPattern,
-          ]).timeout(const Duration(seconds: 25));
-
-          // Fallback without despill if needed
-          if (res.exitCode != 0 && fx.chromaKeyEnabled && fx.chromaDespill) {
-            final simpleVf = vfParts
-                .where((s) => !s.startsWith('despill='))
-                .join(',');
-            await Process.run(FFmpegService.ffmpegPath, [
-              '-y',
-              ...webmDecoderArgs,
-              '-t',
-              maxDur.toStringAsFixed(2),
-              '-i',
-              layer.content,
-              '-vf',
-              simpleVf,
-              '-pix_fmt',
-              'rgba',
-              outPattern,
-            ]).timeout(const Duration(seconds: 25));
-          }
-
-          existingPngs = cacheRoot
-              .listSync()
-              .whereType<File>()
-              .where((f) => f.path.toLowerCase().endsWith('.png'))
-              .map((f) => f.path)
-              .toList()
-            ..sort();
-        }
-
-        if (existingPngs.isNotEmpty && mounted) {
-          setState(() {
-            _v2OverlayPreviewCache[layer.id] = (
-              frames: existingPngs,
-              fps: previewFps,
-              sig: sig,
-            );
-          });
-        }
-      } catch (_) {
-      } finally {
-        _v2OverlayPreviewLoading.remove(loadKey);
       }
-    }();
+
+      if (existingPngs.isNotEmpty && mounted) {
+        setState(() {
+          _v2OverlayPreviewCache[layer.id] = (
+            frames: existingPngs,
+            fps: previewFps,
+            sig: sig,
+          );
+        });
+      }
+    } catch (_) {}
   }
 
   /// Adds a HyperFrames rendered MP4/Transparent MOV to Timeline:
@@ -17329,8 +17374,6 @@ class _HomeScreenState extends State<HomeScreen>
                                                                     .where((l) =>
                                                                         l.type !=
                                                                             'audio' &&
-                                                                        l.type !=
-                                                                            'video' &&
                                                                         _currentSec >=
                                                                             l.startSec &&
                                                                         _currentSec <=
@@ -17525,7 +17568,7 @@ class _HomeScreenState extends State<HomeScreen>
                                                                                           )
                                                                                         : layer.type == 'video'
                                                                                             ? () {
-                                                                                                _ensureV2OverlayPreviewFrames(layer, lFx);
+                                                                                                _ensureV2OverlayPreviewFrames(layer, lFx, prioritize: true);
                                                                                                 final prevCache = _v2OverlayPreviewCache[layer.id];
                                                                                                 if (prevCache != null && prevCache.frames.isNotEmpty) {
                                                                                                   final localT = (_currentSec - layer.startSec).clamp(0.0, 99999.0);
