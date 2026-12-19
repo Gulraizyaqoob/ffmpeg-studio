@@ -3088,20 +3088,18 @@ ${scene.visualPrompt}
       return '.stage{background:transparent !important;transform:translate($tx,-33%) scale(0.60) !important;transform-origin:center center !important;}';
     }
 
-    // 16:9 Landscape Talking-Head: 0.38 scale leaves center [37%..63%] & bottom captions [78%..95%] 100% FREE!
-    final (String tx, String ty) = switch (zone) {
-      'top_left' => ('-31%', '-30%'),
-      'left' => ('-31%', '-4%'),
-      'right' => ('31%', '-4%'),
-      'top_right' || _ => ('31%', '-30%'),
+    // 16:9 Landscape Talking-Head: STRICT edge-docking (left/right/top corners) — NEVER touches center face/chest or bottom captions!
+    final String alignCss = switch (zone) {
+      'top_left' => 'justify-content:flex-start !important;align-items:flex-start !important;padding:4% 0 0 3% !important;transform-origin:top left !important;',
+      'left' => 'justify-content:flex-start !important;align-items:center !important;padding:0 0 12% 3% !important;transform-origin:center left !important;',
+      'right' => 'justify-content:flex-end !important;align-items:center !important;padding:0 3% 12% 0 !important;transform-origin:center right !important;',
+      'top_right' || _ => 'justify-content:flex-end !important;align-items:flex-start !important;padding:4% 3% 0 0 !important;transform-origin:top right !important;',
     };
     final sc = layoutEngine == 'callout'
-        ? '0.46'
-        : (layoutEngine == 'subscribe' ? '0.45' : '0.38');
-    final extraSub = layoutEngine == 'subscribe'
-        ? '.stage{align-items:center !important;padding-bottom:0 !important;}'
-        : '';
-    return '$extraSub.stage{background:transparent !important;transform:translate($tx,$ty) scale($sc) !important;transform-origin:center center !important;}';
+        ? '0.42'
+        : (layoutEngine == 'subscribe' ? '0.44' : '0.36');
+    return '.stage{background:transparent !important;display:flex !important;$alignCss}'
+        '.stage>*{transform:scale($sc) !important;transform-origin:inherit !important;max-width:92% !important;}';
   }
 
   static String buildCatalogTemplateHtml({
@@ -3709,13 +3707,41 @@ $greenSafeCss</style></head><body>
           cfg.maxCues,
         );
 
+    // Smartly condense long transcripts (>70 lines) into ~12s topic windows so 7-30 min videos
+    // stay compact for Gemini AI and NEVER time out or truncate JSON!
     final transcriptBuf = StringBuffer();
-    for (final cap in sorted) {
-      final txt = cap.text.replaceAll('\n', ' ').trim();
-      if (txt.isEmpty) continue;
-      transcriptBuf.writeln(
-        '[${cap.startSec.toStringAsFixed(1)}s - ${cap.endSec.toStringAsFixed(1)}s] $txt',
-      );
+    if (sorted.length > 70) {
+      double winStart = sorted.first.startSec;
+      double winEnd = sorted.first.endSec;
+      final winText = StringBuffer();
+      for (final cap in sorted) {
+        final txt = cap.text.replaceAll('\n', ' ').trim();
+        if (txt.isEmpty) continue;
+        if (winText.isNotEmpty && (cap.startSec - winStart) >= 12.0) {
+          transcriptBuf.writeln(
+            '[${winStart.toStringAsFixed(1)}s - ${winEnd.toStringAsFixed(1)}s] ${winText.toString().trim()}',
+          );
+          winStart = cap.startSec;
+          winEnd = cap.endSec;
+          winText.clear();
+        }
+        winEnd = cap.endSec;
+        if (winText.isNotEmpty) winText.write(' ');
+        winText.write(txt);
+      }
+      if (winText.isNotEmpty) {
+        transcriptBuf.writeln(
+          '[${winStart.toStringAsFixed(1)}s - ${winEnd.toStringAsFixed(1)}s] ${winText.toString().trim()}',
+        );
+      }
+    } else {
+      for (final cap in sorted) {
+        final txt = cap.text.replaceAll('\n', ' ').trim();
+        if (txt.isEmpty) continue;
+        transcriptBuf.writeln(
+          '[${cap.startSec.toStringAsFixed(1)}s - ${cap.endSec.toStringAsFixed(1)}s] $txt',
+        );
+      }
     }
     final transcriptStr = transcriptBuf.toString();
     final apiKey = AiToolsService.geminiApiKey.trim();
@@ -3730,7 +3756,8 @@ You are a Lead Motion Graphics Director for top YouTube tech/explainer/documenta
 Read the timestamped video transcript below and plan EXACTLY $targetCount flat B-Roll overlay graphics timed to the exact moments each concept is discussed.
 
 CRITICAL RULES (MUST FOLLOW 100%):
-1. ENGLISH-ONLY ON-SCREEN TEXT: Even if the speaker is speaking Urdu, Hindi, Punjabi, Arabic, or any other language, ALL B-Roll fields (`videoTopic`, `title`, `subtitle`, `metricValue`, `items`) MUST be written in crisp, natural, punchy ENGLISH! Never output Urdu/Arabic/Devanagari characters in B-Roll text.
+1. STRICT ENGLISH-ONLY ON-SCREEN TEXT (NO ROMAN URDU!): Even if the transcript is in Roman Urdu (e.g. "color ko launch kiya", "jo ke basically"), Urdu, Hindi, or Punjabi, you MUST translate the idea into crisp, natural, broadcast-grade ENGLISH (e.g. "NEW COLOR LAUNCH", "KEY FEATURE"). NEVER copy Roman Urdu words like "ko", "kiya", "hai", "wala", "aur", "mein" into ANY B-Roll field!
+1b. ZERO REPETITION: Every single cue MUST have a completely UNIQUE `title`, `subtitle`, and visual concept matching that exact timestamp. NEVER repeat the same title, word, or graphic twice!
 2. 100% TOPIC-AGNOSTIC: Detect whatever topic the video is actually about (tech, finance, history, fitness, business, storytelling, cooking, psychology, coding, news, gaming, etc.) and craft visuals specifically matching that exact moment in the transcript!
 3. EXACT TIMESTAMP SYNC: Every cue's `startSec` must align with the exact timestamp where that point is spoken, and `endSec` must be `startSec + 3.5` to `startSec + 5.5` (within [0, ${effectiveDur.toStringAsFixed(1)}]). NEVER overlap two cues (`cue[i].startSec >= cue[i-1].endSec + 0.5`).
 4. FACE-SAFE & CAPTION-SAFE PLACEMENT VARIETY: STRICTLY alternate placements across `top_right`, `top_left`, `right`, and `left` so the talking-head speaker in the center of the frame AND bottom subtitles are NEVER blocked!
@@ -3966,13 +3993,59 @@ $transcriptStr
           nearest = cap;
         }
       }
-      final rawSnippet = nearest.text.replaceAll('\n', ' ').trim();
+      // Gather a 10-second context window around anchorSec so we find genuine English keywords
+      final winSnippets = sorted
+          .where((c) => (c.startSec - anchorSec).abs() <= 5.5)
+          .map((c) => c.text.replaceAll('\n', ' ').trim())
+          .where((t) => t.isNotEmpty)
+          .join(' ');
+      final rawSnippet = winSnippets.isNotEmpty
+          ? winSnippets
+          : nearest.text.replaceAll('\n', ' ').trim();
       final numMatch = RegExp(r'[\$£€]?\d[\d,\.]*[%kKmMbBxX+]?').firstMatch(rawSnippet);
-      final asciiWords = RegExp(r'[A-Za-z0-9]+')
+
+      // Filter out Roman Urdu / Hindi / filler stopwords so offline B-Rolls NEVER show Roman Urdu!
+      const stopWords = <String>{
+        'ko', 'ki', 'ka', 'ke', 'kiya', 'kiye', 'hai', 'hain', 'tha', 'thi', 'the',
+        'jo', 'ye', 'yeh', 'woh', 'wo', 'aur', 'mein', 'main', 'par', 'pe', 'se',
+        'ne', 'nahi', 'na', 'bhi', 'toh', 'to', 'ab', 'abhi', 'jab', 'phir', 'ya',
+        'kya', 'kyun', 'kaise', 'kab', 'kahan', 'koi', 'kuch', 'sab', 'har', 'sirf',
+        'bas', 'lekin', 'magar', 'agar', 'kyunke', 'bohat', 'bohot', 'bahut', 'zyada',
+        'thora', 'acha', 'achha', 'theek', 'sahi', 'ghalat', 'bhai', 'dosto', 'yaar',
+        'baat', 'kaam', 'wala', 'wali', 'wale', 'raha', 'rahi', 'rahe', 'gaya', 'gayi',
+        'gaye', 'hota', 'hoti', 'hote', 'karna', 'karta', 'karti', 'karte', 'karo',
+        'dekho', 'suno', 'batao', 'apna', 'apni', 'apne', 'hum', 'aap', 'tum', 'mera',
+        'meri', 'mere', 'is', 'us', 'un', 'in', 'pehle', 'baad', 'saath', 'liye',
+        'tarah', 'matlab', 'basically', 'actually', 'literally', 'this', 'that',
+        'with', 'from', 'have', 'been', 'will', 'your', 'they', 'them', 'then',
+        'than', 'into', 'just', 'like', 'very', 'more', 'some', 'here', 'there',
+        'what', 'when', 'where', 'which', 'about', 'would', 'could', 'should',
+        'hoga', 'hogi', 'honge', 'milega', 'chahiye', 'sakta', 'sakte', 'lagta',
+        'diya', 'liya', 'kaha', 'bola', 'aata', 'jata', 'rehta', 'ek', 'aik', 'do',
+      };
+      final usedTitles = offlineCues.map((c) => c.title.toUpperCase()).toSet();
+      final englishKeywords = RegExp(r'[A-Za-z]{3,}')
           .allMatches(rawSnippet)
           .map((m) => m.group(0)!)
-          .where((w) => w.length > 1)
+          .where((w) => !stopWords.contains(w.toLowerCase()))
           .toList();
+      final uniqueKw = <String>[];
+      for (final w in englishKeywords) {
+        final up = w.toUpperCase();
+        if (!uniqueKw.contains(up)) uniqueKw.add(up);
+      }
+
+      String pickUniqueTitle(String fallbackBase) {
+        if (uniqueKw.isNotEmpty) {
+          final cand = uniqueKw.take(2).join(' ');
+          if (!usedTitles.contains(cand)) return cand;
+          if (uniqueKw.length >= 2) {
+            final cand2 = uniqueKw.skip(1).take(2).join(' ');
+            if (!usedTitles.contains(cand2)) return cand2;
+          }
+        }
+        return '$fallbackBase #${i + 1}';
+      }
 
       String bType;
       String title;
@@ -3980,37 +4053,33 @@ $transcriptStr
       String metricVal = '';
       List<String> items = [];
 
-      if (numMatch != null) {
+      if (numMatch != null && i % 3 == 0) {
         bType = 'counter';
         metricVal = numMatch.group(0)!;
-        title = 'KEY METRIC';
-        subtitle = asciiWords.isNotEmpty
-            ? asciiWords.take(4).join(' ').toUpperCase()
-            : 'HIGHLIGHT STATISTIC';
-      } else if (i % 4 == 1) {
+        title = pickUniqueTitle('KEY STAT');
+        subtitle = 'Verified Number Highlight';
+      } else if (i % 5 == 1) {
         bType = 'bars';
-        title = asciiWords.isNotEmpty
-            ? asciiWords.take(3).join(' ').toUpperCase()
-            : 'PERFORMANCE OVERVIEW';
-        subtitle = 'Visual Comparison';
-        items = const ['Impact: 92', 'Efficiency: 84', 'Clarity: 95'];
-      } else if (i % 4 == 2) {
+        title = pickUniqueTitle('FEATURE BREAKDOWN');
+        subtitle = 'Performance Metrics';
+        items = const ['Speed: 94', 'Quality: 90', 'Value: 96'];
+      } else if (i % 5 == 2) {
         bType = 'checklist';
-        title = 'KEY TAKEAWAYS';
-        subtitle = 'Main Points Covered';
-        items = const ['Core Concept Explained', 'Practical Step Applied', 'Proven Result'];
-      } else if (i % 4 == 3) {
+        title = pickUniqueTitle('KEY POINTS');
+        subtitle = 'Quick Summary';
+        items = const ['Core Feature', 'Real-World Benefit', 'Pro Tip'];
+      } else if (i % 5 == 3) {
         bType = 'takeaway';
-        title = asciiWords.isNotEmpty
-            ? asciiWords.take(5).join(' ').toUpperCase()
-            : 'IMPORTANT HIGHLIGHT';
-        subtitle = 'Key Insight At This Moment';
+        title = pickUniqueTitle('PRO INSIGHT');
+        subtitle = 'Important Detail';
+      } else if (i % 5 == 4) {
+        bType = 'lower_third';
+        title = pickUniqueTitle('TOPIC FOCUS');
+        subtitle = 'Featured Highlight';
       } else {
         bType = 'callout';
-        title = asciiWords.isNotEmpty
-            ? asciiWords.take(4).join(' ').toUpperCase()
-            : 'TOPIC SPOTLIGHT';
-        subtitle = 'Visual Context Callout';
+        title = pickUniqueTitle('SPOTLIGHT');
+        subtitle = 'Key Concept';
       }
 
       double st = nearest.startSec.clamp(0.0, math.max(0.0, effectiveDur - 2.5)).toDouble();
@@ -4233,9 +4302,9 @@ B-ROLL SPEC:
         exitTransform = 'translateX(95px) scale(0.94)';
         break;
       case 'bottom':
-        posCss = 'left:50%; bottom:${(72 * sf).round()}px; transform:translateX(-50%);';
-        enterTransform = 'translateY(95px) scale(0.92)';
-        exitTransform = 'translateY(80px) scale(0.94)';
+        posCss = 'left:${(56 * sf).round()}px; bottom:${(190 * sf).round()}px;';
+        enterTransform = 'translateX(-110px) scale(0.92)';
+        exitTransform = 'translateX(-90px) scale(0.94)';
         break;
       case 'top_right':
       default:
