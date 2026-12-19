@@ -25,6 +25,48 @@ class HyperFramesEngineStatus {
 }
 
 
+
+class HyperFramesTemplateItem {
+  final String id;
+  final String name;
+  final String categoryId;
+  final String categoryLabel;
+  final String layoutEngine;
+  final String themeName;
+  final String accentHex;
+  final String secondaryHex;
+  final String bgTopHex;
+  final String bgBotHex;
+  final String animStyle;
+  final int layoutVariant; // 0, 1, 2
+  final String samplePrompt;
+  final bool defaultGreenScreen;
+  final double defaultDurationSec;
+  final String? localHtmlFilePath;
+
+  const HyperFramesTemplateItem({
+    required this.id,
+    required this.name,
+    required this.categoryId,
+    required this.categoryLabel,
+    required this.layoutEngine,
+    required this.themeName,
+    required this.accentHex,
+    required this.secondaryHex,
+    required this.bgTopHex,
+    required this.bgBotHex,
+    required this.animStyle,
+    required this.layoutVariant,
+    required this.samplePrompt,
+    required this.defaultGreenScreen,
+    required this.defaultDurationSec,
+    this.localHtmlFilePath,
+  });
+
+  bool get isCliLocal =>
+      localHtmlFilePath != null && localHtmlFilePath!.isNotEmpty;
+}
+
 class CartoonSceneSpec {
   final int index;
   String title;
@@ -75,8 +117,50 @@ class CartoonStoryboardPlan {
 class HyperFramesService {
   static bool _cancelRequested = false;
   static String lastGeminiError = '';
+  static String lastUsedModelName = '';
   static Process? _activeProcess;
   static HttpClient? _activeHttpClient;
+
+  // HyperFrames Pro Upgrade: Selectable AI Brain + GSAP 3 Motion Physics + Custom LLM Endpoint
+  static String aiModelId = 'gemini-2.5-pro';
+  static bool useGsapPhysics = true;
+  static String customEndpointUrl = 'http://localhost:1234/v1/chat/completions';
+  static String customEndpointApiKey = '';
+  static String customEndpointModel = 'qwen2.5-coder:14b';
+  static bool _proSettingsLoaded = false;
+
+  static const Map<String, String> aiModelOptions = {
+    'gemini-2.5-pro': 'Gemini 2.5 Pro (Max Quality • Complex SVG & GSAP)',
+    'gemini-2.5-flash': 'Gemini 2.5 Flash (Fast & Balanced)',
+    'gemini-2.5-flash-lite': 'Gemini 2.5 Flash-Lite (Ultra Fast)',
+    'custom_openai': 'Custom API (OpenRouter / Claude / Ollama / LM Studio)',
+  };
+
+  static bool get isAiConfigured {
+    loadProSettings();
+    if (aiModelId == 'custom_openai') {
+      return customEndpointUrl.trim().isNotEmpty &&
+          customEndpointModel.trim().isNotEmpty;
+    }
+    return AiToolsService.geminiApiKey.trim().isNotEmpty;
+  }
+
+  static String get activeAiModelShortLabel {
+    loadProSettings();
+    switch (aiModelId) {
+      case 'gemini-2.5-pro':
+        return 'Gemini 2.5 Pro';
+      case 'gemini-2.5-flash':
+        return 'Gemini 2.5 Flash';
+      case 'gemini-2.5-flash-lite':
+        return 'Gemini 2.5 Lite';
+      case 'custom_openai':
+        final m = customEndpointModel.trim();
+        return m.isNotEmpty ? m : 'Custom LLM';
+      default:
+        return aiModelId;
+    }
+  }
 
   static bool get isCancelRequested => _cancelRequested;
 
@@ -104,7 +188,89 @@ class HyperFramesService {
   static String get _browserCacheDir => p.join(engineRootDir, 'browser');
   static String get _projectsDir => p.join(engineRootDir, 'projects');
   static String get _rendersDir => p.join(engineRootDir, 'renders');
+  static String get _assetsDir => p.join(engineRootDir, 'assets');
+  static String get _gsapAssetPath => p.join(_assetsDir, 'gsap.min.js');
+  static String get _proSettingsPath => p.join(engineRootDir, 'pro_settings.json');
   static String get _readyMarkerPath => p.join(engineRootDir, '.engine_ready_v1');
+
+  static bool get isGsapInstalledSync {
+    try {
+      final f = File(_gsapAssetPath);
+      return f.existsSync() && f.lengthSync() > 10000;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static void loadProSettings() {
+    if (_proSettingsLoaded) return;
+    _proSettingsLoaded = true;
+    try {
+      final f = File(_proSettingsPath);
+      if (!f.existsSync()) return;
+      final decoded = jsonDecode(f.readAsStringSync(encoding: utf8));
+      if (decoded is Map) {
+        final m = (decoded['aiModelId'] ?? '').toString().trim();
+        if (aiModelOptions.containsKey(m)) aiModelId = m;
+        if (decoded['useGsapPhysics'] is bool) {
+          useGsapPhysics = decoded['useGsapPhysics'] as bool;
+        }
+        final url = (decoded['customEndpointUrl'] ?? '').toString().trim();
+        if (url.isNotEmpty) customEndpointUrl = url;
+        customEndpointApiKey =
+            (decoded['customEndpointApiKey'] ?? '').toString().trim();
+        final cm = (decoded['customEndpointModel'] ?? '').toString().trim();
+        if (cm.isNotEmpty) customEndpointModel = cm;
+      }
+    } catch (_) {}
+  }
+
+  static void saveProSettings() {
+    try {
+      Directory(engineRootDir).createSync(recursive: true);
+      File(_proSettingsPath).writeAsStringSync(
+        const JsonEncoder.withIndent('  ').convert({
+          'aiModelId': aiModelId,
+          'useGsapPhysics': useGsapPhysics,
+          'customEndpointUrl': customEndpointUrl.trim(),
+          'customEndpointApiKey': customEndpointApiKey.trim(),
+          'customEndpointModel': customEndpointModel.trim(),
+        }),
+        encoding: utf8,
+      );
+    } catch (_) {}
+  }
+
+  /// Downloads official GSAP 3.12.5 (~70 KB) once into local AppData for 100% offline Pro physics!
+  static Future<bool> ensureGsapLibrary({
+    void Function(String msg, double prog)? onProgress,
+  }) async {
+    if (isGsapInstalledSync) return true;
+    Directory(_assetsDir).createSync(recursive: true);
+
+    const mirrors = [
+      'https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js',
+      'https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js',
+      'https://unpkg.com/gsap@3.12.5/dist/gsap.min.js',
+    ];
+
+    for (final url in mirrors) {
+      if (_cancelRequested) return false;
+      try {
+        onProgress?.call('Downloading Local GSAP 3 Motion Engine (~70 KB)...', 0.90);
+        await _downloadFileWithProgress(
+          url,
+          _gsapAssetPath,
+          onProgress: (f) => onProgress?.call(
+            'Downloading GSAP 3 Engine (${(f * 100).round()}%)...',
+            0.90 + f * 0.08,
+          ),
+        );
+        if (isGsapInstalledSync) return true;
+      } catch (_) {}
+    }
+    return isGsapInstalledSync;
+  }
 
   static String? _findPortableNodeExe() {
     final dir = Directory(_portableNodeDir);
@@ -483,11 +649,12 @@ class HyperFramesService {
       );
     }
 
+    await ensureGsapLibrary(onProgress: onProgress);
     await File(_readyMarkerPath).writeAsString(
       'installed_at=${DateTime.now().toIso8601String()}\nnode=${nodeInfo.version}\n',
       encoding: utf8,
     );
-    onProgress('HyperFrames Engine Ready Offline!', 1.0);
+    onProgress('HyperFrames Engine + GSAP 3 Ready Offline!', 1.0);
     return checkEngineStatus();
   }
 
@@ -497,6 +664,7 @@ class HyperFramesService {
       generateCompositionHtml({
     required String prompt,
     required String presetKind,
+    HyperFramesTemplateItem? template,
     required double durationSec,
     required int width,
     required int height,
@@ -507,15 +675,54 @@ class HyperFramesService {
   }) async {
     _cancelRequested = false;
     final cleanPrompt = prompt.trim();
+
+    // If user selected a local CLI-installed HTML template directly
+    if (template != null && template.isCliLocal && !preferGemini) {
+      final f = File(template.localHtmlFilePath!);
+      if (f.existsSync()) {
+        onStatus?.call('Loading CLI template "${template.name}"...');
+        final raw = await f.readAsString(encoding: utf8);
+        return (
+          html: raw,
+          usedGemini: false,
+          note: 'CLI Template: ${template.name}',
+        );
+      }
+    }
+
+    // Direct 1-click render of any of the 492 built-in templates with user's prompt
+    if (template != null && !preferGemini) {
+      final tplHtml = buildCatalogTemplateHtml(
+        template: template,
+        prompt: cleanPrompt.isNotEmpty ? cleanPrompt : template.samplePrompt,
+        durationSec: durationSec,
+        width: width,
+        height: height,
+        fps: fps,
+        greenScreenBg: greenScreenBg,
+      );
+      return (
+        html: tplHtml,
+        usedGemini: false,
+        note: 'Template: ${template.name}',
+      );
+    }
+    loadProSettings();
     final apiKey = AiToolsService.geminiApiKey.trim();
 
-    if (preferGemini && apiKey.isNotEmpty && cleanPrompt.isNotEmpty) {
-      onStatus?.call('Generating Motion Graphics HTML with Gemini AI...');
+    if (preferGemini && isAiConfigured && cleanPrompt.isNotEmpty) {
+      final modeTag = useGsapPhysics ? ' + GSAP 3' : '';
+      onStatus?.call(
+        'Generating Motion Graphics ($activeAiModelShortLabel$modeTag)...',
+      );
       try {
+        final effectiveHint = template != null
+            ? '${template.categoryLabel} — ${template.name} (Theme: ${template.themeName}, Accent: ${template.accentHex}, Motion: ${template.animStyle})'
+            : presetKind;
         final aiHtml = await _requestGeminiHyperFramesHtml(
           apiKey: apiKey,
           prompt: cleanPrompt,
-          presetKind: presetKind,
+          presetKind: effectiveHint,
           durationSec: durationSec,
           width: width,
           height: height,
@@ -523,27 +730,40 @@ class HyperFramesService {
           greenScreenBg: greenScreenBg,
         );
         if (aiHtml != null && aiHtml.isNotEmpty) {
+          final usedLbl = lastUsedModelName.isNotEmpty
+              ? lastUsedModelName
+              : activeAiModelShortLabel;
           return (
             html: aiHtml,
             usedGemini: true,
-            note: 'Generated with Gemini AI',
+            note: 'Generated with $usedLbl$modeTag',
           );
         }
       } catch (e) {
         if (_cancelRequested) rethrow;
-        onStatus?.call('Gemini unavailable — using Built-in Pro Template...');
+        onStatus?.call('AI unavailable — using Built-in Pro Template...');
       }
     }
 
-    final offlineHtml = buildOfflineTemplateHtml(
-      prompt: cleanPrompt,
-      presetKind: presetKind,
-      durationSec: durationSec,
-      width: width,
-      height: height,
-      fps: fps,
-      greenScreenBg: greenScreenBg,
-    );
+    final offlineHtml = template != null
+        ? buildCatalogTemplateHtml(
+            template: template,
+            prompt: cleanPrompt.isNotEmpty ? cleanPrompt : template.samplePrompt,
+            durationSec: durationSec,
+            width: width,
+            height: height,
+            fps: fps,
+            greenScreenBg: greenScreenBg,
+          )
+        : buildOfflineTemplateHtml(
+            prompt: cleanPrompt,
+            presetKind: presetKind,
+            durationSec: durationSec,
+            width: width,
+            height: height,
+            fps: fps,
+            greenScreenBg: greenScreenBg,
+          );
     return (
       html: offlineHtml,
       usedGemini: false,
@@ -563,87 +783,132 @@ class HyperFramesService {
     required int fps,
     required bool greenScreenBg,
   }) async {
+    loadProSettings();
     final bgInstruction = greenScreenBg
-        ? 'CRITICAL: Set html, body, and the root composition container background to SOLID PURE CHROMA GREEN (#00FF00) with NO gradients or vignette on the background so it keys out cleanly over video! Keep all graphics inside neat floating cards/badges with crisp shadows.'
-        : 'Use a rich cinematic dark broadcast background (deep navy/slate/black gradient, subtle radial glow, crisp typography, modern motion-design aesthetics).';
+        ? 'CRITICAL: Set html, body, and the root composition container background to SOLID PURE CHROMA GREEN (#00FF00) with NO gradients, NO vignette, and NO box-shadow or outer glow bleeding onto the green background so chroma key removal produces razor-sharp transparent edges with ZERO green halo! Also avoid pure green (#00FF00) inside the card/text itself.'
+        : 'Use a rich cinematic dark broadcast background (deep navy/slate/black gradient, subtle radial glow, crisp typography, modern After Effects motion-design aesthetics).';
+
+    final motionEngineRules = useGsapPhysics
+        ? '''5. PRO MOTION PHYSICS ENGINE (LOCAL GSAP 3 + DETERMINISTIC CANVAS 2D):
+   - Include `<script src="./gsap.min.js"></script>` inside `<head>` (it is bundled locally offline — NEVER use external CDN URLs!).
+   - Drive hero motion with `gsap.timeline()` using rich After Effects easing (`back.out(1.7)`, `elastic.out(1, 0.5)`, `expo.out`, `power4.out`), crisp staggered word/element entrances, animated SVG stroke draw (`strokeDashoffset`), lively mid-section hover/counter/glow pulses, and clean smooth exits.
+   - ALWAYS call `gsap.ticker.lagSmoothing(0);` at the top of your `<script>` so Headless Chrome frame capture stays 100% deterministic and buttery smooth!
+   - If you add an ambient HTML5 `<canvas>` particle/bokeh/spark layer (only when background is NOT green screen), use a deterministic seeded PRNG (`let s=1337; const rand=()=>(s=(s*16807)%2147483647)/2147483647;`) and drive particle positions from timeline progress — NEVER use `Math.random()`, `setInterval`, or external images/fonts!'''
+        : '''5. DETERMINISTIC ANIMATION ONLY: Use pure CSS @keyframes animations (with explicit animation-duration, animation-delay, animation-fill-mode: both, cubic-bezier easing) so Headless Chrome frame capture at any timestamp t in [0, ${durationSec.toStringAsFixed(2)}] renders buttery-smooth motion! NEVER use setInterval, Math.random(), or external CDN images/fonts that could fail offline (use clean system fonts like "Segoe UI", "Arial", "Tahoma" and inline SVG graphics!).''';
 
     final systemPrompt = '''
-You are an expert Motion Graphics Designer creating a single self-contained HTML5 file for the HyperFrames video rendering engine (Headless Chrome frame capture).
+You are a Lead After Effects & Motion Graphics Designer creating a single self-contained HTML5 file for the HyperFrames video rendering engine (Headless Chrome frame capture).
 REQUIREMENTS (STRICT):
 1. Return ONLY valid complete HTML (starting with <!DOCTYPE html> and ending with </html>). NO markdown fences, NO commentary.
 2. Exact viewport size: width=${width}px, height=${height}px, overflow:hidden, margin:0, padding:0.
 3. Include a root element: <div id="root" data-composition-id="main" data-start="0" data-duration="${durationSec.toStringAsFixed(2)}" data-width="$width" data-height="$height" data-fps="$fps" style="position:relative;width:${width}px;height:${height}px;overflow:hidden;">
 4. $bgInstruction
-5. DETERMINISTIC ANIMATION ONLY: Use pure CSS @keyframes animations (with explicit animation-duration, animation-delay, animation-fill-mode: both, cubic-bezier easing) so Headless Chrome frame capture at any timestamp t in [0, ${durationSec.toStringAsFixed(2)}] renders buttery-smooth motion! NEVER use setInterval, Math.random(), or external CDN images/fonts that could fail offline (use clean system fonts like "Segoe UI", "Arial", "Tahoma" and inline SVG graphics!).
-6. Make the animation fit cleanly inside ${durationSec.toStringAsFixed(1)} seconds: smooth enter in first 0.7s, lively mid motion / subtle pulse / counters, and clean exit in final 0.5s for lower thirds and popups.
+$motionEngineRules
+6. Make the animation fit cleanly inside ${durationSec.toStringAsFixed(1)} seconds: punchy spring enter in first 0.7s, lively mid motion / animated counters / SVG icons / highlights, and clean exit in final 0.5s for lower thirds and popups.
 7. If the user writes Urdu/Arabic text, set dir="rtl" on text elements with clean font-family: "Tahoma", "Segoe UI", sans-serif.
 8. Graphic Style Preset Hint: $presetKind.
 ''';
 
-    const models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
-    for (final model in models) {
-      if (_cancelRequested) throw Exception('Cancelled');
-      final client = HttpClient();
-      _activeHttpClient = client;
-      try {
-        final uri = Uri.parse(
-          'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey',
-        );
-        final req = await client.postUrl(uri).timeout(const Duration(seconds: 25));
-        req.headers.contentType = ContentType.json;
-        req.add(utf8.encode(jsonEncode({
-          'contents': [
-            {
-              'role': 'user',
-              'parts': [
-                {'text': '$systemPrompt\n\nUSER REQUEST:\n$prompt'}
-              ]
-            }
-          ],
-          'generationConfig': {
-            'temperature': 0.55,
-            'maxOutputTokens': 6144,
-          },
-        })));
-        final resp = await req.close().timeout(const Duration(seconds: 40));
-        final body = await resp.transform(utf8.decoder).join();
-        if (resp.statusCode != 200) continue;
+    final raw = await _callGeminiText(
+      apiKey: apiKey,
+      promptText: '$systemPrompt\n\nUSER REQUEST:\n$prompt',
+      temperature: 0.55,
+      maxOutputTokens: 12288,
+      jsonMode: false,
+    );
+    if (raw == null || raw.isEmpty) return null;
 
-        final decoded = jsonDecode(body);
-        final candidates = decoded['candidates'];
-        if (candidates is List && candidates.isNotEmpty) {
-          final parts = candidates[0]['content']?['parts'];
-          if (parts is List && parts.isNotEmpty) {
-            String raw = parts
-                .map((e) => e['text']?.toString() ?? '')
-                .join('\n')
-                .trim();
-            raw = raw
-                .replaceAll(RegExp(r'^```(?:html)?\s*', multiLine: true), '')
-                .replaceAll(RegExp(r'\s*```$', multiLine: true), '')
-                .trim();
-            final docIdx = raw.toLowerCase().indexOf('<!doctype html');
-            final htmlIdx = raw.toLowerCase().indexOf('<html');
-            final startIdx = docIdx >= 0 ? docIdx : htmlIdx;
-            if (startIdx >= 0) {
-              raw = raw.substring(startIdx);
-            }
-            if (raw.contains('<body') && raw.contains('</html>')) {
-              return raw;
-            }
-          }
-        }
-      } catch (_) {
-        if (_cancelRequested) rethrow;
-      } finally {
-        client.close(force: true);
-        if (_activeHttpClient == client) _activeHttpClient = null;
-      }
+    var cleaned = raw
+        .replaceAll(RegExp(r'^```(?:html)?\s*', multiLine: true), '')
+        .replaceAll(RegExp(r'\s*```$', multiLine: true), '')
+        .trim();
+    final docIdx = cleaned.toLowerCase().indexOf('<!doctype html');
+    final htmlIdx = cleaned.toLowerCase().indexOf('<html');
+    final startIdx = docIdx >= 0 ? docIdx : htmlIdx;
+    if (startIdx >= 0) {
+      cleaned = cleaned.substring(startIdx);
+    }
+    if (cleaned.contains('<body') && cleaned.contains('</html>')) {
+      return cleaned;
     }
     return null;
   }
 
   /// Renders a HyperFrames HTML composition into a crisp MP4 video via HyperFrames CLI!
+  /// Removes pure Chroma Green (#00FF00) from a rendered MP4 using exact RGB FFmpeg colorkey
+  /// and outputs a true RGBA transparent `.mov` (qtrle / png) with ZERO green background or halo!
+  static Future<String> removeGreenScreenToTransparentMov({
+    required String inputMp4Path,
+    required void Function(String status, double progress) onProgress,
+  }) async {
+    final dir = p.dirname(inputMp4Path);
+    final base = p.basenameWithoutExtension(inputMp4Path);
+    final alphaMovPath = p.join(dir, '${base}_transparent.mov');
+    final ff = FFmpegService.ffmpegPath;
+
+    onProgress('Auto-removing Green Screen (Creating Transparent Video)...', 0.88);
+
+    // Try 1: Fast lossless QuickTime RLE RGBA + RGB colorkey + green despill
+    var res = await _runStreaming(
+      ff,
+      [
+        '-y',
+        '-i',
+        inputMp4Path,
+        '-vf',
+        'format=rgba,colorkey=0x00FF00:0.30:0.08,despill=type=green:mix=0.45:expand=0,format=rgba',
+        '-c:v',
+        'qtrle',
+        '-pix_fmt',
+        'rgba',
+        '-an',
+        alphaMovPath,
+      ],
+      onLine: (_) {},
+    );
+
+    // Try 2: Compatibility fallback without despill (for minimal FFmpeg builds)
+    if ((res.exitCode != 0 ||
+            !File(alphaMovPath).existsSync() ||
+            File(alphaMovPath).lengthSync() < 1024) &&
+        !_cancelRequested) {
+      onProgress('Auto-removing Green Screen (PNG RGBA fallback)...', 0.93);
+      res = await _runStreaming(
+        ff,
+        [
+          '-y',
+          '-i',
+          inputMp4Path,
+          '-vf',
+          'format=rgba,colorkey=0x00FF00:0.32:0.08,format=rgba',
+          '-c:v',
+          'png',
+          '-pix_fmt',
+          'rgba',
+          '-an',
+          alphaMovPath,
+        ],
+        onLine: (_) {},
+      );
+    }
+
+    if (res.exitCode == 0 &&
+        File(alphaMovPath).existsSync() &&
+        File(alphaMovPath).lengthSync() >= 1024) {
+      // Remove the ugly green-screen intermediate MP4 so only the clean transparent video remains!
+      try {
+        if (File(inputMp4Path).existsSync()) {
+          File(inputMp4Path).deleteSync();
+        }
+      } catch (_) {}
+      onProgress('Transparent Overlay Ready (Green Screen Removed)!', 1.0);
+      return alphaMovPath;
+    }
+
+    // Fallback: return original MP4 so export Chroma Key can still process it
+    return inputMp4Path;
+  }
+
   static Future<String> renderHtmlToVideo({
     required String htmlContent,
     required double durationSec,
@@ -651,6 +916,7 @@ REQUIREMENTS (STRICT):
     required int height,
     required int fps,
     String namePrefix = 'hf_graphic',
+    bool removeGreenScreen = false,
     required void Function(String status, double progress) onProgress,
   }) async {
     _cancelRequested = false;
@@ -675,8 +941,39 @@ REQUIREMENTS (STRICT):
     final projDir = Directory(p.join(_projectsDir, '${safeName}_$stamp'));
     projDir.createSync(recursive: true);
 
+    var finalHtml = htmlContent;
+    final needsGsap =
+        useGsapPhysics || finalHtml.toLowerCase().contains('gsap');
+    if (needsGsap) {
+      if (!isGsapInstalledSync) {
+        await ensureGsapLibrary(onProgress: onProgress);
+      }
+      if (isGsapInstalledSync) {
+        try {
+          await File(_gsapAssetPath).copy(p.join(projDir.path, 'gsap.min.js'));
+        } catch (_) {}
+        // Rewrite any external CDN GSAP script tag to local ./gsap.min.js so rendering works 100% offline!
+        finalHtml = finalHtml.replaceAll(
+          RegExp(
+            r'<script[^>]+src=["\x27]https?://[^"\x27]*gsap[^"\x27]*["\x27][^>]*>\s*</script>',
+            caseSensitive: false,
+          ),
+          '<script src="./gsap.min.js"></script>',
+        );
+        // Auto-inject local ./gsap.min.js if HTML uses gsap without a local script tag
+        if (finalHtml.contains('gsap') &&
+            !finalHtml.contains('gsap.min.js')) {
+          final headEnd = finalHtml.toLowerCase().indexOf('</head>');
+          if (headEnd != -1) {
+            finalHtml =
+                '${finalHtml.substring(0, headEnd)}<script src="./gsap.min.js"></script>\n${finalHtml.substring(headEnd)}';
+          }
+        }
+      }
+    }
+
     final indexFile = File(p.join(projDir.path, 'index.html'));
-    await indexFile.writeAsString(htmlContent, encoding: utf8);
+    await indexFile.writeAsString(finalHtml, encoding: utf8);
 
     final outDir = FFmpegService.customOutputDir ?? _rendersDir;
     Directory(outDir).createSync(recursive: true);
@@ -761,6 +1058,13 @@ REQUIREMENTS (STRICT):
       throw Exception('Render finished but output MP4 was empty or missing.');
     }
 
+    if (removeGreenScreen && !_cancelRequested) {
+      return await removeGreenScreenToTransparentMov(
+        inputMp4Path: outPath,
+        onProgress: onProgress,
+      );
+    }
+
     onProgress('Motion Graphic Rendered!', 1.0);
     return outPath;
   }
@@ -813,6 +1117,9 @@ REQUIREMENTS (STRICT):
     final bgCss = greenScreenBg
         ? '#00FF00'
         : 'radial-gradient(circle at 25% 20%, #0F2942 0%, #070B14 68%, #04060C 100%)';
+    final greenSafeCss = greenScreenBg
+        ? '.card,.pill,.panel,.hero,.accent-bar,.btn{box-shadow:none !important;}'
+        : '';
     final durStr = durationSec.toStringAsFixed(2);
     final exitDelay = math.max(0.8, durationSec - 0.55).toStringAsFixed(2);
     final scaleFactor = math.min(width / 1920.0, height / 1080.0).clamp(0.45, 2.0).toDouble();
@@ -856,7 +1163,8 @@ REQUIREMENTS (STRICT):
   @keyframes ltIn { from { opacity: 0; transform: translateX(${isRtl ? '110px' : '-110px'}); } to { opacity: 1; transform: translateX(0); } }
   @keyframes ltOut { from { opacity: 1; transform: translateX(0); } to { opacity: 0; transform: translateX(${isRtl ? '90px' : '-90px'}); } }
   @keyframes barGrow { from { transform: scaleY(0); } to { transform: scaleY(1); } }
-</style>
+
+$greenSafeCss</style>
 </head>
 <body>
   <div class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
@@ -911,7 +1219,8 @@ REQUIREMENTS (STRICT):
   @keyframes popOut { from { opacity: 1; transform: translateY(0) scale(1); } to { opacity: 0; transform: translateY(80px) scale(0.85); } }
   @keyframes pulseBtn { 0%,100% { transform: scale(1); } 50% { transform: scale(1.09); } }
   @keyframes ringBell { 0%,100% { transform: rotate(0deg); } 25% { transform: rotate(-18deg); } 75% { transform: rotate(18deg); } }
-</style>
+
+$greenSafeCss</style>
 </head>
 <body>
   <div class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
@@ -992,7 +1301,8 @@ REQUIREMENTS (STRICT):
   .val { font-size: ${(26 * scaleFactor).round()}px; font-weight: 900; color: #0B1120; }
   @keyframes growBar { from { width: 0%; } to { width: var(--w); } }
   @keyframes fadeSlide { from { opacity: 0; transform: translateY(45px) scale(0.95); } to { opacity: 1; transform: translateY(0) scale(1); } }
-</style>
+
+$greenSafeCss</style>
 </head>
 <body>
   <div class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
@@ -1031,7 +1341,8 @@ REQUIREMENTS (STRICT):
   }
   .w.hi { color: #22D3EE; text-shadow: 0 0 36px rgba(34,211,238,0.65); }
   @keyframes wordPop { from { opacity: 0; transform: translateY(60px) scale(0.75); } to { opacity: 1; transform: translateY(0) scale(1); } }
-</style>
+
+$greenSafeCss</style>
 </head>
 <body>
   <div class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
@@ -1090,7 +1401,8 @@ REQUIREMENTS (STRICT):
   @keyframes lineExpand { from { transform: scaleX(0); opacity: 0; } to { transform: scaleX(1); opacity: 1; } }
   @keyframes fadeUp { from { opacity: 0; transform: translateY(22px); } to { opacity: 1; transform: translateY(0); } }
   @keyframes orbPulse { 0%,100% { transform: scale(1); opacity: 0.75; } 50% { transform: scale(1.18); opacity: 1; } }
-</style>
+
+$greenSafeCss</style>
 </head>
 <body>
   <div class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
@@ -1134,8 +1446,83 @@ REQUIREMENTS (STRICT):
     ),
   };
 
-  /// Low-level Gemini text generation helper with thinkingBudget=0 (prevents truncation),
-  /// 429 rate-limit backoff retry, and clear error reporting via `lastGeminiError`.
+  /// OpenAI-Compatible Endpoint caller (OpenRouter / Claude / LM Studio / Ollama)
+  static Future<String?> _callOpenAiCompatibleText({
+    required String promptText,
+    double temperature = 0.55,
+    int maxOutputTokens = 12288,
+  }) async {
+    final url = customEndpointUrl.trim();
+    final model = customEndpointModel.trim();
+    final key = customEndpointApiKey.trim();
+    if (url.isEmpty || model.isEmpty) {
+      lastGeminiError = 'Custom LLM Endpoint URL or Model ID is empty';
+      return null;
+    }
+    if (_cancelRequested) throw Exception('Cancelled');
+
+    final client = HttpClient();
+    _activeHttpClient = client;
+    try {
+      final req =
+          await client.postUrl(Uri.parse(url)).timeout(const Duration(seconds: 30));
+      req.headers.contentType = ContentType.json;
+      if (key.isNotEmpty) {
+        req.headers.set('Authorization', 'Bearer $key');
+      }
+      req.headers.set('HTTP-Referer', 'https://ffmpeg-studio.local');
+      req.headers.set('X-Title', 'FFmpeg Studio HyperFrames');
+
+      req.add(utf8.encode(jsonEncode({
+        'model': model,
+        'temperature': temperature,
+        'max_tokens': maxOutputTokens,
+        'messages': [
+          {'role': 'user', 'content': promptText},
+        ],
+      })));
+
+      final resp = await req.close().timeout(const Duration(seconds: 120));
+      final body = await resp.transform(utf8.decoder).join();
+      if (resp.statusCode == 200) {
+        final decoded = jsonDecode(body);
+        final choices = decoded['choices'];
+        if (choices is List && choices.isNotEmpty) {
+          final content = choices[0]['message']?['content']?.toString().trim();
+          if (content != null && content.isNotEmpty) {
+            lastGeminiError = '';
+            lastUsedModelName = model;
+            return content;
+          }
+        }
+        lastGeminiError = '$model returned empty response';
+        return null;
+      }
+
+      String errDetail = 'HTTP ${resp.statusCode}';
+      try {
+        final errJson = jsonDecode(body);
+        final msg = errJson['error']?['message']?.toString();
+        if (msg != null && msg.isNotEmpty) {
+          errDetail = 'HTTP ${resp.statusCode}: $msg';
+        }
+      } catch (_) {}
+      lastGeminiError = '$model -> $errDetail';
+      return null;
+    } catch (e) {
+      if (_cancelRequested) rethrow;
+      lastGeminiError = '$model -> $e';
+      return null;
+    } finally {
+      client.close(force: true);
+      if (_activeHttpClient == client) _activeHttpClient = null;
+    }
+  }
+
+  /// Upgraded Pro AI Brain Router:
+  /// - Supports Gemini 2.5 Pro (with smart 1024-token planning budget & 16K output),
+  ///   Gemini 2.5 Flash, Gemini 2.5 Flash-Lite, and OpenRouter / Local Ollama / LM Studio!
+  /// - Automatically falls back gracefully on 429 rate limits or unavailable models.
   static Future<String?> _callGeminiText({
     required String apiKey,
     required String promptText,
@@ -1143,19 +1530,45 @@ REQUIREMENTS (STRICT):
     int maxOutputTokens = 12288,
     bool jsonMode = false,
   }) async {
+    loadProSettings();
     lastGeminiError = '';
+    lastUsedModelName = '';
+
+    if (aiModelId == 'custom_openai') {
+      return _callOpenAiCompatibleText(
+        promptText: promptText,
+        temperature: temperature,
+        maxOutputTokens: maxOutputTokens,
+      );
+    }
+
     if (apiKey.trim().isEmpty) {
       lastGeminiError = 'No Gemini API Key set';
       return null;
     }
 
-    const models = [
-      'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
-      'gemini-2.0-flash',
+    final models = <String>[
+      if (aiModelId == 'gemini-2.5-pro') ...[
+        'gemini-2.5-pro',
+        'gemini-2.5-flash',
+        'gemini-2.0-flash',
+      ] else if (aiModelId == 'gemini-2.5-flash-lite') ...[
+        'gemini-2.5-flash-lite',
+        'gemini-2.5-flash',
+        'gemini-2.0-flash',
+      ] else ...[
+        'gemini-2.5-flash',
+        'gemini-2.5-flash-lite',
+        'gemini-2.0-flash',
+      ],
     ];
 
     for (final model in models) {
+      final isProModel = model.contains('-pro');
+      final effectiveMaxTokens =
+          isProModel ? math.max(maxOutputTokens, 16384) : maxOutputTokens;
+      final timeoutSec = isProModel ? 95 : 55;
+
       // Up to 2 attempts per model (handles transient 429 or thinkingConfig fallback)
       for (int attempt = 0; attempt < 2; attempt++) {
         if (_cancelRequested) throw Exception('Cancelled');
@@ -1170,14 +1583,16 @@ REQUIREMENTS (STRICT):
           req.headers.contentType = ContentType.json;
           final genCfg = <String, dynamic>{
             'temperature': temperature,
-            'maxOutputTokens': maxOutputTokens,
+            'maxOutputTokens': effectiveMaxTokens,
           };
           if (jsonMode) {
             genCfg['responseMimeType'] = 'application/json';
           }
-          // Disable hidden thinking tokens on 2.5 models on attempt 0 so full SVG/JSON fits cleanly
+          // Gemini 2.5 Pro requires positive thinkingBudget; Flash allows 0 for max speed
           if (attempt == 0 && model.startsWith('gemini-2.5')) {
-            genCfg['thinkingConfig'] = {'thinkingBudget': 0};
+            genCfg['thinkingConfig'] = {
+              'thinkingBudget': isProModel ? 1024 : 0,
+            };
           }
 
           req.add(utf8.encode(jsonEncode({
@@ -1192,7 +1607,8 @@ REQUIREMENTS (STRICT):
             'generationConfig': genCfg,
           })));
 
-          final resp = await req.close().timeout(const Duration(seconds: 50));
+          final resp =
+              await req.close().timeout(Duration(seconds: timeoutSec));
           final body = await resp.transform(utf8.decoder).join();
 
           if (resp.statusCode == 200) {
@@ -1202,11 +1618,13 @@ REQUIREMENTS (STRICT):
               final parts = candidates[0]['content']?['parts'];
               if (parts is List && parts.isNotEmpty) {
                 final raw = parts
+                    .where((e) => e['thought'] != true)
                     .map((e) => e['text']?.toString() ?? '')
                     .join('\n')
                     .trim();
                 if (raw.isNotEmpty) {
                   lastGeminiError = '';
+                  lastUsedModelName = model;
                   return raw;
                 }
               }
@@ -1398,7 +1816,8 @@ REQUIREMENTS (STRICT):
         cartoonArtStyles[artStyleId] ?? cartoonArtStyles['flat_vector']!;
     final apiKey = AiToolsService.geminiApiKey.trim();
 
-    if (preferGemini && apiKey.isNotEmpty && cleanStory.isNotEmpty) {
+    loadProSettings();
+    if (preferGemini && isAiConfigured && cleanStory.isNotEmpty) {
       onStatus?.call(
         'Gemini AI is planning $count consistent 2D cartoon scenes (${totalDurationSec.round()}s)...',
       );
@@ -1580,9 +1999,11 @@ $cleanStory
     void Function(String msg)? onStatus,
   }) async {
     final apiKey = AiToolsService.geminiApiKey.trim();
-    if (preferGemini && apiKey.isNotEmpty) {
+    loadProSettings();
+    if (preferGemini && isAiConfigured) {
+      final modeSuffix = useGsapPhysics ? ' + GSAP 3' : '';
       onStatus?.call(
-        'Scene ${scene.index}/${plan.scenes.length}: Coding 2D SVG Cartoon with Gemini AI...',
+        'Scene ${scene.index}/${plan.scenes.length}: Coding 2D SVG Cartoon ($activeAiModelShortLabel$modeSuffix)...',
       );
       final isRtl = _hasRtl(scene.captionText) || _hasRtl(plan.storyTitle);
       final rtlNote = isRtl
@@ -1605,9 +2026,9 @@ STRICT TECHNICAL RULES:
    - Draw a full-frame <svg viewBox="0 0 $width $height" width="$width" height="$height"> with detailed background scenery (room/desk/sky/window/props), midground objects, and expressive 2D cartoon character(s) framed prominently in the CENTER FOCUS of the frame (around x=${(width * 0.5).round()}, y=${(height * 0.52).round()}, occupying ~45-60% of frame height).
    - CRITICAL ANTI-CORNER-GLITCH RULE: NEVER put a CSS animation that changes `transform` on the SAME SVG `<g>` element that has an SVG `transform="translate(...)"` attribute! CSS `transform` overrides SVG `transform` and teleports the character into the (0,0) top-left corner! ALWAYS place static `transform="translate(x, y) scale(s)"` on an OUTER `<g>` and put CSS animation classes ONLY on an INNER `<g class="...">` with NO SVG transform attribute!
    - Separate character body parts into inner `<g>` groups (head, eyes, mouth, arms, props) with `transform-box: fill-box;` and proper `transform-origin`.
-5. DETERMINISTIC CSS @keyframes ONLY:
-   - Animate continuous life throughout all ${scene.durationSec.toStringAsFixed(1)}s: subtle camera zoom/pan on `.cam` wrapper, eye blinking every ~2.5s, gentle body breathing/bounce, arm gesture or prop motion, talking mouth, and ambient background movement.
-   - NEVER use setInterval, requestAnimationFrame, Math.random(), external images, or external web fonts.
+5. ${useGsapPhysics ? 'PRO GSAP 3 + CSS HYBRID DETERMINISTIC ANIMATION (include `<script src="./gsap.min.js"></script>` in `<head>` and call `gsap.ticker.lagSmoothing(0);`):' : 'DETERMINISTIC CSS @keyframes ONLY:'}
+   - Animate continuous life throughout all ${scene.durationSec.toStringAsFixed(1)}s: smooth cinematic camera push/pan on `.cam` wrapper, natural spring bounce/overshoot, eye blinking every ~2.5s, gentle body breathing, expressive arm/prop motion, talking mouth, and ambient background movement${useGsapPhysics ? ' (use GSAP `gsap.timeline()` with `back.out`, `sine.inOut`, `power3.out` targeting inner `<g>` groups!)' : ''}.
+   - NEVER use setInterval, Math.random(), external images, or external web fonts.
 6. $captionInstruction
 
 SHARED ART STYLE BIBLE (MUST MATCH ALL OTHER SCENES):
@@ -2059,4 +2480,777 @@ ${scene.visualPrompt}
 </body>
 </html>''';
   }
+
+  // ============================================================================
+  // 492+ BUILT-IN HYPERFRAMES MOTION TEMPLATES LIBRARY + LOCAL CLI SCANNER
+  // ============================================================================
+  static List<HyperFramesTemplateItem>? _cachedBuiltInTemplates;
+
+  static const List<({String id, String label})> templateCategories = [
+    (id: 'all', label: 'All Templates'),
+    (id: 'cli_official', label: 'CLI Installed'),
+    (id: 'intros', label: 'Cinematic Intros'),
+    (id: 'lower_thirds', label: 'Lower Thirds'),
+    (id: 'subscribe', label: 'Subscribe & CTAs'),
+    (id: 'charts', label: 'Charts & Data'),
+    (id: 'kinetic', label: 'Kinetic Text'),
+    (id: 'promo', label: '3D & Promo Cards'),
+    (id: 'chapters', label: 'Chapter Titles'),
+    (id: 'timers', label: 'Timers & Counters'),
+    (id: 'quotes', label: 'Quotes & Reviews'),
+    (id: 'alerts', label: 'Alerts & Tickers'),
+    (id: 'callouts', label: 'Callouts & Specs'),
+    (id: 'outros', label: 'Outros & End Screens'),
+    (id: 'backgrounds', label: 'Animated BGs'),
+    (id: 'stingers', label: 'Stingers & Wipes'),
+  ];
+
+  /// Returns all 492 built-in parametric HyperFrames templates (cached in memory)
+  static List<HyperFramesTemplateItem> get builtInTemplates {
+    if (_cachedBuiltInTemplates != null) return _cachedBuiltInTemplates!;
+
+    const themes = <({
+      String id,
+      String name,
+      String accent,
+      String sec,
+      String bgTop,
+      String bgBot,
+    })>[
+      (id: 'cyber_cyan', name: 'Cyber Cyan', accent: '#22D3EE', sec: '#A855F7', bgTop: '#0F2942', bgBot: '#04060C'),
+      (id: 'royal_gold', name: 'Royal Gold', accent: '#FACC15', sec: '#F97316', bgTop: '#261C0A', bgBot: '#090704'),
+      (id: 'crimson_pro', name: 'Crimson Pro', accent: '#EF4444', sec: '#F43F5E', bgTop: '#2B0D14', bgBot: '#0A0507'),
+      (id: 'emerald_neon', name: 'Emerald Neon', accent: '#10B981', sec: '#06B6D4', bgTop: '#082B22', bgBot: '#030C09'),
+      (id: 'violet_pulse', name: 'Violet Pulse', accent: '#A855F7', sec: '#EC4899', bgTop: '#230E3B', bgBot: '#07040E'),
+      (id: 'sunset_blaze', name: 'Sunset Blaze', accent: '#F97316', sec: '#FACC15', bgTop: '#331509', bgBot: '#0C0604'),
+      (id: 'arctic_ice', name: 'Arctic Ice', accent: '#38BDF8', sec: '#E0F2FE', bgTop: '#0C2538', bgBot: '#040B12'),
+      (id: 'hot_magenta', name: 'Hot Magenta', accent: '#EC4899', sec: '#8B5CF6', bgTop: '#320B24', bgBot: '#0B0409'),
+      (id: 'lime_matrix', name: 'Lime Matrix', accent: '#84CC16', sec: '#22C55E', bgTop: '#132609', bgBot: '#050A03'),
+      (id: 'broadcast_blue', name: 'Broadcast Blue', accent: '#3B82F6', sec: '#06B6D4', bgTop: '#0C1E3D', bgBot: '#030712'),
+      (id: 'rose_luxury', name: 'Rose Luxury', accent: '#FB7185', sec: '#FDE047', bgTop: '#2E1019', bgBot: '#090407'),
+      (id: 'mono_studio', name: 'Mono Studio', accent: '#FFFFFF', sec: '#94A3B8', bgTop: '#1E293B', bgBot: '#020617'),
+    ];
+
+    const categorySpecs = <({
+      String catId,
+      String catLabel,
+      String engine,
+      List<({String prefix, String anim, int variant})> styles,
+      String sample,
+      bool greenDefault,
+      double durDefault,
+    })>[
+      (
+        catId: 'intros',
+        catLabel: 'Cinematic Intros',
+        engine: 'intro',
+        styles: [
+          (prefix: 'Hero Reveal', anim: 'cinematic', variant: 0),
+          (prefix: 'Spotlight Split', anim: 'punchy', variant: 1),
+          (prefix: '3D Frame Opener', anim: 'bouncy', variant: 2),
+        ],
+        sample: 'Gulraiz Studio | Cinematic Motion Intro',
+        greenDefault: false,
+        durDefault: 5.0,
+      ),
+      (
+        catId: 'lower_thirds',
+        catLabel: 'Lower Thirds',
+        engine: 'lower_third',
+        styles: [
+          (prefix: 'Accent Bar LT', anim: 'smooth', variant: 0),
+          (prefix: 'Broadcast Pill LT', anim: 'punchy', variant: 1),
+          (prefix: 'Minimal Line LT', anim: 'cinematic', variant: 2),
+        ],
+        sample: 'Gulraiz Yaqoob | Graphic Designer & Video Editor',
+        greenDefault: true,
+        durDefault: 5.0,
+      ),
+      (
+        catId: 'subscribe',
+        catLabel: 'Subscribe & CTAs',
+        engine: 'subscribe',
+        styles: [
+          (prefix: 'YouTube Pill CTA', anim: 'bouncy', variant: 0),
+          (prefix: 'Social Card CTA', anim: 'punchy', variant: 1),
+          (prefix: 'Floating Bell CTA', anim: 'smooth', variant: 2),
+        ],
+        sample: 'SUBSCRIBE | Like & Turn On Bell Notifications',
+        greenDefault: true,
+        durDefault: 4.0,
+      ),
+      (
+        catId: 'charts',
+        catLabel: 'Charts & Data',
+        engine: 'chart',
+        styles: [
+          (prefix: 'Horizontal Bars', anim: 'smooth', variant: 0),
+          (prefix: 'Vertical Columns', anim: 'bouncy', variant: 1),
+          (prefix: 'KPI Stat Cards', anim: 'punchy', variant: 2),
+        ],
+        sample: 'Channel Growth 2026 | Jan: 28, Feb: 52, Mar: 76, Apr: 98',
+        greenDefault: false,
+        durDefault: 6.0,
+      ),
+      (
+        catId: 'kinetic',
+        catLabel: 'Kinetic Text',
+        engine: 'kinetic',
+        styles: [
+          (prefix: 'Word Pop Slam', anim: 'punchy', variant: 0),
+          (prefix: 'Typewriter Reveal', anim: 'smooth', variant: 1),
+          (prefix: 'Highlighter Sweep', anim: 'bouncy', variant: 2),
+        ],
+        sample: 'CREATE VIRAL VIDEOS FASTER WITH AI',
+        greenDefault: false,
+        durDefault: 5.0,
+      ),
+      (
+        catId: 'promo',
+        catLabel: '3D & Promo Cards',
+        engine: 'promo',
+        styles: [
+          (prefix: 'Flash Sale Badge', anim: 'bouncy', variant: 0),
+          (prefix: 'Product Spotlight', anim: 'cinematic', variant: 1),
+          (prefix: 'Price Drop Card', anim: 'punchy', variant: 2),
+        ],
+        sample: 'NEW COLLECTION 2026 | Flat 40% Off Today Only',
+        greenDefault: false,
+        durDefault: 6.0,
+      ),
+      (
+        catId: 'chapters',
+        catLabel: 'Chapter Titles',
+        engine: 'chapter',
+        styles: [
+          (prefix: 'Chapter Number', anim: 'cinematic', variant: 0),
+          (prefix: 'Documentary Slate', anim: 'smooth', variant: 1),
+          (prefix: 'Episode Banner', anim: 'punchy', variant: 2),
+        ],
+        sample: 'CHAPTER 01 | The Untold Beginning',
+        greenDefault: false,
+        durDefault: 4.0,
+      ),
+      (
+        catId: 'timers',
+        catLabel: 'Timers & Counters',
+        engine: 'timer',
+        styles: [
+          (prefix: 'Ring Countdown', anim: 'smooth', variant: 0),
+          (prefix: 'Progress Loader', anim: 'cinematic', variant: 1),
+          (prefix: 'Digital Clock HUD', anim: 'punchy', variant: 2),
+        ],
+        sample: 'STARTING SOON | Get Ready For The Reveal',
+        greenDefault: false,
+        durDefault: 5.0,
+      ),
+      (
+        catId: 'quotes',
+        catLabel: 'Quotes & Reviews',
+        engine: 'quote',
+        styles: [
+          (prefix: 'Editorial Quote', anim: 'cinematic', variant: 0),
+          (prefix: '5-Star Review Box', anim: 'bouncy', variant: 1),
+          (prefix: 'Social Post Card', anim: 'smooth', variant: 2),
+        ],
+        sample: 'Consistency beats talent when talent does not stay consistent. | Daily Motivation',
+        greenDefault: false,
+        durDefault: 6.0,
+      ),
+      (
+        catId: 'alerts',
+        catLabel: 'Alerts & Tickers',
+        engine: 'alert',
+        styles: [
+          (prefix: 'Breaking Ticker', anim: 'smooth', variant: 0),
+          (prefix: 'Toast Popup Alert', anim: 'bouncy', variant: 1),
+          (prefix: 'Live Stream Badge', anim: 'punchy', variant: 2),
+        ],
+        sample: 'BREAKING NEWS | Live Update Happening Right Now',
+        greenDefault: true,
+        durDefault: 5.0,
+      ),
+      (
+        catId: 'callouts',
+        catLabel: 'Callouts & Specs',
+        engine: 'callout',
+        styles: [
+          (prefix: 'Pointer Callout', anim: 'smooth', variant: 0),
+          (prefix: 'Feature Spec Box', anim: 'cinematic', variant: 1),
+          (prefix: 'Step 1-2-3 Guide', anim: 'bouncy', variant: 2),
+        ],
+        sample: 'PRO FEATURE | 4K Export • 60 FPS • Zero Quality Loss',
+        greenDefault: true,
+        durDefault: 5.0,
+      ),
+      (
+        catId: 'outros',
+        catLabel: 'Outros & End Screens',
+        engine: 'outro',
+        styles: [
+          (prefix: 'Watch Next Dual', anim: 'cinematic', variant: 0),
+          (prefix: 'Thanks End Card', anim: 'smooth', variant: 1),
+          (prefix: 'Follow All Grid', anim: 'bouncy', variant: 2),
+        ],
+        sample: 'THANKS FOR WATCHING | Subscribe & Watch Next Video',
+        greenDefault: false,
+        durDefault: 6.0,
+      ),
+      (
+        catId: 'backgrounds',
+        catLabel: 'Animated BGs',
+        engine: 'background',
+        styles: [
+          (prefix: 'Aurora Glow Loop', anim: 'cinematic', variant: 0),
+          (prefix: 'Cyber Grid Motion', anim: 'smooth', variant: 1),
+          (prefix: 'Bokeh Orb Drift', anim: 'smooth', variant: 2),
+        ],
+        sample: 'Ambient Motion Backdrop',
+        greenDefault: false,
+        durDefault: 8.0,
+      ),
+      (
+        catId: 'stingers',
+        catLabel: 'Stingers & Wipes',
+        engine: 'stinger',
+        styles: [
+          (prefix: 'Diagonal Slash', anim: 'punchy', variant: 0),
+          (prefix: 'Center Curtain', anim: 'cinematic', variant: 1),
+        ],
+        sample: 'NEXT SCENE',
+        greenDefault: true,
+        durDefault: 2.0,
+      ),
+    ];
+
+    final list = <HyperFramesTemplateItem>[];
+    for (final cat in categorySpecs) {
+      for (final st in cat.styles) {
+        for (final th in themes) {
+          final id = '${cat.catId}_${st.variant}_${th.id}';
+          list.add(HyperFramesTemplateItem(
+            id: id,
+            name: '${st.prefix} — ${th.name}',
+            categoryId: cat.catId,
+            categoryLabel: cat.catLabel,
+            layoutEngine: cat.engine,
+            themeName: th.name,
+            accentHex: th.accent,
+            secondaryHex: th.sec,
+            bgTopHex: th.bgTop,
+            bgBotHex: th.bgBot,
+            animStyle: st.anim,
+            layoutVariant: st.variant,
+            samplePrompt: cat.sample,
+            defaultGreenScreen: cat.greenDefault,
+            defaultDurationSec: cat.durDefault,
+          ));
+        }
+      }
+    }
+
+    _cachedBuiltInTemplates = list;
+    return list;
+  }
+
+  /// Scans the user's downloaded local HyperFrames CLI directory for any official HTML templates
+  /// bundled inside `node_modules/hyperframes` (returns empty list safely if none exist).
+  static Future<List<HyperFramesTemplateItem>> discoverCliInstalledTemplates() async {
+    final found = <HyperFramesTemplateItem>[];
+    final root = Directory(p.join(_cliDir, 'node_modules'));
+    if (!root.existsSync()) return found;
+
+    final candidateDirs = <Directory>[
+      Directory(p.join(root.path, 'hyperframes')),
+      Directory(p.join(root.path, '@heygen')),
+      Directory(p.join(root.path, '@hyperframes')),
+    ];
+
+    final seenPaths = <String>{};
+    for (final dir in candidateDirs) {
+      if (!dir.existsSync()) continue;
+      try {
+        await for (final ent in dir.list(recursive: true, followLinks: false)) {
+          if (ent is! File) continue;
+          final lower = ent.path.toLowerCase();
+          if (!lower.endsWith('.html')) continue;
+          if (lower.contains('test') || lower.contains('coverage')) continue;
+          if (!seenPaths.add(ent.path)) continue;
+
+          final parentName = p.basename(p.dirname(ent.path));
+          final baseName = p.basenameWithoutExtension(ent.path);
+          final rawLabel = baseName == 'index' ? parentName : '$parentName / $baseName';
+          final cleanName = rawLabel.replaceAll(RegExp(r'[_-]+'), ' ').trim();
+
+          found.add(HyperFramesTemplateItem(
+            id: 'cli_${seenPaths.length}_${baseName.hashCode.abs()}',
+            name: cleanName.isEmpty ? 'CLI Template ${seenPaths.length}' : cleanName,
+            categoryId: 'cli_official',
+            categoryLabel: 'CLI Installed',
+            layoutEngine: 'cli_local',
+            themeName: 'HyperFrames CLI',
+            accentHex: '#10B981',
+            secondaryHex: '#06B6D4',
+            bgTopHex: '#0F172A',
+            bgBotHex: '#04060C',
+            animStyle: 'cinematic',
+            layoutVariant: 0,
+            samplePrompt: cleanName,
+            defaultGreenScreen: false,
+            defaultDurationSec: 5.0,
+            localHtmlFilePath: ent.path,
+          ));
+          if (found.length >= 250) break;
+        }
+      } catch (_) {}
+    }
+    return found;
+  }
+
+  /// Generates crisp, deterministic HTML5/SVG/CSS for ANY of the 492 built-in templates!
+  static String buildCatalogTemplateHtml({
+    required HyperFramesTemplateItem template,
+    required String prompt,
+    required double durationSec,
+    required int width,
+    required int height,
+    required int fps,
+    required bool greenScreenBg,
+  }) {
+    final lines = prompt
+        .split(RegExp(r'[\n|]'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    final mainTitle = lines.isNotEmpty ? lines.first : template.name;
+    final subTitle = lines.length > 1 ? lines[1] : template.categoryLabel;
+    final isRtl = _hasRtl(mainTitle) || _hasRtl(subTitle);
+    final dirAttr = isRtl ? 'rtl' : 'ltr';
+    final safeTitle = _escHtml(mainTitle);
+    final safeSub = _escHtml(subTitle);
+
+    final ac = template.accentHex;
+    final sc = template.secondaryHex;
+    final bgCss = greenScreenBg
+        ? '#00FF00'
+        : 'radial-gradient(circle at 25% 20%, ${template.bgTopHex} 0%, ${template.bgBotHex} 88%)';
+    final greenSafeCss = greenScreenBg
+        ? '.card,.box,.panel,.kpi,.ticker,.hero,.bar,.btn,.dot,.pill{box-shadow:none !important;}'
+        : '';
+    final durStr = durationSec.toStringAsFixed(2);
+    final exitDelay = math.max(0.7, durationSec - 0.5).toStringAsFixed(2);
+    final sf = math.min(width / 1920.0, height / 1080.0).clamp(0.45, 2.0).toDouble();
+    final v = template.layoutVariant;
+    final ease = template.animStyle == 'bouncy'
+        ? 'cubic-bezier(.34,1.56,.64,1)'
+        : (template.animStyle == 'punchy'
+            ? 'cubic-bezier(.22,1,.36,1)'
+            : 'cubic-bezier(.16,1,.3,1)');
+
+    switch (template.layoutEngine) {
+      case 'lower_third':
+        final alignSide = v == 1
+            ? 'left: 50%; transform: translateX(-50%);'
+            : (isRtl
+                ? 'right: ${(80 * sf).round()}px;'
+                : 'left: ${(80 * sf).round()}px;');
+        final cardRadius = v == 1 ? 999 : (v == 2 ? 4 : (14 * sf).round());
+        final barW = ((v == 2 ? 6 : 12) * sf).round();
+        final cardBg = v == 2 ? 'rgba(9,13,24,0.82)' : 'rgba(11,17,32,0.95)';
+        final cardBorder = v == 2 ? '0' : '2px solid ${ac}88';
+        final cardBorderBot = v == 2 ? '4px solid $ac' : '2px solid ${ac}88';
+        final barHtml = v == 1 ? '' : '<div class="bar"></div>';
+        return '''<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:${width}px;height:${height}px;overflow:hidden;background:$bgCss;font-family:"Segoe UI","Tahoma",Arial,sans-serif}
+.stage{position:relative;width:${width}px;height:${height}px}
+.pos{position:absolute;$alignSide bottom:${(95 * sf).round()}px}
+.lt{display:flex;align-items:stretch;gap:${(16 * sf).round()}px;direction:$dirAttr;
+  animation:ltIn 0.7s $ease 0.08s both, ltOut 0.45s ease-in ${exitDelay}s forwards}
+.bar{width:${barW}px;border-radius:8px;background:linear-gradient(180deg,$ac,$sc);box-shadow:0 0 24px ${ac}99;transform-origin:bottom;animation:barUp 0.55s $ease both}
+.card{background:$cardBg;border:$cardBorder;border-bottom:$cardBorderBot;border-radius:${cardRadius}px;padding:${(20 * sf).round()}px ${(38 * sf).round()}px;box-shadow:0 22px 52px rgba(0,0,0,0.55)}
+.t{font-size:${(50 * sf).round()}px;font-weight:900;color:#FFF;line-height:1.15}
+.s{margin-top:${(6 * sf).round()}px;font-size:${(26 * sf).round()}px;font-weight:700;color:$ac}
+@keyframes ltIn{from{opacity:0;transform:translateY(55px) scale(0.92)}to{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes ltOut{from{opacity:1;transform:translateY(0)}to{opacity:0;transform:translateY(45px)}}
+@keyframes barUp{from{transform:scaleY(0)}to{transform:scaleY(1)}}
+
+$greenSafeCss</style></head><body>
+<div id="root" class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+  <div class="pos"><div class="lt">$barHtml<div class="card"><div class="t">$safeTitle</div><div class="s">$safeSub</div></div></div></div>
+</div></body></html>''';
+
+      case 'subscribe':
+        final isCard = v == 1;
+        final boxRadius = isCard ? (26 * sf).round() : 999;
+        final btnRadius = isCard ? (14 * sf).round() : 999;
+        final stageAlign = v == 2 ? 'center' : 'flex-end';
+        final stagePad = v == 2 ? 0 : (95 * sf).round();
+        return '''<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:${width}px;height:${height}px;overflow:hidden;background:$bgCss;font-family:"Segoe UI","Tahoma",Arial,sans-serif}
+.stage{width:${width}px;height:${height}px;display:flex;align-items:$stageAlign;justify-content:center;padding-bottom:${stagePad}px}
+.box{display:flex;align-items:center;gap:${(24 * sf).round()}px;direction:$dirAttr;
+  background:rgba(12,18,34,0.96);border:2.5px solid ${ac}99;
+  border-radius:${boxRadius}px;
+  padding:${(20 * sf).round()}px ${(36 * sf).round()}px;box-shadow:0 26px 60px rgba(0,0,0,0.6);
+  animation:popIn 0.65s $ease 0.1s both, popOut 0.45s ease-in ${exitDelay}s forwards}
+.btn{background:linear-gradient(135deg,$ac,$sc);color:#090D16;font-weight:900;font-size:${(34 * sf).round()}px;
+  padding:${(14 * sf).round()}px ${(34 * sf).round()}px;border-radius:${btnRadius}px;
+  box-shadow:0 8px 28px ${ac}88;animation:pulse 0.85s ease-in-out 1.0s 2}
+.sub{font-size:${(26 * sf).round()}px;font-weight:700;color:#E2E8F0}
+.bell{width:${(62 * sf).round()}px;height:${(62 * sf).round()}px;border-radius:50%;background:$ac;
+  display:flex;align-items:center;justify-content:center;font-size:${(32 * sf).round()}px;
+  animation:ring 0.6s ease-in-out 1.3s 2}
+@keyframes popIn{from{opacity:0;transform:translateY(85px) scale(0.75)}to{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes popOut{from{opacity:1;transform:scale(1)}to{opacity:0;transform:translateY(70px) scale(0.85)}}
+@keyframes pulse{0%,100%{transform:scale(1)}50%{transform:scale(1.1)}}
+@keyframes ring{0%,100%{transform:rotate(0)}25%{transform:rotate(-20deg)}75%{transform:rotate(20deg)}}
+
+$greenSafeCss</style></head><body>
+<div id="root" class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+  <div class="box"><div class="btn">$safeTitle</div><div class="sub">$safeSub</div><div class="bell">&#128276;</div></div>
+</div></body></html>''';
+
+      case 'chart':
+        final pairs = <({String label, double val})>[];
+        for (final m in RegExp(r'([A-Za-z0-9\u0600-\u06FF\s]{1,20})[:=]\s*(\d+(?:\.\d+)?)').allMatches(prompt)) {
+          final l = m.group(1)!.trim();
+          final numVal = double.tryParse(m.group(2)!) ?? 50;
+          if (l.isNotEmpty) pairs.add((label: l, val: numVal));
+        }
+        if (pairs.length < 2) {
+          pairs
+            ..clear()
+            ..addAll(const [
+              (label: 'Jan', val: 34),
+              (label: 'Feb', val: 58),
+              (label: 'Mar', val: 79),
+              (label: 'Apr', val: 96),
+            ]);
+        }
+        final maxVal = pairs.fold<double>(1.0, (m, e) => e.val > m ? e.val : m);
+        final buf = StringBuffer();
+        if (v == 1) {
+          for (int i = 0; i < pairs.length && i < 6; i++) {
+            final pct = ((pairs[i].val / maxVal) * 100).clamp(15, 100).round();
+            final d = (0.2 + i * 0.14).toStringAsFixed(2);
+            buf.writeln(
+              '<div class="col"><div class="val">${pairs[i].val.toStringAsFixed(0)}</div><div class="bar-wrap"><div class="vbar" style="--h:${pct}%;animation-delay:${d}s"></div></div><div class="clbl">${_escHtml(pairs[i].label)}</div></div>',
+            );
+          }
+          return '''<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:${width}px;height:${height}px;overflow:hidden;background:$bgCss;font-family:"Segoe UI","Tahoma",Arial,sans-serif}
+.stage{width:${width}px;height:${height}px;display:flex;align-items:center;justify-content:center;padding:${(60 * sf).round()}px}
+.panel{width:84%;background:rgba(10,16,30,0.94);border:2px solid ${ac}66;border-radius:${(24 * sf).round()}px;padding:${(42 * sf).round()}px;box-shadow:0 30px 70px rgba(0,0,0,0.55)}
+.h{font-size:${(48 * sf).round()}px;font-weight:900;color:#FFF;margin-bottom:${(36 * sf).round()}px;direction:$dirAttr}
+.cols{display:flex;align-items:flex-end;justify-content:space-around;height:${(420 * sf).round()}px;gap:${(24 * sf).round()}px}
+.col{flex:1;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:${(12 * sf).round()}px}
+.bar-wrap{width:68%;flex:1;display:flex;align-items:flex-end;background:rgba(255,255,255,0.06);border-radius:${(12 * sf).round()}px;overflow:hidden}
+.vbar{width:100%;height:0;background:linear-gradient(180deg,$ac,$sc);border-radius:${(12 * sf).round()}px;animation:growH 1.1s $ease both}
+.val{font-size:${(28 * sf).round()}px;font-weight:900;color:$ac}
+.clbl{font-size:${(24 * sf).round()}px;font-weight:700;color:#CBD5E1}
+@keyframes growH{from{height:0%}to{height:var(--h)}}
+
+$greenSafeCss</style></head><body>
+<div id="root" class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+  <div class="panel"><div class="h">$safeTitle</div><div class="cols">$buf</div></div>
+</div></body></html>''';
+        }
+        if (v == 2) {
+          for (int i = 0; i < pairs.length && i < 4; i++) {
+            final d = (0.15 + i * 0.16).toStringAsFixed(2);
+            buf.writeln(
+              '<div class="kpi" style="animation-delay:${d}s"><div class="kl">${_escHtml(pairs[i].label)}</div><div class="kv">${pairs[i].val.toStringAsFixed(0)}</div><div class="kbar"></div></div>',
+            );
+          }
+          return '''<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:${width}px;height:${height}px;overflow:hidden;background:$bgCss;font-family:"Segoe UI","Tahoma",Arial,sans-serif}
+.stage{width:${width}px;height:${height}px;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:${(64 * sf).round()}px;gap:${(36 * sf).round()}px}
+.h{font-size:${(56 * sf).round()}px;font-weight:900;color:#FFF;direction:$dirAttr}
+.grid{display:flex;gap:${(26 * sf).round()}px;width:86%;justify-content:center}
+.kpi{flex:1;background:rgba(12,18,34,0.95);border:2px solid ${ac}77;border-radius:${(22 * sf).round()}px;padding:${(36 * sf).round()}px;text-align:center;box-shadow:0 24px 55px rgba(0,0,0,0.5);animation:kpiIn 0.7s $ease both}
+.kl{font-size:${(26 * sf).round()}px;font-weight:700;color:#94A3B8;text-transform:uppercase;letter-spacing:2px}
+.kv{font-size:${(84 * sf).round()}px;font-weight:900;color:$ac;margin:${(14 * sf).round()}px 0}
+.kbar{height:${(8 * sf).round()}px;border-radius:99px;background:linear-gradient(90deg,$ac,$sc)}
+@keyframes kpiIn{from{opacity:0;transform:translateY(50px) scale(0.86)}to{opacity:1;transform:translateY(0) scale(1)}}
+
+$greenSafeCss</style></head><body>
+<div id="root" class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+  <div class="h">$safeTitle</div><div class="grid">$buf</div>
+</div></body></html>''';
+        }
+        for (int i = 0; i < pairs.length && i < 6; i++) {
+          final pct = ((pairs[i].val / maxVal) * 100).clamp(12, 100).round();
+          final d = (0.2 + i * 0.15).toStringAsFixed(2);
+          buf.writeln(
+            '<div class="row"><div class="lbl">${_escHtml(pairs[i].label)}</div><div class="trk"><div class="fill" style="--w:${pct}%;animation-delay:${d}s"><span>${pairs[i].val.toStringAsFixed(0)}</span></div></div></div>',
+          );
+        }
+        return '''<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:${width}px;height:${height}px;overflow:hidden;background:$bgCss;font-family:"Segoe UI","Tahoma",Arial,sans-serif}
+.stage{width:${width}px;height:${height}px;display:flex;align-items:center;justify-content:center;padding:${(64 * sf).round()}px}
+.panel{width:84%;background:rgba(10,16,30,0.94);border:2px solid ${ac}66;border-radius:${(24 * sf).round()}px;padding:${(44 * sf).round()}px;box-shadow:0 30px 70px rgba(0,0,0,0.55)}
+.h{font-size:${(50 * sf).round()}px;font-weight:900;color:#FFF;margin-bottom:${(32 * sf).round()}px;direction:$dirAttr}
+.row{display:flex;align-items:center;gap:${(20 * sf).round()}px;margin-bottom:${(22 * sf).round()}px}
+.lbl{width:${(180 * sf).round()}px;font-size:${(28 * sf).round()}px;font-weight:700;color:#CBD5E1;text-align:right}
+.trk{flex:1;height:${(50 * sf).round()}px;background:rgba(255,255,255,0.08);border-radius:${(12 * sf).round()}px;overflow:hidden}
+.fill{height:100%;width:0%;background:linear-gradient(90deg,$ac,$sc);border-radius:${(12 * sf).round()}px;display:flex;align-items:center;justify-content:flex-end;padding-right:${(16 * sf).round()}px;font-size:${(24 * sf).round()}px;font-weight:900;color:#090D16;animation:growW 1.1s $ease both}
+@keyframes growW{from{width:0%}to{width:var(--w)}}
+
+$greenSafeCss</style></head><body>
+<div id="root" class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+  <div class="panel"><div class="h">$safeTitle</div>$buf</div>
+</div></body></html>''';
+
+      case 'kinetic':
+        final words = mainTitle.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+        final spans = StringBuffer();
+        for (int i = 0; i < words.length; i++) {
+          final d = (0.1 + i * 0.2).toStringAsFixed(2);
+          final hi = i == words.length - 1 || i % 3 == 1;
+          spans.writeln('<span class="w ${hi ? "hi" : ""}" style="animation-delay:${d}s">${_escHtml(words[i])}</span>');
+        }
+        final padV = v == 2 ? (8 * sf).round() : 0;
+        final padH = v == 2 ? (22 * sf).round() : 0;
+        final hiCol = v == 2 ? '#090D16' : ac;
+        final hiBg = v == 2 ? ac : 'transparent';
+        final hiShadow = v == 2 ? 'none' : '0 0 36px ${ac}AA';
+        final wpFrom = v == 1 ? 'translateY(0px) scaleX(0.3)' : 'translateY(65px) scale(0.7)';
+        return '''<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:${width}px;height:${height}px;overflow:hidden;background:$bgCss;font-family:"Segoe UI","Tahoma",Arial,sans-serif}
+.stage{width:${width}px;height:${height}px;display:flex;align-items:center;justify-content:center;padding:8%;direction:$dirAttr}
+.words{display:flex;flex-wrap:wrap;justify-content:center;gap:${(20 * sf).round()}px}
+.w{display:inline-block;font-size:${(98 * sf).round()}px;font-weight:900;color:#FFF;padding:${padV}px ${padH}px;border-radius:${(14 * sf).round()}px;text-shadow:0 12px 32px rgba(0,0,0,0.65);animation:wp 0.55s $ease both}
+.w.hi{color:$hiCol;background:$hiBg;text-shadow:$hiShadow}
+@keyframes wp{from{opacity:0;transform:$wpFrom}to{opacity:1;transform:translateY(0) scale(1)}}
+
+$greenSafeCss</style></head><body>
+<div id="root" class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+  <div class="words">$spans</div>
+</div></body></html>''';
+
+      case 'chapter':
+        final txtAlign = v == 1 ? 'left' : 'center';
+        final ruleMargin = v == 1
+            ? '0 0 ${(22 * sf).round()}px 0'
+            : '0 auto ${(22 * sf).round()}px auto';
+        return '''<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:${width}px;height:${height}px;overflow:hidden;background:$bgCss;font-family:"Segoe UI","Tahoma",Arial,sans-serif}
+.stage{width:${width}px;height:${height}px;display:flex;align-items:center;justify-content:center;direction:$dirAttr}
+.wrap{text-align:$txtAlign;max-width:80%;animation:fadeIn 0.8s $ease both}
+.num{font-size:${(30 * sf).round()}px;font-weight:900;letter-spacing:6px;color:$ac;margin-bottom:${(18 * sf).round()}px}
+.rule{width:${(320 * sf).round()}px;height:${(5 * sf).round()}px;background:linear-gradient(90deg,$ac,$sc);margin:$ruleMargin;animation:growR 0.7s $ease 0.2s both}
+.t{font-size:${(88 * sf).round()}px;font-weight:900;color:#FFF;line-height:1.12}
+@keyframes fadeIn{from{opacity:0;transform:translateY(40px)}to{opacity:1;transform:translateY(0)}}
+@keyframes growR{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+
+$greenSafeCss</style></head><body>
+<div id="root" class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+  <div class="wrap"><div class="num">$safeTitle</div><div class="rule"></div><div class="t">$safeSub</div></div>
+</div></body></html>''';
+
+      case 'timer':
+        final bodyHtml = v == 1
+            ? '<div class="t">$safeTitle</div><div class="bar-bg"><div class="bar-fg"></div></div><div class="s">$safeSub</div>'
+            : '<svg class="ring" viewBox="0 0 320 320"><circle cx="160" cy="160" r="140" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="18"/><circle class="prog" cx="160" cy="160" r="140" fill="none" stroke="$ac" stroke-width="18" stroke-linecap="round" transform="rotate(-90 160 160)"/><text x="160" y="176" text-anchor="middle" fill="#FFF" font-size="48" font-weight="900">${durationSec.round()}s</text></svg><div class="t">$safeTitle</div><div class="s">$safeSub</div>';
+        return '''<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:${width}px;height:${height}px;overflow:hidden;background:$bgCss;font-family:"Segoe UI","Tahoma",Arial,sans-serif}
+.stage{width:${width}px;height:${height}px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:${(34 * sf).round()}px;direction:$dirAttr}
+.ring{width:${(320 * sf).round()}px;height:${(320 * sf).round()}px}
+.prog{stroke-dasharray:880;stroke-dashoffset:880;animation:draw ${durStr}s linear forwards}
+.bar-bg{width:64%;height:${(26 * sf).round()}px;background:rgba(255,255,255,0.12);border-radius:99px;overflow:hidden;border:2px solid ${ac}66}
+.bar-fg{height:100%;width:0%;background:linear-gradient(90deg,$ac,$sc);animation:fillP ${durStr}s linear forwards}
+.t{font-size:${(64 * sf).round()}px;font-weight:900;color:#FFF;letter-spacing:2px}
+.s{font-size:${(30 * sf).round()}px;font-weight:600;color:$ac}
+@keyframes draw{from{stroke-dashoffset:880}to{stroke-dashoffset:0}}
+@keyframes fillP{from{width:0%}to{width:100%}}
+
+$greenSafeCss</style></head><body>
+<div id="root" class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+  $bodyHtml
+</div></body></html>''';
+
+      case 'quote':
+        final headerMark = v == 1
+            ? '<div class="stars">&#9733;&#9733;&#9733;&#9733;&#9733;</div>'
+            : '<div class="mark">&ldquo;</div>';
+        return '''<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:${width}px;height:${height}px;overflow:hidden;background:$bgCss;font-family:"Segoe UI","Tahoma",Arial,sans-serif}
+.stage{width:${width}px;height:${height}px;display:flex;align-items:center;justify-content:center;padding:8%}
+.card{max-width:82%;background:rgba(12,18,34,0.92);border:2px solid ${ac}77;border-radius:${(28 * sf).round()}px;padding:${(58 * sf).round()}px ${(68 * sf).round()}px;direction:$dirAttr;box-shadow:0 32px 75px rgba(0,0,0,0.55);animation:qIn 0.8s $ease both}
+.mark{font-size:${(82 * sf).round()}px;line-height:0.7;color:$ac;font-weight:900;margin-bottom:${(18 * sf).round()}px}
+.stars{font-size:${(42 * sf).round()}px;color:#FACC15;margin-bottom:${(18 * sf).round()}px;letter-spacing:6px}
+.q{font-size:${(48 * sf).round()}px;font-weight:800;color:#FFF;line-height:1.35}
+.a{margin-top:${(26 * sf).round()}px;font-size:${(28 * sf).round()}px;font-weight:700;color:$ac}
+@keyframes qIn{from{opacity:0;transform:scale(0.88) translateY(40px)}to{opacity:1;transform:scale(1) translateY(0)}}
+
+$greenSafeCss</style></head><body>
+<div id="root" class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+  <div class="card">$headerMark<div class="q">$safeTitle</div><div class="a">&mdash; $safeSub</div></div>
+</div></body></html>''';
+
+      case 'alert':
+        return '''<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:${width}px;height:${height}px;overflow:hidden;background:$bgCss;font-family:"Segoe UI","Tahoma",Arial,sans-serif}
+.stage{position:relative;width:${width}px;height:${height}px}
+.ticker{position:absolute;left:0;right:0;bottom:${(72 * sf).round()}px;display:flex;align-items:center;direction:$dirAttr;
+  background:rgba(10,14,26,0.96);border-top:4px solid $ac;border-bottom:4px solid $ac;
+  animation:slideIn 0.6s $ease both, slideOut 0.45s ease-in ${exitDelay}s forwards}
+.tag{background:$ac;color:#090D16;font-weight:900;font-size:${(30 * sf).round()}px;padding:${(20 * sf).round()}px ${(34 * sf).round()}px;white-space:nowrap}
+.msg{font-size:${(32 * sf).round()}px;font-weight:700;color:#FFF;padding:0 ${(32 * sf).round()}px}
+@keyframes slideIn{from{transform:translateY(120px);opacity:0}to{transform:translateY(0);opacity:1}}
+@keyframes slideOut{from{transform:translateY(0);opacity:1}to{transform:translateY(120px);opacity:0}}
+
+$greenSafeCss</style></head><body>
+<div id="root" class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+  <div class="ticker"><div class="tag">$safeTitle</div><div class="msg">$safeSub</div></div>
+</div></body></html>''';
+
+      case 'callout':
+        return '''<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:${width}px;height:${height}px;overflow:hidden;background:$bgCss;font-family:"Segoe UI","Tahoma",Arial,sans-serif}
+.stage{position:relative;width:${width}px;height:${height}px;display:flex;align-items:center;justify-content:center}
+.pin-wrap{display:flex;align-items:center;gap:${(16 * sf).round()}px;direction:$dirAttr;animation:cIn 0.7s $ease both, cOut 0.4s ease-in ${exitDelay}s forwards}
+.dot{width:${(28 * sf).round()}px;height:${(28 * sf).round()}px;border-radius:50%;background:$ac;box-shadow:0 0 0 ${(12 * sf).round()}px ${ac}44;animation:ping 1.2s ease-in-out infinite}
+.arm{width:${(90 * sf).round()}px;height:${(4 * sf).round()}px;background:$ac}
+.box{background:rgba(10,16,30,0.95);border:2px solid $ac;border-radius:${(16 * sf).round()}px;padding:${(24 * sf).round()}px ${(36 * sf).round()}px;box-shadow:0 22px 48px rgba(0,0,0,0.55)}
+.t{font-size:${(38 * sf).round()}px;font-weight:900;color:$ac}
+.s{margin-top:${(6 * sf).round()}px;font-size:${(26 * sf).round()}px;font-weight:600;color:#FFF}
+@keyframes cIn{from{opacity:0;transform:scale(0.8)}to{opacity:1;transform:scale(1)}}
+@keyframes cOut{from{opacity:1}to{opacity:0}}
+@keyframes ping{0%,100%{transform:scale(1)}50%{transform:scale(1.22)}}
+
+$greenSafeCss</style></head><body>
+<div id="root" class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+  <div class="pin-wrap"><div class="dot"></div><div class="arm"></div><div class="box"><div class="t">$safeTitle</div><div class="s">$safeSub</div></div></div>
+</div></body></html>''';
+
+      case 'outro':
+        return '''<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:${width}px;height:${height}px;overflow:hidden;background:$bgCss;font-family:"Segoe UI","Tahoma",Arial,sans-serif}
+.stage{width:${width}px;height:${height}px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:${(34 * sf).round()}px;padding:6%;direction:$dirAttr}
+.t{font-size:${(68 * sf).round()}px;font-weight:900;color:#FFF;animation:up 0.7s $ease both}
+.s{font-size:${(30 * sf).round()}px;font-weight:700;color:$ac;animation:up 0.7s $ease 0.15s both}
+.cards{display:flex;gap:${(36 * sf).round()}px;width:82%;justify-content:center;margin-top:${(12 * sf).round()}px}
+.slot{flex:1;height:${(300 * sf).round()}px;border:3px dashed ${ac}AA;border-radius:${(22 * sf).round()}px;background:rgba(15,23,42,0.55);display:flex;align-items:center;justify-content:center;color:#CBD5E1;font-size:${(28 * sf).round()}px;font-weight:800;animation:up 0.8s $ease 0.25s both}
+@keyframes up{from{opacity:0;transform:translateY(40px)}to{opacity:1;transform:translateY(0)}}
+
+$greenSafeCss</style></head><body>
+<div id="root" class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+  <div class="t">$safeTitle</div><div class="s">$safeSub</div>
+  <div class="cards"><div class="slot">WATCH NEXT</div><div class="slot">PLAYLIST</div></div>
+</div></body></html>''';
+
+      case 'background':
+        final gridDisp = v == 1 ? 'block' : 'none';
+        return '''<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:${width}px;height:${height}px;overflow:hidden;background:$bgCss}
+.stage{position:relative;width:${width}px;height:${height}px;overflow:hidden}
+.o1,.o2,.o3{position:absolute;border-radius:50%;filter:blur(${(70 * sf).round()}px)}
+.o1{width:${(760 * sf).round()}px;height:${(760 * sf).round()}px;background:${ac}55;top:-12%;left:-8%;animation:m1 ${durStr}s ease-in-out infinite}
+.o2{width:${(680 * sf).round()}px;height:${(680 * sf).round()}px;background:${sc}55;bottom:-15%;right:-6%;animation:m2 ${durStr}s ease-in-out infinite}
+.o3{width:${(460 * sf).round()}px;height:${(460 * sf).round()}px;background:${ac}33;top:35%;left:40%;animation:m1 ${durStr}s ease-in-out reverse infinite}
+.grid{position:absolute;inset:0;background-image:linear-gradient(${ac}22 1px,transparent 1px),linear-gradient(90deg,${ac}22 1px,transparent 1px);background-size:${(72 * sf).round()}px ${(72 * sf).round()}px;display:$gridDisp;animation:scrollG ${durStr}s linear infinite}
+@keyframes m1{0%,100%{transform:translate(0,0) scale(1)}50%{transform:translate(120px,80px) scale(1.18)}}
+@keyframes m2{0%,100%{transform:translate(0,0) scale(1)}50%{transform:translate(-130px,-70px) scale(1.15)}}
+@keyframes scrollG{from{background-position:0 0}to{background-position:0 ${(144 * sf).round()}px}}
+
+$greenSafeCss</style></head><body>
+<div id="root" class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+  <div class="o1"></div><div class="o2"></div><div class="o3"></div><div class="grid"></div>
+</div></body></html>''';
+
+      case 'stinger':
+        final skew = v == 0 ? '-18deg' : '0deg';
+        return '''<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:${width}px;height:${height}px;overflow:hidden;background:$bgCss;font-family:"Segoe UI","Tahoma",Arial,sans-serif}
+.stage{position:relative;width:${width}px;height:${height}px;overflow:hidden}
+.s1,.s2{position:absolute;inset:-20%;transform:skewX($skew) translateX(-130%)}
+.s1{background:$ac;animation:wipe ${durStr}s cubic-bezier(.77,0,.18,1) both}
+.s2{background:$sc;animation:wipe ${durStr}s cubic-bezier(.77,0,.18,1) 0.08s both}
+.lbl{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:${(96 * sf).round()}px;font-weight:900;color:#090D16;animation:flash ${durStr}s ease-in-out both}
+@keyframes wipe{0%{transform:skewX($skew) translateX(-130%)}45%,55%{transform:skewX($skew) translateX(0%)}100%{transform:skewX($skew) translateX(130%)}}
+@keyframes flash{0%,28%{opacity:0;transform:scale(0.8)}48%,56%{opacity:1;transform:scale(1)}78%,100%{opacity:0;transform:scale(1.12)}}
+
+$greenSafeCss</style></head><body>
+<div id="root" class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+  <div class="s1"></div><div class="s2"></div><div class="lbl">$safeTitle</div>
+</div></body></html>''';
+
+      case 'promo':
+      case 'intro':
+      default:
+        final isPromo = template.layoutEngine == 'promo';
+        final heroBorderW = v == 2 ? '3px' : '2px';
+        final heroRadius = ((v == 1 ? 10 : 28) * sf).round();
+        final heroBg = greenScreenBg ? 'rgba(11,17,32,0.96)' : 'rgba(12,18,34,0.65)';
+        final orbDisp = greenScreenBg ? 'display:none;' : '';
+        final kickerLabel = _escHtml(
+          isPromo
+              ? 'PROMO SHOWCASE • ${template.themeName.toUpperCase()}'
+              : template.themeName.toUpperCase(),
+        );
+        return '''<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:${width}px;height:${height}px;overflow:hidden;background:$bgCss;font-family:"Segoe UI","Tahoma",Arial,sans-serif}
+.stage{position:relative;width:${width}px;height:${height}px;display:flex;align-items:center;justify-content:center}
+.orb{position:absolute;width:${(700 * sf).round()}px;height:${(700 * sf).round()}px;border-radius:50%;
+  background:radial-gradient(circle,${ac}44 0%,${sc}22 45%,transparent 72%);animation:orbP ${durStr}s ease-in-out infinite;$orbDisp}
+.hero{position:relative;z-index:2;text-align:center;direction:$dirAttr;
+  padding:${(54 * sf).round()}px ${(76 * sf).round()}px;
+  background:$heroBg;border:$heroBorderW solid ${ac}88;border-radius:${heroRadius}px;
+  box-shadow:0 32px 84px rgba(0,0,0,0.58);
+  animation:hIn 0.85s $ease 0.08s both, hFloat ${durStr}s ease-in-out 0.9s infinite}
+.kick{display:inline-block;padding:${(8 * sf).round()}px ${(24 * sf).round()}px;border-radius:999px;
+  background:${ac}28;border:1.5px solid $ac;color:$ac;font-size:${(22 * sf).round()}px;font-weight:900;letter-spacing:3px;margin-bottom:${(22 * sf).round()}px}
+.t{font-size:${(92 * sf).round()}px;font-weight:900;color:#FFF;line-height:1.1;text-shadow:0 10px 30px rgba(0,0,0,0.55)}
+.line{width:${(240 * sf).round()}px;height:${(6 * sf).round()}px;margin:${(24 * sf).round()}px auto;border-radius:6px;background:linear-gradient(90deg,$ac,$sc);animation:lExp 0.7s $ease 0.4s both}
+.s{font-size:${(36 * sf).round()}px;font-weight:700;color:#CBD5E1;animation:fUp 0.65s ease-out 0.5s both}
+@keyframes hIn{from{opacity:0;transform:scale(0.82) translateY(48px)}to{opacity:1;transform:scale(1) translateY(0)}}
+@keyframes hFloat{0%,100%{transform:translateY(0)}50%{transform:translateY(-10px)}}
+@keyframes lExp{from{transform:scaleX(0);opacity:0}to{transform:scaleX(1);opacity:1}}
+@keyframes fUp{from{opacity:0;transform:translateY(22px)}to{opacity:1;transform:translateY(0)}}
+@keyframes orbP{0%,100%{transform:scale(1);opacity:0.75}50%{transform:scale(1.18);opacity:1}}
+
+$greenSafeCss</style></head><body>
+<div id="root" class="stage" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+  <div class="orb"></div>
+  <div class="hero">
+    <div class="kick">$kickerLabel</div>
+    <div class="t">$safeTitle</div>
+    <div class="line"></div>
+    <div class="s">$safeSub</div>
+  </div>
+</div></body></html>''';
+    }
+  }
+
 }
