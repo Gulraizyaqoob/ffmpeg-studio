@@ -33,6 +33,7 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
   final TextEditingController _promptCtrl = TextEditingController();
   final TextEditingController _htmlCtrl = TextEditingController();
   final TextEditingController _storyPromptCtrl = TextEditingController();
+  final TextEditingController _geminiKeyCtrl = TextEditingController();
 
   HyperFramesEngineStatus? _engineStatus;
   bool _checkingEngine = true;
@@ -119,11 +120,13 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
   ];
 
   static const String _sampleCartoonStory =
-      'A creative young designer works late at night on his laptop with a cup of chai, faces a tough client revision, gets a brilliant breakthrough idea, builds an amazing animated video, and celebrates his big viral milestone with pride.';
+      'A young graphic designer works late at night on his laptop with a steaming cup of chai. Suddenly, an urgent client revision alert flashes on screen. He pauses to think, and a glowing breakthrough idea sparks above his head. With full focus, he starts crafting bold colors and smooth animations. As morning light rises, his new cartoon scene comes alive. He adds cinematic transitions in his motion studio. The video goes viral and he celebrates his big milestone with a golden trophy. Consistency and creativity always win in the end.';
 
   @override
   void initState() {
     super.initState();
+    AiToolsService.loadGeminiSettings();
+    _geminiKeyCtrl.text = AiToolsService.geminiApiKey;
     _promptCtrl.text = _presets.first.samplePrompt;
     _storyPromptCtrl.text = _sampleCartoonStory;
     _refreshStatus();
@@ -134,6 +137,7 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
     _promptCtrl.dispose();
     _htmlCtrl.dispose();
     _storyPromptCtrl.dispose();
+    _geminiKeyCtrl.dispose();
     super.dispose();
   }
 
@@ -369,8 +373,9 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
         },
       );
       if (!mounted) return;
-      final doneMsg =
-          'Storyboard Ready (${plan.usedGemini ? "Gemini AI" : "Offline"}): ${plan.scenes.length} scenes (~${plan.totalDurationSec.round()}s). Click Render All!';
+      final doneMsg = plan.usedGemini
+          ? 'Storyboard Ready (Gemini AI): ${plan.scenes.length} unique scenes (~${plan.totalDurationSec.round()}s). Click Render All!'
+          : 'Storyboard Ready (${plan.note}): ${plan.scenes.length} unique scenes (~${plan.totalDurationSec.round()}s).';
       setState(() {
         _activeStoryboard = plan;
         _localStatus = doneMsg;
@@ -490,6 +495,11 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
           if (HyperFramesService.isCancelRequested || !mounted) break;
 
           sc.generatedHtml = gen.html;
+          sc.usedGemini = gen.usedGemini;
+          if (gen.usedGemini && i + 1 < totalScenes) {
+            // Brief pacing pause to avoid Gemini Free Tier 429 RPM spikes
+            await Future.delayed(const Duration(milliseconds: 1100));
+          }
           setState(() {
             sc.status = 'rendering';
             _localStatus =
@@ -775,6 +785,101 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        // 0. INLINE GEMINI API KEY STATUS (So user can paste key right here if missing!)
+        if (!hasGeminiKey) ...[
+          Container(
+            padding: const EdgeInsets.all(7),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF59E0B).withAlpha(24),
+              borderRadius: BorderRadius.circular(7),
+              border: Border.all(
+                color: const Color(0xFFF59E0B).withAlpha(120),
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.key_rounded,
+                        size: 12.5, color: Color(0xFFFBBF24)),
+                    SizedBox(width: 5),
+                    Expanded(
+                      child: Text(
+                        'Gemini API Key not set — Offline 8-Scene Cartoon active (paste key for custom AI cartoons):',
+                        style: TextStyle(
+                          fontSize: 8.8,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFFFDE68A),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 5),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _geminiKeyCtrl,
+                        enabled: !busy,
+                        obscureText: true,
+                        style: const TextStyle(
+                          fontSize: 10,
+                          color: Colors.white,
+                          fontFamily: 'Consolas',
+                        ),
+                        decoration: InputDecoration(
+                          isDense: true,
+                          filled: true,
+                          fillColor: const Color(0xFF070B14),
+                          hintText: 'AIzaSy... (Free key from aistudio.google.com)',
+                          hintStyle: const TextStyle(
+                              fontSize: 9, color: Colors.white38),
+                          contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 7, vertical: 6),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(5),
+                            borderSide: BorderSide(color: th.border),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    ElevatedButton(
+                      onPressed: busy
+                          ? null
+                          : () {
+                              final k = _geminiKeyCtrl.text.trim();
+                              if (k.isEmpty) return;
+                              AiToolsService.geminiApiKey = k;
+                              AiToolsService.saveGeminiSettings();
+                              setState(() {
+                                _useGeminiAi = true;
+                                _localStatus = 'Gemini API Key saved! Ready for AI 2D Cartoons.';
+                              });
+                            },
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFFF59E0B),
+                        foregroundColor: Colors.black,
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 6),
+                        minimumSize: const Size(0, 28),
+                      ),
+                      child: const Text(
+                        'Save Key',
+                        style: TextStyle(
+                            fontSize: 9.2, fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 7),
+        ],
+
         // 1. 2D CARTOON ART STYLE PICKER
         Row(
           children: [
@@ -1184,15 +1289,32 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
                         size: 12.5, color: Color(0xFFD8B4FE)),
                     const SizedBox(width: 5),
                     Expanded(
-                      child: Text(
-                        '${_activeStoryboard!.storyTitle} (${_activeStoryboard!.scenes.length} Scenes • ${_activeStoryboard!.totalDurationSec.round()}s)',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 9.8,
-                          fontWeight: FontWeight.bold,
-                          color: Colors.white,
-                        ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${_activeStoryboard!.storyTitle} (${_activeStoryboard!.scenes.length} Scenes • ${_activeStoryboard!.totalDurationSec.round()}s)',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 9.8,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.white,
+                            ),
+                          ),
+                          if (_activeStoryboard!.note.isNotEmpty)
+                            Text(
+                              _activeStoryboard!.note,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 8.3,
+                                color: _activeStoryboard!.usedGemini
+                                    ? const Color(0xFF6EE7B7)
+                                    : const Color(0xFFFDE68A),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                     if (!busy)
