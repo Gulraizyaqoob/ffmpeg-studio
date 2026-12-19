@@ -6652,6 +6652,8 @@ class _HomeScreenState extends State<HomeScreen>
         ? (_currentSec >= 0.05 ? _currentSec : 0.0)
         : (_currentSec > maxEnd + 0.05 ? _currentSec : maxEnd);
 
+    final isSilentTransparentOverlay = baseLower.contains('_transparent.') ||
+        baseLower.endsWith('_transparent_vp8.webm');
     final newClip = VideoClipItem(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
       path: path,
@@ -6659,8 +6661,8 @@ class _HomeScreenState extends State<HomeScreen>
       startSec: startAt,
       durationSec: initialDur,
       sourceDurationSec: maxStretchDur,
-      hasAudio: !isImg && !isBlackMatte,
-      isAudioLinked: !isImg && !isBlackMatte,
+      hasAudio: !isImg && !isBlackMatte && !isSilentTransparentOverlay,
+      isAudioLinked: !isImg && !isBlackMatte && !isSilentTransparentOverlay,
     );
 
     setState(() {
@@ -6796,8 +6798,16 @@ class _HomeScreenState extends State<HomeScreen>
           final outPattern = p.join(cacheRoot.path, 'f_%04d.png');
           final maxDur =
               (layer.endSec - layer.startSec).clamp(0.5, 30.0).toDouble();
+          final lowerSrc = layer.content.toLowerCase();
+          final webmDecoderArgs = lowerSrc.endsWith('.webm')
+              ? <String>[
+                  '-c:v',
+                  lowerSrc.contains('_vp8.webm') ? 'libvpx' : 'libvpx-vp9',
+                ]
+              : const <String>[];
           var res = await Process.run(FFmpegService.ffmpegPath, [
             '-y',
+            ...webmDecoderArgs,
             '-t',
             maxDur.toStringAsFixed(2),
             '-i',
@@ -6816,6 +6826,7 @@ class _HomeScreenState extends State<HomeScreen>
                 .join(',');
             await Process.run(FFmpegService.ffmpegPath, [
               '-y',
+              ...webmDecoderArgs,
               '-t',
               maxDur.toStringAsFixed(2),
               '-i',
@@ -6864,7 +6875,10 @@ class _HomeScreenState extends State<HomeScreen>
     if (!File(path).existsSync()) return;
     _addFileToMediaPool(path);
 
-    final isAlreadyAlphaMov = p.extension(path).toLowerCase() == '.mov';
+    final lowerPath = path.toLowerCase();
+    final isAlreadyAlphaMov = lowerPath.endsWith('_transparent.webm') ||
+        lowerPath.endsWith('_transparent_vp8.webm') ||
+        lowerPath.endsWith('.mov');
 
     if (!isGreenScreen || _clips.isEmpty) {
       await _addMediaToTimeline(path, autoPlay: true);
@@ -6955,6 +6969,129 @@ class _HomeScreenState extends State<HomeScreen>
       _showStatusCard = true;
     });
     _syncSpinner();
+  }
+
+  /// Returns existing C1 transcript immediately, OR runs Offline Whisper on the active V1 clip,
+  /// saves those captions onto C1, and returns them for the Auto B-Roll Director!
+  Future<List<CaptionItem>> _ensureTranscriptForAutoBRoll() async {
+    if (_captions.isNotEmpty) {
+      return List<CaptionItem>.from(_captions);
+    }
+    final activeClip = _activePreviewClip;
+    if (activeClip == null || !File(activeClip.path).existsSync()) {
+      return const [];
+    }
+
+    final srtPath = await AiToolsService.generateAutoCaptions(
+      activeClip.path,
+      language: _whisperLang,
+      modelSize: _whisperModel,
+      burnIntoVideo: false,
+      maxWordsPerCaption: 0,
+      includeEmojis: false,
+      onProgress: (msg, prog) {
+        if (mounted) {
+          setState(() {
+            _statusMessage = 'Transcribing for B-Roll: $msg';
+            _progress = (prog * 0.40).clamp(0.04, 0.40);
+            _showStatusCard = true;
+          });
+        }
+      },
+    );
+
+    final loaded = await AiToolsService.loadCaptionsFromSrt(srtPath);
+    final clipStart = activeClip.startSec;
+    final clipEnd = activeClip.endSec;
+    for (final cap in loaded) {
+      cap.startSec += clipStart;
+      cap.endSec += clipStart;
+      if (_clips.length > 1 && cap.endSec > clipEnd) {
+        cap.endSec = clipEnd;
+      }
+    }
+    final valid = loaded.where((c) => c.endSec > c.startSec + 0.05).toList();
+    if (valid.isNotEmpty && mounted) {
+      _pushHistory();
+      setState(() {
+        _activeSrtPath = srtPath;
+        _rawCaptions
+          ..clear()
+          ..addAll(valid.map((c) => c.copy()));
+        _captions
+          ..clear()
+          ..addAll(valid);
+        _captionStyle.isVisible = true;
+        _captionListRev++;
+      });
+    }
+    return valid;
+  }
+
+  /// Places all rendered transparent RGBA `.mov` Auto B-Roll overlays onto V2 at their exact
+  /// speech timestamps, pre-warms Live Preview frames, and supports 1-Click Ctrl+Z Undo!
+  Future<void> _addAutoBRollsToV2Timeline(
+    List<({String path, double startSec, double endSec, String title})> brolls,
+  ) async {
+    final valid = brolls
+        .where((b) => b.path.isNotEmpty && File(b.path).existsSync())
+        .toList();
+    if (valid.isEmpty) return;
+
+    _pushHistory();
+    final createdLayers = <({TimelineLayer layer, AdvancedEffectsData fx})>[];
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+
+    setState(() {
+      for (int i = 0; i < valid.length; i++) {
+        final b = valid[i];
+        _addFileToMediaPool(b.path);
+        final dur = (b.endSec - b.startSec).clamp(1.5, 30.0).toDouble();
+        final lowerB = b.path.toLowerCase();
+        final isAlreadyAlphaMov = lowerB.endsWith('_transparent.webm') ||
+            lowerB.endsWith('_transparent_vp8.webm') ||
+            lowerB.endsWith('.mov');
+        final layerId = 'broll_v2_${stamp}_$i';
+        final layer = TimelineLayer(
+          id: layerId,
+          type: 'video',
+          name: 'B-Roll: ${b.title}',
+          content: b.path,
+          startSec: b.startSec.clamp(0.0, 99999.0).toDouble(),
+          endSec: (b.startSec + dur).clamp(0.5, 99999.0).toDouble(),
+          position: 'center',
+          size: 500,
+          trackLane: 0, // All placed cleanly side-by-side on V2!
+        )..sourceDurationSec = dur;
+
+        final fx = EffectsStore.of(layerId);
+        fx.chromaKeyEnabled = !isAlreadyAlphaMov;
+        fx.chromaKeyColor = 'green';
+        fx.chromaSimilarity = 0.30;
+        fx.chromaBlend = 0.08;
+        fx.chromaDespill = true;
+
+        _layers.add(layer);
+        _layerStyles[layerId] = LayerStyle();
+        createdLayers.add((layer: layer, fx: fx));
+      }
+
+      if (createdLayers.isNotEmpty) {
+        _selectedLayerId = createdLayers.first.layer.id;
+        _selectedClipId = null;
+        _selectedCaptionId = null;
+      }
+      _isProcessing = false;
+      _progress = 1.0;
+      _statusMessage =
+          'Placed ${createdLayers.length} Transparent English B-Rolls on V2 at Exact Timestamps! (Ctrl+Z Undo)';
+      _showStatusCard = true;
+    });
+    _syncSpinner();
+
+    for (final item in createdLayers) {
+      _ensureV2OverlayPreviewFrames(item.layer, item.fx);
+    }
   }
 
   /// Moves a V1 clip (Video or Image) up to V2, or an A1 clip audio down to A2
@@ -14811,7 +14948,7 @@ class _HomeScreenState extends State<HomeScreen>
                       ),
                     ),
                   if (item.kind == 'video' &&
-                      !item.name.toLowerCase().endsWith('_transparent.mov'))
+                      (!item.name.toLowerCase().endsWith('_transparent.mov') && !item.name.toLowerCase().endsWith('_transparent.webm') && !item.name.toLowerCase().endsWith('_transparent_vp8.webm')))
                     Tooltip(
                       message:
                           '1-Click Remove Green Screen (Auto Transparent V2 Overlay)',
@@ -15079,7 +15216,7 @@ class _HomeScreenState extends State<HomeScreen>
                           ),
                         ),
                       if (item.kind == 'video' &&
-                          !item.name.toLowerCase().endsWith('_transparent.mov'))
+                          (!item.name.toLowerCase().endsWith('_transparent.mov') && !item.name.toLowerCase().endsWith('_transparent.webm') && !item.name.toLowerCase().endsWith('_transparent_vp8.webm')))
                         Tooltip(
                           message: '1-Click Remove Green Screen (Transparent)',
                           child: InkWell(
@@ -18500,6 +18637,13 @@ class _HomeScreenState extends State<HomeScreen>
             HyperFramesCard(
               isProcessing: _isAnyBusy,
               projectAspectRatio: _aspectRatioMode,
+              activeVideoPath: _activePreviewClip?.path,
+              activeVideoDurationSec: _clips.isNotEmpty
+                  ? _playableTimelineEndSec
+                  : (_totalDur.inMilliseconds / 1000.0).clamp(10.0, 7200.0),
+              existingCaptions: _captions,
+              onEnsureTranscript: _ensureTranscriptForAutoBRoll,
+              onAutoBRollsReady: _addAutoBRollsToV2Timeline,
               onStatusUpdate: (busy, status, prog) {
                 setState(() {
                   _isProcessing = busy;
