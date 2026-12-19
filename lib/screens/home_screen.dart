@@ -14,11 +14,13 @@ import '../models/editor_models.dart';
 import '../services/ffmpeg_service.dart';
 import '../services/ai_tools_service.dart';
 import '../services/hyperframes_service.dart';
+import '../services/sfx_service.dart';
 import '../widgets/color_picker_dialog.dart';
 import '../widgets/properties_panel.dart';
 import '../widgets/timeline_panel.dart';
 import '../widgets/ai_tools_tab.dart';
 import '../widgets/hyperframes_card.dart';
+import '../widgets/sfx_studio_card.dart';
 import '../widgets/shortcut_handler.dart';
 
 class _MediaPoolItem {
@@ -303,6 +305,7 @@ class _HomeScreenState extends State<HomeScreen>
   double _inspectorPanelWidth = 365.0;
   final ScrollController _resourceVerticalScrollCtrl = ScrollController();
   final ScrollController _resourceHorizontalScrollCtrl = ScrollController();
+  final TimelineController _timelineController = TimelineController();
 
   // Non-Destructive C1 Captions Track & Timeline Markers
   final List<CaptionItem> _captions = [];
@@ -407,6 +410,8 @@ class _HomeScreenState extends State<HomeScreen>
 
   String _selectedTransition = 'dissolve';
   double _transitionDuration = 1.0;
+  String _defaultTransitionId = 'dissolve';
+  double _defaultTransitionDuration = 1.0;
   int _selectedCutIndex = 0;
   String _transitionCategory = 'all'; // all, fades, slides, wipes, zoom, creative
   bool _isDraggingTransition = false;
@@ -414,6 +419,9 @@ class _HomeScreenState extends State<HomeScreen>
   final Map<int, double> _perCutDurations = {};
   final Map<String, String> _transitionSeamFrameCache = {};
   final Set<String> _transitionSeamFrameLoading = {};
+  final Map<String, ({List<String> frames, double fps, String sig})>
+      _v2OverlayPreviewCache = {};
+  final Set<String> _v2OverlayPreviewLoading = {};
 
   final _textController = TextEditingController(text: 'FFmpeg Studio');
   String _textPosition = 'bottom';
@@ -4096,6 +4104,7 @@ class _HomeScreenState extends State<HomeScreen>
     ShortcutRegistry.load();
     _loadCustomCaptionPresets();
     _loadCustomColorPresets();
+    _loadDefaultTransitionPrefs();
     _syncCaptionFontPreview();
     _syncTextFontPreview();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -4161,6 +4170,7 @@ class _HomeScreenState extends State<HomeScreen>
   void dispose() {
     AiToolsService.cancelActiveTask();
     HyperFramesService.cancelActiveTask();
+    SfxService.cancelActiveTask();
     _historyCoalesceTimer?.cancel();
     _spinCtrl.dispose();
     _virtualPlayTimer?.cancel();
@@ -5713,6 +5723,177 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+  /// 1-Click Remove Green Screen for ANY externally imported green screen video
+  /// (works from Resources Panel, V1 Video Clips, AND V2+ Video Layers!).
+  Future<void> _handleRemoveVideoGreenScreen(
+    String videoPath, {
+    VideoClipItem? targetClip,
+    TimelineLayer? targetLayer,
+  }) async {
+    if (_isAnyBusy || !File(videoPath).existsSync()) return;
+    if (_isImagePath(videoPath)) {
+      await _handleRemoveImageBackground(videoPath, targetLayer: targetLayer);
+      return;
+    }
+
+    setState(() {
+      _isProcessing = true;
+      _showStatusCard = true;
+      _progress = 0.06;
+      _statusMessage =
+          'Detecting green shade & removing Green Screen: ${p.basename(videoPath)}...';
+    });
+    _syncSpinner();
+
+    try {
+      final res = await FFmpegService.removeVideoGreenScreen(
+        videoPath,
+        onProgress: (prog) {
+          if (mounted) {
+            setState(() {
+              _progress = (0.06 + prog * 0.92).clamp(0.06, 0.99);
+              _statusMessage =
+                  'Removing Green Screen (${(prog * 100).round()}%): ${p.basename(videoPath)}...';
+            });
+          }
+        },
+      );
+
+      if (!mounted) return;
+      final outPath = res.outputPath;
+      _addFileToMediaPool(outPath);
+
+      if (targetLayer != null) {
+        // Case 1: V2+ Video Layer -> update in-place to transparent RGBA .mov & refresh Live Preview!
+        _pushHistory();
+        final fx = EffectsStore.of(targetLayer.id);
+        fx.chromaKeyEnabled = false; // Already 100% transparent RGBA!
+        _v2OverlayPreviewCache.remove(targetLayer.id);
+        setState(() {
+          targetLayer.content = outPath;
+          targetLayer.name = p.basename(outPath);
+          _lastOutputPath = outPath;
+          _statusMessage =
+              'Green Screen Removed (${res.detectedHex}) -> V2 Layer is now Transparent! (Ctrl+Z Undo)';
+          _showStatusCard = true;
+        });
+        _ensureV2OverlayPreviewFrames(targetLayer, fx);
+      } else if (targetClip != null) {
+        // Case 2: V1 Video Clip
+        final dur = await ClipService.probeDurationSec(outPath);
+        if (!mounted) return;
+        if (_clips.length >= 2) {
+          // Another video exists on V1 -> automatically promote transparent clip onto V2 right over V1!
+          _pushHistory();
+          final remainingClips =
+              _clips.where((c) => c.id != targetClip.id).toList()
+                ..sort((a, b) => a.startSec.compareTo(b.startSec));
+          final firstV1 = remainingClips.first;
+          final placeAt = (_currentSec >= firstV1.startSec &&
+                  _currentSec < firstV1.endSec)
+              ? _currentSec
+              : firstV1.startSec;
+
+          final layerId = 'gs_v2_${DateTime.now().microsecondsSinceEpoch}';
+          final newLayer = TimelineLayer(
+            id: layerId,
+            type: 'video',
+            name: p.basename(outPath),
+            content: outPath,
+            startSec: placeAt,
+            endSec: placeAt + dur,
+            position: 'center',
+            size: 500,
+            trackLane: 0,
+          )..sourceDurationSec = dur;
+
+          final fx = EffectsStore.of(layerId);
+          fx.chromaKeyEnabled = false;
+
+          setState(() {
+            _clips.removeWhere((c) => c.id == targetClip.id);
+            _layers.add(newLayer);
+            _layerStyles[layerId] = LayerStyle();
+            _selectedLayerId = layerId;
+            _selectedClipId = null;
+            _selectedCaptionId = null;
+            _lastOutputPath = outPath;
+            _statusMessage =
+                'Green Screen Removed (${res.detectedHex}) & moved to V2 Overlay (${placeAt.toStringAsFixed(1)}s) — Live Transparent Preview Ready!';
+            _showStatusCard = true;
+          });
+          _ensureV2OverlayPreviewFrames(newLayer, fx);
+          await _loadPreview(firstV1.path, autoPlay: false, clipId: firstV1.id);
+        } else {
+          // Only clip on V1 -> replace cleanly in-place with transparent .mov
+          await _replaceClipInTimeline(targetClip, outPath, autoPlay: false);
+          if (mounted) {
+            setState(() {
+              _lastOutputPath = outPath;
+              _statusMessage =
+                  'Green Screen Removed (${res.detectedHex}): ${p.basename(outPath)} — Move to V2 above any footage! (Ctrl+Z Undo)';
+              _showStatusCard = true;
+            });
+          }
+        }
+      } else {
+        // Case 3: Clicked "NoGreen" in Resources Panel
+        if (_clips.isNotEmpty) {
+          // V1 already has video -> place transparent overlay directly on V2 at Playhead!
+          final dur = await ClipService.probeDurationSec(outPath);
+          if (!mounted) return;
+          _pushHistory();
+          final layerId = 'gs_v2_${DateTime.now().microsecondsSinceEpoch}';
+          final startAt = _currentSec.clamp(0.0, 99999.0).toDouble();
+          final newLayer = TimelineLayer(
+            id: layerId,
+            type: 'video',
+            name: p.basename(outPath),
+            content: outPath,
+            startSec: startAt,
+            endSec: startAt + dur,
+            position: 'center',
+            size: 500,
+            trackLane: 0,
+          )..sourceDurationSec = dur;
+
+          final fx = EffectsStore.of(layerId);
+          fx.chromaKeyEnabled = false;
+
+          setState(() {
+            _layers.add(newLayer);
+            _layerStyles[layerId] = LayerStyle();
+            _selectedLayerId = layerId;
+            _selectedClipId = null;
+            _selectedCaptionId = null;
+            _selectedTab = 0;
+            _lastOutputPath = outPath;
+            _statusMessage =
+                'Green Screen Removed (${res.detectedHex}) & added on V2 (${startAt.toStringAsFixed(1)}s) — Live Transparent Preview Ready!';
+            _showStatusCard = true;
+          });
+          _ensureV2OverlayPreviewFrames(newLayer, fx);
+        } else {
+          setState(() {
+            _lastOutputPath = outPath;
+            _statusMessage =
+                'Green Screen Removed (${res.detectedHex})! Saved to Resources: ${p.basename(outPath)}';
+            _showStatusCard = true;
+          });
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        _setStatus('Remove Green Screen Error: $e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isProcessing = false);
+        _syncSpinner();
+      }
+    }
+  }
+
   /// 1-Click AI Background Removal for any imported Image (Resources or Timeline Layer)
   Future<void> _handleRemoveImageBackground(
     String imagePath, {
@@ -6391,7 +6572,7 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
-  Future<void> _addMediaToTimeline(String path, {bool autoPlay = false}) async {
+  Future<void> _addMediaToTimeline(String path, {bool autoPlay = false, bool switchToPropertiesTab = true}) async {
     if (path.startsWith('multi:')) {
       try {
         final decoded = (jsonDecode(path.substring(6)) as List)
@@ -6434,7 +6615,7 @@ class _HomeScreenState extends State<HomeScreen>
         _selectedLayerId = newLayer.id;
         _selectedClipId = null;
         _selectedCaptionId = null;
-        _selectedTab = 0;
+        if (switchToPropertiesTab) _selectedTab = 0;
         _statusMessage =
             'Added Audio to Timeline (${targetLane.toUpperCase()}): ${p.basename(path)}';
       });
@@ -6553,7 +6734,126 @@ class _HomeScreenState extends State<HomeScreen>
     await _loadPreview(newPath, autoPlay: autoPlay, clipId: targetClip.id);
   }
 
-  /// Adds a HyperFrames rendered MP4 to Timeline:
+  /// Extracts a lightweight 10 FPS transparent RGBA PNG sequence for any V2 video overlay
+  /// (transparent `.mov`/`.webm` OR green/blue-screen `.mp4` with Chroma Key ON) so Live Preview
+  /// displays the ACTUAL transparent animated graphic directly over V1 video — zero green screen!
+  void _ensureV2OverlayPreviewFrames(
+    TimelineLayer layer,
+    AdvancedEffectsData fx,
+  ) {
+    if (layer.type != 'video' || !File(layer.content).existsSync()) return;
+    final sig =
+        '${layer.content}|${fx.chromaKeyEnabled}|${fx.chromaKeyColor}|${fx.chromaSimilarity.toStringAsFixed(2)}|${fx.chromaBlend.toStringAsFixed(2)}|${fx.chromaDespill}';
+    final existing = _v2OverlayPreviewCache[layer.id];
+    if (existing != null && existing.sig == sig) return;
+    final loadKey = '${layer.id}|$sig';
+    if (_v2OverlayPreviewLoading.contains(loadKey)) return;
+    _v2OverlayPreviewLoading.add(loadKey);
+
+    () async {
+      try {
+        const previewFps = 10.0;
+        final cacheRoot = Directory(
+          p.join(
+            Directory.systemTemp.path,
+            'ff_studio_v2_prev',
+            'v2_${sig.hashCode.abs()}',
+          ),
+        );
+        if (!cacheRoot.existsSync()) {
+          cacheRoot.createSync(recursive: true);
+        }
+
+        List<String> existingPngs = cacheRoot
+            .listSync()
+            .whereType<File>()
+            .where((f) => f.path.toLowerCase().endsWith('.png'))
+            .map((f) => f.path)
+            .toList()
+          ..sort();
+
+        if (existingPngs.isEmpty) {
+          final vfParts = <String>[
+            'fps=${previewFps.round()}',
+            'scale=640:-2:flags=bilinear',
+            'format=rgba',
+          ];
+          if (fx.chromaKeyEnabled) {
+            final ckHex =
+                fx.chromaKeyColor == 'blue' ? '0x0000FF' : '0x00FF00';
+            final sim =
+                fx.chromaSimilarity.clamp(0.05, 0.80).toStringAsFixed(2);
+            final blend =
+                fx.chromaBlend.clamp(0.0, 0.60).toStringAsFixed(2);
+            vfParts.add('colorkey=$ckHex:$sim:$blend');
+            if (fx.chromaDespill) {
+              final dType = fx.chromaKeyColor == 'blue' ? 'blue' : 'green';
+              vfParts.add('despill=type=$dType:mix=0.45:expand=0');
+            }
+            vfParts.add('format=rgba');
+          }
+
+          final outPattern = p.join(cacheRoot.path, 'f_%04d.png');
+          final maxDur =
+              (layer.endSec - layer.startSec).clamp(0.5, 30.0).toDouble();
+          var res = await Process.run(FFmpegService.ffmpegPath, [
+            '-y',
+            '-t',
+            maxDur.toStringAsFixed(2),
+            '-i',
+            layer.content,
+            '-vf',
+            vfParts.join(','),
+            '-pix_fmt',
+            'rgba',
+            outPattern,
+          ]).timeout(const Duration(seconds: 25));
+
+          // Fallback without despill if needed
+          if (res.exitCode != 0 && fx.chromaKeyEnabled && fx.chromaDespill) {
+            final simpleVf = vfParts
+                .where((s) => !s.startsWith('despill='))
+                .join(',');
+            await Process.run(FFmpegService.ffmpegPath, [
+              '-y',
+              '-t',
+              maxDur.toStringAsFixed(2),
+              '-i',
+              layer.content,
+              '-vf',
+              simpleVf,
+              '-pix_fmt',
+              'rgba',
+              outPattern,
+            ]).timeout(const Duration(seconds: 25));
+          }
+
+          existingPngs = cacheRoot
+              .listSync()
+              .whereType<File>()
+              .where((f) => f.path.toLowerCase().endsWith('.png'))
+              .map((f) => f.path)
+              .toList()
+            ..sort();
+        }
+
+        if (existingPngs.isNotEmpty && mounted) {
+          setState(() {
+            _v2OverlayPreviewCache[layer.id] = (
+              frames: existingPngs,
+              fps: previewFps,
+              sig: sig,
+            );
+          });
+        }
+      } catch (_) {
+      } finally {
+        _v2OverlayPreviewLoading.remove(loadKey);
+      }
+    }();
+  }
+
+  /// Adds a HyperFrames rendered MP4/Transparent MOV to Timeline:
   /// - If Green Screen is ON and V1 already has video, places it directly on V2 at Playhead
   ///   with Chroma Key (#00FF00 + Despill) automatically enabled!
   /// - Otherwise adds normally onto V1.
@@ -6564,15 +6864,17 @@ class _HomeScreenState extends State<HomeScreen>
     if (!File(path).existsSync()) return;
     _addFileToMediaPool(path);
 
+    final isAlreadyAlphaMov = p.extension(path).toLowerCase() == '.mov';
+
     if (!isGreenScreen || _clips.isEmpty) {
       await _addMediaToTimeline(path, autoPlay: true);
-      if (isGreenScreen && _clips.isNotEmpty) {
+      if (isGreenScreen && !isAlreadyAlphaMov && _clips.isNotEmpty) {
         final clip = _clips.last;
         final fx = EffectsStore.of(clip.id);
         setState(() {
           fx.chromaKeyEnabled = true;
           fx.chromaKeyColor = 'green';
-          fx.chromaSimilarity = 0.28;
+          fx.chromaSimilarity = 0.30;
           fx.chromaBlend = 0.08;
           fx.chromaDespill = true;
         });
@@ -6598,9 +6900,10 @@ class _HomeScreenState extends State<HomeScreen>
     )..sourceDurationSec = dur;
 
     final fx = EffectsStore.of(layerId);
-    fx.chromaKeyEnabled = true;
+    // If HyperFrames already stripped green screen into a transparent RGBA .mov, no double-keying needed!
+    fx.chromaKeyEnabled = !isAlreadyAlphaMov;
     fx.chromaKeyColor = 'green';
-    fx.chromaSimilarity = 0.28;
+    fx.chromaSimilarity = 0.30;
     fx.chromaBlend = 0.08;
     fx.chromaDespill = true;
 
@@ -6611,10 +6914,15 @@ class _HomeScreenState extends State<HomeScreen>
       _selectedClipId = null;
       _selectedCaptionId = null;
       _selectedTab = 0;
-      _statusMessage =
-          'Added "${newLayer.name}" on V2 (${startAt.toStringAsFixed(1)}s–${(startAt + dur).toStringAsFixed(1)}s) with Auto Chroma Key ON!';
+      _isProcessing = false;
+      _progress = 1.0;
+      _statusMessage = isAlreadyAlphaMov
+          ? 'Transparent Overlay "${newLayer.name}" added on V2 (${startAt.toStringAsFixed(1)}s–${(startAt + dur).toStringAsFixed(1)}s) — Green Screen Removed!'
+          : 'Added "${newLayer.name}" on V2 (${startAt.toStringAsFixed(1)}s–${(startAt + dur).toStringAsFixed(1)}s) with Auto Chroma Key ON!';
       _showStatusCard = true;
     });
+    _syncSpinner();
+    _ensureV2OverlayPreviewFrames(newLayer, fx);
   }
 
   /// Joins multiple rendered HyperFrames 2D Cartoon scenes sequentially onto V1 Timeline
@@ -6631,8 +6939,8 @@ class _HomeScreenState extends State<HomeScreen>
     await _addMultipleMediaToTimeline(valid, autoPlay: true);
     if (!mounted) return;
 
-    if (autoTransitions && valid.length >= 2) {
-      setState(() {
+    setState(() {
+      if (autoTransitions && valid.length >= 2) {
         final firstCut = startClipIndex;
         final lastCut = startClipIndex + valid.length - 2;
         for (int cut = firstCut; cut <= lastCut; cut++) {
@@ -6641,9 +6949,12 @@ class _HomeScreenState extends State<HomeScreen>
         }
         _statusMessage =
             'Joined ${valid.length} 2D Cartoon Scenes on V1 with smooth Dissolve transitions!';
-        _showStatusCard = true;
-      });
-    }
+      }
+      _isProcessing = false;
+      _progress = 1.0;
+      _showStatusCard = true;
+    });
+    _syncSpinner();
   }
 
   /// Moves a V1 clip (Video or Image) up to V2, or an A1 clip audio down to A2
@@ -7285,6 +7596,7 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   void _deleteSelected() {
+    if (_timelineController.deleteMultiSelectedIfAny()) return;
     if (_selectedCaptionId != null) {
       final cap = _selectedCaption;
       if (cap != null) _deleteCaption(cap);
@@ -10172,6 +10484,181 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+  String get _defaultTransitionPrefsPath {
+    final appData = Platform.environment['LOCALAPPDATA'] ??
+        Platform.environment['USERPROFILE'] ??
+        Directory.systemTemp.path;
+    final dir = p.join(appData, 'FFmpegStudioPro');
+    Directory(dir).createSync(recursive: true);
+    return p.join(dir, 'default_transition.json');
+  }
+
+  void _loadDefaultTransitionPrefs() {
+    try {
+      final f = File(_defaultTransitionPrefsPath);
+      if (!f.existsSync()) return;
+      final decoded = jsonDecode(f.readAsStringSync(encoding: utf8));
+      if (decoded is! Map) return;
+      final savedId = decoded['transitionId']?.toString().trim();
+      final savedDur = decoded['durationSec'];
+      final validId =
+          (savedId != null && savedId.isNotEmpty && savedId != 'none')
+              ? savedId
+              : 'dissolve';
+      final validDur = (savedDur is num)
+          ? savedDur.toDouble().clamp(0.3, 3.0).toDouble()
+          : 1.0;
+      _defaultTransitionId = validId;
+      _defaultTransitionDuration = validDur;
+      _selectedTransition = validId;
+      _transitionDuration = validDur;
+    } catch (_) {}
+  }
+
+  void _saveDefaultTransitionPrefs({
+    required String transitionId,
+    required double durationSec,
+    String? displayName,
+  }) {
+    final cleanId =
+        (transitionId.isEmpty || transitionId == 'none') ? 'dissolve' : transitionId;
+    final cleanDur = durationSec.clamp(0.3, 3.0).toDouble();
+    setState(() {
+      _defaultTransitionId = cleanId;
+      _defaultTransitionDuration = cleanDur;
+      _selectedTransition = cleanId;
+      _transitionDuration = cleanDur;
+      final keyLabel = ShortcutRegistry.labelFor('apply_default_transition');
+      final niceKey = keyLabel.isNotEmpty ? keyLabel : 'Ctrl + D';
+      _statusMessage =
+          'Saved Default Transition ($niceKey): "${displayName ?? cleanId}" (${cleanDur.toStringAsFixed(1)}s) — Remembered after restart!';
+      _showStatusCard = true;
+    });
+    try {
+      File(_defaultTransitionPrefsPath).writeAsStringSync(
+        const JsonEncoder.withIndent('  ').convert({
+          'transitionId': cleanId,
+          'durationSec': double.parse(cleanDur.toStringAsFixed(2)),
+        }),
+        encoding: utf8,
+      );
+    } catch (_) {}
+  }
+
+  /// Premiere Pro-Style Ctrl+D: Applies your saved Default Transition (`_defaultTransitionId`
+  /// & `_defaultTransitionDuration`) cleanly between 2+ selected clips on V1, OR at the cut
+  /// seam nearest the Playhead / selected clip!
+  void _applyDefaultTransitionShortcut() {
+    if (_isProcessing) return;
+    final keyLabel = ShortcutRegistry.labelFor('apply_default_transition');
+    final niceKey = keyLabel.isNotEmpty ? keyLabel : 'Ctrl + D';
+    if (_clips.length < 2) {
+      _setStatus(
+        'Add at least 2 clips on V1 Timeline to apply Default Transition ($niceKey).',
+      );
+      return;
+    }
+
+    final sorted = List<VideoClipItem>.from(_clips)
+      ..sort((a, b) => a.startSec.compareTo(b.startSec));
+    final trId = (_defaultTransitionId.isEmpty || _defaultTransitionId == 'none')
+        ? 'dissolve'
+        : _defaultTransitionId;
+    final dur = _defaultTransitionDuration.clamp(0.3, 3.0).toDouble();
+
+    final multiClipIds = _timelineController.selectedClipIds.toSet();
+    final targetCuts = <int>[];
+
+    // 1. If 2+ clips are selected on Timeline -> apply to every cut between those selected clips!
+    if (multiClipIds.length >= 2) {
+      for (int i = 0; i < sorted.length - 1; i++) {
+        if (multiClipIds.contains(sorted[i].id) &&
+            multiClipIds.contains(sorted[i + 1].id)) {
+          targetCuts.add(i);
+        }
+      }
+    }
+
+    // 2. Otherwise check if Playhead is near any cut seam (within 2.5s)
+    if (targetCuts.isEmpty) {
+      int bestIdx = -1;
+      double bestDist = 2.5;
+      for (int i = 0; i < sorted.length - 1; i++) {
+        final seam = (sorted[i].endSec + sorted[i + 1].startSec) / 2.0;
+        final d = (_currentSec - seam).abs();
+        if (d <= bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx != -1) {
+        targetCuts.add(bestIdx);
+      }
+    }
+
+    // 3. Otherwise if a single V1 clip is selected -> apply right after it (or before it if last)
+    if (targetCuts.isEmpty && _selectedClipId != null) {
+      final selIdx = sorted.indexWhere((c) => c.id == _selectedClipId);
+      if (selIdx != -1) {
+        targetCuts.add(
+          selIdx < sorted.length - 1 ? selIdx : (sorted.length - 2),
+        );
+      }
+    }
+
+    // 4. Fallback: pick the cut seam closest to current Playhead
+    if (targetCuts.isEmpty) {
+      int closestIdx = 0;
+      double minDist = double.infinity;
+      for (int i = 0; i < sorted.length - 1; i++) {
+        final seam = (sorted[i].endSec + sorted[i + 1].startSec) / 2.0;
+        final d = (_currentSec - seam).abs();
+        if (d < minDist) {
+          minDist = d;
+          closestIdx = i;
+        }
+      }
+      targetCuts.add(closestIdx);
+    }
+
+    _pushHistory();
+    setState(() {
+      for (final cutIdx in targetCuts) {
+        _perCutTransitions[cutIdx] = trId;
+        _perCutDurations[cutIdx] = dur;
+        _selectedCutIndex = cutIdx;
+      }
+      final cutDesc = targetCuts.length == 1
+          ? 'Cut ${targetCuts.first + 1}↔${targetCuts.first + 2}'
+          : '${targetCuts.length} Cuts';
+      _statusMessage =
+          'Applied Default Transition "$trId" (${dur.toStringAsFixed(1)}s) on $cutDesc ($niceKey)';
+      _showStatusCard = true;
+    });
+  }
+
+  /// Triggered by Ctrl+Shift+G (or custom shortcut): 1-Click Remove Green Screen on selected V1/V2 video
+  void _triggerRemoveGreenScreenShortcut() {
+    if (_isAnyBusy) return;
+    final selLayer = _selectedLayer;
+    if (selLayer != null && selLayer.type == 'video') {
+      _handleRemoveVideoGreenScreen(selLayer.content, targetLayer: selLayer);
+      return;
+    }
+    if (selLayer != null && selLayer.type == 'image') {
+      _handleRemoveImageBackground(selLayer.content, targetLayer: selLayer);
+      return;
+    }
+    final selClip = _selectedClip;
+    if (selClip != null && !_isImageClip(selClip)) {
+      _handleRemoveVideoGreenScreen(selClip.path, targetClip: selClip);
+      return;
+    }
+    _setStatus(
+      'Select any Video Clip (V1 or V2) first to 1-Click Remove Green Screen.',
+    );
+  }
+
   Future<void> _runMerge({bool withTransition = false}) async {
     final sortedClips = List<VideoClipItem>.from(_clips)
       ..sort((a, b) => a.startSec.compareTo(b.startSec));
@@ -10852,6 +11339,7 @@ class _HomeScreenState extends State<HomeScreen>
   void _handleCancelActiveAiTask() {
     AiToolsService.cancelActiveTask();
     HyperFramesService.cancelActiveTask();
+    SfxService.cancelActiveTask();
     StudioFontManager.cancelFontDownload();
     setState(() {
       _isDownloadingFonts = false;
@@ -14322,6 +14810,37 @@ class _HomeScreenState extends State<HomeScreen>
                         ),
                       ),
                     ),
+                  if (item.kind == 'video' &&
+                      !item.name.toLowerCase().endsWith('_transparent.mov'))
+                    Tooltip(
+                      message:
+                          '1-Click Remove Green Screen (Auto Transparent V2 Overlay)',
+                      child: InkWell(
+                        onTap: _isAnyBusy
+                            ? null
+                            : () => _handleRemoveVideoGreenScreen(item.path),
+                        borderRadius: BorderRadius.circular(4),
+                        child: Container(
+                          margin: const EdgeInsets.only(right: 3),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 4, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF22C55E).withAlpha(42),
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(
+                                color: const Color(0xFF4ADE80).withAlpha(140)),
+                          ),
+                          child: const Text(
+                            'NoGreen',
+                            style: TextStyle(
+                              fontSize: 7.6,
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFF86EFAC),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   if (item.kind == 'sequence')
                     Tooltip(
                       message: 'Open / Switch to this Sequence Tab',
@@ -14557,6 +15076,31 @@ class _HomeScreenState extends State<HomeScreen>
                                     fontSize: 7.5,
                                     fontWeight: FontWeight.bold,
                                     color: Colors.white)),
+                          ),
+                        ),
+                      if (item.kind == 'video' &&
+                          !item.name.toLowerCase().endsWith('_transparent.mov'))
+                        Tooltip(
+                          message: '1-Click Remove Green Screen (Transparent)',
+                          child: InkWell(
+                            onTap: _isAnyBusy
+                                ? null
+                                : () =>
+                                    _handleRemoveVideoGreenScreen(item.path),
+                            child: Container(
+                              margin: const EdgeInsets.only(right: 3),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 3.5, vertical: 1),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF22C55E).withAlpha(46),
+                                borderRadius: BorderRadius.circular(3),
+                              ),
+                              child: const Text('NoGreen',
+                                  style: TextStyle(
+                                      fontSize: 7.2,
+                                      fontWeight: FontWeight.bold,
+                                      color: Color(0xFF86EFAC))),
+                            ),
                           ),
                         ),
                       if (item.kind != 'sequence')
@@ -15142,7 +15686,67 @@ class _HomeScreenState extends State<HomeScreen>
       onPrevMarker: _jumpToPrevMarker,
       onNextMarker: _jumpToNextMarker,
       onNestLayers: () {
-        if (!_isProcessing) _showNestLayersDialog();
+        if (!_isProcessing) {
+          final pre = _timelineController.selectedLayerIds;
+          _timelineController.clearMultiSelection();
+          _showNestLayersDialog(preselectedIds: pre.isNotEmpty ? pre : null);
+        }
+      },
+      onSelectTimelineTool: (toolId) {
+        _timelineController.setTool(toolId);
+        const toolNames = <String, String>{
+          'select': 'Selection / Move Tool (V)',
+          'trackForward': 'Track Select Forward Tool (A)',
+          'rippleEdit': 'Ripple Edit Tool (B)',
+          'razor': 'Razor / Blade Tool (C)',
+          'hand': 'Hand / Pan Tool (H)',
+          'type': 'Type / Text Tool (T)',
+        };
+        setState(() => _statusMessage = 'Active Tool: ${toolNames[toolId] ?? toolId}');
+      },
+      onApplyDefaultTransition: _applyDefaultTransitionShortcut,
+      onRippleDelete: () {
+        if (!_isProcessing) _timelineController.triggerRippleDelete();
+      },
+      onCopySelected: _copySelected,
+      onPasteAtPlayhead: _pasteAtPlayhead,
+      onDuplicateSelected: _duplicateSelected,
+      onToggleSnap: () {
+        _timelineController.toggleSnap();
+        setState(() => _statusMessage = 'Toggled Magnetic Snap');
+      },
+      onSynchronizeTracks: () {
+        if (!_isAnyBusy) {
+          _handleTimelineSynchronize(
+            _timelineController.selectedClipIds,
+            _timelineController.selectedLayerIds,
+          );
+        }
+      },
+      onSelectAllTimeline: () => _timelineController.toggleSelectAll(),
+      onFitTimeline: () => _timelineController.fitToScreen(),
+      onRemoveGreenScreen: _triggerRemoveGreenScreenShortcut,
+      onAutoColorEnhance: () {
+        if (!_isAnyBusy) _handleAutoColorEnhance();
+      },
+      onToggleCinematicBars: () {
+        if (_isProcessing) return;
+        _pushHistory();
+        setState(() {
+          _cinematicBarsEnabled = !_cinematicBarsEnabled;
+          _statusMessage = _cinematicBarsEnabled
+              ? 'Cinematic Black Bars ON'
+              : 'Cinematic Black Bars OFF';
+        });
+      },
+      onInsertFreezeFrame: () {
+        if (!_isAnyBusy) _handleInsertFreezeFrame();
+      },
+      onSaveProject: () {
+        if (!_isProcessing) _saveProject();
+      },
+      onLoadProject: () {
+        if (!_isProcessing) _loadProject();
       },
       child: Builder(builder: (context) {
         final th = StudioTheme.current;
@@ -16783,44 +17387,56 @@ class _HomeScreenState extends State<HomeScreen>
                                                                                             ),
                                                                                           )
                                                                                         : layer.type == 'video'
-                                                                                            ? Container(
-                                                                                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                                                                                                decoration: BoxDecoration(
-                                                                                                  color: const Color(0xFF0F172A).withAlpha(205),
-                                                                                                  borderRadius: BorderRadius.circular(8),
-                                                                                                  border: Border.all(
-                                                                                                    color: lFx.chromaKeyEnabled
-                                                                                                        ? const Color(0xFF4ADE80)
-                                                                                                        : const Color(0xFF22D3EE),
-                                                                                                    width: 1.4,
+                                                                                            ? () {
+                                                                                                _ensureV2OverlayPreviewFrames(layer, lFx);
+                                                                                                final prevCache = _v2OverlayPreviewCache[layer.id];
+                                                                                                if (prevCache != null && prevCache.frames.isNotEmpty) {
+                                                                                                  final localT = (_currentSec - layer.startSec).clamp(0.0, 99999.0);
+                                                                                                  final fIdx = (localT * prevCache.fps)
+                                                                                                      .floor()
+                                                                                                      .clamp(0, prevCache.frames.length - 1);
+                                                                                                  return SizedBox(
+                                                                                                    width: canvasW,
+                                                                                                    height: canvasH,
+                                                                                                    child: Image.file(
+                                                                                                      File(prevCache.frames[fIdx]),
+                                                                                                      fit: BoxFit.contain,
+                                                                                                      gaplessPlayback: true,
+                                                                                                      filterQuality: FilterQuality.medium,
+                                                                                                    ),
+                                                                                                  );
+                                                                                                }
+                                                                                                return Container(
+                                                                                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                                                                                  decoration: BoxDecoration(
+                                                                                                    color: const Color(0xFF0F172A).withAlpha(205),
+                                                                                                    borderRadius: BorderRadius.circular(8),
+                                                                                                    border: Border.all(
+                                                                                                      color: const Color(0xFF4ADE80),
+                                                                                                      width: 1.4,
+                                                                                                    ),
                                                                                                   ),
-                                                                                                ),
-                                                                                                child: Row(
-                                                                                                  mainAxisSize: MainAxisSize.min,
-                                                                                                  children: [
-                                                                                                    Icon(
-                                                                                                      lFx.chromaKeyEnabled
-                                                                                                          ? Icons.auto_awesome_motion_rounded
-                                                                                                          : Icons.movie_rounded,
-                                                                                                      size: 14,
-                                                                                                      color: lFx.chromaKeyEnabled
-                                                                                                          ? const Color(0xFF4ADE80)
-                                                                                                          : const Color(0xFF22D3EE),
-                                                                                                    ),
-                                                                                                    const SizedBox(width: 6),
-                                                                                                    Text(
-                                                                                                      lFx.chromaKeyEnabled
-                                                                                                          ? 'V2 Overlay: ${layer.name} (Chroma Key ON)'
-                                                                                                          : 'V2 Video: ${layer.name}',
-                                                                                                      style: const TextStyle(
-                                                                                                        fontSize: 10.5,
-                                                                                                        fontWeight: FontWeight.bold,
-                                                                                                        color: Colors.white,
+                                                                                                  child: Row(
+                                                                                                    mainAxisSize: MainAxisSize.min,
+                                                                                                    children: [
+                                                                                                      const Icon(
+                                                                                                        Icons.auto_awesome_motion_rounded,
+                                                                                                        size: 14,
+                                                                                                        color: Color(0xFF4ADE80),
                                                                                                       ),
-                                                                                                    ),
-                                                                                                  ],
-                                                                                                ),
-                                                                                              )
+                                                                                                      const SizedBox(width: 6),
+                                                                                                      Text(
+                                                                                                        'Loading Live Preview: ${layer.name}...',
+                                                                                                        style: const TextStyle(
+                                                                                                          fontSize: 10.5,
+                                                                                                          fontWeight: FontWeight.bold,
+                                                                                                          color: Colors.white,
+                                                                                                        ),
+                                                                                                      ),
+                                                                                                    ],
+                                                                                                  ),
+                                                                                                );
+                                                                                              }()
                                                                                             : layer.type == 'shape'
                                                                                                 ? _buildShapePreviewWidget(layer, lStyle, canvasW, canvasH)
                                                                                             : ConstrainedBox(
@@ -17378,6 +17994,7 @@ class _HomeScreenState extends State<HomeScreen>
                               _buildSequenceTabBar(),
                               Expanded(
                                 child: TimelinePanel(
+                            controller: _timelineController,
                             clips: _clips,
                             selectedClipId: _selectedClipId,
                             selectedClipTarget: _selectedClipTarget,
@@ -17577,6 +18194,19 @@ class _HomeScreenState extends State<HomeScreen>
                             onRazorSplitAt: _handleRazorSplitAt,
                             onRippleDeleteClip: _rippleDeleteClip,
                             onRippleDeleteLayer: _rippleDeleteLayer,
+                            onRemoveClipGreenScreen: (clip) =>
+                                _handleRemoveVideoGreenScreen(
+                              clip.path,
+                              targetClip: clip,
+                            ),
+                            onRemoveLayerGreenScreen: (idx) {
+                              if (idx >= 0 && idx < _layers.length) {
+                                _handleRemoveVideoGreenScreen(
+                                  _layers[idx].content,
+                                  targetLayer: _layers[idx],
+                                );
+                              }
+                            },
                             onRippleDeleteGap: _rippleDeleteGap,
                             onRippleShift: _rippleShiftDownstream,
                             onAddTextAtTime: _addTextLayerAtTime,
@@ -17889,6 +18519,28 @@ class _HomeScreenState extends State<HomeScreen>
                     paths,
                     autoTransitions: autoTransitions,
                   ),
+              onOutputReady: (path) => setState(() {
+                _lastOutputPath = path;
+                _showStatusCard = true;
+              }),
+            ),
+            const SizedBox(height: 10),
+            SfxStudioCard(
+              isProcessing: _isAnyBusy,
+              onStatusUpdate: (busy, status, prog) {
+                setState(() {
+                  _isProcessing = busy;
+                  _statusMessage = status;
+                  _progress = prog;
+                  _showStatusCard = true;
+                });
+                _syncSpinner();
+              },
+              onAudioReady: (audioPath) async => await _addMediaToTimeline(
+                audioPath,
+                autoPlay: false,
+                switchToPropertiesTab: false,
+              ),
               onOutputReady: (path) => setState(() {
                 _lastOutputPath = path;
                 _showStatusCard = true;
@@ -20297,6 +20949,20 @@ class _HomeScreenState extends State<HomeScreen>
     final filteredTransitions = _transitionCategory == 'all'
         ? transitionCards
         : transitionCards.where((t) => t.cat == _transitionCategory).toList();
+    String labelForTransitionId(String id) {
+      for (final t in transitionCards) {
+        if (t.id == id) return t.label;
+      }
+      return id;
+    }
+    final defaultTrLabel = labelForTransitionId(_defaultTransitionId);
+    final activeTrLabel = labelForTransitionId(activeCutTrans);
+    final defaultShortcutBadge = () {
+      final raw = ShortcutRegistry.labelFor('apply_default_transition');
+      return raw.isNotEmpty ? raw : 'Ctrl + D';
+    }();
+    final isCurrentAlreadyDefault = activeCutTrans == _defaultTransitionId &&
+        (activeCutDur - _defaultTransitionDuration).abs() < 0.05;
 
     const visualColorPresets = <({
       String key,
@@ -20412,6 +21078,66 @@ class _HomeScreenState extends State<HomeScreen>
                         ),
                       ),
                     ),
+                  ],
+                ),
+              ),
+              // Saved Persistent Default Transition (Ctrl+D) Banner
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 7, vertical: 4.5),
+                margin: const EdgeInsets.only(bottom: 6),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFACC15).withAlpha(18),
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(
+                      color: const Color(0xFFFACC15).withAlpha(95)),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.star_rounded,
+                        size: 13, color: Color(0xFFFACC15)),
+                    const SizedBox(width: 4.5),
+                    Expanded(
+                      child: Text(
+                        'Default ($defaultShortcutBadge): $defaultTrLabel • ${_defaultTransitionDuration.toStringAsFixed(1)}s',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 9.2,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFFFEF08A),
+                        ),
+                      ),
+                    ),
+                    if (cutCount > 0)
+                      Tooltip(
+                        message:
+                            'Apply Saved Default ($defaultTrLabel • ${_defaultTransitionDuration.toStringAsFixed(1)}s) Now ($defaultShortcutBadge)',
+                        child: InkWell(
+                          onTap: _isProcessing
+                              ? null
+                              : _applyDefaultTransitionShortcut,
+                          borderRadius: BorderRadius.circular(4),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFFACC15).withAlpha(42),
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(
+                                  color: const Color(0xFFFACC15).withAlpha(140)),
+                            ),
+                            child: const Text(
+                              'Apply',
+                              style: TextStyle(
+                                fontSize: 8.4,
+                                fontWeight: FontWeight.bold,
+                                color: Color(0xFFFEF08A),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),
@@ -20559,18 +21285,23 @@ class _HomeScreenState extends State<HomeScreen>
                   itemBuilder: (ctx, idx) {
                     final tr = filteredTransitions[idx];
                     final isSel = activeCutTrans == tr.id;
+                    final isDef = _defaultTransitionId == tr.id;
                     final cardChild = Container(
                       padding: const EdgeInsets.symmetric(horizontal: 6.5),
                       decoration: BoxDecoration(
                         color: isSel
                             ? const Color(0xFF06B6D4).withAlpha(38)
-                            : const Color(0xFF0B1120),
+                            : (isDef
+                                ? const Color(0xFFFACC15).withAlpha(18)
+                                : const Color(0xFF0B1120)),
                         borderRadius: BorderRadius.circular(6),
                         border: Border.all(
                           color: isSel
                               ? const Color(0xFF06B6D4)
-                              : Colors.white.withAlpha(24),
-                          width: isSel ? 1.2 : 0.85,
+                              : (isDef
+                                  ? const Color(0xFFFACC15).withAlpha(140)
+                                  : Colors.white.withAlpha(24)),
+                          width: isSel || isDef ? 1.2 : 0.85,
                         ),
                       ),
                       child: Row(
@@ -20580,7 +21311,9 @@ class _HomeScreenState extends State<HomeScreen>
                             size: 12.5,
                             color: isSel
                                 ? const Color(0xFF22D3EE)
-                                : Colors.white60,
+                                : (isDef
+                                    ? const Color(0xFFFACC15)
+                                    : Colors.white60),
                           ),
                           const SizedBox(width: 4.5),
                           Expanded(
@@ -20590,12 +21323,26 @@ class _HomeScreenState extends State<HomeScreen>
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 fontSize: 9.4,
-                                fontWeight:
-                                    isSel ? FontWeight.bold : FontWeight.w500,
-                                color: isSel ? Colors.white : Colors.white70,
+                                fontWeight: isSel || isDef
+                                    ? FontWeight.bold
+                                    : FontWeight.w500,
+                                color: isSel
+                                    ? Colors.white
+                                    : (isDef
+                                        ? const Color(0xFFFEF08A)
+                                        : Colors.white70),
                               ),
                             ),
                           ),
+                          if (isDef)
+                            const Padding(
+                              padding: EdgeInsets.only(right: 2),
+                              child: Icon(
+                                Icons.star_rounded,
+                                size: 11,
+                                color: Color(0xFFFACC15),
+                              ),
+                            ),
                           const Icon(
                             Icons.drag_indicator_rounded,
                             size: 11,
@@ -20648,23 +21395,35 @@ class _HomeScreenState extends State<HomeScreen>
                       childWhenDragging: Opacity(opacity: 0.35, child: cardChild),
                       child: MouseRegion(
                         cursor: SystemMouseCursors.grab,
-                        child: InkWell(
-                          onTap: _isProcessing
-                              ? null
-                              : () {
-                                  setState(() {
-                                    _selectedTransition = tr.id;
-                                    if (cutCount > 0) {
-                                      _perCutTransitions[activeCutIdx] = tr.id;
-                                      _perCutDurations.putIfAbsent(
-                                          activeCutIdx, () => _transitionDuration);
-                                      _statusMessage =
-                                          'Applied "${tr.label}" to Cut ${activeCutIdx + 1}↔${activeCutIdx + 2}';
-                                    }
-                                  });
-                                },
-                          borderRadius: BorderRadius.circular(6),
-                          child: cardChild,
+                        child: Tooltip(
+                          message:
+                              '${tr.label}${isDef ? " ★ Saved Default ($defaultShortcutBadge)" : ""}\nClick: Select/Apply • Drag: Drop on V1 cut • Right-Click: Set as Default ($defaultShortcutBadge)',
+                          waitDuration: const Duration(milliseconds: 450),
+                          child: InkWell(
+                            onTap: _isProcessing
+                                ? null
+                                : () {
+                                    setState(() {
+                                      _selectedTransition = tr.id;
+                                      if (cutCount > 0) {
+                                        _perCutTransitions[activeCutIdx] = tr.id;
+                                        _perCutDurations.putIfAbsent(
+                                            activeCutIdx, () => _transitionDuration);
+                                        _statusMessage =
+                                            'Applied "${tr.label}" to Cut ${activeCutIdx + 1}↔${activeCutIdx + 2}';
+                                      }
+                                    });
+                                  },
+                            onSecondaryTap: _isProcessing
+                                ? null
+                                : () => _saveDefaultTransitionPrefs(
+                                      transitionId: tr.id,
+                                      durationSec: activeCutDur,
+                                      displayName: tr.label,
+                                    ),
+                            borderRadius: BorderRadius.circular(6),
+                            child: cardChild,
+                          ),
                         ),
                       ),
                     );
@@ -20708,6 +21467,56 @@ class _HomeScreenState extends State<HomeScreen>
                           }
                         });
                       },
+              ),
+              // 1-Click Save Current Transition + Duration as Persistent Default (Ctrl+D)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Tooltip(
+                  message:
+                      'Save "$activeTrLabel" (${activeCutDur.toStringAsFixed(1)}s) permanently for $defaultShortcutBadge (survives app restart)',
+                  child: OutlinedButton.icon(
+                    onPressed: _isProcessing
+                        ? null
+                        : () => _saveDefaultTransitionPrefs(
+                              transitionId: activeCutTrans,
+                              durationSec: activeCutDur,
+                              displayName: activeTrLabel,
+                            ),
+                    style: OutlinedButton.styleFrom(
+                      backgroundColor: isCurrentAlreadyDefault
+                          ? const Color(0xFF22C55E).withAlpha(24)
+                          : const Color(0xFFFACC15).withAlpha(24),
+                      foregroundColor: isCurrentAlreadyDefault
+                          ? const Color(0xFF86EFAC)
+                          : const Color(0xFFFEF08A),
+                      side: BorderSide(
+                        color: isCurrentAlreadyDefault
+                            ? const Color(0xFF4ADE80).withAlpha(140)
+                            : const Color(0xFFFACC15).withAlpha(155),
+                      ),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 6),
+                      minimumSize: const Size(double.infinity, 28),
+                    ),
+                    icon: Icon(
+                      isCurrentAlreadyDefault
+                          ? Icons.check_circle_rounded
+                          : Icons.star_rounded,
+                      size: 13.5,
+                    ),
+                    label: Text(
+                      isCurrentAlreadyDefault
+                          ? 'Saved as Default ($defaultShortcutBadge): $activeTrLabel • ${activeCutDur.toStringAsFixed(1)}s'
+                          : 'Set as Default ($defaultShortcutBadge): $activeTrLabel (${activeCutDur.toStringAsFixed(1)}s)',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 9.4,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ),
               ),
               if (cutCount > 0) ...[
                 Row(
