@@ -3055,6 +3055,55 @@ ${scene.visualPrompt}
   }
 
   /// Generates crisp, deterministic HTML5/SVG/CSS for ANY of the 492 built-in templates!
+  /// Wraps any built-in catalog template CSS so that when reused as an Auto B-Roll overlay
+  /// over a talking-head video (`faceSafeZone != null`), it is cleanly scaled and docked into
+  /// a Face-Safe Corner or Side (`top_right`, `top_left`, `left`, `right`) — NEVER over the face!
+  static String _buildFaceSafeTemplateCss({
+    required String? faceSafeZone,
+    required String layoutEngine,
+    required int width,
+    required int height,
+  }) {
+    if (faceSafeZone == null || faceSafeZone.isEmpty) return '';
+    final isVert = height > width;
+
+    // Lower Third & Alert bars already sit at edge; keep compact & clear of face & center captions
+    if (layoutEngine == 'lower_third') {
+      return isVert
+          ? '.pos{left:50% !important;right:auto !important;bottom:auto !important;top:6% !important;transform:translateX(-50%) scale(0.72) !important;transform-origin:top center !important;}'
+          : '.pos{left:3% !important;right:auto !important;bottom:auto !important;top:5% !important;transform:scale(0.68) !important;transform-origin:top left !important;}';
+    }
+    if (layoutEngine == 'alert') {
+      return '.ticker{bottom:auto !important;top:${isVert ? '5%' : '4%'} !important;left:4% !important;right:4% !important;border-radius:14px !important;transform:scale(${isVert ? '0.78' : '0.68'}) !important;transform-origin:top center !important;}';
+    }
+
+    // All other templates (callout, chart, quote, promo, chapter, timer, kinetic, subscribe):
+    // Dock cleanly in Face-Safe Corners / Sides — leaves center 36%..64% 100% open for Talking Head!
+    final zone = (faceSafeZone == 'bottom') ? 'top_right' : faceSafeZone;
+    if (isVert) {
+      // 9:16 Vertical Reels/Shorts: dock cleanly in upper band above speaker's head
+      final tx = zone == 'top_left' || zone == 'left'
+          ? '-8%'
+          : (zone == 'top_right' || zone == 'right' ? '8%' : '0%');
+      return '.stage{background:transparent !important;transform:translate($tx,-33%) scale(0.60) !important;transform-origin:center center !important;}';
+    }
+
+    // 16:9 Landscape Talking-Head: 0.38 scale leaves center [37%..63%] & bottom captions [78%..95%] 100% FREE!
+    final (String tx, String ty) = switch (zone) {
+      'top_left' => ('-31%', '-30%'),
+      'left' => ('-31%', '-4%'),
+      'right' => ('31%', '-4%'),
+      'top_right' || _ => ('31%', '-30%'),
+    };
+    final sc = layoutEngine == 'callout'
+        ? '0.46'
+        : (layoutEngine == 'subscribe' ? '0.45' : '0.38');
+    final extraSub = layoutEngine == 'subscribe'
+        ? '.stage{align-items:center !important;padding-bottom:0 !important;}'
+        : '';
+    return '$extraSub.stage{background:transparent !important;transform:translate($tx,$ty) scale($sc) !important;transform-origin:center center !important;}';
+  }
+
   static String buildCatalogTemplateHtml({
     required HyperFramesTemplateItem template,
     required String prompt,
@@ -3063,6 +3112,7 @@ ${scene.visualPrompt}
     required int height,
     required int fps,
     required bool greenScreenBg,
+    String? faceSafeZone,
   }) {
     final lines = prompt
         .split(RegExp(r'[\n|]'))
@@ -3081,9 +3131,16 @@ ${scene.visualPrompt}
     final bgCss = greenScreenBg
         ? '#00FF00'
         : 'radial-gradient(circle at 25% 20%, ${template.bgTopHex} 0%, ${template.bgBotHex} 88%)';
-    final greenSafeCss = greenScreenBg
-        ? '.card,.box,.panel,.kpi,.ticker,.hero,.bar,.btn,.dot,.pill{box-shadow:none !important;}'
-        : '';
+    final faceSafeCss = _buildFaceSafeTemplateCss(
+      faceSafeZone: faceSafeZone,
+      layoutEngine: template.layoutEngine,
+      width: width,
+      height: height,
+    );
+    final greenSafeCss = (greenScreenBg
+            ? '.card,.box,.panel,.kpi,.ticker,.hero,.bar,.btn,.dot,.pill{box-shadow:none !important;}'
+            : '') +
+        (faceSafeCss.isNotEmpty ? '\n$faceSafeCss' : '');
     final durStr = durationSec.toStringAsFixed(2);
     final exitDelay = math.max(0.7, durationSec - 0.5).toStringAsFixed(2);
     final sf = math.min(width / 1920.0, height / 1080.0).clamp(0.45, 2.0).toDouble();
@@ -3676,7 +3733,7 @@ CRITICAL RULES (MUST FOLLOW 100%):
 1. ENGLISH-ONLY ON-SCREEN TEXT: Even if the speaker is speaking Urdu, Hindi, Punjabi, Arabic, or any other language, ALL B-Roll fields (`videoTopic`, `title`, `subtitle`, `metricValue`, `items`) MUST be written in crisp, natural, punchy ENGLISH! Never output Urdu/Arabic/Devanagari characters in B-Roll text.
 2. 100% TOPIC-AGNOSTIC: Detect whatever topic the video is actually about (tech, finance, history, fitness, business, storytelling, cooking, psychology, coding, news, gaming, etc.) and craft visuals specifically matching that exact moment in the transcript!
 3. EXACT TIMESTAMP SYNC: Every cue's `startSec` must align with the exact timestamp where that point is spoken, and `endSec` must be `startSec + 3.5` to `startSec + 5.5` (within [0, ${effectiveDur.toStringAsFixed(1)}]). NEVER overlap two cues (`cue[i].startSec >= cue[i-1].endSec + 0.5`).
-4. FACE-SAFE PLACEMENT VARIETY: Alternate placements across `top_right`, `left`, `right`, `top_left`, and `bottom` so the speaker in the center of the frame is NEVER blocked!
+4. FACE-SAFE & CAPTION-SAFE PLACEMENT VARIETY: STRICTLY alternate placements across `top_right`, `top_left`, `right`, and `left` so the talking-head speaker in the center of the frame AND bottom subtitles are NEVER blocked!
 5. VARIED FLAT B-ROLL & READY-TEMPLATE TYPES (choose the best match for each moment; ${preferTemplates ? 'PREFER reusing our ready templates like lower_third, callout, alert, subscribe, quote, chart, promo, chapter whenever they naturally fit so rendering is ultra-fast!' : 'use clean face-safe flat cards'}):
    - `"counter"`: When a number, price, stat, percentage, year, speed, or count is mentioned (set `metricValue` like `"5,000"`, `"98%"`, `"\$499"`, `"10x"`, `"2026"`).
    - `"bars"` or `"chart"`: When comparing 2–3 attributes, performance, or metrics (set `items` like `["Speed: 92", "Efficiency: 85", "Value: 96"]` with 0-100 numbers).
@@ -3885,7 +3942,7 @@ $transcriptStr
     }
 
     // Smart Offline Fallback Planner: distributes cues evenly across transcript timestamps
-    const places = ['top_right', 'left', 'right', 'top_left', 'bottom'];
+    const places = ['top_right', 'top_left', 'right', 'left'];
     const palette = [
       '#22D3EE',
       '#FACC15',
@@ -4043,6 +4100,7 @@ $transcriptStr
           height: height,
           fps: fps,
           greenScreenBg: true,
+          faceSafeZone: cue.placement,
         );
         return (html: tplHtml, usedGemini: false);
       }
