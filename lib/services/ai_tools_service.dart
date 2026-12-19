@@ -593,16 +593,16 @@ class AiToolsService {
         throw Exception('Audio extraction failed:\n$wavErr');
       }
 
-      final cpuThreads = Platform.numberOfProcessors.clamp(2, 16);
+      final cpuThreads = Platform.numberOfProcessors.clamp(2, 24);
       onProgress?.call(
-        'Step 2/2: Transcribing ($modelSize, $cpuThreads threads)... 0%',
+        'Step 2/2: Transcribing ($modelSize, Auto GPU / $cpuThreads cores)... 0%',
         0.20,
       );
 
       final isRomanLang = isRomanMode(language);
       final whisperLangArg = resolveWhisperLangCode(language);
 
-      final wArgs = <String>[
+      final baseArgs = <String>[
         '-m',
         _modelFilePath(modelSize),
         '-f',
@@ -627,50 +627,82 @@ class AiToolsService {
           ? p.dirname(resolvedWhisper)
           : _exeDir;
 
-      final wProc = await Process.start(
-        resolvedWhisper,
-        wArgs,
-        workingDirectory: workDir,
-      );
-      _activeProcess = wProc;
-
       final progReg = RegExp(r'progress\s*=\s*(\d+)%');
-      final logBuf = StringBuffer();
 
-      void handleWhisperLine(String line) {
-        logBuf.writeln(line);
-        final pm = progReg.firstMatch(line);
-        if (pm != null) {
-          final rawPct = int.tryParse(pm.group(1)!) ?? 0;
-          final mapped = (0.20 + (rawPct / 100.0) * 0.65).clamp(0.20, 0.85);
-          onProgress?.call(
-            'Transcribing ($modelSize, $cpuThreads cores)... $rawPct%',
-            mapped,
-          );
+      Future<({int code, String log})> runWhisperPass({
+        required bool disableGpu,
+      }) async {
+        final args = disableGpu ? [...baseArgs, '-ng'] : baseArgs;
+        final wProc = await Process.start(
+          resolvedWhisper,
+          args,
+          workingDirectory: workDir,
+        );
+        _activeProcess = wProc;
+
+        final passLog = StringBuffer();
+        bool usingGpuBackend = false;
+
+        void handleWhisperLine(String line) {
+          passLog.writeln(line);
+          final lower = line.toLowerCase();
+          if (!disableGpu &&
+              (lower.contains('vulkan') ||
+                  lower.contains('cuda') ||
+                  lower.contains('using gpu') ||
+                  lower.contains('gpu device'))) {
+            usingGpuBackend = true;
+          }
+          final pm = progReg.firstMatch(line);
+          if (pm != null) {
+            final rawPct = int.tryParse(pm.group(1)!) ?? 0;
+            final mapped = (0.20 + (rawPct / 100.0) * 0.65).clamp(0.20, 0.85);
+            final hwLabel = (!disableGpu && usingGpuBackend)
+                ? 'GPU'
+                : '$cpuThreads cores';
+            onProgress?.call(
+              'Transcribing ($modelSize, $hwLabel)... $rawPct%',
+              mapped,
+            );
+          }
         }
+
+        final outSub = wProc.stdout
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .transform(const LineSplitter())
+            .listen(handleWhisperLine)
+            .asFuture();
+
+        final errSub = wProc.stderr
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .transform(const LineSplitter())
+            .listen(handleWhisperLine)
+            .asFuture();
+
+        await Future.wait([outSub, errSub]);
+        final code = await wProc.exitCode;
+        _activeProcess = null;
+        return (code: code, log: passLog.toString().trim());
       }
 
-      final outSub = wProc.stdout
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .transform(const LineSplitter())
-          .listen(handleWhisperLine)
-          .asFuture();
-
-      final errSub = wProc.stderr
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .transform(const LineSplitter())
-          .listen(handleWhisperLine)
-          .asFuture();
-
-      await Future.wait([outSub, errSub]);
-      final wCode = await wProc.exitCode;
-      _activeProcess = null;
-
+      // Pass 1: Auto GPU (Vulkan/CUDA if bundled & supported, else native multi-core CPU)
+      var wRes = await runWhisperPass(disableGpu: false);
       if (_cancelRequested) throw Exception('Cancelled by user.');
-      if (wCode != 0) {
-        final details = logBuf.toString().trim();
+
+      // Pass 2: Safe CPU-Only Fallback (-ng) if an older/incompatible GPU driver fails
+      if (wRes.code != 0 || !File(tempSrtPath).existsSync()) {
+        onProgress?.call(
+          'GPU unavailable — switching to fast $cpuThreads-core CPU mode...',
+          0.22,
+        );
+        wRes = await runWhisperPass(disableGpu: true);
+        if (_cancelRequested) throw Exception('Cancelled by user.');
+      }
+
+      if (wRes.code != 0) {
+        final details = wRes.log;
         throw Exception(
-            'whisper.cpp failed (code $wCode): ${details.isEmpty ? "Check whisper-cli.exe DLLs" : details}');
+            'whisper.cpp failed (code ${wRes.code}): ${details.isEmpty ? "Check whisper-cli.exe DLLs" : details}');
       }
 
       if (!File(tempSrtPath).existsSync()) {
@@ -2788,7 +2820,7 @@ sf.write(sys.argv[6], samples, sr)
     final baseEnv = <String, String>{
       'PYTHONUNBUFFERED': '1',
       'PYTHONIOENCODING': 'utf-8',
-      'OMP_NUM_THREADS': '${Platform.numberOfProcessors.clamp(2, 8)}',
+      'OMP_NUM_THREADS': '${Platform.numberOfProcessors.clamp(2, 16)}',
       'PYTHONPATH': pyLibsDir,
     };
 
@@ -2914,7 +2946,7 @@ arr = arr - 0.5
 inp = np.transpose(arr, (2, 0, 1))[None, :, :, :].astype(np.float32)
 
 opts = ort.SessionOptions()
-opts.intra_op_num_threads = max(2, min(8, os.cpu_count() or 4))
+opts.intra_op_num_threads = max(2, min(16, os.cpu_count() or 4))
 opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 sess = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
 in_name = sess.get_inputs()[0].name
@@ -3030,7 +3062,7 @@ cutout.save(out_path, "PNG", compress_level=1)
     final baseEnv = <String, String>{
       'PYTHONUNBUFFERED': '1',
       'PYTHONIOENCODING': 'utf-8',
-      'OMP_NUM_THREADS': '${Platform.numberOfProcessors.clamp(2, 8)}',
+      'OMP_NUM_THREADS': '${Platform.numberOfProcessors.clamp(2, 16)}',
       'PYTHONPATH': pyLibsDir,
     };
 
@@ -3211,7 +3243,7 @@ providers.append("CPUExecutionProvider")
 
 opts = ort.SessionOptions()
 cpu_cnt = os.cpu_count() or 4
-opts.intra_op_num_threads = max(2, min(8, cpu_cnt))
+opts.intra_op_num_threads = max(2, min(16, cpu_cnt))
 opts.inter_op_num_threads = 1
 opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
