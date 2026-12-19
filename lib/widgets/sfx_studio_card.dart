@@ -3,8 +3,9 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:path/path.dart' as p;
+import '../models/editor_models.dart';
 import '../services/sfx_service.dart';
-import 'properties_panel.dart';
+import 'color_picker_dialog.dart';
 
 class SfxStudioCard extends StatefulWidget {
   final bool isProcessing;
