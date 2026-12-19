@@ -180,6 +180,31 @@ class FFmpegService {
   static String? customOutputDir;
   static String gpuMode = 'cpu'; // 'cpu', 'nvenc', 'qsv'
   static bool _gpuAutoChecked = false;
+  static bool _cancelRequested = false;
+  static Process? _activeProcess;
+
+  static bool get isCancelRequested => _cancelRequested;
+
+  /// Immediately stops any active FFmpeg Export / Render / Merge / Emoji-Prep task!
+  static void cancelActiveTask() {
+    _cancelRequested = true;
+    final proc = _activeProcess;
+    _activeProcess = null;
+    if (proc != null) {
+      try {
+        proc.kill(ProcessSignal.sigkill);
+      } catch (_) {}
+      if (Platform.isWindows) {
+        try {
+          Process.run('taskkill', ['/F', '/T', '/PID', '${proc.pid}']);
+        } catch (_) {}
+      }
+    }
+  }
+
+  static void resetCancelFlag() {
+    _cancelRequested = false;
+  }
 
   /// Dynamic map of ALL ready fonts (Downloaded Pro/Urdu/Hindi/Reels Pack + Windows System Fonts)
   static Map<String, String> get windowsFonts =>
@@ -667,13 +692,19 @@ class FFmpegService {
   /// Renders ALL emoji-containing captions across C1/C2/C3 into 100% Full-Color RGBA PNGs
   /// (using Windows native DirectWrite COLR/CPAL Segoe UI Emoji + exact track fonts, boxes,
   /// strokes, shadows & word-by-word highlights) and builds a single FFmpeg concat demuxer stream!
-  static Future<({String concatPath, bool hasNonEmojiAssCaptions})?>
-      _buildColorEmojiOverlayConcat(
+  static Future<({
+    String concatPath,
+    bool hasNonEmojiAssCaptions,
+    int bandTopPx,
+    int bandHeightPx,
+    int canvasWidthPx,
+  })?> _buildColorEmojiOverlayConcat(
     List<({String tag, List<CaptionItem> captions, CaptionTrackStyle style})>
         tracks,
     String tempDirPath, {
     required int playResX,
     required int playResY,
+    void Function(String msg, double frac)? onStatus,
   }) async {
     try {
       bool anyEmoji = false;
@@ -773,24 +804,48 @@ class FFmpegService {
       }
 
       if (!anyEmoji || slices.isEmpty) return null;
+      if (_cancelRequested) throw Exception('Cancelled');
+
+      // Compute tight vertical band covering ALL emoji tracks (4x-6x fewer pixels = 5x faster PNG & ZERO UI freeze!)
+      final shortRef = math.min(playResX, playResY) / 1080.0;
+      double minY = playResY.toDouble();
+      double maxY = 0.0;
+      for (final s in slices) {
+        final cy = s.style.yPosition.clamp(0.0, 1.0) * playResY;
+        final fontPx = (s.style.fontSize * 2.15 * shortRef).clamp(24.0, 420.0);
+        final pad = fontPx * 2.4;
+        if (cy - pad < minY) minY = cy - pad;
+        if (cy + pad > maxY) maxY = cy + pad;
+      }
+      final int bandTopPx =
+          ((minY.floor().clamp(0, math.max(0, playResY - 64))) ~/ 2) * 2;
+      final int bandBottomPx =
+          ((maxY.ceil().clamp(bandTopPx + 64, playResY)) ~/ 2) * 2;
+      final int bandHeightPx = (bandBottomPx - bandTopPx).clamp(64, playResY);
+
+      // If band is still huge (e.g. both top & bottom emoji tracks), cap raster scale to 0.5x for speed
+      final double renderScale =
+          (playResX * bandHeightPx > 750000) ? 0.5 : 1.0;
+      final int pngW = (((playResX * renderScale).round()) ~/ 2) * 2;
+      final int pngH = (((bandHeightPx * renderScale).round()) ~/ 2) * 2;
 
       final emojiDir = Directory(p.join(tempDirPath, 'color_emojis'));
       emojiDir.createSync(recursive: true);
 
-      // 1. Render reusable fully transparent PNG (same playResX x playResY)
+      // 1. Render reusable fully transparent PNG (compact band size!)
       final emptyPngPath = p.join(emojiDir.path, 'empty.png');
       {
         final rec = ui.PictureRecorder();
         final canvas = Canvas(
           rec,
-          Rect.fromLTWH(0, 0, playResX.toDouble(), playResY.toDouble()),
+          Rect.fromLTWH(0, 0, pngW.toDouble(), pngH.toDouble()),
         );
         canvas.drawRect(
-          Rect.fromLTWH(0, 0, playResX.toDouble(), playResY.toDouble()),
+          Rect.fromLTWH(0, 0, pngW.toDouble(), pngH.toDouble()),
           Paint()..color = const Color(0x00000000),
         );
         final pic = rec.endRecording();
-        final img = await pic.toImage(playResX, playResY);
+        final img = await pic.toImage(pngW, pngH);
         final bd = await img.toByteData(format: ui.ImageByteFormat.png);
         img.dispose();
         pic.dispose();
@@ -809,11 +864,14 @@ class FFmpegService {
       final frameCache = <String, String>{};
       final concatBuf = StringBuffer();
       int frameIdx = 0;
+      final totalIntervals = math.max(1, boundaries.length - 1);
+      int lastStatusMs = 0;
 
       String ffConcatPath(String path) =>
           path.replaceAll('\\', '/').replaceAll("'", "'\\''");
 
       for (int i = 0; i < boundaries.length - 1; i++) {
+        if (_cancelRequested) throw Exception('Cancelled');
         final t0 = boundaries[i];
         final t1 = boundaries[i + 1];
         if (t1 <= t0) continue;
@@ -842,15 +900,35 @@ class FFmpegService {
               active,
               playResX: playResX,
               playResY: playResY,
+              bandTopPx: bandTopPx,
+              pngWidth: pngW,
+              pngHeight: pngH,
+              renderScale: renderScale,
             );
             if (!ok) return null;
             frameCache[cacheKey] = pngPath;
+
+            // CRITICAL: Yield to Flutter UI event loop so buttons, Cancel & window NEVER freeze!
+            final nowMs = DateTime.now().millisecondsSinceEpoch;
+            if (nowMs - lastStatusMs >= 120) {
+              lastStatusMs = nowMs;
+              final frac = ((i + 1) / totalIntervals).clamp(0.0, 1.0);
+              onStatus?.call(
+                'Preparing Color Emoji Captions (${(frac * 100).round()}%)...',
+                frac,
+              );
+              await Future<void>.delayed(const Duration(milliseconds: 6));
+            } else {
+              await Future<void>.delayed(Duration.zero);
+            }
           }
         }
 
         concatBuf.writeln("file '${ffConcatPath(pngPath)}'");
         concatBuf.writeln('duration ${durSec.toStringAsFixed(3)}');
       }
+
+      if (_cancelRequested) throw Exception('Cancelled');
 
       // Trailing transparent frame + mandatory duplicate last line for FFmpeg concat demuxer
       concatBuf.writeln("file '${ffConcatPath(emptyPngPath)}'");
@@ -862,8 +940,12 @@ class FFmpegService {
       return (
         concatPath: concatPath,
         hasNonEmojiAssCaptions: anyNonEmoji,
+        bandTopPx: bandTopPx,
+        bandHeightPx: bandHeightPx,
+        canvasWidthPx: playResX,
       );
-    } catch (_) {
+    } catch (e) {
+      if (_cancelRequested) rethrow;
       return null;
     }
   }
@@ -902,12 +984,22 @@ class FFmpegService {
     })> activeSlices, {
     required int playResX,
     required int playResY,
+    required int bandTopPx,
+    required int pngWidth,
+    required int pngHeight,
+    double renderScale = 1.0,
   }) async {
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(
       recorder,
-      Rect.fromLTWH(0, 0, playResX.toDouble(), playResY.toDouble()),
+      Rect.fromLTWH(0, 0, pngWidth.toDouble(), pngHeight.toDouble()),
     );
+    if (renderScale != 1.0) {
+      canvas.scale(renderScale, renderScale);
+    }
+    if (bandTopPx > 0) {
+      canvas.translate(0.0, -bandTopPx.toDouble());
+    }
     final shortRef = math.min(playResX, playResY) / 1080.0;
 
     for (final item in activeSlices) {
@@ -1141,7 +1233,7 @@ class FFmpegService {
     }
 
     final pic = recorder.endRecording();
-    final img = await pic.toImage(playResX, playResY);
+    final img = await pic.toImage(pngWidth, pngHeight);
     final bd = await img.toByteData(format: ui.ImageByteFormat.png);
     img.dispose();
     pic.dispose();
@@ -1191,32 +1283,48 @@ class FFmpegService {
     double? totalDurationSec,
     void Function(double progress)? onProgress,
   }) async {
+    if (_cancelRequested) throw Exception('Cancelled');
     final process = await Process.start(ffmpegPath, args);
+    _activeProcess = process;
+    // Drain stdout asynchronously so FFmpeg can NEVER deadlock on a full Windows pipe buffer!
+    final stdoutDrain = process.stdout.drain<void>().catchError((_) {});
     final timeReg = RegExp(r'time=(\d+):(\d+):(\d+\.\d+)');
     final errBuf = StringBuffer();
 
-    await for (final line in process.stderr
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .transform(const LineSplitter())) {
-      errBuf.writeln(line);
-      if (totalDurationSec != null &&
-          totalDurationSec > 0 &&
-          onProgress != null) {
-        final tm = timeReg.firstMatch(line);
-        if (tm != null) {
-          final cur = (double.parse(tm.group(1)!) * 3600) +
-              (double.parse(tm.group(2)!) * 60) +
-              double.parse(tm.group(3)!);
-          onProgress((cur / totalDurationSec).clamp(0.0, 0.99));
+    try {
+      await for (final line in process.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())) {
+        if (_cancelRequested) {
+          try {
+            process.kill(ProcessSignal.sigkill);
+          } catch (_) {}
+          throw Exception('Cancelled');
+        }
+        errBuf.writeln(line);
+        if (totalDurationSec != null &&
+            totalDurationSec > 0 &&
+            onProgress != null) {
+          final tm = timeReg.firstMatch(line);
+          if (tm != null) {
+            final cur = (double.parse(tm.group(1)!) * 3600) +
+                (double.parse(tm.group(2)!) * 60) +
+                double.parse(tm.group(3)!);
+            onProgress((cur / totalDurationSec).clamp(0.0, 0.99));
+          }
         }
       }
-    }
 
-    final code = await process.exitCode;
-    if (code != 0) {
-      throw Exception('FFmpeg Error (exit $code):\n$errBuf');
+      final code = await process.exitCode;
+      await stdoutDrain;
+      if (_cancelRequested) throw Exception('Cancelled');
+      if (code != 0) {
+        throw Exception('FFmpeg Error (exit $code):\n$errBuf');
+      }
+      onProgress?.call(1.0);
+    } finally {
+      if (_activeProcess == process) _activeProcess = null;
     }
-    onProgress?.call(1.0);
   }
 
   static Future<void> _runWithGpuFallback(
@@ -1224,6 +1332,7 @@ class FFmpegService {
     double? totalDurationSec,
     void Function(double progress)? onProgress,
   }) async {
+    if (_cancelRequested) throw Exception('Cancelled');
     if (gpuMode == 'cpu' && !_gpuAutoChecked) {
       await autoDetectGpu();
     }
@@ -1234,6 +1343,7 @@ class FFmpegService {
         onProgress: onProgress,
       );
     } catch (e) {
+      if (_cancelRequested) rethrow;
       if (gpuMode != 'cpu') {
         gpuMode = 'cpu';
         await _runWithProgress(
@@ -1887,15 +1997,15 @@ class FFmpegService {
             vLbl = 'v_ass';
           }
           if (colorEmojiOverlay != null) {
-            final needScale = outPx.width != playRes.playResX ||
-                outPx.height != playRes.playResY;
+            final scaleY = outPx.height / playRes.playResY;
+            final dstW = outPx.width;
+            final dstBandH = (((colorEmojiOverlay.bandHeightPx * scaleY).round()) ~/ 2) * 2;
+            final dstBandTop = (colorEmojiOverlay.bandTopPx * scaleY).round();
             fc.add(
-              needScale
-                  ? '[1:v]scale=${outPx.width}:${outPx.height}:flags=bilinear,format=rgba[emo_s]'
-                  : '[1:v]format=rgba[emo_s]',
+              '[1:v]scale=$dstW:${math.max(2, dstBandH)}:flags=bilinear,format=rgba[emo_s]',
             );
             fc.add(
-              '[$vLbl][emo_s]overlay=0:0:eof_action=pass:shortest=0:format=auto[v_emo]',
+              '[$vLbl][emo_s]overlay=0:$dstBandTop:eof_action=pass:shortest=0:format=auto[v_emo]',
             );
             vLbl = 'v_emo';
           }
@@ -2289,7 +2399,9 @@ class FFmpegService {
     String fadeColor = 'black',
     String? customOutputPath,
     void Function(double progress)? onProgress,
+    void Function(String status)? onStatus,
   }) async {
+    _cancelRequested = false;
     final isBaseImage = isImageFile(baseVideo);
     final probedDur = isBaseImage ? 0.0 : await _probeDuration(baseVideo);
     final isStretchedLoop = !isBaseImage &&
@@ -2351,7 +2463,13 @@ class FFmpegService {
     Directory? tempAssDir;
     String? tempAssPath;
     String fontsDirParam = '';
-    ({String concatPath, bool hasNonEmojiAssCaptions})? colorEmojiOverlay;
+    ({
+      String concatPath,
+      bool hasNonEmojiAssCaptions,
+      int bandTopPx,
+      int bandHeightPx,
+      int canvasWidthPx,
+    })? colorEmojiOverlay;
     ({int playResX, int playResY})? captionPlayRes;
     ({int width, int height})? outPxSize;
 
@@ -2367,7 +2485,12 @@ class FFmpegService {
         tempAssDir.path,
         playResX: playRes.playResX,
         playResY: playRes.playResY,
+        onStatus: (msg, frac) {
+          onStatus?.call(msg);
+          onProgress?.call((frac * 0.14).clamp(0.01, 0.14));
+        },
       );
+      if (_cancelRequested) throw Exception('Cancelled');
       if (colorEmojiOverlay != null) {
         outPxSize = await _resolveOutputPixelSize(
           baseVideo,
@@ -2403,6 +2526,7 @@ class FFmpegService {
     }
 
     Directory? tempTlLutDir;
+    Directory? tempFilterScriptDir;
     String? safeTlLut;
     final hasTlLut =
         lutPath != null && lutPath.isNotEmpty && File(lutPath).existsSync();
@@ -3007,15 +3131,16 @@ class FFmpegService {
               emojiInputIdx != null &&
               captionPlayRes != null &&
               outPxSize != null) {
-            final needScale = outPxSize.width != captionPlayRes.playResX ||
-                outPxSize.height != captionPlayRes.playResY;
+            final scaleY = outPxSize.height / captionPlayRes.playResY;
+            final dstW = outPxSize.width;
+            final dstBandH =
+                (((colorEmojiOverlay.bandHeightPx * scaleY).round()) ~/ 2) * 2;
+            final dstBandTop = (colorEmojiOverlay.bandTopPx * scaleY).round();
             filters.add(
-              needScale
-                  ? '[$emojiInputIdx:v]scale=${outPxSize.width}:${outPxSize.height}:flags=bilinear,format=rgba[emo_s]'
-                  : '[$emojiInputIdx:v]format=rgba[emo_s]',
+              '[$emojiInputIdx:v]scale=$dstW:${math.max(2, dstBandH)}:flags=bilinear,format=rgba[emo_s]',
             );
             filters.add(
-              '[$vLabel][emo_s]overlay=0:0:eof_action=pass:shortest=0:format=auto[v_emo]',
+              '[$vLabel][emo_s]overlay=0:$dstBandTop:eof_action=pass:shortest=0:format=auto[v_emo]',
             );
             vLabel = 'v_emo';
           }
@@ -3118,7 +3243,16 @@ class FFmpegService {
           }
 
           if (filters.isNotEmpty) {
-            args.addAll(['-filter_complex', filters.join(';')]);
+            final fcJoined = filters.join(';\n');
+            if (filters.length > 6 || fcJoined.length > 2000) {
+              tempFilterScriptDir ??=
+                  Directory.systemTemp.createTempSync('ff_tl_fc_');
+              final fcFile = File(p.join(tempFilterScriptDir!.path, 'filtergraph.txt'));
+              fcFile.writeAsStringSync(fcJoined, encoding: utf8);
+              args.addAll(['-filter_complex_script', fcFile.path]);
+            } else {
+              args.addAll(['-filter_complex', filters.join(';')]);
+            }
           }
 
           // Smart Stream Copy when video has zero visual filters (skip copy for images, stretched loop, or non-destructive trim)
@@ -3165,7 +3299,13 @@ class FFmpegService {
           return args;
         },
         totalDurationSec: dur,
-        onProgress: onProgress,
+        onProgress: (pVal) {
+          if (colorEmojiOverlay != null) {
+            onProgress?.call((0.14 + pVal * 0.86).clamp(0.14, 1.0));
+          } else {
+            onProgress?.call(pVal);
+          }
+        },
       );
 
       return out;
@@ -3176,6 +3316,11 @@ class FFmpegService {
       if (tempTlLutDir != null && await tempTlLutDir.exists()) {
         try {
           await tempTlLutDir.delete(recursive: true);
+        } catch (_) {}
+      }
+      if (tempFilterScriptDir != null && await tempFilterScriptDir.exists()) {
+        try {
+          await tempFilterScriptDir.delete(recursive: true);
         } catch (_) {}
       }
     }
