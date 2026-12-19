@@ -75,7 +75,7 @@ class QuickSynthPreset {
 /// 1) ElevenLabs Sound Effects API (Free Tier: 10,000 credits/month)
 /// 2) Freesound Online Search API (100% Free, 600,000+ real recorded SFX, CC0 filter)
 /// 3) Built-in Zero-Download Instant Procedural SFX Synth (12 core editor SFX, 0 MB)
-/// 4) On-Demand Local Offline AI Model (AudioLDM2 / Stable Audio Open Small via Python)
+/// 4) On-Demand Local Offline AI Model (AudioLDM2 / Stable Audio Open via Python)
 class SfxService {
   static String elevenLabsApiKey = '';
   static String freesoundApiKey = '';
@@ -165,9 +165,11 @@ class SfxService {
   ];
 
   static const Map<String, String> offlineModelOptions = {
-    'cvssp/audioldm2': 'AudioLDM 2 (Open • No Token Needed • ~2.5 GB)',
+    'cvssp/audioldm2': 'AudioLDM 2 (Open • No Token Needed • Recommended)',
+    'stabilityai/stable-audio-open-1.0':
+        'Stable Audio Open 1.0 (Diffusers Native • Needs Free HF Token)',
     'stabilityai/stable-audio-open-small':
-        'Stable Audio Open Small (Fast 341M • Needs Free HF Token)',
+        'Stable Audio Open Small (Auto-Fallback to AudioLDM 2)',
   };
 
   static void cancelActiveTask() {
@@ -810,7 +812,7 @@ class SfxService {
   }
 
   // ============================================================================
-  // 3B. ON-DEMAND LOCAL OFFLINE AI SFX ENGINE (AudioLDM2 / Stable Audio Open Small)
+  // 3B. ON-DEMAND LOCAL OFFLINE AI SFX ENGINE (AudioLDM2 / Stable Audio Open)
   // ============================================================================
 
   static bool _isSupportedPythonVersion(String rawVersion) {
@@ -1086,10 +1088,46 @@ class SfxService {
   static String get _pythonRunnerSource => r'''
 import argparse
 import os
+import subprocess
 import sys
+import warnings
+
+warnings.filterwarnings("ignore")
+os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
+
 import numpy as np
 import scipy.io.wavfile as wavfile
 import torch
+
+def ensure_pkg(pkg_name, import_name=None):
+    mod = import_name or pkg_name
+    try:
+        __import__(mod)
+        return True
+    except ImportError:
+        print(f"STATUS:Installing missing helper ({pkg_name})...", flush=True)
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--quiet", "--no-warn-script-location", pkg_name],
+            check=False,
+        )
+        return True
+
+def run_audioldm2(model_id, prompt, duration, steps, device, dtype, token):
+    from diffusers import AudioLDM2Pipeline
+    print(f"STATUS:Loading {model_id} on {device.upper()}...", flush=True)
+    pipe = AudioLDM2Pipeline.from_pretrained(
+        model_id,
+        dtype=dtype,
+        token=token,
+    ).to(device)
+    print("STATUS:Synthesizing AI sound effect...", flush=True)
+    audio = pipe(
+        prompt,
+        negative_prompt="low quality, noise, music",
+        num_inference_steps=max(10, min(steps, 50)),
+        audio_length_in_s=max(1.5, min(duration, 10.0)),
+    ).audios[0]
+    return np.asarray(audio, dtype=np.float32), 16000
 
 def main():
     parser = argparse.ArgumentParser()
@@ -1105,39 +1143,55 @@ def main():
     dtype = torch.float16 if device == "cuda" else torch.float32
     token = args.hf_token.strip() or None
 
-    print(f"STATUS:Loading {args.model} on {device.upper()}...", flush=True)
+    arr = None
+    sr = 16000
+
     if "stable-audio" in args.model.lower():
+        ensure_pkg("torchsde")
         from diffusers import StableAudioPipeline
-        pipe = StableAudioPipeline.from_pretrained(
-            args.model,
-            torch_dtype=dtype,
-            token=token,
-        ).to(device)
-        print("STATUS:Synthesizing AI sound effect...", flush=True)
-        audio = pipe(
-            args.prompt,
-            negative_prompt="low quality, distorted, speech, music vocals",
-            num_inference_steps=max(8, min(args.steps, 50)),
-            audio_end_in_s=max(1.0, min(args.duration, 11.0)),
-        ).audios[0]
-        arr = audio.T.float().cpu().numpy()
-        sr = pipe.vae.sampling_rate
+        print(f"STATUS:Loading {args.model} on {device.upper()}...", flush=True)
+        try:
+            pipe = StableAudioPipeline.from_pretrained(
+                args.model,
+                dtype=dtype,
+                token=token,
+            ).to(device)
+            print("STATUS:Synthesizing AI sound effect...", flush=True)
+            audio = pipe(
+                args.prompt,
+                negative_prompt="low quality, distorted, speech, music vocals",
+                num_inference_steps=max(8, min(args.steps, 50)),
+                audio_end_in_s=max(1.0, min(args.duration, 11.0)),
+            ).audios[0]
+            arr = audio.T.float().cpu().numpy()
+            sr = pipe.vae.sampling_rate
+        except Exception as e:
+            err_str = str(e)
+            # stabilityai/stable-audio-open-small has no Diffusers model_index.json;
+            # auto-fallback cleanly to cvssp/audioldm2 so user ALWAYS gets their SFX!
+            if "model_index.json" in err_str or "stable-audio-open-small" in args.model.lower():
+                print("STATUS:Stable Audio Small not Diffusers-native -> Switching to AudioLDM 2...", flush=True)
+                arr, sr = run_audioldm2(
+                    "cvssp/audioldm2",
+                    args.prompt,
+                    args.duration,
+                    args.steps,
+                    device,
+                    dtype,
+                    None,
+                )
+            else:
+                raise
     else:
-        from diffusers import AudioLDM2Pipeline
-        pipe = AudioLDM2Pipeline.from_pretrained(
+        arr, sr = run_audioldm2(
             args.model,
-            torch_dtype=dtype,
-            token=token,
-        ).to(device)
-        print("STATUS:Synthesizing AI sound effect...", flush=True)
-        audio = pipe(
             args.prompt,
-            negative_prompt="low quality, noise, music",
-            num_inference_steps=max(10, min(args.steps, 50)),
-            audio_length_in_s=max(1.5, min(args.duration, 10.0)),
-        ).audios[0]
-        arr = np.asarray(audio, dtype=np.float32)
-        sr = 16000
+            args.duration,
+            args.steps,
+            device,
+            dtype,
+            token,
+        )
 
     max_val = float(np.max(np.abs(arr))) if arr.size > 0 else 1.0
     if max_val > 1e-5:
@@ -1206,6 +1260,7 @@ if __name__ == "__main__":
         'numpy',
         'einops',
         'sentencepiece',
+        'torchsde',
       ],
       onLine: (line) {
         final t = line.trim();
@@ -1307,7 +1362,21 @@ if __name__ == "__main__":
     if (res.exitCode != 0 ||
         !File(outPath).existsSync() ||
         File(outPath).lengthSync() < 512) {
-      throw Exception('Offline AI SFX failed:\n${res.logs}');
+      final meaningful = res.logs
+          .split('\n')
+          .map((l) => l.trim())
+          .where((l) =>
+              l.isNotEmpty &&
+              !l.startsWith('STATUS:') &&
+              !l.contains('FutureWarning:') &&
+              !l.contains('UserWarning:'))
+          .toList();
+      final tail = meaningful.length > 8
+          ? meaningful.sublist(meaningful.length - 8)
+          : meaningful;
+      final summary =
+          tail.isNotEmpty ? tail.join('\n') : res.logs.trim();
+      throw Exception('Offline AI SFX failed:\n$summary');
     }
 
     onProgress('Offline AI Sound Effect Ready!', 1.0);
