@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
@@ -9,19 +10,31 @@ import 'properties_panel.dart';
 class HyperFramesCard extends StatefulWidget {
   final bool isProcessing;
   final String projectAspectRatio; // 'auto', '16:9', '9:16', '1:1'
+  final String? activeVideoPath;
+  final double activeVideoDurationSec;
+  final List<CaptionItem> existingCaptions;
+  final Future<List<CaptionItem>> Function()? onEnsureTranscript;
   final void Function(bool busy, String status, double progress) onStatusUpdate;
   final Future<void> Function(String videoPath, bool isGreenScreen) onVideoReady;
   final Future<void> Function(List<String> videoPaths, bool autoTransitions)?
       onMultiVideosReady;
+  final Future<void> Function(
+    List<({String path, double startSec, double endSec, String title})> brolls,
+  )? onAutoBRollsReady;
   final void Function(String outputPath) onOutputReady;
 
   const HyperFramesCard({
     super.key,
     required this.isProcessing,
     required this.projectAspectRatio,
+    this.activeVideoPath,
+    this.activeVideoDurationSec = 60.0,
+    this.existingCaptions = const [],
+    this.onEnsureTranscript,
     required this.onStatusUpdate,
     required this.onVideoReady,
     this.onMultiVideosReady,
+    this.onAutoBRollsReady,
     required this.onOutputReady,
   });
 
@@ -33,6 +46,7 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
   final TextEditingController _promptCtrl = TextEditingController();
   final TextEditingController _htmlCtrl = TextEditingController();
   final TextEditingController _storyPromptCtrl = TextEditingController();
+  final TextEditingController _storyIdeaCtrl = TextEditingController();
   final TextEditingController _geminiKeyCtrl = TextEditingController();
   final TextEditingController _customUrlCtrl = TextEditingController();
   final TextEditingController _customKeyCtrl = TextEditingController();
@@ -69,6 +83,16 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
   bool _cartoonAutoTransitions = true;
   bool _cartoonUseGeminiAi = true;
   CartoonStoryboardPlan? _activeStoryboard;
+
+  // In-App AI Story Writer state (inside 2D Cartoon tab!)
+  String _storyWriteLang = 'English';
+  String _storyWriteGenre = 'Inspirational';
+
+  // Auto B-Roll Director state (Reads existing C1 transcript or auto-transcribes via Whisper!)
+  String _brollDensity = 'balanced'; // 'low', 'balanced', 'high'
+  bool _brollPreferTemplates = true; // Smartly reuse existing 492+ built-in & CLI templates first!
+  bool _brollAiCustomHtml = false; // false = Crisp Flat Pro Engine (Fast), true = AI Custom GSAP HTML
+  BRollDirectorPlan? _activeBRollPlan;
 
   static const String _sampleCartoonStory =
       'A young graphic designer works late at night on his laptop with a steaming cup of chai. Suddenly, an urgent client revision alert flashes on screen. He pauses to think, and a glowing breakthrough idea sparks above his head. With full focus, he starts crafting bold colors and smooth animations. As morning light rises, his new cartoon scene comes alive. He adds cinematic transitions in his motion studio. The video goes viral and he celebrates his big milestone with a golden trophy. Consistency and creativity always win in the end.';
@@ -108,6 +132,7 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
     _promptCtrl.dispose();
     _htmlCtrl.dispose();
     _storyPromptCtrl.dispose();
+    _storyIdeaCtrl.dispose();
     _geminiKeyCtrl.dispose();
     _customUrlCtrl.dispose();
     _customKeyCtrl.dispose();
@@ -747,6 +772,66 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
       if (result.renderNow) {
         await _handleGenerateAndRender(useCustomHtml: false);
       }
+    }
+  }
+
+  /// In-App Gemini AI Story Writer: writes a 1-minute story directly into _storyPromptCtrl!
+  Future<void> _handleWriteCartoonStoryWithAi() async {
+    if (_localBusy || widget.isProcessing) return;
+    final idea = _storyIdeaCtrl.text.trim();
+    if (idea.isEmpty) {
+      widget.onStatusUpdate(
+        false,
+        'Type a short story topic/idea first (e.g. "A clever boy builds his first app").',
+        0.0,
+      );
+      return;
+    }
+
+    setState(() {
+      _localBusy = true;
+      _localProgress = 0.25;
+      _localStatus =
+          'Writing ${_cartoonTotalSec.round()}s $_storyWriteLang story with ${HyperFramesService.activeAiModelShortLabel}...';
+    });
+    widget.onStatusUpdate(true, _localStatus, 0.25);
+
+    try {
+      final res = await HyperFramesService.generateCartoonStoryScript(
+        topicPrompt: idea,
+        language: _storyWriteLang,
+        genre: _storyWriteGenre,
+        sceneCount: _cartoonSceneCount,
+        totalDurationSec: _cartoonTotalSec,
+        onStatus: (m) {
+          if (mounted) setState(() => _localStatus = m);
+          widget.onStatusUpdate(true, m, 0.6);
+        },
+      );
+      final doneMsg =
+          'Story Ready (${res.note})! Review below & click "Plan Scenes".';
+      if (mounted) {
+        setState(() {
+          _storyPromptCtrl.text = res.story;
+          _activeStoryboard = null;
+          _localStatus = doneMsg;
+          _localProgress = 1.0;
+        });
+      }
+      widget.onStatusUpdate(false, doneMsg, 1.0);
+    } catch (e) {
+      final cancelled = HyperFramesService.isCancelRequested;
+      final errMsg =
+          cancelled ? 'Story writing cancelled.' : 'Story Writer Error: $e';
+      if (mounted) {
+        setState(() {
+          _localStatus = errMsg;
+          _localProgress = 0.0;
+        });
+      }
+      widget.onStatusUpdate(false, errMsg, 0.0);
+    } finally {
+      if (mounted) setState(() => _localBusy = false);
     }
   }
 
@@ -1436,6 +1521,138 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
         ),
         const SizedBox(height: 8),
 
+        // 1B. IN-APP GEMINI AI STORY WRITER (Write 1-Min Story right inside the app!)
+        Container(
+          padding: const EdgeInsets.all(7.5),
+          decoration: BoxDecoration(
+            color: const Color(0xFF0A1020),
+            borderRadius: BorderRadius.circular(7),
+            border: Border.all(
+              color: const Color(0xFFEC4899).withAlpha(115),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.auto_fix_high_rounded,
+                      size: 12.5, color: Color(0xFFF472B6)),
+                  const SizedBox(width: 5),
+                  Expanded(
+                    child: Text(
+                      'AI Story Writer (${HyperFramesService.activeAiModelShortLabel})',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 9.4,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                  const Text(
+                    'Idea → Story → Plan',
+                    style: TextStyle(fontSize: 8.2, color: Colors.white54),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 5),
+              TextField(
+                controller: _storyIdeaCtrl,
+                enabled: !busy,
+                maxLines: 2,
+                style: const TextStyle(fontSize: 10.4, color: Colors.white),
+                decoration: InputDecoration(
+                  isDense: true,
+                  filled: true,
+                  fillColor: th.bgInput,
+                  hintText:
+                      'Type your topic/prompt (e.g. "A poor freelancer succeeds with AI" or Urdu idea)...',
+                  hintStyle:
+                      const TextStyle(fontSize: 9.2, color: Colors.white38),
+                  contentPadding: const EdgeInsets.all(7),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(6),
+                    borderSide: BorderSide(color: th.border),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 5),
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: _storyWriteLang,
+                      isDense: true,
+                      dropdownColor: const Color(0xFF0F172A),
+                      style: const TextStyle(fontSize: 9.6, color: Colors.white),
+                      decoration: const InputDecoration(
+                        labelText: 'Language',
+                        isDense: true,
+                        contentPadding:
+                            EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+                      ),
+                      items: [
+                        for (final l in HyperFramesService.storyWriterLanguages)
+                          DropdownMenuItem(value: l, child: Text(l)),
+                      ],
+                      onChanged: busy
+                          ? null
+                          : (v) =>
+                              setState(() => _storyWriteLang = v ?? 'English'),
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: _storyWriteGenre,
+                      isDense: true,
+                      dropdownColor: const Color(0xFF0F172A),
+                      style: const TextStyle(fontSize: 9.6, color: Colors.white),
+                      decoration: const InputDecoration(
+                        labelText: 'Tone / Genre',
+                        isDense: true,
+                        contentPadding:
+                            EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+                      ),
+                      items: [
+                        for (final g in HyperFramesService.storyWriterGenres)
+                          DropdownMenuItem(
+                            value: g,
+                            child: Text(g, overflow: TextOverflow.ellipsis),
+                          ),
+                      ],
+                      onChanged: busy
+                          ? null
+                          : (v) => setState(
+                              () => _storyWriteGenre = v ?? 'Inspirational'),
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  ElevatedButton.icon(
+                    onPressed: busy ? null : _handleWriteCartoonStoryWithAi,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFFEC4899),
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 8),
+                      minimumSize: const Size(0, 32),
+                    ),
+                    icon: const Icon(Icons.edit_note_rounded, size: 14),
+                    label: const Text(
+                      'Write Story',
+                      style:
+                          TextStyle(fontSize: 9.4, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 7),
+
         // 2. FULL STORY PROMPT
         TextField(
           controller: _storyPromptCtrl,
@@ -1926,6 +2143,1115 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
                     ),
                   ),
                 ),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  /// Resolves existing C1 transcript or triggers Offline Whisper auto-transcription
+  Future<List<CaptionItem>> _resolveVideoTranscriptForBRoll() async {
+    if (widget.existingCaptions.isNotEmpty) {
+      return List<CaptionItem>.from(widget.existingCaptions);
+    }
+    if (widget.onEnsureTranscript != null) {
+      return await widget.onEnsureTranscript!();
+    }
+    return const [];
+  }
+
+  Future<void> _handlePlanAutoBRollsOnly() async {
+    if (_localBusy || widget.isProcessing) return;
+    if (widget.activeVideoPath == null && widget.existingCaptions.isEmpty) {
+      widget.onStatusUpdate(
+        false,
+        'Add a video clip on V1 Timeline first to Auto-Generate B-Rolls.',
+        0.0,
+      );
+      return;
+    }
+
+    setState(() {
+      _localBusy = true;
+      _localProgress = 0.08;
+      _localStatus = widget.existingCaptions.isNotEmpty
+          ? 'Reading existing C1 transcript (${widget.existingCaptions.length} blocks)...'
+          : 'Auto-transcribing video audio via Offline Whisper...';
+    });
+    widget.onStatusUpdate(true, _localStatus, 0.08);
+
+    try {
+      final transcript = await _resolveVideoTranscriptForBRoll();
+      if (transcript.isEmpty) {
+        const msg = 'No speech transcript found to plan B-Rolls.';
+        if (mounted) {
+          setState(() {
+            _localStatus = msg;
+            _localProgress = 0.0;
+          });
+        }
+        widget.onStatusUpdate(false, msg, 0.0);
+        return;
+      }
+
+      if (mounted) {
+        setState(() {
+          _localProgress = 0.45;
+          _localStatus =
+              'Planning English Flat B-Rolls ($_brollDensity density) from ${transcript.length} captions...';
+        });
+      }
+      widget.onStatusUpdate(true, _localStatus, 0.45);
+
+      final plan = await HyperFramesService.planAutoBRollsFromTranscript(
+        transcript: transcript,
+        totalVideoDurationSec: widget.activeVideoDurationSec,
+        density: _brollDensity,
+        preferGemini: true,
+        preferTemplates: _brollPreferTemplates,
+        availableCliTemplates: _cliTemplates,
+        onStatus: (m) {
+          if (mounted) setState(() => _localStatus = m);
+          widget.onStatusUpdate(true, m, 0.68);
+        },
+      );
+
+      final doneMsg =
+          'B-Roll Plan Ready (${plan.videoTopic}): ${plan.cues.length} English B-Rolls — Review or Render to V2!';
+      if (mounted) {
+        setState(() {
+          _activeBRollPlan = plan;
+          _localStatus = doneMsg;
+          _localProgress = 1.0;
+        });
+      }
+      widget.onStatusUpdate(false, doneMsg, 1.0);
+    } catch (e) {
+      final cancelled = HyperFramesService.isCancelRequested;
+      final errMsg =
+          cancelled ? 'B-Roll planning cancelled.' : 'Auto B-Roll Error: $e';
+      if (mounted) {
+        setState(() {
+          _localStatus = errMsg;
+          _localProgress = 0.0;
+        });
+      }
+      widget.onStatusUpdate(false, errMsg, 0.0);
+    } finally {
+      if (mounted) setState(() => _localBusy = false);
+    }
+  }
+
+  /// Full 1-Click Pipeline:
+  /// 1) Reads existing C1 transcript OR auto-transcribes video audio via Whisper
+  /// 2) Plans topic-adaptive ALWAYS-ENGLISH flat B-Rolls at exact timestamps
+  /// 3) Renders each B-Roll as a transparent RGBA `.mov` via HyperFrames
+  /// 4) Places all B-Rolls automatically on V2 at their exact timestamps!
+  Future<void> _handleAutoGenerateAndRenderBRolls({
+    bool reuseExistingPlan = false,
+  }) async {
+    if (_localBusy || widget.isProcessing) return;
+    final ready =
+        _engineStatus?.isFullyReady ?? HyperFramesService.isEngineInstalledSync;
+    if (!ready) {
+      widget.onStatusUpdate(
+        false,
+        'Please click "Download HyperFrames Engine" above first.',
+        0.0,
+      );
+      return;
+    }
+    if (!reuseExistingPlan &&
+        widget.activeVideoPath == null &&
+        widget.existingCaptions.isEmpty) {
+      widget.onStatusUpdate(
+        false,
+        'Add a video clip on V1 Timeline first to Auto-Generate B-Rolls.',
+        0.0,
+      );
+      return;
+    }
+
+    final dims = _resolveDimensions();
+    final renderedItems =
+        <({String path, double startSec, double endSec, String title})>[];
+
+    setState(() {
+      _localBusy = true;
+      _localProgress = 0.04;
+      _localStatus = reuseExistingPlan
+          ? 'Rendering planned English B-Rolls ($_fps FPS)...'
+          : (widget.existingCaptions.isNotEmpty
+              ? 'Reading C1 transcript & planning B-Rolls...'
+              : 'Auto-transcribing video audio via Whisper...');
+    });
+    widget.onStatusUpdate(true, _localStatus, 0.04);
+
+    try {
+      BRollDirectorPlan plan;
+      if (reuseExistingPlan &&
+          _activeBRollPlan != null &&
+          _activeBRollPlan!.cues.isNotEmpty) {
+        plan = _activeBRollPlan!;
+      } else {
+        final transcript = await _resolveVideoTranscriptForBRoll();
+        if (transcript.isEmpty) {
+          throw Exception('No speech transcript available for Auto B-Roll.');
+        }
+        plan = await HyperFramesService.planAutoBRollsFromTranscript(
+          transcript: transcript,
+          totalVideoDurationSec: widget.activeVideoDurationSec,
+          density: _brollDensity,
+          preferGemini: true,
+          preferTemplates: _brollPreferTemplates,
+          availableCliTemplates: _cliTemplates,
+          onStatus: (m) {
+            if (mounted) {
+              setState(() {
+                _localStatus = m;
+                _localProgress = 0.12;
+              });
+            }
+            widget.onStatusUpdate(true, m, 0.12);
+          },
+        );
+        if (mounted) setState(() => _activeBRollPlan = plan);
+      }
+
+      final total = plan.cues.length;
+      for (int i = 0; i < total; i++) {
+        if (HyperFramesService.isCancelRequested) break;
+        final cue = plan.cues[i];
+        final baseFrac = 0.14 + (i / total) * 0.84;
+        final slice = 0.84 / total;
+
+        cue.status = 'generating';
+        if (mounted) {
+          setState(() {
+            _localStatus =
+                'B-Roll ${cue.index}/$total (${cue.formattedRange}): Preparing "${cue.title}"...';
+            _localProgress = baseFrac;
+          });
+        }
+        widget.onStatusUpdate(true, _localStatus, baseFrac);
+
+        try {
+          final gen = await HyperFramesService.generateBRollOverlayHtml(
+            plan: plan,
+            cue: cue,
+            width: dims.width,
+            height: dims.height,
+            fps: _fps,
+            preferTemplates: _brollPreferTemplates,
+            extraTemplates: _cliTemplates,
+            useAiCustomHtml: _brollAiCustomHtml,
+            onStatus: (m) {
+              if (mounted) setState(() => _localStatus = m);
+              widget.onStatusUpdate(true, m, baseFrac + slice * 0.15);
+            },
+          );
+          if (HyperFramesService.isCancelRequested) break;
+
+          cue.generatedHtml = gen.html;
+          cue.usedGemini = gen.usedGemini;
+          cue.status = 'rendering';
+          if (mounted) {
+            setState(() {
+              _localStatus =
+                  'B-Roll ${cue.index}/$total (${cue.formattedRange}): Rendering Transparent Overlay...';
+              _localProgress = baseFrac + slice * 0.22;
+            });
+          }
+
+          final movPath = await HyperFramesService.renderHtmlToVideo(
+            htmlContent: gen.html,
+            durationSec: cue.durationSec,
+            width: dims.width,
+            height: dims.height,
+            fps: _fps,
+            namePrefix: 'broll_${cue.index.toString().padLeft(2, '0')}_${cue.brollType}',
+            removeGreenScreen: true, // Always 100% Transparent RGBA .mov for V2!
+            onProgress: (msg, prog) {
+              if (!mounted) return;
+              final overall =
+                  (baseFrac + slice * (0.22 + prog * 0.78)).clamp(0.14, 0.98);
+              final label =
+                  'B-Roll ${cue.index}/$total (${(prog * 100).round()}%) — ${cue.title}';
+              setState(() {
+                _localStatus = label;
+                _localProgress = overall;
+              });
+              widget.onStatusUpdate(true, label, overall);
+            },
+          );
+
+          cue.renderedPath = movPath;
+          cue.status = 'done';
+          renderedItems.add((
+            path: movPath,
+            startSec: cue.startSec,
+            endSec: cue.endSec,
+            title: cue.title,
+          ));
+          if (mounted) setState(() {});
+        } catch (_) {
+          if (HyperFramesService.isCancelRequested) break;
+          cue.status = 'error';
+          if (mounted) setState(() {});
+        }
+      }
+
+      if (renderedItems.isNotEmpty) {
+        final cancelled = HyperFramesService.isCancelRequested;
+        final doneMsg = cancelled
+            ? 'Stopped early — placed ${renderedItems.length}/$total transparent B-Rolls on V2!'
+            : 'Auto B-Roll Done! Placed ${renderedItems.length} English Flat B-Rolls on V2 (${plan.videoTopic})!';
+        if (mounted) {
+          setState(() {
+            _localStatus = doneMsg;
+            _localProgress = 1.0;
+            _localBusy = false;
+          });
+        }
+        // Clear busy spinner BEFORE placing on V2!
+        widget.onStatusUpdate(false, doneMsg, 1.0);
+        widget.onOutputReady(renderedItems.last.path);
+        if (widget.onAutoBRollsReady != null) {
+          await widget.onAutoBRollsReady!(renderedItems);
+        } else {
+          for (final item in renderedItems) {
+            await widget.onVideoReady(item.path, true);
+          }
+        }
+      } else {
+        final msg = HyperFramesService.isCancelRequested
+            ? 'Auto B-Roll render cancelled.'
+            : 'No B-Roll overlays could be rendered.';
+        if (mounted) {
+          setState(() {
+            _localStatus = msg;
+            _localProgress = 0.0;
+          });
+        }
+        widget.onStatusUpdate(false, msg, 0.0);
+      }
+    } catch (e) {
+      final cancelled = HyperFramesService.isCancelRequested;
+      final errMsg =
+          cancelled ? 'Auto B-Roll cancelled.' : 'Auto B-Roll Error: $e';
+      if (mounted) {
+        setState(() {
+          _localStatus = errMsg;
+          _localProgress = 0.0;
+        });
+      }
+      widget.onStatusUpdate(false, errMsg, 0.0);
+    } finally {
+      if (mounted) setState(() => _localBusy = false);
+    }
+  }
+
+  Future<void> _showEditBRollCueDialog(BRollCueSpec cue) async {
+    final titleCtrl = TextEditingController(text: cue.title);
+    final subCtrl = TextEditingController(text: cue.subtitle);
+    final metricCtrl = TextEditingController(text: cue.metricValue);
+    final itemsCtrl = TextEditingController(text: cue.items.join('\n'));
+    final startCtrl = TextEditingController(text: cue.startSec.toStringAsFixed(1));
+    final endCtrl = TextEditingController(text: cue.endSec.toStringAsFixed(1));
+    String bType = cue.brollType;
+    String place = cue.placement;
+    String selectedTplId = cue.templateId ?? '';
+    final quickTemplates = _allTemplates
+        .where((t) =>
+            t.defaultGreenScreen ||
+            const {
+              'lower_third',
+              'subscribe',
+              'alert',
+              'callout',
+              'chart',
+              'quote',
+              'promo',
+              'chapter',
+              'timer',
+              'kinetic',
+            }.contains(t.layoutEngine))
+        .take(80)
+        .toList();
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setD) => AlertDialog(
+          backgroundColor: const Color(0xFF151E32),
+          title: Text(
+            'Edit B-Roll #${cue.index} (${cue.formattedRange})',
+            style: const TextStyle(fontSize: 13),
+          ),
+          content: SizedBox(
+            width: 390,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: DropdownButtonFormField<String>(
+                          value: HyperFramesService.brollTypeLabels
+                                  .containsKey(bType)
+                              ? bType
+                              : 'callout',
+                          isDense: true,
+                          dropdownColor: const Color(0xFF0F172A),
+                          style: const TextStyle(
+                              fontSize: 11, color: Colors.white),
+                          decoration: const InputDecoration(
+                            labelText: 'B-Roll Style',
+                            isDense: true,
+                          ),
+                          items: [
+                            for (final e
+                                in HyperFramesService.brollTypeLabels.entries)
+                              DropdownMenuItem(
+                                value: e.key,
+                                child: Text(e.value),
+                              ),
+                          ],
+                          onChanged: (v) =>
+                              setD(() => bType = v ?? 'callout'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: DropdownButtonFormField<String>(
+                          value: HyperFramesService.brollPlacementLabels
+                                  .containsKey(place)
+                              ? place
+                              : 'top_right',
+                          isDense: true,
+                          dropdownColor: const Color(0xFF0F172A),
+                          style: const TextStyle(
+                              fontSize: 11, color: Colors.white),
+                          decoration: const InputDecoration(
+                            labelText: 'Screen Zone',
+                            isDense: true,
+                          ),
+                          items: [
+                            for (final e in HyperFramesService
+                                .brollPlacementLabels.entries)
+                              DropdownMenuItem(
+                                value: e.key,
+                                child: Text(e.value),
+                              ),
+                          ],
+                          onChanged: (v) =>
+                              setD(() => place = v ?? 'top_right'),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: startCtrl,
+                          keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true),
+                          style: const TextStyle(
+                              fontSize: 11.5, fontFamily: 'Consolas'),
+                          decoration: const InputDecoration(
+                            labelText: 'Start (sec)',
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: endCtrl,
+                          keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true),
+                          style: const TextStyle(
+                              fontSize: 11.5, fontFamily: 'Consolas'),
+                          decoration: const InputDecoration(
+                            labelText: 'End (sec)',
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: titleCtrl,
+                    style: const TextStyle(fontSize: 11.5),
+                    decoration: const InputDecoration(
+                      labelText: 'English Title',
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: subCtrl,
+                    style: const TextStyle(fontSize: 11.5),
+                    decoration: const InputDecoration(
+                      labelText: 'English Subtitle / Label',
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  DropdownButtonFormField<String>(
+                    value: (selectedTplId.isEmpty ||
+                            quickTemplates.any((t) => t.id == selectedTplId))
+                        ? selectedTplId
+                        : '',
+                    isDense: true,
+                    isExpanded: true,
+                    dropdownColor: const Color(0xFF0F172A),
+                    style: const TextStyle(fontSize: 10.5, color: Colors.white),
+                    decoration: const InputDecoration(
+                      labelText: 'Reuse Existing Template (Fast Render)',
+                      isDense: true,
+                    ),
+                    items: [
+                      const DropdownMenuItem(
+                        value: '',
+                        child: Text('Auto / Flat B-Roll Engine (No Template)'),
+                      ),
+                      for (final t in quickTemplates)
+                        DropdownMenuItem(
+                          value: t.id,
+                          child: Text(
+                            '${t.categoryLabel}: ${t.name}',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                    ],
+                    onChanged: (v) => setD(() => selectedTplId = v ?? ''),
+                  ),
+                  if (bType == 'counter') ...[
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: metricCtrl,
+                      style: const TextStyle(
+                          fontSize: 12, fontWeight: FontWeight.bold),
+                      decoration: const InputDecoration(
+                        labelText: 'Animated Metric Value (e.g. 5,000+, 98%, \$499)',
+                        isDense: true,
+                      ),
+                    ),
+                  ],
+                  if (bType == 'bars' || bType == 'checklist') ...[
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: itemsCtrl,
+                      maxLines: 3,
+                      style: const TextStyle(fontSize: 11),
+                      decoration: InputDecoration(
+                        labelText: bType == 'bars'
+                            ? 'Bars (one per line, e.g. Speed: 92)'
+                            : 'Bullets (one per line)',
+                        isDense: true,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Save B-Roll'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (saved == true && mounted) {
+      final st = double.tryParse(startCtrl.text.trim()) ?? cue.startSec;
+      final en = double.tryParse(endCtrl.text.trim()) ?? cue.endSec;
+      setState(() {
+        cue.brollType = bType;
+        cue.placement = place;
+        if (selectedTplId.isEmpty) {
+          cue.templateId = null;
+          cue.templateName = null;
+        } else {
+          final mTpl = _allTemplates
+              .where((t) => t.id == selectedTplId)
+              .firstOrNull;
+          cue.templateId = mTpl?.id;
+          cue.templateName = mTpl?.name;
+        }
+        cue.startSec = st.clamp(0.0, 99999.0).toDouble();
+        cue.endSec = math.max(cue.startSec + 2.0, en);
+        cue.title = titleCtrl.text.trim().isEmpty
+            ? 'KEY INSIGHT'
+            : titleCtrl.text.trim();
+        cue.subtitle = subCtrl.text.trim();
+        cue.metricValue = metricCtrl.text.trim();
+        cue.items = itemsCtrl.text
+            .split('\n')
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toList();
+        cue.status = 'pending';
+      });
+    }
+    titleCtrl.dispose();
+    subCtrl.dispose();
+    metricCtrl.dispose();
+    itemsCtrl.dispose();
+    startCtrl.dispose();
+    endCtrl.dispose();
+  }
+
+  Widget _buildAutoBRollModeBody({
+    required bool busy,
+    required bool engineReady,
+    required bool hasGeminiKey,
+  }) {
+    final th = StudioTheme.current;
+    final hasVideo = widget.activeVideoPath != null;
+    final capCount = widget.existingCaptions.length;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 1. TRANSCRIPT SOURCE STATUS BANNER
+        Container(
+          padding: const EdgeInsets.all(7.5),
+          decoration: BoxDecoration(
+            color: capCount > 0
+                ? const Color(0xFF10B981).withAlpha(22)
+                : const Color(0xFF06B6D4).withAlpha(20),
+            borderRadius: BorderRadius.circular(7),
+            border: Border.all(
+              color: capCount > 0
+                  ? const Color(0xFF34D399).withAlpha(120)
+                  : const Color(0xFF22D3EE).withAlpha(110),
+            ),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                capCount > 0
+                    ? Icons.subtitles_rounded
+                    : Icons.graphic_eq_rounded,
+                size: 14,
+                color: capCount > 0
+                    ? const Color(0xFF4ADE80)
+                    : const Color(0xFF22D3EE),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      capCount > 0
+                          ? 'Existing Transcript Detected ($capCount C1 blocks)'
+                          : (hasVideo
+                              ? 'Will Auto-Transcribe "${p.basename(widget.activeVideoPath!)}"'
+                              : 'Add a video on V1 Timeline first'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 9.4,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.white,
+                      ),
+                    ),
+                    const Text(
+                      'Any spoken language → Crisp ENGLISH Flat B-Rolls on V2 (Face-Safe)',
+                      style: TextStyle(fontSize: 8.4, color: Colors.white60),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 8),
+
+        // 2. B-ROLL DENSITY SELECTOR (Low / Balanced / High — just like Auto-Emoji Density!)
+        Row(
+          children: [
+            const Icon(Icons.tune_rounded,
+                size: 12, color: Color(0xFF22D3EE)),
+            const SizedBox(width: 4),
+            const Text(
+              'B-Roll Frequency (Density):',
+              style: TextStyle(
+                fontSize: 9.6,
+                fontWeight: FontWeight.bold,
+                color: Colors.white70,
+              ),
+            ),
+            const Spacer(),
+            Text(
+              HyperFramesService.brollDensityOptions[_brollDensity]?.hint ?? '',
+              style: const TextStyle(fontSize: 8.4, color: Color(0xFF67E8F9)),
+            ),
+          ],
+        ),
+        const SizedBox(height: 5),
+        Row(
+          children: [
+            for (final e in HyperFramesService.brollDensityOptions.entries)
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 2),
+                  child: InkWell(
+                    onTap: busy
+                        ? null
+                        : () => setState(() => _brollDensity = e.key),
+                    borderRadius: BorderRadius.circular(6),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: _brollDensity == e.key
+                            ? const Color(0xFF06B6D4).withAlpha(46)
+                            : th.bgInput,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: _brollDensity == e.key
+                              ? const Color(0xFF22D3EE)
+                              : th.border,
+                          width: _brollDensity == e.key ? 1.3 : 0.85,
+                        ),
+                      ),
+                      child: Text(
+                        e.value.label,
+                        style: TextStyle(
+                          fontSize: 9.4,
+                          fontWeight: _brollDensity == e.key
+                              ? FontWeight.bold
+                              : FontWeight.w500,
+                          color: _brollDensity == e.key
+                              ? Colors.white
+                              : Colors.white60,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 7),
+
+        // 2B. SMART REUSE EXISTING 492+ TEMPLATES TOGGLE
+        Tooltip(
+          message:
+              'Automatically reuses matching built-in 492+ & CLI templates whenever possible for ultra-fast rendering; generates flat/custom graphics only when needed!',
+          child: InkWell(
+            onTap: busy
+                ? null
+                : () => setState(
+                    () => _brollPreferTemplates = !_brollPreferTemplates),
+            borderRadius: BorderRadius.circular(6),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 5.5),
+              decoration: BoxDecoration(
+                color: _brollPreferTemplates
+                    ? const Color(0xFF10B981).withAlpha(32)
+                    : th.bgInput,
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(
+                  color: _brollPreferTemplates
+                      ? const Color(0xFF34D399)
+                      : th.border,
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    _brollPreferTemplates
+                        ? Icons.check_box_rounded
+                        : Icons.check_box_outline_blank_rounded,
+                    size: 13.5,
+                    color: _brollPreferTemplates
+                        ? const Color(0xFF4ADE80)
+                        : Colors.white54,
+                  ),
+                  const SizedBox(width: 5),
+                  Expanded(
+                    child: Text(
+                      'Smart Reuse Ready Templates (${_allTemplates.length} Library) — Faster Render',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 9.1,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 6),
+
+        // 3. FALLBACK ENGINE (Flat Pro Fast vs AI Custom GSAP) + RATIO
+        Row(
+          children: [
+            Expanded(
+              child: Tooltip(
+                message: _brollAiCustomHtml
+                    ? 'When no template matches, AI writes custom SVG + GSAP 3 HTML'
+                    : 'When no template matches, uses built-in Flat Broadcast Engine (counters, bars, checklists)',
+                child: InkWell(
+                  onTap: busy
+                      ? null
+                      : () => setState(
+                          () => _brollAiCustomHtml = !_brollAiCustomHtml),
+                  borderRadius: BorderRadius.circular(6),
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 7, vertical: 6.5),
+                    decoration: BoxDecoration(
+                      color: _brollAiCustomHtml
+                          ? const Color(0xFFA855F7).withAlpha(36)
+                          : const Color(0xFF10B981).withAlpha(28),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(
+                        color: _brollAiCustomHtml
+                            ? const Color(0xFFC084FC)
+                            : const Color(0xFF34D399),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          _brollAiCustomHtml
+                              ? Icons.auto_awesome_rounded
+                              : Icons.bolt_rounded,
+                          size: 13,
+                          color: _brollAiCustomHtml
+                              ? const Color(0xFFD8B4FE)
+                              : const Color(0xFF6EE7B7),
+                        ),
+                        const SizedBox(width: 4),
+                        Expanded(
+                          child: Text(
+                            _brollAiCustomHtml
+                                ? 'AI Custom HTML'
+                                : 'Flat Pro (Fast)',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 9.2,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: DropdownButtonFormField<String>(
+                value: _ratioMode,
+                isDense: true,
+                dropdownColor: const Color(0xFF0F172A),
+                style: const TextStyle(fontSize: 10.2, color: Colors.white),
+                decoration: const InputDecoration(
+                  labelText: 'Aspect Ratio',
+                  isDense: true,
+                  contentPadding:
+                      EdgeInsets.symmetric(horizontal: 7, vertical: 6),
+                ),
+                items: const [
+                  DropdownMenuItem(value: 'auto', child: Text('Match Seq')),
+                  DropdownMenuItem(value: '16:9', child: Text('16:9 HD')),
+                  DropdownMenuItem(value: '9:16', child: Text('9:16 Reels')),
+                  DropdownMenuItem(value: '1:1', child: Text('1:1 Square')),
+                ],
+                onChanged: busy
+                    ? null
+                    : (v) => setState(() => _ratioMode = v ?? 'auto'),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+
+        // 4. FPS SELECTOR
+        _buildFpsPillSelector(busy: busy, accent: const Color(0xFF06B6D4)),
+        const SizedBox(height: 8),
+
+        // 5. PRIMARY ACTIONS: Plan B-Rolls | 1-Click Auto B-Roll -> V2
+        Row(
+          children: [
+            OutlinedButton.icon(
+              onPressed: (busy || (!hasVideo && capCount == 0))
+                  ? null
+                  : _handlePlanAutoBRollsOnly,
+              style: OutlinedButton.styleFrom(
+                foregroundColor: const Color(0xFF22D3EE),
+                side: BorderSide(
+                    color: const Color(0xFF06B6D4).withAlpha(150)),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                minimumSize: const Size(0, 34),
+              ),
+              icon: const Icon(Icons.list_alt_rounded, size: 13.5),
+              label: const Text(
+                'Plan B-Rolls',
+                style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold),
+              ),
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: ElevatedButton.icon(
+                onPressed: (!engineReady || busy || (!hasVideo && capCount == 0))
+                    ? null
+                    : () => _handleAutoGenerateAndRenderBRolls(
+                          reuseExistingPlan: false,
+                        ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF06B6D4),
+                  foregroundColor: Colors.black,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                  minimumSize: const Size(0, 34),
+                ),
+                icon: Icon(
+                  _localBusy
+                      ? Icons.hourglass_top_rounded
+                      : Icons.auto_awesome_motion_rounded,
+                  size: 14.5,
+                ),
+                label: Text(
+                  engineReady
+                      ? (_localBusy
+                          ? 'Building (${(_localProgress * 100).round()}%)...'
+                          : '1-Click Auto B-Roll → V2')
+                      : 'Download Engine Above',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 9.8,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+
+        // 6. EDITABLE B-ROLL STORYBOARD LIST
+        if (_activeBRollPlan != null) ...[
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.all(7),
+            decoration: BoxDecoration(
+              color: const Color(0xFF0A1020),
+              borderRadius: BorderRadius.circular(7),
+              border: Border.all(
+                  color: const Color(0xFF06B6D4).withAlpha(115)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.movie_filter_rounded,
+                        size: 12.5, color: Color(0xFF22D3EE)),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Topic: ${_activeBRollPlan!.videoTopic} (${_activeBRollPlan!.cues.length} B-Rolls)',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 9.6,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.white,
+                            ),
+                          ),
+                          if (_activeBRollPlan!.note.isNotEmpty)
+                            Text(
+                              _activeBRollPlan!.note,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 8.2,
+                                color: _activeBRollPlan!.usedGemini
+                                    ? const Color(0xFF6EE7B7)
+                                    : const Color(0xFFFDE68A),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    if (!busy)
+                      InkWell(
+                        onTap: () => setState(() => _activeBRollPlan = null),
+                        child: const Icon(Icons.close_rounded,
+                            size: 13.5, color: Colors.white38),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 5),
+                for (int i = 0; i < _activeBRollPlan!.cues.length; i++)
+                  () {
+                    final cue = _activeBRollPlan!.cues[i];
+                    final acCol = _parseHex(cue.accentHex);
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 4),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 7, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: th.bgInput,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: cue.status == 'done'
+                              ? const Color(0xFF10B981).withAlpha(150)
+                              : (cue.status == 'generating' ||
+                                      cue.status == 'rendering')
+                                  ? const Color(0xFF22D3EE)
+                                  : th.border,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 5, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: acCol.withAlpha(36),
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(
+                                  color: acCol.withAlpha(130), width: 0.7),
+                            ),
+                            child: Text(
+                              cue.formattedRange,
+                              style: TextStyle(
+                                fontSize: 8.0,
+                                fontFamily: 'Consolas',
+                                fontWeight: FontWeight.bold,
+                                color: acCol,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  cue.metricValue.isNotEmpty
+                                      ? '${cue.title} (${cue.metricValue})'
+                                      : cue.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 9.4,
+                                    fontWeight: FontWeight.bold,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                                Text(
+                                  cue.templateName != null &&
+                                          cue.templateName!.isNotEmpty
+                                      ? 'TPL: ${cue.templateName} • ${HyperFramesService.brollPlacementLabels[cue.placement] ?? cue.placement}'
+                                      : '${cue.brollType.toUpperCase()} • ${HyperFramesService.brollPlacementLabels[cue.placement] ?? cue.placement}${cue.subtitle.isNotEmpty ? " • ${cue.subtitle}" : ""}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 8.2,
+                                    color: cue.templateName != null
+                                        ? const Color(0xFF6EE7B7)
+                                        : Colors.white60,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (cue.status == 'done')
+                            const Padding(
+                              padding: EdgeInsets.only(right: 3),
+                              child: Icon(Icons.check_circle_rounded,
+                                  size: 13, color: Color(0xFF34D399)),
+                            ),
+                          if (!busy) ...[
+                            Tooltip(
+                              message: 'Edit B-Roll #${cue.index}',
+                              child: InkWell(
+                                onTap: () => _showEditBRollCueDialog(cue),
+                                child: const Padding(
+                                  padding: EdgeInsets.all(3),
+                                  child: Icon(Icons.edit_rounded,
+                                      size: 12.5, color: Colors.white60),
+                                ),
+                              ),
+                            ),
+                            Tooltip(
+                              message: 'Remove B-Roll #${cue.index}',
+                              child: InkWell(
+                                onTap: () {
+                                  setState(() {
+                                    _activeBRollPlan!.cues.removeAt(i);
+                                  });
+                                },
+                                child: const Padding(
+                                  padding: EdgeInsets.all(3),
+                                  child: Icon(Icons.delete_outline_rounded,
+                                      size: 12.5, color: Colors.redAccent),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    );
+                  }(),
+                if (_activeBRollPlan!.cues.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  ElevatedButton.icon(
+                    onPressed: (!engineReady || busy)
+                        ? null
+                        : () => _handleAutoGenerateAndRenderBRolls(
+                              reuseExistingPlan: true,
+                            ),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF10B981),
+                      foregroundColor: Colors.black,
+                      padding: const EdgeInsets.symmetric(vertical: 7.5),
+                      minimumSize: const Size(0, 30),
+                    ),
+                    icon: const Icon(Icons.layers_rounded, size: 14.5),
+                    label: Text(
+                      'Render ${_activeBRollPlan!.cues.length} B-Rolls ($_fps FPS) & Place on V2',
+                      style: const TextStyle(
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -2514,20 +3840,28 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
           _buildProBrainAndGsapPanel(th, busy),
           const SizedBox(height: 8),
 
-          // MODE SWITCHER
+          // MODE SWITCHER (Templates | Auto B-Roll | 2D Cartoon)
           Row(
             children: [
               _buildModeTabButton(
                 id: 'graphic',
-                label: '$totalTemplateCount Templates',
+                label: 'Templates',
                 icon: Icons.grid_view_rounded,
                 accent: const Color(0xFF10B981),
                 busy: busy,
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 4),
+              _buildModeTabButton(
+                id: 'broll',
+                label: 'Auto B-Roll',
+                icon: Icons.movie_filter_rounded,
+                accent: const Color(0xFF06B6D4),
+                busy: busy,
+              ),
+              const SizedBox(width: 4),
               _buildModeTabButton(
                 id: 'cartoon',
-                label: '1-Min 2D Cartoon',
+                label: '2D Cartoon',
                 icon: Icons.animation_rounded,
                 accent: const Color(0xFFA855F7),
                 busy: busy,
@@ -2536,7 +3870,13 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
           ),
           const SizedBox(height: 8),
 
-          if (_studioMode == 'cartoon')
+          if (_studioMode == 'broll')
+            _buildAutoBRollModeBody(
+              busy: busy,
+              engineReady: engineReady,
+              hasGeminiKey: hasGeminiKey,
+            )
+          else if (_studioMode == 'cartoon')
             _buildCartoonModeBody(
               busy: busy,
               engineReady: engineReady,
