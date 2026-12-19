@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:path/path.dart' as p;
+import '../models/editor_models.dart';
 import 'ai_tools_service.dart';
 import 'ffmpeg_service.dart';
 
@@ -112,6 +113,76 @@ class CartoonStoryboardPlan {
 
   double get totalDurationSec =>
       scenes.fold<double>(0.0, (sum, s) => sum + s.durationSec);
+}
+
+
+/// Single Auto-Generated Flat B-Roll Overlay Cue aligned to an exact video timestamp
+class BRollCueSpec {
+  final int index;
+  double startSec;
+  double endSec;
+  String brollType; // 'counter', 'bars', 'checklist', 'callout', 'takeaway'
+  String placement; // 'top_left', 'top_right', 'left', 'right', 'bottom'
+  String title; // Always concise English
+  String subtitle; // English short descriptor
+  String metricValue; // e.g. "98%", "$1.2M", "5,000+", "3x"
+  List<String> items; // Bullet points or "Label: 85" pairs for bars
+  String accentHex;
+  String transcriptSnippet;
+  String? templateId; // Reuses an existing built-in 492+ or CLI template for instant render!
+  String? templateName;
+  String? generatedHtml;
+  String? renderedPath;
+  String status; // 'pending', 'generating', 'rendering', 'done', 'error'
+  bool usedGemini;
+
+  BRollCueSpec({
+    required this.index,
+    required this.startSec,
+    required this.endSec,
+    required this.brollType,
+    required this.placement,
+    required this.title,
+    this.subtitle = '',
+    this.metricValue = '',
+    List<String>? items,
+    this.accentHex = '#22D3EE',
+    this.transcriptSnippet = '',
+    this.templateId,
+    this.templateName,
+    this.generatedHtml,
+    this.renderedPath,
+    this.status = 'pending',
+    this.usedGemini = false,
+  }) : items = items ?? [];
+
+  double get durationSec => (endSec - startSec).clamp(2.0, 10.0).toDouble();
+
+  String get formattedRange {
+    String fmt(double s) {
+      final t = s.round().clamp(0, 359999);
+      final m = (t ~/ 60).toString().padLeft(2, '0');
+      final sec = (t % 60).toString().padLeft(2, '0');
+      return '$m:$sec';
+    }
+    return '${fmt(startSec)}–${fmt(endSec)}';
+  }
+}
+
+class BRollDirectorPlan {
+  final String videoTopic;
+  final String density; // 'low', 'balanced', 'high'
+  final List<BRollCueSpec> cues;
+  final bool usedGemini;
+  final String note;
+
+  const BRollDirectorPlan({
+    required this.videoTopic,
+    required this.density,
+    required this.cues,
+    required this.usedGemini,
+    this.note = '',
+  });
 }
 
 class HyperFramesService {
@@ -836,19 +907,21 @@ $motionEngineRules
 
   /// Renders a HyperFrames HTML composition into a crisp MP4 video via HyperFrames CLI!
   /// Removes pure Chroma Green (#00FF00) from a rendered MP4 using exact RGB FFmpeg colorkey
-  /// and outputs a true RGBA transparent `.mov` (qtrle / png) with ZERO green background or halo!
+  /// and outputs a universally playable Transparent VP9 Alpha `.webm` (yuva420p) that plays
+  /// natively in Windows Media Player, Chrome/Edge, VLC, Premiere/CapCut, AND FFmpeg Studio!
   static Future<String> removeGreenScreenToTransparentMov({
     required String inputMp4Path,
     required void Function(String status, double progress) onProgress,
   }) async {
     final dir = p.dirname(inputMp4Path);
     final base = p.basenameWithoutExtension(inputMp4Path);
-    final alphaMovPath = p.join(dir, '${base}_transparent.mov');
+    final alphaWebmPath = p.join(dir, '${base}_transparent.webm');
+    final alphaVp8Path = p.join(dir, '${base}_transparent_vp8.webm');
     final ff = FFmpegService.ffmpegPath;
 
-    onProgress('Auto-removing Green Screen (Creating Transparent Video)...', 0.88);
+    onProgress('Auto-removing Green Screen (Creating Transparent WebM)...', 0.86);
 
-    // Try 1: Fast lossless QuickTime RLE RGBA + RGB colorkey + green despill
+    // Try 1: Universal VP9 Alpha (.webm yuva420p) — plays in Windows, Edge, Chrome, VLC & media_kit!
     var res = await _runStreaming(
       ff,
       [
@@ -856,23 +929,42 @@ $motionEngineRules
         '-i',
         inputMp4Path,
         '-vf',
-        'format=rgba,colorkey=0x00FF00:0.30:0.08,despill=type=green:mix=0.45:expand=0,format=rgba',
+        'format=rgba,colorkey=0x00FF00:0.30:0.08,despill=type=green:mix=0.45:expand=0,format=yuva420p',
         '-c:v',
-        'qtrle',
+        'libvpx-vp9',
         '-pix_fmt',
-        'rgba',
+        'yuva420p',
+        '-auto-alt-ref',
+        '0',
+        '-b:v',
+        '0',
+        '-crf',
+        '24',
+        '-deadline',
+        'realtime',
+        '-cpu-used',
+        '4',
+        '-row-mt',
+        '1',
         '-an',
-        alphaMovPath,
+        alphaWebmPath,
       ],
       onLine: (_) {},
     );
 
-    // Try 2: Compatibility fallback without despill (for minimal FFmpeg builds)
-    if ((res.exitCode != 0 ||
-            !File(alphaMovPath).existsSync() ||
-            File(alphaMovPath).lengthSync() < 1024) &&
-        !_cancelRequested) {
-      onProgress('Auto-removing Green Screen (PNG RGBA fallback)...', 0.93);
+    if (res.exitCode == 0 &&
+        File(alphaWebmPath).existsSync() &&
+        File(alphaWebmPath).lengthSync() >= 1024) {
+      try {
+        if (File(inputMp4Path).existsSync()) File(inputMp4Path).deleteSync();
+      } catch (_) {}
+      onProgress('Transparent WebM Ready (Plays in Windows & Studio)!', 1.0);
+      return alphaWebmPath;
+    }
+
+    // Try 2: VP9 Alpha without despill (for minimal FFmpeg builds)
+    if (!_cancelRequested) {
+      onProgress('Creating Transparent WebM (VP9 compatibility mode)...', 0.90);
       res = await _runStreaming(
         ff,
         [
@@ -880,32 +972,77 @@ $motionEngineRules
           '-i',
           inputMp4Path,
           '-vf',
-          'format=rgba,colorkey=0x00FF00:0.32:0.08,format=rgba',
+          'format=rgba,colorkey=0x00FF00:0.32:0.08,format=yuva420p',
           '-c:v',
-          'png',
+          'libvpx-vp9',
           '-pix_fmt',
-          'rgba',
+          'yuva420p',
+          '-auto-alt-ref',
+          '0',
+          '-b:v',
+          '0',
+          '-crf',
+          '24',
+          '-deadline',
+          'realtime',
+          '-cpu-used',
+          '5',
           '-an',
-          alphaMovPath,
+          alphaWebmPath,
         ],
         onLine: (_) {},
       );
+      if (res.exitCode == 0 &&
+          File(alphaWebmPath).existsSync() &&
+          File(alphaWebmPath).lengthSync() >= 1024) {
+        try {
+          if (File(inputMp4Path).existsSync()) File(inputMp4Path).deleteSync();
+        } catch (_) {}
+        onProgress('Transparent WebM Ready (Green Screen Removed)!', 1.0);
+        return alphaWebmPath;
+      }
     }
 
-    if (res.exitCode == 0 &&
-        File(alphaMovPath).existsSync() &&
-        File(alphaMovPath).lengthSync() >= 1024) {
-      // Remove the ugly green-screen intermediate MP4 so only the clean transparent video remains!
-      try {
-        if (File(inputMp4Path).existsSync()) {
-          File(inputMp4Path).deleteSync();
-        }
-      } catch (_) {}
-      onProgress('Transparent Overlay Ready (Green Screen Removed)!', 1.0);
-      return alphaMovPath;
+    // Try 3: VP8 Alpha (.webm yuva420p) fallback
+    if (!_cancelRequested) {
+      onProgress('Creating Transparent WebM (VP8 fallback)...', 0.94);
+      res = await _runStreaming(
+        ff,
+        [
+          '-y',
+          '-i',
+          inputMp4Path,
+          '-vf',
+          'format=rgba,colorkey=0x00FF00:0.32:0.08,format=yuva420p',
+          '-c:v',
+          'libvpx',
+          '-pix_fmt',
+          'yuva420p',
+          '-auto-alt-ref',
+          '0',
+          '-b:v',
+          '4M',
+          '-deadline',
+          'realtime',
+          '-cpu-used',
+          '4',
+          '-an',
+          alphaVp8Path,
+        ],
+        onLine: (_) {},
+      );
+      if (res.exitCode == 0 &&
+          File(alphaVp8Path).existsSync() &&
+          File(alphaVp8Path).lengthSync() >= 1024) {
+        try {
+          if (File(inputMp4Path).existsSync()) File(inputMp4Path).deleteSync();
+        } catch (_) {}
+        onProgress('Transparent WebM Ready (Green Screen Removed)!', 1.0);
+        return alphaVp8Path;
+      }
     }
 
-    // Fallback: return original MP4 so export Chroma Key can still process it
+    // Fallback: return original MP4 (plays everywhere, and Auto Chroma Key removes green on V2!)
     return inputMp4Path;
   }
 
@@ -1792,6 +1929,116 @@ $greenSafeCss</style>
       }
     }
     return out;
+  }
+
+  static const List<String> storyWriterLanguages = [
+    'English',
+    'Urdu',
+    'Roman Urdu',
+  ];
+
+  static const List<String> storyWriterGenres = [
+    'Inspirational',
+    'Funny / Comedy',
+    'Kids / Moral',
+    'Mystery / Thriller',
+    'Tech / Explainer',
+    'Emotional',
+  ];
+
+  /// In-App Gemini AI Story Writer for 1-Minute 2D Cartoons!
+  /// Uses whatever model is selected in the Pro AI dropdown (Gemini 2.5 Pro, Flash, Flash-Lite, or Custom API).
+  static Future<({String story, bool usedAi, String note})>
+      generateCartoonStoryScript({
+    required String topicPrompt,
+    String language = 'English',
+    String genre = 'Inspirational',
+    int sceneCount = 8,
+    double totalDurationSec = 60.0,
+    void Function(String msg)? onStatus,
+  }) async {
+    _cancelRequested = false;
+    loadProSettings();
+    lastGeminiError = '';
+
+    final cleanTopic = topicPrompt.trim();
+    if (cleanTopic.isEmpty) {
+      throw Exception('Please enter a story topic or idea first.');
+    }
+
+    final apiKey = AiToolsService.geminiApiKey.trim();
+    if (isAiConfigured) {
+      onStatus?.call(
+        'Writing ${totalDurationSec.round()}s $language cartoon story with $activeAiModelShortLabel...',
+      );
+
+      final langGuide = switch (language) {
+        'Urdu' =>
+          'Write the entire story in natural, expressive URDU script (اردو). Use clean Urdu punctuation (۔).',
+        'Roman Urdu' =>
+          'Write the entire story in natural, easy-to-read ROMAN URDU (Urdu written in English ABC letters, e.g. "Ek chota larka raat ko mehnat kar raha tha.").',
+        _ =>
+          'Write the entire story in crisp, vivid, visual ENGLISH suitable for a 2D animated short.',
+      };
+
+      final writerPrompt = '''
+You are a Master Short-Form 2D Cartoon Storyteller.
+Write a complete, captivating ~${totalDurationSec.round()}-second cartoon story based on the user's idea below.
+
+STRICT RULES:
+1. $langGuide
+2. GENRE / TONE: $genre.
+3. STRUCTURE FOR $sceneCount ANIMATED SCENES:
+   - Write EXACTLY $sceneCount vivid, sequential sentences (one clear visual beat per sentence, progressing from Hook -> Setup -> Conflict -> Turning Point -> Climax -> Resolution/Takeaway).
+   - Keep each sentence visual and concrete (show clear actions, emotions, and objects so a 2D cartoon animator can draw each scene distinctly).
+   - Output ONLY the plain story paragraph (NO numbering like "1.", NO "Scene 1:" labels, NO markdown, NO intro/outro chatter).
+
+USER STORY IDEA / TOPIC:
+$cleanTopic
+''';
+
+      try {
+        final raw = await _callGeminiText(
+          apiKey: apiKey,
+          promptText: writerPrompt,
+          temperature: 0.78,
+          maxOutputTokens: 2048,
+          jsonMode: false,
+        );
+        if (raw != null && raw.trim().isNotEmpty) {
+          final cleaned = raw
+              .replaceAll(RegExp(r'^```[a-zA-Z]*\s*', multiLine: true), '')
+              .replaceAll(RegExp(r'\s*```$', multiLine: true), '')
+              .trim();
+          final usedLbl = lastUsedModelName.isNotEmpty
+              ? lastUsedModelName
+              : activeAiModelShortLabel;
+          return (
+            story: cleaned,
+            usedAi: true,
+            note: 'Written by $usedLbl ($language • $genre)',
+          );
+        }
+      } catch (e) {
+        if (_cancelRequested) rethrow;
+        lastGeminiError = 'AI Story Writer error: $e';
+      }
+    }
+
+    // Helpful offline fallback if no API key is configured yet
+    final fallback = language == 'Urdu'
+        ? '$cleanTopic کے بارے میں ایک دلچسپ کہانی کا آغاز ایک عام دن سے ہوتا ہے۔ اچانک ایک بڑا چیلنج سامنے آتا ہے جو سب کو حیران کر دیتا ہے۔ مرکزی کردار ہمت نہیں ہارتا اور ایک شاندار خیال سوچتا ہے۔ وہ پوری توجہ اور محنت کے ساتھ اپنے منصوبے پر کام شروع کر دیتا ہے۔ راستے میں ایک اہم موڑ آتا ہے جو سب کچھ بدل دیتا ہے۔ مسلسل کوشش کے بعد کمال کا نتیجہ سامنے آنے لگتا ہے۔ آخرکار بڑی کامیابی ملتی ہے اور ہر طرف خوشی کا جشن ہوتا ہے۔ یہ کہانی سکھاتی ہے کہ لگن اور حوصلے سے ہر خواب پورا ہو سکتا ہے۔'
+        : language == 'Roman Urdu'
+            ? '$cleanTopic ke baray mein yeh kahani ek aam shaam se shuru hoti hai. Achanak ek bara challenge samne aa jata hai jo sab ko hairan kar deta hai. Hero himmat nahi haarta aur us ke dimagh mein ek zabardast idea aata hai. Woh poori mehnat aur focus ke sath apne plan par kaam shuru kar deta hai. Raste mein ek ahem mor aata hai jo poori game badal deta hai. Lagatar koshish ke baad us ki mehnat rang lana shuru kar deti hai. Aakhirkar use bari kamyabi milti hai aur woh jeet ka jashn manata hai. Yeh kahani sikhati hai ke consistency aur creativity hamesha jeet ti hai.'
+            : 'Our story about $cleanTopic begins on a quiet, ordinary morning. Suddenly, an unexpected challenge flips everything upside down. Pausing to think, the hero catches a brilliant spark of an idea. With unstoppable focus, they get to work crafting a bold solution. A dramatic turning point tests their courage and creativity. Step by step, the plan comes alive in dazzling motion. Against all odds, the big breakthrough goes viral and sparks celebration. In the end, persistence and imagination always win the day.';
+
+    return (
+      story: fallback,
+      usedAi: false,
+      note: isAiConfigured
+          ? 'Offline Story Fallback (${lastGeminiError.isNotEmpty ? lastGeminiError : "AI unavailable"})'
+          : 'Offline Story Template (Paste Gemini API Key for custom AI stories)',
+    );
   }
 
   /// Step 1 of 1-Minute Auto 2D Cartoon Pipeline:
@@ -3251,6 +3498,917 @@ $greenSafeCss</style></head><body>
   </div>
 </div></body></html>''';
     }
+  }
+
+
+  // ============================================================================
+  // AUTO B-ROLL DIRECTOR (Transcript -> English Flat Motion Overlays on V2!)
+  // ============================================================================
+
+  static const Map<String, ({String label, String hint, double gapSec, int maxCues})>
+      brollDensityOptions = {
+    'low': (
+      label: 'Low',
+      hint: 'Minimal • ~1 B-Roll every 20s',
+      gapSec: 20.0,
+      maxCues: 10,
+    ),
+    'balanced': (
+      label: 'Balanced',
+      hint: 'Explainer Style • ~1 every 11s',
+      gapSec: 11.0,
+      maxCues: 16,
+    ),
+    'high': (
+      label: 'High',
+      hint: 'Fast / Reels • ~1 every 6s',
+      gapSec: 6.0,
+      maxCues: 24,
+    ),
+  };
+
+  static const Map<String, String> brollTypeLabels = {
+    'counter': 'Animated Counter (Flat)',
+    'bars': 'Comparison Bars (Flat)',
+    'checklist': 'Bullet Checklist (Flat)',
+    'callout': 'Side Callout (Template)',
+    'takeaway': 'Bottom Takeaway (Flat)',
+    'lower_third': 'Lower Third (Template)',
+    'subscribe': 'Subscribe CTA (Template)',
+    'alert': 'Alert / Ticker (Template)',
+    'chart': 'Bar / KPI Chart (Template)',
+    'quote': 'Quote / Review (Template)',
+    'promo': 'Promo Badge (Template)',
+    'chapter': 'Chapter Title (Template)',
+    'timer': 'Countdown / Timer (Template)',
+    'kinetic': 'Kinetic Text (Template)',
+  };
+
+  /// Finds the best matching template from our 492+ Built-in Templates (or CLI templates)
+  /// so Auto B-Roll can REUSE existing templates instantly instead of coding from scratch!
+  static HyperFramesTemplateItem? findBestMatchingTemplateForCue(
+    BRollCueSpec cue, {
+    List<HyperFramesTemplateItem> extraTemplates = const [],
+  }) {
+    final all = [...extraTemplates, ...builtInTemplates];
+    if (cue.templateId != null && cue.templateId!.isNotEmpty) {
+      for (final t in all) {
+        if (t.id == cue.templateId) return t;
+      }
+    }
+
+    // Map B-Roll cue types directly to our 492+ built-in template engines
+    // Note: `counter`, `checklist`, and `takeaway` keep our dedicated Face-Safe Flat B-Roll engine
+    // unless the user explicitly assigns a templateId in the Edit dialog!
+    final String? targetEngine = switch (cue.brollType) {
+      'lower_third' => 'lower_third',
+      'subscribe' => 'subscribe',
+      'alert' => 'alert',
+      'callout' => 'callout',
+      'chart' => 'chart',
+      'quote' => 'quote',
+      'promo' => 'promo',
+      'chapter' => 'chapter',
+      'timer' => 'timer',
+      'kinetic' => 'kinetic',
+      _ => null,
+    };
+    if (targetEngine == null) return null;
+
+    final matches = all.where((t) => t.layoutEngine == targetEngine).toList();
+    if (matches.isEmpty) return null;
+
+    // Prefer a template whose accent color matches the cue's accentHex
+    final wantHex = cue.accentHex.toUpperCase();
+    final colorMatches =
+        matches.where((t) => t.accentHex.toUpperCase() == wantHex).toList();
+    if (colorMatches.isNotEmpty) {
+      return colorMatches[(cue.index - 1) % colorMatches.length];
+    }
+    return matches[(cue.index - 1) % matches.length];
+  }
+
+  /// Formats a BRollCueSpec into the exact `Title | Subtitle` or `Title | A: 80, B: 95` prompt
+  /// expected by `buildCatalogTemplateHtml(...)`!
+  static String _formatCuePromptForTemplate(
+    BRollCueSpec cue,
+    HyperFramesTemplateItem tpl,
+  ) {
+    if (tpl.layoutEngine == 'chart' && cue.items.isNotEmpty) {
+      return '${cue.title} | ${cue.items.join(', ')}';
+    }
+    if (cue.metricValue.isNotEmpty && cue.subtitle.isNotEmpty) {
+      return '${cue.metricValue} — ${cue.title} | ${cue.subtitle}';
+    }
+    if (cue.subtitle.isNotEmpty) {
+      return '${cue.title} | ${cue.subtitle}';
+    }
+    if (cue.items.isNotEmpty) {
+      return '${cue.title} | ${cue.items.take(3).join(' • ')}';
+    }
+    return cue.title;
+  }
+
+  static const Map<String, String> brollPlacementLabels = {
+    'top_right': 'Top Right',
+    'top_left': 'Top Left',
+    'right': 'Right Side',
+    'left': 'Left Side',
+    'bottom': 'Bottom Safe',
+  };
+
+  /// Step 1 of Auto B-Roll Pipeline:
+  /// Reads the timestamped transcript (any spoken language — Urdu, Punjabi, Hindi, English, etc.)
+  /// and produces a topic-adaptive, face-safe, ALWAYS-ENGLISH flat B-Roll plan!
+  static Future<BRollDirectorPlan> planAutoBRollsFromTranscript({
+    required List<CaptionItem> transcript,
+    required double totalVideoDurationSec,
+    String density = 'balanced',
+    bool preferGemini = true,
+    bool preferTemplates = true,
+    List<HyperFramesTemplateItem> availableCliTemplates = const [],
+    void Function(String msg)? onStatus,
+  }) async {
+    _cancelRequested = false;
+    loadProSettings();
+    lastGeminiError = '';
+
+    final sorted = List<CaptionItem>.from(transcript)
+      ..sort((a, b) => a.startSec.compareTo(b.startSec));
+    if (sorted.isEmpty) {
+      throw Exception('Transcript is empty — please transcribe the video first.');
+    }
+
+    final cfg = brollDensityOptions[density] ?? brollDensityOptions['balanced']!;
+    final effectiveDur = math.max(
+      totalVideoDurationSec,
+      sorted.last.endSec,
+    ).clamp(4.0, 7200.0).toDouble();
+
+    final targetCount = (effectiveDur / cfg.gapSec)
+        .round()
+        .clamp(
+          density == 'low' ? 1 : (density == 'high' ? 3 : 2),
+          cfg.maxCues,
+        );
+
+    final transcriptBuf = StringBuffer();
+    for (final cap in sorted) {
+      final txt = cap.text.replaceAll('\n', ' ').trim();
+      if (txt.isEmpty) continue;
+      transcriptBuf.writeln(
+        '[${cap.startSec.toStringAsFixed(1)}s - ${cap.endSec.toStringAsFixed(1)}s] $txt',
+      );
+    }
+    final transcriptStr = transcriptBuf.toString();
+    final apiKey = AiToolsService.geminiApiKey.trim();
+
+    if (preferGemini && isAiConfigured) {
+      onStatus?.call(
+        'AI Director ($activeAiModelShortLabel) is analyzing transcript for $targetCount English B-Rolls...',
+      );
+
+      final plannerPrompt = '''
+You are a Lead Motion Graphics Director for top YouTube tech/explainer/documentary/business channels (flat clean modern broadcast B-Roll overlays).
+Read the timestamped video transcript below and plan EXACTLY $targetCount flat B-Roll overlay graphics timed to the exact moments each concept is discussed.
+
+CRITICAL RULES (MUST FOLLOW 100%):
+1. ENGLISH-ONLY ON-SCREEN TEXT: Even if the speaker is speaking Urdu, Hindi, Punjabi, Arabic, or any other language, ALL B-Roll fields (`videoTopic`, `title`, `subtitle`, `metricValue`, `items`) MUST be written in crisp, natural, punchy ENGLISH! Never output Urdu/Arabic/Devanagari characters in B-Roll text.
+2. 100% TOPIC-AGNOSTIC: Detect whatever topic the video is actually about (tech, finance, history, fitness, business, storytelling, cooking, psychology, coding, news, gaming, etc.) and craft visuals specifically matching that exact moment in the transcript!
+3. EXACT TIMESTAMP SYNC: Every cue's `startSec` must align with the exact timestamp where that point is spoken, and `endSec` must be `startSec + 3.5` to `startSec + 5.5` (within [0, ${effectiveDur.toStringAsFixed(1)}]). NEVER overlap two cues (`cue[i].startSec >= cue[i-1].endSec + 0.5`).
+4. FACE-SAFE PLACEMENT VARIETY: Alternate placements across `top_right`, `left`, `right`, `top_left`, and `bottom` so the speaker in the center of the frame is NEVER blocked!
+5. VARIED FLAT B-ROLL & READY-TEMPLATE TYPES (choose the best match for each moment; ${preferTemplates ? 'PREFER reusing our ready templates like lower_third, callout, alert, subscribe, quote, chart, promo, chapter whenever they naturally fit so rendering is ultra-fast!' : 'use clean face-safe flat cards'}):
+   - `"counter"`: When a number, price, stat, percentage, year, speed, or count is mentioned (set `metricValue` like `"5,000"`, `"98%"`, `"\$499"`, `"10x"`, `"2026"`).
+   - `"bars"` or `"chart"`: When comparing 2–3 attributes, performance, or metrics (set `items` like `["Speed: 92", "Efficiency: 85", "Value: 96"]` with 0-100 numbers).
+   - `"checklist"`: When listing 2–3 points, steps, tips, or features (set `items` to 2–3 crisp 2–5 word English bullets).
+   - `"callout"`: Ready Template — highlighting a key term, brand, feature, or concept.
+   - `"lower_third"`: Ready Template — introducing a person, topic, channel, or location cleanly near bottom.
+   - `"alert"`: Ready Template — breaking fact, warning, tip, or urgent update banner.
+   - `"subscribe"`: Ready Template — ONLY when the speaker mentions subscribe, like, follow, or bell.
+   - `"quote"`: Ready Template — memorable quote, review, or strong opinion.
+   - `"promo"`: Ready Template — product showcase, price deal, or launch highlight.
+   - `"chapter"`: Ready Template — major topic transition / new section.
+   - `"takeaway"`: Clean face-safe bottom/corner key summary card.
+6. KEEP TEXT ULTRA-CONCISE: `title` max 2–5 words, `subtitle` max 3–7 words, so every flat graphic looks clean and readable in 1 second!
+
+Return ONLY valid JSON matching this schema (no markdown fences):
+{
+  "videoTopic": "Short 2-5 word English topic summary",
+  "cues": [
+    {
+      "startSec": 4.2,
+      "endSec": 8.2,
+      "brollType": "counter",
+      "placement": "top_right",
+      "title": "MASSIVE GROWTH",
+      "subtitle": "Active Monthly Users",
+      "metricValue": "2.5M+",
+      "items": [],
+      "accentHex": "#22D3EE",
+      "transcriptSnippet": "short excerpt from transcript"
+    }
+  ]
+}
+
+VIDEO DURATION: ${effectiveDur.toStringAsFixed(1)} seconds
+DENSITY: $density ($targetCount cues)
+TIMESTAMPED TRANSCRIPT:
+$transcriptStr
+''';
+
+      try {
+        final rawJson = await _callGeminiText(
+          apiKey: apiKey,
+          promptText: plannerPrompt,
+          temperature: 0.45,
+          maxOutputTokens: 8192,
+          jsonMode: true,
+        );
+        if (rawJson != null && rawJson.isNotEmpty) {
+          var cleaned = rawJson
+              .replaceAll(RegExp(r'^```(?:json)?\s*', multiLine: true), '')
+              .replaceAll(RegExp(r'\s*```$', multiLine: true), '')
+              .trim();
+          final sIdx = cleaned.indexOf('{');
+          final eIdx = cleaned.lastIndexOf('}');
+          if (sIdx >= 0 && eIdx > sIdx) {
+            cleaned = cleaned.substring(sIdx, eIdx + 1);
+          }
+          final decoded = jsonDecode(cleaned);
+          if (decoded is Map && decoded['cues'] is List) {
+            final rawCues = decoded['cues'] as List;
+            const validTypes = {
+              'counter',
+              'bars',
+              'checklist',
+              'callout',
+              'takeaway',
+              'lower_third',
+              'subscribe',
+              'alert',
+              'chart',
+              'quote',
+              'promo',
+              'chapter',
+              'timer',
+              'kinetic',
+            };
+            const validPlaces = [
+              'top_right',
+              'left',
+              'right',
+              'top_left',
+              'bottom',
+            ];
+            const palette = [
+              '#22D3EE',
+              '#FACC15',
+              '#10B981',
+              '#A855F7',
+              '#F97316',
+              '#38BDF8',
+            ];
+
+            final parsed = <BRollCueSpec>[];
+            for (int i = 0; i < rawCues.length && i < cfg.maxCues; i++) {
+              final m = rawCues[i];
+              if (m is! Map) continue;
+              final st = ((m['startSec'] is num)
+                      ? (m['startSec'] as num).toDouble()
+                      : (i * cfg.gapSec + 1.0))
+                  .clamp(0.0, math.max(0.0, effectiveDur - 2.0))
+                  .toDouble();
+              final rawEn = (m['endSec'] is num)
+                  ? (m['endSec'] as num).toDouble()
+                  : (st + 4.0);
+              final en = rawEn
+                  .clamp(st + 2.5, math.min(effectiveDur, st + 6.5))
+                  .toDouble();
+
+              final rawType = (m['brollType'] ?? 'callout').toString().trim().toLowerCase();
+              final bType = validTypes.contains(rawType) ? rawType : 'callout';
+              final rawPlace = (m['placement'] ?? '').toString().trim().toLowerCase();
+              final place = validPlaces.contains(rawPlace)
+                  ? rawPlace
+                  : validPlaces[i % validPlaces.length];
+
+              final title = (m['title'] ?? 'KEY POINT ${i + 1}').toString().trim();
+              final sub = (m['subtitle'] ?? '').toString().trim();
+              final metric = (m['metricValue'] ?? '').toString().trim();
+              final rawItems = m['items'] is List
+                  ? (m['items'] as List)
+                      .map((e) => e.toString().trim())
+                      .where((e) => e.isNotEmpty)
+                      .take(4)
+                      .toList()
+                  : <String>[];
+              final rawHex = (m['accentHex'] ?? '').toString().trim();
+              final hex = RegExp(r'^#[0-9A-Fa-f]{6}$').hasMatch(rawHex)
+                  ? rawHex
+                  : palette[i % palette.length];
+
+              parsed.add(BRollCueSpec(
+                index: parsed.length + 1,
+                startSec: st,
+                endSec: en,
+                brollType: bType,
+                placement: place,
+                title: title.isEmpty ? 'KEY INSIGHT' : title,
+                subtitle: sub,
+                metricValue: metric,
+                items: rawItems,
+                accentHex: hex,
+                transcriptSnippet:
+                    (m['transcriptSnippet'] ?? '').toString().trim(),
+              ));
+            }
+
+            if (parsed.isNotEmpty) {
+              // Sort chronologically and guarantee zero overlaps on V2!
+              parsed.sort((a, b) => a.startSec.compareTo(b.startSec));
+              for (int i = 1; i < parsed.length; i++) {
+                if (parsed[i].startSec < parsed[i - 1].endSec + 0.35) {
+                  parsed[i - 1].endSec = math.max(
+                    parsed[i - 1].startSec + 2.0,
+                    parsed[i].startSec - 0.35,
+                  );
+                }
+              }
+              final reindexed = <BRollCueSpec>[];
+              for (int i = 0; i < parsed.length; i++) {
+                final cueObj = BRollCueSpec(
+                  index: i + 1,
+                  startSec: parsed[i].startSec,
+                  endSec: parsed[i].endSec,
+                  brollType: parsed[i].brollType,
+                  placement: parsed[i].placement,
+                  title: parsed[i].title,
+                  subtitle: parsed[i].subtitle,
+                  metricValue: parsed[i].metricValue,
+                  items: parsed[i].items,
+                  accentHex: parsed[i].accentHex,
+                  transcriptSnippet: parsed[i].transcriptSnippet,
+                );
+                if (preferTemplates) {
+                  final matchedTpl = findBestMatchingTemplateForCue(
+                    cueObj,
+                    extraTemplates: availableCliTemplates,
+                  );
+                  if (matchedTpl != null) {
+                    cueObj.templateId = matchedTpl.id;
+                    cueObj.templateName = matchedTpl.name;
+                  }
+                }
+                reindexed.add(cueObj);
+              }
+              final usedLbl = lastUsedModelName.isNotEmpty
+                  ? lastUsedModelName
+                  : activeAiModelShortLabel;
+              return BRollDirectorPlan(
+                videoTopic:
+                    (decoded['videoTopic'] ?? 'Video B-Roll Plan').toString().trim(),
+                density: density,
+                cues: reindexed,
+                usedGemini: true,
+                note: 'Directed by $usedLbl (English Flat B-Rolls)',
+              );
+            }
+          }
+        }
+      } catch (e) {
+        if (_cancelRequested) rethrow;
+        lastGeminiError = 'B-Roll Director JSON error: $e';
+      }
+      onStatus?.call(
+        'AI fallback (${lastGeminiError.isNotEmpty ? lastGeminiError : "unavailable"}) — building offline B-Roll plan...',
+      );
+    }
+
+    // Smart Offline Fallback Planner: distributes cues evenly across transcript timestamps
+    const places = ['top_right', 'left', 'right', 'top_left', 'bottom'];
+    const palette = [
+      '#22D3EE',
+      '#FACC15',
+      '#10B981',
+      '#A855F7',
+      '#F97316',
+      '#38BDF8',
+    ];
+    final offlineCues = <BRollCueSpec>[];
+    final step = effectiveDur / math.max(1, targetCount);
+
+    for (int i = 0; i < targetCount; i++) {
+      final anchorSec = (i * step + 1.0).clamp(0.0, math.max(0.0, effectiveDur - 3.0)).toDouble();
+      // Find nearest caption block at anchorSec
+      CaptionItem nearest = sorted.first;
+      double bestD = double.infinity;
+      for (final cap in sorted) {
+        final d = (cap.startSec - anchorSec).abs();
+        if (d < bestD) {
+          bestD = d;
+          nearest = cap;
+        }
+      }
+      final rawSnippet = nearest.text.replaceAll('\n', ' ').trim();
+      final numMatch = RegExp(r'[\$£€]?\d[\d,\.]*[%kKmMbBxX+]?').firstMatch(rawSnippet);
+      final asciiWords = RegExp(r'[A-Za-z0-9]+')
+          .allMatches(rawSnippet)
+          .map((m) => m.group(0)!)
+          .where((w) => w.length > 1)
+          .toList();
+
+      String bType;
+      String title;
+      String subtitle;
+      String metricVal = '';
+      List<String> items = [];
+
+      if (numMatch != null) {
+        bType = 'counter';
+        metricVal = numMatch.group(0)!;
+        title = 'KEY METRIC';
+        subtitle = asciiWords.isNotEmpty
+            ? asciiWords.take(4).join(' ').toUpperCase()
+            : 'HIGHLIGHT STATISTIC';
+      } else if (i % 4 == 1) {
+        bType = 'bars';
+        title = asciiWords.isNotEmpty
+            ? asciiWords.take(3).join(' ').toUpperCase()
+            : 'PERFORMANCE OVERVIEW';
+        subtitle = 'Visual Comparison';
+        items = const ['Impact: 92', 'Efficiency: 84', 'Clarity: 95'];
+      } else if (i % 4 == 2) {
+        bType = 'checklist';
+        title = 'KEY TAKEAWAYS';
+        subtitle = 'Main Points Covered';
+        items = const ['Core Concept Explained', 'Practical Step Applied', 'Proven Result'];
+      } else if (i % 4 == 3) {
+        bType = 'takeaway';
+        title = asciiWords.isNotEmpty
+            ? asciiWords.take(5).join(' ').toUpperCase()
+            : 'IMPORTANT HIGHLIGHT';
+        subtitle = 'Key Insight At This Moment';
+      } else {
+        bType = 'callout';
+        title = asciiWords.isNotEmpty
+            ? asciiWords.take(4).join(' ').toUpperCase()
+            : 'TOPIC SPOTLIGHT';
+        subtitle = 'Visual Context Callout';
+      }
+
+      double st = nearest.startSec.clamp(0.0, math.max(0.0, effectiveDur - 2.5)).toDouble();
+      if (offlineCues.isNotEmpty && st < offlineCues.last.endSec + 0.5) {
+        st = offlineCues.last.endSec + 0.5;
+      }
+      if (st >= effectiveDur - 1.5) break;
+      final en = math.min(effectiveDur, st + 4.0);
+
+      final offCue = BRollCueSpec(
+        index: offlineCues.length + 1,
+        startSec: st,
+        endSec: en,
+        brollType: bType,
+        placement: places[i % places.length],
+        title: title,
+        subtitle: subtitle,
+        metricValue: metricVal,
+        items: items,
+        accentHex: palette[i % palette.length],
+        transcriptSnippet: rawSnippet,
+      );
+      if (preferTemplates) {
+        final matchedTpl = findBestMatchingTemplateForCue(
+          offCue,
+          extraTemplates: availableCliTemplates,
+        );
+        if (matchedTpl != null) {
+          offCue.templateId = matchedTpl.id;
+          offCue.templateName = matchedTpl.name;
+        }
+      }
+      offlineCues.add(offCue);
+    }
+
+    return BRollDirectorPlan(
+      videoTopic: 'Auto-Detected Topic',
+      density: density,
+      cues: offlineCues,
+      usedGemini: false,
+      note: isAiConfigured
+          ? 'Offline Fallback (${lastGeminiError.isNotEmpty ? lastGeminiError : "AI busy"})'
+          : 'Offline Mode (Add Gemini/Custom AI Key for smart topic-aware English B-Rolls)',
+    );
+  }
+
+  /// Step 2 of Auto B-Roll Pipeline:
+  /// Generates crisp flat VideoWaliSarkar-style HTML5 + GSAP 3 B-Roll positioned ONLY in the
+  /// face-safe zone over PURE CHROMA GREEN (#00FF00) for clean transparent RGBA `.mov` overlay!
+  static Future<({String html, bool usedGemini})> generateBRollOverlayHtml({
+    required BRollDirectorPlan plan,
+    required BRollCueSpec cue,
+    required int width,
+    required int height,
+    required int fps,
+    bool preferTemplates = true,
+    List<HyperFramesTemplateItem> extraTemplates = const [],
+    bool useAiCustomHtml = false,
+    void Function(String msg)? onStatus,
+  }) async {
+    loadProSettings();
+
+    // SMART TEMPLATE REUSE: If an existing 492+ Built-in or CLI template matches this cue,
+    // reuse it directly with greenScreenBg=true for INSTANT 0-second HTML generation!
+    if (preferTemplates) {
+      final tpl = findBestMatchingTemplateForCue(
+        cue,
+        extraTemplates: extraTemplates,
+      );
+      if (tpl != null) {
+        cue.templateId = tpl.id;
+        cue.templateName = tpl.name;
+        onStatus?.call(
+          'B-Roll #${cue.index}/${plan.cues.length}: Reusing Template "${tpl.name}" (Instant)...',
+        );
+        if (tpl.isCliLocal && File(tpl.localHtmlFilePath!).existsSync()) {
+          final rawCliHtml =
+              await File(tpl.localHtmlFilePath!).readAsString(encoding: utf8);
+          return (html: rawCliHtml, usedGemini: false);
+        }
+        final tplPrompt = _formatCuePromptForTemplate(cue, tpl);
+        final tplHtml = buildCatalogTemplateHtml(
+          template: tpl,
+          prompt: tplPrompt,
+          durationSec: cue.durationSec,
+          width: width,
+          height: height,
+          fps: fps,
+          greenScreenBg: true,
+        );
+        return (html: tplHtml, usedGemini: false);
+      }
+    }
+
+    final apiKey = AiToolsService.geminiApiKey.trim();
+
+    if (useAiCustomHtml && isAiConfigured) {
+      onStatus?.call(
+        'B-Roll #${cue.index}/${plan.cues.length}: Coding Flat Graphic ($activeAiModelShortLabel)...',
+      );
+      final zoneDesc = switch (cue.placement) {
+        'top_left' => 'TOP-LEFT corner (left: 5%, top: 7%, max-width: 36% of frame)',
+        'top_right' => 'TOP-RIGHT corner (right: 5%, top: 7%, max-width: 36% of frame)',
+        'left' => 'LEFT side middle (left: 4%, top: 30%, max-width: 34% of frame)',
+        'right' => 'RIGHT side middle (right: 4%, top: 30%, max-width: 34% of frame)',
+        'bottom' => 'BOTTOM center safe zone (bottom: 7%, centered, max-width: 66% of frame)',
+        _ => 'TOP-RIGHT corner (right: 5%, top: 7%, max-width: 36% of frame)',
+      };
+
+      final prompt = '''
+You are a Flat Motion Graphics Designer creating ONE crisp, clean broadcast B-Roll overlay (like modern YouTube tech/explainer flat vector B-Rolls) for HyperFrames (Headless Chrome).
+
+STRICT RULES:
+1. Return ONLY complete valid HTML (`<!DOCTYPE html>...</html>`), NO markdown fences.
+2. Viewport: width=${width}px, height=${height}px, overflow:hidden, margin:0, padding:0.
+3. Root element: `<div id="root" data-composition-id="broll_${cue.index}" data-start="0" data-duration="${cue.durationSec.toStringAsFixed(2)}" data-width="$width" data-height="$height" data-fps="$fps" style="position:relative;width:${width}px;height:${height}px;overflow:hidden;">`
+4. TRANSPARENT GREEN-SCREEN BACKGROUND (CRITICAL):
+   - Set `html, body, #root` background to SOLID PURE CHROMA GREEN `#00FF00`!
+   - NEVER use box-shadow, drop-shadow, blur glow, or semi-transparent shadows bleeding onto `#00FF00`! Use crisp solid dark slate card fills (`#0F172A` / `#111827`) with sharp solid borders (`2.5px solid ${cue.accentHex}`).
+   - NEVER use pure green `#00FF00` inside the card artwork.
+5. FACE-SAFE POSITIONING: Place the graphic strictly inside: $zoneDesc. Leave the center of the frame 100% empty `#00FF00` so the speaker's face stays unobstructed!
+6. ENGLISH FLAT DESIGN + DETERMINISTIC ANIMATION:
+   - ${useGsapPhysics ? 'Include `<script src="./gsap.min.js"></script>` in `<head>` and call `gsap.ticker.lagSmoothing(0);`. Use `gsap.timeline()` with `back.out(1.6)` entrance in first 0.55s, lively animated counter/bar growth/checkmarks during mid section, and clean slide/scale exit in final 0.45s.' : 'Use pure deterministic CSS `@keyframes` for smooth pop/slide entrance, bar growth, and clean exit in final 0.45s.'}
+   - Include a crisp flat inline SVG icon matching the topic ("${plan.videoTopic}").
+   - NEVER use external images, external fonts, Math.random(), or setInterval.
+
+B-ROLL SPEC:
+- Video Topic: ${plan.videoTopic}
+- Graphic Type: ${cue.brollType}
+- Title (English): ${cue.title}
+- Subtitle (English): ${cue.subtitle}
+- Metric Value: ${cue.metricValue}
+- Items: ${cue.items.join(' | ')}
+- Accent Color: ${cue.accentHex}
+- Duration: ${cue.durationSec.toStringAsFixed(1)}s
+''';
+
+      try {
+        final raw = await _callGeminiText(
+          apiKey: apiKey,
+          promptText: prompt,
+          temperature: 0.45,
+          maxOutputTokens: 8192,
+          jsonMode: false,
+        );
+        if (raw != null && raw.isNotEmpty) {
+          var cleaned = raw
+              .replaceAll(RegExp(r'^```(?:html)?\s*', multiLine: true), '')
+              .replaceAll(RegExp(r'\s*```$', multiLine: true), '')
+              .trim();
+          final dIdx = cleaned.toLowerCase().indexOf('<!doctype html');
+          final hIdx = cleaned.toLowerCase().indexOf('<html');
+          final stIdx = dIdx >= 0 ? dIdx : hIdx;
+          if (stIdx >= 0) cleaned = cleaned.substring(stIdx);
+          if (cleaned.contains('<body') && cleaned.contains('</html>')) {
+            return (html: cleaned, usedGemini: true);
+          }
+        }
+      } catch (e) {
+        if (_cancelRequested) rethrow;
+        lastGeminiError = 'AI B-Roll HTML error: $e';
+      }
+    }
+
+    return (
+      html: buildOfflineBRollHtml(
+        cue: cue,
+        videoTopic: plan.videoTopic,
+        width: width,
+        height: height,
+        fps: fps,
+      ),
+      usedGemini: false,
+    );
+  }
+
+  /// Ultra-Clean Built-In Flat Broadcast B-Roll Engine (VideoWaliSarkar / Modern Explainer Style):
+  /// Supports ALL 5 Flat Graphic Types (`counter` with live JS/GSAP count-up, `bars`, `checklist`,
+  /// `callout`, `takeaway`) in ALL 5 Face-Safe Zones (`top_left`, `top_right`, `left`, `right`,
+  /// `bottom`) over razor-sharp `#00FF00` with ZERO halo!
+  static String buildOfflineBRollHtml({
+    required BRollCueSpec cue,
+    required String videoTopic,
+    required int width,
+    required int height,
+    required int fps,
+  }) {
+    final dur = cue.durationSec;
+    final durStr = dur.toStringAsFixed(2);
+    final exitAt = math.max(0.8, dur - 0.48).toStringAsFixed(2);
+    final sf = math.min(width / 1920.0, height / 1080.0).clamp(0.48, 2.0).toDouble();
+    final ac = cue.accentHex;
+    final safeTitle = _escHtml(cue.title.toUpperCase());
+    final safeSub = _escHtml(cue.subtitle);
+    final safeTopic = _escHtml(videoTopic.toUpperCase());
+
+    final isVertical = height > width;
+    final cardMaxW = isVertical
+        ? (width * (cue.placement == 'bottom' ? 0.86 : 0.72)).round()
+        : (width * (cue.placement == 'bottom' ? 0.56 : 0.34)).round();
+
+    late String posCss;
+    late String enterTransform;
+    late String exitTransform;
+    switch (cue.placement) {
+      case 'top_left':
+        posCss = 'left:${(64 * sf).round()}px; top:${(68 * sf).round()}px;';
+        enterTransform = 'translateX(-110px) scale(0.92)';
+        exitTransform = 'translateX(-90px) scale(0.94)';
+        break;
+      case 'left':
+        posCss = 'left:${(56 * sf).round()}px; top:${(height * 0.30).round()}px;';
+        enterTransform = 'translateX(-120px) scale(0.92)';
+        exitTransform = 'translateX(-95px) scale(0.94)';
+        break;
+      case 'right':
+        posCss = 'right:${(56 * sf).round()}px; top:${(height * 0.30).round()}px;';
+        enterTransform = 'translateX(120px) scale(0.92)';
+        exitTransform = 'translateX(95px) scale(0.94)';
+        break;
+      case 'bottom':
+        posCss = 'left:50%; bottom:${(72 * sf).round()}px; transform:translateX(-50%);';
+        enterTransform = 'translateY(95px) scale(0.92)';
+        exitTransform = 'translateY(80px) scale(0.94)';
+        break;
+      case 'top_right':
+      default:
+        posCss = 'right:${(64 * sf).round()}px; top:${(68 * sf).round()}px;';
+        enterTransform = 'translateX(110px) scale(0.92)';
+        exitTransform = 'translateX(90px) scale(0.94)';
+        break;
+    }
+
+    String innerBodyHtml = '';
+    String extraScript = '';
+
+    if (cue.brollType == 'counter') {
+      final rawMetric = cue.metricValue.trim().isNotEmpty
+          ? cue.metricValue.trim()
+          : '100%';
+      final m = RegExp(r'^([^\d\-]*)([\d,\.]+)(.*)$').firstMatch(rawMetric);
+      final prefix = m != null ? _escHtml(m.group(1)!) : '';
+      final numStr = m != null ? m.group(2)!.replaceAll(',', '') : '100';
+      final suffix = m != null ? _escHtml(m.group(3)!) : '';
+      final targetNum = double.tryParse(numStr) ?? 100.0;
+      final decimals = numStr.contains('.') ? numStr.split('.').last.length.clamp(0, 2) : 0;
+      final useComma = m != null && m.group(2)!.contains(',');
+
+      innerBodyHtml = '''
+        <div class="badge-row">
+          <div class="icon-pill">
+            <svg width="${(26 * sf).round()}" height="${(26 * sf).round()}" viewBox="0 0 24 24" fill="none">
+              <path d="M4 18L10 12L14 16L20 6" stroke="#0B1120" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M15 6H20V11" stroke="#0B1120" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <div class="kicker">$safeTitle</div>
+        </div>
+        <div class="big-num" id="counterVal">$prefix${_escHtml(m != null ? m.group(2)! : rawMetric)}$suffix</div>
+        ${safeSub.isNotEmpty ? '<div class="sub">$safeSub</div>' : ''}
+        <div class="meter-track"><div class="meter-fill"></div></div>''';
+
+      // Deterministic animated count-up synced with GSAP 3 (or fallback CSS bar)
+      extraScript = '''
+<script>
+(function(){
+  const el = document.getElementById('counterVal');
+  if (!el || typeof gsap === 'undefined') return;
+  gsap.ticker.lagSmoothing(0);
+  const obj = { v: 0 };
+  const target = $targetNum;
+  const dec = $decimals;
+  const useComma = ${useComma ? 'true' : 'false'};
+  const pref = ${jsonEncode(prefix)};
+  const suff = ${jsonEncode(suffix)};
+  function fmt(n){
+    let s = dec > 0 ? n.toFixed(dec) : Math.round(n).toString();
+    if (useComma) {
+      const parts = s.split('.');
+      parts[0] = parts[0].replace(/\\B(?=(\\d{3})+(?!\\d))/g, ',');
+      s = parts.join('.');
+    }
+    return pref + s + suff;
+  }
+  el.textContent = fmt(0);
+  gsap.to(obj, {
+    v: target,
+    duration: ${math.min(1.6, dur * 0.45).toStringAsFixed(2)},
+    delay: 0.25,
+    ease: 'power3.out',
+    onUpdate: () => { el.textContent = fmt(obj.v); }
+  });
+})();
+</script>''';
+    } else if (cue.brollType == 'bars') {
+      final parsedBars = <({String label, double val})>[];
+      for (final item in cue.items) {
+        final bm = RegExp(r'^([^:=]+)[:=]\s*(\d+(?:\.\d+)?)').firstMatch(item);
+        if (bm != null) {
+          parsedBars.add((
+            label: bm.group(1)!.trim(),
+            val: (double.tryParse(bm.group(2)!) ?? 75).clamp(8, 100),
+          ));
+        } else if (item.trim().isNotEmpty) {
+          parsedBars.add((
+            label: item.trim(),
+            val: (68 + parsedBars.length * 11).clamp(20, 98).toDouble(),
+          ));
+        }
+      }
+      if (parsedBars.isEmpty) {
+        parsedBars.addAll(const [
+          (label: 'Impact', val: 92),
+          (label: 'Speed', val: 84),
+          (label: 'Score', val: 96),
+        ]);
+      }
+      final maxV = parsedBars.fold<double>(100.0, (m, e) => e.val > m ? e.val : m);
+      final rowsBuf = StringBuffer();
+      for (int i = 0; i < parsedBars.length && i < 4; i++) {
+        final pct = ((parsedBars[i].val / maxV) * 100).clamp(15, 100).round();
+        final d = (0.30 + i * 0.16).toStringAsFixed(2);
+        rowsBuf.writeln('''
+          <div class="bar-item">
+            <div class="bar-top">
+              <span>${_escHtml(parsedBars[i].label)}</span>
+              <span class="bar-pct">${parsedBars[i].val.round()}%</span>
+            </div>
+            <div class="bar-bg"><div class="bar-fg" style="--w:${pct}%;animation-delay:${d}s;"></div></div>
+          </div>''');
+      }
+      innerBodyHtml = '''
+        <div class="badge-row">
+          <div class="icon-pill">
+            <svg width="${(24 * sf).round()}" height="${(24 * sf).round()}" viewBox="0 0 24 24" fill="#0B1120">
+              <rect x="3" y="12" width="4" height="9" rx="1.5"/>
+              <rect x="10" y="7" width="4" height="14" rx="1.5"/>
+              <rect x="17" y="3" width="4" height="18" rx="1.5"/>
+            </svg>
+          </div>
+          <div class="kicker">$safeTitle</div>
+        </div>
+        ${safeSub.isNotEmpty ? '<div class="sub" style="margin-bottom:${(14 * sf).round()}px;">$safeSub</div>' : ''}
+        $rowsBuf''';
+    } else if (cue.brollType == 'checklist') {
+      final bullets = cue.items.isNotEmpty
+          ? cue.items.take(4).toList()
+          : [
+              if (cue.subtitle.isNotEmpty) cue.subtitle,
+              'Key Concept Highlighted',
+              'Clear Visual Summary',
+            ];
+      final listBuf = StringBuffer();
+      for (int i = 0; i < bullets.length; i++) {
+        final d = (0.28 + i * 0.18).toStringAsFixed(2);
+        listBuf.writeln('''
+          <div class="chk-row" style="animation-delay:${d}s;">
+            <div class="chk-dot">&#10003;</div>
+            <div class="chk-txt">${_escHtml(bullets[i])}</div>
+          </div>''');
+      }
+      innerBodyHtml = '''
+        <div class="badge-row">
+          <div class="icon-pill">
+            <svg width="${(24 * sf).round()}" height="${(24 * sf).round()}" viewBox="0 0 24 24" fill="none">
+              <path d="M5 12L10 17L19 7" stroke="#0B1120" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <div class="kicker">$safeTitle</div>
+        </div>
+        <div class="chk-list">$listBuf</div>''';
+    } else if (cue.brollType == 'takeaway') {
+      innerBodyHtml = '''
+        <div class="takeaway-row">
+          <div class="accent-vbar"></div>
+          <div style="flex:1;">
+            <div class="kicker" style="margin-bottom:${(5 * sf).round()}px;">$safeTopic</div>
+            <div class="title-lg">$safeTitle</div>
+            ${safeSub.isNotEmpty ? '<div class="sub">$safeSub</div>' : ''}
+          </div>
+        </div>''';
+    } else {
+      // 'callout'
+      innerBodyHtml = '''
+        <div class="badge-row">
+          <div class="icon-pill">
+            <svg width="${(24 * sf).round()}" height="${(24 * sf).round()}" viewBox="0 0 24 24" fill="#0B1120">
+              <path d="M13 2L4 14H11L10 22L20 10H13L13 2Z"/>
+            </svg>
+          </div>
+          <div class="kicker">$safeTopic</div>
+        </div>
+        <div class="title-lg">$safeTitle</div>
+        ${safeSub.isNotEmpty ? '<div class="sub">$safeSub</div>' : ''}
+        <div class="meter-track"><div class="meter-fill"></div></div>''';
+    }
+
+    return '''<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<script src="./gsap.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: ${width}px; height: ${height}px; overflow: hidden; background: #00FF00; font-family: "Segoe UI", "Arial", sans-serif; }
+  .stage { position: relative; width: ${width}px; height: ${height}px; background: #00FF00; }
+  .anchor { position: absolute; $posCss width: ${cardMaxW}px; }
+  .card {
+    background: #0F172A;
+    border: ${(3 * sf).round()}px solid $ac;
+    border-radius: ${(20 * sf).round()}px;
+    padding: ${(24 * sf).round()}px ${(28 * sf).round()}px;
+    animation: cardIn 0.58s cubic-bezier(.16,1,.3,1) 0.06s both, cardOut 0.44s cubic-bezier(.7,0,.84,0) ${exitAt}s forwards;
+  }
+  .badge-row { display: flex; align-items: center; gap: ${(12 * sf).round()}px; margin-bottom: ${(12 * sf).round()}px; }
+  .icon-pill {
+    width: ${(42 * sf).round()}px; height: ${(42 * sf).round()}px; border-radius: ${(11 * sf).round()}px;
+    background: $ac; display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .kicker { font-size: ${(22 * sf).round()}px; font-weight: 900; letter-spacing: 1.6px; color: $ac; text-transform: uppercase; line-height: 1.15; }
+  .big-num { font-size: ${(82 * sf).round()}px; font-weight: 900; color: #FFFFFF; line-height: 1.05; letter-spacing: -1px; margin: ${(6 * sf).round()}px 0 ${(8 * sf).round()}px 0; }
+  .title-lg { font-size: ${(40 * sf).round()}px; font-weight: 900; color: #FFFFFF; line-height: 1.15; }
+  .sub { margin-top: ${(8 * sf).round()}px; font-size: ${(24 * sf).round()}px; font-weight: 600; color: #CBD5E1; line-height: 1.28; }
+  .meter-track { margin-top: ${(16 * sf).round()}px; height: ${(9 * sf).round()}px; background: #1E293B; border-radius: 99px; overflow: hidden; }
+  .meter-fill { height: 100%; width: 0%; background: $ac; border-radius: 99px; animation: growFull 0.9s cubic-bezier(.16,1,.3,1) 0.25s forwards; }
+  .bar-item { margin-bottom: ${(12 * sf).round()}px; }
+  .bar-item:last-child { margin-bottom: 0; }
+  .bar-top { display: flex; justify-content: space-between; font-size: ${(22 * sf).round()}px; font-weight: 700; color: #E2E8F0; margin-bottom: ${(5 * sf).round()}px; }
+  .bar-pct { color: $ac; font-weight: 900; }
+  .bar-bg { height: ${(18 * sf).round()}px; background: #1E293B; border-radius: 99px; overflow: hidden; }
+  .bar-fg { height: 100%; width: 0%; background: $ac; border-radius: 99px; animation: growBar 0.85s cubic-bezier(.16,1,.3,1) both; }
+  .chk-list { display: flex; flex-direction: column; gap: ${(12 * sf).round()}px; margin-top: ${(4 * sf).round()}px; }
+  .chk-row { display: flex; align-items: center; gap: ${(12 * sf).round()}px; animation: itemPop 0.45s cubic-bezier(.16,1,.3,1) both; }
+  .chk-dot { width: ${(30 * sf).round()}px; height: ${(30 * sf).round()}px; border-radius: 50%; background: $ac; color: #0B1120; font-size: ${(18 * sf).round()}px; font-weight: 900; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .chk-txt { font-size: ${(25 * sf).round()}px; font-weight: 700; color: #F8FAFC; line-height: 1.2; }
+  .takeaway-row { display: flex; align-items: stretch; gap: ${(18 * sf).round()}px; }
+  .accent-vbar { width: ${(10 * sf).round()}px; border-radius: 6px; background: $ac; flex-shrink: 0; }
+  @keyframes cardIn { from { opacity: 0; transform: $enterTransform; } to { opacity: 1; transform: translate(0,0) scale(1); } }
+  @keyframes cardOut { from { opacity: 1; transform: translate(0,0) scale(1); } to { opacity: 0; transform: $exitTransform; } }
+  @keyframes growFull { from { width: 0%; } to { width: 100%; } }
+  @keyframes growBar { from { width: 0%; } to { width: var(--w); } }
+  @keyframes itemPop { from { opacity: 0; transform: translateX(-20px); } to { opacity: 1; transform: translateX(0); } }
+</style>
+</head>
+<body>
+  <div id="root" class="stage" data-composition-id="broll_${cue.index}" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+    <div class="anchor">
+      <div class="card">
+        $innerBodyHtml
+      </div>
+    </div>
+  </div>
+  $extraScript
+</body>
+</html>''';
   }
 
 }
