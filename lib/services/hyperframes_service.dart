@@ -193,7 +193,7 @@ class HyperFramesService {
   static HttpClient? _activeHttpClient;
 
   // HyperFrames Pro Upgrade: Selectable AI Brain + GSAP 3 Motion Physics + Custom LLM Endpoint
-  static String aiModelId = 'gemini-2.5-pro';
+  static String aiModelId = 'gemini-flash-latest';
   static bool useGsapPhysics = true;
   static String customEndpointUrl = 'http://localhost:1234/v1/chat/completions';
   static String customEndpointApiKey = '';
@@ -201,9 +201,10 @@ class HyperFramesService {
   static bool _proSettingsLoaded = false;
 
   static const Map<String, String> aiModelOptions = {
-    'gemini-2.5-pro': 'Gemini 2.5 Pro (Max Quality • Complex SVG & GSAP)',
+    'gemini-flash-latest': 'Gemini Flash Latest (Recommended • Auto-Best)',
     'gemini-2.5-flash': 'Gemini 2.5 Flash (Fast & Balanced)',
     'gemini-2.5-flash-lite': 'Gemini 2.5 Flash-Lite (Ultra Fast)',
+    'gemini-2.5-pro': 'Gemini 2.5 Pro (Max Quality • Complex SVG & GSAP)',
     'custom_openai': 'Custom API (OpenRouter / Claude / Ollama / LM Studio)',
   };
 
@@ -219,6 +220,8 @@ class HyperFramesService {
   static String get activeAiModelShortLabel {
     loadProSettings();
     switch (aiModelId) {
+      case 'gemini-flash-latest':
+        return 'Gemini Flash Latest';
       case 'gemini-2.5-pro':
         return 'Gemini 2.5 Pro';
       case 'gemini-2.5-flash':
@@ -1687,16 +1690,29 @@ $greenSafeCss</style>
     final models = <String>[
       if (aiModelId == 'gemini-2.5-pro') ...[
         'gemini-2.5-pro',
+        'gemini-flash-latest',
         'gemini-2.5-flash',
-        'gemini-2.0-flash',
+        'gemini-3-flash-preview',
+        'gemini-flash-lite-latest',
+        'gemini-2.5-flash-lite',
       ] else if (aiModelId == 'gemini-2.5-flash-lite') ...[
         'gemini-2.5-flash-lite',
+        'gemini-flash-lite-latest',
+        'gemini-flash-latest',
         'gemini-2.5-flash',
-        'gemini-2.0-flash',
+        'gemini-3-flash-preview',
+      ] else if (aiModelId == 'gemini-2.5-flash') ...[
+        'gemini-2.5-flash',
+        'gemini-flash-latest',
+        'gemini-3-flash-preview',
+        'gemini-flash-lite-latest',
+        'gemini-2.5-flash-lite',
       ] else ...[
+        'gemini-flash-latest',
+        'gemini-3-flash-preview',
+        'gemini-flash-lite-latest',
         'gemini-2.5-flash',
         'gemini-2.5-flash-lite',
-        'gemini-2.0-flash',
       ],
     ];
 
