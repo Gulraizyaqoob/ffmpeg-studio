@@ -4171,6 +4171,7 @@ class _HomeScreenState extends State<HomeScreen>
 
   @override
   void dispose() {
+    FFmpegService.cancelActiveTask();
     AiToolsService.cancelActiveTask();
     HyperFramesService.cancelActiveTask();
     SfxService.cancelActiveTask();
@@ -10506,6 +10507,7 @@ class _HomeScreenState extends State<HomeScreen>
     final resLabel =
         '$ratioLabel${targetHeight == null ? 'Original' : '${targetHeight}p'}';
 
+    FFmpegService.resetCancelFlag();
     setState(() {
       _isProcessing = true;
       _showStatusCard = true;
@@ -10608,8 +10610,20 @@ class _HomeScreenState extends State<HomeScreen>
         fadeOutSec: _fadeOutSec,
         fadeColor: _fadeColor,
         customOutputPath: finalExportPath,
-        onProgress: (val) => setState(() => _progress =
-            _clips.length >= 2 ? (0.45 + val * 0.55).clamp(0.45, 1.0) : val),
+        onStatus: (msg) {
+          if (mounted) setState(() => _statusMessage = msg);
+        },
+        onProgress: (val) {
+          if (!mounted) return;
+          setState(() {
+            _progress =
+                _clips.length >= 2 ? (0.45 + val * 0.55).clamp(0.45, 1.0) : val;
+            if (val > 0.14 &&
+                _statusMessage.startsWith('Preparing Color Emoji')) {
+              _statusMessage = 'Rendering Final Video ($resLabel)...';
+            }
+          });
+        },
       );
       setState(() {
         _lastOutputPath = out;
@@ -10617,7 +10631,11 @@ class _HomeScreenState extends State<HomeScreen>
         _showStatusCard = true;
       });
     } catch (e) {
-      _setStatus('Error: $e');
+      if (FFmpegService.isCancelRequested) {
+        _setStatus('Export cancelled.');
+      } else {
+        _setStatus('Error: $e');
+      }
     } finally {
       try {
         if (tempStitchDir != null && tempStitchDir.existsSync()) {
@@ -11519,6 +11537,7 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   void _handleCancelActiveAiTask() {
+    FFmpegService.cancelActiveTask();
     AiToolsService.cancelActiveTask();
     HyperFramesService.cancelActiveTask();
     SfxService.cancelActiveTask();
