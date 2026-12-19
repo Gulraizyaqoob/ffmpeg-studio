@@ -197,6 +197,7 @@ class SfxService {
   }
 
   static String get _offlineAiRoot => p.join(_appDataRoot, 'sfx_ai');
+  static String get _portablePythonDir => p.join(_offlineAiRoot, 'python311');
   static String get _venvDir => p.join(_offlineAiRoot, 'venv');
   static String get _runnerScriptPath => p.join(_offlineAiRoot, 'generate_sfx.py');
   static String get _readyMarkerPath => p.join(_offlineAiRoot, '.sfx_ai_ready_v1');
@@ -204,6 +205,36 @@ class SfxService {
   static String get _venvPythonExe => Platform.isWindows
       ? p.join(_venvDir, 'Scripts', 'python.exe')
       : p.join(_venvDir, 'bin', 'python');
+
+  static String? _findPortablePythonExe() {
+    final dir = Directory(_portablePythonDir);
+    if (!dir.existsSync()) return null;
+    final candidates = [
+      p.join(dir.path, 'python.exe'),
+      p.join(dir.path, 'python', 'python.exe'),
+      p.join(dir.path, 'bin', 'python3'),
+      p.join(dir.path, 'python', 'bin', 'python3'),
+    ];
+    for (final c in candidates) {
+      if (File(c).existsSync()) return c;
+    }
+    try {
+      for (final ent in dir.listSync()) {
+        if (ent is Directory) {
+          final f = File(p.join(ent.path, 'python.exe'));
+          if (f.existsSync()) return f.path;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static String get _activeOfflinePythonExe {
+    if (File(_venvPythonExe).existsSync()) return _venvPythonExe;
+    final portable = _findPortablePythonExe();
+    if (portable != null) return portable;
+    return _venvPythonExe;
+  }
 
   static void loadSettings() {
     if (_settingsLoaded) return;
@@ -782,34 +813,233 @@ class SfxService {
   // 3B. ON-DEMAND LOCAL OFFLINE AI SFX ENGINE (AudioLDM2 / Stable Audio Open Small)
   // ============================================================================
 
-  static Future<({String? exe, String version})> _resolveSystemPython() async {
-    for (final cmd in Platform.isWindows
-        ? const ['python', 'py', 'python3']
-        : const ['python3', 'python']) {
+  static bool _isSupportedPythonVersion(String rawVersion) {
+    final m = RegExp(r'Python\s+3\.(\d+)', caseSensitive: false)
+        .firstMatch(rawVersion);
+    if (m == null) return false;
+    final minor = int.tryParse(m.group(1)!) ?? 0;
+    // PyTorch + Diffusers wheels support Python 3.10, 3.11, 3.12 (and 3.13+)
+    return minor >= 10 && minor <= 13;
+  }
+
+  /// Finds Portable Python 3.11 first, then checks system PATH AND standard Windows install folders!
+  static Future<({String? exe, List<String> prefixArgs, String version})>
+      _resolveSystemPython() async {
+    final candidates = <({String exe, List<String> prefix, bool shell})>[];
+
+    // 1. Already-downloaded Portable Python 3.11 inside AppData
+    final portable = _findPortablePythonExe();
+    if (portable != null) {
+      candidates.add((exe: portable, prefix: const [], shell: false));
+    }
+
+    // 2. Standard Windows Python launcher & PATH commands (prefer 3.11 / 3.12 / 3.10)
+    if (Platform.isWindows) {
+      candidates.addAll(const [
+        (exe: 'py', prefix: ['-3.11'], shell: true),
+        (exe: 'py', prefix: ['-3.12'], shell: true),
+        (exe: 'py', prefix: ['-3.10'], shell: true),
+        (exe: 'py', prefix: ['-3'], shell: true),
+        (exe: 'python', prefix: [], shell: true),
+        (exe: 'python3', prefix: [], shell: true),
+      ]);
+
+      // 3. Common Windows Python install directories (works even if "Add to PATH" wasn't checked!)
+      final localApp = Platform.environment['LOCALAPPDATA'] ?? '';
+      final userProf = Platform.environment['USERPROFILE'] ?? '';
+      final progFiles = Platform.environment['ProgramFiles'] ?? r'C:\Program Files';
+      final knownPaths = <String>[
+        if (localApp.isNotEmpty) ...[
+          p.join(localApp, 'Programs', 'Python', 'Python311', 'python.exe'),
+          p.join(localApp, 'Programs', 'Python', 'Python312', 'python.exe'),
+          p.join(localApp, 'Programs', 'Python', 'Python310', 'python.exe'),
+          p.join(localApp, 'Programs', 'Python', 'Python313', 'python.exe'),
+        ],
+        r'C:\Python311\python.exe',
+        r'C:\Python312\python.exe',
+        r'C:\Python310\python.exe',
+        p.join(progFiles, 'Python311', 'python.exe'),
+        p.join(progFiles, 'Python312', 'python.exe'),
+        p.join(progFiles, 'Python310', 'python.exe'),
+        if (userProf.isNotEmpty) ...[
+          p.join(userProf, 'miniconda3', 'python.exe'),
+          p.join(userProf, 'anaconda3', 'python.exe'),
+        ],
+      ];
+      for (final kp in knownPaths) {
+        if (File(kp).existsSync()) {
+          candidates.add((exe: kp, prefix: const [], shell: false));
+        }
+      }
+    } else {
+      candidates.addAll(const [
+        (exe: 'python3.11', prefix: [], shell: true),
+        (exe: 'python3.12', prefix: [], shell: true),
+        (exe: 'python3.10', prefix: [], shell: true),
+        (exe: 'python3', prefix: [], shell: true),
+        (exe: 'python', prefix: [], shell: true),
+      ]);
+    }
+
+    for (final c in candidates) {
       try {
-        final args = cmd == 'py' ? ['-3', '--version'] : ['--version'];
-        final res = await Process.run(cmd, args, runInShell: true)
-            .timeout(const Duration(seconds: 5));
+        final res = await Process.run(
+          c.exe,
+          [...c.prefix, '--version'],
+          runInShell: c.shell,
+        ).timeout(const Duration(seconds: 5));
         final out = '${res.stdout} ${res.stderr}'.trim();
-        if (res.exitCode == 0 && out.toLowerCase().contains('python 3.')) {
-          return (exe: cmd, version: out);
+        if (res.exitCode == 0 && _isSupportedPythonVersion(out)) {
+          return (exe: c.exe, prefixArgs: c.prefix, version: out);
         }
       } catch (_) {}
     }
-    return (exe: null, version: '');
+    return (exe: null, prefixArgs: const <String>[], version: '');
+  }
+
+  /// Resolves the latest standalone Windows x64 Python 3.11 tarball (with full pip & venv!)
+  static Future<String> _resolvePortablePython311WinUrl() async {
+    const fallbackUrl =
+        'https://github.com/astral-sh/python-build-standalone/releases/download/20250212/cpython-3.11.11+20250212-x86_64-pc-windows-msvc-install_only_stripped.tar.gz';
+    final client = HttpClient();
+    _activeHttpClient = client;
+    try {
+      final req = await client
+          .getUrl(Uri.parse(
+            'https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest',
+          ))
+          .timeout(const Duration(seconds: 12));
+      req.headers.set('User-Agent', 'FFmpegStudioPro');
+      final resp = await req.close().timeout(const Duration(seconds: 12));
+      if (resp.statusCode == 200) {
+        final body = await resp.transform(utf8.decoder).join();
+        final decoded = jsonDecode(body);
+        final assets = decoded['assets'];
+        if (assets is List) {
+          for (final a in assets) {
+            if (a is! Map) continue;
+            final name = (a['name'] ?? '').toString();
+            final url = (a['browser_download_url'] ?? '').toString();
+            if (name.startsWith('cpython-3.11.') &&
+                name.contains('x86_64-pc-windows-msvc') &&
+                name.contains('install_only') &&
+                name.endsWith('.tar.gz') &&
+                url.isNotEmpty) {
+              return url;
+            }
+          }
+        }
+      }
+    } catch (_) {
+    } finally {
+      client.close(force: true);
+      if (_activeHttpClient == client) _activeHttpClient = null;
+    }
+    return fallbackUrl;
+  }
+
+  static Future<void> _downloadBinaryWithProgress(
+    String url,
+    String destPath, {
+    required void Function(double frac) onProgress,
+  }) async {
+    final client = HttpClient();
+    _activeHttpClient = client;
+    try {
+      final req = await client.getUrl(Uri.parse(url));
+      req.headers.set('User-Agent', 'FFmpegStudioPro');
+      final resp = await req.close();
+      if (resp.statusCode != 200) {
+        throw Exception('HTTP ${resp.statusCode} downloading $url');
+      }
+      final total = resp.contentLength;
+      final outFile = File(destPath);
+      outFile.parent.createSync(recursive: true);
+      final sink = outFile.openWrite();
+      int received = 0;
+      try {
+        await for (final chunk in resp) {
+          if (_cancelRequested) throw Exception('Cancelled');
+          sink.add(chunk);
+          received += chunk.length;
+          if (total > 0) {
+            onProgress((received / total).clamp(0.0, 1.0).toDouble());
+          }
+        }
+      } finally {
+        await sink.flush();
+        await sink.close();
+      }
+    } finally {
+      client.close(force: true);
+      if (_activeHttpClient == client) _activeHttpClient = null;
+    }
+  }
+
+  /// Automatically downloads Portable Python 3.11 (~24 MB) on Windows if user has no Python 3.10+!
+  static Future<({String? exe, List<String> prefixArgs, String version})>
+      _downloadPortablePython311({
+    required void Function(String status, double progress) onProgress,
+  }) async {
+    if (!Platform.isWindows) {
+      throw Exception(
+        'Python 3.10+ is required for Offline AI SFX. Please install Python 3.11 and retry.',
+      );
+    }
+    onProgress('Python 3.10+ not found — fetching Portable Python 3.11 (~24 MB)...', 0.06);
+    final url = await _resolvePortablePython311WinUrl();
+    final archivePath = p.join(_offlineAiRoot, 'python311_portable.tar.gz');
+
+    await _downloadBinaryWithProgress(
+      url,
+      archivePath,
+      onProgress: (f) => onProgress(
+        'Downloading Portable Python 3.11 (${(f * 100).round()}%)...',
+        0.06 + f * 0.16,
+      ),
+    );
+
+    onProgress('Extracting Portable Python 3.11...', 0.23);
+    final targetDir = Directory(_portablePythonDir);
+    if (targetDir.existsSync()) {
+      try {
+        targetDir.deleteSync(recursive: true);
+      } catch (_) {}
+    }
+    targetDir.createSync(recursive: true);
+
+    final extRes = await _runStreaming(
+      'tar',
+      ['-xzf', archivePath, '-C', _portablePythonDir],
+    );
+    try {
+      if (File(archivePath).existsSync()) File(archivePath).deleteSync();
+    } catch (_) {}
+
+    final exe = _findPortablePythonExe();
+    if (extRes.exitCode != 0 || exe == null) {
+      throw Exception(
+        'Portable Python 3.11 extraction failed (exit ${extRes.exitCode}):\n${extRes.logs}',
+      );
+    }
+
+    final vRes = await Process.run(exe, ['--version']);
+    final ver = '${vRes.stdout} ${vRes.stderr}'.trim();
+    onProgress('Portable $ver ready!', 0.26);
+    return (exe: exe, prefixArgs: const <String>[], version: ver);
   }
 
   static Future<OfflineSfxEngineStatus> checkOfflineEngineStatus() async {
     loadSettings();
     final py = await _resolveSystemPython();
-    final hasVenv = File(_venvPythonExe).existsSync();
-    final ready = hasVenv &&
+    final hasEnvPy = File(_activeOfflinePythonExe).existsSync();
+    final ready = hasEnvPy &&
         File(_readyMarkerPath).existsSync() &&
         File(_runnerScriptPath).existsSync();
     return OfflineSfxEngineStatus(
       hasPython: py.exe != null,
       pythonVersion: py.version,
-      hasVenv: hasVenv,
+      hasVenv: hasEnvPy,
       isReady: ready,
       activeModelId: offlineModelId,
     );
@@ -927,32 +1157,46 @@ if __name__ == "__main__":
     _cancelRequested = false;
     Directory(_offlineAiRoot).createSync(recursive: true);
 
-    onProgress('Checking Python 3 installation...', 0.05);
-    final py = await _resolveSystemPython();
+    onProgress('Checking Python 3.10+ runtime...', 0.04);
+    var py = await _resolveSystemPython();
     if (py.exe == null) {
-      throw Exception(
-        'Python 3.10+ is required for Offline AI SFX. Install Python from python.org (check "Add to PATH") and retry.',
-      );
+      // Automatically download Portable Python 3.11 — zero manual install or PATH setup needed!
+      py = await _downloadPortablePython311(onProgress: onProgress);
     }
 
-    if (!File(_venvPythonExe).existsSync()) {
-      onProgress('Creating isolated Offline SFX AI environment...', 0.14);
-      final venvArgs = py.exe == 'py'
-          ? ['-3', '-m', 'venv', _venvDir]
-          : ['-m', 'venv', _venvDir];
-      final res = await _runStreaming(py.exe!, venvArgs, runInShell: true);
-      if (res.exitCode != 0 || !File(_venvPythonExe).existsSync()) {
-        throw Exception('Failed to create Python venv:\n${res.logs}');
+    final isUsingPortable = _findPortablePythonExe() != null &&
+        py.exe == _findPortablePythonExe();
+
+    String targetPythonExe;
+    if (isUsingPortable) {
+      // Portable Python is already 100% isolated inside %LOCALAPPDATA%\FFmpegStudioPro\sfx_ai\python311!
+      targetPythonExe = py.exe!;
+    } else {
+      if (!File(_venvPythonExe).existsSync()) {
+        onProgress('Creating isolated Offline SFX AI environment (${py.version})...', 0.24);
+        final venvArgs = [...py.prefixArgs, '-m', 'venv', _venvDir];
+        final useShell = !File(py.exe!).existsSync();
+        final res = await _runStreaming(py.exe!, venvArgs, runInShell: useShell);
+        if (res.exitCode != 0 || !File(_venvPythonExe).existsSync()) {
+          // Fallback: if system Python lacks venv module, download Portable Python 3.11!
+          py = await _downloadPortablePython311(onProgress: onProgress);
+          targetPythonExe = py.exe!;
+        } else {
+          targetPythonExe = _venvPythonExe;
+        }
+      } else {
+        targetPythonExe = _venvPythonExe;
       }
     }
 
-    onProgress('Installing PyTorch & Diffusers AI libraries (~2 min once)...', 0.30);
+    onProgress('Installing PyTorch & Diffusers AI libraries (~2 min once)...', 0.32);
     final pipRes = await _runStreaming(
-      _venvPythonExe,
+      targetPythonExe,
       [
         '-m',
         'pip',
         'install',
+        '--no-warn-script-location',
         '--upgrade',
         'torch',
         'diffusers',
@@ -1024,7 +1268,7 @@ if __name__ == "__main__":
 
     onProgress('Starting Offline AI SFX Engine ($offlineModelId)...', 0.12);
     final res = await _runStreaming(
-      _venvPythonExe,
+      _activeOfflinePythonExe,
       [
         _runnerScriptPath,
         '--prompt',
