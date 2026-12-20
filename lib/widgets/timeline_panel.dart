@@ -11,6 +11,7 @@ import 'properties_panel.dart';
 
 /// Controller bridging global editable ShortcutHandler commands to TimelinePanel state.
 class TimelineController {
+  Object? _owner;
   void Function(String toolId)? _setTool;
   VoidCallback? _toggleSnap;
   VoidCallback? _fitToScreen;
@@ -20,6 +21,11 @@ class TimelineController {
   List<String> Function()? _getSelectedClipIds;
   List<String> Function()? _getSelectedLayerIds;
   VoidCallback? _clearMultiSelection;
+  VoidCallback? _setInPoint;
+  VoidCallback? _setOutPoint;
+  VoidCallback? _clearInOut;
+  double? Function()? _getInPointSec;
+  double? Function()? _getOutPointSec;
 
   void setTool(String toolId) => _setTool?.call(toolId);
   void toggleSnap() => _toggleSnap?.call();
@@ -30,8 +36,14 @@ class TimelineController {
   List<String> get selectedClipIds => _getSelectedClipIds?.call() ?? const [];
   List<String> get selectedLayerIds => _getSelectedLayerIds?.call() ?? const [];
   void clearMultiSelection() => _clearMultiSelection?.call();
+  void setInPoint() => _setInPoint?.call();
+  void setOutPoint() => _setOutPoint?.call();
+  void clearInOut() => _clearInOut?.call();
+  double? get inPointSec => _getInPointSec?.call();
+  double? get outPointSec => _getOutPointSec?.call();
 
   void _attach({
+    required Object owner,
     required void Function(String toolId) setTool,
     required VoidCallback toggleSnap,
     required VoidCallback fitToScreen,
@@ -41,7 +53,13 @@ class TimelineController {
     required List<String> Function() getSelectedClipIds,
     required List<String> Function() getSelectedLayerIds,
     required VoidCallback clearMultiSelection,
+    VoidCallback? setInPoint,
+    VoidCallback? setOutPoint,
+    VoidCallback? clearInOut,
+    double? Function()? getInPointSec,
+    double? Function()? getOutPointSec,
   }) {
+    _owner = owner;
     _setTool = setTool;
     _toggleSnap = toggleSnap;
     _fitToScreen = fitToScreen;
@@ -51,9 +69,16 @@ class TimelineController {
     _getSelectedClipIds = getSelectedClipIds;
     _getSelectedLayerIds = getSelectedLayerIds;
     _clearMultiSelection = clearMultiSelection;
+    _setInPoint = setInPoint;
+    _setOutPoint = setOutPoint;
+    _clearInOut = clearInOut;
+    _getInPointSec = getInPointSec;
+    _getOutPointSec = getOutPointSec;
   }
 
-  void _detach() {
+  void _detach(Object owner) {
+    if (!identical(_owner, owner)) return;
+    _owner = null;
     _setTool = null;
     _toggleSnap = null;
     _fitToScreen = null;
@@ -63,6 +88,11 @@ class TimelineController {
     _getSelectedClipIds = null;
     _getSelectedLayerIds = null;
     _clearMultiSelection = null;
+    _setInPoint = null;
+    _setOutPoint = null;
+    _clearInOut = null;
+    _getInPointSec = null;
+    _getOutPointSec = null;
   }
 }
 
@@ -185,6 +215,12 @@ class TimelinePanel extends StatefulWidget {
   final VoidCallback? onToggleV1Visibility;
   final double fps;
   final TimelineController? controller;
+  final VoidCallback? onInteractionStart;
+  final VoidCallback? onInteractionEnd;
+  final void Function(double? inSec, double? outSec)? onInOutChanged;
+  final void Function(VideoClipItem clip, double volume)? onClipVolumeChanged;
+  final ImageProvider? Function(VideoClipItem clip, double timeSec)?
+      onGetClipThumbnail;
 
   const TimelinePanel({
     super.key,
@@ -281,6 +317,11 @@ class TimelinePanel extends StatefulWidget {
     this.onToggleV1Visibility,
     this.fps = 30.0,
     this.controller,
+    this.onInteractionStart,
+    this.onInteractionEnd,
+    this.onInOutChanged,
+    this.onClipVolumeChanged,
+    this.onGetClipThumbnail,
   });
 
   @override
@@ -299,12 +340,24 @@ class _TimelinePanelState extends State<TimelinePanel> {
   final ScrollController _verticalCtrl = ScrollController();
 
   bool _snapEnabled = true;
+  bool _followPlayhead = true;
   bool _isResourceHovering = false;
   double _trackHeight = 26.0;
   double? _activeSnapLineX;
   double _lastViewportWidth = 1000.0;
   double _hScrollRatio = 0.0;
   double _hThumbRatio = 1.0;
+  double _cullAnchorScrollX = 0.0;
+
+  // 60fps zero-rebuild ValueNotifiers (Playhead, Razor Cursor, Bottom Scrollbar, Scroll Offset)
+  late final ValueNotifier<double> _playheadSecNotifier =
+      ValueNotifier<double>(widget.currentPos.inMilliseconds / 1000.0);
+  final ValueNotifier<({Offset pos, double sec})?> _razorHoverNotifier =
+      ValueNotifier(null);
+  final ValueNotifier<({double ratio, double thumb})> _scrollbarNotifier =
+      ValueNotifier((ratio: 0.0, thumb: 1.0));
+  final ValueNotifier<double> _scrollOffsetNotifier = ValueNotifier(0.0);
+  final ValueNotifier<bool> _isRazorOverTracksNotifier = ValueNotifier(false);
 
   // Accumulated vertical drag delta for smooth track-to-track switching
   double _verticalDragAccum = 0.0;
@@ -313,42 +366,71 @@ class _TimelinePanelState extends State<TimelinePanel> {
   double? _dragRawStartSec;
   double? _trimRawEdgeSec;
 
+  // Drift-free Ripple Edit left-edge accumulators (fixes caption runaway collapse & clip snap-trap!)
+  double _rippleInitEndSec = 0.0;
+  double _rippleInitSourceOffset = 0.0;
+  double _rippleRawDeltaSec = 0.0;
+  double _rippleAppliedDeltaSec = 0.0;
+
   // Smooth 60fps Playhead Scrubbing state
   double? _scrubSec;
   bool _wasPlayingBeforeScrub = false;
 
+  // Hand Tool + Cursor-Anchored Zoom + Drag/Trim HUD + Overlap Warning
+  bool _isHandPanning = false;
+  double? _lastPointerViewportX;
+  String? _activeInteractingItemId;
+  double _dragInitStartSec = 0.0;
+  ({double xPx, double yPx, String text, bool isWarning})? _dragHud;
+  ({double startSec, double endSec})? _overlapWarningSpan;
+  String? _draggingVolumeClipId;
+
+  // In / Out Work Area Range (Premiere Pro / DaVinci Resolve I & O)
+  double? _inPointSec;
+  double? _outPointSec;
+
+  // Live Stereo Meter Peak Hold
+  double _peakHoldLeft = 0.0;
+  double _peakHoldRight = 0.0;
+
   final Set<String> _lockedTracks = {};
   final Set<String> _mutedAudioTracks = {};
   String? _soloAudioTrack;
+  final Map<String, bool> _preMuteLayerVisibility = {};
+  final Map<String, bool> _preMuteClipMuted = {};
 
-  // Premiere Pro Active Tool + Resizable 1-Col / 2-Col Tool Dock + Razor Blade Cursor State
+  // Premiere Pro Active Tool + Resizable 1-Col / 2-Col Tool Dock
   _TimelineTool _activeTool = _TimelineTool.select;
   double _toolDockWidth = 60.0; // < 46px = 1-column vertical strip, >= 46px = 2-column grid
   bool _isResizingToolDock = false;
-  Offset? _razorHoverPos;
-  double? _razorHoverSec;
 
-  // Tracks in-flight real FFmpeg audio waveform extractions so UI refreshes automatically
+  // Tracks in-flight real FFmpeg audio waveform extractions + retry cap
   final Set<String> _waveformRequestedPaths = {};
+  final Map<String, int> _waveformAttempts = {};
 
   double get _captionTrackHeight => (_trackHeight - 2.0).clamp(20.0, 64.0);
 
   double _pinchStartPps = 24.0;
+  double _pinchAnchorSec = 0.0;
+  double _pinchAnchorViewportX = 0.0;
   bool _isTrackpadPanZooming = false;
 
   Offset? _marqueeStart;
   Offset? _marqueeCurrent;
   final Set<String> _multiSelectedCaptionIds = {};
+  final Set<String> _multiSelectedExtraCaptionIds = {};
   final Set<String> _multiSelectedClipIds = {};
   final Set<String> _multiSelectedLayerIds = {};
 
   int get _totalMultiSelected =>
       _multiSelectedCaptionIds.length +
+      _multiSelectedExtraCaptionIds.length +
       _multiSelectedClipIds.length +
       _multiSelectedLayerIds.length;
 
   void _attachController(TimelineController? ctrl) {
     ctrl?._attach(
+      owner: this,
       setTool: _setActiveToolById,
       toggleSnap: () {
         if (!mounted) return;
@@ -367,6 +449,11 @@ class _TimelinePanelState extends State<TimelinePanel> {
       getSelectedClipIds: () => _multiSelectedClipIds.toList(),
       getSelectedLayerIds: () => _multiSelectedLayerIds.toList(),
       clearMultiSelection: _clearMultiSelection,
+      setInPoint: _setInPointAtPlayhead,
+      setOutPoint: _setOutPointAtPlayhead,
+      clearInOut: _clearInOutPoints,
+      getInPointSec: () => _inPointSec,
+      getOutPointSec: () => _outPointSec,
     );
   }
 
@@ -396,37 +483,332 @@ class _TimelinePanelState extends State<TimelinePanel> {
     }
     setState(() {
       _activeTool = next;
+      _isHandPanning = false;
       if (next != _TimelineTool.razor) {
-        _razorHoverPos = null;
-        _razorHoverSec = null;
+        _razorHoverNotifier.value = null;
+        _isRazorOverTracksNotifier.value = false;
       }
     });
   }
 
+  double _safeClipSpeed(VideoClipItem clip) =>
+      clip.speed > 0.05 ? clip.speed : 1.0;
+
+  String _trackTagForLayer(TimelineLayer l) {
+    if (l.type == 'audio' && l.position == 'a1') return 'A1';
+    if (l.type == 'audio' || l.type == 'empty_audio') {
+      return 'A${l.trackLane + 2}';
+    }
+    return 'V${l.trackLane + 2}';
+  }
+
+  bool _isClipLockedForEdit(VideoClipItem c) =>
+      _isTrackLocked('V1') ||
+      (c.hasAudio && c.isAudioLinked && _isTrackLocked('A1'));
+
+  bool _isVisibleInViewport(
+    double startSec,
+    double endSec,
+    double pps, {
+    String? itemId,
+  }) {
+    if (itemId != null && itemId == _activeInteractingItemId) return true;
+    final scrollX = _horizontalCtrl.hasClients
+        ? _horizontalCtrl.offset
+        : _scrollOffsetNotifier.value;
+    final viewW = _lastViewportWidth;
+    final leftPx = startSec * pps;
+    final rightPx = math.max(endSec * pps, leftPx + 48.0);
+    return rightPx >= (scrollX - 320.0) && leftPx <= (scrollX + viewW + 320.0);
+  }
+
+  ({double startSec, double endSec})? _detectV1Overlap(VideoClipItem dragged) {
+    for (final other in widget.clips) {
+      if (other.id == dragged.id) continue;
+      final s = math.max(dragged.startSec, other.startSec);
+      final e = math.min(dragged.endSec, other.endSec);
+      if (e - s > 0.04) {
+        return (startSec: s, endSec: e);
+      }
+    }
+    return null;
+  }
+
+  void _setInPointAtPlayhead() {
+    if (!mounted) return;
+    final sec = _playheadSecNotifier.value.clamp(0.0, widget.totalSec).toDouble();
+    setState(() {
+      _inPointSec = sec;
+      if (_outPointSec != null && _outPointSec! < sec) {
+        _outPointSec = null;
+      }
+    });
+    widget.onInOutChanged?.call(_inPointSec, _outPointSec);
+  }
+
+  void _setOutPointAtPlayhead() {
+    if (!mounted) return;
+    final sec = _playheadSecNotifier.value.clamp(0.0, widget.totalSec).toDouble();
+    setState(() {
+      _outPointSec = sec;
+      if (_inPointSec != null && _inPointSec! > sec) {
+        _inPointSec = null;
+      }
+    });
+    widget.onInOutChanged?.call(_inPointSec, _outPointSec);
+  }
+
+  void _clearInOutPoints() {
+    if (!mounted) return;
+    if (_inPointSec == null && _outPointSec == null) return;
+    setState(() {
+      _inPointSec = null;
+      _outPointSec = null;
+    });
+    widget.onInOutChanged?.call(null, null);
+  }
+
+  bool _nudgeSelectedByFrames(int frames) {
+    final fps = widget.fps > 1.0 ? widget.fps : 30.0;
+    final deltaSec = frames / fps;
+
+    if (_totalMultiSelected > 0) {
+      widget.onInteractionStart?.call();
+      _shiftAllMultiSelected(deltaSec);
+      widget.onInteractionEnd?.call();
+      return true;
+    }
+    if (widget.selectedClipId != null) {
+      for (final c in widget.clips) {
+        if (c.id == widget.selectedClipId && !_isClipLockedForEdit(c)) {
+          widget.onInteractionStart?.call();
+          c.startSec = (c.startSec + deltaSec).clamp(0.0, 99999.0).toDouble();
+          widget.onLayerChanged();
+          widget.onInteractionEnd?.call();
+          return true;
+        }
+      }
+    }
+    if (widget.selectedLayerId != null) {
+      for (final l in widget.layers) {
+        if (l.id == widget.selectedLayerId &&
+            !_isTrackLocked(_trackTagForLayer(l))) {
+          widget.onInteractionStart?.call();
+          if (l.type == 'nest') {
+            l.shiftTiming(deltaSec);
+          } else {
+            final dur = l.endSec - l.startSec;
+            final ns = (l.startSec + deltaSec).clamp(0.0, 99999.0).toDouble();
+            l.startSec = ns;
+            l.endSec = ns + dur;
+          }
+          widget.onLayerChanged();
+          widget.onInteractionEnd?.call();
+          return true;
+        }
+      }
+    }
+    if (widget.selectedCaptionId != null) {
+      if (!_isTrackLocked('C1')) {
+        for (final cap in widget.captions) {
+          if (cap.id == widget.selectedCaptionId) {
+            widget.onInteractionStart?.call();
+            final dur = cap.durationSec;
+            final ns = (cap.startSec + deltaSec).clamp(0.0, 99999.0).toDouble();
+            cap.startSec = ns;
+            cap.endSec = ns + dur;
+            widget.onLayerChanged();
+            widget.onInteractionEnd?.call();
+            return true;
+          }
+        }
+      }
+      for (final t in widget.extraCaptionTracks) {
+        if (_isTrackLocked(t.id)) continue;
+        for (final cap in t.captions) {
+          if (cap.id == widget.selectedCaptionId) {
+            widget.onInteractionStart?.call();
+            final dur = cap.durationSec;
+            final ns = (cap.startSec + deltaSec).clamp(0.0, 99999.0).toDouble();
+            cap.startSec = ns;
+            cap.endSec = ns + dur;
+            widget.onLayerChanged();
+            widget.onInteractionEnd?.call();
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  /// Drift-free & snap-safe Left-Edge Ripple Edit for V1 Video Clips
+  void _applyVideoClipLeftRipple({
+    required VideoClipItem clip,
+    required double dx,
+    required double pps,
+    required bool isImgClip,
+  }) {
+    final sp = _safeClipSpeed(clip);
+    final isRealVideo = !isImgClip && clip.sourceDurationSec < 10000.0;
+    _rippleRawDeltaSec += dx / pps;
+
+    final initDur = _rippleInitEndSec - clip.startSec;
+    final minDelta = isRealVideo
+        ? -(_rippleInitSourceOffset / sp)
+        : -99999.0;
+    final maxDelta = math.max(minDelta, initDur - 0.4);
+    final clampedRaw = _rippleRawDeltaSec.clamp(minDelta, maxDelta).toDouble();
+
+    final targetEnd = _rippleInitEndSec - clampedRaw;
+    final snappedEnd = _snapTime(targetEnd, ignoreId: clip.id);
+    final snappedDelta =
+        (_rippleInitEndSec - snappedEnd).clamp(minDelta, maxDelta).toDouble();
+    final stepDelta = snappedDelta - _rippleAppliedDeltaSec;
+    if (stepDelta.abs() < 0.0001) return;
+
+    final oldEnd = clip.endSec;
+    if (isRealVideo) {
+      clip.trimStartSec = (_rippleInitSourceOffset + snappedDelta * sp)
+          .clamp(0.0, clip.sourceDurationSec)
+          .toDouble();
+    }
+    clip.durationSec = (initDur - snappedDelta).clamp(0.4, 99999.0).toDouble();
+    _rippleAppliedDeltaSec = snappedDelta;
+    _dragHud = (
+      xPx: clip.startSec * pps,
+      yPx: 4,
+      text:
+          'RIPPLE ${snappedDelta >= 0 ? "-" : "+"}${snappedDelta.abs().toStringAsFixed(2)}s • DUR ${clip.durationSec.toStringAsFixed(2)}s',
+      isWarning: false,
+    );
+    widget.onRippleShift?.call(oldEnd, -stepDelta, excludeClipId: clip.id);
+    widget.onLayerChanged();
+  }
+
+  /// Drift-free & snap-safe Left-Edge Ripple Edit for Captions (fixes runaway collapse!)
+  void _applyCaptionLeftRipple({
+    required CaptionItem cap,
+    required double dx,
+    required double pps,
+  }) {
+    _rippleRawDeltaSec += dx / pps;
+    final initDur = _rippleInitEndSec - cap.startSec;
+    final maxDelta = math.max(0.0, initDur - 0.25);
+    final clampedRaw = _rippleRawDeltaSec.clamp(-99999.0, maxDelta).toDouble();
+
+    final targetEnd = _rippleInitEndSec - clampedRaw;
+    final snappedEnd = _snapTime(targetEnd, ignoreId: cap.id);
+    final snappedDelta =
+        (_rippleInitEndSec - snappedEnd).clamp(-99999.0, maxDelta).toDouble();
+    final stepDelta = snappedDelta - _rippleAppliedDeltaSec;
+    if (stepDelta.abs() < 0.0001) return;
+
+    final oldEnd = cap.endSec;
+    cap.endSec = (_rippleInitEndSec - snappedDelta)
+        .clamp(cap.startSec + 0.25, 99999.0)
+        .toDouble();
+    _rippleAppliedDeltaSec = snappedDelta;
+    _dragHud = (
+      xPx: cap.startSec * pps,
+      yPx: 4,
+      text:
+          'RIPPLE ${snappedDelta >= 0 ? "-" : "+"}${snappedDelta.abs().toStringAsFixed(2)}s',
+      isWarning: false,
+    );
+    widget.onRippleShift?.call(oldEnd, -stepDelta, excludeCaptionId: cap.id);
+    widget.onLayerChanged();
+  }
+
+  /// Drift-free & snap-safe Left-Edge Ripple Edit for Overlay/Audio Layers
+  void _applyLayerLeftRipple({
+    required TimelineLayer layer,
+    required double dx,
+    required double pps,
+  }) {
+    final isMedia = (layer.type == 'audio' || layer.type == 'video') &&
+        layer.sourceDurationSec > 0.2 &&
+        layer.sourceDurationSec < 10000.0;
+    _rippleRawDeltaSec += dx / pps;
+
+    final initDur = _rippleInitEndSec - layer.startSec;
+    final minDelta = isMedia ? -_rippleInitSourceOffset : -99999.0;
+    final maxDelta = math.max(minDelta, initDur - 0.4);
+    final clampedRaw = _rippleRawDeltaSec.clamp(minDelta, maxDelta).toDouble();
+
+    final targetEnd = _rippleInitEndSec - clampedRaw;
+    final snappedEnd = _snapTime(targetEnd, ignoreId: layer.id);
+    final snappedDelta =
+        (_rippleInitEndSec - snappedEnd).clamp(minDelta, maxDelta).toDouble();
+    final stepDelta = snappedDelta - _rippleAppliedDeltaSec;
+    if (stepDelta.abs() < 0.0001) return;
+
+    final oldEnd = layer.endSec;
+    if (isMedia) {
+      layer.sourceOffsetSec = (_rippleInitSourceOffset + snappedDelta)
+          .clamp(0.0, layer.sourceDurationSec)
+          .toDouble();
+    }
+    layer.endSec = (_rippleInitEndSec - snappedDelta)
+        .clamp(layer.startSec + 0.4, 99999.0)
+        .toDouble();
+    _rippleAppliedDeltaSec = snappedDelta;
+    _dragHud = (
+      xPx: layer.startSec * pps,
+      yPx: 4,
+      text:
+          'RIPPLE ${snappedDelta >= 0 ? "-" : "+"}${snappedDelta.abs().toStringAsFixed(2)}s • DUR ${(layer.endSec - layer.startSec).toStringAsFixed(2)}s',
+      isWarning: false,
+    );
+    widget.onRippleShift?.call(oldEnd, -stepDelta, excludeLayerId: layer.id);
+    widget.onLayerChanged();
+  }
+
   void _toggleSelectAllTimelineItems() {
     if (!mounted || widget.isProcessing) return;
-    final realLayers = widget.layers
-        .where((l) => l.type != 'empty_video' && l.type != 'empty_audio')
+    final unlockedCaps = _isTrackLocked('C1')
+        ? const <CaptionItem>[]
+        : widget.captions;
+    final unlockedExtraCaps = <String>[
+      for (final t in widget.extraCaptionTracks)
+        if (!_isTrackLocked(t.id))
+          for (final c in t.captions) c.id,
+    ];
+    final unlockedClips = widget.clips
+        .where((c) => !_isClipLockedForEdit(c))
         .toList();
-    final totalAvailable =
-        widget.captions.length + widget.clips.length + realLayers.length;
+    final unlockedLayers = widget.layers
+        .where((l) =>
+            l.type != 'empty_video' &&
+            l.type != 'empty_audio' &&
+            !_isTrackLocked(_trackTagForLayer(l)))
+        .toList();
+
+    final totalAvailable = unlockedCaps.length +
+        unlockedExtraCaps.length +
+        unlockedClips.length +
+        unlockedLayers.length;
     if (totalAvailable == 0) return;
 
     setState(() {
       if (_totalMultiSelected == totalAvailable) {
         _multiSelectedCaptionIds.clear();
+        _multiSelectedExtraCaptionIds.clear();
         _multiSelectedClipIds.clear();
         _multiSelectedLayerIds.clear();
       } else {
         _multiSelectedCaptionIds
           ..clear()
-          ..addAll(widget.captions.map((c) => c.id));
+          ..addAll(unlockedCaps.map((c) => c.id));
+        _multiSelectedExtraCaptionIds
+          ..clear()
+          ..addAll(unlockedExtraCaps);
         _multiSelectedClipIds
           ..clear()
-          ..addAll(widget.clips.map((c) => c.id));
+          ..addAll(unlockedClips.map((c) => c.id));
         _multiSelectedLayerIds
           ..clear()
-          ..addAll(realLayers.map((l) => l.id));
+          ..addAll(unlockedLayers.map((l) => l.id));
       }
     });
   }
@@ -436,25 +818,102 @@ class _TimelinePanelState extends State<TimelinePanel> {
     super.initState();
     _attachController(widget.controller);
     HardwareKeyboard.instance.addHandler(_handleTimelineKey);
-    _horizontalCtrl.addListener(_syncBottomScrollbar);
+    _horizontalCtrl.addListener(_onHorizontalScroll);
+  }
+
+  void _onHorizontalScroll() {
+    if (!mounted || !_horizontalCtrl.hasClients) return;
+    final offset = _horizontalCtrl.offset;
+    if ((_scrollOffsetNotifier.value - offset).abs() > 0.5) {
+      _scrollOffsetNotifier.value = offset;
+    }
+    _syncBottomScrollbar();
+    // Refresh viewport-culled items only once per 140px scrolled (margin is 320px so items never pop in late!)
+    if ((offset - _cullAnchorScrollX).abs() >= 140.0) {
+      setState(() => _cullAnchorScrollX = offset);
+    }
   }
 
   @override
   void didUpdateWidget(covariant TimelinePanel oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
-      oldWidget.controller?._detach();
+      oldWidget.controller?._detach(this);
       _attachController(widget.controller);
+    }
+
+    final liveSec = _scrubSec ?? (widget.currentPos.inMilliseconds / 1000.0);
+    if ((_playheadSecNotifier.value - liveSec).abs() > 0.0005) {
+      _playheadSecNotifier.value = liveSec;
+    }
+
+    // Reset local track states when switching to a different project/sequence
+    final switchedProject = oldWidget.previewPath != widget.previewPath &&
+        widget.previewPath != null;
+    if (switchedProject) {
+      _lockedTracks.clear();
+      _mutedAudioTracks.clear();
+      _soloAudioTrack = null;
+      _preMuteLayerVisibility.clear();
+      _preMuteClipMuted.clear();
+      _inPointSec = null;
+      _outPointSec = null;
+      _peakHoldLeft = 0.0;
+      _peakHoldRight = 0.0;
+      _multiSelectedCaptionIds.clear();
+      _multiSelectedExtraCaptionIds.clear();
+      _multiSelectedClipIds.clear();
+      _multiSelectedLayerIds.clear();
+    } else {
+      final clipIds = widget.clips.map((c) => c.id).toSet();
+      final layerIds = widget.layers.map((l) => l.id).toSet();
+      final capIds = widget.captions.map((c) => c.id).toSet();
+      final extraCapIds = {
+        for (final t in widget.extraCaptionTracks)
+          for (final c in t.captions) c.id,
+      };
+      _multiSelectedClipIds.retainAll(clipIds);
+      _multiSelectedLayerIds.retainAll(layerIds);
+      _multiSelectedCaptionIds.retainAll(capIds);
+      _multiSelectedExtraCaptionIds.retainAll(extraCapIds);
+    }
+
+    // Decay peak hold when paused
+    if (!widget.isPlaying) {
+      _peakHoldLeft = 0.0;
+      _peakHoldRight = 0.0;
+    }
+
+    // Auto-Scroll Playhead Page-Follow during playback
+    if (widget.isPlaying &&
+        _followPlayhead &&
+        _scrubSec == null &&
+        _horizontalCtrl.hasClients) {
+      final pps = widget.pixelsPerSecond.clamp(_minPps, _maxPps);
+      final playheadX = liveSec * pps;
+      final offset = _horizontalCtrl.offset;
+      final viewW = _horizontalCtrl.position.viewportDimension;
+      if (playheadX > offset + viewW - 36.0 || playheadX < offset) {
+        final target = (playheadX - viewW * 0.15)
+            .clamp(0.0, _horizontalCtrl.position.maxScrollExtent)
+            .toDouble();
+        _horizontalCtrl.jumpTo(target);
+      }
     }
   }
 
   @override
   void dispose() {
-    widget.controller?._detach();
-    _horizontalCtrl.removeListener(_syncBottomScrollbar);
+    widget.controller?._detach(this);
+    _horizontalCtrl.removeListener(_onHorizontalScroll);
     HardwareKeyboard.instance.removeHandler(_handleTimelineKey);
     _horizontalCtrl.dispose();
     _verticalCtrl.dispose();
+    _playheadSecNotifier.dispose();
+    _razorHoverNotifier.dispose();
+    _scrollbarNotifier.dispose();
+    _scrollOffsetNotifier.dispose();
+    _isRazorOverTracksNotifier.dispose();
     super.dispose();
   }
 
@@ -465,16 +924,15 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final viewExtent = pos.viewportDimension;
     final totalExtent = maxExtent + viewExtent;
     final thumb = totalExtent > 0
-        ? (viewExtent / totalExtent).clamp(0.12, 1.0)
+        ? (viewExtent / totalExtent).clamp(0.08, 1.0)
         : 1.0;
     final ratio =
         maxExtent > 0 ? (pos.pixels / maxExtent).clamp(0.0, 1.0) : 0.0;
-    if ((thumb - _hThumbRatio).abs() > 0.005 ||
-        (ratio - _hScrollRatio).abs() > 0.005) {
-      setState(() {
-        _hThumbRatio = thumb;
-        _hScrollRatio = ratio;
-      });
+    if ((thumb - _hThumbRatio).abs() > 0.002 ||
+        (ratio - _hScrollRatio).abs() > 0.002) {
+      _hThumbRatio = thumb;
+      _hScrollRatio = ratio;
+      _scrollbarNotifier.value = (ratio: ratio, thumb: thumb);
     }
   }
 
@@ -569,20 +1027,47 @@ class _TimelinePanelState extends State<TimelinePanel> {
   }
 
   bool _handleTimelineKey(KeyEvent event) {
-    if (widget.isProcessing) return false;
+    if (!mounted || widget.isProcessing) return false;
 
-    // Immediately repaint Razor Blade cursor (Red <-> Yellow ALL-Tracks) when Shift is pressed/released!
+    // Immediately repaint Razor Blade cursor (Red <-> Yellow ALL-Tracks) via ValueNotifier (no full rebuild!)
     if ((event is KeyDownEvent || event is KeyUpEvent) &&
         _activeTool == _TimelineTool.razor &&
-        _razorHoverPos != null &&
+        _razorHoverNotifier.value != null &&
         (event.logicalKey == LogicalKeyboardKey.shiftLeft ||
             event.logicalKey == LogicalKeyboardKey.shiftRight)) {
-      setState(() {});
+      final cur = _razorHoverNotifier.value!;
+      _razorHoverNotifier.value = (pos: cur.pos, sec: cur.sec);
       return false;
     }
 
     if (event is! KeyDownEvent) return false;
     if (_isTypingInTextField()) return false;
+
+    final isAlt = HardwareKeyboard.instance.isAltPressed;
+    final isShift = HardwareKeyboard.instance.isShiftPressed;
+    final isCtrl = HardwareKeyboard.instance.isControlPressed;
+
+    // Premiere / DaVinci In & Out Points (I / O / Alt+X)
+    if (!isCtrl && !isAlt && event.logicalKey == LogicalKeyboardKey.keyI) {
+      _setInPointAtPlayhead();
+      return true;
+    }
+    if (!isCtrl && !isAlt && event.logicalKey == LogicalKeyboardKey.keyO) {
+      _setOutPointAtPlayhead();
+      return true;
+    }
+    if (isAlt && event.logicalKey == LogicalKeyboardKey.keyX) {
+      _clearInOutPoints();
+      return true;
+    }
+
+    // Precision Frame Nudge (Alt+Left/Right = 1 frame, Alt+Shift+Left/Right = 5 frames)
+    if (isAlt && event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+      return _nudgeSelectedByFrames(isShift ? -5 : -1);
+    }
+    if (isAlt && event.logicalKey == LogicalKeyboardKey.arrowRight) {
+      return _nudgeSelectedByFrames(isShift ? 5 : 1);
+    }
 
     if (_totalMultiSelected > 0 &&
         event.logicalKey == LogicalKeyboardKey.escape) {
@@ -597,40 +1082,62 @@ class _TimelinePanelState extends State<TimelinePanel> {
     if (_totalMultiSelected > 0) {
       setState(() {
         _multiSelectedCaptionIds.clear();
+        _multiSelectedExtraCaptionIds.clear();
         _multiSelectedClipIds.clear();
         _multiSelectedLayerIds.clear();
       });
     }
   }
 
-  /// Requests real FFmpeg audio waveform peaks asynchronously (cached once per file path)
+  /// Requests real FFmpeg audio waveform peaks asynchronously (cached once per file path, retries up to 2x on error)
   List<double>? _waveformPeaksFor(String mediaPath) {
     if (mediaPath.isEmpty || FFmpegService.isImageFile(mediaPath)) return null;
     final cached = FFmpegService.getCachedWaveformPeaks(mediaPath);
     if (cached != null) return cached;
-    if (!_waveformRequestedPaths.contains(mediaPath)) {
+    final attempts = _waveformAttempts[mediaPath] ?? 0;
+    if (!_waveformRequestedPaths.contains(mediaPath) && attempts < 2) {
       _waveformRequestedPaths.add(mediaPath);
+      _waveformAttempts[mediaPath] = attempts + 1;
       FFmpegService.extractAudioWaveformPeaks(mediaPath).then((_) {
+        final loaded = FFmpegService.getCachedWaveformPeaks(mediaPath);
+        if (loaded == null || loaded.isEmpty) {
+          _waveformRequestedPaths.remove(mediaPath);
+        }
         if (mounted) setState(() {});
+      }, onError: (_) {
+        _waveformRequestedPaths.remove(mediaPath);
       });
     }
     return null;
   }
 
-  /// Selects clicked item AND every clip/layer/caption starting at or after [fromSec] (Premiere Pro 'A' Tool!)
+  /// Selects clicked item AND every UNLOCKED clip/layer/caption starting at or after [fromSec] (Premiere Pro 'A' Tool!)
   void _selectAllForwardFrom(double fromSec) {
     final nextClips = <String>{};
     final nextLayers = <String>{};
     final nextCaps = <String>{};
+    final nextExtraCaps = <String>{};
     for (final c in widget.clips) {
-      if (c.startSec >= fromSec - 0.05) nextClips.add(c.id);
+      if (!_isClipLockedForEdit(c) && c.startSec >= fromSec - 0.05) {
+        nextClips.add(c.id);
+      }
     }
     for (final l in widget.layers) {
       if (l.type == 'empty_video' || l.type == 'empty_audio') continue;
-      if (l.startSec >= fromSec - 0.05) nextLayers.add(l.id);
+      if (!_isTrackLocked(_trackTagForLayer(l)) && l.startSec >= fromSec - 0.05) {
+        nextLayers.add(l.id);
+      }
     }
-    for (final cap in widget.captions) {
-      if (cap.startSec >= fromSec - 0.05) nextCaps.add(cap.id);
+    if (!_isTrackLocked('C1')) {
+      for (final cap in widget.captions) {
+        if (cap.startSec >= fromSec - 0.05) nextCaps.add(cap.id);
+      }
+    }
+    for (final track in widget.extraCaptionTracks) {
+      if (_isTrackLocked(track.id)) continue;
+      for (final cap in track.captions) {
+        if (cap.startSec >= fromSec - 0.05) nextExtraCaps.add(cap.id);
+      }
     }
     setState(() {
       _multiSelectedClipIds
@@ -642,14 +1149,17 @@ class _TimelinePanelState extends State<TimelinePanel> {
       _multiSelectedCaptionIds
         ..clear()
         ..addAll(nextCaps);
+      _multiSelectedExtraCaptionIds
+        ..clear()
+        ..addAll(nextExtraCaps);
     });
   }
 
-  /// Triggers Ripple Delete on currently selected clip or layer (Shift+Delete)
+  /// Triggers Ripple Delete on currently selected unlocked clip or layer (Shift+Delete)
   bool _triggerRippleDeleteCurrent() {
     if (widget.selectedClipId != null && widget.onRippleDeleteClip != null) {
       for (final c in widget.clips) {
-        if (c.id == widget.selectedClipId) {
+        if (c.id == widget.selectedClipId && !_isClipLockedForEdit(c)) {
           widget.onRippleDeleteClip!(c);
           return true;
         }
@@ -657,7 +1167,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
     }
     if (widget.selectedLayerId != null && widget.onRippleDeleteLayer != null) {
       for (int i = 0; i < widget.layers.length; i++) {
-        if (widget.layers[i].id == widget.selectedLayerId) {
+        final l = widget.layers[i];
+        if (l.id == widget.selectedLayerId &&
+            !_isTrackLocked(_trackTagForLayer(l))) {
           widget.onRippleDeleteLayer!(i);
           return true;
         }
@@ -666,7 +1178,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
     if (_multiSelectedClipIds.length == 1 && widget.onRippleDeleteClip != null) {
       final cid = _multiSelectedClipIds.first;
       for (final c in widget.clips) {
-        if (c.id == cid) {
+        if (c.id == cid && !_isClipLockedForEdit(c)) {
           _clearMultiSelection();
           widget.onRippleDeleteClip!(c);
           return true;
@@ -712,8 +1224,17 @@ class _TimelinePanelState extends State<TimelinePanel> {
   }
 
   /// Toggles Audio Track M (Mute) & S (Solo) right from Premiere-style track headers!
-  void _toggleAudioTrackMute(String tag, List<MapEntry<int, TimelineLayer>> laneEntries) {
-    final nowMuted = !_mutedAudioTracks.contains(tag);
+  /// Preserves individual clip/layer mute states and prevents double-click unmute bugs.
+  void _toggleAudioTrackMute(
+    String tag,
+    List<MapEntry<int, TimelineLayer>> laneEntries,
+  ) {
+    final currentlyMuted = _mutedAudioTracks.contains(tag) ||
+        (tag != 'A1' &&
+            laneEntries.isNotEmpty &&
+            !laneEntries.any((e) => e.value.isVisible));
+    final nowMuted = !currentlyMuted;
+
     setState(() {
       if (nowMuted) {
         _mutedAudioTracks.add(tag);
@@ -721,24 +1242,33 @@ class _TimelinePanelState extends State<TimelinePanel> {
         _mutedAudioTracks.remove(tag);
       }
     });
+
     if (tag == 'A1') {
       for (final c in widget.clips) {
-        if (c.hasAudio && c.isAudioMuted != nowMuted) {
+        if (!c.hasAudio) continue;
+        if (nowMuted) {
+          _preMuteClipMuted.putIfAbsent(c.id, () => c.isAudioMuted);
+        }
+        final targetMuted =
+            nowMuted ? true : (_preMuteClipMuted.remove(c.id) ?? false);
+        if (c.isAudioMuted != targetMuted) {
           if (widget.onToggleClipMute != null) {
             widget.onToggleClipMute!(c);
           } else {
-            c.isAudioMuted = nowMuted;
+            c.isAudioMuted = targetMuted;
           }
         }
       }
-      for (final e in laneEntries) {
-        if (e.value.isVisible == nowMuted) {
+    }
+    for (final e in laneEntries) {
+      if (nowMuted) {
+        _preMuteLayerVisibility.putIfAbsent(e.value.id, () => e.value.isVisible);
+        if (e.value.isVisible) {
           widget.onToggleVisibility(e.key);
         }
-      }
-    } else {
-      for (final e in laneEntries) {
-        if (e.value.isVisible == nowMuted) {
+      } else {
+        final restore = _preMuteLayerVisibility.remove(e.value.id) ?? true;
+        if (e.value.isVisible != restore) {
           widget.onToggleVisibility(e.key);
         }
       }
@@ -753,9 +1283,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final soloTag = _soloAudioTrack;
     for (final c in widget.clips) {
       if (!c.hasAudio) continue;
+      if (soloTag != null) {
+        _preMuteClipMuted.putIfAbsent(c.id, () => c.isAudioMuted);
+      }
       final shouldMute = soloTag != null
           ? soloTag != 'A1'
-          : _mutedAudioTracks.contains('A1');
+          : (_mutedAudioTracks.contains('A1') ||
+              (_preMuteClipMuted.remove(c.id) ?? false));
       if (c.isAudioMuted != shouldMute) {
         if (widget.onToggleClipMute != null) {
           widget.onToggleClipMute!(c);
@@ -768,9 +1302,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
       final l = widget.layers[i];
       if (l.type != 'audio') continue;
       final lTag = l.position == 'a1' ? 'A1' : 'A${l.trackLane + 2}';
+      if (soloTag != null) {
+        _preMuteLayerVisibility.putIfAbsent(l.id, () => l.isVisible);
+      }
       final shouldBeVisible = soloTag != null
           ? lTag == soloTag
-          : !_mutedAudioTracks.contains(lTag);
+          : (!_mutedAudioTracks.contains(lTag) &&
+              (_preMuteLayerVisibility.remove(l.id) ?? true));
       if (l.isVisible != shouldBeVisible) {
         widget.onToggleVisibility(i);
       }
@@ -778,7 +1316,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
     widget.onLayerChanged();
   }
 
-  /// Samples real FFmpeg audio amplitude (0.0..1.0) at [atSec] across active V1/A1 & Audio layers for the Live Stereo Meter!
+  /// Samples real FFmpeg audio amplitude (0.0..1.0) at [atSec] across active V1/A1 & Audio layers (speed-accurate!).
   double _sampleLiveAudioLevel(double atSec) {
     if (!widget.isPlaying) return 0.0;
     double peak = 0.0;
@@ -788,10 +1326,12 @@ class _TimelinePanelState extends State<TimelinePanel> {
       if (atSec >= c.startSec && atSec <= c.endSec) {
         final peaks = _waveformPeaksFor(c.path);
         if (peaks != null && peaks.isNotEmpty && c.sourceDurationSec > 0.2) {
-          final frac = ((atSec - c.startSec + c.trimStartSec) /
-                  c.sourceDurationSec)
-              .clamp(0.0, 0.999);
-          final idx = (frac * peaks.length).floor().clamp(0, peaks.length - 1);
+          final sp = _safeClipSpeed(c);
+          final frac = (((atSec - c.startSec) * sp) + c.trimStartSec) /
+              c.sourceDurationSec;
+          final idx = (frac.clamp(0.0, 0.999) * peaks.length)
+              .floor()
+              .clamp(0, peaks.length - 1);
           final v = (peaks[idx] * c.volume).clamp(0.0, 1.0).toDouble();
           if (v > peak) peak = v;
         }
@@ -814,7 +1354,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
     return peak.clamp(0.0, 1.0).toDouble();
   }
 
-  /// Snaps a Razor click/hover timestamp to Playhead, Markers & Clip edges when Snap [S] is ON (hold Ctrl to bypass).
+  /// Snaps a Razor click/hover timestamp to Playhead, Markers, In/Out & Clip edges when Snap [S] is ON (hold Ctrl to bypass).
   double _snapRazorTime(double rawSec) {
     final safeRaw = rawSec.clamp(0.0, widget.totalSec).toDouble();
     if (!_snapEnabled || HardwareKeyboard.instance.isControlPressed) {
@@ -838,24 +1378,26 @@ class _TimelinePanelState extends State<TimelinePanel> {
   String _activeToolHintText() {
     switch (_activeTool) {
       case _TimelineTool.razor:
-        return 'Click to split clip into two [C]. Alt overrides a link. Use Shift for all tracks. Hold Ctrl to bypass snap. Press V for Select.';
+        return 'Razor [C]: Click clip/layer to split. Hold Shift to cut ALL tracks. Hold Ctrl to bypass snap. Press V for Select.';
       case _TimelineTool.rippleEdit:
-        return 'Ripple Edit Tool [B]: Drag any clip/layer left or right edge to trim AND automatically close gaps or shift downstream clips! Press V for Select.';
+        return 'Ripple Edit [B]: Drag any clip/layer/caption edge to trim AND shift downstream items with zero gaps. Press V for Select.';
       case _TimelineTool.trackForward:
-        return 'Track Select Forward [A]: Click any clip to select it & everything ahead, then drag all together. Press V for Select.';
+        return 'Track Select Forward [A]: Click any unlocked item to select it & everything ahead, then drag together. Press V for Select.';
       case _TimelineTool.hand:
-        return 'Hand Tool [H]: Click & drag anywhere on Timeline to pan smoothly. Press V for Select.';
+        return 'Hand Tool [H]: Click & drag anywhere (including over clips) to pan smoothly. Press V for Select.';
       case _TimelineTool.type:
         return 'Type Tool [T]: Click anywhere on the Timeline to drop a new Text layer at that exact time. Press V for Select.';
       case _TimelineTool.select:
-        return '[V] Select • [A] Track Fwd • [B] Ripple • [C] Razor • [H] Hand • [T] Type • [S] Snap • [Ctrl+D] Default Transition • [Ctrl+K] Split • [Shift+Del] Ripple Del';
+        return '[V] Select • [A] Track Fwd • [B] Ripple • [C] Razor • [H] Hand • [T] Type • [I/O] In/Out • [Alt+←/→] Nudge • [Ctrl+Scroll] Zoom • [Shift+Del] Ripple Del';
     }
   }
 
   void _deleteMultiSelected() {
     if (_totalMultiSelected == 0 || widget.isProcessing) return;
 
-    if (_multiSelectedCaptionIds.isNotEmpty && widget.onDeleteCaption != null) {
+    if (_multiSelectedCaptionIds.isNotEmpty &&
+        !_isTrackLocked('C1') &&
+        widget.onDeleteCaption != null) {
       final toDelete = widget.captions
           .where((c) => _multiSelectedCaptionIds.contains(c.id))
           .toList();
@@ -864,9 +1406,23 @@ class _TimelinePanelState extends State<TimelinePanel> {
       }
     }
 
+    if (_multiSelectedExtraCaptionIds.isNotEmpty &&
+        widget.onDeleteExtraCaption != null) {
+      for (final track in widget.extraCaptionTracks) {
+        if (_isTrackLocked(track.id)) continue;
+        final toDelete = track.captions
+            .where((c) => _multiSelectedExtraCaptionIds.contains(c.id))
+            .toList();
+        for (final cap in toDelete) {
+          widget.onDeleteExtraCaption!(track.id, cap);
+        }
+      }
+    }
+
     if (_multiSelectedClipIds.isNotEmpty) {
       final toDelete = widget.clips
-          .where((c) => _multiSelectedClipIds.contains(c.id))
+          .where((c) =>
+              _multiSelectedClipIds.contains(c.id) && !_isClipLockedForEdit(c))
           .toList();
       for (final clip in toDelete) {
         widget.onDeleteClip(clip);
@@ -875,7 +1431,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
 
     if (_multiSelectedLayerIds.isNotEmpty) {
       for (int i = widget.layers.length - 1; i >= 0; i--) {
-        if (_multiSelectedLayerIds.contains(widget.layers[i].id)) {
+        final l = widget.layers[i];
+        if (_multiSelectedLayerIds.contains(l.id) &&
+            !_isTrackLocked(_trackTagForLayer(l))) {
           widget.onDeleteLayer(i);
         }
       }
@@ -884,18 +1442,27 @@ class _TimelinePanelState extends State<TimelinePanel> {
     _clearMultiSelection();
   }
 
-  void _zoomByFactor(double factor) {
+  void _zoomByFactor(double factor, {double? anchorViewportX}) {
     final oldPps = widget.pixelsPerSecond.clamp(_minPps, _maxPps);
     final nextPps = (oldPps * factor).clamp(_minPps, _maxPps);
-    final anchorSec =
-        _scrubSec ?? (widget.currentPos.inMilliseconds / 1000.0);
     final oldOffset = _horizontalCtrl.hasClients ? _horizontalCtrl.offset : 0.0;
-    final playheadViewportX = (anchorSec * oldPps) - oldOffset;
+
+    final double anchorX;
+    final double anchorSec;
+    final resolvedViewportX = anchorViewportX ?? _lastPointerViewportX;
+    if (resolvedViewportX != null) {
+      anchorX = resolvedViewportX.clamp(0.0, _lastViewportWidth);
+      anchorSec = ((oldOffset + anchorX) / oldPps).clamp(0.0, 99999.0);
+    } else {
+      anchorSec = _playheadSecNotifier.value;
+      anchorX = ((anchorSec * oldPps) - oldOffset)
+          .clamp(40.0, math.max(40.0, _lastViewportWidth - 40.0));
+    }
+
     widget.onZoomChanged(nextPps);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_horizontalCtrl.hasClients) {
-        final targetOffset = ((anchorSec * nextPps) -
-                playheadViewportX.clamp(40.0, _lastViewportWidth - 40.0))
+        final targetOffset = ((anchorSec * nextPps) - anchorX)
             .clamp(0.0, _horizontalCtrl.position.maxScrollExtent)
             .toDouble();
         _horizontalCtrl.jumpTo(targetOffset);
@@ -957,6 +1524,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
       if (mk.id == ignoreId) continue;
       candidates.add(mk.timeSec);
     }
+    if (_inPointSec != null) candidates.add(_inPointSec!);
+    if (_outPointSec != null) candidates.add(_outPointSec!);
     return candidates;
   }
 
@@ -1072,16 +1641,53 @@ class _TimelinePanelState extends State<TimelinePanel> {
     return 0;
   }
 
-  /// Moves ALL multi-selected clips, layers & captions together in lockstep!
+  /// Moves ALL unlocked multi-selected clips, layers & captions together in lockstep!
   void _shiftAllMultiSelected(double deltaSec) {
     if (deltaSec.abs() < 0.0001) return;
+    double earliest = double.infinity;
     for (final c in widget.clips) {
-      if (_multiSelectedClipIds.contains(c.id)) {
+      if (_multiSelectedClipIds.contains(c.id) &&
+          !_isClipLockedForEdit(c) &&
+          c.startSec < earliest) {
+        earliest = c.startSec;
+      }
+    }
+    for (final l in widget.layers) {
+      if (_multiSelectedLayerIds.contains(l.id) &&
+          !_isTrackLocked(_trackTagForLayer(l)) &&
+          l.startSec < earliest) {
+        earliest = l.startSec;
+      }
+    }
+    if (!_isTrackLocked('C1')) {
+      for (final cap in widget.captions) {
+        if (_multiSelectedCaptionIds.contains(cap.id) &&
+            cap.startSec < earliest) {
+          earliest = cap.startSec;
+        }
+      }
+    }
+    for (final track in widget.extraCaptionTracks) {
+      if (_isTrackLocked(track.id)) continue;
+      for (final cap in track.captions) {
+        if (_multiSelectedExtraCaptionIds.contains(cap.id) &&
+            cap.startSec < earliest) {
+          earliest = cap.startSec;
+        }
+      }
+    }
+    if (earliest.isInfinite) return;
+    if (earliest + deltaSec < 0.0) deltaSec = -earliest;
+    if (deltaSec.abs() < 0.0001) return;
+
+    for (final c in widget.clips) {
+      if (_multiSelectedClipIds.contains(c.id) && !_isClipLockedForEdit(c)) {
         c.startSec = (c.startSec + deltaSec).clamp(0.0, 99999.0).toDouble();
       }
     }
     for (final l in widget.layers) {
-      if (_multiSelectedLayerIds.contains(l.id)) {
+      if (_multiSelectedLayerIds.contains(l.id) &&
+          !_isTrackLocked(_trackTagForLayer(l))) {
         if (l.type == 'nest') {
           l.shiftTiming(deltaSec);
         } else {
@@ -1092,12 +1698,25 @@ class _TimelinePanelState extends State<TimelinePanel> {
         }
       }
     }
-    for (final cap in widget.captions) {
-      if (_multiSelectedCaptionIds.contains(cap.id)) {
-        final dur = cap.durationSec;
-        final ns = (cap.startSec + deltaSec).clamp(0.0, 99999.0).toDouble();
-        cap.startSec = ns;
-        cap.endSec = ns + dur;
+    if (!_isTrackLocked('C1')) {
+      for (final cap in widget.captions) {
+        if (_multiSelectedCaptionIds.contains(cap.id)) {
+          final dur = cap.durationSec;
+          final ns = (cap.startSec + deltaSec).clamp(0.0, 99999.0).toDouble();
+          cap.startSec = ns;
+          cap.endSec = ns + dur;
+        }
+      }
+    }
+    for (final track in widget.extraCaptionTracks) {
+      if (_isTrackLocked(track.id)) continue;
+      for (final cap in track.captions) {
+        if (_multiSelectedExtraCaptionIds.contains(cap.id)) {
+          final dur = cap.durationSec;
+          final ns = (cap.startSec + deltaSec).clamp(0.0, 99999.0).toDouble();
+          cap.startSec = ns;
+          cap.endSec = ns + dur;
+        }
       }
     }
     widget.onLayerChanged();
@@ -1106,8 +1725,17 @@ class _TimelinePanelState extends State<TimelinePanel> {
   void _clearSnapLine() {
     _dragRawStartSec = null;
     _trimRawEdgeSec = null;
-    if (_activeSnapLineX != null) {
-      setState(() => _activeSnapLineX = null);
+    _activeInteractingItemId = null;
+    _rippleRawDeltaSec = 0.0;
+    _rippleAppliedDeltaSec = 0.0;
+    if (_activeSnapLineX != null ||
+        _dragHud != null ||
+        _overlapWarningSpan != null) {
+      setState(() {
+        _activeSnapLineX = null;
+        _dragHud = null;
+        _overlapWarningSpan = null;
+      });
     }
   }
 
@@ -1124,7 +1752,10 @@ class _TimelinePanelState extends State<TimelinePanel> {
       });
     } else if (isCtrl) {
       final factor = event.scrollDelta.dy > 0 ? 0.82 : 1.22;
-      _zoomByFactor(factor);
+      final viewportX = (event.localPosition.dx - _trackHeaderWidth)
+          .clamp(0.0, _lastViewportWidth);
+      _lastPointerViewportX = viewportX;
+      _zoomByFactor(factor, anchorViewportX: viewportX);
     } else if (_horizontalCtrl.hasClients) {
       final scrollAmount = event.scrollDelta.dx.abs() > 0.1
           ? event.scrollDelta.dx
@@ -1138,13 +1769,28 @@ class _TimelinePanelState extends State<TimelinePanel> {
 
   void _handlePanZoomStart(PointerPanZoomStartEvent event) {
     _isTrackpadPanZooming = true;
-    _pinchStartPps = widget.pixelsPerSecond;
+    _pinchStartPps = widget.pixelsPerSecond.clamp(_minPps, _maxPps);
+    final oldOffset = _horizontalCtrl.hasClients ? _horizontalCtrl.offset : 0.0;
+    _pinchAnchorViewportX = (event.localPosition.dx - _trackHeaderWidth)
+        .clamp(0.0, _lastViewportWidth);
+    _pinchAnchorSec = ((oldOffset + _pinchAnchorViewportX) / _pinchStartPps)
+        .clamp(0.0, 99999.0);
   }
 
   void _handlePanZoomUpdate(PointerPanZoomUpdateEvent event) {
     if ((event.scale - 1.0).abs() > 0.015) {
       final nextPps = (_pinchStartPps * event.scale).clamp(_minPps, _maxPps);
       widget.onZoomChanged(nextPps);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_horizontalCtrl.hasClients) {
+          final targetOffset =
+              ((_pinchAnchorSec * nextPps) - _pinchAnchorViewportX)
+                  .clamp(0.0, _horizontalCtrl.position.maxScrollExtent)
+                  .toDouble();
+          _horizontalCtrl.jumpTo(targetOffset);
+        }
+        _syncBottomScrollbar();
+      });
     } else if (event.panDelta.dx.abs() > 0.1 && _horizontalCtrl.hasClients) {
       final target = (_horizontalCtrl.offset - event.panDelta.dx)
           .clamp(0.0, _horizontalCtrl.position.maxScrollExtent);
@@ -1164,31 +1810,52 @@ class _TimelinePanelState extends State<TimelinePanel> {
   ) {
     if (_marqueeStart == null || _marqueeCurrent == null) return;
     final rect = Rect.fromPoints(_marqueeStart!, _marqueeCurrent!);
-    final pps = widget.pixelsPerSecond;
+    final pps = widget.pixelsPerSecond.clamp(_minPps, _maxPps);
 
     final nextCaps = <String>{};
+    final nextExtraCaps = <String>{};
     final nextClips = <String>{};
     final nextLayers = <String>{};
 
     const capTop = _rulerHeight;
     final capBottom = capTop + _captionTrackHeight;
-    for (final cap in widget.captions) {
-      final itemRect = Rect.fromLTRB(
-        cap.startSec * pps,
-        capTop + 2,
-        math.max(cap.endSec * pps, cap.startSec * pps + 20.0),
-        capBottom - 2,
-      );
-      if (rect.overlaps(itemRect)) {
-        nextCaps.add(cap.id);
+    if (!_isTrackLocked('C1')) {
+      for (final cap in widget.captions) {
+        final itemRect = Rect.fromLTRB(
+          cap.startSec * pps,
+          capTop + 2,
+          math.max(cap.endSec * pps, cap.startSec * pps + 20.0),
+          capBottom - 2,
+        );
+        if (rect.overlaps(itemRect)) {
+          nextCaps.add(cap.id);
+        }
       }
     }
 
-    double yCursor = capBottom + (widget.extraCaptionTracks.length * _captionTrackHeight);
+    double yCursor = capBottom;
+    for (final track in widget.extraCaptionTracks) {
+      if (!_isTrackLocked(track.id)) {
+        for (final cap in track.captions) {
+          final itemRect = Rect.fromLTRB(
+            cap.startSec * pps,
+            yCursor + 2,
+            math.max(cap.endSec * pps, cap.startSec * pps + 20.0),
+            yCursor + _captionTrackHeight - 2,
+          );
+          if (rect.overlaps(itemRect)) {
+            nextExtraCaps.add(cap.id);
+          }
+        }
+      }
+      yCursor += _captionTrackHeight;
+    }
+
     for (final laneEntries in visualLanes) {
       for (final entry in laneEntries) {
         final layer = entry.value;
-        if (layer.type != 'empty_video') {
+        if (layer.type != 'empty_video' &&
+            !_isTrackLocked(_trackTagForLayer(layer))) {
           final itemRect = Rect.fromLTRB(
             layer.startSec * pps,
             yCursor + 2,
@@ -1204,30 +1871,35 @@ class _TimelinePanelState extends State<TimelinePanel> {
     }
 
     final v1Top = yCursor;
-    final a1Top = v1Top + _trackHeight;
+    final v1Bottom = v1Top + _trackHeight;
+    final a1Top = v1Bottom;
     final a1Bottom = v1Top + (_trackHeight * 2);
     for (final clip in widget.clips) {
+      if (_isClipLockedForEdit(clip)) continue;
+      final clipBottom = clip.hasAudio ? (a1Bottom - 2) : (v1Bottom - 2);
       final itemRect = Rect.fromLTRB(
         clip.startSec * pps,
         v1Top + 2,
         math.max(clip.endSec * pps, clip.startSec * pps + 36.0),
-        a1Bottom - 2,
+        clipBottom,
       );
       if (rect.overlaps(itemRect)) {
         nextClips.add(clip.id);
       }
     }
 
-    for (final entry in a1AudioEntries) {
-      final layer = entry.value;
-      final itemRect = Rect.fromLTRB(
-        layer.startSec * pps,
-        a1Top + 2,
-        math.max(layer.endSec * pps, layer.startSec * pps + 36.0),
-        a1Bottom - 2,
-      );
-      if (rect.overlaps(itemRect)) {
-        nextLayers.add(layer.id);
+    if (!_isTrackLocked('A1')) {
+      for (final entry in a1AudioEntries) {
+        final layer = entry.value;
+        final itemRect = Rect.fromLTRB(
+          layer.startSec * pps,
+          a1Top + 2,
+          math.max(layer.endSec * pps, layer.startSec * pps + 36.0),
+          a1Bottom - 2,
+        );
+        if (rect.overlaps(itemRect)) {
+          nextLayers.add(layer.id);
+        }
       }
     }
 
@@ -1235,7 +1907,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
     for (final laneEntries in audioLanes) {
       for (final entry in laneEntries) {
         final layer = entry.value;
-        if (layer.type != 'empty_audio') {
+        if (layer.type != 'empty_audio' &&
+            !_isTrackLocked(_trackTagForLayer(layer))) {
           final itemRect = Rect.fromLTRB(
             layer.startSec * pps,
             yCursor + 2,
@@ -1254,6 +1927,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
       _multiSelectedCaptionIds
         ..clear()
         ..addAll(nextCaps);
+      _multiSelectedExtraCaptionIds
+        ..clear()
+        ..addAll(nextExtraCaps);
       _multiSelectedClipIds
         ..clear()
         ..addAll(nextClips);
@@ -1309,7 +1985,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
           child: Row(children: [
             Icon(Icons.content_cut_rounded, size: 15, color: Color(0xFF06B6D4)),
             SizedBox(width: 8),
-            Text('Split at Playhead (Ctrl+B)', style: TextStyle(fontSize: 12)),
+            Text('Split at Playhead (Ctrl+K)', style: TextStyle(fontSize: 12)),
           ]),
         ),
         if (target == 'video' &&
@@ -1462,7 +2138,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
         ),
       ],
     );
-    if (choice == null || widget.isProcessing) return;
+    if (!mounted || choice == null || widget.isProcessing) return;
     switch (choice) {
       case 'sync_dialog':
         final cIds = _multiSelectedClipIds.isNotEmpty
@@ -1591,6 +2267,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
         ),
       ],
     );
+    if (!mounted || choice == null) return;
     if (choice == 'jump') {
       widget.onSeek(cap.startSec);
     } else if (choice == 'select_all_caps') {
@@ -1799,6 +2476,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
         ),
       ],
     );
+    if (!mounted || choice == null) return;
     if (choice == 'remove_green_layer') {
       widget.onRemoveLayerGreenScreen?.call(idx);
     } else if (choice == 'unnest') {
@@ -1882,6 +2560,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
         ),
       ],
     );
+    if (!mounted || choice == null) return;
     if (choice == 'jump') {
       widget.onSeek(marker.timeSec);
     } else if (choice == 'edit') {
@@ -2481,6 +3160,89 @@ class _TimelinePanelState extends State<TimelinePanel> {
                               ),
                             ),
                           ),
+                          const SizedBox(width: 5),
+                          Tooltip(
+                            message:
+                                'Auto-Scroll Timeline to Follow Playhead During Playback',
+                            child: InkWell(
+                              onTap: () => setState(
+                                  () => _followPlayhead = !_followPlayhead),
+                              borderRadius: BorderRadius.circular(4),
+                              child: Container(
+                                height: 20,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 6),
+                                decoration: BoxDecoration(
+                                  color: _followPlayhead
+                                      ? th.accent.withAlpha(28)
+                                      : th.bgSurface,
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(
+                                    color: _followPlayhead
+                                        ? th.accent.withAlpha(115)
+                                        : th.border,
+                                  ),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Icon(Icons.my_location_rounded,
+                                        size: 10.5,
+                                        color: _followPlayhead
+                                            ? th.accentSoft
+                                            : th.textMuted),
+                                    const SizedBox(width: 3),
+                                    Text('Follow',
+                                        style: TextStyle(
+                                            fontSize: 10,
+                                            color: _followPlayhead
+                                                ? th.textPrimary
+                                                : th.textMuted)),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          if (_inPointSec != null || _outPointSec != null) ...[
+                            const SizedBox(width: 5),
+                            Tooltip(
+                              message:
+                                  'Work Area In/Out [I / O] — Click X or Alt+X to Clear',
+                              child: Container(
+                                height: 20,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 6),
+                                decoration: BoxDecoration(
+                                  color:
+                                      const Color(0xFF06B6D4).withAlpha(32),
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(
+                                    color:
+                                        const Color(0xFF22D3EE).withAlpha(140),
+                                  ),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Text(
+                                      'I:${_inPointSec != null ? _formatShortTime(Duration(milliseconds: (_inPointSec! * 1000).round())) : "--"} '
+                                      'O:${_outPointSec != null ? _formatShortTime(Duration(milliseconds: (_outPointSec! * 1000).round())) : "--"}',
+                                      style: const TextStyle(
+                                        fontSize: 9.2,
+                                        fontFamily: 'Consolas',
+                                        fontWeight: FontWeight.bold,
+                                        color: Color(0xFF67E8F9),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 4),
+                                    InkWell(
+                                      onTap: _clearInOutPoints,
+                                      child: const Icon(Icons.close_rounded,
+                                          size: 11, color: Colors.white70),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
                           if (widget.onSynchronize != null) ...[
                             const SizedBox(width: 5),
                             PopupMenuButton<String>(
@@ -2946,16 +3708,22 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                   BorderSide(color: th.border),
                                             ),
                                           ),
-                                          child: Text(
-                                            _formatSmpteTimecode(currentSec),
-                                            maxLines: 1,
-                                            overflow: TextOverflow.clip,
-                                            style: const TextStyle(
-                                              fontSize: 10.5,
-                                              fontWeight: FontWeight.bold,
-                                              fontFamily: 'Consolas',
-                                              color: Color(0xFF3B82F6),
-                                              letterSpacing: 0.2,
+                                          child: RepaintBoundary(
+                                            child: ValueListenableBuilder<double>(
+                                              valueListenable:
+                                                  _playheadSecNotifier,
+                                              builder: (_, sec, __) => Text(
+                                                _formatSmpteTimecode(sec),
+                                                maxLines: 1,
+                                                overflow: TextOverflow.clip,
+                                                style: const TextStyle(
+                                                  fontSize: 10.5,
+                                                  fontWeight: FontWeight.bold,
+                                                  fontFamily: 'Consolas',
+                                                  color: Color(0xFF3B82F6),
+                                                  letterSpacing: 0.2,
+                                                ),
+                                              ),
                                             ),
                                           ),
                                         ),
@@ -3104,52 +3872,94 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                     ((widget.totalSec * pps) + 260.0)
                                         .clamp(300.0, 60000.0),
                                   );
-                                  final playheadX = (currentSec * pps)
-                                      .clamp(0.0, timelineWidth);
-
-                                  WidgetsBinding.instance.addPostFrameCallback(
-                                      (_) => _syncBottomScrollbar());
-
-                                  return SingleChildScrollView(
-                                    controller: _horizontalCtrl,
-                                    scrollDirection: Axis.horizontal,
-                                    child: MouseRegion(
-                                      cursor: _activeTool == _TimelineTool.razor
-                                          ? SystemMouseCursors.none
-                                          : _activeTool == _TimelineTool.hand
-                                              ? SystemMouseCursors.grab
-                                              : _activeTool == _TimelineTool.type
-                                                  ? SystemMouseCursors.text
-                                                  : SystemMouseCursors.basic,
-                                      onHover: (ev) {
-                                        if (_activeTool == _TimelineTool.razor &&
-                                            ev.localPosition.dy >= _rulerHeight) {
-                                          final rawSec = (ev.localPosition.dx / pps)
-                                              .clamp(0.0, widget.totalSec)
-                                              .toDouble();
-                                          final snappedSec = _snapRazorTime(rawSec);
-                                          setState(() {
-                                            _razorHoverPos = Offset(
-                                              snappedSec * pps,
-                                              ev.localPosition.dy,
-                                            );
-                                            _razorHoverSec = snappedSec;
-                                          });
-                                        } else if (_razorHoverPos != null) {
-                                          setState(() {
-                                            _razorHoverPos = null;
-                                            _razorHoverSec = null;
-                                          });
-                                        }
-                                      },
-                                      onExit: (_) {
-                                        if (_razorHoverPos != null) {
-                                          setState(() {
-                                            _razorHoverPos = null;
-                                            _razorHoverSec = null;
-                                          });
-                                        }
-                                      },
+                                  return NotificationListener<
+                                      ScrollMetricsNotification>(
+                                    onNotification: (_) {
+                                      _syncBottomScrollbar();
+                                      return false;
+                                    },
+                                    child: SingleChildScrollView(
+                                      controller: _horizontalCtrl,
+                                      scrollDirection: Axis.horizontal,
+                                      child: ValueListenableBuilder<bool>(
+                                        valueListenable:
+                                            _isRazorOverTracksNotifier,
+                                        builder: (_, razorOverTracks, child) =>
+                                            MouseRegion(
+                                          cursor: (_activeTool ==
+                                                      _TimelineTool.razor &&
+                                                  razorOverTracks)
+                                              ? SystemMouseCursors.none
+                                              : _activeTool ==
+                                                      _TimelineTool.hand
+                                                  ? (_isHandPanning
+                                                      ? SystemMouseCursors
+                                                          .grabbing
+                                                      : SystemMouseCursors.grab)
+                                                  : _activeTool ==
+                                                          _TimelineTool.type
+                                                      ? SystemMouseCursors.text
+                                                      : SystemMouseCursors
+                                                          .basic,
+                                          onHover: (ev) {
+                                            final scrollOff = _horizontalCtrl
+                                                    .hasClients
+                                                ? _horizontalCtrl.offset
+                                                : 0.0;
+                                            _lastPointerViewportX =
+                                                (ev.localPosition.dx -
+                                                        scrollOff)
+                                                    .clamp(
+                                                        0.0,
+                                                        _lastViewportWidth);
+                                            if (_activeTool ==
+                                                    _TimelineTool.razor &&
+                                                ev.localPosition.dy >=
+                                                    _rulerHeight) {
+                                              final rawSec =
+                                                  (ev.localPosition.dx / pps)
+                                                      .clamp(
+                                                          0.0, widget.totalSec)
+                                                      .toDouble();
+                                              final snappedSec =
+                                                  _snapRazorTime(rawSec);
+                                              _razorHoverNotifier.value = (
+                                                pos: Offset(
+                                                  snappedSec * pps,
+                                                  ev.localPosition.dy,
+                                                ),
+                                                sec: snappedSec,
+                                              );
+                                              if (!_isRazorOverTracksNotifier
+                                                  .value) {
+                                                _isRazorOverTracksNotifier
+                                                    .value = true;
+                                              }
+                                            } else if (_razorHoverNotifier
+                                                    .value !=
+                                                null) {
+                                              _razorHoverNotifier.value = null;
+                                              if (_isRazorOverTracksNotifier
+                                                  .value) {
+                                                _isRazorOverTracksNotifier
+                                                    .value = false;
+                                              }
+                                            }
+                                          },
+                                          onExit: (_) {
+                                            _lastPointerViewportX = null;
+                                            if (_razorHoverNotifier.value !=
+                                                null) {
+                                              _razorHoverNotifier.value = null;
+                                            }
+                                            if (_isRazorOverTracksNotifier
+                                                .value) {
+                                              _isRazorOverTracksNotifier.value =
+                                                  false;
+                                            }
+                                          },
+                                          child: child!,
+                                        ),
                                       child: GestureDetector(
                                         behavior: HitTestBehavior.opaque,
                                         onTapUp: (d) {
@@ -3271,6 +4081,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                 ),
                                             ],
                                           );
+                                          if (!mounted || choice == null) return;
                                           if (choice == 'ripple_gap' &&
                                               gap != null) {
                                             widget.onRippleDeleteGap
@@ -3285,6 +4096,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                         onPanStart: (d) {
                                           if (_isTrackpadPanZooming) return;
                                           if (_activeTool == _TimelineTool.hand) {
+                                            if (!_isHandPanning) {
+                                              setState(() => _isHandPanning = true);
+                                            }
                                             return;
                                           }
                                           if (_activeTool == _TimelineTool.razor) {
@@ -3339,6 +4153,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                           );
                                         },
                                         onPanEnd: (_) {
+                                          if (_isHandPanning) {
+                                            setState(() => _isHandPanning = false);
+                                          }
                                           if (_marqueeStart != null) {
                                             setState(() {
                                               _marqueeStart = null;
@@ -3347,6 +4164,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                           }
                                         },
                                         onPanCancel: () {
+                                          if (_isHandPanning) {
+                                            setState(() => _isHandPanning = false);
+                                          }
                                           if (_marqueeStart != null) {
                                             setState(() {
                                               _marqueeStart = null;
@@ -3361,15 +4181,34 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                           minHeight: 220,
                                         ),
                                         child: Stack(
+                                          clipBehavior: Clip.none,
                                           children: [
                                             Positioned.fill(
                                               top: _rulerHeight,
                                               child: IgnorePointer(
-                                                child: CustomPaint(
-                                                  painter: _TimelineGridPainter(
-                                                    pixelsPerSecond: pps,
-                                                    totalSeconds:
-                                                        widget.totalSec + 30,
+                                                child: RepaintBoundary(
+                                                  child: ValueListenableBuilder<
+                                                      double>(
+                                                    valueListenable:
+                                                        _scrollOffsetNotifier,
+                                                    builder: (_, scrollX, __) =>
+                                                        CustomPaint(
+                                                      painter:
+                                                          _TimelineGridPainter(
+                                                        pixelsPerSecond: pps,
+                                                        totalSeconds:
+                                                            widget.totalSec +
+                                                                30,
+                                                        visibleStartSec:
+                                                            (scrollX / pps)
+                                                                .clamp(
+                                                                    0.0, 99999.0),
+                                                        visibleEndSec: ((scrollX +
+                                                                    _lastViewportWidth) /
+                                                                pps)
+                                                            .clamp(0.0, 99999.0),
+                                                      ),
+                                                    ),
                                                   ),
                                                 ),
                                               ),
@@ -3388,9 +4227,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                             pps);
                                                   },
                                                   onSecondaryTapUp: (d) async {
-                                                    if (widget.onAddMarker ==
-                                                            null ||
-                                                        widget.isProcessing) {
+                                                    if (widget.isProcessing) {
                                                       return;
                                                     }
                                                     final clickSec =
@@ -3414,34 +4251,131 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                         d.globalPosition.dy + 1,
                                                       ),
                                                       items: [
-                                                        PopupMenuItem(
-                                                          value: 'add_marker',
-                                                          child: Row(
-                                                            children: [
-                                                              const Icon(
+                                                        if (widget.onAddMarker !=
+                                                            null)
+                                                          PopupMenuItem(
+                                                            value: 'add_marker',
+                                                            child: Row(
+                                                              children: [
+                                                                const Icon(
+                                                                    Icons
+                                                                        .bookmark_add_rounded,
+                                                                    size: 15,
+                                                                    color: Color(
+                                                                        0xFF22C55E)),
+                                                                const SizedBox(
+                                                                    width: 8),
+                                                                Text(
+                                                                  'Add Marker Here (${_formatShortTime(Duration(milliseconds: (clickSec * 1000).round()))})',
+                                                                  style:
+                                                                      const TextStyle(
+                                                                          fontSize:
+                                                                              12),
+                                                                ),
+                                                              ],
+                                                            ),
+                                                          ),
+                                                        const PopupMenuDivider(),
+                                                        const PopupMenuItem(
+                                                          value: 'set_in',
+                                                          child: Row(children: [
+                                                            Icon(
+                                                                Icons
+                                                                    .first_page_rounded,
+                                                                size: 15,
+                                                                color: Color(
+                                                                    0xFF22D3EE)),
+                                                            SizedBox(width: 8),
+                                                            Text(
+                                                                'Mark In Point Here (I)',
+                                                                style:
+                                                                    TextStyle(
+                                                                        fontSize:
+                                                                            12)),
+                                                          ]),
+                                                        ),
+                                                        const PopupMenuItem(
+                                                          value: 'set_out',
+                                                          child: Row(children: [
+                                                            Icon(
+                                                                Icons
+                                                                    .last_page_rounded,
+                                                                size: 15,
+                                                                color: Color(
+                                                                    0xFF22D3EE)),
+                                                            SizedBox(width: 8),
+                                                            Text(
+                                                                'Mark Out Point Here (O)',
+                                                                style:
+                                                                    TextStyle(
+                                                                        fontSize:
+                                                                            12)),
+                                                          ]),
+                                                        ),
+                                                        if (_inPointSec !=
+                                                                null ||
+                                                            _outPointSec !=
+                                                                null)
+                                                          const PopupMenuItem(
+                                                            value: 'clear_io',
+                                                            child:
+                                                                Row(children: [
+                                                              Icon(
                                                                   Icons
-                                                                      .bookmark_add_rounded,
+                                                                      .clear_all_rounded,
                                                                   size: 15,
-                                                                  color: Color(
-                                                                      0xFF22C55E)),
-                                                              const SizedBox(
+                                                                  color: Colors
+                                                                      .orangeAccent),
+                                                              SizedBox(
                                                                   width: 8),
                                                               Text(
-                                                                'Add Marker Here (${_formatShortTime(Duration(milliseconds: (clickSec * 1000).round()))})',
-                                                                style:
-                                                                    const TextStyle(
-                                                                        fontSize:
-                                                                            12),
-                                                              ),
-                                                            ],
+                                                                  'Clear In / Out (Alt+X)',
+                                                                  style: TextStyle(
+                                                                      fontSize:
+                                                                          12)),
+                                                            ]),
                                                           ),
-                                                        ),
                                                       ],
                                                     );
+                                                    if (!mounted ||
+                                                        choice == null) {
+                                                      return;
+                                                    }
                                                     if (choice ==
                                                         'add_marker') {
-                                                      widget.onAddMarker!(
-                                                          clickSec);
+                                                      widget.onAddMarker
+                                                          ?.call(clickSec);
+                                                    } else if (choice ==
+                                                        'set_in') {
+                                                      setState(() {
+                                                        _inPointSec = clickSec;
+                                                        if (_outPointSec !=
+                                                                null &&
+                                                            _outPointSec! <
+                                                                clickSec) {
+                                                          _outPointSec = null;
+                                                        }
+                                                      });
+                                                      widget.onInOutChanged
+                                                          ?.call(_inPointSec,
+                                                              _outPointSec);
+                                                    } else if (choice ==
+                                                        'set_out') {
+                                                      setState(() {
+                                                        _outPointSec = clickSec;
+                                                        if (_inPointSec !=
+                                                                null &&
+                                                            _inPointSec! >
+                                                                clickSec) {
+                                                          _inPointSec = null;
+                                                        }
+                                                      });
+                                                      widget.onInOutChanged
+                                                          ?.call(_inPointSec,
+                                                              _outPointSec);
+                                                    } else if (choice ==
+                                                        'clear_io') {
+                                                      _clearInOutPoints();
                                                     }
                                                   },
                                                   onHorizontalDragStart: (d) {
@@ -3456,9 +4390,11 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                             .clamp(
                                                                 0.0,
                                                                 widget
-                                                                    .totalSec);
-                                                    setState(
-                                                        () => _scrubSec = s);
+                                                                    .totalSec)
+                                                            .toDouble();
+                                                    _scrubSec = s;
+                                                    _playheadSecNotifier.value =
+                                                        s;
                                                     widget.onSeek(s);
                                                   },
                                                   onHorizontalDragUpdate: (d) {
@@ -3468,14 +4404,23 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                             .clamp(
                                                                 0.0,
                                                                 widget
-                                                                    .totalSec);
-                                                    setState(
-                                                        () => _scrubSec = s);
+                                                                    .totalSec)
+                                                            .toDouble();
+                                                    _scrubSec = s;
+                                                    _playheadSecNotifier.value =
+                                                        s;
                                                     widget.onSeek(s);
                                                   },
                                                   onHorizontalDragEnd: (_) {
-                                                    setState(
-                                                        () => _scrubSec = null);
+                                                    _scrubSec = null;
+                                                    if (_wasPlayingBeforeScrub) {
+                                                      _wasPlayingBeforeScrub =
+                                                          false;
+                                                      widget.onPlayPause();
+                                                    }
+                                                  },
+                                                  onHorizontalDragCancel: () {
+                                                    _scrubSec = null;
                                                     if (_wasPlayingBeforeScrub) {
                                                       _wasPlayingBeforeScrub =
                                                           false;
@@ -3491,22 +4436,49 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                           bottom: BorderSide(
                                                               color: th.border)),
                                                     ),
-                                                    child: CustomPaint(
-                                                      painter:
-                                                          _TimeRulerPainter(
-                                                        pixelsPerSecond: pps,
-                                                        totalSeconds:
-                                                            widget.totalSec +
-                                                                30,
-                                                        fps: widget.fps,
-                                                        clipSpans: [
-                                                          for (final c
-                                                              in widget.clips)
-                                                            (
-                                                              start: c.startSec,
-                                                              end: c.endSec,
-                                                            ),
-                                                        ],
+                                                    child: RepaintBoundary(
+                                                      child:
+                                                          ValueListenableBuilder<
+                                                              double>(
+                                                        valueListenable:
+                                                            _scrollOffsetNotifier,
+                                                        builder:
+                                                            (_, scrollX, __) =>
+                                                                CustomPaint(
+                                                          painter:
+                                                              _TimeRulerPainter(
+                                                            pixelsPerSecond:
+                                                                pps,
+                                                            totalSeconds:
+                                                                widget.totalSec +
+                                                                    30,
+                                                            fps: widget.fps,
+                                                            visibleStartSec:
+                                                                (scrollX / pps)
+                                                                    .clamp(
+                                                                        0.0,
+                                                                        99999.0),
+                                                            visibleEndSec: ((scrollX +
+                                                                        _lastViewportWidth) /
+                                                                    pps)
+                                                                .clamp(
+                                                                    0.0, 99999.0),
+                                                            inPointSec:
+                                                                _inPointSec,
+                                                            outPointSec:
+                                                                _outPointSec,
+                                                            clipSpans: [
+                                                              for (final c
+                                                                  in widget
+                                                                      .clips)
+                                                                (
+                                                                  start:
+                                                                      c.startSec,
+                                                                  end: c.endSec,
+                                                                ),
+                                                            ],
+                                                          ),
+                                                        ),
                                                       ),
                                                     ),
                                                   ),
@@ -3546,11 +4518,57 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                     children: [
                                                       for (final clip
                                                           in widget.clips)
-                                                        _buildVideoClipBlock(
-                                                            context,
-                                                            clip,
-                                                            timelineWidth,
-                                                            pps),
+                                                        if (_isVisibleInViewport(
+                                                            clip.startSec,
+                                                            clip.endSec,
+                                                            pps,
+                                                            itemId: clip.id))
+                                                          _buildVideoClipBlock(
+                                                              context,
+                                                              clip,
+                                                              timelineWidth,
+                                                              pps),
+                                                      if (_overlapWarningSpan !=
+                                                          null)
+                                                        Positioned(
+                                                          left: (_overlapWarningSpan!
+                                                                      .startSec *
+                                                                  pps)
+                                                              .clamp(0.0,
+                                                                  timelineWidth)
+                                                              .toDouble(),
+                                                          top: 1,
+                                                          bottom: 1,
+                                                          width: math.max(
+                                                            6.0,
+                                                            (_overlapWarningSpan!
+                                                                        .endSec -
+                                                                    _overlapWarningSpan!
+                                                                        .startSec) *
+                                                                pps,
+                                                          ),
+                                                          child: IgnorePointer(
+                                                            child: Container(
+                                                              decoration:
+                                                                  BoxDecoration(
+                                                                color: const Color(
+                                                                        0xFFEF4444)
+                                                                    .withAlpha(
+                                                                        95),
+                                                                borderRadius:
+                                                                    BorderRadius
+                                                                        .circular(
+                                                                            4),
+                                                                border: Border
+                                                                    .all(
+                                                                  color: const Color(
+                                                                      0xFFF87171),
+                                                                  width: 1.4,
+                                                                ),
+                                                              ),
+                                                            ),
+                                                          ),
+                                                        ),
                                                       ..._buildCutTransitionZones(
                                                         context,
                                                         timelineWidth,
@@ -3572,7 +4590,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                     children: [
                                                       for (final clip
                                                           in widget.clips)
-                                                        if (clip.hasAudio)
+                                                        if (clip.hasAudio &&
+                                                            _isVisibleInViewport(
+                                                                clip.startSec,
+                                                                clip.endSec,
+                                                                pps,
+                                                                itemId:
+                                                                    clip.id))
                                                           _buildAudioClipBlock(
                                                               context,
                                                               clip,
@@ -3580,12 +4604,19 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                               pps),
                                                       for (final entry
                                                           in a1AudioEntries)
-                                                        _buildOverlayBlockInLane(
-                                                            'A1',
-                                                            entry.key,
-                                                            entry.value,
-                                                            timelineWidth,
-                                                            pps),
+                                                        if (_isVisibleInViewport(
+                                                            entry
+                                                                .value.startSec,
+                                                            entry.value.endSec,
+                                                            pps,
+                                                            itemId:
+                                                                entry.value.id))
+                                                          _buildOverlayBlockInLane(
+                                                              'A1',
+                                                              entry.key,
+                                                              entry.value,
+                                                              timelineWidth,
+                                                              pps),
                                                     ],
                                                   ),
                                                 ),
@@ -3600,146 +4631,215 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                 }),
                                               ],
                                             ),
-                                            // TIMELINE MARKER GUIDE LINES + INTERACTIVE COLORED PINS ON RULER
-                                            for (final mk in widget.markers) ...[
+                                            // IN / OUT WORK AREA GUIDE LINES
+                                            if (_inPointSec != null)
                                               Positioned(
-                                                left: (mk.timeSec * pps)
+                                                left: (_inPointSec! * pps)
                                                     .clamp(0.0, timelineWidth)
                                                     .toDouble(),
                                                 top: _rulerHeight,
                                                 bottom: 0,
                                                 child: IgnorePointer(
                                                   child: Container(
-                                                    width: 1.1,
-                                                    color: ColorUtils.parseColor(
-                                                            mk.colorHex,
-                                                            fallback: const Color(
-                                                                0xFF22C55E))
-                                                        .withAlpha(105),
+                                                    width: 1.2,
+                                                    color: const Color(
+                                                            0xFF22D3EE)
+                                                        .withAlpha(110),
                                                   ),
                                                 ),
                                               ),
+                                            if (_outPointSec != null)
                                               Positioned(
-                                                left: ((mk.timeSec * pps) - 6.0)
-                                                    .clamp(
-                                                        0.0,
-                                                        math.max(
-                                                            0.0,
-                                                            timelineWidth -
-                                                                12.0))
+                                                left: (_outPointSec! * pps)
+                                                    .clamp(0.0, timelineWidth)
                                                     .toDouble(),
-                                                top: 11,
-                                                width: 12,
-                                                height: _rulerHeight - 11,
-                                                child: Tooltip(
-                                                  message:
-                                                      '${mk.label} (${mk.formattedTime})'
-                                                      '${mk.note.trim().isNotEmpty ? "\n${mk.note.trim()}" : ""}'
-                                                      '\nClick: Jump • Double-Click / Right-Click: Edit • Shift+Drag: Move Marker',
-                                                  child: MouseRegion(
-                                                    cursor: SystemMouseCursors
-                                                        .click,
-                                                    child: GestureDetector(
-                                                      behavior: HitTestBehavior
-                                                          .opaque,
-                                                      onTap: () => widget
-                                                          .onSeek(mk.timeSec),
-                                                      onDoubleTap: () => widget
-                                                          .onEditMarker
-                                                          ?.call(mk),
-                                                      onSecondaryTapUp: (d) =>
-                                                          _showMarkerContextMenu(
-                                                              context,
-                                                              d.globalPosition,
-                                                              mk),
-                                                      onHorizontalDragStart:
-                                                          (_) {
-                                                        if (HardwareKeyboard
-                                                            .instance
-                                                            .isShiftPressed) {
-                                                          return;
-                                                        }
-                                                        _wasPlayingBeforeScrub =
-                                                            widget.isPlaying;
-                                                        if (widget.isPlaying) {
-                                                          widget.onPlayPause();
-                                                        }
-                                                        setState(() =>
-                                                            _scrubSec =
-                                                                currentSec);
-                                                      },
-                                                      onHorizontalDragUpdate:
-                                                          (d) {
-                                                        if (_isTrackpadPanZooming ||
+                                                top: _rulerHeight,
+                                                bottom: 0,
+                                                child: IgnorePointer(
+                                                  child: Container(
+                                                    width: 1.2,
+                                                    color: const Color(
+                                                            0xFF22D3EE)
+                                                        .withAlpha(110),
+                                                  ),
+                                                ),
+                                              ),
+                                            // TIMELINE MARKER GUIDE LINES + INTERACTIVE COLORED PINS ON RULER (00:00 pixel-accurate!)
+                                            for (final mk in widget.markers)
+                                              if (_isVisibleInViewport(
+                                                  mk.timeSec,
+                                                  mk.timeSec + 0.5,
+                                                  pps)) ...[
+                                                Positioned(
+                                                  left: (mk.timeSec * pps)
+                                                      .clamp(0.0, timelineWidth)
+                                                      .toDouble(),
+                                                  top: _rulerHeight,
+                                                  bottom: 0,
+                                                  child: IgnorePointer(
+                                                    child: Container(
+                                                      width: 1.1,
+                                                      color: ColorUtils.parseColor(
+                                                              mk.colorHex,
+                                                              fallback:
+                                                                  const Color(
+                                                                      0xFF22C55E))
+                                                          .withAlpha(105),
+                                                    ),
+                                                  ),
+                                                ),
+                                                Positioned(
+                                                  left: ((mk.timeSec * pps) -
+                                                          6.0)
+                                                      .clamp(
+                                                          -6.0,
+                                                          timelineWidth - 6.0)
+                                                      .toDouble(),
+                                                  top: 11,
+                                                  width: 12,
+                                                  height: _rulerHeight - 11,
+                                                  child: Tooltip(
+                                                    message:
+                                                        '${mk.label} (${mk.formattedTime})'
+                                                        '${mk.note.trim().isNotEmpty ? "\n${mk.note.trim()}" : ""}'
+                                                        '\nClick: Jump • Double-Click / Right-Click: Edit • Shift+Drag: Move Marker',
+                                                    child: MouseRegion(
+                                                      cursor: SystemMouseCursors
+                                                          .click,
+                                                      child: GestureDetector(
+                                                        behavior:
+                                                            HitTestBehavior
+                                                                .opaque,
+                                                        onTap: () => widget
+                                                            .onSeek(mk.timeSec),
+                                                        onDoubleTap: () =>
+                                                            widget.onEditMarker
+                                                                ?.call(mk),
+                                                        onSecondaryTapUp: (d) =>
+                                                            _showMarkerContextMenu(
+                                                                context,
+                                                                d.globalPosition,
+                                                                mk),
+                                                        onHorizontalDragStart:
+                                                            (_) {
+                                                          if (HardwareKeyboard
+                                                              .instance
+                                                              .isShiftPressed) {
                                                             widget
-                                                                .isProcessing) {
-                                                          return;
-                                                        }
-                                                        // Shift+Drag moves the Marker; normal drag ALWAYS scrubs Playhead freely!
-                                                        if (HardwareKeyboard
-                                                            .instance
-                                                            .isShiftPressed) {
-                                                          final rawSec =
-                                                              mk.timeSec +
-                                                                  (d.delta.dx /
-                                                                      pps);
-                                                          mk.timeSec = rawSec
-                                                              .clamp(
-                                                                  0.0, 99999.0)
-                                                              .toDouble();
-                                                          widget
-                                                              .onLayerChanged();
-                                                        } else {
-                                                          final base =
-                                                              _scrubSec ??
-                                                                  currentSec;
-                                                          final nextSec = (base +
-                                                                  (d.delta.dx /
-                                                                      pps))
-                                                              .clamp(
-                                                                  0.0,
-                                                                  widget
-                                                                      .totalSec)
-                                                              .toDouble();
-                                                          setState(() =>
-                                                              _scrubSec =
-                                                                  nextSec);
-                                                          widget
-                                                              .onSeek(nextSec);
-                                                        }
-                                                      },
-                                                      onHorizontalDragEnd: (_) {
-                                                        _clearSnapLine();
-                                                        if (_scrubSec != null) {
-                                                          setState(() =>
-                                                              _scrubSec = null);
-                                                          if (_wasPlayingBeforeScrub) {
-                                                            _wasPlayingBeforeScrub =
-                                                                false;
+                                                                .onInteractionStart
+                                                                ?.call();
+                                                            return;
+                                                          }
+                                                          _wasPlayingBeforeScrub =
+                                                              widget.isPlaying;
+                                                          if (widget
+                                                              .isPlaying) {
                                                             widget
                                                                 .onPlayPause();
                                                           }
-                                                        }
-                                                      },
-                                                      child: CustomPaint(
-                                                        painter:
-                                                            _MarkerPinPainter(
-                                                          color: ColorUtils
-                                                              .parseColor(
-                                                                  mk.colorHex,
-                                                                  fallback:
-                                                                      const Color(
-                                                                          0xFF22C55E)),
-                                                          hasNote: mk.note
-                                                              .trim()
-                                                              .isNotEmpty,
+                                                          _scrubSec =
+                                                              _playheadSecNotifier
+                                                                  .value;
+                                                        },
+                                                        onHorizontalDragUpdate:
+                                                            (d) {
+                                                          if (_isTrackpadPanZooming ||
+                                                              widget
+                                                                  .isProcessing) {
+                                                            return;
+                                                          }
+                                                          // Shift+Drag moves the Marker; normal drag ALWAYS scrubs Playhead freely!
+                                                          if (HardwareKeyboard
+                                                              .instance
+                                                              .isShiftPressed) {
+                                                            final rawSec =
+                                                                mk.timeSec +
+                                                                    (d.delta
+                                                                            .dx /
+                                                                        pps);
+                                                            mk.timeSec = rawSec
+                                                                .clamp(0.0,
+                                                                    99999.0)
+                                                                .toDouble();
+                                                            widget
+                                                                .onLayerChanged();
+                                                          } else {
+                                                            final base =
+                                                                _scrubSec ??
+                                                                    _playheadSecNotifier
+                                                                        .value;
+                                                            final nextSec = (base +
+                                                                    (d.delta
+                                                                            .dx /
+                                                                        pps))
+                                                                .clamp(
+                                                                    0.0,
+                                                                    widget
+                                                                        .totalSec)
+                                                                .toDouble();
+                                                            _scrubSec = nextSec;
+                                                            _playheadSecNotifier
+                                                                    .value =
+                                                                nextSec;
+                                                            widget.onSeek(
+                                                                nextSec);
+                                                          }
+                                                        },
+                                                        onHorizontalDragEnd:
+                                                            (_) {
+                                                          _clearSnapLine();
+                                                          if (_scrubSec !=
+                                                              null) {
+                                                            _scrubSec = null;
+                                                            if (_wasPlayingBeforeScrub) {
+                                                              _wasPlayingBeforeScrub =
+                                                                  false;
+                                                              widget
+                                                                  .onPlayPause();
+                                                            }
+                                                          } else {
+                                                            widget
+                                                                .onInteractionEnd
+                                                                ?.call();
+                                                          }
+                                                        },
+                                                        onHorizontalDragCancel:
+                                                            () {
+                                                          _clearSnapLine();
+                                                          if (_scrubSec !=
+                                                              null) {
+                                                            _scrubSec = null;
+                                                            if (_wasPlayingBeforeScrub) {
+                                                              _wasPlayingBeforeScrub =
+                                                                  false;
+                                                              widget
+                                                                  .onPlayPause();
+                                                            }
+                                                          } else {
+                                                            widget
+                                                                .onInteractionEnd
+                                                                ?.call();
+                                                          }
+                                                        },
+                                                        child: CustomPaint(
+                                                          painter:
+                                                              _MarkerPinPainter(
+                                                            color: ColorUtils
+                                                                .parseColor(
+                                                                    mk.colorHex,
+                                                                    fallback:
+                                                                        const Color(
+                                                                            0xFF22C55E)),
+                                                            hasNote: mk.note
+                                                                .trim()
+                                                                .isNotEmpty,
+                                                          ),
                                                         ),
                                                       ),
                                                     ),
                                                   ),
                                                 ),
-                                              ),
-                                            ],
+                                              ],
                                             if (_activeSnapLineX != null)
                                               Positioned(
                                                 left: _activeSnapLineX!,
@@ -3750,6 +4850,63 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                     width: 1.2,
                                                     color: const Color(0xFF38BDF8)
                                                         .withAlpha(210),
+                                                  ),
+                                                ),
+                                              ),
+                                            if (_dragHud != null)
+                                              Positioned(
+                                                left: (_dragHud!.xPx + 8.0)
+                                                    .clamp(
+                                                        4.0,
+                                                        math.max(
+                                                            4.0,
+                                                            timelineWidth -
+                                                                170.0))
+                                                    .toDouble(),
+                                                top: _rulerHeight +
+                                                    _dragHud!.yPx,
+                                                child: IgnorePointer(
+                                                  child: Container(
+                                                    padding:
+                                                        const EdgeInsets
+                                                            .symmetric(
+                                                            horizontal: 6,
+                                                            vertical: 2),
+                                                    decoration: BoxDecoration(
+                                                      color: _dragHud!.isWarning
+                                                          ? const Color(
+                                                                  0xFF7F1D1D)
+                                                              .withAlpha(240)
+                                                          : const Color(
+                                                                  0xFF0F172A)
+                                                              .withAlpha(238),
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                              4),
+                                                      border: Border.all(
+                                                        color: _dragHud!
+                                                                .isWarning
+                                                            ? const Color(
+                                                                0xFFF87171)
+                                                            : const Color(
+                                                                0xFF38BDF8),
+                                                        width: 0.9,
+                                                      ),
+                                                    ),
+                                                    child: Text(
+                                                      _dragHud!.text,
+                                                      style: TextStyle(
+                                                        fontSize: 9,
+                                                        fontFamily: 'Consolas',
+                                                        fontWeight:
+                                                            FontWeight.bold,
+                                                        color: _dragHud!
+                                                                .isWarning
+                                                            ? const Color(
+                                                                0xFFFECACA)
+                                                            : Colors.white,
+                                                      ),
+                                                    ),
                                                   ),
                                                 ),
                                               ),
@@ -3774,233 +4931,304 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                   ),
                                                 ),
                                               ),
-                                            // SMOOTH 60FPS PLAYHEAD
-                                            Positioned(
-                                              left: (playheadX - 10.0)
-                                                  .clamp(0.0, timelineWidth)
-                                                  .toDouble(),
-                                              top: 0,
-                                              bottom: 0,
-                                              width: 20,
-                                              child: Column(
-                                                children: [
-                                                  MouseRegion(
-                                                    cursor:
-                                                        SystemMouseCursors.grab,
-                                                    child: GestureDetector(
-                                                      behavior: HitTestBehavior
-                                                          .opaque,
-                                                      onHorizontalDragStart:
-                                                          (_) {
-                                                        _wasPlayingBeforeScrub =
-                                                            widget.isPlaying;
-                                                        if (widget.isPlaying) {
-                                                          widget.onPlayPause();
-                                                        }
-                                                        setState(() {
-                                                          _scrubSec =
-                                                              currentSec;
-                                                        });
-                                                      },
-                                                      onHorizontalDragUpdate:
-                                                          (d) {
-                                                        final base =
-                                                            _scrubSec ??
-                                                                currentSec;
-                                                        final nextSec = (base +
-                                                                (d.delta.dx /
-                                                                    pps))
-                                                            .clamp(
-                                                                0.0,
-                                                                widget
-                                                                    .totalSec);
-                                                        setState(() {
-                                                          _scrubSec = nextSec;
-                                                        });
-                                                        widget.onSeek(nextSec);
-                                                      },
-                                                      onHorizontalDragEnd: (_) {
-                                                        setState(() {
-                                                          _scrubSec = null;
-                                                        });
-                                                        if (_wasPlayingBeforeScrub) {
-                                                          _wasPlayingBeforeScrub =
-                                                              false;
-                                                          widget.onPlayPause();
-                                                        }
-                                                      },
-                                                      onHorizontalDragCancel:
-                                                          () {
-                                                        setState(() {
-                                                          _scrubSec = null;
-                                                        });
-                                                      },
-                                                      child: Container(
-                                                        width: 16,
-                                                        height: 15,
-                                                        alignment:
-                                                            Alignment.topCenter,
-                                                        child: Container(
-                                                          width: 12,
-                                                          height: 12,
-                                                          decoration:
-                                                              BoxDecoration(
-                                                            color: th.accent,
-                                                            boxShadow: [
-                                                              BoxShadow(
-                                                                color: th.accent
-                                                                    .withAlpha(
-                                                                        120),
-                                                                blurRadius: 6,
+                                            // SMOOTH 60FPS ZERO-REBUILD PLAYHEAD (00:00 pixel-accurate!)
+                                            Positioned.fill(
+                                              child: ValueListenableBuilder<
+                                                  double>(
+                                                valueListenable:
+                                                    _playheadSecNotifier,
+                                                builder: (_, liveSec, __) {
+                                                  final playheadX =
+                                                      (liveSec * pps)
+                                                          .clamp(0.0,
+                                                              timelineWidth)
+                                                          .toDouble();
+                                                  return Stack(
+                                                    clipBehavior: Clip.none,
+                                                    children: [
+                                                      Positioned(
+                                                        left: playheadX - 10.0,
+                                                        top: 0,
+                                                        bottom: 0,
+                                                        width: 20,
+                                                        child: RepaintBoundary(
+                                                          child: Column(
+                                                            children: [
+                                                              MouseRegion(
+                                                                cursor:
+                                                                    SystemMouseCursors
+                                                                        .grab,
+                                                                child:
+                                                                    GestureDetector(
+                                                                  behavior:
+                                                                      HitTestBehavior
+                                                                          .opaque,
+                                                                  onHorizontalDragStart:
+                                                                      (_) {
+                                                                    _wasPlayingBeforeScrub =
+                                                                        widget
+                                                                            .isPlaying;
+                                                                    if (widget
+                                                                        .isPlaying) {
+                                                                      widget
+                                                                          .onPlayPause();
+                                                                    }
+                                                                    _scrubSec =
+                                                                        _playheadSecNotifier
+                                                                            .value;
+                                                                  },
+                                                                  onHorizontalDragUpdate:
+                                                                      (d) {
+                                                                    final base =
+                                                                        _scrubSec ??
+                                                                            _playheadSecNotifier
+                                                                                .value;
+                                                                    final nextSec = (base +
+                                                                            (d.delta.dx /
+                                                                                pps))
+                                                                        .clamp(
+                                                                            0.0,
+                                                                            widget
+                                                                                .totalSec)
+                                                                        .toDouble();
+                                                                    _scrubSec =
+                                                                        nextSec;
+                                                                    _playheadSecNotifier
+                                                                            .value =
+                                                                        nextSec;
+                                                                    widget.onSeek(
+                                                                        nextSec);
+                                                                  },
+                                                                  onHorizontalDragEnd:
+                                                                      (_) {
+                                                                    _scrubSec =
+                                                                        null;
+                                                                    if (_wasPlayingBeforeScrub) {
+                                                                      _wasPlayingBeforeScrub =
+                                                                          false;
+                                                                      widget
+                                                                          .onPlayPause();
+                                                                    }
+                                                                  },
+                                                                  onHorizontalDragCancel:
+                                                                      () {
+                                                                    _scrubSec =
+                                                                        null;
+                                                                    if (_wasPlayingBeforeScrub) {
+                                                                      _wasPlayingBeforeScrub =
+                                                                          false;
+                                                                      widget
+                                                                          .onPlayPause();
+                                                                    }
+                                                                  },
+                                                                  child:
+                                                                      Container(
+                                                                    width: 16,
+                                                                    height: 15,
+                                                                    alignment:
+                                                                        Alignment
+                                                                            .topCenter,
+                                                                    child:
+                                                                        Container(
+                                                                      width: 12,
+                                                                      height:
+                                                                          12,
+                                                                      decoration:
+                                                                          BoxDecoration(
+                                                                        color: th
+                                                                            .accent,
+                                                                        boxShadow: [
+                                                                          BoxShadow(
+                                                                            color:
+                                                                                th.accent.withAlpha(120),
+                                                                            blurRadius:
+                                                                                6,
+                                                                          ),
+                                                                        ],
+                                                                        borderRadius:
+                                                                            const BorderRadius.only(
+                                                                          topLeft:
+                                                                              Radius.circular(2),
+                                                                          topRight:
+                                                                              Radius.circular(2),
+                                                                          bottomLeft:
+                                                                              Radius.circular(6),
+                                                                          bottomRight:
+                                                                              Radius.circular(6),
+                                                                        ),
+                                                                      ),
+                                                                    ),
+                                                                  ),
+                                                                ),
+                                                              ),
+                                                              Expanded(
+                                                                child:
+                                                                    IgnorePointer(
+                                                                  child:
+                                                                      Container(
+                                                                    width: 1.6,
+                                                                    color: th
+                                                                        .accent,
+                                                                  ),
+                                                                ),
                                                               ),
                                                             ],
-                                                            borderRadius:
-                                                                BorderRadius
-                                                                    .only(
-                                                              topLeft:
-                                                                  Radius.circular(
-                                                                      2),
-                                                              topRight:
-                                                                  Radius.circular(
-                                                                      2),
-                                                              bottomLeft:
-                                                                  Radius.circular(
-                                                                      6),
-                                                              bottomRight:
-                                                                  Radius.circular(
-                                                                      6),
-                                                            ),
                                                           ),
                                                         ),
                                                       ),
-                                                    ),
-                                                  ),
-                                                  Expanded(
-                                                    child: IgnorePointer(
-                                                      child: Container(
-                                                        width: 1.6,
-                                                        color: th.accent,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                ],
+                                                    ],
+                                                  );
+                                                },
                                               ),
                                             ),
-                                            // FLOATING PREMIERE PRO RAZOR BLADE CURSOR + LIVE CUT GUIDE LINE
-                                            if (_activeTool == _TimelineTool.razor &&
-                                                _razorHoverPos != null) ...[
-                                              Positioned(
-                                                left: _razorHoverPos!.dx
-                                                    .clamp(0.0, timelineWidth)
-                                                    .toDouble(),
-                                                top: _rulerHeight,
-                                                bottom: 0,
+                                            // FLOATING 60FPS ZERO-REBUILD PREMIERE PRO RAZOR BLADE CURSOR + LIVE CUT GUIDE LINE
+                                            if (_activeTool ==
+                                                _TimelineTool.razor)
+                                              Positioned.fill(
                                                 child: IgnorePointer(
-                                                  child: Container(
-                                                    width: HardwareKeyboard
-                                                            .instance
-                                                            .isShiftPressed
-                                                        ? 2.0
-                                                        : 1.3,
-                                                    color: HardwareKeyboard
-                                                            .instance
-                                                            .isShiftPressed
-                                                        ? const Color(0xFFFACC15)
-                                                        : const Color(0xFFEF4444)
-                                                            .withAlpha(220),
-                                                  ),
-                                                ),
-                                              ),
-                                              Positioned(
-                                                left: (_razorHoverPos!.dx - 11.0)
-                                                    .clamp(
-                                                        0.0,
-                                                        math.max(
-                                                            0.0,
-                                                            timelineWidth -
-                                                                24.0))
-                                                    .toDouble(),
-                                                top: (_razorHoverPos!.dy - 11.0)
-                                                    .clamp(
-                                                        _rulerHeight,
-                                                        9999.0)
-                                                    .toDouble(),
-                                                child: IgnorePointer(
-                                                  child: Row(
-                                                    mainAxisSize:
-                                                        MainAxisSize.min,
-                                                    children: [
-                                                      CustomPaint(
-                                                        size: const Size(22, 22),
-                                                        painter:
-                                                            _RazorCursorPainter(
-                                                          allTracks:
-                                                              HardwareKeyboard
-                                                                  .instance
-                                                                  .isShiftPressed,
-                                                        ),
-                                                      ),
-                                                      if (_razorHoverSec != null)
-                                                        Container(
-                                                          margin:
-                                                              const EdgeInsets
-                                                                  .only(left: 3),
-                                                          padding:
-                                                              const EdgeInsets
-                                                                  .symmetric(
-                                                                  horizontal: 4,
-                                                                  vertical: 1),
-                                                          decoration:
-                                                              BoxDecoration(
-                                                            color: const Color(
-                                                                    0xFF0F172A)
-                                                                .withAlpha(235),
-                                                            borderRadius:
-                                                                BorderRadius
-                                                                    .circular(
-                                                                        3),
-                                                            border: Border.all(
-                                                              color: HardwareKeyboard
-                                                                      .instance
-                                                                      .isShiftPressed
-                                                                  ? const Color(
-                                                                      0xFFFACC15)
-                                                                  : const Color(
-                                                                      0xFFEF4444),
-                                                              width: 0.8,
-                                                            ),
-                                                          ),
-                                                          child: Text(
+                                                  child: RepaintBoundary(
+                                                    child: ValueListenableBuilder<
+                                                        ({
+                                                          Offset pos,
+                                                          double sec
+                                                        })?>(
+                                                      valueListenable:
+                                                          _razorHoverNotifier,
+                                                      builder:
+                                                          (_, razorHover, __) {
+                                                        if (razorHover ==
+                                                            null) {
+                                                          return const SizedBox
+                                                              .shrink();
+                                                        }
+                                                        final isAll =
                                                             HardwareKeyboard
-                                                                    .instance
-                                                                    .isShiftPressed
-                                                                ? 'ALL ${_formatSmpteTimecode(_razorHoverSec!)}'
-                                                                : _formatSmpteTimecode(
-                                                                    _razorHoverSec!),
-                                                            style:
-                                                                const TextStyle(
-                                                              fontSize: 8.5,
-                                                              fontFamily:
-                                                                  'Consolas',
-                                                              fontWeight:
-                                                                  FontWeight
-                                                                      .bold,
-                                                              color:
-                                                                  Colors.white,
+                                                                .instance
+                                                                .isShiftPressed;
+                                                        return Stack(
+                                                          clipBehavior:
+                                                              Clip.none,
+                                                          children: [
+                                                            Positioned(
+                                                              left: razorHover
+                                                                  .pos.dx
+                                                                  .clamp(0.0,
+                                                                      timelineWidth)
+                                                                  .toDouble(),
+                                                              top: _rulerHeight,
+                                                              bottom: 0,
+                                                              child: Container(
+                                                                width: isAll
+                                                                    ? 2.0
+                                                                    : 1.3,
+                                                                color: isAll
+                                                                    ? const Color(
+                                                                        0xFFFACC15)
+                                                                    : const Color(
+                                                                            0xFFEF4444)
+                                                                        .withAlpha(
+                                                                            220),
+                                                              ),
                                                             ),
-                                                          ),
-                                                        ),
-                                                    ],
+                                                            Positioned(
+                                                              left: (razorHover
+                                                                          .pos
+                                                                          .dx -
+                                                                      11.0)
+                                                                  .clamp(
+                                                                      0.0,
+                                                                      math.max(
+                                                                          0.0,
+                                                                          timelineWidth -
+                                                                              24.0))
+                                                                  .toDouble(),
+                                                              top: (razorHover
+                                                                          .pos
+                                                                          .dy -
+                                                                      11.0)
+                                                                  .clamp(
+                                                                      _rulerHeight,
+                                                                      9999.0)
+                                                                  .toDouble(),
+                                                              child: Row(
+                                                                mainAxisSize:
+                                                                    MainAxisSize
+                                                                        .min,
+                                                                children: [
+                                                                  CustomPaint(
+                                                                    size: const Size(
+                                                                        22, 22),
+                                                                    painter:
+                                                                        _RazorCursorPainter(
+                                                                      allTracks:
+                                                                          isAll,
+                                                                    ),
+                                                                  ),
+                                                                  Container(
+                                                                    margin: const EdgeInsets
+                                                                        .only(
+                                                                        left:
+                                                                            3),
+                                                                    padding: const EdgeInsets
+                                                                        .symmetric(
+                                                                        horizontal:
+                                                                            4,
+                                                                        vertical:
+                                                                            1),
+                                                                    decoration:
+                                                                        BoxDecoration(
+                                                                      color: const Color(
+                                                                              0xFF0F172A)
+                                                                          .withAlpha(
+                                                                              235),
+                                                                      borderRadius:
+                                                                          BorderRadius.circular(
+                                                                              3),
+                                                                      border:
+                                                                          Border
+                                                                              .all(
+                                                                        color: isAll
+                                                                            ? const Color(0xFFFACC15)
+                                                                            : const Color(0xFFEF4444),
+                                                                        width:
+                                                                            0.8,
+                                                                      ),
+                                                                    ),
+                                                                    child: Text(
+                                                                      isAll
+                                                                          ? 'ALL ${_formatSmpteTimecode(razorHover.sec)}'
+                                                                          : _formatSmpteTimecode(
+                                                                              razorHover.sec),
+                                                                      style:
+                                                                          const TextStyle(
+                                                                        fontSize:
+                                                                            8.5,
+                                                                        fontFamily:
+                                                                            'Consolas',
+                                                                        fontWeight:
+                                                                            FontWeight.bold,
+                                                                        color: Colors
+                                                                            .white,
+                                                                      ),
+                                                                    ),
+                                                                  ),
+                                                                ],
+                                                              ),
+                                                            ),
+                                                          ],
+                                                        );
+                                                      },
+                                                    ),
                                                   ),
                                                 ),
                                               ),
-                                            ],
                                           ],
                                         ),
                                       ),
                                     ),
                                   ),
-                                );
+                                ),
+                              );
                                 },
                               ),
                             ),
@@ -4009,98 +5237,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
                       ),
                     ),
                   ),
-                        _buildLiveAudioMeter(th, currentSec),
+                        _buildLiveAudioMeter(th),
                       ],
                     ),
                   ),
 
-                  // PINNED BOTTOM HORIZONTAL SCROLLBAR (Premiere Pro Zoom-Handle Style)
-                  Container(
-                    height: 12,
-                    width: double.infinity,
-                    padding: EdgeInsets.fromLTRB(
-                      (_toolDockWidth < 46.0 ? 34.0 : 60.0) +
-                          5.0 +
-                          _trackHeaderWidth +
-                          2.0,
-                      2,
-                      28,
-                      2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: th.bgInput,
-                      border: Border(top: BorderSide(color: th.border)),
-                    ),
-                    child: LayoutBuilder(
-                      builder: (context, sbConstraints) {
-                        final trackW =
-                            sbConstraints.maxWidth.clamp(40.0, 6000.0);
-                        final thumbW =
-                            (trackW * _hThumbRatio).clamp(32.0, trackW);
-                        final maxLeft = math.max(0.0, trackW - thumbW);
-                        final thumbLeft =
-                            (_hScrollRatio * maxLeft).clamp(0.0, maxLeft);
-
-                        return GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTapDown: (d) {
-                            if (maxLeft <= 0) return;
-                            _setHorizontalFromRatio(
-                                (d.localPosition.dx - thumbW * 0.5) / maxLeft);
-                          },
-                          onHorizontalDragUpdate: (d) {
-                            if (maxLeft <= 0) return;
-                            _setHorizontalFromRatio(
-                                (thumbLeft + d.delta.dx) / maxLeft);
-                          },
-                          child: Stack(
-                            children: [
-                              Positioned(
-                                left: thumbLeft,
-                                top: 0,
-                                bottom: 0,
-                                width: thumbW,
-                                child: Container(
-                                  decoration: BoxDecoration(
-                                    color: Colors.white.withAlpha(60),
-                                    borderRadius: BorderRadius.circular(5),
-                                  ),
-                                  child: Row(
-                                    mainAxisAlignment:
-                                        MainAxisAlignment.spaceBetween,
-                                    children: [
-                                      Container(
-                                        width: 6,
-                                        height: 6,
-                                        margin: const EdgeInsets.only(left: 1),
-                                        decoration: BoxDecoration(
-                                          color: th.bgPanel,
-                                          shape: BoxShape.circle,
-                                          border: Border.all(
-                                              color: Colors.white70, width: 1),
-                                        ),
-                                      ),
-                                      Container(
-                                        width: 6,
-                                        height: 6,
-                                        margin: const EdgeInsets.only(right: 1),
-                                        decoration: BoxDecoration(
-                                          color: th.bgPanel,
-                                          shape: BoxShape.circle,
-                                          border: Border.all(
-                                              color: Colors.white70, width: 1),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        );
-                      },
-                    ),
-                  ),
+                  // PINNED BOTTOM HORIZONTAL SCROLLBAR (Premiere Pro Working Zoom-Handles + Double-Click Fit)
+                  _buildProBottomScrollbar(th),
 
                   // PREMIERE PRO CONTEXTUAL BOTTOM HINT BAR
                   Container(
@@ -4237,8 +5380,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
             setState(() {
               _activeTool = tool;
               if (tool != _TimelineTool.razor) {
-                _razorHoverPos = null;
-                _razorHoverSec = null;
+                _razorHoverNotifier.value = null;
+                _isRazorOverTracksNotifier.value = false;
               }
             });
           },
@@ -4487,18 +5630,167 @@ class _TimelinePanelState extends State<TimelinePanel> {
     );
   }
 
-  /// Premiere Pro-Style Right-Side Live Stereo Audio dB Level Meter (driven by real FFmpeg audio peaks!)
-  Widget _buildLiveAudioMeter(StudioThemePalette th, double currentSec) {
-    final baseLevel = _sampleLiveAudioLevel(currentSec);
-    final wobble = widget.isPlaying
-        ? (math.sin(currentSec * 27.0) * 0.045)
-        : 0.0;
-    final leftLvl =
-        (baseLevel > 0.01 ? (baseLevel + wobble) : 0.0).clamp(0.0, 1.0);
-    final rightLvl =
-        (baseLevel > 0.01 ? (baseLevel - wobble) : 0.0).clamp(0.0, 1.0);
+  /// Premiere Pro / DaVinci Resolve Bottom Scrollbar with Working Left/Right Zoom Handles
+  Widget _buildProBottomScrollbar(StudioThemePalette th) {
+    return RepaintBoundary(
+      child: ValueListenableBuilder<({double ratio, double thumb})>(
+        valueListenable: _scrollbarNotifier,
+        builder: (context, sb, _) {
+          return Container(
+            height: 14,
+            width: double.infinity,
+            padding: EdgeInsets.fromLTRB(
+              (_toolDockWidth < 46.0 ? 34.0 : 60.0) +
+                  5.0 +
+                  _trackHeaderWidth +
+                  2.0,
+              2,
+              28,
+              2,
+            ),
+            decoration: BoxDecoration(
+              color: th.bgInput,
+              border: Border(top: BorderSide(color: th.border)),
+            ),
+            child: LayoutBuilder(
+              builder: (context, sbConstraints) {
+                final trackW = sbConstraints.maxWidth.clamp(40.0, 6000.0);
+                final thumbW = (trackW * sb.thumb).clamp(36.0, trackW);
+                final maxLeft = math.max(0.0, trackW - thumbW);
+                final thumbLeft = (sb.ratio * maxLeft).clamp(0.0, maxLeft);
 
-    Widget bar(double level) {
+                return GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onDoubleTap: _fitTimelineToViewport,
+                  onTapDown: (d) {
+                    if (maxLeft <= 0) return;
+                    _setHorizontalFromRatio(
+                        (d.localPosition.dx - thumbW * 0.5) / maxLeft);
+                  },
+                  child: Stack(
+                    children: [
+                      Positioned(
+                        left: thumbLeft,
+                        top: 0,
+                        bottom: 0,
+                        width: thumbW,
+                        child: MouseRegion(
+                          cursor: SystemMouseCursors.grab,
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onHorizontalDragUpdate: (d) {
+                              if (maxLeft <= 0) return;
+                              _setHorizontalFromRatio(
+                                  (thumbLeft + d.delta.dx) / maxLeft);
+                            },
+                            child: Container(
+                              decoration: BoxDecoration(
+                                color: Colors.white.withAlpha(64),
+                                borderRadius: BorderRadius.circular(5),
+                              ),
+                              child: Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Tooltip(
+                                    message: 'Drag to Zoom Timeline (Left Handle)',
+                                    waitDuration:
+                                        const Duration(milliseconds: 400),
+                                    child: MouseRegion(
+                                      cursor:
+                                          SystemMouseCursors.resizeLeftRight,
+                                      child: GestureDetector(
+                                        behavior: HitTestBehavior.opaque,
+                                        onHorizontalDragUpdate: (d) {
+                                          final factor = (1.0 +
+                                                  (d.delta.dx /
+                                                      math.max(40.0, thumbW)))
+                                              .clamp(0.84, 1.18);
+                                          _zoomByFactor(
+                                            factor,
+                                            anchorViewportX: _lastViewportWidth,
+                                          );
+                                        },
+                                        child: Container(
+                                          width: 11,
+                                          height: double.infinity,
+                                          alignment: Alignment.center,
+                                          child: Container(
+                                            width: 7,
+                                            height: 7,
+                                            decoration: BoxDecoration(
+                                              color: th.bgPanel,
+                                              shape: BoxShape.circle,
+                                              border: Border.all(
+                                                  color:
+                                                      const Color(0xFF38BDF8),
+                                                  width: 1.2),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  Tooltip(
+                                    message:
+                                        'Drag to Zoom Timeline (Right Handle)',
+                                    waitDuration:
+                                        const Duration(milliseconds: 400),
+                                    child: MouseRegion(
+                                      cursor:
+                                          SystemMouseCursors.resizeLeftRight,
+                                      child: GestureDetector(
+                                        behavior: HitTestBehavior.opaque,
+                                        onHorizontalDragUpdate: (d) {
+                                          final factor = (1.0 -
+                                                  (d.delta.dx /
+                                                      math.max(40.0, thumbW)))
+                                              .clamp(0.84, 1.18);
+                                          _zoomByFactor(
+                                            factor,
+                                            anchorViewportX: 0.0,
+                                          );
+                                        },
+                                        child: Container(
+                                          width: 11,
+                                          height: double.infinity,
+                                          alignment: Alignment.center,
+                                          child: Container(
+                                            width: 7,
+                                            height: 7,
+                                            decoration: BoxDecoration(
+                                              color: th.bgPanel,
+                                              shape: BoxShape.circle,
+                                              border: Border.all(
+                                                  color:
+                                                      const Color(0xFF38BDF8),
+                                                  width: 1.2),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  /// Premiere Pro-Style 60fps Live Stereo Audio dB Level Meter with Peak Hold!
+  Widget _buildLiveAudioMeter(StudioThemePalette th) {
+    Widget bar(double level, double peakHold) {
       return Expanded(
         child: Container(
           margin: const EdgeInsets.symmetric(horizontal: 1),
@@ -4507,72 +5799,121 @@ class _TimelinePanelState extends State<TimelinePanel> {
             borderRadius: BorderRadius.circular(1.5),
             border: Border.all(color: Colors.white.withAlpha(14), width: 0.5),
           ),
-          alignment: Alignment.bottomCenter,
-          child: FractionallySizedBox(
-            heightFactor: level.clamp(0.02, 1.0),
-            widthFactor: 1.0,
-            child: Container(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(1),
-                gradient: level > 0.02
-                    ? const LinearGradient(
-                        begin: Alignment.bottomCenter,
-                        end: Alignment.topCenter,
-                        colors: [
-                          Color(0xFF10B981),
-                          Color(0xFF22C55E),
-                          Color(0xFFFACC15),
-                          Color(0xFFEF4444),
-                        ],
-                        stops: [0.0, 0.55, 0.82, 1.0],
-                      )
-                    : null,
-                color: level <= 0.02 ? const Color(0xFF1E293B) : null,
-              ),
-            ),
+          child: LayoutBuilder(
+            builder: (_, c) {
+              final h = c.maxHeight;
+              final peakBottom = (peakHold.clamp(0.0, 1.0) * h)
+                  .clamp(0.0, math.max(0.0, h - 2.0));
+              return Stack(
+                alignment: Alignment.bottomCenter,
+                children: [
+                  FractionallySizedBox(
+                    heightFactor: level.clamp(0.02, 1.0),
+                    widthFactor: 1.0,
+                    child: Container(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(1),
+                        gradient: level > 0.02
+                            ? const LinearGradient(
+                                begin: Alignment.bottomCenter,
+                                end: Alignment.topCenter,
+                                colors: [
+                                  Color(0xFF10B981),
+                                  Color(0xFF22C55E),
+                                  Color(0xFFFACC15),
+                                  Color(0xFFEF4444),
+                                ],
+                                stops: [0.0, 0.55, 0.82, 1.0],
+                              )
+                            : null,
+                        color: level <= 0.02 ? const Color(0xFF1E293B) : null,
+                      ),
+                    ),
+                  ),
+                  if (peakHold > 0.04)
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: peakBottom,
+                      child: Container(
+                        height: 1.8,
+                        color: peakHold > 0.88
+                            ? const Color(0xFFEF4444)
+                            : const Color(0xFFFACC15),
+                      ),
+                    ),
+                ],
+              );
+            },
           ),
         ),
       );
     }
 
-    return Tooltip(
-      message: 'Live Stereo Audio Level Meter (L / R)',
-      child: Container(
-        width: 22,
-        padding: const EdgeInsets.fromLTRB(3, 6, 3, 4),
-        decoration: BoxDecoration(
-          color: const Color(0xFF0A0F1A),
-          border: Border(left: BorderSide(color: th.border)),
-        ),
-        child: Column(
-          children: [
-            Expanded(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+    return RepaintBoundary(
+      child: ValueListenableBuilder<double>(
+        valueListenable: _playheadSecNotifier,
+        builder: (_, currentSec, __) {
+          final baseLevel = _sampleLiveAudioLevel(currentSec);
+          final wobble = widget.isPlaying
+              ? (math.sin(currentSec * 27.0) * 0.045)
+              : 0.0;
+          final leftLvl =
+              (baseLevel > 0.01 ? (baseLevel + wobble) : 0.0).clamp(0.0, 1.0);
+          final rightLvl =
+              (baseLevel > 0.01 ? (baseLevel - wobble) : 0.0).clamp(0.0, 1.0);
+
+          if (widget.isPlaying) {
+            _peakHoldLeft =
+                math.max(leftLvl, (_peakHoldLeft - 0.012).clamp(0.0, 1.0));
+            _peakHoldRight =
+                math.max(rightLvl, (_peakHoldRight - 0.012).clamp(0.0, 1.0));
+          } else {
+            _peakHoldLeft = 0.0;
+            _peakHoldRight = 0.0;
+          }
+
+          return Tooltip(
+            message: 'Live Stereo Audio Level Meter (L / R + Peak Hold)',
+            child: Container(
+              width: 22,
+              padding: const EdgeInsets.fromLTRB(3, 6, 3, 4),
+              decoration: BoxDecoration(
+                color: const Color(0xFF0A0F1A),
+                border: Border(left: BorderSide(color: th.border)),
+              ),
+              child: Column(
                 children: [
-                  bar(leftLvl),
-                  bar(rightLvl),
+                  Expanded(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        bar(leftLvl, _peakHoldLeft),
+                        bar(rightLvl, _peakHoldRight),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  const Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceAround,
+                    children: [
+                      Text('L',
+                          style: TextStyle(
+                              fontSize: 7,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.white38)),
+                      Text('R',
+                          style: TextStyle(
+                              fontSize: 7,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.white38)),
+                    ],
+                  ),
                 ],
               ),
             ),
-            const SizedBox(height: 3),
-            const Row(
-              mainAxisAlignment: MainAxisAlignment.spaceAround,
-              children: [
-                Text('L',
-                    style: TextStyle(
-                        fontSize: 7,
-                        fontWeight: FontWeight.bold,
-                        color: Colors.white38)),
-                Text('R',
-                    style: TextStyle(
-                        fontSize: 7,
-                        fontWeight: FontWeight.bold,
-                        color: Colors.white38)),
-              ],
-            ),
-          ],
-        ),
+          );
+        },
       ),
     );
   }
@@ -4787,272 +6128,354 @@ class _TimelinePanelState extends State<TimelinePanel> {
             )
           else
             for (final cap in track.captions)
-              () {
-                final isSelected = cap.id == widget.selectedCaptionId;
-                final leftPx = (cap.startSec * pps).clamp(0.0, timelineWidth);
-                final widthPx =
-                    (cap.durationSec * pps).clamp(16.0, timelineWidth);
+              if (_isVisibleInViewport(cap.startSec, cap.endSec, pps,
+                  itemId: cap.id))
+                () {
+                  final isMultiSelected =
+                      _multiSelectedExtraCaptionIds.contains(cap.id);
+                  final isSelected =
+                      cap.id == widget.selectedCaptionId || isMultiSelected;
+                  final leftPx = (cap.startSec * pps).clamp(0.0, timelineWidth);
+                  final widthPx =
+                      (cap.durationSec * pps).clamp(16.0, timelineWidth);
+                  final allowDrag = !isLocked &&
+                      _activeTool != _TimelineTool.hand &&
+                      _activeTool != _TimelineTool.razor;
+                  final showHandles = widthPx >= 30 && allowDrag;
 
-                return Positioned(
-                  left: leftPx,
-                  top: 2,
-                  bottom: 2,
-                  width: widthPx,
-                  child: MouseRegion(
-                    cursor: _activeTool == _TimelineTool.razor
-                        ? SystemMouseCursors.none
-                        : (isLocked
-                            ? SystemMouseCursors.forbidden
-                            : SystemMouseCursors.grab),
-                    child: GestureDetector(
-                      onTapUp: (d) {
-                        if (_activeTool == _TimelineTool.razor && !isLocked) {
-                          final cutSec = _snapRazorTime(
-                            cap.startSec + (d.localPosition.dx / pps),
-                          );
-                          widget.onRazorSplitAt?.call(
-                            cutSec,
-                            targetCaptionId: cap.id,
-                            cutAllTracks:
-                                HardwareKeyboard.instance.isShiftPressed,
-                          );
-                          return;
-                        }
-                        if (_activeTool == _TimelineTool.trackForward) {
-                          _selectAllForwardFrom(cap.startSec);
-                          return;
-                        }
-                        _clearMultiSelection();
-                        widget.onSelectExtraCaption?.call(track.id, cap);
-                        widget.onSeek(cap.startSec + 0.05);
-                      },
-                      onSecondaryTapUp: (d) async {
-                        widget.onSelectExtraCaption?.call(track.id, cap);
-                        final choice = await showMenu<String>(
-                          context: context,
-                          color: const Color(0xFF151E32),
-                          position: RelativeRect.fromLTRB(
-                            d.globalPosition.dx,
-                            d.globalPosition.dy,
-                            d.globalPosition.dx + 1,
-                            d.globalPosition.dy + 1,
-                          ),
-                          items: [
-                            const PopupMenuItem(
-                              value: 'jump',
-                              child: Row(children: [
-                                Icon(Icons.play_arrow_rounded,
-                                    size: 15, color: Color(0xFF06B6D4)),
-                                SizedBox(width: 8),
-                                Text('Jump Playhead to Caption',
-                                    style: TextStyle(fontSize: 12)),
-                              ]),
+                  return Positioned(
+                    left: leftPx,
+                    top: 2,
+                    bottom: 2,
+                    width: widthPx,
+                    child: MouseRegion(
+                      cursor: _activeTool == _TimelineTool.razor
+                          ? SystemMouseCursors.none
+                          : _activeTool == _TimelineTool.hand
+                              ? (_isHandPanning
+                                  ? SystemMouseCursors.grabbing
+                                  : SystemMouseCursors.grab)
+                              : _activeTool == _TimelineTool.type
+                                  ? SystemMouseCursors.text
+                                  : (isLocked
+                                      ? SystemMouseCursors.forbidden
+                                      : SystemMouseCursors.grab),
+                      child: GestureDetector(
+                        onTapUp: (d) {
+                          if (_activeTool == _TimelineTool.razor && !isLocked) {
+                            final cutSec = _snapRazorTime(
+                              cap.startSec + (d.localPosition.dx / pps),
+                            );
+                            widget.onRazorSplitAt?.call(
+                              cutSec,
+                              targetCaptionId: cap.id,
+                              cutAllTracks:
+                                  HardwareKeyboard.instance.isShiftPressed,
+                            );
+                            return;
+                          }
+                          if (_activeTool == _TimelineTool.type) {
+                            widget.onAddTextAtTime?.call(
+                                cap.startSec + (d.localPosition.dx / pps));
+                            setState(() => _activeTool = _TimelineTool.select);
+                            return;
+                          }
+                          if (_activeTool == _TimelineTool.trackForward) {
+                            _selectAllForwardFrom(cap.startSec);
+                            return;
+                          }
+                          if (!isLocked &&
+                              (HardwareKeyboard.instance.isShiftPressed ||
+                                  HardwareKeyboard.instance.isControlPressed)) {
+                            setState(() {
+                              if (isMultiSelected) {
+                                _multiSelectedExtraCaptionIds.remove(cap.id);
+                              } else {
+                                _multiSelectedExtraCaptionIds.add(cap.id);
+                              }
+                            });
+                          } else {
+                            _clearMultiSelection();
+                            widget.onSelectExtraCaption?.call(track.id, cap);
+                            widget.onSeek(cap.startSec + 0.05);
+                          }
+                        },
+                        onSecondaryTapUp: (d) async {
+                          widget.onSelectExtraCaption?.call(track.id, cap);
+                          final choice = await showMenu<String>(
+                            context: context,
+                            color: const Color(0xFF151E32),
+                            position: RelativeRect.fromLTRB(
+                              d.globalPosition.dx,
+                              d.globalPosition.dy,
+                              d.globalPosition.dx + 1,
+                              d.globalPosition.dy + 1,
                             ),
-                            PopupMenuItem(
-                              value: 'delete_cap',
-                              child: Row(children: [
-                                const Icon(Icons.delete_outline_rounded,
-                                    size: 15, color: Colors.redAccent),
-                                const SizedBox(width: 8),
-                                Text('Delete Block from ${track.id}',
-                                    style: const TextStyle(
-                                        fontSize: 12, color: Colors.redAccent)),
-                              ]),
-                            ),
-                            if (widget.onDeleteExtraCaptionTrack != null) ...[
-                              const PopupMenuDivider(),
-                              PopupMenuItem(
-                                value: 'delete_track',
+                            items: [
+                              const PopupMenuItem(
+                                value: 'jump',
                                 child: Row(children: [
-                                  const Icon(Icons.layers_clear_rounded,
+                                  Icon(Icons.play_arrow_rounded,
+                                      size: 15, color: Color(0xFF06B6D4)),
+                                  SizedBox(width: 8),
+                                  Text('Jump Playhead to Caption',
+                                      style: TextStyle(fontSize: 12)),
+                                ]),
+                              ),
+                              PopupMenuItem(
+                                value: 'delete_cap',
+                                child: Row(children: [
+                                  const Icon(Icons.delete_outline_rounded,
                                       size: 15, color: Colors.redAccent),
                                   const SizedBox(width: 8),
-                                  Text('Remove ${track.id} Track',
+                                  Text('Delete Block from ${track.id}',
                                       style: const TextStyle(
                                           fontSize: 12,
                                           color: Colors.redAccent)),
                                 ]),
                               ),
+                              if (widget.onDeleteExtraCaptionTrack != null) ...[
+                                const PopupMenuDivider(),
+                                PopupMenuItem(
+                                  value: 'delete_track',
+                                  child: Row(children: [
+                                    const Icon(Icons.layers_clear_rounded,
+                                        size: 15, color: Colors.redAccent),
+                                    const SizedBox(width: 8),
+                                    Text('Remove ${track.id} Track',
+                                        style: const TextStyle(
+                                            fontSize: 12,
+                                            color: Colors.redAccent)),
+                                  ]),
+                                ),
+                              ],
                             ],
-                          ],
-                        );
-                        if (choice == 'jump') {
-                          widget.onSeek(cap.startSec + 0.05);
-                        } else if (choice == 'delete_cap') {
-                          widget.onDeleteExtraCaption?.call(track.id, cap);
-                        } else if (choice == 'delete_track') {
-                          widget.onDeleteExtraCaptionTrack?.call(track.id);
-                        }
-                      },
-                      onHorizontalDragStart: (_) {
-                        _dragRawStartSec = cap.startSec;
-                      },
-                      onHorizontalDragUpdate: (d) {
-                        if (_isTrackpadPanZooming ||
-                            isLocked ||
-                            _activeTool == _TimelineTool.razor ||
-                            _activeTool == _TimelineTool.hand) return;
-                        final deltaSec = d.delta.dx / pps;
-                        final dur = cap.durationSec;
-                        _dragRawStartSec = ((_dragRawStartSec ?? cap.startSec) + deltaSec)
-                            .clamp(0.0, 99999.0)
-                            .toDouble();
-                        final snappedStart = _snapSpan(
-                          _dragRawStartSec!,
-                          dur,
-                          ignoreId: cap.id,
-                        );
-                        cap.startSec = snappedStart;
-                        cap.endSec = snappedStart + dur;
-                        widget.onLayerChanged();
-                      },
-                      onHorizontalDragEnd: (_) => _clearSnapLine(),
-                      onHorizontalDragCancel: _clearSnapLine,
-                      child: Container(
-                        decoration: BoxDecoration(
-                          color: isVisible
-                              ? accent.withAlpha(isSelected ? 120 : 48)
-                              : Colors.white10,
-                          borderRadius: BorderRadius.circular(3.5),
-                          border: Border.all(
-                            color: isSelected
-                                ? Colors.white
-                                : (isVisible
-                                    ? accent.withAlpha(155)
-                                    : Colors.white24),
-                            width: isSelected ? 1.4 : 0.7,
-                          ),
-                        ),
-                        child: Row(
-                          children: [
-                            if (widthPx >= 24 &&
-                                !isLocked &&
-                                _activeTool != _TimelineTool.razor)
-                              MouseRegion(
-                                cursor: SystemMouseCursors.resizeLeftRight,
-                                child: GestureDetector(
-                                  behavior: HitTestBehavior.opaque,
-                                  onHorizontalDragStart: (_) =>
-                                      _trimRawEdgeSec = cap.startSec,
-                                  onHorizontalDragUpdate: (d) {
-                                    if (_isTrackpadPanZooming) return;
-                                    _trimRawEdgeSec = ((_trimRawEdgeSec ?? cap.startSec) +
-                                            (d.delta.dx / pps))
+                          );
+                          if (!mounted || choice == null) return;
+                          if (choice == 'jump') {
+                            widget.onSeek(cap.startSec + 0.05);
+                          } else if (choice == 'delete_cap') {
+                            widget.onDeleteExtraCaption?.call(track.id, cap);
+                          } else if (choice == 'delete_track') {
+                            widget.onDeleteExtraCaptionTrack?.call(track.id);
+                          }
+                        },
+                        onHorizontalDragStart: allowDrag
+                            ? (_) {
+                                _activeInteractingItemId = cap.id;
+                                _dragRawStartSec = cap.startSec;
+                                widget.onInteractionStart?.call();
+                              }
+                            : null,
+                        onHorizontalDragUpdate: allowDrag
+                            ? (d) {
+                                if (_isTrackpadPanZooming) return;
+                                final deltaSec = d.delta.dx / pps;
+                                if (isMultiSelected &&
+                                    _totalMultiSelected > 1) {
+                                  _shiftAllMultiSelected(deltaSec);
+                                  return;
+                                }
+                                final dur = cap.durationSec;
+                                _dragRawStartSec =
+                                    ((_dragRawStartSec ?? cap.startSec) +
+                                            deltaSec)
                                         .clamp(0.0, 99999.0)
                                         .toDouble();
-                                    final nextStart = _snapTime(
-                                      _trimRawEdgeSec!,
-                                      ignoreId: cap.id,
-                                    );
-                                    if (cap.endSec - nextStart >= 0.25) {
-                                      final delta = nextStart - cap.startSec;
-                                      if (_activeTool == _TimelineTool.rippleEdit) {
-                                        final oldEnd = cap.endSec;
-                                        cap.endSec = (cap.endSec - delta)
-                                            .clamp(cap.startSec + 0.25, 99999.0)
-                                            .toDouble();
-                                        widget.onRippleShift?.call(
-                                          oldEnd,
-                                          -delta,
-                                          excludeCaptionId: cap.id,
-                                        );
-                                      } else {
-                                        cap.startSec = nextStart;
-                                      }
-                                      widget.onLayerChanged();
-                                    }
-                                  },
-                                  onHorizontalDragEnd: (_) => _clearSnapLine(),
-                                  onHorizontalDragCancel: _clearSnapLine,
-                                  child: Container(
-                                    width: 6,
-                                    height: double.infinity,
-                                    alignment: Alignment.centerLeft,
-                                    color: Colors.transparent,
-                                    child: Container(
-                                      width: _activeTool == _TimelineTool.rippleEdit ? 4 : 3,
-                                      height: double.infinity,
-                                      color: _activeTool == _TimelineTool.rippleEdit
-                                          ? const Color(0xFFF59E0B)
-                                          : Colors.white
-                                              .withAlpha(isSelected ? 185 : 55),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            const SizedBox(width: 2),
-                            Expanded(
-                              child: Text(
-                                cap.text.replaceAll('\n', ' '),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 9.5,
-                                  fontWeight: FontWeight.w500,
-                                  color: isVisible
-                                      ? Colors.white
-                                      : Colors.white38,
-                                ),
-                              ),
+                                final snappedStart = _snapSpan(
+                                  _dragRawStartSec!,
+                                  dur,
+                                  ignoreId: cap.id,
+                                );
+                                cap.startSec = snappedStart;
+                                cap.endSec = snappedStart + dur;
+                                widget.onLayerChanged();
+                              }
+                            : null,
+                        onHorizontalDragEnd: allowDrag
+                            ? (_) {
+                                _clearSnapLine();
+                                widget.onInteractionEnd?.call();
+                              }
+                            : null,
+                        onHorizontalDragCancel: allowDrag
+                            ? () {
+                                _clearSnapLine();
+                                widget.onInteractionEnd?.call();
+                              }
+                            : null,
+                        child: Container(
+                          decoration: BoxDecoration(
+                            color: isVisible
+                                ? (isMultiSelected
+                                    ? const Color(0xFF06B6D4).withAlpha(140)
+                                    : accent.withAlpha(isSelected ? 120 : 48))
+                                : Colors.white10,
+                            borderRadius: BorderRadius.circular(3.5),
+                            border: Border.all(
+                              color: isSelected
+                                  ? Colors.white
+                                  : (isVisible
+                                      ? accent.withAlpha(155)
+                                      : Colors.white24),
+                              width: isSelected ? 1.4 : 0.7,
                             ),
-                            if (widthPx >= 24 &&
-                                !isLocked &&
-                                _activeTool != _TimelineTool.razor)
-                              MouseRegion(
-                                cursor: SystemMouseCursors.resizeLeftRight,
-                                child: GestureDetector(
-                                  behavior: HitTestBehavior.opaque,
-                                  onHorizontalDragStart: (_) =>
-                                      _trimRawEdgeSec = cap.endSec,
-                                  onHorizontalDragUpdate: (d) {
-                                    if (_isTrackpadPanZooming) return;
-                                    _trimRawEdgeSec = ((_trimRawEdgeSec ?? cap.endSec) +
-                                            (d.delta.dx / pps))
-                                        .clamp(0.0, 99999.0)
-                                        .toDouble();
-                                    final nextEnd = _snapTime(
-                                      _trimRawEdgeSec!,
-                                      ignoreId: cap.id,
-                                    );
-                                    if (nextEnd - cap.startSec >= 0.25) {
-                                      final oldEnd = cap.endSec;
-                                      final delta = nextEnd - oldEnd;
-                                      cap.endSec = nextEnd;
-                                      if (_activeTool == _TimelineTool.rippleEdit) {
-                                        widget.onRippleShift?.call(
-                                          oldEnd,
-                                          delta,
-                                          excludeCaptionId: cap.id,
+                          ),
+                          child: Row(
+                            children: [
+                              if (showHandles)
+                                MouseRegion(
+                                  cursor: SystemMouseCursors.resizeLeftRight,
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onHorizontalDragStart: (_) {
+                                      _activeInteractingItemId = cap.id;
+                                      _trimRawEdgeSec = cap.startSec;
+                                      _rippleInitEndSec = cap.endSec;
+                                      _rippleRawDeltaSec = 0.0;
+                                      _rippleAppliedDeltaSec = 0.0;
+                                      widget.onInteractionStart?.call();
+                                    },
+                                    onHorizontalDragUpdate: (d) {
+                                      if (_isTrackpadPanZooming) return;
+                                      if (_activeTool ==
+                                          _TimelineTool.rippleEdit) {
+                                        _applyCaptionLeftRipple(
+                                          cap: cap,
+                                          dx: d.delta.dx,
+                                          pps: pps,
                                         );
+                                        return;
                                       }
-                                      widget.onLayerChanged();
-                                    }
-                                  },
-                                  onHorizontalDragEnd: (_) => _clearSnapLine(),
-                                  onHorizontalDragCancel: _clearSnapLine,
-                                  child: Container(
-                                    width: 6,
-                                    height: double.infinity,
-                                    alignment: Alignment.centerRight,
-                                    color: Colors.transparent,
+                                      _trimRawEdgeSec =
+                                          ((_trimRawEdgeSec ?? cap.startSec) +
+                                                  (d.delta.dx / pps))
+                                              .clamp(0.0, 99999.0)
+                                              .toDouble();
+                                      final nextStart = _snapTime(
+                                        _trimRawEdgeSec!,
+                                        ignoreId: cap.id,
+                                      );
+                                      if (cap.endSec - nextStart >= 0.25) {
+                                        cap.startSec = nextStart;
+                                        widget.onLayerChanged();
+                                      }
+                                    },
+                                    onHorizontalDragEnd: (_) {
+                                      _clearSnapLine();
+                                      widget.onInteractionEnd?.call();
+                                    },
+                                    onHorizontalDragCancel: () {
+                                      _clearSnapLine();
+                                      widget.onInteractionEnd?.call();
+                                    },
                                     child: Container(
-                                      width: _activeTool == _TimelineTool.rippleEdit ? 4 : 3,
+                                      width: 6,
                                       height: double.infinity,
-                                      color: _activeTool == _TimelineTool.rippleEdit
-                                          ? const Color(0xFFF59E0B)
-                                          : Colors.white
-                                              .withAlpha(isSelected ? 185 : 55),
+                                      alignment: Alignment.centerLeft,
+                                      color: Colors.transparent,
+                                      child: Container(
+                                        width: _activeTool ==
+                                                _TimelineTool.rippleEdit
+                                            ? 4
+                                            : 3,
+                                        height: double.infinity,
+                                        color: _activeTool ==
+                                                _TimelineTool.rippleEdit
+                                            ? const Color(0xFFF59E0B)
+                                            : Colors.white.withAlpha(
+                                                isSelected ? 185 : 55),
+                                      ),
                                     ),
                                   ),
                                 ),
+                              const SizedBox(width: 2),
+                              Expanded(
+                                child: Text(
+                                  cap.text.replaceAll('\n', ' '),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.w500,
+                                    color: isVisible
+                                        ? Colors.white
+                                        : Colors.white38,
+                                  ),
+                                ),
                               ),
-                          ],
+                              if (showHandles)
+                                MouseRegion(
+                                  cursor: SystemMouseCursors.resizeLeftRight,
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onHorizontalDragStart: (_) {
+                                      _activeInteractingItemId = cap.id;
+                                      _trimRawEdgeSec = cap.endSec;
+                                      widget.onInteractionStart?.call();
+                                    },
+                                    onHorizontalDragUpdate: (d) {
+                                      if (_isTrackpadPanZooming) return;
+                                      _trimRawEdgeSec =
+                                          ((_trimRawEdgeSec ?? cap.endSec) +
+                                                  (d.delta.dx / pps))
+                                              .clamp(0.0, 99999.0)
+                                              .toDouble();
+                                      final nextEnd = _snapTime(
+                                        _trimRawEdgeSec!,
+                                        ignoreId: cap.id,
+                                      );
+                                      if (nextEnd - cap.startSec >= 0.25) {
+                                        final oldEnd = cap.endSec;
+                                        final delta = nextEnd - oldEnd;
+                                        if (delta.abs() < 0.0001) return;
+                                        cap.endSec = nextEnd;
+                                        if (_activeTool ==
+                                            _TimelineTool.rippleEdit) {
+                                          widget.onRippleShift?.call(
+                                            oldEnd,
+                                            delta,
+                                            excludeCaptionId: cap.id,
+                                          );
+                                        }
+                                        widget.onLayerChanged();
+                                      }
+                                    },
+                                    onHorizontalDragEnd: (_) {
+                                      _clearSnapLine();
+                                      widget.onInteractionEnd?.call();
+                                    },
+                                    onHorizontalDragCancel: () {
+                                      _clearSnapLine();
+                                      widget.onInteractionEnd?.call();
+                                    },
+                                    child: Container(
+                                      width: 6,
+                                      height: double.infinity,
+                                      alignment: Alignment.centerRight,
+                                      color: Colors.transparent,
+                                      child: Container(
+                                        width: _activeTool ==
+                                                _TimelineTool.rippleEdit
+                                            ? 4
+                                            : 3,
+                                        height: double.infinity,
+                                        color: _activeTool ==
+                                                _TimelineTool.rippleEdit
+                                            ? const Color(0xFFF59E0B)
+                                            : Colors.white.withAlpha(
+                                                isSelected ? 185 : 55),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                );
-              }(),
+                  );
+                }(),
         ],
       ),
     );
@@ -5093,7 +6516,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
             )
           else
             for (final cap in widget.captions)
-              _buildCaptionBlock(context, cap, timelineWidth, pps),
+              if (_isVisibleInViewport(cap.startSec, cap.endSec, pps,
+                  itemId: cap.id))
+                _buildCaptionBlock(context, cap, timelineWidth, pps),
         ],
       ),
     );
@@ -5110,6 +6535,10 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final isSelected = cap.id == widget.selectedCaptionId || isMultiSelected;
     final leftPx = (cap.startSec * pps).clamp(0.0, timelineWidth);
     final widthPx = (cap.durationSec * pps).clamp(16.0, timelineWidth);
+    final allowDrag = !isLocked &&
+        _activeTool != _TimelineTool.hand &&
+        _activeTool != _TimelineTool.razor;
+    final showHandles = widthPx >= 30 && allowDrag;
 
     return Positioned(
       left: leftPx,
@@ -5119,11 +6548,20 @@ class _TimelinePanelState extends State<TimelinePanel> {
       child: MouseRegion(
         cursor: _activeTool == _TimelineTool.razor
             ? SystemMouseCursors.none
-            : (isLocked ? SystemMouseCursors.forbidden : SystemMouseCursors.grab),
+            : _activeTool == _TimelineTool.hand
+                ? (_isHandPanning
+                    ? SystemMouseCursors.grabbing
+                    : SystemMouseCursors.grab)
+                : _activeTool == _TimelineTool.type
+                    ? SystemMouseCursors.text
+                    : (isLocked
+                        ? SystemMouseCursors.forbidden
+                        : SystemMouseCursors.grab),
         child: GestureDetector(
           onTapUp: (d) {
             if (_activeTool == _TimelineTool.razor && !isLocked) {
-              final cutSec = _snapRazorTime(cap.startSec + (d.localPosition.dx / pps));
+              final cutSec =
+                  _snapRazorTime(cap.startSec + (d.localPosition.dx / pps));
               widget.onRazorSplitAt?.call(
                 cutSec,
                 targetCaptionId: cap.id,
@@ -5131,12 +6569,19 @@ class _TimelinePanelState extends State<TimelinePanel> {
               );
               return;
             }
+            if (_activeTool == _TimelineTool.type) {
+              widget.onAddTextAtTime
+                  ?.call(cap.startSec + (d.localPosition.dx / pps));
+              setState(() => _activeTool = _TimelineTool.select);
+              return;
+            }
             if (_activeTool == _TimelineTool.trackForward) {
               _selectAllForwardFrom(cap.startSec);
               return;
             }
-            if (HardwareKeyboard.instance.isShiftPressed ||
-                HardwareKeyboard.instance.isControlPressed) {
+            if (!isLocked &&
+                (HardwareKeyboard.instance.isShiftPressed ||
+                    HardwareKeyboard.instance.isControlPressed)) {
               setState(() {
                 if (isMultiSelected) {
                   _multiSelectedCaptionIds.remove(cap.id);
@@ -5152,34 +6597,48 @@ class _TimelinePanelState extends State<TimelinePanel> {
           },
           onSecondaryTapUp: (d) =>
               _showCaptionContextMenu(context, d.globalPosition, cap),
-          onHorizontalDragStart: (_) {
-            _dragRawStartSec = cap.startSec;
-          },
-          onHorizontalDragUpdate: (d) {
-            if (_isTrackpadPanZooming ||
-                isLocked ||
-                _activeTool == _TimelineTool.razor ||
-                _activeTool == _TimelineTool.hand) return;
-            final deltaSec = d.delta.dx / pps;
-            if (isMultiSelected && _totalMultiSelected > 1) {
-              _shiftAllMultiSelected(deltaSec);
-              return;
-            }
-            final dur = cap.durationSec;
-            _dragRawStartSec = ((_dragRawStartSec ?? cap.startSec) + deltaSec)
-                .clamp(0.0, 99999.0)
-                .toDouble();
-            final snappedStart = _snapSpan(
-              _dragRawStartSec!,
-              dur,
-              ignoreId: cap.id,
-            );
-            cap.startSec = snappedStart;
-            cap.endSec = snappedStart + dur;
-            widget.onLayerChanged();
-          },
-          onHorizontalDragEnd: (_) => _clearSnapLine(),
-          onHorizontalDragCancel: _clearSnapLine,
+          onHorizontalDragStart: allowDrag
+              ? (_) {
+                  _activeInteractingItemId = cap.id;
+                  _dragRawStartSec = cap.startSec;
+                  widget.onInteractionStart?.call();
+                }
+              : null,
+          onHorizontalDragUpdate: allowDrag
+              ? (d) {
+                  if (_isTrackpadPanZooming) return;
+                  final deltaSec = d.delta.dx / pps;
+                  if (isMultiSelected && _totalMultiSelected > 1) {
+                    _shiftAllMultiSelected(deltaSec);
+                    return;
+                  }
+                  final dur = cap.durationSec;
+                  _dragRawStartSec =
+                      ((_dragRawStartSec ?? cap.startSec) + deltaSec)
+                          .clamp(0.0, 99999.0)
+                          .toDouble();
+                  final snappedStart = _snapSpan(
+                    _dragRawStartSec!,
+                    dur,
+                    ignoreId: cap.id,
+                  );
+                  cap.startSec = snappedStart;
+                  cap.endSec = snappedStart + dur;
+                  widget.onLayerChanged();
+                }
+              : null,
+          onHorizontalDragEnd: allowDrag
+              ? (_) {
+                  _clearSnapLine();
+                  widget.onInteractionEnd?.call();
+                }
+              : null,
+          onHorizontalDragCancel: allowDrag
+              ? () {
+                  _clearSnapLine();
+                  widget.onInteractionEnd?.call();
+                }
+              : null,
           child: Container(
             decoration: BoxDecoration(
               color: widget.captionTrackVisible
@@ -5199,17 +6658,29 @@ class _TimelinePanelState extends State<TimelinePanel> {
             ),
             child: Row(
               children: [
-                if (widthPx >= 24 &&
-                    !isLocked &&
-                    _activeTool != _TimelineTool.razor)
+                if (showHandles)
                   MouseRegion(
                     cursor: SystemMouseCursors.resizeLeftRight,
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
-                      onHorizontalDragStart: (_) =>
-                          _trimRawEdgeSec = cap.startSec,
+                      onHorizontalDragStart: (_) {
+                        _activeInteractingItemId = cap.id;
+                        _trimRawEdgeSec = cap.startSec;
+                        _rippleInitEndSec = cap.endSec;
+                        _rippleRawDeltaSec = 0.0;
+                        _rippleAppliedDeltaSec = 0.0;
+                        widget.onInteractionStart?.call();
+                      },
                       onHorizontalDragUpdate: (d) {
                         if (_isTrackpadPanZooming) return;
+                        if (_activeTool == _TimelineTool.rippleEdit) {
+                          _applyCaptionLeftRipple(
+                            cap: cap,
+                            dx: d.delta.dx,
+                            pps: pps,
+                          );
+                          return;
+                        }
                         _trimRawEdgeSec = ((_trimRawEdgeSec ?? cap.startSec) +
                                 (d.delta.dx / pps))
                             .clamp(0.0, 99999.0)
@@ -5219,25 +6690,18 @@ class _TimelinePanelState extends State<TimelinePanel> {
                           ignoreId: cap.id,
                         );
                         if (cap.endSec - nextStart >= 0.25) {
-                          final delta = nextStart - cap.startSec;
-                          if (_activeTool == _TimelineTool.rippleEdit) {
-                            final oldEnd = cap.endSec;
-                            cap.endSec = (cap.endSec - delta)
-                                .clamp(cap.startSec + 0.25, 99999.0)
-                                .toDouble();
-                            widget.onRippleShift?.call(
-                              oldEnd,
-                              -delta,
-                              excludeCaptionId: cap.id,
-                            );
-                          } else {
-                            cap.startSec = nextStart;
-                          }
+                          cap.startSec = nextStart;
                           widget.onLayerChanged();
                         }
                       },
-                      onHorizontalDragEnd: (_) => _clearSnapLine(),
-                      onHorizontalDragCancel: _clearSnapLine,
+                      onHorizontalDragEnd: (_) {
+                        _clearSnapLine();
+                        widget.onInteractionEnd?.call();
+                      },
+                      onHorizontalDragCancel: () {
+                        _clearSnapLine();
+                        widget.onInteractionEnd?.call();
+                      },
                       child: Container(
                         width: 6,
                         height: double.infinity,
@@ -5268,15 +6732,16 @@ class _TimelinePanelState extends State<TimelinePanel> {
                     ),
                   ),
                 ),
-                if (widthPx >= 24 &&
-                    !isLocked &&
-                    _activeTool != _TimelineTool.razor)
+                if (showHandles)
                   MouseRegion(
                     cursor: SystemMouseCursors.resizeLeftRight,
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
-                      onHorizontalDragStart: (_) =>
-                          _trimRawEdgeSec = cap.endSec,
+                      onHorizontalDragStart: (_) {
+                        _activeInteractingItemId = cap.id;
+                        _trimRawEdgeSec = cap.endSec;
+                        widget.onInteractionStart?.call();
+                      },
                       onHorizontalDragUpdate: (d) {
                         if (_isTrackpadPanZooming) return;
                         _trimRawEdgeSec = ((_trimRawEdgeSec ?? cap.endSec) +
@@ -5290,6 +6755,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                         if (nextEnd - cap.startSec >= 0.25) {
                           final oldEnd = cap.endSec;
                           final delta = nextEnd - oldEnd;
+                          if (delta.abs() < 0.0001) return;
                           cap.endSec = nextEnd;
                           if (_activeTool == _TimelineTool.rippleEdit) {
                             widget.onRippleShift?.call(
@@ -5301,8 +6767,14 @@ class _TimelinePanelState extends State<TimelinePanel> {
                           widget.onLayerChanged();
                         }
                       },
-                      onHorizontalDragEnd: (_) => _clearSnapLine(),
-                      onHorizontalDragCancel: _clearSnapLine,
+                      onHorizontalDragEnd: (_) {
+                        _clearSnapLine();
+                        widget.onInteractionEnd?.call();
+                      },
+                      onHorizontalDragCancel: () {
+                        _clearSnapLine();
+                        widget.onInteractionEnd?.call();
+                      },
                       child: Container(
                         width: 6,
                         height: double.infinity,
@@ -5479,7 +6951,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
         ],
       ],
     );
-    if (choice == null || widget.isProcessing) return;
+    if (!mounted || choice == null || widget.isProcessing) return;
     if (choice == 'edit') {
       widget.onSelectCutTransition?.call(cutIdx);
     } else if (choice == 'remove') {
@@ -5505,15 +6977,16 @@ class _TimelinePanelState extends State<TimelinePanel> {
       final clipA = sorted[i];
       final clipB = sorted[i + 1];
       final gapSec = clipB.startSec - clipA.endSec;
+      final assignedRaw = widget.perCutTransitions[i];
+      final hasAssigned =
+          assignedRaw != null && assignedRaw.isNotEmpty && assignedRaw != 'none';
+      if (gapSec > 2.5 && !hasAssigned) continue;
       final seamSec =
           (gapSec >= -0.2 && gapSec <= 2.5)
               ? ((clipA.endSec + clipB.startSec) / 2.0)
               : clipA.endSec;
+      if (!_isVisibleInViewport(seamSec - 1.0, seamSec + 1.0, pps)) continue;
       final seamX = (seamSec * pps).clamp(0.0, timelineWidth).toDouble();
-
-      final assignedRaw = widget.perCutTransitions[i];
-      final hasAssigned =
-          assignedRaw != null && assignedRaw.isNotEmpty && assignedRaw != 'none';
       final cutDur = widget.perCutDurations[i] ?? 1.0;
       final isSelectedCut = widget.selectedCutIndex == i && hasAssigned;
 
@@ -5693,24 +7166,73 @@ class _TimelinePanelState extends State<TimelinePanel> {
     return zones;
   }
 
+  /// Optional filmstrip thumbnail backdrop behind V1 video clip labels (Premiere/DaVinci style)
+  Widget? _buildClipFilmstrip(VideoClipItem clip, double widthPx) {
+    final providerFn = widget.onGetClipThumbnail;
+    if (providerFn == null || _trackHeight < 32.0 || widthPx < 44.0) {
+      return null;
+    }
+    final thumbW = (_trackHeight * 1.45).clamp(32.0, 72.0);
+    final count = (widthPx / thumbW).ceil().clamp(1, 14);
+    final sp = _safeClipSpeed(clip);
+    return IgnorePointer(
+      child: Opacity(
+        opacity: 0.32,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (int i = 0; i < count; i++)
+              () {
+                final sampleSec = clip.trimStartSec +
+                    ((i + 0.5) / count) * (clip.durationSec * sp);
+                final img = providerFn(clip, sampleSec);
+                return Expanded(
+                  child: img != null
+                      ? Image(
+                          image: img,
+                          fit: BoxFit.cover,
+                          filterQuality: FilterQuality.low,
+                          errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                        )
+                      : const SizedBox.shrink(),
+                );
+              }(),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildVideoClipBlock(
     BuildContext context,
     VideoClipItem clip,
     double timelineWidth,
     double pps,
   ) {
-    final isLocked = _isTrackLocked('V1');
+    final isLocked = _isClipLockedForEdit(clip);
     final isMultiSelected = _multiSelectedClipIds.contains(clip.id);
     final isSelected = (clip.id == widget.selectedClipId &&
             widget.selectedClipTarget == 'video') ||
         isMultiSelected;
     final leftPx = (clip.startSec * pps).clamp(0.0, timelineWidth).toDouble();
-    final widthPx = (clip.durationSec * pps).clamp(24.0, timelineWidth).toDouble();
-    final hasSpeed = (clip.speed - 1.0).abs() > 0.05;
+    final widthPx =
+        (clip.durationSec * pps).clamp(24.0, timelineWidth).toDouble();
+    final sp = _safeClipSpeed(clip);
+    final hasSpeed = (sp - 1.0).abs() > 0.05;
     final isImgClip = FFmpegService.isImageFile(clip.path);
-    final clipAccent = isImgClip
-        ? const Color(0xFF38BDF8)
-        : StudioTheme.current.accent;
+    final clipAccent =
+        isImgClip ? const Color(0xFF38BDF8) : StudioTheme.current.accent;
+    final allowDrag = !isLocked &&
+        _activeTool != _TimelineTool.hand &&
+        _activeTool != _TimelineTool.razor;
+    final showHandles = widthPx >= 30 && allowDrag;
+
+    // Cache EffectsStore lookup once per build instead of 7x
+    final clipFx = EffectsStore.of(clip.id);
+    final hasActiveFx = clipFx.keyframes.isNotEmpty ||
+        clipFx.blurStrength > 0.1 ||
+        clipFx.maskType != 'none';
+    final filmstrip = !isImgClip ? _buildClipFilmstrip(clip, widthPx) : null;
 
     return Positioned(
       left: leftPx,
@@ -5720,11 +7242,20 @@ class _TimelinePanelState extends State<TimelinePanel> {
       child: MouseRegion(
         cursor: _activeTool == _TimelineTool.razor
             ? SystemMouseCursors.none
-            : (isLocked ? SystemMouseCursors.forbidden : SystemMouseCursors.grab),
+            : _activeTool == _TimelineTool.hand
+                ? (_isHandPanning
+                    ? SystemMouseCursors.grabbing
+                    : SystemMouseCursors.grab)
+                : _activeTool == _TimelineTool.type
+                    ? SystemMouseCursors.text
+                    : (isLocked
+                        ? SystemMouseCursors.forbidden
+                        : SystemMouseCursors.grab),
         child: GestureDetector(
           onTapUp: (d) {
             if (_activeTool == _TimelineTool.razor && !isLocked) {
-              final cutSec = _snapRazorTime(clip.startSec + (d.localPosition.dx / pps));
+              final cutSec =
+                  _snapRazorTime(clip.startSec + (d.localPosition.dx / pps));
               widget.onRazorSplitAt?.call(
                 cutSec,
                 targetClipId: clip.id,
@@ -5737,12 +7268,14 @@ class _TimelinePanelState extends State<TimelinePanel> {
               return;
             }
             if (_activeTool == _TimelineTool.type) {
-              widget.onAddTextAtTime?.call(clip.startSec + (d.localPosition.dx / pps));
+              widget.onAddTextAtTime
+                  ?.call(clip.startSec + (d.localPosition.dx / pps));
               setState(() => _activeTool = _TimelineTool.select);
               return;
             }
-            if (HardwareKeyboard.instance.isShiftPressed ||
-                HardwareKeyboard.instance.isControlPressed) {
+            if (!isLocked &&
+                (HardwareKeyboard.instance.isShiftPressed ||
+                    HardwareKeyboard.instance.isControlPressed)) {
               setState(() {
                 if (isMultiSelected) {
                   _multiSelectedClipIds.remove(clip.id);
@@ -5758,287 +7291,472 @@ class _TimelinePanelState extends State<TimelinePanel> {
           onSecondaryTapUp: (d) =>
               _showClipContextMenu(context, d.globalPosition, clip, 'video'),
           // 2D Drag: Smooth Non-Sticky Horizontal + Intentional Vertical (V1 -> V2) + Alt+Drag Duplicate!
-          onPanStart: (_) {
-            _verticalDragAccum = 0.0;
-            _dragRawStartSec = clip.startSec;
-            if (!isLocked &&
-                HardwareKeyboard.instance.isAltPressed &&
-                widget.onAltDuplicateClip != null) {
-              widget.onAltDuplicateClip!(clip);
-            }
-          },
-          onPanUpdate: (d) {
-            if (_isTrackpadPanZooming ||
-                isLocked ||
-                _activeTool == _TimelineTool.razor ||
-                _activeTool == _TimelineTool.hand) return;
-            if (d.delta.dx.abs() > 0.01) {
-              final deltaSec = d.delta.dx / pps;
-              if (isMultiSelected && _totalMultiSelected > 1) {
-                _shiftAllMultiSelected(deltaSec);
-              } else {
-                _dragRawStartSec =
-                    ((_dragRawStartSec ?? clip.startSec) + deltaSec)
-                        .clamp(0.0, 99999.0)
-                        .toDouble();
-                clip.startSec = _snapSpan(
-                  _dragRawStartSec!,
-                  clip.durationSec,
-                  ignoreId: clip.id,
-                );
-                widget.onLayerChanged();
-              }
-            }
-            final vStep = _consumeVerticalTrackStep(d.delta);
-            if (vStep < 0) {
-              _clearSnapLine();
-              widget.onMoveClipTrack?.call(clip, 'video', -1);
-            }
-          },
-          onPanEnd: (_) {
-            _verticalDragAccum = 0.0;
-            _clearSnapLine();
-          },
-          onPanCancel: () {
-            _verticalDragAccum = 0.0;
-            _clearSnapLine();
-          },
-          child: Container(
-            decoration: BoxDecoration(
-              color: isSelected
-                  ? clipAccent.withAlpha(72)
-                  : (isImgClip
-                      ? const Color(0xFF0C4A6E).withAlpha(115)
-                      : StudioTheme.current.bgSurface),
-              borderRadius: BorderRadius.circular(5),
-              border: Border(
-                top: BorderSide(
-                  color: isSelected ? Colors.white : clipAccent,
-                  width: 2.5,
-                ),
-                left: BorderSide(
-                  color: isSelected
-                      ? Colors.white
-                      : StudioTheme.current.borderStrong,
-                  width: isSelected ? 1.2 : 0.7,
-                ),
-                right: BorderSide(
-                  color: isSelected
-                      ? Colors.white
-                      : StudioTheme.current.borderStrong,
-                  width: isSelected ? 1.2 : 0.7,
-                ),
-                bottom: BorderSide(
-                  color: isSelected
-                      ? Colors.white
-                      : StudioTheme.current.borderStrong,
-                  width: isSelected ? 1.2 : 0.7,
+          onPanStart: allowDrag
+              ? (_) {
+                  _activeInteractingItemId = clip.id;
+                  _verticalDragAccum = 0.0;
+                  _dragRawStartSec = clip.startSec;
+                  _dragInitStartSec = clip.startSec;
+                  widget.onInteractionStart?.call();
+                  if (HardwareKeyboard.instance.isAltPressed &&
+                      widget.onAltDuplicateClip != null) {
+                    widget.onAltDuplicateClip!(clip);
+                  }
+                }
+              : null,
+          onPanUpdate: allowDrag
+              ? (d) {
+                  if (_isTrackpadPanZooming) return;
+                  final isGroupDrag =
+                      isMultiSelected && _totalMultiSelected > 1;
+                  if (d.delta.dx.abs() > 0.01) {
+                    final deltaSec = d.delta.dx / pps;
+                    if (isGroupDrag) {
+                      _shiftAllMultiSelected(deltaSec);
+                    } else {
+                      _dragRawStartSec =
+                          ((_dragRawStartSec ?? clip.startSec) + deltaSec)
+                              .clamp(0.0, 99999.0)
+                              .toDouble();
+                      clip.startSec = _snapSpan(
+                        _dragRawStartSec!,
+                        clip.durationSec,
+                        ignoreId: clip.id,
+                      );
+                      final overlap = _detectV1Overlap(clip);
+                      final moved = clip.startSec - _dragInitStartSec;
+                      _overlapWarningSpan = overlap;
+                      _dragHud = (
+                        xPx: clip.startSec * pps,
+                        yPx: 4,
+                        text: overlap != null
+                            ? 'OVERLAP • ${_formatSmpteTimecode(clip.startSec)}'
+                            : '${_formatSmpteTimecode(clip.startSec)} (${moved >= 0 ? "+" : ""}${moved.toStringAsFixed(2)}s)',
+                        isWarning: overlap != null,
+                      );
+                      widget.onLayerChanged();
+                    }
+                  }
+                  if (!isGroupDrag) {
+                    final vStep = _consumeVerticalTrackStep(d.delta);
+                    if (vStep < 0) {
+                      _clearSnapLine();
+                      widget.onMoveClipTrack?.call(clip, 'video', -1);
+                    }
+                  }
+                }
+              : null,
+          onPanEnd: allowDrag
+              ? (_) {
+                  _verticalDragAccum = 0.0;
+                  _clearSnapLine();
+                  widget.onInteractionEnd?.call();
+                }
+              : null,
+          onPanCancel: allowDrag
+              ? () {
+                  _verticalDragAccum = 0.0;
+                  _clearSnapLine();
+                  widget.onInteractionEnd?.call();
+                }
+              : null,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(5),
+            child: Container(
+              decoration: BoxDecoration(
+                color: isSelected
+                    ? clipAccent.withAlpha(72)
+                    : (isImgClip
+                        ? const Color(0xFF0C4A6E).withAlpha(115)
+                        : StudioTheme.current.bgSurface),
+                borderRadius: BorderRadius.circular(5),
+                border: Border(
+                  top: BorderSide(
+                    color: isSelected ? Colors.white : clipAccent,
+                    width: 2.5,
+                  ),
+                  left: BorderSide(
+                    color: isSelected
+                        ? Colors.white
+                        : StudioTheme.current.borderStrong,
+                    width: isSelected ? 1.2 : 0.7,
+                  ),
+                  right: BorderSide(
+                    color: isSelected
+                        ? Colors.white
+                        : StudioTheme.current.borderStrong,
+                    width: isSelected ? 1.2 : 0.7,
+                  ),
+                  bottom: BorderSide(
+                    color: isSelected
+                        ? Colors.white
+                        : StudioTheme.current.borderStrong,
+                    width: isSelected ? 1.2 : 0.7,
+                  ),
                 ),
               ),
-            ),
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                Row(
-                  children: [
-                if (widthPx >= 24 &&
-                    !isLocked &&
-                    _activeTool != _TimelineTool.razor)
-                  MouseRegion(
-                    cursor: SystemMouseCursors.resizeLeftRight,
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onHorizontalDragStart: (_) =>
-                          _trimRawEdgeSec = clip.startSec,
-                      onHorizontalDragUpdate: (d) {
-                        if (_isTrackpadPanZooming) return;
-                        _trimRawEdgeSec = ((_trimRawEdgeSec ?? clip.startSec) +
-                                (d.delta.dx / pps))
-                            .clamp(0.0, 99999.0)
-                            .toDouble();
-                        final snappedStart =
-                            _snapTime(_trimRawEdgeSec!, ignoreId: clip.id);
-                        final actualDelta = snappedStart - clip.startSec;
-                        final nextDur = clip.durationSec - actualDelta;
-                        final nextTrim = (!isImgClip && clip.sourceDurationSec < 10000.0)
-                            ? (clip.trimStartSec + actualDelta)
-                            : 0.0;
-                        if (nextDur >= 0.4 &&
-                            nextDur <= clip.sourceDurationSec &&
-                            nextTrim >= -0.001 &&
-                            snappedStart >= 0.0) {
-                          if (_activeTool == _TimelineTool.rippleEdit) {
-                            final oldEnd = clip.endSec;
-                            if (!isImgClip && clip.sourceDurationSec < 10000.0) {
-                              clip.trimStartSec = nextTrim
-                                  .clamp(0.0, clip.sourceDurationSec)
-                                  .toDouble();
-                            }
-                            clip.durationSec = nextDur;
-                            _trimRawEdgeSec = clip.startSec;
-                            widget.onRippleShift?.call(
-                              oldEnd,
-                              -actualDelta,
-                              excludeClipId: clip.id,
-                            );
-                          } else {
-                            clip.startSec = snappedStart;
-                            if (!isImgClip && clip.sourceDurationSec < 10000.0) {
-                              clip.trimStartSec = nextTrim
-                                  .clamp(0.0, clip.sourceDurationSec)
-                                  .toDouble();
-                            }
-                            clip.durationSec = nextDur;
-                          }
-                          widget.onLayerChanged();
-                        }
-                      },
-                      onHorizontalDragEnd: (_) => _clearSnapLine(),
-                      onHorizontalDragCancel: _clearSnapLine,
-                      child: Container(
-                        width: 7,
-                        height: double.infinity,
-                        alignment: Alignment.centerLeft,
-                        color: Colors.transparent,
-                        child: Container(
-                          width: _activeTool == _TimelineTool.rippleEdit ? 4 : 3,
-                          height: double.infinity,
-                          color: _activeTool == _TimelineTool.rippleEdit
-                              ? const Color(0xFFF59E0B)
-                              : Colors.white.withAlpha(isSelected ? 200 : 70),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (filmstrip != null) filmstrip,
+                  Row(
+                    children: [
+                      if (showHandles)
+                        MouseRegion(
+                          cursor: SystemMouseCursors.resizeLeftRight,
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onHorizontalDragStart: (_) {
+                              _activeInteractingItemId = clip.id;
+                              _trimRawEdgeSec = clip.startSec;
+                              _rippleInitEndSec = clip.endSec;
+                              _rippleInitSourceOffset = clip.trimStartSec;
+                              _rippleRawDeltaSec = 0.0;
+                              _rippleAppliedDeltaSec = 0.0;
+                              widget.onInteractionStart?.call();
+                            },
+                            onHorizontalDragUpdate: (d) {
+                              if (_isTrackpadPanZooming) return;
+                              if (_activeTool == _TimelineTool.rippleEdit) {
+                                _applyVideoClipLeftRipple(
+                                  clip: clip,
+                                  dx: d.delta.dx,
+                                  pps: pps,
+                                  isImgClip: isImgClip,
+                                );
+                                return;
+                              }
+                              final trimIsRealVideo =
+                                  !isImgClip && clip.sourceDurationSec < 10000.0;
+                              final maxTimelineDur = trimIsRealVideo
+                                  ? (clip.sourceDurationSec / sp)
+                                  : clip.sourceDurationSec;
+                              final trimMinEdge = trimIsRealVideo
+                                  ? math.max(
+                                      0.0, clip.startSec - (clip.trimStartSec / sp))
+                                  : 0.0;
+                              final trimMaxEdge =
+                                  math.max(trimMinEdge, clip.endSec - 0.4);
+                              _trimRawEdgeSec =
+                                  ((_trimRawEdgeSec ?? clip.startSec) +
+                                          (d.delta.dx / pps))
+                                      .clamp(trimMinEdge, trimMaxEdge)
+                                      .toDouble();
+                              final snappedStart =
+                                  _snapTime(_trimRawEdgeSec!, ignoreId: clip.id);
+                              final actualDelta = snappedStart - clip.startSec;
+                              if (actualDelta.abs() < 0.0001) return;
+                              final nextDur = clip.durationSec - actualDelta;
+                              final nextTrim = trimIsRealVideo
+                                  ? (clip.trimStartSec + actualDelta * sp)
+                                  : 0.0;
+                              if (nextDur >= 0.4 &&
+                                  nextDur <= maxTimelineDur + 0.001 &&
+                                  nextTrim >= -0.001 &&
+                                  snappedStart >= 0.0) {
+                                clip.startSec = snappedStart;
+                                if (trimIsRealVideo) {
+                                  clip.trimStartSec = nextTrim
+                                      .clamp(0.0, clip.sourceDurationSec)
+                                      .toDouble();
+                                }
+                                clip.durationSec = nextDur;
+                                _dragHud = (
+                                  xPx: clip.startSec * pps,
+                                  yPx: 4,
+                                  text:
+                                      'IN ${_formatSmpteTimecode(clip.startSec)} • DUR ${clip.durationSec.toStringAsFixed(2)}s',
+                                  isWarning: false,
+                                );
+                                widget.onLayerChanged();
+                              }
+                            },
+                            onHorizontalDragEnd: (_) {
+                              _clearSnapLine();
+                              widget.onInteractionEnd?.call();
+                            },
+                            onHorizontalDragCancel: () {
+                              _clearSnapLine();
+                              widget.onInteractionEnd?.call();
+                            },
+                            child: Container(
+                              width: 7,
+                              height: double.infinity,
+                              alignment: Alignment.centerLeft,
+                              color: Colors.transparent,
+                              child: Container(
+                                width: _activeTool == _TimelineTool.rippleEdit
+                                    ? 4
+                                    : 3,
+                                height: double.infinity,
+                                color: _activeTool == _TimelineTool.rippleEdit
+                                    ? const Color(0xFFF59E0B)
+                                    : Colors.white
+                                        .withAlpha(isSelected ? 200 : 70),
+                              ),
+                            ),
+                          ),
+                        ),
+                      const SizedBox(width: 4),
+                      if (isImgClip && widthPx >= 34) ...[
+                        const Icon(Icons.image_rounded,
+                            size: 10.5, color: Color(0xFF7DD3FC)),
+                        const SizedBox(width: 3),
+                      ],
+                      Expanded(
+                        child: Text(
+                          clip.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w500,
+                              color: Colors.white,
+                              shadows: [
+                                Shadow(color: Colors.black54, blurRadius: 2),
+                              ]),
                         ),
                       ),
-                    ),
+                      if (widthPx >= 64)
+                        Container(
+                          margin: const EdgeInsets.only(right: 4),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 3.5, vertical: 0.5),
+                          decoration: BoxDecoration(
+                            color: hasActiveFx
+                                ? const Color(0xFFFACC15).withAlpha(200)
+                                : Colors.black.withAlpha(90),
+                            borderRadius: BorderRadius.circular(2.5),
+                          ),
+                          child: Text(
+                            'fx',
+                            style: TextStyle(
+                              fontSize: 8,
+                              fontStyle: FontStyle.italic,
+                              fontWeight: FontWeight.bold,
+                              color:
+                                  hasActiveFx ? Colors.black : Colors.white54,
+                            ),
+                          ),
+                        ),
+                      if (hasSpeed && widthPx >= 75)
+                        Container(
+                          margin: const EdgeInsets.only(right: 4),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 4, vertical: 0.5),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFA855F7).withAlpha(180),
+                            borderRadius: BorderRadius.circular(3),
+                          ),
+                          child: Text(
+                            '${sp.toStringAsFixed(1)}x',
+                            style: const TextStyle(
+                                fontSize: 8.5,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.white),
+                          ),
+                        ),
+                      if (showHandles)
+                        MouseRegion(
+                          cursor: SystemMouseCursors.resizeLeftRight,
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onHorizontalDragStart: (_) {
+                              _activeInteractingItemId = clip.id;
+                              _trimRawEdgeSec = clip.endSec;
+                              widget.onInteractionStart?.call();
+                            },
+                            onHorizontalDragUpdate: (d) {
+                              if (_isTrackpadPanZooming) return;
+                              final trimIsRealVideo =
+                                  !isImgClip && clip.sourceDurationSec < 10000.0;
+                              final maxDur = trimIsRealVideo
+                                  ? ((clip.sourceDurationSec -
+                                              clip.trimStartSec) /
+                                          sp)
+                                      .clamp(0.4, 99999.0)
+                                      .toDouble()
+                                  : math.max(0.4, clip.sourceDurationSec);
+                              _trimRawEdgeSec =
+                                  ((_trimRawEdgeSec ?? clip.endSec) +
+                                          (d.delta.dx / pps))
+                                      .clamp(clip.startSec + 0.4,
+                                          clip.startSec + maxDur)
+                                      .toDouble();
+                              final snappedEnd =
+                                  _snapTime(_trimRawEdgeSec!, ignoreId: clip.id);
+                              final oldEnd = clip.endSec;
+                              final nextDur = (snappedEnd - clip.startSec)
+                                  .clamp(0.4, maxDur)
+                                  .toDouble();
+                              final deltaDur = nextDur - clip.durationSec;
+                              if (deltaDur.abs() < 0.0001) return;
+                              clip.durationSec = nextDur;
+                              _dragHud = (
+                                xPx: clip.endSec * pps,
+                                yPx: 4,
+                                text:
+                                    'OUT ${_formatSmpteTimecode(clip.endSec)} • DUR ${clip.durationSec.toStringAsFixed(2)}s',
+                                isWarning: false,
+                              );
+                              if (_activeTool == _TimelineTool.rippleEdit) {
+                                widget.onRippleShift?.call(
+                                  oldEnd,
+                                  deltaDur,
+                                  excludeClipId: clip.id,
+                                );
+                              }
+                              widget.onLayerChanged();
+                            },
+                            onHorizontalDragEnd: (_) {
+                              _clearSnapLine();
+                              widget.onInteractionEnd?.call();
+                            },
+                            onHorizontalDragCancel: () {
+                              _clearSnapLine();
+                              widget.onInteractionEnd?.call();
+                            },
+                            child: Container(
+                              width: 7,
+                              height: double.infinity,
+                              alignment: Alignment.centerRight,
+                              color: Colors.transparent,
+                              child: Container(
+                                width: _activeTool == _TimelineTool.rippleEdit
+                                    ? 4
+                                    : 3,
+                                height: double.infinity,
+                                color: _activeTool == _TimelineTool.rippleEdit
+                                    ? const Color(0xFFF59E0B)
+                                    : Colors.white
+                                        .withAlpha(isSelected ? 200 : 70),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
-                const SizedBox(width: 4),
-                if (isImgClip && widthPx >= 34) ...[
-                  const Icon(Icons.image_rounded,
-                      size: 10.5, color: Color(0xFF7DD3FC)),
-                  const SizedBox(width: 3),
+                  ..._buildKeyframeDiamonds(
+                    itemId: clip.id,
+                    blockStartSec: clip.startSec,
+                    blockWidthPx: widthPx.clamp(22.0, timelineWidth).toDouble(),
+                    pps: pps,
+                  ),
                 ],
-                Expanded(
-                  child: Text(
-                    clip.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w500,
-                        color: Colors.white),
-                  ),
-                ),
-                if (widthPx >= 64)
-                  Container(
-                    margin: const EdgeInsets.only(right: 4),
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 3.5, vertical: 0.5),
-                    decoration: BoxDecoration(
-                      color: EffectsStore.of(clip.id).keyframes.isNotEmpty ||
-                              EffectsStore.of(clip.id).blurStrength > 0.1 ||
-                              EffectsStore.of(clip.id).maskType != 'none'
-                          ? const Color(0xFFFACC15).withAlpha(200)
-                          : Colors.black.withAlpha(90),
-                      borderRadius: BorderRadius.circular(2.5),
-                    ),
-                    child: Text(
-                      'fx',
-                      style: TextStyle(
-                        fontSize: 8,
-                        fontStyle: FontStyle.italic,
-                        fontWeight: FontWeight.bold,
-                        color: EffectsStore.of(clip.id).keyframes.isNotEmpty ||
-                                EffectsStore.of(clip.id).blurStrength > 0.1 ||
-                                EffectsStore.of(clip.id).maskType != 'none'
-                            ? Colors.black
-                            : Colors.white54,
-                      ),
-                    ),
-                  ),
-                if (hasSpeed && widthPx >= 75)
-                  Container(
-                    margin: const EdgeInsets.only(right: 4),
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 4, vertical: 0.5),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFA855F7).withAlpha(180),
-                      borderRadius: BorderRadius.circular(3),
-                    ),
-                    child: Text(
-                      '${clip.speed.toStringAsFixed(1)}x',
-                      style: const TextStyle(
-                          fontSize: 8.5,
-                          fontWeight: FontWeight.bold,
-                          color: Colors.white),
-                    ),
-                  ),
-                if (widthPx >= 24 &&
-                    !isLocked &&
-                    _activeTool != _TimelineTool.razor)
-                  MouseRegion(
-                    cursor: SystemMouseCursors.resizeLeftRight,
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onHorizontalDragStart: (_) =>
-                          _trimRawEdgeSec = clip.endSec,
-                      onHorizontalDragUpdate: (d) {
-                        if (_isTrackpadPanZooming) return;
-                        _trimRawEdgeSec = ((_trimRawEdgeSec ?? clip.endSec) +
-                                (d.delta.dx / pps))
-                            .clamp(clip.startSec + 0.4, 99999.0)
-                            .toDouble();
-                        final snappedEnd =
-                            _snapTime(_trimRawEdgeSec!, ignoreId: clip.id);
-                        final oldEnd = clip.endSec;
-                        final maxDur = (!isImgClip && clip.sourceDurationSec < 10000.0)
-                            ? (clip.sourceDurationSec - clip.trimStartSec)
-                                .clamp(0.4, 99999.0)
-                                .toDouble()
-                            : clip.sourceDurationSec;
-                        final nextDur = (snappedEnd - clip.startSec)
-                            .clamp(0.4, maxDur)
-                            .toDouble();
-                        final deltaDur = nextDur - clip.durationSec;
-                        clip.durationSec = nextDur;
-                        if (_activeTool == _TimelineTool.rippleEdit &&
-                            deltaDur.abs() > 0.0005) {
-                          widget.onRippleShift?.call(
-                            oldEnd,
-                            deltaDur,
-                            excludeClipId: clip.id,
-                          );
-                        }
-                        widget.onLayerChanged();
-                      },
-                      onHorizontalDragEnd: (_) => _clearSnapLine(),
-                      onHorizontalDragCancel: _clearSnapLine,
-                      child: Container(
-                        width: 7,
-                        height: double.infinity,
-                        alignment: Alignment.centerRight,
-                        color: Colors.transparent,
-                        child: Container(
-                          width: _activeTool == _TimelineTool.rippleEdit ? 4 : 3,
-                          height: double.infinity,
-                          color: _activeTool == _TimelineTool.rippleEdit
-                              ? const Color(0xFFF59E0B)
-                              : Colors.white.withAlpha(isSelected ? 200 : 70),
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-                ..._buildKeyframeDiamonds(
-                  itemId: clip.id,
-                  blockStartSec: clip.startSec,
-                  blockWidthPx: widthPx.clamp(22.0, timelineWidth).toDouble(),
-                  pps: pps,
-                ),
-              ],
+              ),
             ),
           ),
         ),
       ),
+    );
+  }
+
+  /// Premiere Pro / DaVinci Resolve Draggable Audio Volume Rubber-Band Line (0% - 200% / dB)
+  Widget _buildAudioVolumeRubberBand(VideoClipItem clip, bool isLocked) {
+    final norm = (clip.volume / 2.0).clamp(0.0, 1.0);
+    final isDraggingThis = _draggingVolumeClipId == clip.id;
+    final db = clip.volume <= 0.001
+        ? '-∞ dB'
+        : '${(20.0 * (math.log(clip.volume) / math.ln10)).toStringAsFixed(1)} dB';
+
+    return LayoutBuilder(
+      builder: (ctx, c) {
+        final h = math.max(12.0, c.maxHeight);
+        final lineY = (1.0 - norm) * (h - 4.0) + 2.0;
+        final canAdjust = !isLocked &&
+            _activeTool != _TimelineTool.hand &&
+            _activeTool != _TimelineTool.razor;
+        return Stack(
+          children: [
+            Positioned(
+              left: 0,
+              right: 0,
+              top: (lineY - 4.5).clamp(0.0, math.max(0.0, h - 9.0)),
+              height: 9,
+              child: MouseRegion(
+                cursor: canAdjust
+                    ? SystemMouseCursors.resizeUpDown
+                    : SystemMouseCursors.basic,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onDoubleTap: canAdjust
+                      ? () {
+                          widget.onInteractionStart?.call();
+                          clip.volume = 1.0;
+                          widget.onClipVolumeChanged?.call(clip, 1.0);
+                          widget.onLayerChanged();
+                          widget.onInteractionEnd?.call();
+                        }
+                      : null,
+                  onVerticalDragStart: canAdjust
+                      ? (_) {
+                          widget.onInteractionStart?.call();
+                          setState(() => _draggingVolumeClipId = clip.id);
+                        }
+                      : null,
+                  onVerticalDragUpdate: canAdjust
+                      ? (d) {
+                          final nextVol =
+                              (clip.volume - (d.delta.dy / h) * 2.0)
+                                  .clamp(0.0, 2.0)
+                                  .toDouble();
+                          clip.volume = nextVol;
+                          widget.onClipVolumeChanged?.call(clip, nextVol);
+                          widget.onLayerChanged();
+                        }
+                      : null,
+                  onVerticalDragEnd: canAdjust
+                      ? (_) {
+                          setState(() => _draggingVolumeClipId = null);
+                          widget.onInteractionEnd?.call();
+                        }
+                      : null,
+                  onVerticalDragCancel: canAdjust
+                      ? () {
+                          setState(() => _draggingVolumeClipId = null);
+                          widget.onInteractionEnd?.call();
+                        }
+                      : null,
+                  child: Center(
+                    child: Container(
+                      height: isDraggingThis ? 2.0 : 1.1,
+                      color: isDraggingThis
+                          ? const Color(0xFFFACC15)
+                          : Colors.white.withAlpha(110),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            if (isDraggingThis)
+              Positioned(
+                right: 4,
+                top: 1,
+                child: IgnorePointer(
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withAlpha(215),
+                      borderRadius: BorderRadius.circular(3),
+                      border: Border.all(
+                          color: const Color(0xFFFACC15), width: 0.7),
+                    ),
+                    child: Text(
+                      '$db (${(clip.volume * 100).round()}%)',
+                      style: const TextStyle(
+                        fontSize: 8,
+                        fontFamily: 'Consolas',
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFFFACC15),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
     );
   }
 
@@ -6048,13 +7766,18 @@ class _TimelinePanelState extends State<TimelinePanel> {
     double timelineWidth,
     double pps,
   ) {
-    final isLocked = _isTrackLocked('A1');
+    final isLocked = _isTrackLocked('A1') ||
+        (clip.isAudioLinked && _isTrackLocked('V1'));
     final isMultiSelected = _multiSelectedClipIds.contains(clip.id);
     final isSelected = (clip.id == widget.selectedClipId &&
             widget.selectedClipTarget == 'audio') ||
         isMultiSelected;
     final leftPx = (clip.startSec * pps).clamp(0.0, timelineWidth);
     final widthPx = (clip.durationSec * pps).clamp(24.0, timelineWidth);
+    final sp = _safeClipSpeed(clip);
+    final allowDrag = !isLocked &&
+        _activeTool != _TimelineTool.hand &&
+        _activeTool != _TimelineTool.razor;
 
     return Positioned(
       left: leftPx,
@@ -6064,11 +7787,20 @@ class _TimelinePanelState extends State<TimelinePanel> {
       child: MouseRegion(
         cursor: _activeTool == _TimelineTool.razor
             ? SystemMouseCursors.none
-            : (isLocked ? SystemMouseCursors.forbidden : SystemMouseCursors.grab),
+            : _activeTool == _TimelineTool.hand
+                ? (_isHandPanning
+                    ? SystemMouseCursors.grabbing
+                    : SystemMouseCursors.grab)
+                : _activeTool == _TimelineTool.type
+                    ? SystemMouseCursors.text
+                    : (isLocked
+                        ? SystemMouseCursors.forbidden
+                        : SystemMouseCursors.grab),
         child: GestureDetector(
           onTapUp: (d) {
             if (_activeTool == _TimelineTool.razor && !isLocked) {
-              final cutSec = _snapRazorTime(clip.startSec + (d.localPosition.dx / pps));
+              final cutSec =
+                  _snapRazorTime(clip.startSec + (d.localPosition.dx / pps));
               widget.onRazorSplitAt?.call(
                 cutSec,
                 targetClipId: clip.id,
@@ -6076,51 +7808,87 @@ class _TimelinePanelState extends State<TimelinePanel> {
               );
               return;
             }
+            if (_activeTool == _TimelineTool.type) {
+              widget.onAddTextAtTime
+                  ?.call(clip.startSec + (d.localPosition.dx / pps));
+              setState(() => _activeTool = _TimelineTool.select);
+              return;
+            }
             if (_activeTool == _TimelineTool.trackForward) {
               _selectAllForwardFrom(clip.startSec);
               return;
             }
-            _clearMultiSelection();
-            widget.onSelectClip(clip, 'audio');
+            if (!isLocked &&
+                (HardwareKeyboard.instance.isShiftPressed ||
+                    HardwareKeyboard.instance.isControlPressed)) {
+              setState(() {
+                if (isMultiSelected) {
+                  _multiSelectedClipIds.remove(clip.id);
+                } else {
+                  _multiSelectedClipIds.add(clip.id);
+                }
+              });
+            } else {
+              _clearMultiSelection();
+              widget.onSelectClip(clip, 'audio');
+            }
           },
           onSecondaryTapUp: (d) =>
               _showClipContextMenu(context, d.globalPosition, clip, 'audio'),
           // 2D Drag: Smooth Non-Sticky Horizontal + Intentional Vertical (A1 -> A2)
-          onPanStart: (_) {
-            _verticalDragAccum = 0.0;
-            _dragRawStartSec = clip.startSec;
-          },
-          onPanUpdate: (d) {
-            if (_isTrackpadPanZooming ||
-                isLocked ||
-                _activeTool == _TimelineTool.razor ||
-                _activeTool == _TimelineTool.hand) return;
-            if (d.delta.dx.abs() > 0.01) {
-              _dragRawStartSec =
-                  ((_dragRawStartSec ?? clip.startSec) + (d.delta.dx / pps))
-                      .clamp(0.0, 99999.0)
-                      .toDouble();
-              clip.startSec = _snapSpan(
-                _dragRawStartSec!,
-                clip.durationSec,
-                ignoreId: clip.id,
-              );
-              widget.onLayerChanged();
-            }
-            final vStep = _consumeVerticalTrackStep(d.delta);
-            if (vStep > 0) {
-              _clearSnapLine();
-              widget.onMoveClipTrack?.call(clip, 'audio', 1);
-            }
-          },
-          onPanEnd: (_) {
-            _verticalDragAccum = 0.0;
-            _clearSnapLine();
-          },
-          onPanCancel: () {
-            _verticalDragAccum = 0.0;
-            _clearSnapLine();
-          },
+          onPanStart: allowDrag
+              ? (_) {
+                  _activeInteractingItemId = clip.id;
+                  _verticalDragAccum = 0.0;
+                  _dragRawStartSec = clip.startSec;
+                  widget.onInteractionStart?.call();
+                }
+              : null,
+          onPanUpdate: allowDrag
+              ? (d) {
+                  if (_isTrackpadPanZooming) return;
+                  final isGroupDrag =
+                      isMultiSelected && _totalMultiSelected > 1;
+                  if (d.delta.dx.abs() > 0.01) {
+                    final deltaSec = d.delta.dx / pps;
+                    if (isGroupDrag) {
+                      _shiftAllMultiSelected(deltaSec);
+                    } else {
+                      _dragRawStartSec =
+                          ((_dragRawStartSec ?? clip.startSec) + deltaSec)
+                              .clamp(0.0, 99999.0)
+                              .toDouble();
+                      clip.startSec = _snapSpan(
+                        _dragRawStartSec!,
+                        clip.durationSec,
+                        ignoreId: clip.id,
+                      );
+                      widget.onLayerChanged();
+                    }
+                  }
+                  if (!isGroupDrag) {
+                    final vStep = _consumeVerticalTrackStep(d.delta);
+                    if (vStep > 0) {
+                      _clearSnapLine();
+                      widget.onMoveClipTrack?.call(clip, 'audio', 1);
+                    }
+                  }
+                }
+              : null,
+          onPanEnd: allowDrag
+              ? (_) {
+                  _verticalDragAccum = 0.0;
+                  _clearSnapLine();
+                  widget.onInteractionEnd?.call();
+                }
+              : null,
+          onPanCancel: allowDrag
+              ? () {
+                  _verticalDragAccum = 0.0;
+                  _clearSnapLine();
+                  widget.onInteractionEnd?.call();
+                }
+              : null,
           child: ClipRRect(
             borderRadius: BorderRadius.circular(4),
             child: Container(
@@ -6154,7 +7922,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                   .toDouble()
                               : 0.0,
                           sliceEndFrac: clip.sourceDurationSec > 0.2
-                              ? ((clip.trimStartSec + clip.durationSec) /
+                              ? ((clip.trimStartSec + (clip.durationSec * sp)) /
                                       clip.sourceDurationSec)
                                   .clamp(0.01, 1.0)
                                   .toDouble()
@@ -6162,6 +7930,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
                         ),
                       ),
                     ),
+                  if (!clip.isAudioMuted && _trackHeight >= 24.0)
+                    _buildAudioVolumeRubberBand(clip, isLocked),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 4),
                     child: Row(
@@ -6217,22 +7987,39 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final isSelected = layer.id == widget.selectedLayerId || isMultiSelected;
     final leftPx = layer.startSec * pps;
     final widthPx =
-        ((layer.endSec - layer.startSec).clamp(0.5, 99999.0)) * pps;
+        (((layer.endSec - layer.startSec).clamp(0.5, 99999.0)) * pps)
+            .clamp(22.0, timelineWidth)
+            .toDouble();
+    final allowDrag = !isLocked &&
+        _activeTool != _TimelineTool.hand &&
+        _activeTool != _TimelineTool.razor;
+    final showHandles = widthPx >= 30 && allowDrag;
+    final hasSourceBounds = layer.sourceDurationSec > 0.2 &&
+        layer.sourceDurationSec < 10000.0;
 
     return Positioned(
       key: GlobalObjectKey(layer.id),
       left: leftPx,
       top: 2,
       bottom: 2,
-      width: widthPx.clamp(22.0, timelineWidth),
+      width: widthPx,
       child: MouseRegion(
         cursor: _activeTool == _TimelineTool.razor
             ? SystemMouseCursors.none
-            : (isLocked ? SystemMouseCursors.forbidden : SystemMouseCursors.grab),
+            : _activeTool == _TimelineTool.hand
+                ? (_isHandPanning
+                    ? SystemMouseCursors.grabbing
+                    : SystemMouseCursors.grab)
+                : _activeTool == _TimelineTool.type
+                    ? SystemMouseCursors.text
+                    : (isLocked
+                        ? SystemMouseCursors.forbidden
+                        : SystemMouseCursors.grab),
         child: GestureDetector(
           onTapUp: (d) {
             if (_activeTool == _TimelineTool.razor && !isLocked) {
-              final cutSec = _snapRazorTime(layer.startSec + (d.localPosition.dx / pps));
+              final cutSec =
+                  _snapRazorTime(layer.startSec + (d.localPosition.dx / pps));
               widget.onRazorSplitAt?.call(
                 cutSec,
                 targetLayerId: layer.id,
@@ -6240,58 +8027,92 @@ class _TimelinePanelState extends State<TimelinePanel> {
               );
               return;
             }
+            if (_activeTool == _TimelineTool.type) {
+              widget.onAddTextAtTime
+                  ?.call(layer.startSec + (d.localPosition.dx / pps));
+              setState(() => _activeTool = _TimelineTool.select);
+              return;
+            }
             if (_activeTool == _TimelineTool.trackForward) {
               _selectAllForwardFrom(layer.startSec);
               return;
             }
-            _clearMultiSelection();
-            widget.onSelectLayer(layer);
+            if (!isLocked &&
+                (HardwareKeyboard.instance.isShiftPressed ||
+                    HardwareKeyboard.instance.isControlPressed)) {
+              setState(() {
+                if (isMultiSelected) {
+                  _multiSelectedLayerIds.remove(layer.id);
+                } else {
+                  _multiSelectedLayerIds.add(layer.id);
+                }
+              });
+            } else {
+              _clearMultiSelection();
+              widget.onSelectLayer(layer);
+            }
           },
           onSecondaryTapUp: (d) =>
               _showLayerContextMenu(context, d.globalPosition, idx, layer),
-          onPanStart: (_) {
-            _verticalDragAccum = 0.0;
-            _dragRawStartSec = layer.startSec;
-            if (!isLocked &&
-                HardwareKeyboard.instance.isAltPressed &&
-                widget.onAltDuplicateLayer != null) {
-              widget.onAltDuplicateLayer!(layer);
-            }
-          },
-          onPanUpdate: (details) {
-            if (_isTrackpadPanZooming ||
-                isLocked ||
-                _activeTool == _TimelineTool.razor ||
-                _activeTool == _TimelineTool.hand) return;
-            if (details.delta.dx.abs() > 0.01) {
-              final deltaSec = details.delta.dx / pps;
-              final duration = layer.endSec - layer.startSec;
-              _dragRawStartSec =
-                  ((_dragRawStartSec ?? layer.startSec) + deltaSec)
-                      .clamp(0.0, 99999.0)
-                      .toDouble();
-              final snappedStart = _snapSpan(
-                _dragRawStartSec!,
-                duration,
-                ignoreId: layer.id,
-              );
-              layer.startSec = snappedStart;
-              layer.endSec = snappedStart + duration;
-              widget.onLayerChanged();
-            }
-            final vStep = _consumeVerticalTrackStep(details.delta);
-            if (vStep > 0) {
-              _moveLayerVertical(idx, 1); // Move A1 -> A2
-            }
-          },
-          onPanEnd: (_) {
-            _verticalDragAccum = 0.0;
-            _clearSnapLine();
-          },
-          onPanCancel: () {
-            _verticalDragAccum = 0.0;
-            _clearSnapLine();
-          },
+          onPanStart: allowDrag
+              ? (_) {
+                  _activeInteractingItemId = layer.id;
+                  _verticalDragAccum = 0.0;
+                  _dragRawStartSec = layer.startSec;
+                  widget.onInteractionStart?.call();
+                  if (HardwareKeyboard.instance.isAltPressed &&
+                      widget.onAltDuplicateLayer != null) {
+                    widget.onAltDuplicateLayer!(layer);
+                  }
+                }
+              : null,
+          onPanUpdate: allowDrag
+              ? (details) {
+                  if (_isTrackpadPanZooming) return;
+                  final isGroupDrag =
+                      isMultiSelected && _totalMultiSelected > 1;
+                  if (details.delta.dx.abs() > 0.01) {
+                    final deltaSec = details.delta.dx / pps;
+                    if (isGroupDrag) {
+                      _shiftAllMultiSelected(deltaSec);
+                    } else {
+                      final duration = layer.endSec - layer.startSec;
+                      _dragRawStartSec =
+                          ((_dragRawStartSec ?? layer.startSec) + deltaSec)
+                              .clamp(0.0, 99999.0)
+                              .toDouble();
+                      final snappedStart = _snapSpan(
+                        _dragRawStartSec!,
+                        duration,
+                        ignoreId: layer.id,
+                      );
+                      layer.startSec = snappedStart;
+                      layer.endSec = snappedStart + duration;
+                      widget.onLayerChanged();
+                    }
+                  }
+                  if (!isGroupDrag) {
+                    final vStep = _consumeVerticalTrackStep(details.delta);
+                    if (vStep > 0) {
+                      _moveLayerVertical(idx, 1); // Move A1 -> A2
+                    }
+                  }
+                }
+              : null,
+          onPanEnd: allowDrag
+              ? (_) {
+                  _verticalDragAccum = 0.0;
+                  _clearSnapLine();
+                  widget.onInteractionEnd?.call();
+                }
+              : null,
+          onPanCancel: allowDrag
+              ? () {
+                  _verticalDragAccum = 0.0;
+                  _clearSnapLine();
+                  widget.onInteractionEnd?.call();
+                }
+              : null,
           child: ClipRRect(
             borderRadius: BorderRadius.circular(4),
             child: Container(
@@ -6334,62 +8155,75 @@ class _TimelinePanelState extends State<TimelinePanel> {
                     ),
                   Row(
                     children: [
-                      if (widthPx >= 24 &&
-                          !isLocked &&
-                          _activeTool != _TimelineTool.razor)
+                      if (showHandles)
                         MouseRegion(
                           cursor: SystemMouseCursors.resizeLeftRight,
                           child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
-                            onHorizontalDragStart: (_) =>
-                                _trimRawEdgeSec = layer.startSec,
+                            onHorizontalDragStart: (_) {
+                              _activeInteractingItemId = layer.id;
+                              _trimRawEdgeSec = layer.startSec;
+                              _rippleInitEndSec = layer.endSec;
+                              _rippleInitSourceOffset = layer.sourceOffsetSec;
+                              _rippleRawDeltaSec = 0.0;
+                              _rippleAppliedDeltaSec = 0.0;
+                              widget.onInteractionStart?.call();
+                            },
                             onHorizontalDragUpdate: (details) {
                               if (_isTrackpadPanZooming) return;
-                              _trimRawEdgeSec = ((_trimRawEdgeSec ?? layer.startSec) +
-                                      (details.delta.dx / pps))
-                                  .clamp(0.0, 99999.0)
-                                  .toDouble();
+                              if (_activeTool == _TimelineTool.rippleEdit) {
+                                _applyLayerLeftRipple(
+                                  layer: layer,
+                                  dx: details.delta.dx,
+                                  pps: pps,
+                                );
+                                return;
+                              }
+                              final minStart = hasSourceBounds
+                                  ? math.max(
+                                      0.0, layer.startSec - layer.sourceOffsetSec)
+                                  : 0.0;
+                              final maxStart =
+                                  math.max(minStart, layer.endSec - 0.4);
+                              _trimRawEdgeSec =
+                                  ((_trimRawEdgeSec ?? layer.startSec) +
+                                          (details.delta.dx / pps))
+                                      .clamp(minStart, maxStart)
+                                      .toDouble();
                               final nextStart = _snapTime(
                                 _trimRawEdgeSec!,
                                 ignoreId: layer.id,
-                              );
+                              ).clamp(minStart, maxStart).toDouble();
+                              final delta = nextStart - layer.startSec;
+                              if (delta.abs() < 0.0001) return;
                               if (layer.endSec - nextStart >= 0.4) {
-                                final delta = nextStart - layer.startSec;
-                                final nextOff = (layer.sourceOffsetSec + delta)
-                                    .clamp(0.0, 99999.0)
-                                    .toDouble();
-                                if (_activeTool == _TimelineTool.rippleEdit) {
-                                  final oldEnd = layer.endSec;
-                                  if (layer.type == 'audio') {
-                                    layer.sourceOffsetSec = nextOff;
-                                  }
-                                  layer.endSec = (layer.endSec - delta)
-                                      .clamp(layer.startSec + 0.4, 99999.0)
-                                      .toDouble();
-                                  _trimRawEdgeSec = layer.startSec;
-                                  widget.onRippleShift?.call(
-                                    oldEnd,
-                                    -delta,
-                                    excludeLayerId: layer.id,
-                                  );
-                                } else {
-                                  if (layer.type == 'audio') {
-                                    layer.sourceOffsetSec = nextOff;
-                                  }
-                                  layer.startSec = nextStart;
+                                if (hasSourceBounds) {
+                                  layer.sourceOffsetSec =
+                                      (layer.sourceOffsetSec + delta)
+                                          .clamp(0.0, layer.sourceDurationSec)
+                                          .toDouble();
                                 }
+                                layer.startSec = nextStart;
                                 widget.onLayerChanged();
                               }
                             },
-                            onHorizontalDragEnd: (_) => _clearSnapLine(),
-                            onHorizontalDragCancel: _clearSnapLine,
+                            onHorizontalDragEnd: (_) {
+                              _clearSnapLine();
+                              widget.onInteractionEnd?.call();
+                            },
+                            onHorizontalDragCancel: () {
+                              _clearSnapLine();
+                              widget.onInteractionEnd?.call();
+                            },
                             child: Container(
                               width: 7,
                               height: double.infinity,
                               alignment: Alignment.centerLeft,
                               color: Colors.transparent,
                               child: Container(
-                                width: _activeTool == _TimelineTool.rippleEdit ? 4 : 3,
+                                width: _activeTool == _TimelineTool.rippleEdit
+                                    ? 4
+                                    : 3,
                                 height: double.infinity,
                                 color: _activeTool == _TimelineTool.rippleEdit
                                     ? const Color(0xFFF59E0B)
@@ -6414,48 +8248,64 @@ class _TimelinePanelState extends State<TimelinePanel> {
                           ),
                         ),
                       ),
-                      if (widthPx >= 24 &&
-                          !isLocked &&
-                          _activeTool != _TimelineTool.razor)
+                      if (showHandles)
                         MouseRegion(
                           cursor: SystemMouseCursors.resizeLeftRight,
                           child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
-                            onHorizontalDragStart: (_) =>
-                                _trimRawEdgeSec = layer.endSec,
+                            onHorizontalDragStart: (_) {
+                              _activeInteractingItemId = layer.id;
+                              _trimRawEdgeSec = layer.endSec;
+                              widget.onInteractionStart?.call();
+                            },
                             onHorizontalDragUpdate: (details) {
                               if (_isTrackpadPanZooming) return;
-                              _trimRawEdgeSec = ((_trimRawEdgeSec ?? layer.endSec) +
-                                      (details.delta.dx / pps))
-                                  .clamp(0.0, 99999.0)
-                                  .toDouble();
+                              final maxEnd = hasSourceBounds
+                                  ? layer.startSec +
+                                      math.max(
+                                          0.4,
+                                          layer.sourceDurationSec -
+                                              layer.sourceOffsetSec)
+                                  : 99999.0;
+                              _trimRawEdgeSec =
+                                  ((_trimRawEdgeSec ?? layer.endSec) +
+                                          (details.delta.dx / pps))
+                                      .clamp(layer.startSec + 0.4, maxEnd)
+                                      .toDouble();
                               final nextEnd = _snapTime(
                                 _trimRawEdgeSec!,
                                 ignoreId: layer.id,
-                              );
-                              if (nextEnd - layer.startSec >= 0.4) {
-                                final oldEnd = layer.endSec;
-                                final delta = nextEnd - oldEnd;
-                                layer.endSec = nextEnd;
-                                if (_activeTool == _TimelineTool.rippleEdit) {
-                                  widget.onRippleShift?.call(
-                                    oldEnd,
-                                    delta,
-                                    excludeLayerId: layer.id,
-                                  );
-                                }
-                                widget.onLayerChanged();
+                              ).clamp(layer.startSec + 0.4, maxEnd).toDouble();
+                              final oldEnd = layer.endSec;
+                              final delta = nextEnd - oldEnd;
+                              if (delta.abs() < 0.0001) return;
+                              layer.endSec = nextEnd;
+                              if (_activeTool == _TimelineTool.rippleEdit) {
+                                widget.onRippleShift?.call(
+                                  oldEnd,
+                                  delta,
+                                  excludeLayerId: layer.id,
+                                );
                               }
+                              widget.onLayerChanged();
                             },
-                            onHorizontalDragEnd: (_) => _clearSnapLine(),
-                            onHorizontalDragCancel: _clearSnapLine,
+                            onHorizontalDragEnd: (_) {
+                              _clearSnapLine();
+                              widget.onInteractionEnd?.call();
+                            },
+                            onHorizontalDragCancel: () {
+                              _clearSnapLine();
+                              widget.onInteractionEnd?.call();
+                            },
                             child: Container(
                               width: 7,
                               height: double.infinity,
                               alignment: Alignment.centerRight,
                               color: Colors.transparent,
                               child: Container(
-                                width: _activeTool == _TimelineTool.rippleEdit ? 4 : 3,
+                                width: _activeTool == _TimelineTool.rippleEdit
+                                    ? 4
+                                    : 3,
                                 height: double.infinity,
                                 color: _activeTool == _TimelineTool.rippleEdit
                                     ? const Color(0xFFF59E0B)
@@ -6505,14 +8355,17 @@ class _TimelinePanelState extends State<TimelinePanel> {
       child: Stack(
         children: [
           for (final entry in realEntries)
-            _buildOverlayLaneItem(
-              tag,
-              entry.key,
-              entry.value,
-              timelineWidth,
-              pps,
-              isLocked,
-            ),
+            if (_isVisibleInViewport(
+                entry.value.startSec, entry.value.endSec, pps,
+                itemId: entry.value.id))
+              _buildOverlayLaneItem(
+                tag,
+                entry.key,
+                entry.value,
+                timelineWidth,
+                pps,
+                isLocked,
+              ),
         ],
       ),
     );
@@ -6618,8 +8471,17 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final isSelected = layer.id == widget.selectedLayerId || isMultiSelected;
     final leftPx = (layer.startSec * pps).clamp(0.0, timelineWidth).toDouble();
     final widthPx =
-        (((layer.endSec - layer.startSec).clamp(0.5, 99999.0)) * pps).toDouble();
+        (((layer.endSec - layer.startSec).clamp(0.5, 99999.0)) * pps)
+            .clamp(22.0, timelineWidth)
+            .toDouble();
     final isNest = layer.type == 'nest';
+    final allowDrag = !isLocked &&
+        _activeTool != _TimelineTool.hand &&
+        _activeTool != _TimelineTool.razor;
+    final showHandles = widthPx >= 30 && allowDrag && !isNest;
+    final hasSourceBounds = (layer.type == 'audio' || layer.type == 'video') &&
+        layer.sourceDurationSec > 0.2 &&
+        layer.sourceDurationSec < 10000.0;
     final baseColor = isNest
         ? const Color(0xFF10B981)
         : layer.type == 'text'
@@ -6636,15 +8498,24 @@ class _TimelinePanelState extends State<TimelinePanel> {
       left: leftPx,
       top: 2,
       bottom: 2,
-      width: widthPx.clamp(22.0, timelineWidth).toDouble(),
+      width: widthPx,
       child: MouseRegion(
         cursor: _activeTool == _TimelineTool.razor
             ? SystemMouseCursors.none
-            : (isLocked ? SystemMouseCursors.forbidden : SystemMouseCursors.grab),
+            : _activeTool == _TimelineTool.hand
+                ? (_isHandPanning
+                    ? SystemMouseCursors.grabbing
+                    : SystemMouseCursors.grab)
+                : _activeTool == _TimelineTool.type
+                    ? SystemMouseCursors.text
+                    : (isLocked
+                        ? SystemMouseCursors.forbidden
+                        : SystemMouseCursors.grab),
         child: GestureDetector(
           onTapUp: (d) {
             if (_activeTool == _TimelineTool.razor && !isLocked) {
-              final cutSec = _snapRazorTime(layer.startSec + (d.localPosition.dx / pps));
+              final cutSec =
+                  _snapRazorTime(layer.startSec + (d.localPosition.dx / pps));
               widget.onRazorSplitAt?.call(
                 cutSec,
                 targetLayerId: layer.id,
@@ -6652,12 +8523,19 @@ class _TimelinePanelState extends State<TimelinePanel> {
               );
               return;
             }
+            if (_activeTool == _TimelineTool.type) {
+              widget.onAddTextAtTime
+                  ?.call(layer.startSec + (d.localPosition.dx / pps));
+              setState(() => _activeTool = _TimelineTool.select);
+              return;
+            }
             if (_activeTool == _TimelineTool.trackForward) {
               _selectAllForwardFrom(layer.startSec);
               return;
             }
-            if (HardwareKeyboard.instance.isShiftPressed ||
-                HardwareKeyboard.instance.isControlPressed) {
+            if (!isLocked &&
+                (HardwareKeyboard.instance.isShiftPressed ||
+                    HardwareKeyboard.instance.isControlPressed)) {
               setState(() {
                 if (isMultiSelected) {
                   _multiSelectedLayerIds.remove(layer.id);
@@ -6674,58 +8552,79 @@ class _TimelinePanelState extends State<TimelinePanel> {
           onSecondaryTapUp: (d) =>
               _showLayerContextMenu(context, d.globalPosition, idx, layer),
           // 2D Drag: Smooth Non-Sticky Horizontal + Intentional Vertical (V1 <-> V2 <-> V3) + Alt+Drag Duplicate!
-          onPanStart: (_) {
-            _verticalDragAccum = 0.0;
-            _dragRawStartSec = layer.startSec;
-            if (!isLocked &&
-                HardwareKeyboard.instance.isAltPressed &&
-                widget.onAltDuplicateLayer != null) {
-              widget.onAltDuplicateLayer!(layer);
-            }
-          },
-          onPanUpdate: (details) {
-            if (_isTrackpadPanZooming ||
-                isLocked ||
-                _activeTool == _TimelineTool.razor ||
-                _activeTool == _TimelineTool.hand) return;
-            if (details.delta.dx.abs() > 0.01) {
-              final deltaSec = details.delta.dx / pps;
-              if (isMultiSelected && _totalMultiSelected > 1) {
-                _shiftAllMultiSelected(deltaSec);
-              } else {
-                final duration = layer.endSec - layer.startSec;
-                _dragRawStartSec =
-                    ((_dragRawStartSec ?? layer.startSec) + deltaSec)
-                        .clamp(0.0, 99999.0)
-                        .toDouble();
-                final snappedStart = _snapSpan(
-                  _dragRawStartSec!,
-                  duration,
-                  ignoreId: layer.id,
-                );
-                final actualDelta = snappedStart - layer.startSec;
-                if (isNest) {
-                  layer.shiftTiming(actualDelta);
-                } else {
-                  layer.startSec = snappedStart;
-                  layer.endSec = snappedStart + duration;
+          onPanStart: allowDrag
+              ? (_) {
+                  _activeInteractingItemId = layer.id;
+                  _verticalDragAccum = 0.0;
+                  _dragRawStartSec = layer.startSec;
+                  _dragInitStartSec = layer.startSec;
+                  widget.onInteractionStart?.call();
+                  if (HardwareKeyboard.instance.isAltPressed &&
+                      widget.onAltDuplicateLayer != null) {
+                    widget.onAltDuplicateLayer!(layer);
+                  }
                 }
-                widget.onLayerChanged();
-              }
-            }
-            final vStep = _consumeVerticalTrackStep(details.delta);
-            if (vStep != 0) {
-              _moveLayerVertical(idx, vStep);
-            }
-          },
-          onPanEnd: (_) {
-            _verticalDragAccum = 0.0;
-            _clearSnapLine();
-          },
-          onPanCancel: () {
-            _verticalDragAccum = 0.0;
-            _clearSnapLine();
-          },
+              : null,
+          onPanUpdate: allowDrag
+              ? (details) {
+                  if (_isTrackpadPanZooming) return;
+                  final isGroupDrag =
+                      isMultiSelected && _totalMultiSelected > 1;
+                  if (details.delta.dx.abs() > 0.01) {
+                    final deltaSec = details.delta.dx / pps;
+                    if (isGroupDrag) {
+                      _shiftAllMultiSelected(deltaSec);
+                    } else {
+                      final duration = layer.endSec - layer.startSec;
+                      _dragRawStartSec =
+                          ((_dragRawStartSec ?? layer.startSec) + deltaSec)
+                              .clamp(0.0, 99999.0)
+                              .toDouble();
+                      final snappedStart = _snapSpan(
+                        _dragRawStartSec!,
+                        duration,
+                        ignoreId: layer.id,
+                      );
+                      final actualDelta = snappedStart - layer.startSec;
+                      if (isNest) {
+                        layer.shiftTiming(actualDelta);
+                      } else {
+                        layer.startSec = snappedStart;
+                        layer.endSec = snappedStart + duration;
+                      }
+                      final moved = layer.startSec - _dragInitStartSec;
+                      _dragHud = (
+                        xPx: layer.startSec * pps,
+                        yPx: 4,
+                        text:
+                            '${_formatSmpteTimecode(layer.startSec)} (${moved >= 0 ? "+" : ""}${moved.toStringAsFixed(2)}s)',
+                        isWarning: false,
+                      );
+                      widget.onLayerChanged();
+                    }
+                  }
+                  if (!isGroupDrag) {
+                    final vStep = _consumeVerticalTrackStep(details.delta);
+                    if (vStep != 0) {
+                      _moveLayerVertical(idx, vStep);
+                    }
+                  }
+                }
+              : null,
+          onPanEnd: allowDrag
+              ? (_) {
+                  _verticalDragAccum = 0.0;
+                  _clearSnapLine();
+                  widget.onInteractionEnd?.call();
+                }
+              : null,
+          onPanCancel: allowDrag
+              ? () {
+                  _verticalDragAccum = 0.0;
+                  _clearSnapLine();
+                  widget.onInteractionEnd?.call();
+                }
+              : null,
           child: ClipRRect(
             borderRadius: BorderRadius.circular(4),
             child: Container(
@@ -6782,62 +8681,82 @@ class _TimelinePanelState extends State<TimelinePanel> {
                     ),
                   Row(
                     children: [
-                      if (widthPx >= 24 &&
-                          !isLocked &&
-                          _activeTool != _TimelineTool.razor)
+                      if (showHandles)
                         MouseRegion(
                           cursor: SystemMouseCursors.resizeLeftRight,
                           child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
-                            onHorizontalDragStart: (_) =>
-                                _trimRawEdgeSec = layer.startSec,
+                            onHorizontalDragStart: (_) {
+                              _activeInteractingItemId = layer.id;
+                              _trimRawEdgeSec = layer.startSec;
+                              _rippleInitEndSec = layer.endSec;
+                              _rippleInitSourceOffset = layer.sourceOffsetSec;
+                              _rippleRawDeltaSec = 0.0;
+                              _rippleAppliedDeltaSec = 0.0;
+                              widget.onInteractionStart?.call();
+                            },
                             onHorizontalDragUpdate: (details) {
                               if (_isTrackpadPanZooming) return;
-                              _trimRawEdgeSec = ((_trimRawEdgeSec ?? layer.startSec) +
-                                      (details.delta.dx / pps))
-                                  .clamp(0.0, 99999.0)
-                                  .toDouble();
+                              if (_activeTool == _TimelineTool.rippleEdit) {
+                                _applyLayerLeftRipple(
+                                  layer: layer,
+                                  dx: details.delta.dx,
+                                  pps: pps,
+                                );
+                                return;
+                              }
+                              final minStart = hasSourceBounds
+                                  ? math.max(
+                                      0.0, layer.startSec - layer.sourceOffsetSec)
+                                  : 0.0;
+                              final maxStart =
+                                  math.max(minStart, layer.endSec - 0.4);
+                              _trimRawEdgeSec =
+                                  ((_trimRawEdgeSec ?? layer.startSec) +
+                                          (details.delta.dx / pps))
+                                      .clamp(minStart, maxStart)
+                                      .toDouble();
                               final nextStart = _snapTime(
                                 _trimRawEdgeSec!,
                                 ignoreId: layer.id,
-                              );
+                              ).clamp(minStart, maxStart).toDouble();
+                              final delta = nextStart - layer.startSec;
+                              if (delta.abs() < 0.0001) return;
                               if (layer.endSec - nextStart >= 0.4) {
-                                final delta = nextStart - layer.startSec;
-                                final nextOff = (layer.sourceOffsetSec + delta)
-                                    .clamp(0.0, 99999.0)
-                                    .toDouble();
-                                if (_activeTool == _TimelineTool.rippleEdit) {
-                                  final oldEnd = layer.endSec;
-                                  if (layer.type == 'audio') {
-                                    layer.sourceOffsetSec = nextOff;
-                                  }
-                                  layer.endSec = (layer.endSec - delta)
-                                      .clamp(layer.startSec + 0.4, 99999.0)
-                                      .toDouble();
-                                  _trimRawEdgeSec = layer.startSec;
-                                  widget.onRippleShift?.call(
-                                    oldEnd,
-                                    -delta,
-                                    excludeLayerId: layer.id,
-                                  );
-                                } else {
-                                  if (layer.type == 'audio') {
-                                    layer.sourceOffsetSec = nextOff;
-                                  }
-                                  layer.startSec = nextStart;
+                                if (hasSourceBounds) {
+                                  layer.sourceOffsetSec =
+                                      (layer.sourceOffsetSec + delta)
+                                          .clamp(0.0, layer.sourceDurationSec)
+                                          .toDouble();
                                 }
+                                layer.startSec = nextStart;
+                                _dragHud = (
+                                  xPx: layer.startSec * pps,
+                                  yPx: 4,
+                                  text:
+                                      'IN ${_formatSmpteTimecode(layer.startSec)} • DUR ${(layer.endSec - layer.startSec).toStringAsFixed(2)}s',
+                                  isWarning: false,
+                                );
                                 widget.onLayerChanged();
                               }
                             },
-                            onHorizontalDragEnd: (_) => _clearSnapLine(),
-                            onHorizontalDragCancel: _clearSnapLine,
+                            onHorizontalDragEnd: (_) {
+                              _clearSnapLine();
+                              widget.onInteractionEnd?.call();
+                            },
+                            onHorizontalDragCancel: () {
+                              _clearSnapLine();
+                              widget.onInteractionEnd?.call();
+                            },
                             child: Container(
                               width: 7,
                               height: double.infinity,
                               alignment: Alignment.centerLeft,
                               color: Colors.transparent,
                               child: Container(
-                                width: _activeTool == _TimelineTool.rippleEdit ? 4 : 3,
+                                width: _activeTool == _TimelineTool.rippleEdit
+                                    ? 4
+                                    : 3,
                                 height: double.infinity,
                                 color: _activeTool == _TimelineTool.rippleEdit
                                     ? const Color(0xFFF59E0B)
@@ -6874,48 +8793,71 @@ class _TimelinePanelState extends State<TimelinePanel> {
                           ),
                         ),
                       ),
-                      if (widthPx >= 24 &&
-                          !isLocked &&
-                          _activeTool != _TimelineTool.razor)
+                      if (showHandles)
                         MouseRegion(
                           cursor: SystemMouseCursors.resizeLeftRight,
                           child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
-                            onHorizontalDragStart: (_) =>
-                                _trimRawEdgeSec = layer.endSec,
+                            onHorizontalDragStart: (_) {
+                              _activeInteractingItemId = layer.id;
+                              _trimRawEdgeSec = layer.endSec;
+                              widget.onInteractionStart?.call();
+                            },
                             onHorizontalDragUpdate: (details) {
                               if (_isTrackpadPanZooming) return;
-                              _trimRawEdgeSec = ((_trimRawEdgeSec ?? layer.endSec) +
-                                      (details.delta.dx / pps))
-                                  .clamp(0.0, 99999.0)
-                                  .toDouble();
+                              final maxEnd = hasSourceBounds
+                                  ? layer.startSec +
+                                      math.max(
+                                          0.4,
+                                          layer.sourceDurationSec -
+                                              layer.sourceOffsetSec)
+                                  : 99999.0;
+                              _trimRawEdgeSec =
+                                  ((_trimRawEdgeSec ?? layer.endSec) +
+                                          (details.delta.dx / pps))
+                                      .clamp(layer.startSec + 0.4, maxEnd)
+                                      .toDouble();
                               final nextEnd = _snapTime(
                                 _trimRawEdgeSec!,
                                 ignoreId: layer.id,
+                              ).clamp(layer.startSec + 0.4, maxEnd).toDouble();
+                              final oldEnd = layer.endSec;
+                              final delta = nextEnd - oldEnd;
+                              if (delta.abs() < 0.0001) return;
+                              layer.endSec = nextEnd;
+                              _dragHud = (
+                                xPx: layer.endSec * pps,
+                                yPx: 4,
+                                text:
+                                    'OUT ${_formatSmpteTimecode(layer.endSec)} • DUR ${(layer.endSec - layer.startSec).toStringAsFixed(2)}s',
+                                isWarning: false,
                               );
-                              if (nextEnd - layer.startSec >= 0.4) {
-                                final oldEnd = layer.endSec;
-                                final delta = nextEnd - oldEnd;
-                                layer.endSec = nextEnd;
-                                if (_activeTool == _TimelineTool.rippleEdit) {
-                                  widget.onRippleShift?.call(
-                                    oldEnd,
-                                    delta,
-                                    excludeLayerId: layer.id,
-                                  );
-                                }
-                                widget.onLayerChanged();
+                              if (_activeTool == _TimelineTool.rippleEdit) {
+                                widget.onRippleShift?.call(
+                                  oldEnd,
+                                  delta,
+                                  excludeLayerId: layer.id,
+                                );
                               }
+                              widget.onLayerChanged();
                             },
-                            onHorizontalDragEnd: (_) => _clearSnapLine(),
-                            onHorizontalDragCancel: _clearSnapLine,
+                            onHorizontalDragEnd: (_) {
+                              _clearSnapLine();
+                              widget.onInteractionEnd?.call();
+                            },
+                            onHorizontalDragCancel: () {
+                              _clearSnapLine();
+                              widget.onInteractionEnd?.call();
+                            },
                             child: Container(
                               width: 7,
                               height: double.infinity,
                               alignment: Alignment.centerRight,
                               color: Colors.transparent,
                               child: Container(
-                                width: _activeTool == _TimelineTool.rippleEdit ? 4 : 3,
+                                width: _activeTool == _TimelineTool.rippleEdit
+                                    ? 4
+                                    : 3,
                                 height: double.infinity,
                                 color: _activeTool == _TimelineTool.rippleEdit
                                     ? const Color(0xFFF59E0B)
@@ -6930,7 +8872,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                   ..._buildKeyframeDiamonds(
                     itemId: layer.id,
                     blockStartSec: layer.startSec,
-                    blockWidthPx: widthPx.clamp(22.0, timelineWidth).toDouble(),
+                    blockWidthPx: widthPx,
                     pps: pps,
                   ),
                 ],
@@ -6947,12 +8889,20 @@ class _TimeRulerPainter extends CustomPainter {
   final double pixelsPerSecond;
   final double totalSeconds;
   final double fps;
+  final double visibleStartSec;
+  final double visibleEndSec;
+  final double? inPointSec;
+  final double? outPointSec;
   final List<({double start, double end})> clipSpans;
 
   _TimeRulerPainter({
     required this.pixelsPerSecond,
     required this.totalSeconds,
     this.fps = 30.0,
+    required this.visibleStartSec,
+    required this.visibleEndSec,
+    this.inPointSec,
+    this.outPointSec,
     this.clipSpans = const [],
   });
 
@@ -6967,18 +8917,52 @@ class _TimeRulerPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    // 1. In / Out Work Area Range Highlight Bar (Premiere Pro / DaVinci Resolve style)
+    if (inPointSec != null || outPointSec != null) {
+      final rangeStart = (inPointSec ?? 0.0) * pixelsPerSecond;
+      final rangeEnd = (outPointSec ?? totalSeconds) * pixelsPerSecond;
+      if (rangeEnd > rangeStart) {
+        final rLeft = rangeStart.clamp(0.0, size.width).toDouble();
+        final rRight = rangeEnd.clamp(0.0, size.width).toDouble();
+        canvas.drawRect(
+          Rect.fromLTRB(rLeft, 0, rRight, size.height - 2.5),
+          Paint()..color = const Color(0xFF06B6D4).withAlpha(46),
+        );
+        final bracketPaint = Paint()
+          ..color = const Color(0xFF22D3EE)
+          ..strokeWidth = 2.0;
+        if (inPointSec != null) {
+          canvas.drawLine(
+              Offset(rLeft, 1), Offset(rLeft, size.height - 2), bracketPaint);
+        }
+        if (outPointSec != null) {
+          canvas.drawLine(
+              Offset(rRight, 1), Offset(rRight, size.height - 2), bracketPaint);
+        }
+      }
+    }
+
+    // 2. Viewport-Culled Major / Minor / Frame Ticks (O(viewport) speed even at 60,000px!)
     final majorPaint = Paint()
       ..color = Colors.white54
       ..strokeWidth = 1.0;
     final minorPaint = Paint()
       ..color = Colors.white24
       ..strokeWidth = 0.8;
+    final framePaint = Paint()
+      ..color = Colors.white12
+      ..strokeWidth = 0.6;
 
     final step = _chooseStep();
     final minorStep = math.max(1, step ~/ 5);
     final showFullSmpte = (step * pixelsPerSecond) >= 72.0;
 
-    for (int sec = 0; sec <= totalSeconds.ceil(); sec += minorStep) {
+    final startSec =
+        math.max(0, ((visibleStartSec / minorStep).floor() - 2) * minorStep);
+    final endSec = math.min(
+        totalSeconds.ceil(), ((visibleEndSec / minorStep).ceil() + 2) * minorStep);
+
+    for (int sec = startSec; sec <= endSec; sec += minorStep) {
       final x = sec * pixelsPerSecond;
       if (x > size.width) break;
 
@@ -6988,6 +8972,18 @@ class _TimeRulerPainter extends CustomPainter {
         Offset(x, size.height - 2),
         isMajor ? majorPaint : minorPaint,
       );
+
+      // Frame-level sub-ticks at high zoom
+      if (pixelsPerSecond >= 80 && fps >= 10) {
+        final safeFps = fps.round();
+        final frameStep = pixelsPerSecond >= 120 ? 2 : 5;
+        for (int f = frameStep; f < safeFps; f += frameStep) {
+          final fx = (sec + (f / safeFps)) * pixelsPerSecond;
+          if (fx > size.width) break;
+          canvas.drawLine(
+              Offset(fx, size.height - 4), Offset(fx, size.height - 2), framePaint);
+        }
+      }
 
       if (isMajor) {
         final hrs = (sec ~/ 3600).toString().padLeft(2, '0');
@@ -7009,12 +9005,15 @@ class _TimeRulerPainter extends CustomPainter {
       }
     }
 
-    // Premiere Pro Yellow Render Status Bar along bottom edge of ruler covering active clips!
+    // 3. Premiere Pro Yellow Render Status Bar along bottom edge of ruler covering active clips!
     if (clipSpans.isNotEmpty) {
       final renderPaint = Paint()
         ..color = const Color(0xFFEAB308)
         ..strokeWidth = 2.2;
       for (final sp in clipSpans) {
+        if (sp.end < visibleStartSec - 2.0 || sp.start > visibleEndSec + 2.0) {
+          continue;
+        }
         final x1 = (sp.start * pixelsPerSecond).clamp(0.0, size.width).toDouble();
         final x2 = (sp.end * pixelsPerSecond).clamp(x1, size.width).toDouble();
         if (x2 - x1 >= 2.0) {
@@ -7030,20 +9029,37 @@ class _TimeRulerPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _TimeRulerPainter oldDelegate) {
-    return oldDelegate.pixelsPerSecond != pixelsPerSecond ||
+    if (oldDelegate.pixelsPerSecond != pixelsPerSecond ||
         oldDelegate.totalSeconds != totalSeconds ||
         oldDelegate.fps != fps ||
-        oldDelegate.clipSpans.length != clipSpans.length;
+        oldDelegate.visibleStartSec != visibleStartSec ||
+        oldDelegate.visibleEndSec != visibleEndSec ||
+        oldDelegate.inPointSec != inPointSec ||
+        oldDelegate.outPointSec != outPointSec ||
+        oldDelegate.clipSpans.length != clipSpans.length) {
+      return true;
+    }
+    for (int i = 0; i < clipSpans.length; i++) {
+      if (oldDelegate.clipSpans[i].start != clipSpans[i].start ||
+          oldDelegate.clipSpans[i].end != clipSpans[i].end) {
+        return true;
+      }
+    }
+    return false;
   }
 }
 
 class _TimelineGridPainter extends CustomPainter {
   final double pixelsPerSecond;
   final double totalSeconds;
+  final double visibleStartSec;
+  final double visibleEndSec;
 
   _TimelineGridPainter({
     required this.pixelsPerSecond,
     required this.totalSeconds,
+    required this.visibleStartSec,
+    required this.visibleEndSec,
   });
 
   int _chooseStep() {
@@ -7062,7 +9078,11 @@ class _TimelineGridPainter extends CustomPainter {
       ..strokeWidth = 1.0;
 
     final step = _chooseStep();
-    for (int sec = 0; sec <= totalSeconds.ceil(); sec += step) {
+    final startSec = math.max(0, ((visibleStartSec / step).floor() - 1) * step);
+    final endSec =
+        math.min(totalSeconds.ceil(), ((visibleEndSec / step).ceil() + 1) * step);
+
+    for (int sec = startSec; sec <= endSec; sec += step) {
       final x = sec * pixelsPerSecond;
       if (x > size.width) break;
       canvas.drawLine(Offset(x, 0), Offset(x, size.height), gridPaint);
@@ -7072,7 +9092,9 @@ class _TimelineGridPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _TimelineGridPainter oldDelegate) {
     return oldDelegate.pixelsPerSecond != pixelsPerSecond ||
-        oldDelegate.totalSeconds != totalSeconds;
+        oldDelegate.totalSeconds != totalSeconds ||
+        oldDelegate.visibleStartSec != visibleStartSec ||
+        oldDelegate.visibleEndSec != visibleEndSec;
   }
 }
 
