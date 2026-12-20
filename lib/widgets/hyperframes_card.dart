@@ -1635,6 +1635,15 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
               style: TextStyle(fontSize: 8.8, color: Color(0xFFC4B5FD)),
             ),
           ),
+                if (_cartoonArtStyle == 'illustrated')
+          const Padding(
+            padding: EdgeInsets.only(top: 5),
+            child: Text(
+              'Illustrated mode: Gemini paints each scene as a picture; camera, light & sparkles move. '
+              'Characters do NOT move arms/legs. Needs a Gemini API key (image generation).',
+              style: TextStyle(fontSize: 8.8, color: Color(0xFFC4B5FD)),
+            ),
+          ),
         const SizedBox(height: 8),
 
         // 1B. IN-APP GEMINI AI STORY WRITER (Write 1-Min Story right inside the app!)
@@ -3703,6 +3712,43 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
                     ),
                   ),
               ],
+            ),
+                        const SizedBox(height: 6),
+            InkWell(
+              onTap: busy
+                  ? null
+                  : () {
+                      setState(() {
+                        HyperFramesService.useHyperFramesSkill =
+                            !HyperFramesService.useHyperFramesSkill;
+                        HyperFramesService.saveProSettings();
+                      });
+                    },
+              borderRadius: BorderRadius.circular(5),
+              child: Row(
+                children: [
+                  Icon(
+                    HyperFramesService.useHyperFramesSkill
+                        ? Icons.check_box_rounded
+                        : Icons.check_box_outline_blank_rounded,
+                    size: 14,
+                    color: HyperFramesService.useHyperFramesSkill
+                        ? const Color(0xFF4ADE80)
+                        : Colors.white54,
+                  ),
+                  const SizedBox(width: 5),
+                  const Expanded(
+                    child: Text(
+                      'HyperFrames Skill + Auto-Fix + Consistent Characters',
+                      style: TextStyle(
+                        fontSize: 9.2,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
             const SizedBox(height: 6),
             InkWell(
