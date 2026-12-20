@@ -1626,6 +1626,15 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
               ),
           ],
         ),
+        if (_cartoonArtStyle == 'illustrated')
+          const Padding(
+            padding: EdgeInsets.only(top: 5),
+            child: Text(
+              'Illustrated mode: Gemini paints each scene as a picture; camera, light & sparkles move. '
+              'Characters do NOT move arms/legs. Needs a Gemini API key (image generation).',
+              style: TextStyle(fontSize: 8.8, color: Color(0xFFC4B5FD)),
+            ),
+          ),
         const SizedBox(height: 8),
 
         // 1B. IN-APP GEMINI AI STORY WRITER (Write 1-Min Story right inside the app!)
