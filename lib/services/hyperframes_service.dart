@@ -198,6 +198,8 @@ class HyperFramesService {
   static bool useGsapPhysics = true;
   // HyperFrames Skill: official composition contract + cartoon animation rules + auto-fix + character kit
   static bool useHyperFramesSkill = true;
+  // Illustrated mode: leave empty = auto-detect an image-capable Gemini model
+  static String illustrationImageModel = '';
   static final Map<String, String> _characterKitCache = {};
   static String customEndpointUrl = 'http://localhost:1234/v1/chat/completions';
   static String customEndpointApiKey = '';
@@ -296,6 +298,8 @@ class HyperFramesService {
         if (decoded['useHyperFramesSkill'] is bool) {
           useHyperFramesSkill = decoded['useHyperFramesSkill'] as bool;
         }
+        illustrationImageModel =
+            (decoded['illustrationImageModel'] ?? '').toString().trim();
         final url = (decoded['customEndpointUrl'] ?? '').toString().trim();
         if (url.isNotEmpty) customEndpointUrl = url;
         customEndpointApiKey =
@@ -314,6 +318,7 @@ class HyperFramesService {
           'aiModelId': aiModelId,
           'useGsapPhysics': useGsapPhysics,
           'useHyperFramesSkill': useHyperFramesSkill,
+          'illustrationImageModel': illustrationImageModel,
           'customEndpointUrl': customEndpointUrl.trim(),
           'customEndpointApiKey': customEndpointApiKey.trim(),
           'customEndpointModel': customEndpointModel.trim(),
@@ -1667,6 +1672,11 @@ $greenSafeCss</style>
       guide:
           'Warm 2D kids storybook cartoon (friendly round characters, pastel sunny sky, lush hills/clouds, playful bouncy motion, cozy colors).',
     ),
+    'illustrated': (
+      label: 'Illustrated Cartoon (Images)',
+      guide:
+          'Premium hand-painted 2D children storybook illustration (rich colors, soft cinematic lighting, expressive friendly characters, detailed layered backgrounds, clean confident outlines). Each scene is ONE still AI-painted picture; only camera, light and particles move.',
+    ),
   };
 
   /// OpenAI-Compatible Endpoint caller (OpenRouter / Claude / LM Studio / Ollama)
@@ -2170,13 +2180,18 @@ $cleanTopic
       onStatus?.call(
         'Gemini AI is planning $count consistent 2D cartoon scenes (${totalDurationSec.round()}s)...',
       );
+      final illustratedNote = artStyleId == 'illustrated'
+          ? '''
+ILLUSTRATED MODE (important): every scene will be ONE AI-painted still illustration that is then moved with camera zoom/pan and light effects. Write each "visualPrompt" as a single vivid still frame: location, time of day, lighting, composition, each character's exact pose and facial expression, and key props. Do NOT describe limb animation. Mention at most one camera move (slow zoom in, zoom out, pan left or pan right).
+'''
+          : '';
       final plannerPrompt = '''
 You are an expert 2D Cartoon Director and Storyboard Artist.
 Break the user's story into EXACTLY $count sequential animated 2D cartoon scenes totaling ~${totalDurationSec.round()} seconds (about ${perSceneDur.toStringAsFixed(1)}s per scene).
 
 STYLE REQUIREMENT:
 ${styleInfo.guide}
-
+$illustratedNote
 CRITICAL CONSISTENCY RULE:
 Write a concise "artStyleBible" (3-4 sentences) locking down:
 - Main character(s) exact appearance (hair, skin tone hex, outfit hex colors, proportions, face style)
@@ -2349,6 +2364,27 @@ $cleanStory
   }) async {
     final apiKey = AiToolsService.geminiApiKey.trim();
     loadProSettings();
+
+    // ILLUSTRATED MODE: AI-painted picture + animated camera/light layers (no limb animation)
+    if (plan.artStyleId == 'illustrated' && preferGemini && apiKey.isNotEmpty) {
+      final illustratedHtml = await _generateIllustratedSceneHtml(
+        plan: plan,
+        scene: scene,
+        width: width,
+        height: height,
+        fps: fps,
+        includeSubtitleBar: includeSubtitleBar,
+        apiKey: apiKey,
+        onStatus: onStatus,
+      );
+      if (illustratedHtml != null) {
+        return (html: illustratedHtml, usedGemini: true);
+      }
+      onStatus?.call(
+        'Image generation failed (${lastGeminiError.isNotEmpty ? lastGeminiError : "unknown"}) — using animated SVG scene instead...',
+      );
+    }
+
     if (preferGemini && isAiConfigured) {
       final modeSuffix = useGsapPhysics ? ' + GSAP 3' : '';
       onStatus?.call(
@@ -2495,6 +2531,469 @@ ${scene.visualPrompt}
       ),
       usedGemini: false,
     );
+  }
+
+  // ============================================================================
+  // ILLUSTRATED CARTOON MODE: Gemini image model paints each scene, HyperFrames
+  // animates camera / light / sparkles / captions. Characters do not move limbs.
+  // ============================================================================
+  static List<String>? _imageModelsCache;
+  static final Map<String, ({List<int> bytes, String mime})> _illustrationCache =
+      {};
+
+  static String _illustrationKey(CartoonStoryboardPlan plan) => '${plan.storyTitle}|${plan.artStyleBible}|${plan.scenes.length}'
+      .hashCode
+      .abs()
+      .toRadixString(16);
+
+  static String _aspectRatioFor(int w, int h) {
+    final r = w / math.max(1, h);
+    if (r >= 1.6) return '16:9';
+    if (r >= 1.2) return '4:3';
+    if (r >= 0.9) return '1:1';
+    if (r >= 0.7) return '3:4';
+    return '9:16';
+  }
+
+  /// Asks the Gemini API which models can output images (names change over time,
+  /// so we discover them instead of hard-coding one).
+  static Future<List<String>> _discoverImageModels(String apiKey) async {
+    final cached = _imageModelsCache;
+    if (cached != null && cached.isNotEmpty) return cached;
+    final found = <String>[];
+    final client = HttpClient();
+    _activeHttpClient = client;
+    try {
+      final req = await client
+          .getUrl(Uri.parse(
+            'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=$apiKey',
+          ))
+          .timeout(const Duration(seconds: 15));
+      final resp = await req.close().timeout(const Duration(seconds: 20));
+      final body = await resp.transform(utf8.decoder).join();
+      if (resp.statusCode == 200) {
+        final decoded = jsonDecode(body);
+        final models = decoded['models'];
+        if (models is List) {
+          for (final m in models) {
+            if (m is! Map) continue;
+            final name = (m['name'] ?? '').toString().replaceFirst('models/', '');
+            final lower = name.toLowerCase();
+            final methods = m['supportedGenerationMethods'];
+            final canGenerate =
+                methods is List && methods.contains('generateContent');
+            if (canGenerate &&
+                lower.contains('image') &&
+                !lower.contains('imagen') &&
+                !lower.contains('embedding')) {
+              found.add(name);
+            }
+          }
+        }
+      }
+    } catch (_) {
+    } finally {
+      client.close(force: true);
+      if (_activeHttpClient == client) _activeHttpClient = null;
+    }
+    int score(String n) {
+      final l = n.toLowerCase();
+      var sc = 0;
+      if (l.contains('flash')) sc -= 2;
+      if (l.contains('preview') || l.contains('exp')) sc += 1;
+      return sc;
+    }
+
+    found.sort((a, b) => score(a).compareTo(score(b)));
+    final list = found.isNotEmpty
+        ? found
+        : <String>[
+            'gemini-3.1-flash-image',
+            'gemini-2.5-flash-image',
+            'gemini-3-pro-image',
+          ];
+    _imageModelsCache = list;
+    return list;
+  }
+
+  /// One Gemini image-generation call (optionally with reference images).
+  static Future<({List<int> bytes, String mime})?> _requestGeminiImage({
+    required String apiKey,
+    required String prompt,
+    required String aspectRatio,
+    List<({List<int> bytes, String mime})> refs = const [],
+  }) async {
+    final configured = illustrationImageModel.trim();
+    final models = configured.isNotEmpty
+        ? <String>[configured]
+        : await _discoverImageModels(apiKey);
+    var lastErr = '';
+
+    for (final model in models.take(3)) {
+      for (int variant = 0; variant < 2; variant++) {
+        if (_cancelRequested) throw Exception('Cancelled');
+        final client = HttpClient();
+        _activeHttpClient = client;
+        try {
+          final uri = Uri.parse(
+            'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey',
+          );
+          final req =
+              await client.postUrl(uri).timeout(const Duration(seconds: 25));
+          req.headers.contentType = ContentType.json;
+
+          final parts = <Map<String, dynamic>>[
+            for (final r in refs)
+              {
+                'inlineData': {
+                  'mimeType': r.mime,
+                  'data': base64Encode(r.bytes),
+                },
+              },
+            {'text': prompt},
+          ];
+          final Map<String, dynamic> genCfg = variant == 0
+              ? {
+                  'responseModalities': ['IMAGE'],
+                  'imageConfig': {'aspectRatio': aspectRatio},
+                }
+              : {
+                  'responseModalities': ['TEXT', 'IMAGE'],
+                };
+
+          req.add(utf8.encode(jsonEncode({
+            'contents': [
+              {'role': 'user', 'parts': parts},
+            ],
+            'generationConfig': genCfg,
+          })));
+
+          final resp = await req.close().timeout(const Duration(seconds: 150));
+          final body = await resp.transform(utf8.decoder).join();
+
+          if (resp.statusCode == 200) {
+            final decoded = jsonDecode(body);
+            final cands = decoded['candidates'];
+            if (cands is List && cands.isNotEmpty) {
+              final ps = cands[0]['content']?['parts'];
+              if (ps is List) {
+                for (final part in ps) {
+                  if (part is! Map) continue;
+                  final inline = part['inlineData'] ?? part['inline_data'];
+                  if (inline is Map) {
+                    final data = (inline['data'] ?? '').toString();
+                    final mime =
+                        (inline['mimeType'] ?? inline['mime_type'] ?? 'image/png')
+                            .toString();
+                    if (data.isNotEmpty) {
+                      lastUsedModelName = model;
+                      lastGeminiError = '';
+                      return (bytes: base64Decode(data), mime: mime);
+                    }
+                  }
+                }
+              }
+            }
+            lastErr =
+                '$model returned no image (safety filter or text-only reply)';
+            continue;
+          }
+
+          var errDetail = 'HTTP ${resp.statusCode}';
+          try {
+            final j = jsonDecode(body);
+            final msg = j['error']?['message']?.toString();
+            if (msg != null && msg.isNotEmpty) {
+              errDetail = 'HTTP ${resp.statusCode}: $msg';
+            }
+          } catch (_) {}
+          lastErr = '$model -> $errDetail';
+          if (resp.statusCode == 401 || resp.statusCode == 403) {
+            lastGeminiError = lastErr;
+            return null;
+          }
+          if (resp.statusCode == 429) {
+            await Future.delayed(const Duration(seconds: 4));
+          }
+        } catch (e) {
+          if (_cancelRequested) rethrow;
+          lastErr = '$model -> $e';
+        } finally {
+          client.close(force: true);
+          if (_activeHttpClient == client) _activeHttpClient = null;
+        }
+      }
+    }
+    lastGeminiError = lastErr.isEmpty ? 'No image-capable Gemini model found' : lastErr;
+    return null;
+  }
+
+  static Future<void> _saveIllustrationFile(
+    ({List<int> bytes, String mime}) img,
+    String name,
+  ) async {
+    try {
+      final dir = Directory(p.join(engineRootDir, 'illustrations'));
+      dir.createSync(recursive: true);
+      final ext = (img.mime.contains('jpeg') || img.mime.contains('jpg'))
+          ? 'jpg'
+          : 'png';
+      await File(p.join(dir.path, '$name.$ext')).writeAsBytes(img.bytes);
+    } catch (_) {}
+  }
+
+  /// One character reference sheet per story, reused as a reference image in
+  /// every scene so the characters stay the same.
+  static Future<({List<int> bytes, String mime})?> _ensureCharacterSheet({
+    required CartoonStoryboardPlan plan,
+    required String apiKey,
+  }) async {
+    final key = 'sheet_${_illustrationKey(plan)}';
+    final cached = _illustrationCache[key];
+    if (cached != null) return cached;
+
+    final briefs = plan.scenes
+        .map((s) => '${s.index}. ${s.title}: ${s.visualPrompt}')
+        .join('\n');
+    final prompt = '''
+Create a CHARACTER DESIGN REFERENCE SHEET for a 2D illustrated cartoon.
+Show EACH recurring character of the story below (infer them from the scenes), full body, front-facing, neutral friendly pose, evenly spaced on a plain light-grey background. Add one small three-quarter view of the main character.
+Characters must be appealing, simple, expressive and easy to redraw consistently.
+NO text, NO labels, NO numbers, NO watermark.
+
+ART STYLE: ${plan.artStyleBible}
+STORY: ${plan.storyTitle}
+SCENES:
+$briefs
+''';
+    final img = await _requestGeminiImage(
+      apiKey: apiKey,
+      prompt: prompt,
+      aspectRatio: '16:9',
+    );
+    if (img != null) {
+      _illustrationCache[key] = img;
+      await _saveIllustrationFile(img, 'story_${_illustrationKey(plan)}_characters');
+    }
+    return img;
+  }
+
+  static Future<String?> _generateIllustratedSceneHtml({
+    required CartoonStoryboardPlan plan,
+    required CartoonSceneSpec scene,
+    required int width,
+    required int height,
+    required int fps,
+    required bool includeSubtitleBar,
+    required String apiKey,
+    void Function(String msg)? onStatus,
+  }) async {
+    final ukey = _illustrationKey(plan);
+    final sceneKey = 'scene_${ukey}_${scene.index}_${scene.visualPrompt.hashCode.abs()}';
+    final ({List<int> bytes, String mime}) image;
+
+    final cachedImg = _illustrationCache[sceneKey];
+    if (cachedImg != null) {
+      image = cachedImg;
+    } else {
+      onStatus?.call(
+        'Scene ${scene.index}/${plan.scenes.length}: Designing consistent characters (Gemini Image)...',
+      );
+      final sheet = await _ensureCharacterSheet(plan: plan, apiKey: apiKey);
+      onStatus?.call(
+        'Scene ${scene.index}/${plan.scenes.length}: Painting illustration (Gemini Image)...',
+      );
+      final refNote = sheet != null
+          ? 'The attached image is the CHARACTER REFERENCE SHEET. Every character in this scene MUST look exactly like it (same face, proportions, colors, clothing). Do not copy the sheet layout or its plain background.\n'
+          : '';
+      final prompt = '''
+Create ONE finished 2D cartoon illustration: a single wide cinematic frame for an animated story video.
+$refNote
+ART STYLE: ${plan.artStyleBible}
+STORY: ${plan.storyTitle}
+SCENE ${scene.index} OF ${plan.scenes.length}: ${scene.title}
+WHAT HAPPENS IN THIS FRAME: ${scene.visualPrompt}
+MOOD / ACCENT COLOR: ${scene.moodColor}
+
+COMPOSITION RULES:
+- Characters are shown full body, fully inside the frame (never cropped), about 40-55% of the frame height, in the lower-middle area.
+- Rich layered depth: foreground details, mid-ground, detailed background, atmospheric lighting.
+- Keep the bottom 20% and the top 8% of the image visually calm (no important faces or objects there) because a caption will be placed over it.
+- Expressive faces, clean confident outlines, polished professional storybook quality.
+- ABSOLUTELY NO text, letters, numbers, captions, speech bubbles, logos or watermarks anywhere in the image.
+''';
+      final gen = await _requestGeminiImage(
+        apiKey: apiKey,
+        prompt: prompt,
+        aspectRatio: _aspectRatioFor(width, height),
+        refs: sheet != null ? [sheet] : const [],
+      );
+      if (gen == null) return null;
+      _illustrationCache[sceneKey] = gen;
+      await _saveIllustrationFile(
+        gen,
+        'story_${ukey}_scene${scene.index.toString().padLeft(2, '0')}',
+      );
+      image = gen;
+    }
+
+    onStatus?.call(
+      'Scene ${scene.index}/${plan.scenes.length}: Adding camera motion, light and captions...',
+    );
+    return buildIllustratedSceneHtml(
+      plan: plan,
+      scene: scene,
+      width: width,
+      height: height,
+      fps: fps,
+      imageDataUri: 'data:${image.mime};base64,${base64Encode(image.bytes)}',
+      includeSubtitleBar: includeSubtitleBar,
+    );
+  }
+
+  /// HyperFrames composition for an illustrated scene: slow cinematic camera,
+  /// light pulses, a light sweep, floating sparkles, fades and an animated caption.
+  /// Uses ONLY a paused GSAP timeline registered in window.__timelines.
+  static String buildIllustratedSceneHtml({
+    required CartoonStoryboardPlan plan,
+    required CartoonSceneSpec scene,
+    required int width,
+    required int height,
+    required int fps,
+    required String imageDataUri,
+    bool includeSubtitleBar = true,
+  }) {
+    final compId = 'scene_${scene.index}';
+    final dur = scene.durationSec;
+    final durStr = dur.toStringAsFixed(2);
+    final accent = scene.moodColor;
+    final isRtl = _hasRtl(scene.captionText);
+    final dirAttr = isRtl ? 'rtl' : 'ltr';
+    final fontStack = isRtl
+        ? '"Jameel Noori Nastaleeq","Noto Nastaliq Urdu","Urdu Typesetting","Segoe UI",Tahoma,sans-serif'
+        : '"Segoe UI",Arial,sans-serif';
+    final capLine = isRtl ? '2.0' : '1.32';
+    final safeCaption = _escHtml(scene.captionText);
+    final sf = math.min(width / 1920.0, height / 1080.0).clamp(0.45, 2.0).toDouble();
+
+    final cam = switch ((scene.index - 1) % 4) {
+      0 => (s0: 1.06, s1: 1.18, x0: 0.0, x1: 0.0, y0: 1.2, y1: -1.2),
+      1 => (s0: 1.14, s1: 1.14, x0: -3.5, x1: 3.5, y0: 0.0, y1: 0.0),
+      2 => (s0: 1.20, s1: 1.06, x0: 0.0, x1: 0.0, y0: -1.2, y1: 1.0),
+      _ => (s0: 1.14, s1: 1.14, x0: 3.5, x1: -3.5, y0: 0.0, y1: 0.0),
+    };
+
+    var seed = 1000 + scene.index * 7919;
+    double rnd() {
+      seed = (seed * 16807) % 2147483647;
+      return seed / 2147483647.0;
+    }
+
+    final sparkDivs = StringBuffer();
+    final sparkJs = StringBuffer();
+    for (int i = 0; i < 16; i++) {
+      final left = (rnd() * 92 + 4).toStringAsFixed(1);
+      final top = (rnd() * 50 + 30).toStringAsFixed(1);
+      final size = (rnd() * 7 + 4).toStringAsFixed(1);
+      final delay = (rnd() * 3.0).toStringAsFixed(2);
+      final cycle = (rnd() * 2.0 + 3.0).toStringAsFixed(2);
+      final rise = (rnd() * 120 + 90).round();
+      final drift = (rnd() * 60 - 30).round();
+      sparkDivs.writeln(
+        '<div class="sp" id="sp$i" style="left:$left%;top:$top%;width:${size}px;height:${size}px;"></div>',
+      );
+      sparkJs.writeln('sparks.push({id:"#sp$i",d:$delay,c:$cycle,r:$rise,x:$drift});');
+    }
+
+    final captionHtml = includeSubtitleBar && safeCaption.isNotEmpty
+        ? '<div id="cap">$safeCaption</div>'
+        : '';
+
+    return '''<!DOCTYPE html>
+<html lang="${isRtl ? 'ur' : 'en'}">
+<head>
+<meta charset="UTF-8" />
+<script src="./gsap.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: ${width}px; height: ${height}px; overflow: hidden; background: #000; }
+  #root { position: relative; width: ${width}px; height: ${height}px; overflow: hidden; background: #0B1020; }
+  #cam { position: absolute; inset: 0; transform-origin: 50% 50%; }
+  #art { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+  #glow { position: absolute; inset: 0; opacity: 0; mix-blend-mode: screen;
+    background: radial-gradient(circle at 50% 58%, ${accent}66 0%, transparent 62%); }
+  #sweep { position: absolute; inset: 0; opacity: 0; mix-blend-mode: soft-light;
+    background: linear-gradient(105deg, transparent 38%, rgba(255,255,255,0.55) 50%, transparent 62%); }
+  .sp { position: absolute; border-radius: 50%; opacity: 0;
+    background: radial-gradient(circle, rgba(255,255,255,0.95) 0%, ${accent}AA 45%, transparent 72%); }
+  #vig { position: absolute; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at center, transparent 56%, rgba(0,0,0,0.50) 100%); }
+  #fade { position: absolute; inset: 0; background: #000; opacity: 1; }
+  #cap {
+    position: absolute; left: 7%; right: 7%; bottom: ${(46 * sf).round()}px; opacity: 0;
+    padding: ${(16 * sf).round()}px ${(34 * sf).round()}px; text-align: center; direction: $dirAttr;
+    background: rgba(9, 14, 28, 0.80); border: 2.5px solid $accent; border-radius: ${(20 * sf).round()}px;
+    color: #FFFFFF; font-family: $fontStack; font-size: ${(36 * sf).round()}px; font-weight: 800; line-height: $capLine;
+  }
+</style>
+</head>
+<body>
+  <div id="root" data-composition-id="$compId" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps">
+    <div id="cam"><img id="art" src="$imageDataUri" alt="" /></div>
+    <div id="glow"></div>
+    $sparkDivs
+    <div id="sweep"></div>
+    <div id="vig"></div>
+    <div id="fade"></div>
+    $captionHtml
+  </div>
+<script>
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+const D = $durStr;
+gsap.set("#cam", { transformOrigin: "50% 50%" });
+gsap.set(".sp", { opacity: 0 });
+
+// camera: slow cinematic move across the whole scene
+tl.fromTo("#cam",
+  { scale: ${cam.s0}, xPercent: ${cam.x0}, yPercent: ${cam.y0} },
+  { scale: ${cam.s1}, xPercent: ${cam.x1}, yPercent: ${cam.y1}, duration: D, ease: "sine.inOut" }, 0);
+
+// fade in / out
+tl.fromTo("#fade", { opacity: 1 }, { opacity: 0, duration: 0.45, ease: "power2.out" }, 0);
+tl.to("#fade", { opacity: 1, duration: 0.4, ease: "power2.in" }, D - 0.4);
+
+// warm light pulses (scheduled, finite)
+for (let t = 0.5; t < D - 1.4; t += 2.6) {
+  tl.to("#glow", { opacity: 0.55, duration: 1.3, ease: "sine.inOut", yoyo: true, repeat: 1 }, t);
+}
+
+// one light sweep across the picture
+tl.fromTo("#sweep", { xPercent: -110, opacity: 0.0 },
+  { xPercent: 110, opacity: 0.7, duration: Math.max(1.6, D * 0.45), ease: "power1.inOut" }, D * 0.22);
+
+// floating sparkles
+const sparks = [];
+$sparkJs
+sparks.forEach(function (s) {
+  for (let t = s.d; t < D - 0.5; t += s.c) {
+    tl.fromTo(s.id, { y: 0, x: 0, opacity: 0, scale: 0.6 },
+      { y: -s.r, x: s.x, opacity: 0.9, scale: 1.15, duration: s.c * 0.55, ease: "sine.out" }, t);
+    tl.to(s.id, { opacity: 0, duration: s.c * 0.35, ease: "sine.in" }, t + s.c * 0.55);
+  }
+});
+
+// caption
+if (document.getElementById("cap")) {
+  tl.fromTo("#cap", { opacity: 0, y: 34 }, { opacity: 1, y: 0, duration: 0.5, ease: "power3.out" }, 0.55);
+  tl.to("#cap", { opacity: 0, y: 18, duration: 0.35, ease: "power2.in" }, D - 0.75);
+}
+
+tl.set({}, {}, D);
+window.__timelines["$compId"] = tl;
+</script>
+</body>
+</html>''';
   }
 
   /// Rich Built-In 8-Scene-Variant 2D SVG Cartoon Engine!
