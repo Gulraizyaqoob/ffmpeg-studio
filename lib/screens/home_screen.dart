@@ -7098,8 +7098,10 @@ class _HomeScreenState extends State<HomeScreen>
             .clamp(0.0, math.max<double>(0.0, clip.sourceDurationSec - 0.05))
             .toDouble();
     if (!playheadInside && mounted) {
+      final nextDur = Duration(milliseconds: (targetGlobal * 1000).round());
+      _playheadPosNotifier.value = nextDur;
       setState(() {
-        _currentPos = Duration(milliseconds: (targetGlobal * 1000).round());
+        _currentPos = nextDur;
       });
     }
     if (_isImageClip(clip)) {
@@ -8343,9 +8345,11 @@ class _HomeScreenState extends State<HomeScreen>
     if (nextClip != null) {
       // Seamless handoff if next clip sits immediately after finishedClip
       if (nextClip.startSec <= finishedClip.endSec + 0.15) {
+        final nextDur =
+            Duration(milliseconds: (nextClip.startSec * 1000).round());
+        _playheadPosNotifier.value = nextDur;
         setState(() {
-          _currentPos =
-              Duration(milliseconds: (nextClip.startSec * 1000).round());
+          _currentPos = nextDur;
         });
         await _loadPreview(
           nextClip.path,
@@ -8357,9 +8361,11 @@ class _HomeScreenState extends State<HomeScreen>
       }
       // Gap between clips -> pause video and let virtual timer cross the gap into nextClip
       await _player.pause();
+      final gapDur =
+          Duration(milliseconds: (finishedClip.endSec * 1000).round());
+      _playheadPosNotifier.value = gapDur;
       setState(() {
-        _currentPos =
-            Duration(milliseconds: (finishedClip.endSec * 1000).round());
+        _currentPos = gapDur;
       });
       _startVirtualPlayback();
       return;
@@ -8376,9 +8382,11 @@ class _HomeScreenState extends State<HomeScreen>
     _stopVirtualPlayback();
     await _player.pause();
     if (mounted) {
+      final endDur =
+          Duration(milliseconds: (finishedClip.endSec * 1000).round());
+      _playheadPosNotifier.value = endDur;
       setState(() {
-        _currentPos =
-            Duration(milliseconds: (finishedClip.endSec * 1000).round());
+        _currentPos = endDur;
         _isPlaying = false;
       });
     }
@@ -8492,13 +8500,14 @@ class _HomeScreenState extends State<HomeScreen>
         if (cap.endSec > maxEnd) maxEnd = cap.endSec;
       }
     }
-    return math.max(maxEnd, 5.0);
+    return maxEnd > 0.1 ? maxEnd : 5.0;
   }
 
   void _startVirtualPlayback() {
     _stopVirtualPlayback();
     final endSec = _playableTimelineEndSec;
     if (_currentSec >= endSec - 0.05) {
+      _playheadPosNotifier.value = Duration.zero;
       setState(() => _currentPos = Duration.zero);
     }
     setState(() => _isPlaying = true);
@@ -8574,6 +8583,7 @@ class _HomeScreenState extends State<HomeScreen>
       double playAtSec = _currentSec;
       if (playAtSec >= endSec - 0.08) {
         playAtSec = 0.0;
+        _playheadPosNotifier.value = Duration.zero;
         setState(() => _currentPos = Duration.zero);
       }
 
