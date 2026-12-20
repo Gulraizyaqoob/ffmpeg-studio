@@ -1456,7 +1456,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
     } else {
       anchorSec = _playheadSecNotifier.value;
       anchorX = ((anchorSec * oldPps) - oldOffset)
-          .clamp(40.0, math.max(40.0, _lastViewportWidth - 40.0));
+          .clamp(40.0, math.max<double>(40.0, _lastViewportWidth - 40.0))
+          .toDouble();
     }
 
     widget.onZoomChanged(nextPps);
@@ -5704,8 +5705,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                         onHorizontalDragUpdate: (d) {
                                           final factor = (1.0 +
                                                   (d.delta.dx /
-                                                      math.max(40.0, thumbW)))
-                                              .clamp(0.84, 1.18);
+                                                      math.max<double>(40.0, thumbW)))
+                                              .clamp(0.84, 1.18)
+                                              .toDouble();
                                           _zoomByFactor(
                                             factor,
                                             anchorViewportX: _lastViewportWidth,
@@ -5744,8 +5746,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                         onHorizontalDragUpdate: (d) {
                                           final factor = (1.0 -
                                                   (d.delta.dx /
-                                                      math.max(40.0, thumbW)))
-                                              .clamp(0.84, 1.18);
+                                                      math.max<double>(40.0, thumbW)))
+                                              .clamp(0.84, 1.18)
+                                              .toDouble();
                                           _zoomByFactor(
                                             factor,
                                             anchorViewportX: 0.0,
@@ -5802,8 +5805,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
           child: LayoutBuilder(
             builder: (_, c) {
               final h = c.maxHeight;
-              final peakBottom = (peakHold.clamp(0.0, 1.0) * h)
-                  .clamp(0.0, math.max(0.0, h - 2.0));
+              final double peakBottom = (peakHold.clamp(0.0, 1.0) * h)
+                  .clamp(0.0, math.max<double>(0.0, h - 2.0))
+                  .toDouble();
               return Stack(
                 alignment: Alignment.bottomCenter,
                 children: [
@@ -5864,10 +5868,12 @@ class _TimelinePanelState extends State<TimelinePanel> {
               (baseLevel > 0.01 ? (baseLevel - wobble) : 0.0).clamp(0.0, 1.0);
 
           if (widget.isPlaying) {
-            _peakHoldLeft =
-                math.max(leftLvl, (_peakHoldLeft - 0.012).clamp(0.0, 1.0));
-            _peakHoldRight =
-                math.max(rightLvl, (_peakHoldRight - 0.012).clamp(0.0, 1.0));
+            _peakHoldLeft = math.max<double>(
+                leftLvl.toDouble(),
+                (_peakHoldLeft - 0.012).clamp(0.0, 1.0).toDouble());
+            _peakHoldRight = math.max<double>(
+                rightLvl.toDouble(),
+                (_peakHoldRight - 0.012).clamp(0.0, 1.0).toDouble());
           } else {
             _peakHoldLeft = 0.0;
             _peakHoldRight = 0.0;
@@ -7671,7 +7677,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
             Positioned(
               left: 0,
               right: 0,
-              top: (lineY - 4.5).clamp(0.0, math.max(0.0, h - 9.0)),
+              top: (lineY - 4.5)
+                  .clamp(0.0, math.max<double>(0.0, h - 9.0))
+                  .toDouble(),
               height: 9,
               child: MouseRegion(
                 cursor: canAdjust
