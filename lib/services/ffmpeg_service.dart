@@ -926,13 +926,11 @@ class FFmpegService {
             final targetPath = pngPath;
             final bytesCopy = rawRgba;
             pendingWrites.add(
-              Isolate.run(
-                () => _writeFastRgbaPngFileSync(
-                  targetPath,
-                  bytesCopy,
-                  pngW,
-                  pngH,
-                ),
+              _writeFastRgbaPngFile(
+                targetPath,
+                bytesCopy,
+                pngW,
+                pngH,
               ),
             );
 
