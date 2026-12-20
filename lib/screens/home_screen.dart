@@ -3099,8 +3099,10 @@ class _HomeScreenState extends State<HomeScreen>
   double get _currentSec => _currentPos.inMilliseconds / 1000.0;
 
   double get _totalSec {
-    double maxSec = _totalDur.inMilliseconds / 1000.0;
-    if (maxSec < 15.0) maxSec = 15.0;
+    double maxSec = _hasTimelineContent
+        ? (_totalDur.inMilliseconds / 1000.0)
+        : 300.0; // Empty timeline: 5-minute open canvas (no 30s limit!)
+    if (_hasTimelineContent && maxSec < 15.0) maxSec = 15.0;
     for (final c in _clips) {
       if (c.endSec > maxSec) maxSec = c.endSec + 5;
     }
@@ -3121,6 +3123,9 @@ class _HomeScreenState extends State<HomeScreen>
     }
     for (final mk in _markers) {
       if (mk.timeSec > maxSec) maxSec = mk.timeSec + 5;
+    }
+    if (_currentSec + 15.0 > maxSec) {
+      maxSec = _currentSec + 15.0;
     }
     return maxSec;
   }
@@ -8671,9 +8676,8 @@ class _HomeScreenState extends State<HomeScreen>
 
   Future<void> _seekToSeconds(double sec) async {
     final playerMaxSec =
-        (_totalDur.inMilliseconds / 1000.0).clamp(0.1, 99999.0);
-    final timelineMaxSec = math.max(_totalSec, playerMaxSec);
-    final clamped = sec.clamp(0.0, timelineMaxSec).toDouble();
+        (_totalDur.inMilliseconds / 1000.0).clamp(0.1, 359999.0);
+    final clamped = sec.clamp(0.0, 359999.0).toDouble();
     final wasPlaying = _isPlaying;
     _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 350));
     final seekDur = Duration(milliseconds: (clamped * 1000).round());
@@ -8733,7 +8737,6 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _stepFrames(int frames) async {
-    if (_previewPath == null && !_hasTimelineContent) return;
     if (_isPlaying) {
       await _player.pause();
     }
