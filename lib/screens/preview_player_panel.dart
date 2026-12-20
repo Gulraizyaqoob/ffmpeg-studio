@@ -83,12 +83,16 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                             width: 5),
                                                         Flexible(
                                                           child: Text(
-                                                            _previewPath == null
+                                                            (_clips.isEmpty &&
+                                                                    !_isAudioOnlyPreview)
                                                                 ? (_hasTimelineContent
                                                                     ? 'Canvas Preview (Layers)'
                                                                     : 'No Preview')
-                                                                : p.basename(
-                                                                    _previewPath!),
+                                                                : (_previewPath ==
+                                                                        null
+                                                                    ? 'Canvas Preview'
+                                                                    : p.basename(
+                                                                        _previewPath!)),
                                                             maxLines: 1,
                                                             overflow:
                                                                 TextOverflow
@@ -103,6 +107,54 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                     ),
                                                   ),
                                                 ),
+                                                if (_resolvedInOutRange() !=
+                                                    null) ...[
+                                                  const SizedBox(width: 6),
+                                                  () {
+                                                    final r =
+                                                        _resolvedInOutRange()!;
+                                                    final rDur =
+                                                        (r.end - r.start);
+                                                    return Tooltip(
+                                                      message:
+                                                          'Work Area Active — Export will render only this In → Out range (Alt+X to clear)',
+                                                      child: Container(
+                                                        padding:
+                                                            const EdgeInsets
+                                                                .symmetric(
+                                                                horizontal: 6,
+                                                                vertical: 2.5),
+                                                        decoration:
+                                                            BoxDecoration(
+                                                          color: const Color(
+                                                                  0xFF06B6D4)
+                                                              .withAlpha(30),
+                                                          borderRadius:
+                                                              BorderRadius
+                                                                  .circular(5),
+                                                          border: Border.all(
+                                                            color: const Color(
+                                                                    0xFF22D3EE)
+                                                                .withAlpha(135),
+                                                          ),
+                                                        ),
+                                                        child: Text(
+                                                          'IN/OUT ${_formatDuration(Duration(milliseconds: (r.start * 1000).round()))}→${_formatDuration(Duration(milliseconds: (r.end * 1000).round()))} (${rDur.toStringAsFixed(1)}s)',
+                                                          style:
+                                                              const TextStyle(
+                                                            fontSize: 9,
+                                                            fontFamily:
+                                                                'Consolas',
+                                                            fontWeight:
+                                                                FontWeight.bold,
+                                                            color: Color(
+                                                                0xFF67E8F9),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    );
+                                                  }(),
+                                                ],
                                                 const Spacer(),
                                                 // Sleek Segmented Aspect Ratio Pill (Auto | 16:9 | 9:16 | 1:1)
                                                 Container(
@@ -436,12 +488,11 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                               fitMode: fitMode,
                                                                             );
                                                                           } else {
-                                                                            final v1AtPlayhead = _clips.isNotEmpty
-                                                                                ? _clipAtTime(_currentSec)
-                                                                                : null;
-                                                                            final v1MediaPath = _clips.isNotEmpty
-                                                                                ? v1AtPlayhead?.path
-                                                                                : _previewPath;
+                                                                            if (_clips.isEmpty) {
+                                                                              return const ColoredBox(color: Colors.black);
+                                                                            }
+                                                                            final v1AtPlayhead = _clipAtTime(_currentSec);
+                                                                            final v1MediaPath = v1AtPlayhead?.path;
                                                                             if (v1MediaPath == null ||
                                                                                 !File(v1MediaPath).existsSync()) {
                                                                               return const ColoredBox(color: Colors.black);
