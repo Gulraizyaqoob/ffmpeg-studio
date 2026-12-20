@@ -400,6 +400,8 @@ class _HomeScreenState extends State<HomeScreen>
   final ScrollController _resourceVerticalScrollCtrl = ScrollController();
   final ScrollController _resourceHorizontalScrollCtrl = ScrollController();
   final TimelineController _timelineController = TimelineController();
+  double? _timelineInSec;
+  double? _timelineOutSec;
 
   // Non-Destructive C1 Captions Track & Timeline Markers
   final List<CaptionItem> _captions = [];
@@ -3123,6 +3125,97 @@ class _HomeScreenState extends State<HomeScreen>
     return maxSec;
   }
 
+  /// Resolves active Mark In (I) -> Mark Out (O) work area range if set on Timeline
+  ({double start, double end})? _resolvedInOutRange() {
+    final inPt = _timelineInSec ?? _timelineController.inPointSec;
+    final outPt = _timelineOutSec ?? _timelineController.outPointSec;
+    if (inPt == null && outPt == null) return null;
+    final maxEnd = _playableTimelineEndSec;
+    final s = (inPt ?? 0.0).clamp(0.0, maxEnd).toDouble();
+    final e = (outPt ?? maxEnd).clamp(0.0, maxEnd).toDouble();
+    if (e - s < 0.15) return null;
+    return (start: s, end: e);
+  }
+
+  /// Synchronizes the Preview Player & Transport State after any clip/layer deletion,
+  /// ripple delete, track move, or Undo/Redo so deleted videos NEVER keep playing or showing!
+  void _syncPreviewAfterTimelineEdit() {
+    if (!mounted) return;
+
+    // 1. Completely empty timeline -> full reset of player, preview, duration, playhead & In/Out
+    if (!_hasTimelineContent) {
+      _stopVirtualPlayback();
+      _player.stop();
+      setState(() {
+        _isPlaying = false;
+        _playingClipId = null;
+        _selectedClipId = null;
+        _previewPath = null;
+        _videoResolutionBadge = '';
+        _currentPos = Duration.zero;
+        _totalDur = const Duration(seconds: 30);
+        _timelineInSec = null;
+        _timelineOutSec = null;
+        _perCutTransitions.clear();
+        _perCutDurations.clear();
+      });
+      _playheadPosNotifier.value = Duration.zero;
+      _timelineController.clearInOut();
+      return;
+    }
+
+    // 2. No V1 clips left (only captions/text/shapes/audio remain) -> stop V1 video player cleanly
+    if (_clips.isEmpty) {
+      _stopVirtualPlayback();
+      _player.stop();
+      final remEndSec = _playableTimelineEndSec.clamp(15.0, 99999.0).toDouble();
+      final nextPosSec = _currentSec.clamp(0.0, remEndSec).toDouble();
+      final nextPos = Duration(milliseconds: (nextPosSec * 1000).round());
+      setState(() {
+        _isPlaying = false;
+        _playingClipId = null;
+        _selectedClipId = null;
+        _previewPath = null;
+        _videoResolutionBadge = '';
+        _totalDur = Duration(milliseconds: (remEndSec * 1000).round());
+        _currentPos = nextPos;
+      });
+      _playheadPosNotifier.value = nextPos;
+      return;
+    }
+
+    // 3. V1 still has clips -> if the previously playing/previewed clip was removed, switch cleanly
+    final playingStillExists =
+        _playingClipId != null && _clips.any((c) => c.id == _playingClipId);
+    final previewStillExists =
+        _previewPath != null && _clips.any((c) => c.path == _previewPath);
+    if (!playingStillExists || !previewStillExists) {
+      _stopVirtualPlayback();
+      _player.pause();
+      final target = _clipAtTime(_currentSec) ?? _clips.first;
+      final remEndSec = _playableTimelineEndSec.clamp(1.0, 99999.0).toDouble();
+      final clampedSec = _currentSec.clamp(0.0, remEndSec).toDouble();
+      final nextPos = Duration(milliseconds: (clampedSec * 1000).round());
+      setState(() {
+        _isPlaying = false;
+        _selectedClipId ??= target.id;
+        _totalDur = Duration(milliseconds: (remEndSec * 1000).round());
+        _currentPos = nextPos;
+      });
+      _playheadPosNotifier.value = nextPos;
+      final localSec =
+          (clampedSec - target.startSec + target.trimStartSec)
+              .clamp(0.0, math.max<double>(0.0, target.sourceDurationSec - 0.05))
+              .toDouble();
+      _loadPreview(
+        target.path,
+        autoPlay: false,
+        clipId: target.id,
+        seekLocalSec: localSec,
+      );
+    }
+  }
+
   late final AppLifecycleListener _lifecycleListener;
   bool _hasExportedSinceLastEdit = true;
   Timer? _autosaveTimer;
@@ -3273,7 +3366,11 @@ class _HomeScreenState extends State<HomeScreen>
       }
     });
     _durSub = _player.stream.duration.listen((dur) {
-      if (mounted && dur.inMilliseconds > 0) setState(() => _totalDur = dur);
+      if (mounted &&
+          dur.inMilliseconds > 0 &&
+          (_clips.isNotEmpty || _previewPath != null)) {
+        setState(() => _totalDur = dur);
+      }
     });
     _playSub = _player.stream.playing.listen((playing) {
       if (!mounted) return;
@@ -4086,7 +4183,10 @@ class _HomeScreenState extends State<HomeScreen>
       _videoResolutionBadge = next.resolutionBadge;
       _previewPath = next.previewPath;
       _currentPos = next.currentPos;
+      _playheadPosNotifier.value = next.currentPos;
       _totalDur = next.totalDur;
+      _timelineInSec = null;
+      _timelineOutSec = null;
       _brightness = next.brightness;
       _contrast = next.contrast;
       _saturation = next.saturation;
@@ -4098,6 +4198,7 @@ class _HomeScreenState extends State<HomeScreen>
         ..addAll(next.redoStack);
       _statusMessage = 'Switched to ${next.name}';
     });
+    _timelineController.clearInOut();
     _syncHistoryBaseline();
 
     final reloadPath = next.previewPath ??
@@ -4578,8 +4679,13 @@ class _HomeScreenState extends State<HomeScreen>
       _markers.clear();
       _activeSrtPath = null;
       _previewPath = null;
+      _playingClipId = null;
+      _isPlaying = false;
       _currentPos = Duration.zero;
+      _playheadPosNotifier.value = Duration.zero;
       _totalDur = const Duration(seconds: 30);
+      _timelineInSec = null;
+      _timelineOutSec = null;
       _undoStack.clear();
       _redoStack.clear();
       _hasPendingHistoryChange = false;
@@ -5278,6 +5384,7 @@ class _HomeScreenState extends State<HomeScreen>
       }
       _syncHistoryBaseline();
       _syncCaptionFontPreview();
+      _syncPreviewAfterTimelineEdit();
     } finally {
       _isRestoringHistory = false;
     }
@@ -6439,6 +6546,7 @@ class _HomeScreenState extends State<HomeScreen>
         _selectedLayerId = newLayer.id;
         _statusMessage = 'Moved "${clip.name}" from V1 → V2';
       });
+      _syncPreviewAfterTimelineEdit();
     } else if (target == 'audio' && direction > 0 && clip.hasAudio) {
       final newAudio = TimelineLayer(
         id: 'a2_${DateTime.now().microsecondsSinceEpoch}',
@@ -7063,13 +7171,9 @@ class _HomeScreenState extends State<HomeScreen>
         _layerStyles.remove(_selectedLayerId);
         _layerFontFamilies.remove(_selectedLayerId);
         _selectedLayerId = null;
-        if (_clips.isEmpty && !_layers.any((l) => l.type == 'audio')) {
-          _previewPath = null;
-          _videoResolutionBadge = '';
-          _player.stop();
-        }
         _statusMessage = 'Layer deleted.';
       });
+      _syncPreviewAfterTimelineEdit();
       return;
     }
     final clip = _selectedClip;
@@ -7086,13 +7190,9 @@ class _HomeScreenState extends State<HomeScreen>
         setState(() {
           _clips.removeWhere((c) => c.id == clip.id);
           _selectedClipId = _clips.isNotEmpty ? _clips.last.id : null;
-          if (_clips.isEmpty) {
-            _previewPath = null;
-            _videoResolutionBadge = '';
-            _player.stop();
-          }
           _statusMessage = 'Video clip deleted from timeline.';
         });
+        _syncPreviewAfterTimelineEdit();
       }
     }
   }
@@ -7114,6 +7214,26 @@ class _HomeScreenState extends State<HomeScreen>
     dstFx.chromaSimilarity = srcFx.chromaSimilarity;
     dstFx.chromaBlend = srcFx.chromaBlend;
     dstFx.chromaDespill = srcFx.chromaDespill;
+  }
+
+  void _copyEffectsShifted(String srcId, String dstId, double shiftSec) {
+    _copyEffectsTo(srcId, dstId);
+    final srcFx = EffectsStore.of(srcId);
+    final dstFx = EffectsStore.of(dstId);
+    dstFx.keyframes
+      ..clear()
+      ..addAll(srcFx.keyframes.map((k) => KeyframePoint(
+            timeSec: (k.timeSec + shiftSec).clamp(0.0, 99999.0).toDouble(),
+            scale: k.scale,
+            rotation: k.rotation,
+            xPos: k.xPos,
+            yPos: k.yPos,
+            opacity: k.opacity,
+            blur: k.blur,
+            maskSize: k.maskSize,
+            maskX: k.maskX,
+            maskY: k.maskY,
+          )));
   }
 
   TimelineLayer _cloneLayerObject(
@@ -8948,16 +9068,12 @@ class _HomeScreenState extends State<HomeScreen>
       if (_selectedClipId == clip.id) {
         _selectedClipId = _clips.isNotEmpty ? _clips.first.id : null;
       }
-      if (_clips.isEmpty) {
-        _previewPath = null;
-        _videoResolutionBadge = '';
-        _player.stop();
-      }
       _captionListRev++;
       _statusMessage =
           'Ripple Deleted "${clip.name}" — closed ${shiftDur.toStringAsFixed(1)}s gap (Ctrl+Z Undo)';
       _showStatusCard = true;
     });
+    _syncPreviewAfterTimelineEdit();
   }
 
   /// Premiere Pro-Style Ripple Delete for V2+/A1/A2+ Layer
@@ -9376,12 +9492,19 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  /// Export se pehle Aspect Ratio (Auto / 16:9 / 9:16 / 1:1), Fit Mode aur Resolution dialog
-  Future<({int? height, String ratioMode, String fitMode})?>
-      _showExportResolutionDialog() async {
+  /// Export se pehle Aspect Ratio, Fit Mode, Resolution aur Mark In/Out Range dialog
+  Future<
+      ({
+        int? height,
+        String ratioMode,
+        String fitMode,
+        bool exportInOutOnly,
+      })?> _showExportResolutionDialog() async {
     int? chosenHeight = 1080; // Default: 1080p Full HD
     String chosenRatio = _aspectRatioMode;
     String chosenFit = _aspectFitMode;
+    final ioRange = _resolvedInOutRange();
+    bool exportInOutOnly = ioRange != null;
 
     String dimHint(int h, String ratio) {
       if (ratio == '9:16') {
@@ -9395,7 +9518,13 @@ class _HomeScreenState extends State<HomeScreen>
       return '$w × $h';
     }
 
-    return await showDialog<({int? height, String ratioMode, String fitMode})?>(
+    return await showDialog<
+        ({
+          int? height,
+          String ratioMode,
+          String fitMode,
+          bool exportInOutOnly,
+        })?>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
@@ -9405,16 +9534,46 @@ class _HomeScreenState extends State<HomeScreen>
               Icon(Icons.high_quality_rounded,
                   size: 18, color: Color(0xFF06B6D4)),
               SizedBox(width: 8),
-              Text('Export Ratio & Resolution Settings',
+              Text('Export Ratio, Range & Resolution',
                   style: TextStyle(fontSize: 13.5)),
             ],
           ),
           content: SizedBox(
-            width: 360,
+            width: 375,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (ioRange != null) ...[
+                  DropdownButtonFormField<bool>(
+                    value: exportInOutOnly,
+                    isDense: true,
+                    dropdownColor: const Color(0xFF0F172A),
+                    style: const TextStyle(fontSize: 12, color: Colors.white),
+                    decoration: const InputDecoration(
+                      labelText: 'Source Range (Mark In / Out)',
+                    ),
+                    items: [
+                      DropdownMenuItem(
+                        value: true,
+                        child: Text(
+                          'In to Out (${_formatDuration(Duration(milliseconds: (ioRange.start * 1000).round()))} → ${_formatDuration(Duration(milliseconds: (ioRange.end * 1000).round()))} • ${(ioRange.end - ioRange.start).toStringAsFixed(1)}s)',
+                          style: const TextStyle(
+                            color: Color(0xFF67E8F9),
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                      const DropdownMenuItem(
+                        value: false,
+                        child: Text('Entire Timeline (Full Video)'),
+                      ),
+                    ],
+                    onChanged: (v) =>
+                        setDialogState(() => exportInOutOnly = v ?? true),
+                  ),
+                  const SizedBox(height: 10),
+                ],
                 DropdownButtonFormField<String>(
                   value: chosenRatio,
                   isDense: true,
@@ -9510,6 +9669,8 @@ class _HomeScreenState extends State<HomeScreen>
                 ),
                 () {
                   final activeEditFx = <String>[
+                    if (ioRange != null && exportInOutOnly)
+                      'Work Area (${(ioRange.end - ioRange.start).toStringAsFixed(1)}s)',
                     if (_brightness.abs() > 0.005 ||
                         (_contrast - 1.0).abs() > 0.005 ||
                         (_saturation - 1.0).abs() > 0.005 ||
@@ -9575,10 +9736,15 @@ class _HomeScreenState extends State<HomeScreen>
                       : chosenHeight,
                   ratioMode: chosenRatio,
                   fitMode: chosenFit,
+                  exportInOutOnly: exportInOutOnly,
                 ),
               ),
               icon: const Icon(Icons.movie_creation_rounded, size: 14),
-              label: const Text('Start Export'),
+              label: Text(
+                (ioRange != null && exportInOutOnly)
+                    ? 'Export In → Out'
+                    : 'Start Export',
+              ),
             ),
           ],
         ),
@@ -9595,12 +9761,24 @@ class _HomeScreenState extends State<HomeScreen>
       return;
     }
 
-    // Export se pehle user se Aspect Ratio, Fit Mode aur Resolution poochein
+    // Export se pehle user se Aspect Ratio, Range (In->Out / Full), Fit Mode aur Resolution poochein
     final picked = await _showExportResolutionDialog();
     if (picked == null) return; // User ne Cancel kiya
     final int? targetHeight = picked.height;
     final String chosenRatio = picked.ratioMode;
     final String chosenFit = picked.fitMode;
+    final ioRange = picked.exportInOutOnly ? _resolvedInOutRange() : null;
+
+    if (ioRange != null && _clips.length == 1) {
+      final ovStart = math.max(activeClip.startSec, ioRange.start);
+      final ovEnd = math.min(activeClip.endSec, ioRange.end);
+      if (ovEnd - ovStart < 0.1) {
+        _setStatus(
+          'Selected Mark In / Out range does not overlap the V1 clip. Adjust I/O or choose Entire Timeline.',
+        );
+        return;
+      }
+    }
 
     setState(() {
       _aspectRatioMode = chosenRatio;
@@ -9608,8 +9786,11 @@ class _HomeScreenState extends State<HomeScreen>
     });
 
     final ratioLabel = chosenRatio == 'auto' ? '' : '$chosenRatio • ';
+    final rangeTagLabel = ioRange != null
+        ? 'In→Out (${(ioRange.end - ioRange.start).toStringAsFixed(1)}s) • '
+        : '';
     final resLabel =
-        '$ratioLabel${targetHeight == null ? 'Original' : '${targetHeight}p'}';
+        '$rangeTagLabel$ratioLabel${targetHeight == null ? 'Original' : '${targetHeight}p'}';
 
     FFmpegService.resetCancelFlag();
     setState(() {
@@ -9622,10 +9803,14 @@ class _HomeScreenState extends State<HomeScreen>
     });
     _syncSpinner();
     Directory? tempStitchDir;
+    final tempExportIds = <String>[];
     try {
-      String baseVideoPath = ProjectRecoveryService.resolveOriginalForExport(activeClip.path);
+      String baseVideoPath =
+          ProjectRecoveryService.resolveOriginalForExport(activeClip.path);
       double? baseDurOverride = activeClip.durationSec;
       double baseTrimStartOverride = activeClip.trimStartSec;
+      double effectiveRangeStart = 0.0;
+      double? effectiveRangeEnd;
 
       if (_clips.length >= 2) {
         final sortedClips = List<VideoClipItem>.from(_clips)
@@ -9641,7 +9826,9 @@ class _HomeScreenState extends State<HomeScreen>
         tempStitchDir = await Directory.systemTemp.createTemp('ff_stitch_');
         final tempStitchedPath = p.join(tempStitchDir.path, 'stitched_v1.mp4');
         baseVideoPath = await FFmpegService.mergeWithTransition(
-          sortedClips.map((c) => ProjectRecoveryService.resolveOriginalForExport(c.path)).toList(),
+          sortedClips
+              .map((c) => ProjectRecoveryService.resolveOriginalForExport(c.path))
+              .toList(),
           transition: 'none',
           duration: _transitionDuration,
           perCutTransitions: cutTransList,
@@ -9662,10 +9849,133 @@ class _HomeScreenState extends State<HomeScreen>
             }
           },
         );
-        baseDurOverride = null;
-        baseTrimStartOverride = 0.0;
+        if (ioRange != null) {
+          final v1Origin = sortedClips.first.startSec;
+          effectiveRangeStart = ioRange.start;
+          effectiveRangeEnd = ioRange.end;
+          baseTrimStartOverride =
+              (effectiveRangeStart - v1Origin).clamp(0.0, 99999.0).toDouble();
+          baseDurOverride = (effectiveRangeEnd - effectiveRangeStart)
+              .clamp(0.1, 99999.0)
+              .toDouble();
+        } else {
+          baseDurOverride = null;
+          baseTrimStartOverride = 0.0;
+        }
         if (mounted) {
           setState(() => _statusMessage = 'Finalizing Export ($resLabel)...');
+        }
+      } else if (ioRange != null) {
+        // Single V1 clip with Mark In -> Mark Out Work Area Range!
+        final clipOvStart = math.max(activeClip.startSec, ioRange.start);
+        final clipOvEnd = math.min(activeClip.endSec, ioRange.end);
+        effectiveRangeStart = clipOvStart;
+        effectiveRangeEnd = clipOvEnd;
+        final sp = activeClip.speed > 0.05 ? activeClip.speed : 1.0;
+        baseTrimStartOverride = activeClip.trimStartSec +
+            ((effectiveRangeStart - activeClip.startSec) * sp);
+        baseDurOverride =
+            (effectiveRangeEnd - effectiveRangeStart).clamp(0.1, 99999.0).toDouble();
+      }
+
+      // Build range-shifted copies of layers, captions, styles & keyframes when exporting In -> Out
+      List<TimelineLayer> exportLayers = activeLayers;
+      Map<String, LayerStyle> exportLayerStyles = _layerStyles;
+      List<CaptionItem> exportCaptions = _captions;
+      List<CaptionTrackData> exportExtraTracks = _extraCaptionTracks;
+      AdvancedEffectsData? exportClipFx = activeFx;
+
+      if (effectiveRangeEnd != null) {
+        final rStart = effectiveRangeStart;
+        final rEnd = effectiveRangeEnd;
+        final stamp = DateTime.now().microsecondsSinceEpoch;
+
+        // 1. Shift & clip V2+ visual & A2+ audio layers cleanly without mutating live timeline
+        final shiftedLayers = <TimelineLayer>[];
+        final shiftedStyles = <String, LayerStyle>{..._layerStyles};
+        for (int i = 0; i < activeLayers.length; i++) {
+          final l = activeLayers[i];
+          if (l.endSec <= rStart + 0.02 || l.startSec >= rEnd - 0.02) continue;
+          final clippedStart = math.max(l.startSec, rStart);
+          final clippedEnd = math.min(l.endSec, rEnd);
+          if (clippedEnd - clippedStart < 0.05) continue;
+
+          final tmpId = 'exp_rng_${stamp}_$i';
+          tempExportIds.add(tmpId);
+          final shifted = TimelineLayer(
+            id: tmpId,
+            type: l.type,
+            name: l.name,
+            content: l.content,
+            startSec: (clippedStart - rStart).clamp(0.0, 99999.0).toDouble(),
+            endSec: (clippedEnd - rStart).clamp(0.05, 99999.0).toDouble(),
+            position: l.position,
+            xPos: l.xPos,
+            yPos: l.yPos,
+            size: l.size,
+            color: l.color,
+            fontPath: l.fontPath,
+            isVisible: l.isVisible,
+            align: l.align,
+            textCase: l.textCase,
+            letterSpacing: l.letterSpacing,
+            lineSpacing: l.lineSpacing,
+            bgOpacity: l.bgOpacity,
+            isBold: l.isBold,
+            trackLane: l.trackLane,
+          );
+          if (l.type == 'audio' || l.type == 'video') {
+            shifted.sourceOffsetSec =
+                (l.sourceOffsetSec + (clippedStart - l.startSec))
+                    .clamp(0.0, 99999.0)
+                    .toDouble();
+            shifted.sourceDurationSec = l.sourceDurationSec;
+          }
+          shiftedStyles[tmpId] = (_layerStyles[l.id] ?? LayerStyle()).copy();
+          _copyEffectsShifted(l.id, tmpId, -rStart);
+          shiftedLayers.add(shifted);
+        }
+        exportLayers = shiftedLayers;
+        exportLayerStyles = shiftedStyles;
+
+        // 2. Shift & clip C1 + extra caption tracks
+        List<CaptionItem> clipCapList(List<CaptionItem> src) {
+          final outCaps = <CaptionItem>[];
+          for (final c in src) {
+            if (c.endSec <= rStart + 0.02 || c.startSec >= rEnd - 0.02) {
+              continue;
+            }
+            final ns = (math.max(c.startSec, rStart) - rStart)
+                .clamp(0.0, 99999.0)
+                .toDouble();
+            final ne = (math.min(c.endSec, rEnd) - rStart)
+                .clamp(ns + 0.05, 99999.0)
+                .toDouble();
+            outCaps.add(CaptionItem(
+              id: c.id,
+              startSec: ns,
+              endSec: ne,
+              text: c.text,
+            ));
+          }
+          return outCaps;
+        }
+
+        exportCaptions = clipCapList(_captions);
+        exportExtraTracks = _extraCaptionTracks.map((t) {
+          final copyTrack = t.copy();
+          copyTrack.captions
+            ..clear()
+            ..addAll(clipCapList(t.captions));
+          return copyTrack;
+        }).toList();
+
+        // 3. Shift V1 clipEffects keyframes (if any)
+        if (activeFx != null && activeFx.keyframes.isNotEmpty) {
+          final tmpClipFxId = 'exp_clipfx_$stamp';
+          tempExportIds.add(tmpClipFxId);
+          _copyEffectsShifted(activeClip.id, tmpClipFxId, -rStart);
+          exportClipFx = EffectsStore.of(tmpClipFxId);
         }
       }
 
@@ -9675,18 +9985,19 @@ class _HomeScreenState extends State<HomeScreen>
       final exportRatioTag = chosenRatio != 'auto'
           ? '_${chosenRatio.replaceAll(':', 'x')}'
           : '';
+      final exportRangeSuffix = effectiveRangeEnd != null ? '_range' : '';
       final exportResTag = targetHeight != null
-          ? '_timeline${exportRatioTag}_${targetHeight}p'
-          : '_timeline$exportRatioTag';
+          ? '_timeline$exportRangeSuffix${exportRatioTag}_${targetHeight}p'
+          : '_timeline$exportRangeSuffix$exportRatioTag';
       final finalExportPath = p.join(exportDir, '$exportBase$exportResTag.mp4');
 
       final out = await FFmpegService.exportTimeline(
         baseVideoPath,
-        activeLayers,
-        layerStyles: _layerStyles,
-        captions: _captions,
+        exportLayers,
+        layerStyles: exportLayerStyles,
+        captions: exportCaptions,
         captionStyle: _captionStyle,
-        extraCaptionTracks: _extraCaptionTracks,
+        extraCaptionTracks: exportExtraTracks,
         autoDucking: _autoDucking,
         targetHeight: targetHeight,
         aspectRatioMode: chosenRatio,
@@ -9695,7 +10006,8 @@ class _HomeScreenState extends State<HomeScreen>
         baseClipTrimStartSec: baseTrimStartOverride,
         baseAudioMuted: _clips.length == 1 &&
             (!activeClip.hasAudio || activeClip.isAudioMuted),
-        clipEffects: activeFx,
+        baseAudioVolume: _clips.length == 1 ? activeClip.volume : 1.0,
+        clipEffects: exportClipFx,
         brightness: _brightness,
         contrast: _contrast,
         saturation: _saturation,
@@ -9744,6 +10056,11 @@ class _HomeScreenState extends State<HomeScreen>
         _setStatus('Error: $e');
       }
     } finally {
+      for (final tmpId in tempExportIds) {
+        TimelineLayer.savedTrackLanes.remove(tmpId);
+        TimelineLayer.savedSourceOffsets.remove(tmpId);
+        TimelineLayer.savedSourceDurations.remove(tmpId);
+      }
       try {
         if (tempStitchDir != null && tempStitchDir.existsSync()) {
           tempStitchDir.deleteSync(recursive: true);
@@ -13973,10 +14290,13 @@ class _HomeScreenState extends State<HomeScreen>
                             setState(() => _batchMode = !_batchMode);
                           } else if (action == 'clear_timeline') {
                             _pushHistory();
+                            _stopVirtualPlayback();
                             await _player.stop();
                             setState(() {
                               _clips.clear();
                               _selectedClipId = null;
+                              _playingClipId = null;
+                              _isPlaying = false;
                               _layers.clear();
                               _layerStyles.clear();
                               _layerFontFamilies.clear();
@@ -13992,8 +14312,15 @@ class _HomeScreenState extends State<HomeScreen>
                               _previewPath = null;
                               _videoResolutionBadge = '';
                               _currentPos = Duration.zero;
+                              _totalDur = const Duration(seconds: 30);
+                              _timelineInSec = null;
+                              _timelineOutSec = null;
+                              _perCutTransitions.clear();
+                              _perCutDurations.clear();
                               _statusMessage = 'Timeline cleared.';
                             });
+                            _playheadPosNotifier.value = Duration.zero;
+                            _timelineController.clearInOut();
                           }
                         },
                         itemBuilder: (_) => [
@@ -14603,10 +14930,13 @@ class _HomeScreenState extends State<HomeScreen>
                               setState(() {
                                 _clips.removeWhere((c) => c.id == clip.id);
                                 if (_selectedClipId == clip.id) {
-                                  _selectedClipId = null;
+                                  _selectedClipId = _clips.isNotEmpty
+                                      ? _clips.first.id
+                                      : null;
                                 }
                                 _statusMessage = 'Deleted clip: ${clip.name}';
                               });
+                              _syncPreviewAfterTimelineEdit();
                             },
                             onDeleteClipAudio: (clip) {
                               _pushHistory();
@@ -14638,6 +14968,7 @@ class _HomeScreenState extends State<HomeScreen>
                                 _layerFontFamilies.remove(id);
                                 _layers.removeAt(idx);
                               });
+                              _syncPreviewAfterTimelineEdit();
                             },
                             onLayerChanged: () {
                               setState(() {});
@@ -14704,6 +15035,33 @@ class _HomeScreenState extends State<HomeScreen>
                               setState(() => _v1TrackVisible = !_v1TrackVisible);
                             },
                             fps: _currentVideoFps,
+                            onInteractionEnd: _flushPendingHistory,
+                            onInOutChanged: (inSec, outSec) {
+                              setState(() {
+                                _timelineInSec = inSec;
+                                _timelineOutSec = outSec;
+                                if (inSec != null || outSec != null) {
+                                  final r = _resolvedInOutRange();
+                                  _statusMessage = r != null
+                                      ? 'Work Area Set: ${_formatDuration(Duration(milliseconds: (r.start * 1000).round()))} → ${_formatDuration(Duration(milliseconds: (r.end * 1000).round()))} (${(r.end - r.start).toStringAsFixed(1)}s) — Ready for Range Export!'
+                                      : 'Mark In / Out updated.';
+                                  _showStatusCard = true;
+                                } else {
+                                  _statusMessage = 'Cleared Mark In / Out range.';
+                                }
+                              });
+                            },
+                            onClipVolumeChanged: (clip, vol) {
+                              if (_activePreviewClip?.id == clip.id) {
+                                final effVol =
+                                    (!clip.hasAudio || clip.isAudioMuted)
+                                        ? 0.0
+                                        : (_volume * vol)
+                                            .clamp(0.0, 100.0)
+                                            .toDouble();
+                                _player.setVolume(effVol);
+                              }
+                            },
                           ),
                               ),
                             ],
