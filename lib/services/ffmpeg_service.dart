@@ -686,9 +686,22 @@ class FFmpegService {
   }
 
   static final RegExp _captionEmojiRx = RegExp(
-    r'[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{1F1E6}-\u{1F1FF}](?:\uFE0F|\u200D[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]\uFE0F?)*',
+    r'(?:[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{2300}-\u{23FF}\u{2B00}-\u{2BFF}\u{1F1E6}-\u{1F1FF}][\u{1F3FB}-\u{1F3FF}]?(?:\uFE0F)?(?:\u200D[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{2300}-\u{23FF}\u{2B00}-\u{2BFF}][\u{1F3FB}-\u{1F3FF}]?\uFE0F?)*|[0-9#*]\uFE0F?\u20E3)',
     unicode: true,
   );
+
+  static final RegExp _rtlScriptRx =
+      RegExp(r'[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]');
+
+  /// Wraps Urdu/RTL lines in Unicode RLE (\u202B) ... PDF (\u202C) so brackets like
+  /// [موسیقی] or (موسیقی) stay properly centered around the Urdu word on export!
+  static String _fixUrduBracketsBidi(String text, bool isRtl) {
+    if (!isRtl && !_rtlScriptRx.hasMatch(text)) return text;
+    return text
+        .split('\n')
+        .map((line) => '\u202B${line.trim()}\u202C')
+        .join('\n');
+  }
 
   /// Renders ALL emoji-containing captions across C1/C2/C3 into 100% Full-Color RGBA PNGs
   /// (using Windows native DirectWrite COLR/CPAL Segoe UI Emoji + exact track fonts, boxes,
@@ -1215,8 +1228,9 @@ class FFmpegService {
           }
         }
 
+        final bidiText = _fixUrduBracketsBidi(item.text, style.isRtl);
         if (item.activeWordIdx >= 0) {
-          final words = item.text
+          final words = bidiText
               .split(RegExp(r'\s+'))
               .where((w) => w.isNotEmpty)
               .toList();
@@ -1271,7 +1285,7 @@ class FFmpegService {
           }
         } else {
           emitSegment(
-            item.text,
+            bidiText,
             fillCol: primaryCol,
             wordGlow: item.animTemplate == 'neon_glow',
           );
@@ -1802,10 +1816,7 @@ class FFmpegService {
 
       // Ensures emojis inside burned captions NEVER turn into missing-glyph boxes (□)
       // when using Urdu/English fonts (Montserrat, Nastaliq, etc.) in Windows libass!
-      final assEmojiRx = RegExp(
-        r'[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{1F1E6}-\u{1F1FF}](?:\uFE0F|\u200D[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]\uFE0F?)*',
-        unicode: true,
-      );
+      final assEmojiRx = _captionEmojiRx;
       String styleAssEmojis(String text) {
         if (!assEmojiRx.hasMatch(text)) return text;
         return text.replaceAllMapped(
@@ -1819,7 +1830,7 @@ class FFmpegService {
       final cleanCaps = _sanitizeCaptionsForAss(track.captions);
 
       for (final cap in cleanCaps) {
-        final safeRaw = cap.text;
+        final safeRaw = _fixUrduBracketsBidi(cap.text, style.isRtl);
         if (skipEmojiCaptions && assEmojiRx.hasMatch(safeRaw)) {
           continue;
         }
