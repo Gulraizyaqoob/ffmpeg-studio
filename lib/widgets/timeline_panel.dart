@@ -536,7 +536,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
 
   void _setInPointAtPlayhead() {
     if (!mounted) return;
-    final sec = _playheadSecNotifier.value.clamp(0.0, widget.totalSec).toDouble();
+    final sec = _playheadSecNotifier.value.clamp(0.0, 359999.0).toDouble();
     setState(() {
       _inPointSec = sec;
       if (_outPointSec != null && _outPointSec! < sec) {
@@ -548,7 +548,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
 
   void _setOutPointAtPlayhead() {
     if (!mounted) return;
-    final sec = _playheadSecNotifier.value.clamp(0.0, widget.totalSec).toDouble();
+    final sec = _playheadSecNotifier.value.clamp(0.0, 359999.0).toDouble();
     setState(() {
       _outPointSec = sec;
       if (_inPointSec != null && _inPointSec! > sec) {
@@ -1356,7 +1356,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
 
   /// Snaps a Razor click/hover timestamp to Playhead, Markers, In/Out & Clip edges when Snap [S] is ON (hold Ctrl to bypass).
   double _snapRazorTime(double rawSec) {
-    final safeRaw = rawSec.clamp(0.0, widget.totalSec).toDouble();
+    final safeRaw = rawSec.clamp(0.0, 359999.0).toDouble();
     if (!_snapEnabled || HardwareKeyboard.instance.isControlPressed) {
       return safeRaw;
     }
@@ -3873,6 +3873,12 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                     ((widget.totalSec * pps) + 260.0)
                                         .clamp(300.0, 60000.0),
                                   );
+                                  final maxInteractiveSec = math.max<double>(
+                                    widget.totalSec,
+                                    (timelineWidth / pps)
+                                        .clamp(0.0, 359999.0)
+                                        .toDouble(),
+                                  );
                                   return NotificationListener<
                                       ScrollMetricsNotification>(
                                     onNotification: (_) {
@@ -3920,7 +3926,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                               final rawSec =
                                                   (ev.localPosition.dx / pps)
                                                       .clamp(
-                                                          0.0, widget.totalSec)
+                                                          0.0, maxInteractiveSec)
                                                       .toDouble();
                                               final snappedSec =
                                                   _snapRazorTime(rawSec);
@@ -3965,7 +3971,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                         behavior: HitTestBehavior.opaque,
                                         onTapUp: (d) {
                                           final clickSec = (d.localPosition.dx / pps)
-                                              .clamp(0.0, widget.totalSec)
+                                              .clamp(0.0, maxInteractiveSec)
                                               .toDouble();
                                           if (_activeTool == _TimelineTool.razor &&
                                               d.localPosition.dy >= _rulerHeight) {
@@ -4001,7 +4007,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                             return;
                                           }
                                           final clickSec = (d.localPosition.dx / pps)
-                                              .clamp(0.0, widget.totalSec)
+                                              .clamp(0.0, maxInteractiveSec)
                                               .toDouble();
                                           final gap = _findEmptyV1GapAt(clickSec);
                                           final choice = await showMenu<String>(
@@ -4198,7 +4204,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                           _TimelineGridPainter(
                                                         pixelsPerSecond: pps,
                                                         totalSeconds:
-                                                            widget.totalSec +
+                                                            maxInteractiveSec +
                                                                 30,
                                                         visibleStartSec:
                                                             (scrollX / pps)
@@ -4236,8 +4242,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                                 pps)
                                                             .clamp(
                                                                 0.0,
-                                                                widget
-                                                                    .totalSec)
+                                                                maxInteractiveSec)
                                                             .toDouble();
                                                     final choice =
                                                         await showMenu<String>(
@@ -4390,8 +4395,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                                 pps)
                                                             .clamp(
                                                                 0.0,
-                                                                widget
-                                                                    .totalSec)
+                                                                maxInteractiveSec)
                                                             .toDouble();
                                                     _scrubSec = s;
                                                     _playheadSecNotifier.value =
@@ -4404,8 +4408,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                                 pps)
                                                             .clamp(
                                                                 0.0,
-                                                                widget
-                                                                    .totalSec)
+                                                                maxInteractiveSec)
                                                             .toDouble();
                                                     _scrubSec = s;
                                                     _playheadSecNotifier.value =
@@ -4451,7 +4454,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                             pixelsPerSecond:
                                                                 pps,
                                                             totalSeconds:
-                                                                widget.totalSec +
+                                                                maxInteractiveSec +
                                                                     30,
                                                             fps: widget.fps,
                                                             visibleStartSec:
@@ -4775,8 +4778,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                                         pps))
                                                                 .clamp(
                                                                     0.0,
-                                                                    widget
-                                                                        .totalSec)
+                                                                    maxInteractiveSec)
                                                                 .toDouble();
                                                             _scrubSec = nextSec;
                                                             _playheadSecNotifier
@@ -4989,8 +4991,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                                                 pps))
                                                                         .clamp(
                                                                             0.0,
-                                                                            widget
-                                                                                .totalSec)
+                                                                            maxInteractiveSec)
                                                                         .toDouble();
                                                                     _scrubSec =
                                                                         nextSec;
@@ -7043,7 +7044,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                     behavior: HitTestBehavior.opaque,
                     onTap: () {
                       widget.onSelectCutTransition?.call(i);
-                      widget.onSeek((seamSec - 1.2).clamp(0.0, widget.totalSec).toDouble());
+                      widget.onSeek((seamSec - 1.2).clamp(0.0, 359999.0).toDouble());
                     },
                     onSecondaryTapUp: (d) => _showCutTransitionContextMenu(
                       context,
