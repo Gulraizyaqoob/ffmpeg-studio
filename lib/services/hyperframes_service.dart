@@ -200,6 +200,9 @@ class HyperFramesService {
   static bool useHyperFramesSkill = true;
   // Illustrated mode: leave empty = auto-detect an image-capable Gemini model
   static String illustrationImageModel = '';
+  // Auto B-Roll (face-safe templates): max width of a docked B-Roll as a fraction of the frame width.
+  // 0.30 = default. Raise to ~0.34 for bigger cards, lower to ~0.27 if a card touches the speaker.
+  static double bRollSizeFraction = 0.30;
   static final Map<String, String> _characterKitCache = {};
   static String customEndpointUrl = 'http://localhost:1234/v1/chat/completions';
   static String customEndpointApiKey = '';
@@ -300,6 +303,10 @@ class HyperFramesService {
         }
         illustrationImageModel =
             (decoded['illustrationImageModel'] ?? '').toString().trim();
+        final bf = decoded['bRollSizeFraction'];
+        if (bf is num) {
+          bRollSizeFraction = bf.toDouble().clamp(0.2, 0.4).toDouble();
+        }
         final url = (decoded['customEndpointUrl'] ?? '').toString().trim();
         if (url.isNotEmpty) customEndpointUrl = url;
         customEndpointApiKey =
@@ -319,6 +326,7 @@ class HyperFramesService {
           'useGsapPhysics': useGsapPhysics,
           'useHyperFramesSkill': useHyperFramesSkill,
           'illustrationImageModel': illustrationImageModel,
+          'bRollSizeFraction': bRollSizeFraction,
           'customEndpointUrl': customEndpointUrl.trim(),
           'customEndpointApiKey': customEndpointApiKey.trim(),
           'customEndpointModel': customEndpointModel.trim(),
@@ -3734,11 +3742,11 @@ window.__timelines["$compId"] = tl;
     // Lower Third & Alert bars already sit at edge; keep compact & clear of face & center captions
     if (layoutEngine == 'lower_third') {
       return isVert
-          ? '.pos{left:50% !important;right:auto !important;bottom:auto !important;top:6% !important;transform:translateX(-50%) scale(0.72) !important;transform-origin:top center !important;}'
-          : '.pos{left:3% !important;right:auto !important;bottom:auto !important;top:5% !important;transform:scale(0.68) !important;transform-origin:top left !important;}';
+          ? '.pos{left:50% !important;right:auto !important;bottom:auto !important;top:6% !important;transform:translateX(-50%) scale(0.84) !important;transform-origin:top center !important;}'
+          : '.pos{left:3% !important;right:auto !important;bottom:auto !important;top:5% !important;transform:scale(0.88) !important;transform-origin:top left !important;}';
     }
     if (layoutEngine == 'alert') {
-      return '.ticker{bottom:auto !important;top:${isVert ? '5%' : '4%'} !important;left:4% !important;right:4% !important;border-radius:14px !important;transform:scale(${isVert ? '0.78' : '0.68'}) !important;transform-origin:top center !important;}';
+      return '.ticker{bottom:auto !important;top:${isVert ? '5%' : '4%'} !important;left:4% !important;right:4% !important;border-radius:14px !important;transform:scale(${isVert ? '0.90' : '0.86'}) !important;transform-origin:top center !important;}';
     }
 
     // All other templates (callout, chart, quote, promo, chapter, timer, kinetic, subscribe):
@@ -3749,7 +3757,7 @@ window.__timelines["$compId"] = tl;
       final tx = zone == 'top_left' || zone == 'left'
           ? '-8%'
           : (zone == 'top_right' || zone == 'right' ? '8%' : '0%');
-      return '.stage{background:transparent !important;transform:translate($tx,-33%) scale(0.60) !important;transform-origin:center center !important;}';
+      return '.stage{background:transparent !important;transform:translate($tx,-32%) scale(0.68) !important;transform-origin:center center !important;}';
     }
 
     // 16:9 Landscape Talking-Head: STRICT edge-docking (left/right/top corners) — NEVER touches center face/chest or bottom captions!
@@ -3759,14 +3767,81 @@ window.__timelines["$compId"] = tl;
       'right' => 'justify-content:flex-end !important;align-items:center !important;padding:0 3% 12% 0 !important;transform-origin:center right !important;',
       'top_right' || _ => 'justify-content:flex-end !important;align-items:flex-start !important;padding:4% 3% 0 0 !important;transform-origin:top right !important;',
     };
-    final sc = layoutEngine == 'callout'
-        ? '0.42'
-        : (layoutEngine == 'subscribe' ? '0.44' : '0.36');
+    // The scale (--fs) is measured per card by _injectFaceSafeFit(): small cards are
+    // enlarged, wide cards are shrunk only as much as needed to stay in the side zone.
     return '.stage{background:transparent !important;display:flex !important;$alignCss}'
-        '.stage>*{transform:scale($sc) !important;transform-origin:inherit !important;max-width:92% !important;}';
+        '.stage>*{transform:scale(var(--fs,0.5)) !important;transform-origin:inherit !important;max-width:92% !important;}';
   }
 
+  /// Public entry: builds the template HTML, then (for face-safe B-Roll) fits it to its zone.
   static String buildCatalogTemplateHtml({
+    required HyperFramesTemplateItem template,
+    required String prompt,
+    required double durationSec,
+    required int width,
+    required int height,
+    required int fps,
+    required bool greenScreenBg,
+    String? faceSafeZone,
+  }) {
+    final html = _buildCatalogTemplateHtmlCore(
+      template: template,
+      prompt: prompt,
+      durationSec: durationSec,
+      width: width,
+      height: height,
+      fps: fps,
+      greenScreenBg: greenScreenBg,
+      faceSafeZone: faceSafeZone,
+    );
+    if (faceSafeZone == null || faceSafeZone.isEmpty) return html;
+    if (template.layoutEngine == 'lower_third' ||
+        template.layoutEngine == 'alert') {
+      return html;
+    }
+    if (height > width) return html;
+    return _injectFaceSafeFit(
+      html,
+      zone: faceSafeZone == 'bottom' ? 'top_right' : faceSafeZone,
+      width: width,
+      height: height,
+    );
+  }
+
+  /// Measures the docked B-Roll card and sets the CSS variable --fs (its scale):
+  /// as big as possible inside the side zone, never covering the speaker.
+  static String _injectFaceSafeFit(
+    String html, {
+    required String zone,
+    required int width,
+    required int height,
+  }) {
+    final sideZone = zone == 'left' || zone == 'right';
+    final maxH = sideZone ? 0.52 : 0.38;
+    final script = '''
+<script>
+(function(){
+  try {
+    var W=$width, H=$height;
+    var kids=Array.prototype.slice.call(document.querySelectorAll('.stage > *'));
+    var flow=kids.filter(function(k){var p=getComputedStyle(k).position;return p!=='absolute'&&p!=='fixed';});
+    if(!flow.length) flow=kids;
+    var best=null, area=0;
+    flow.forEach(function(k){var a=k.offsetWidth*k.offsetHeight; if(a>area){area=a;best=k;}});
+    if(!best||!best.offsetWidth||!best.offsetHeight) return;
+    var s=Math.min((W*$bRollSizeFraction)/best.offsetWidth,(H*$maxH)/best.offsetHeight,1.0);
+    s=Math.max(0.42,s);
+    document.documentElement.style.setProperty('--fs', s.toFixed(3));
+  } catch(e) {}
+})();
+</script>
+''';
+    final idx = html.toLowerCase().lastIndexOf('</body>');
+    if (idx < 0) return '$html\n$script';
+    return '${html.substring(0, idx)}$script${html.substring(idx)}';
+  }
+
+  static String _buildCatalogTemplateHtmlCore({
     required HyperFramesTemplateItem template,
     required String prompt,
     required double durationSec,
@@ -4870,6 +4945,7 @@ STRICT RULES:
    - ${useGsapPhysics ? 'Include `<script src="./gsap.min.js"></script>` in `<head>` and call `gsap.ticker.lagSmoothing(0);`. Use `gsap.timeline()` with `back.out(1.6)` entrance in first 0.55s, lively animated counter/bar growth/checkmarks during mid section, and clean slide/scale exit in final 0.45s.' : 'Use pure deterministic CSS `@keyframes` for smooth pop/slide entrance, bar growth, and clean exit in final 0.45s.'}
    - Include a crisp flat inline SVG icon matching the topic ("${plan.videoTopic}").
    - NEVER use external images, external fonts, Math.random(), or setInterval.
+7. BIG & READABLE (CRITICAL): the graphic must fill its zone confidently (card width = the full zone max-width). Title font-size >= ${(width / 1920 * 46).round()}px, subtitle >= ${(width / 1920 * 28).round()}px, big numbers >= ${(width / 1920 * 96).round()}px, icons >= ${(width / 1920 * 64).round()}px. No tiny text, no tiny cards.
 
 B-ROLL SPEC:
 - Video Topic: ${plan.videoTopic}
