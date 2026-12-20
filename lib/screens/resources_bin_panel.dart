@@ -111,7 +111,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
       final rootTopBins = <String>[];
       for (final b in _bins) {
         if (b.contains('/')) continue;
-        final isAuto = _autoFolderOrder.contains(b);
+        final isAuto = _HomeScreenState._autoFolderOrder.contains(b);
         final hasItems = _mediaPool
             .any((m) => m.binName == b || m.binName.startsWith('$b/'));
         if (hasItems || !isAuto) {
@@ -405,7 +405,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
                         ]),
                       ),
                     if (_activeBinFilter != 'ALL' &&
-                        !_autoFolderOrder.contains(_activeBinFilter))
+                        !_HomeScreenState._autoFolderOrder.contains(_activeBinFilter))
                       PopupMenuItem(
                         value: '__del_bin__',
                         child: Row(children: [
