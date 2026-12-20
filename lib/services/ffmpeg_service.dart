@@ -2512,6 +2512,7 @@ class FFmpegService {
     double? baseClipDurationSec,
     double baseClipTrimStartSec = 0.0,
     bool baseAudioMuted = false,
+    double baseAudioVolume = 1.0,
     AdvancedEffectsData? clipEffects,
     double brightness = 0.0,
     double contrast = 1.0,
@@ -2542,10 +2543,11 @@ class FFmpegService {
         baseClipDurationSec > (probedDur + 0.25);
     final isShortenedTrim = !isBaseImage &&
         baseClipDurationSec != null &&
-        baseClipDurationSec > 0.2 &&
-        baseClipDurationSec < (probedDur - 0.25);
+        baseClipDurationSec > 0.1 &&
+        (baseClipTrimStartSec > 0.01 ||
+            baseClipDurationSec < (probedDur - 0.05));
     final dur = isBaseImage
-        ? (baseClipDurationSec != null && baseClipDurationSec > 0.2
+        ? (baseClipDurationSec != null && baseClipDurationSec > 0.1
             ? baseClipDurationSec
             : 5.0)
         : ((isStretchedLoop || isShortenedTrim)
@@ -2691,12 +2693,12 @@ class FFmpegService {
               '-1',
               '-t',
               baseClipDurationSec.toStringAsFixed(3),
-            ] else if (isShortenedTrim || baseClipTrimStartSec > 0.05) ...[
-              if (baseClipTrimStartSec > 0.05) ...[
+            ] else if (isShortenedTrim || baseClipTrimStartSec > 0.01) ...[
+              if (baseClipTrimStartSec > 0.01) ...[
                 '-ss',
                 baseClipTrimStartSec.toStringAsFixed(3),
               ],
-              if (baseClipDurationSec != null && baseClipDurationSec > 0.2) ...[
+              if (baseClipDurationSec != null && baseClipDurationSec > 0.1) ...[
                 '-t',
                 baseClipDurationSec.toStringAsFixed(3),
               ],
@@ -3278,10 +3280,16 @@ class FFmpegService {
             vLabel = 'v_emo';
           }
 
-          // 5. Audio Mixing + Optional Auto-Ducking
+          // 5. Audio Mixing + Base Clip Volume + Optional Auto-Ducking
           String? aLabel;
+          String baseAudioTag = '0:a';
+          if (hasBaseAudio && (baseAudioVolume - 1.0).abs() > 0.01) {
+            final volStr = baseAudioVolume.clamp(0.0, 3.0).toStringAsFixed(2);
+            filters.add('[0:a]volume=$volStr[a_bvol]');
+            baseAudioTag = 'a_bvol';
+          }
           if (audioLayers.isEmpty) {
-            if (hasBaseAudio) aLabel = '0:a';
+            if (hasBaseAudio) aLabel = baseAudioTag;
           } else {
             final delayedTags = <String>[];
             for (int i = 0; i < audioLayers.length; i++) {
@@ -3296,7 +3304,7 @@ class FFmpegService {
             if (hasBaseAudio) {
               if (delayedTags.length == 1) {
                 if (autoDucking) {
-                  filters.add('[0:a]asplit=2[voice_main][voice_sc]');
+                  filters.add('[$baseAudioTag]asplit=2[voice_main][voice_sc]');
                   filters.add(
                     '${delayedTags.first}[voice_sc]sidechaincompress='
                     'threshold=0.03:ratio=8:attack=20:release=300[bg_ducked]',
@@ -3306,7 +3314,7 @@ class FFmpegService {
                   );
                 } else {
                   filters.add(
-                    '[0:a]${delayedTags.first}amix=inputs=2:duration=first:normalize=0[a_out]',
+                    '[$baseAudioTag]${delayedTags.first}amix=inputs=2:duration=first:normalize=0[a_out]',
                   );
                 }
               } else {
@@ -3315,7 +3323,7 @@ class FFmpegService {
                   '${allMusic}amix=inputs=${delayedTags.length}:duration=longest:normalize=0[bg_mix]',
                 );
                 if (autoDucking) {
-                  filters.add('[0:a]asplit=2[voice_main][voice_sc]');
+                  filters.add('[$baseAudioTag]asplit=2[voice_main][voice_sc]');
                   filters.add(
                     '[bg_mix][voice_sc]sidechaincompress='
                     'threshold=0.03:ratio=8:attack=20:release=300[bg_ducked]',
@@ -3325,7 +3333,7 @@ class FFmpegService {
                   );
                 } else {
                   filters.add(
-                    '[0:a][bg_mix]amix=inputs=2:duration=first:normalize=0[a_out]',
+                    '[$baseAudioTag][bg_mix]amix=inputs=2:duration=first:normalize=0[a_out]',
                   );
                 }
               }
@@ -3388,11 +3396,11 @@ class FFmpegService {
             }
           }
 
-          // Smart Stream Copy when video has zero visual filters (skip copy for images, stretched loop, or non-destructive trim)
+          // Smart Stream Copy when video has zero visual filters (skip copy for images, stretched loop, or range/non-destructive trim)
           if (vLabel == '0:v' &&
               !isStretchedLoop &&
               !isBaseImage &&
-              baseClipTrimStartSec <= 0.05 &&
+              baseClipTrimStartSec <= 0.01 &&
               !isShortenedTrim) {
             args.addAll(['-map', '0:v', '-c:v', 'copy']);
           } else if (vLabel == '0:v' && isBaseImage) {
@@ -3410,7 +3418,7 @@ class FFmpegService {
           } else {
             args.addAll([
               '-map',
-              '[$vLabel]',
+              vLabel == '0:v' ? '0:v' : '[$vLabel]',
               ..._videoEncodeArgs(activeGpu, 20),
               '-pix_fmt',
               'yuv420p',
@@ -3419,12 +3427,23 @@ class FFmpegService {
             ]);
           }
 
-          // Smart Audio Stream Copy when no extra audio layers are mixed
+          // Smart Audio Stream Copy when no extra audio layers are mixed and no range trim is active
           if (aLabel != null) {
-            if (aLabel == '0:a') {
+            final canCopyAudio = aLabel == '0:a' &&
+                !isStretchedLoop &&
+                baseClipTrimStartSec <= 0.01 &&
+                !isShortenedTrim;
+            if (canCopyAudio) {
               args.addAll(['-map', '0:a', '-c:a', 'copy']);
             } else {
-              args.addAll(['-map', '[$aLabel]', '-c:a', 'aac', '-b:a', '192k']);
+              args.addAll([
+                '-map',
+                aLabel == '0:a' ? '0:a' : '[$aLabel]',
+                '-c:a',
+                'aac',
+                '-b:a',
+                '192k',
+              ]);
             }
           }
 
