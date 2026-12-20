@@ -3695,6 +3695,43 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
                   ),
               ],
             ),
+            const SizedBox(height: 6),
+            InkWell(
+              onTap: busy
+                  ? null
+                  : () {
+                      setState(() {
+                        HyperFramesService.useHyperFramesSkill =
+                            !HyperFramesService.useHyperFramesSkill;
+                        HyperFramesService.saveProSettings();
+                      });
+                    },
+              borderRadius: BorderRadius.circular(5),
+              child: Row(
+                children: [
+                  Icon(
+                    HyperFramesService.useHyperFramesSkill
+                        ? Icons.check_box_rounded
+                        : Icons.check_box_outline_blank_rounded,
+                    size: 14,
+                    color: HyperFramesService.useHyperFramesSkill
+                        ? const Color(0xFF4ADE80)
+                        : Colors.white54,
+                  ),
+                  const SizedBox(width: 5),
+                  const Expanded(
+                    child: Text(
+                      'HyperFrames Skill + Auto-Fix + Consistent Characters',
+                      style: TextStyle(
+                        fontSize: 9.2,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ],
         ],
       ),
