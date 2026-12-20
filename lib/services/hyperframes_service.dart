@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
 import 'ai_tools_service.dart';
 import 'ffmpeg_service.dart';
+import 'hyperframes_skill.dart';
 
 class HyperFramesEngineStatus {
   final bool hasNode;
@@ -195,6 +196,9 @@ class HyperFramesService {
   // HyperFrames Pro Upgrade: Selectable AI Brain + GSAP 3 Motion Physics + Custom LLM Endpoint
   static String aiModelId = 'gemini-flash-latest';
   static bool useGsapPhysics = true;
+  // HyperFrames Skill: official composition contract + cartoon animation rules + auto-fix + character kit
+  static bool useHyperFramesSkill = true;
+  static final Map<String, String> _characterKitCache = {};
   static String customEndpointUrl = 'http://localhost:1234/v1/chat/completions';
   static String customEndpointApiKey = '';
   static String customEndpointModel = 'qwen2.5-coder:14b';
@@ -289,6 +293,9 @@ class HyperFramesService {
         if (decoded['useGsapPhysics'] is bool) {
           useGsapPhysics = decoded['useGsapPhysics'] as bool;
         }
+        if (decoded['useHyperFramesSkill'] is bool) {
+          useHyperFramesSkill = decoded['useHyperFramesSkill'] as bool;
+        }
         final url = (decoded['customEndpointUrl'] ?? '').toString().trim();
         if (url.isNotEmpty) customEndpointUrl = url;
         customEndpointApiKey =
@@ -306,6 +313,7 @@ class HyperFramesService {
         const JsonEncoder.withIndent('  ').convert({
           'aiModelId': aiModelId,
           'useGsapPhysics': useGsapPhysics,
+          'useHyperFramesSkill': useHyperFramesSkill,
           'customEndpointUrl': customEndpointUrl.trim(),
           'customEndpointApiKey': customEndpointApiKey.trim(),
           'customEndpointModel': customEndpointModel.trim(),
@@ -862,7 +870,12 @@ class HyperFramesService {
         ? 'CRITICAL: Set html, body, and the root composition container background to SOLID PURE CHROMA GREEN (#00FF00) with NO gradients, NO vignette, and NO box-shadow or outer glow bleeding onto the green background so chroma key removal produces razor-sharp transparent edges with ZERO green halo! Also avoid pure green (#00FF00) inside the card/text itself.'
         : 'Use a rich cinematic dark broadcast background (deep navy/slate/black gradient, subtle radial glow, crisp typography, modern After Effects motion-design aesthetics).';
 
-    final motionEngineRules = useGsapPhysics
+    final motionEngineRules = (useGsapPhysics && useHyperFramesSkill)
+        ? HyperFramesSkill.motionGraphicsRules(
+            compositionId: 'main',
+            durationSec: durationSec,
+          )
+        : useGsapPhysics
         ? '''5. PRO MOTION PHYSICS ENGINE (LOCAL GSAP 3 + DETERMINISTIC CANVAS 2D):
    - Include `<script src="./gsap.min.js"></script>` inside `<head>` (it is bundled locally offline — NEVER use external CDN URLs!).
    - Drive hero motion with `gsap.timeline()` using rich After Effects easing (`back.out(1.7)`, `elastic.out(1, 0.5)`, `expo.out`, `power4.out`), crisp staggered word/element entrances, animated SVG stroke draw (`strokeDashoffset`), lively mid-section hover/counter/glow pulses, and clean smooth exits.
@@ -903,9 +916,79 @@ $motionEngineRules
       cleaned = cleaned.substring(startIdx);
     }
     if (cleaned.contains('<body') && cleaned.contains('</html>')) {
+      if (useHyperFramesSkill && useGsapPhysics) {
+        return HyperFramesSkill.applyGuard(
+          cleaned,
+          compositionId: 'main',
+          durationSec: durationSec,
+          width: width,
+          height: height,
+          fps: fps,
+        );
+      }
       return cleaned;
     }
     return null;
+  }
+
+  /// Strips markdown fences / chatter and returns just the HTML document text.
+  static String _extractHtmlDocument(String raw) {
+    var cleaned = raw
+        .replaceAll(RegExp(r'^```(?:html)?\s*', multiLine: true), '')
+        .replaceAll(RegExp(r'\s*```$', multiLine: true), '')
+        .trim();
+    final docIdx = cleaned.toLowerCase().indexOf('<!doctype html');
+    final htmlIdx = cleaned.toLowerCase().indexOf('<html');
+    final startIdx = docIdx >= 0 ? docIdx : htmlIdx;
+    if (startIdx >= 0) cleaned = cleaned.substring(startIdx);
+    return cleaned;
+  }
+
+  /// Designs ONE reusable SVG character kit per story (cached) so every scene
+  /// draws the SAME characters instead of re-inventing them each time.
+  static Future<String> _ensureCharacterKit({
+    required CartoonStoryboardPlan plan,
+    required String apiKey,
+  }) async {
+    final key =
+        '${plan.storyTitle}|${plan.artStyleBible}|${plan.scenes.length}|${plan.scenes.map((e) => e.title).join(',')}';
+    final cached = _characterKitCache[key];
+    if (cached != null && cached.isNotEmpty) return cached;
+
+    final briefs = plan.scenes
+        .map((s) => '${s.index}. ${s.title}: ${s.visualPrompt}')
+        .join('\n');
+    try {
+      final raw = await _callGeminiText(
+        apiKey: apiKey,
+        promptText: HyperFramesSkill.characterKitPrompt(
+          storyTitle: plan.storyTitle,
+          artStyleBible: plan.artStyleBible,
+          sceneBriefs: briefs,
+        ),
+        temperature: 0.35,
+        maxOutputTokens: 12000,
+        jsonMode: false,
+        thinkingBudget: 1024,
+      );
+      if (raw != null && raw.isNotEmpty) {
+        final kit = raw
+            .replaceAll(RegExp(r'^```[a-zA-Z]*\s*', multiLine: true), '')
+            .replaceAll(RegExp(r'\s*```$', multiLine: true), '')
+            .trim();
+        final lower = kit.toLowerCase();
+        if (kit.contains('<g') &&
+            kit.length > 400 &&
+            !lower.contains('<svg') &&
+            !lower.contains('<html')) {
+          _characterKitCache[key] = kit;
+          return kit;
+        }
+      }
+    } catch (e) {
+      if (_cancelRequested) rethrow;
+    }
+    return '';
   }
 
   /// Renders a HyperFrames HTML composition into a crisp MP4 video via HyperFrames CLI!
@@ -1669,6 +1752,7 @@ $greenSafeCss</style>
     double temperature = 0.55,
     int maxOutputTokens = 12288,
     bool jsonMode = false,
+    int? thinkingBudget,
   }) async {
     loadProSettings();
     lastGeminiError = '';
@@ -1744,7 +1828,9 @@ $greenSafeCss</style>
           // Gemini 2.5 Pro requires positive thinkingBudget; Flash allows 0 for max speed
           if (attempt == 0 && model.startsWith('gemini-2.5')) {
             genCfg['thinkingConfig'] = {
-              'thinkingBudget': isProModel ? 1024 : 0,
+              'thinkingBudget': isProModel
+                  ? math.max(128, thinkingBudget ?? 1024)
+                  : (thinkingBudget ?? 0),
             };
           }
 
@@ -2277,7 +2363,7 @@ $cleanStory
           ? 'Include a sleek, readable cinematic cartoon subtitle bar near the bottom displaying EXACTLY this text: "${scene.captionText}" ($rtlNote), animated smoothly into view.'
           : 'Do NOT show any bottom subtitle bar; keep the entire frame pure 2D cartoon artwork.';
 
-      final scenePrompt = '''
+      final legacyScenePrompt = '''
 You are a Master 2D Cartoon SVG Animator creating ONE deterministic HTML5 scene for the HyperFrames video engine (Headless Chrome frame capture).
 
 STRICT TECHNICAL RULES:
@@ -2304,23 +2390,86 @@ SCENE ACTION & VISUALS:
 ${scene.visualPrompt}
 ''';
 
+      final compId = 'scene_${scene.index}';
+      var characterKit = '';
+      if (useHyperFramesSkill) {
+        onStatus?.call(
+          'Scene ${scene.index}/${plan.scenes.length}: Preparing consistent characters ($activeAiModelShortLabel)...',
+        );
+        characterKit = await _ensureCharacterKit(plan: plan, apiKey: apiKey);
+        onStatus?.call(
+          'Scene ${scene.index}/${plan.scenes.length}: Coding 2D SVG Cartoon ($activeAiModelShortLabel + HyperFrames Skill)...',
+        );
+      }
+      final skillScenePrompt = HyperFramesSkill.buildCartoonScenePrompt(
+        compositionId: compId,
+        sceneIndex: scene.index,
+        sceneCount: plan.scenes.length,
+        storyTitle: plan.storyTitle,
+        artStyleBible: plan.artStyleBible,
+        sceneTitle: scene.title,
+        visualPrompt: scene.visualPrompt,
+        moodColor: scene.moodColor,
+        durationSec: scene.durationSec,
+        width: width,
+        height: height,
+        fps: fps,
+        captionInstruction: captionInstruction,
+        characterKit: characterKit,
+      );
+      final scenePrompt =
+          useHyperFramesSkill ? skillScenePrompt : legacyScenePrompt;
+
       try {
         final raw = await _callGeminiText(
           apiKey: apiKey,
           promptText: scenePrompt,
-          temperature: 0.55,
-          maxOutputTokens: 12288,
+          temperature: useHyperFramesSkill ? 0.4 : 0.55,
+          maxOutputTokens: useHyperFramesSkill ? 16384 : 12288,
           jsonMode: false,
+          thinkingBudget: useHyperFramesSkill ? 2048 : null,
         );
         if (raw != null && raw.isNotEmpty) {
-          var cleaned = raw
-              .replaceAll(RegExp(r'^```(?:html)?\s*', multiLine: true), '')
-              .replaceAll(RegExp(r'\s*```$', multiLine: true), '')
-              .trim();
-          final docIdx = cleaned.toLowerCase().indexOf('<!doctype html');
-          final htmlIdx = cleaned.toLowerCase().indexOf('<html');
-          final startIdx = docIdx >= 0 ? docIdx : htmlIdx;
-          if (startIdx >= 0) cleaned = cleaned.substring(startIdx);
+          var cleaned = _extractHtmlDocument(raw);
+          if (useHyperFramesSkill) {
+            final problems =
+                HyperFramesSkill.lint(cleaned, compositionId: compId);
+            if (problems.isNotEmpty) {
+              onStatus?.call(
+                'Scene ${scene.index}/${plan.scenes.length}: Auto-fixing ${problems.length} HyperFrames issue(s)...',
+              );
+              final repaired = await _callGeminiText(
+                apiKey: apiKey,
+                promptText: HyperFramesSkill.repairPrompt(
+                  html: cleaned,
+                  problems: problems,
+                  compositionId: compId,
+                  durationSec: scene.durationSec,
+                  width: width,
+                  height: height,
+                  fps: fps,
+                ),
+                temperature: 0.2,
+                maxOutputTokens: 16384,
+                jsonMode: false,
+                thinkingBudget: 1024,
+              );
+              if (repaired != null && repaired.isNotEmpty) {
+                final fixed = _extractHtmlDocument(repaired);
+                if (fixed.contains('<svg') && fixed.contains('</html>')) {
+                  cleaned = fixed;
+                }
+              }
+            }
+            cleaned = HyperFramesSkill.applyGuard(
+              cleaned,
+              compositionId: compId,
+              durationSec: scene.durationSec,
+              width: width,
+              height: height,
+              fps: fps,
+            );
+          }
           if (cleaned.contains('<body') &&
               cleaned.contains('<svg') &&
               cleaned.contains('</svg>') &&
