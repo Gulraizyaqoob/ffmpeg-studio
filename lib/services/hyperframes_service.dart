@@ -200,9 +200,6 @@ class HyperFramesService {
   static bool useHyperFramesSkill = true;
   // Illustrated mode: leave empty = auto-detect an image-capable Gemini model
   static String illustrationImageModel = '';
-  // Auto B-Roll (face-safe templates): max width of a docked B-Roll as a fraction of the frame width.
-  // 0.30 = default. Raise to ~0.34 for bigger cards, lower to ~0.27 if a card touches the speaker.
-  static double bRollSizeFraction = 0.30;
   static final Map<String, String> _characterKitCache = {};
   static String customEndpointUrl = 'http://localhost:1234/v1/chat/completions';
   static String customEndpointApiKey = '';
@@ -303,10 +300,6 @@ class HyperFramesService {
         }
         illustrationImageModel =
             (decoded['illustrationImageModel'] ?? '').toString().trim();
-        final bf = decoded['bRollSizeFraction'];
-        if (bf is num) {
-          bRollSizeFraction = bf.toDouble().clamp(0.2, 0.4).toDouble();
-        }
         final url = (decoded['customEndpointUrl'] ?? '').toString().trim();
         if (url.isNotEmpty) customEndpointUrl = url;
         customEndpointApiKey =
@@ -326,7 +319,6 @@ class HyperFramesService {
           'useGsapPhysics': useGsapPhysics,
           'useHyperFramesSkill': useHyperFramesSkill,
           'illustrationImageModel': illustrationImageModel,
-          'bRollSizeFraction': bRollSizeFraction,
           'customEndpointUrl': customEndpointUrl.trim(),
           'customEndpointApiKey': customEndpointApiKey.trim(),
           'customEndpointModel': customEndpointModel.trim(),
@@ -775,10 +767,21 @@ class HyperFramesService {
     if (template != null && template.isCliLocal && !preferGemini) {
       final f = File(template.localHtmlFilePath!);
       if (f.existsSync()) {
-        onStatus?.call('Loading CLI template "${template.name}"...');
+        onStatus?.call('Preparing CLI template "${template.name}"...');
         final raw = await f.readAsString(encoding: utf8);
+        final prepared = _prepareCliTemplateHtml(
+          rawHtml: raw,
+          templateName: template.name,
+          sourceFilePath: template.localHtmlFilePath!,
+          prompt: cleanPrompt,
+          durationSec: durationSec,
+          width: width,
+          height: height,
+          fps: fps,
+          greenScreenBg: greenScreenBg,
+        );
         return (
-          html: raw,
+          html: prepared,
           usedGemini: false,
           note: 'CLI Template: ${template.name}',
         );
@@ -1145,6 +1148,290 @@ $motionEngineRules
     return inputMp4Path;
   }
 
+  /// Copies sibling CSS, JS, JSON, SVG, images, fonts, and sub-folders from a CLI template folder
+  /// into the render staging folder so multi-file CLI templates never 404 in Headless Chrome!
+  static Future<void> _copyCliTemplateAssets(
+    String sourceDirPath,
+    String destDirPath, {
+    int depth = 0,
+  }) async {
+    if (depth > 4) return;
+    final srcDir = Directory(sourceDirPath);
+    if (!srcDir.existsSync()) return;
+    const skipDirs = {'node_modules', '.git', '__pycache__', '.cache'};
+    const skipExts = {'.mp4', '.mov', '.webm', '.avi', '.mkv', '.zip'};
+    try {
+      await for (final ent in srcDir.list(followLinks: false)) {
+        final name = p.basename(ent.path);
+        if (ent is Directory) {
+          if (skipDirs.contains(name.toLowerCase())) continue;
+          final subDest = Directory(p.join(destDirPath, name));
+          if (!subDest.existsSync()) subDest.createSync(recursive: true);
+          await _copyCliTemplateAssets(ent.path, subDest.path, depth: depth + 1);
+        } else if (ent is File) {
+          final ext = p.extension(name).toLowerCase();
+          if (skipExts.contains(ext)) continue;
+          try {
+            if (ent.lengthSync() > 25 * 1024 * 1024) continue;
+            final destFile = File(p.join(destDirPath, name));
+            await ent.copy(destFile.path);
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// Resolves `../` relative asset paths referenced in a CLI template's HTML by copying
+  /// the referenced parent files into `projDir/_parent_assets/` and rewriting URLs cleanly.
+  static Future<String> _resolveParentRelativeAssets(
+    String html,
+    String sourceDirPath,
+    String projDirPath,
+  ) async {
+    if (!html.contains('../')) return html;
+    final parentAssetsDir = Directory(p.join(projDirPath, '_parent_assets'));
+    var updated = html;
+    final copied = <String, String>{};
+    int counter = 0;
+
+    final matches = RegExp(
+      r'''((?:href|src)\s*=\s*["']|url\(\s*["']?)(\.\./[^"'()\s>]+)(["']?\)?)''',
+      caseSensitive: false,
+    ).allMatches(html).toList();
+
+    for (final m in matches) {
+      final relPath = m.group(2)!;
+      if (copied.containsKey(relPath)) continue;
+      final cleanRel = relPath.split(RegExp(r'[?#]')).first;
+      final absPath = p.normalize(p.join(sourceDirPath, cleanRel));
+      final srcFile = File(absPath);
+      if (srcFile.existsSync()) {
+        try {
+          if (!parentAssetsDir.existsSync()) {
+            parentAssetsDir.createSync(recursive: true);
+          }
+          final ext = p.extension(absPath);
+          final safeBase = p
+              .basenameWithoutExtension(absPath)
+              .replaceAll(RegExp(r'[^\w\-]+'), '_');
+          final newName = '${counter++}_$safeBase$ext';
+          await srcFile.copy(p.join(parentAssetsDir.path, newName));
+          copied[relPath] = './_parent_assets/$newName';
+        } catch (_) {}
+      }
+    }
+
+    copied.forEach((oldRel, newRel) {
+      updated = updated.replaceAll(oldRel, newRel);
+    });
+    return updated;
+  }
+
+  /// Normalizes ANY CLI-installed HTML template (full composition, standalone HTML page,
+  /// OR partial caption-skin fragment like `biennale-yellow/caption-skin.html`) so it ALWAYS
+  /// meets HyperFrames CLI's strict `data-composition-id` + viewport contract and shows user text!
+  static String _prepareCliTemplateHtml({
+    required String rawHtml,
+    required String templateName,
+    required String sourceFilePath,
+    required String prompt,
+    required double durationSec,
+    required int width,
+    required int height,
+    required int fps,
+    required bool greenScreenBg,
+  }) {
+    final durStr = durationSec.toStringAsFixed(2);
+    final lines = prompt
+        .split(RegExp(r'[\n|]'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    final isDefaultName = prompt.trim().isEmpty ||
+        prompt.trim().toLowerCase() == templateName.trim().toLowerCase() ||
+        prompt.trim().replaceAll('/', '—').toLowerCase() ==
+            templateName.trim().toLowerCase();
+    final mainTitle = (!isDefaultName && lines.isNotEmpty)
+        ? lines.first
+        : 'Sample Caption Text';
+    final subTitle = (!isDefaultName && lines.length > 1) ? lines[1] : '';
+    final isRtl = _hasRtl(mainTitle) || _hasRtl(subTitle);
+    final dirAttr = isRtl ? 'rtl' : 'ltr';
+    final safeTitle = _escHtml(mainTitle);
+    final safeSub = _escHtml(subTitle);
+
+    var html = rawHtml;
+
+    // 1. Replace common template placeholder tokens if present
+    bool replacedPlaceholder = false;
+    final tokenMap = <RegExp, String>{
+      RegExp(r'\{\{\s*(?:title|headline|heading|text|caption|content)\s*\}\}',
+          caseSensitive: false): safeTitle,
+      RegExp(r'\{\{\s*(?:subtitle|sub|subtext|tagline|author)\s*\}\}',
+          caseSensitive: false): safeSub,
+      RegExp(r'\{\{\s*duration\s*\}\}', caseSensitive: false): durStr,
+      RegExp(r'\{\{\s*width\s*\}\}', caseSensitive: false): '$width',
+      RegExp(r'\{\{\s*height\s*\}\}', caseSensitive: false): '$height',
+      RegExp(r'\{\{\s*fps\s*\}\}', caseSensitive: false): '$fps',
+    };
+    tokenMap.forEach((rx, val) {
+      if (rx.hasMatch(html)) {
+        html = html.replaceAll(rx, val);
+        replacedPlaceholder = true;
+      }
+    });
+
+    final lowerPath = sourceFilePath.toLowerCase();
+    final lowerName = templateName.toLowerCase();
+    final isCaptionSkin = lowerPath.contains('caption') ||
+        lowerPath.contains('skin') ||
+        lowerName.contains('caption') ||
+        lowerName.contains('skin');
+
+    final hasHtmlTag = RegExp(r'<html\b', caseSensitive: false).hasMatch(html);
+    final hasBodyTag = RegExp(r'<body\b', caseSensitive: false).hasMatch(html);
+    final hasCompId =
+        RegExp(r'data-composition-id\s*=', caseSensitive: false).hasMatch(html);
+
+    final bgCss = greenScreenBg ? '#00FF00' : '#0B1120';
+    final sf =
+        math.min(width / 1920.0, height / 1080.0).clamp(0.45, 2.0).toDouble();
+
+    // 2. CASE A: Partial HTML/CSS fragment (no <html> or no <body>) -> wrap cleanly!
+    if (!hasHtmlTag || !hasBodyTag) {
+      final hasVisibleMarkup = RegExp(
+        r'<(?:div|span|p|h[1-6]|section|main|svg|canvas)\b',
+        caseSensitive: false,
+      ).hasMatch(html);
+
+      final fallbackCaptionDom = (!hasVisibleMarkup || isCaptionSkin)
+          ? '''
+  <div class="hf-caption-stage" dir="$dirAttr">
+    <div class="caption-container caption-box caption-wrap caption">
+      <div class="caption-line caption-text">$safeTitle</div>
+      ${safeSub.isNotEmpty ? '<div class="caption-sub">$safeSub</div>' : ''}
+    </div>
+  </div>'''
+          : '';
+
+      return '''<!DOCTYPE html>
+<html lang="${isRtl ? 'ur' : 'en'}">
+<head>
+<meta charset="UTF-8" />
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    width: ${width}px; height: ${height}px;
+    overflow: hidden; background: $bgCss;
+    font-family: "Segoe UI", "Tahoma", Arial, sans-serif;
+  }
+  .hf-caption-stage {
+    position: absolute; inset: 0;
+    display: flex; align-items: flex-end; justify-content: center;
+    padding: ${(90 * sf).round()}px ${(80 * sf).round()}px;
+    animation: hfSkinIn 0.55s cubic-bezier(.16,1,.3,1) 0.08s both;
+  }
+  .caption-line {
+    font-size: ${(64 * sf).round()}px; font-weight: 900; line-height: 1.2;
+    text-align: center;
+  }
+  .caption-sub {
+    margin-top: ${(12 * sf).round()}px;
+    font-size: ${(34 * sf).round()}px; font-weight: 700; text-align: center;
+    opacity: 0.9;
+  }
+  @keyframes hfSkinIn {
+    from { opacity: 0; transform: translateY(36px) scale(0.94); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+</style>
+</head>
+<body>
+  <div id="root" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps" style="position:relative;width:${width}px;height:${height}px;overflow:hidden;background:$bgCss;">
+    $html
+    $fallbackCaptionDom
+  </div>
+</body>
+</html>''';
+    }
+
+    // 3. CASE B: Full HTML page missing `data-composition-id` -> inject valid root composition wrapper!
+    if (!hasCompId) {
+      final bodyOpenMatch =
+          RegExp(r'<body\b[^>]*>', caseSensitive: false).firstMatch(html);
+      final bodyCloseIdx = html.toLowerCase().lastIndexOf('</body>');
+      if (bodyOpenMatch != null && bodyCloseIdx > bodyOpenMatch.end) {
+        final beforeBody = html.substring(0, bodyOpenMatch.end);
+        final innerBody = html.substring(bodyOpenMatch.end, bodyCloseIdx);
+        final afterBody = html.substring(bodyCloseIdx);
+
+        // If user typed custom text on a caption skin (and no {{...}} placeholder matched),
+        // gently update the first visible caption/text element so their text appears!
+        final textInjectScript = (!isDefaultName &&
+                !replacedPlaceholder &&
+                isCaptionSkin)
+            ? '''
+<script>
+(function(){
+  try {
+    var want = ${jsonEncode(mainTitle)};
+    var sel = '[data-caption],[data-text],.caption-text,.caption-line,.caption,.subtitle,.word,h1,h2,p';
+    var el = document.querySelector(sel);
+    if (el && el.textContent && el.textContent.trim().length > 0) {
+      el.textContent = want;
+      ${isRtl ? "el.setAttribute('dir','rtl');" : ''}
+    }
+  } catch (_) {}
+})();
+</script>'''
+            : '';
+
+        html = '''$beforeBody
+<div id="hf-cli-root" data-composition-id="main" data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps" style="position:relative;width:${width}px;height:${height}px;overflow:hidden;">
+$innerBody
+</div>
+$textInjectScript
+$afterBody''';
+      }
+    }
+
+    // 4. Ensure exact viewport dimensions (and optional Green Screen override) in <head>
+    final overrideCss = '''
+<style id="hf-studio-cli-override">
+  html, body {
+    margin: 0 !important;
+    padding: 0 !important;
+    width: ${width}px !important;
+    height: ${height}px !important;
+    overflow: hidden !important;
+    ${greenScreenBg ? 'background: #00FF00 !important;' : ''}
+  }
+  ${greenScreenBg ? '[data-composition-id], #root, #hf-cli-root, .stage, .canvas { background: #00FF00 !important; background-image: none !important; }' : ''}
+</style>''';
+
+    final headCloseIdx = html.toLowerCase().indexOf('</head>');
+    if (headCloseIdx != -1) {
+      html =
+          '${html.substring(0, headCloseIdx)}$overrideCss\n${html.substring(headCloseIdx)}';
+    } else {
+      html = '$overrideCss\n$html';
+    }
+
+    // 5. If composition has `data-composition-id` but lacks `data-duration`, inject it so CLI never fails!
+    if (RegExp(r'data-composition-id\s*=', caseSensitive: false).hasMatch(html) &&
+        !RegExp(r'data-duration\s*=', caseSensitive: false).hasMatch(html)) {
+      html = html.replaceFirstMapped(
+        RegExp(r'data-composition-id\s*=\s*(["\x27][^"\x27]+["\x27])',
+            caseSensitive: false),
+        (m) =>
+            'data-composition-id=${m.group(1)} data-start="0" data-duration="$durStr" data-width="$width" data-height="$height" data-fps="$fps"',
+      );
+    }
+
+    return html;
+  }
+
   static Future<String> renderHtmlToVideo({
     required String htmlContent,
     required double durationSec,
@@ -1153,6 +1440,7 @@ $motionEngineRules
     required int fps,
     String namePrefix = 'hf_graphic',
     bool removeGreenScreen = false,
+    String? sourceDirPath,
     required void Function(String status, double progress) onProgress,
   }) async {
     _cancelRequested = false;
@@ -1178,6 +1466,16 @@ $motionEngineRules
     projDir.createSync(recursive: true);
 
     var finalHtml = htmlContent;
+    if (sourceDirPath != null &&
+        sourceDirPath.isNotEmpty &&
+        Directory(sourceDirPath).existsSync()) {
+      await _copyCliTemplateAssets(sourceDirPath, projDir.path);
+      finalHtml = await _resolveParentRelativeAssets(
+        finalHtml,
+        sourceDirPath,
+        projDir.path,
+      );
+    }
     final needsGsap =
         useGsapPhysics || finalHtml.toLowerCase().contains('gsap');
     if (needsGsap) {
@@ -1263,10 +1561,10 @@ $motionEngineRules
       },
     );
 
-    // Compatibility retry: some HyperFrames CLI builds accept `-o` and read dimensions/fps from HTML data-* attrs
+    // Compatibility retry 1: pass folder with `-o` (reads width/height/fps/duration from HTML data-* attrs)
     if ((res.exitCode != 0 || !File(outPath).existsSync()) && !_cancelRequested) {
       onProgress('Retrying HyperFrames render (HTML composition attrs)...', 0.25);
-      final retry = await _runStreaming(
+      var retry = await _runStreaming(
         cliBin,
         ['render', projDir.path, '-o', outPath],
         workingDirectory: _cliDir,
@@ -1283,9 +1581,41 @@ $motionEngineRules
           }
         },
       );
+
+      // Compatibility retry 2: pass index.html path directly
+      if ((retry.exitCode != 0 || !File(outPath).existsSync()) &&
+          !_cancelRequested) {
+        onProgress('Retrying HyperFrames render (direct HTML entry)...', 0.30);
+        retry = await _runStreaming(
+          cliBin,
+          ['render', indexFile.path, '-o', outPath],
+          workingDirectory: _cliDir,
+          environment: env,
+          runInShell: true,
+          onLine: (line) {
+            final pctMatch = RegExp(r'(\d{1,3})\s*%').firstMatch(line);
+            if (pctMatch != null) {
+              final pct = (int.tryParse(pctMatch.group(1)!) ?? 0).clamp(0, 100);
+              onProgress(
+                'Rendering Motion Graphics ($pct%)...',
+                0.30 + (pct / 100.0) * 0.67,
+              );
+            }
+          },
+        );
+      }
+
       if (retry.exitCode != 0 || !File(outPath).existsSync()) {
+        final errLines = retry.logs
+            .split('\n')
+            .map((l) => l.trim())
+            .where((l) => l.isNotEmpty)
+            .toList();
+        final tail = errLines.length > 4
+            ? errLines.sublist(errLines.length - 4).join(' | ')
+            : errLines.join(' | ');
         throw Exception(
-          'HyperFrames render failed (exit ${retry.exitCode}):\n${retry.logs}',
+          'HyperFrames render failed (exit ${retry.exitCode}): $tail',
         );
       }
     }
@@ -3672,8 +4002,8 @@ window.__timelines["$compId"] = tl;
     return list;
   }
 
-  /// Scans the user's downloaded local HyperFrames CLI directory for any official HTML templates
-  /// bundled inside `node_modules/hyperframes` (returns empty list safely if none exist).
+  /// Scans the user's downloaded local HyperFrames CLI directory for renderable official HTML
+  /// templates & caption skins bundled inside `node_modules/hyperframes`.
   static Future<List<HyperFramesTemplateItem>> discoverCliInstalledTemplates() async {
     final found = <HyperFramesTemplateItem>[];
     final root = Directory(p.join(_cliDir, 'node_modules'));
@@ -3685,6 +4015,29 @@ window.__timelines["$compId"] = tl;
       Directory(p.join(root.path, '@hyperframes')),
     ];
 
+    const ignoredSegments = [
+      'test',
+      '__tests__',
+      'coverage',
+      'docs',
+      'storybook',
+      'fixture',
+      'mock',
+      'studio-ui',
+      'viewer',
+      'devtools',
+    ];
+
+    String titleCase(String raw) {
+      return raw
+          .split(RegExp(r'[\s_\-]+'))
+          .where((w) => w.isNotEmpty)
+          .map((w) => w.length == 1
+              ? w.toUpperCase()
+              : '${w[0].toUpperCase()}${w.substring(1)}')
+          .join(' ');
+    }
+
     final seenPaths = <String>{};
     for (final dir in candidateDirs) {
       if (!dir.existsSync()) continue;
@@ -3693,36 +4046,64 @@ window.__timelines["$compId"] = tl;
           if (ent is! File) continue;
           final lower = ent.path.toLowerCase();
           if (!lower.endsWith('.html')) continue;
-          if (lower.contains('test') || lower.contains('coverage')) continue;
+          if (ignoredSegments.any((seg) => lower.contains(seg))) continue;
           if (!seenPaths.add(ent.path)) continue;
+
+          // Read file content to skip tiny empty stubs & detect caption skins vs compositions
+          String snippet = '';
+          try {
+            if (ent.lengthSync() < 32) continue;
+            snippet = await ent.readAsString(encoding: utf8);
+          } catch (_) {
+            continue;
+          }
 
           final parentName = p.basename(p.dirname(ent.path));
           final baseName = p.basenameWithoutExtension(ent.path);
-          final rawLabel = baseName == 'index' ? parentName : '$parentName / $baseName';
-          final cleanName = rawLabel.replaceAll(RegExp(r'[_-]+'), ' ').trim();
+          final isSkin = lower.contains('caption') || lower.contains('skin');
+          final rawLabel = baseName == 'index'
+              ? titleCase(parentName)
+              : '${titleCase(parentName)} — ${titleCase(baseName)}';
+          final cleanName = rawLabel.trim();
+
+          // Extract default duration from HTML if declared
+          double defaultDur = 5.0;
+          final durM = RegExp(
+            r'data-duration\s*=\s*["\x27](\d+(?:\.\d+)?)["\x27]',
+            caseSensitive: false,
+          ).firstMatch(snippet);
+          if (durM != null) {
+            defaultDur =
+                (double.tryParse(durM.group(1)!) ?? 5.0).clamp(2.0, 15.0);
+          }
 
           found.add(HyperFramesTemplateItem(
-            id: 'cli_${seenPaths.length}_${baseName.hashCode.abs()}',
-            name: cleanName.isEmpty ? 'CLI Template ${seenPaths.length}' : cleanName,
+            id: 'cli_${seenPaths.length}_${ent.path.hashCode.abs()}',
+            name: cleanName.isEmpty
+                ? 'CLI Template ${seenPaths.length}'
+                : cleanName,
             categoryId: 'cli_official',
             categoryLabel: 'CLI Installed',
             layoutEngine: 'cli_local',
-            themeName: 'HyperFrames CLI',
-            accentHex: '#10B981',
+            themeName: isSkin ? 'CLI Caption Skin' : 'HyperFrames CLI',
+            accentHex: isSkin ? '#FACC15' : '#10B981',
             secondaryHex: '#06B6D4',
             bgTopHex: '#0F172A',
             bgBotHex: '#04060C',
-            animStyle: 'cinematic',
+            animStyle: isSkin ? 'smooth' : 'cinematic',
             layoutVariant: 0,
-            samplePrompt: cleanName,
-            defaultGreenScreen: false,
-            defaultDurationSec: 5.0,
+            samplePrompt: isSkin
+                ? 'Your Caption Text Here | Subtitle'
+                : '$cleanName | Motion Graphic',
+            defaultGreenScreen: isSkin,
+            defaultDurationSec: defaultDur,
             localHtmlFilePath: ent.path,
           ));
           if (found.length >= 250) break;
         }
       } catch (_) {}
     }
+    found.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
     return found;
   }
 
@@ -3742,11 +4123,11 @@ window.__timelines["$compId"] = tl;
     // Lower Third & Alert bars already sit at edge; keep compact & clear of face & center captions
     if (layoutEngine == 'lower_third') {
       return isVert
-          ? '.pos{left:50% !important;right:auto !important;bottom:auto !important;top:6% !important;transform:translateX(-50%) scale(0.84) !important;transform-origin:top center !important;}'
-          : '.pos{left:3% !important;right:auto !important;bottom:auto !important;top:5% !important;transform:scale(0.88) !important;transform-origin:top left !important;}';
+          ? '.pos{left:50% !important;right:auto !important;bottom:auto !important;top:6% !important;transform:translateX(-50%) scale(0.72) !important;transform-origin:top center !important;}'
+          : '.pos{left:3% !important;right:auto !important;bottom:auto !important;top:5% !important;transform:scale(0.68) !important;transform-origin:top left !important;}';
     }
     if (layoutEngine == 'alert') {
-      return '.ticker{bottom:auto !important;top:${isVert ? '5%' : '4%'} !important;left:4% !important;right:4% !important;border-radius:14px !important;transform:scale(${isVert ? '0.90' : '0.86'}) !important;transform-origin:top center !important;}';
+      return '.ticker{bottom:auto !important;top:${isVert ? '5%' : '4%'} !important;left:4% !important;right:4% !important;border-radius:14px !important;transform:scale(${isVert ? '0.78' : '0.68'}) !important;transform-origin:top center !important;}';
     }
 
     // All other templates (callout, chart, quote, promo, chapter, timer, kinetic, subscribe):
@@ -3757,7 +4138,7 @@ window.__timelines["$compId"] = tl;
       final tx = zone == 'top_left' || zone == 'left'
           ? '-8%'
           : (zone == 'top_right' || zone == 'right' ? '8%' : '0%');
-      return '.stage{background:transparent !important;transform:translate($tx,-32%) scale(0.68) !important;transform-origin:center center !important;}';
+      return '.stage{background:transparent !important;transform:translate($tx,-33%) scale(0.60) !important;transform-origin:center center !important;}';
     }
 
     // 16:9 Landscape Talking-Head: STRICT edge-docking (left/right/top corners) — NEVER touches center face/chest or bottom captions!
@@ -3767,81 +4148,14 @@ window.__timelines["$compId"] = tl;
       'right' => 'justify-content:flex-end !important;align-items:center !important;padding:0 3% 12% 0 !important;transform-origin:center right !important;',
       'top_right' || _ => 'justify-content:flex-end !important;align-items:flex-start !important;padding:4% 3% 0 0 !important;transform-origin:top right !important;',
     };
-    // The scale (--fs) is measured per card by _injectFaceSafeFit(): small cards are
-    // enlarged, wide cards are shrunk only as much as needed to stay in the side zone.
+    final sc = layoutEngine == 'callout'
+        ? '0.42'
+        : (layoutEngine == 'subscribe' ? '0.44' : '0.36');
     return '.stage{background:transparent !important;display:flex !important;$alignCss}'
-        '.stage>*{transform:scale(var(--fs,0.5)) !important;transform-origin:inherit !important;max-width:92% !important;}';
+        '.stage>*{transform:scale($sc) !important;transform-origin:inherit !important;max-width:92% !important;}';
   }
 
-  /// Public entry: builds the template HTML, then (for face-safe B-Roll) fits it to its zone.
   static String buildCatalogTemplateHtml({
-    required HyperFramesTemplateItem template,
-    required String prompt,
-    required double durationSec,
-    required int width,
-    required int height,
-    required int fps,
-    required bool greenScreenBg,
-    String? faceSafeZone,
-  }) {
-    final html = _buildCatalogTemplateHtmlCore(
-      template: template,
-      prompt: prompt,
-      durationSec: durationSec,
-      width: width,
-      height: height,
-      fps: fps,
-      greenScreenBg: greenScreenBg,
-      faceSafeZone: faceSafeZone,
-    );
-    if (faceSafeZone == null || faceSafeZone.isEmpty) return html;
-    if (template.layoutEngine == 'lower_third' ||
-        template.layoutEngine == 'alert') {
-      return html;
-    }
-    if (height > width) return html;
-    return _injectFaceSafeFit(
-      html,
-      zone: faceSafeZone == 'bottom' ? 'top_right' : faceSafeZone,
-      width: width,
-      height: height,
-    );
-  }
-
-  /// Measures the docked B-Roll card and sets the CSS variable --fs (its scale):
-  /// as big as possible inside the side zone, never covering the speaker.
-  static String _injectFaceSafeFit(
-    String html, {
-    required String zone,
-    required int width,
-    required int height,
-  }) {
-    final sideZone = zone == 'left' || zone == 'right';
-    final maxH = sideZone ? 0.52 : 0.38;
-    final script = '''
-<script>
-(function(){
-  try {
-    var W=$width, H=$height;
-    var kids=Array.prototype.slice.call(document.querySelectorAll('.stage > *'));
-    var flow=kids.filter(function(k){var p=getComputedStyle(k).position;return p!=='absolute'&&p!=='fixed';});
-    if(!flow.length) flow=kids;
-    var best=null, area=0;
-    flow.forEach(function(k){var a=k.offsetWidth*k.offsetHeight; if(a>area){area=a;best=k;}});
-    if(!best||!best.offsetWidth||!best.offsetHeight) return;
-    var s=Math.min((W*$bRollSizeFraction)/best.offsetWidth,(H*$maxH)/best.offsetHeight,1.0);
-    s=Math.max(0.42,s);
-    document.documentElement.style.setProperty('--fs', s.toFixed(3));
-  } catch(e) {}
-})();
-</script>
-''';
-    final idx = html.toLowerCase().lastIndexOf('</body>');
-    if (idx < 0) return '$html\n$script';
-    return '${html.substring(0, idx)}$script${html.substring(idx)}';
-  }
-
-  static String _buildCatalogTemplateHtmlCore({
     required HyperFramesTemplateItem template,
     required String prompt,
     required double durationSec,
@@ -4897,7 +5211,18 @@ $transcriptStr
         if (tpl.isCliLocal && File(tpl.localHtmlFilePath!).existsSync()) {
           final rawCliHtml =
               await File(tpl.localHtmlFilePath!).readAsString(encoding: utf8);
-          return (html: rawCliHtml, usedGemini: false);
+          final preparedCliHtml = _prepareCliTemplateHtml(
+            rawHtml: rawCliHtml,
+            templateName: tpl.name,
+            sourceFilePath: tpl.localHtmlFilePath!,
+            prompt: _formatCuePromptForTemplate(cue, tpl),
+            durationSec: cue.durationSec,
+            width: width,
+            height: height,
+            fps: fps,
+            greenScreenBg: true,
+          );
+          return (html: preparedCliHtml, usedGemini: false);
         }
         final tplPrompt = _formatCuePromptForTemplate(cue, tpl);
         final tplHtml = buildCatalogTemplateHtml(
@@ -4945,7 +5270,6 @@ STRICT RULES:
    - ${useGsapPhysics ? 'Include `<script src="./gsap.min.js"></script>` in `<head>` and call `gsap.ticker.lagSmoothing(0);`. Use `gsap.timeline()` with `back.out(1.6)` entrance in first 0.55s, lively animated counter/bar growth/checkmarks during mid section, and clean slide/scale exit in final 0.45s.' : 'Use pure deterministic CSS `@keyframes` for smooth pop/slide entrance, bar growth, and clean exit in final 0.45s.'}
    - Include a crisp flat inline SVG icon matching the topic ("${plan.videoTopic}").
    - NEVER use external images, external fonts, Math.random(), or setInterval.
-7. BIG & READABLE (CRITICAL): the graphic must fill its zone confidently (card width = the full zone max-width). Title font-size >= ${(width / 1920 * 46).round()}px, subtitle >= ${(width / 1920 * 28).round()}px, big numbers >= ${(width / 1920 * 96).round()}px, icons >= ${(width / 1920 * 64).round()}px. No tiny text, no tiny cards.
 
 B-ROLL SPEC:
 - Video Topic: ${plan.videoTopic}
