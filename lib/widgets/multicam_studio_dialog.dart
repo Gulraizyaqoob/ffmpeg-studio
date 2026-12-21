@@ -514,9 +514,11 @@ class _MultiCamStudioDialogState extends State<_MultiCamStudioDialog> {
       _busyProgress = 0.08;
       _statusText = _aiDirectorMode == 'gemini'
           ? 'Gemini Vision AI Director: Extracting Multi-Cam frames & watching speakers...'
-          : _aiDirectorMode == 'hybrid'
-              ? 'Hybrid AI Director: Analyzing Speaker Mics + Face/Mouth Motion across ${_cameras.length} cameras...'
-              : 'Audio Mic AI: Analyzing speaker loudness across ${_cameras.length} cameras...';
+          : _aiDirectorMode == 'lipsync'
+              ? 'Offline Lip-Sync AI: Tracking 4 FPS face & mouth movement across ${_cameras.length} cameras...'
+              : _aiDirectorMode == 'hybrid'
+                  ? 'Hybrid AI Director: Analyzing Speaker Mics + Face/Mouth Motion across ${_cameras.length} cameras...'
+                  : 'Audio Mic AI: Analyzing speaker loudness across ${_cameras.length} cameras...';
     });
 
     try {
@@ -551,7 +553,9 @@ class _MultiCamStudioDialogState extends State<_MultiCamStudioDialog> {
           cameraMicPaths: _cameras.map((c) => c.micPath).toList(),
           cameraMicOffsetsSec: _cameras.map((c) => c.micOffsetSec).toList(),
           gridProxyPath: _gridProxyPath,
-          useVisualMotion: _aiDirectorMode == 'hybrid',
+          useVisualMotion:
+              _aiDirectorMode == 'hybrid' || _aiDirectorMode == 'lipsync',
+          lipSyncOnly: _aiDirectorMode == 'lipsync',
           totalDurationSec: _totalDurationSec,
           minHoldSec: _aiMinHoldSec,
           sensitivity: _aiSensitivity,
@@ -567,9 +571,11 @@ class _MultiCamStudioDialogState extends State<_MultiCamStudioDialog> {
       if (!mounted) return;
       final modeTag = _aiDirectorMode == 'gemini'
           ? 'Gemini Vision AI'
-          : _aiDirectorMode == 'hybrid'
-              ? 'Hybrid Mic+Face AI'
-              : 'Audio Mic AI';
+          : _aiDirectorMode == 'lipsync'
+              ? 'Offline Lip-Sync AI'
+              : _aiDirectorMode == 'hybrid'
+                  ? 'Hybrid Mic+Face AI'
+                  : 'Audio Mic AI';
 
       setState(() {
         _cuts
@@ -1541,6 +1547,13 @@ class _MultiCamStudioDialogState extends State<_MultiCamStudioDialog> {
                                       color: const Color(0xFF06B6D4),
                                     ),
                                     _aiModePill(
+                                      modeId: 'lipsync',
+                                      label: 'Lip-Sync',
+                                      tooltip:
+                                          '100% Offline Face/Mouth Movement AI (Best when all cameras share 1 mic or have NO audio!)',
+                                      color: const Color(0xFFEC4899),
+                                    ),
+                                    _aiModePill(
                                       modeId: 'audio',
                                       label: 'Mic Only',
                                       tooltip:
@@ -1612,9 +1625,11 @@ class _MultiCamStudioDialogState extends State<_MultiCamStudioDialog> {
                                   style: ElevatedButton.styleFrom(
                                     backgroundColor: _aiDirectorMode == 'gemini'
                                         ? const Color(0xFFA855F7)
-                                        : _aiDirectorMode == 'hybrid'
-                                            ? const Color(0xFF0891B2)
-                                            : const Color(0xFF16A34A),
+                                        : _aiDirectorMode == 'lipsync'
+                                            ? const Color(0xFFDB2777)
+                                            : _aiDirectorMode == 'hybrid'
+                                                ? const Color(0xFF0891B2)
+                                                : const Color(0xFF16A34A),
                                     foregroundColor: Colors.white,
                                     padding:
                                         const EdgeInsets.symmetric(vertical: 8),
@@ -1630,9 +1645,11 @@ class _MultiCamStudioDialogState extends State<_MultiCamStudioDialog> {
                                   label: Text(
                                     _aiDirectorMode == 'gemini'
                                         ? '2. Direct Cuts with Gemini Vision AI'
-                                        : _aiDirectorMode == 'hybrid'
-                                            ? '2. Auto-Cut (Mic + Face Motion AI)'
-                                            : '2. Auto-Cut (Audio Mic AI)',
+                                        : _aiDirectorMode == 'lipsync'
+                                            ? '2. Auto-Cut (Offline Lip-Sync AI)'
+                                            : _aiDirectorMode == 'hybrid'
+                                                ? '2. Auto-Cut (Mic + Face Motion AI)'
+                                                : '2. Auto-Cut (Audio Mic AI)',
                                     style: const TextStyle(
                                         fontSize: 11.2,
                                         fontWeight: FontWeight.bold),
