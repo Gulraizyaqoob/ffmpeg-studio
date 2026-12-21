@@ -17,6 +17,7 @@ class KeyframePoint {
   final double maskSize;
   final double maskX;
   final double maskY;
+  final double maskRadius;
 
   KeyframePoint({
     required this.timeSec,
@@ -29,20 +30,33 @@ class KeyframePoint {
     this.maskSize = 0.65,
     this.maskX = 0.5,
     this.maskY = 0.5,
+    this.maskRadius = 0.20,
   });
 }
 
 /// Advanced Effects Data (Keyframes, Chroma Key, Blending Modes, Masks, Blur) per Clip/Layer
 class AdvancedEffectsData {
   String blendMode;
-  String maskType;
+  String maskType; // 'none', 'rectangle', 'rounded_rect', 'circle', 'split_h', 'split_v'
   double maskSize;
   double maskX;
   double maskY;
+  double maskRadius; // 0.0 .. 0.50 (normalized corner radius for rounded_rect)
   double maskFeather;
   bool maskInvert;
   String blurType;
   double blurStrength;
+
+  // Non-Destructive Video / Image Crop (0.0 .. 0.48 per side)
+  double cropLeft;
+  double cropRight;
+  double cropTop;
+  double cropBottom;
+  bool cropZoomFill; // true = zoom remaining cropped area to fill frame
+
+  // Photoshop-Style Clipping Mask (Shape / PNG Image / Text layer holds this video inside!)
+  String? clippingMaskLayerId;
+  bool clippingMaskInvert;
 
   // Chroma Key (Green / Blue Screen Removal)
   bool chromaKeyEnabled;
@@ -62,10 +76,18 @@ class AdvancedEffectsData {
     this.maskSize = 0.65,
     this.maskX = 0.5,
     this.maskY = 0.5,
+    this.maskRadius = 0.20,
     this.maskFeather = 5.0,
     this.maskInvert = false,
     this.blurType = 'gaussian',
     this.blurStrength = 0.0,
+    this.cropLeft = 0.0,
+    this.cropRight = 0.0,
+    this.cropTop = 0.0,
+    this.cropBottom = 0.0,
+    this.cropZoomFill = false,
+    this.clippingMaskLayerId,
+    this.clippingMaskInvert = false,
     this.chromaKeyEnabled = false,
     this.chromaKeyColor = 'green',
     this.chromaSimilarity = 0.25,
@@ -75,9 +97,20 @@ class AdvancedEffectsData {
     List<KeyframePoint>? keyframes,
   }) : keyframes = keyframes ?? [];
 
+  bool get hasCrop =>
+      cropLeft > 0.002 ||
+      cropRight > 0.002 ||
+      cropTop > 0.002 ||
+      cropBottom > 0.002;
+
+  bool get hasClippingMask =>
+      clippingMaskLayerId != null && clippingMaskLayerId!.isNotEmpty;
+
   bool get hasAnyActiveEffect =>
       chromaKeyEnabled ||
       maskType != 'none' ||
+      hasCrop ||
+      hasClippingMask ||
       blurStrength > 0.1 ||
       blendMode != 'normal' ||
       keyframes.isNotEmpty;
@@ -88,10 +121,18 @@ class AdvancedEffectsData {
     maskSize = 0.65;
     maskX = 0.5;
     maskY = 0.5;
+    maskRadius = 0.20;
     maskFeather = 5.0;
     maskInvert = false;
     blurType = 'gaussian';
     blurStrength = 0.0;
+    cropLeft = 0.0;
+    cropRight = 0.0;
+    cropTop = 0.0;
+    cropBottom = 0.0;
+    cropZoomFill = false;
+    clippingMaskLayerId = null;
+    clippingMaskInvert = false;
     chromaKeyEnabled = false;
     chromaKeyColor = 'green';
     chromaSimilarity = 0.25;
@@ -111,6 +152,26 @@ class EffectsStore {
   }
 
   static void remove(String id) => _items.remove(id);
+
+  /// Finds the video clip/layer ID currently clipped by [maskLayerId], if any.
+  static String? findTargetIdUsingMaskLayer(String maskLayerId) {
+    for (final entry in _items.entries) {
+      if (entry.value.clippingMaskLayerId == maskLayerId) {
+        return entry.key;
+      }
+    }
+    return null;
+  }
+
+  /// Releases [maskLayerId] from any clip/layer using it as a Clipping Mask.
+  static void releaseMaskLayer(String maskLayerId) {
+    for (final fx in _items.values) {
+      if (fx.clippingMaskLayerId == maskLayerId) {
+        fx.clippingMaskLayerId = null;
+        fx.clippingMaskInvert = false;
+      }
+    }
+  }
 }
 
 class PropertiesPanel extends StatefulWidget {
@@ -146,6 +207,9 @@ class PropertiesPanel extends StatefulWidget {
   final void Function(TimelineLayer nestLayer)? onUnnestLayer;
   final void Function(TimelineLayer nestLayer, String childId)?
       onExtractFromNest;
+  final List<TimelineLayer> availableMaskLayers;
+  final void Function(TimelineLayer maskLayer)? onUseLayerAsClippingMask;
+  final void Function(String targetOrMaskId)? onReleaseClippingMask;
 
   const PropertiesPanel({
     super.key,
@@ -179,6 +243,9 @@ class PropertiesPanel extends StatefulWidget {
     this.getLayerFontFamily,
     this.onUnnestLayer,
     this.onExtractFromNest,
+    this.availableMaskLayers = const [],
+    this.onUseLayerAsClippingMask,
+    this.onReleaseClippingMask,
   });
 
   @override
@@ -194,10 +261,12 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
   // Collapsible Accordion state per card key
   final Map<String, bool> _expandedCards = {
     'clip_transform': true,
+    'crop': true,
     'clip_speed': true,
     'clip_audio': true,
     'keyframes': true,
     'chroma_key': true,
+    'clipping_mask': true,
     'mask': true,
     'blend': false,
     'blur': false,
@@ -272,6 +341,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
       maskSize: fx.maskSize,
       maskX: fx.maskX,
       maskY: fx.maskY,
+      maskRadius: fx.maskRadius,
     );
   }
 
@@ -306,6 +376,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
       maskSize: fx.maskSize,
       maskX: fx.maskX,
       maskY: fx.maskY,
+      maskRadius: fx.maskRadius,
     ));
     fx.keyframes.sort((a, b) => a.timeSec.compareTo(b.timeSec));
     widget.onChanged();
@@ -948,6 +1019,158 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     );
   }
 
+  /// Non-Destructive Video / Image Crop Card (Left, Right, Top, Bottom + Presets + Zoom to Fill)
+  Widget _buildCropCard(AdvancedEffectsData fx) {
+    Widget presetChip(
+      String label, {
+      required double l,
+      required double r,
+      required double t,
+      required double b,
+      bool? zoom,
+    }) {
+      return Expanded(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2),
+          child: InkWell(
+            onTap: widget.isProcessing
+                ? null
+                : () {
+                    fx.cropLeft = l;
+                    fx.cropRight = r;
+                    fx.cropTop = t;
+                    fx.cropBottom = b;
+                    if (zoom != null) fx.cropZoomFill = zoom;
+                    widget.onChanged();
+                  },
+            borderRadius: BorderRadius.circular(5),
+            child: Container(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: const Color(0xFF0A101F),
+                borderRadius: BorderRadius.circular(5),
+                border: Border.all(color: Colors.white.withAlpha(24)),
+              ),
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 9.5,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.white70,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return _collapsibleCard(
+      cardKey: 'crop',
+      title: 'Crop Video (Left / Right / Top / Bottom)',
+      icon: Icons.crop_rounded,
+      accent: const Color(0xFF38BDF8),
+      isActive: fx.hasCrop,
+      badgeText: fx.hasCrop ? 'CROPPED' : null,
+      onResetCard: () {
+        fx.cropLeft = 0.0;
+        fx.cropRight = 0.0;
+        fx.cropTop = 0.0;
+        fx.cropBottom = 0.0;
+        fx.cropZoomFill = false;
+        widget.onChanged();
+      },
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              presetChip('Split L', l: 0.0, r: 0.50, t: 0.0, b: 0.0, zoom: false),
+              presetChip('Split R', l: 0.50, r: 0.0, t: 0.0, b: 0.0, zoom: false),
+              presetChip('1:1 Sq', l: 0.22, r: 0.22, t: 0.0, b: 0.0),
+              presetChip('Cinema', l: 0.0, r: 0.0, t: 0.12, b: 0.12),
+            ],
+          ),
+          const SizedBox(height: 8),
+          _sliderRow(
+            label: 'Crop Left',
+            valueText: '${(fx.cropLeft * 100).round()}%',
+            value: fx.cropLeft,
+            defaultValue: 0.0,
+            min: 0.0,
+            max: 0.80,
+            divisions: 80,
+            activeColor: const Color(0xFF38BDF8),
+            onChangedVal: (v) {
+              fx.cropLeft = v.clamp(0.0, (0.90 - fx.cropRight).clamp(0.0, 0.85)).toDouble();
+              widget.onChanged();
+            },
+          ),
+          _sliderRow(
+            label: 'Crop Right',
+            valueText: '${(fx.cropRight * 100).round()}%',
+            value: fx.cropRight,
+            defaultValue: 0.0,
+            min: 0.0,
+            max: 0.80,
+            divisions: 80,
+            activeColor: const Color(0xFF38BDF8),
+            onChangedVal: (v) {
+              fx.cropRight = v.clamp(0.0, (0.90 - fx.cropLeft).clamp(0.0, 0.85)).toDouble();
+              widget.onChanged();
+            },
+          ),
+          _sliderRow(
+            label: 'Crop Top',
+            valueText: '${(fx.cropTop * 100).round()}%',
+            value: fx.cropTop,
+            defaultValue: 0.0,
+            min: 0.0,
+            max: 0.80,
+            divisions: 80,
+            activeColor: const Color(0xFFA855F7),
+            onChangedVal: (v) {
+              fx.cropTop = v.clamp(0.0, (0.90 - fx.cropBottom).clamp(0.0, 0.85)).toDouble();
+              widget.onChanged();
+            },
+          ),
+          _sliderRow(
+            label: 'Crop Bottom',
+            valueText: '${(fx.cropBottom * 100).round()}%',
+            value: fx.cropBottom,
+            defaultValue: 0.0,
+            min: 0.0,
+            max: 0.80,
+            divisions: 80,
+            activeColor: const Color(0xFFA855F7),
+            onChangedVal: (v) {
+              fx.cropBottom = v.clamp(0.0, (0.90 - fx.cropTop).clamp(0.0, 0.85)).toDouble();
+              widget.onChanged();
+            },
+          ),
+          if (fx.hasCrop) ...[
+            const SizedBox(height: 4),
+            StudioCompactToggle(
+              label: 'Zoom to Fill (Remove Black Borders)',
+              subtitle: 'OFF = keep position (great for Split-Screen podcasts)',
+              value: fx.cropZoomFill,
+              activeColor: const Color(0xFF38BDF8),
+              enabled: !widget.isProcessing,
+              boxed: true,
+              onChanged: (v) {
+                fx.cropZoomFill = v;
+                widget.onChanged();
+              },
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   /// Reusable Effects Tab: Keyframes, Chroma Key, Mask & Mask Keyframes, Blending Mode & Blur
   Widget _buildEffectsTabContent({
     required String itemId,
@@ -1117,20 +1340,22 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
           ),
         ),
 
-        // 3. MASK & MASK KEYFRAMES
+        // 3. MASK & MASK KEYFRAMES (Includes Rounded Rectangle Corner Radius!)
         _collapsibleCard(
           cardKey: 'mask',
           title: 'Mask & Mask Keyframes',
           icon: Icons.crop_free_rounded,
           accent: const Color(0xFF06B6D4),
           isActive: fx.maskType != 'none',
-          badgeText:
-              fx.maskType != 'none' ? fx.maskType.toUpperCase() : null,
+          badgeText: fx.maskType == 'rounded_rect'
+              ? 'ROUNDED'
+              : (fx.maskType != 'none' ? fx.maskType.toUpperCase() : null),
           onResetCard: () {
             fx.maskType = 'none';
             fx.maskSize = 0.65;
             fx.maskX = 0.5;
             fx.maskY = 0.5;
+            fx.maskRadius = 0.20;
             fx.maskFeather = 5.0;
             fx.maskInvert = false;
             widget.onChanged();
@@ -1139,14 +1364,26 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               DropdownButtonFormField<String>(
-                value: fx.maskType,
+                value: const [
+                  'none',
+                  'rectangle',
+                  'rounded_rect',
+                  'circle',
+                  'split_h',
+                  'split_v',
+                ].contains(fx.maskType)
+                    ? fx.maskType
+                    : 'none',
                 isDense: true,
                 style: const TextStyle(fontSize: 11.5, color: Colors.white),
                 decoration: const InputDecoration(labelText: 'Mask Shape'),
                 items: const [
                   DropdownMenuItem(value: 'none', child: Text('None')),
                   DropdownMenuItem(
-                      value: 'rectangle', child: Text('Rectangle Mask')),
+                      value: 'rectangle', child: Text('Rectangle Mask (Sharp)')),
+                  DropdownMenuItem(
+                      value: 'rounded_rect',
+                      child: Text('Rounded Rectangle Mask (Soft Corners)')),
                   DropdownMenuItem(
                       value: 'circle', child: Text('Circle / Oval Mask')),
                   DropdownMenuItem(
@@ -1180,7 +1417,30 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                     widget.onChanged();
                   },
                 ),
-                if (fx.maskType == 'rectangle' || fx.maskType == 'circle') ...[
+                if (fx.maskType == 'rounded_rect')
+                  _sliderRow(
+                    label: 'Corner Radius (Roundness)',
+                    valueText: '${(fx.maskRadius * 200).round()}%',
+                    value: fx.maskRadius,
+                    defaultValue: 0.20,
+                    min: 0.0,
+                    max: 0.50,
+                    editMin: 0.0,
+                    editMax: 0.50,
+                    editScale: 200.0,
+                    divisions: 50,
+                    keyframeActive: hasKfNow,
+                    onKeyframeTap: kfAction,
+                    activeColor: const Color(0xFF22D3EE),
+                    onChangedVal: (v) {
+                      fx.maskRadius = v.clamp(0.0, 0.50).toDouble();
+                      syncKf();
+                      widget.onChanged();
+                    },
+                  ),
+                if (fx.maskType == 'rectangle' ||
+                    fx.maskType == 'rounded_rect' ||
+                    fx.maskType == 'circle') ...[
                   _sliderRow(
                     label: 'Mask Position X',
                     valueText: '${(fx.maskX * 100).round()}%',
@@ -1260,6 +1520,123 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
             ],
           ),
         ),
+
+        // 3B. PHOTOSHOP-STYLE CLIPPING MASK (Put Video Inside Shape, PNG Image, or Text!)
+        () {
+          final eligibleMasks = widget.availableMaskLayers
+              .where((l) =>
+                  l.id != itemId &&
+                  (l.type == 'shape' || l.type == 'image' || l.type == 'text'))
+              .toList();
+          final currentMaskId = (fx.clippingMaskLayerId != null &&
+                  eligibleMasks.any((l) => l.id == fx.clippingMaskLayerId))
+              ? fx.clippingMaskLayerId!
+              : '';
+          final isMasked = currentMaskId.isNotEmpty;
+          return _collapsibleCard(
+            cardKey: 'clipping_mask',
+            title: 'Clipping Mask (Photoshop Style)',
+            icon: Icons.filter_center_focus_rounded,
+            accent: const Color(0xFFEC4899),
+            isActive: isMasked,
+            badgeText: isMasked ? 'CLIPPED' : null,
+            onResetCard: () {
+              fx.clippingMaskLayerId = null;
+              fx.clippingMaskInvert = false;
+              widget.onChanged();
+            },
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (eligibleMasks.isEmpty)
+                  const Text(
+                    'Add a Shape, PNG Image, or Text layer above this video on the timeline — then pick it here (or right-click it on the timeline) to put this video inside it!',
+                    style: TextStyle(fontSize: 10.5, color: Colors.white60, height: 1.35),
+                  )
+                else ...[
+                  DropdownButtonFormField<String>(
+                    value: currentMaskId,
+                    isDense: true,
+                    isExpanded: true,
+                    style: const TextStyle(fontSize: 11.5, color: Colors.white),
+                    decoration: const InputDecoration(
+                      labelText: 'Clip Video Inside Layer',
+                    ),
+                    items: [
+                      const DropdownMenuItem(
+                        value: '',
+                        child: Text('None (Full Video)'),
+                      ),
+                      for (final ml in eligibleMasks)
+                        DropdownMenuItem(
+                          value: ml.id,
+                          child: Text(
+                            '[${ml.type.toUpperCase()}] ${ml.name}',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                    ],
+                    onChanged: widget.isProcessing
+                        ? null
+                        : (v) {
+                            final picked = (v == null || v.isEmpty) ? null : v;
+                            if (picked != null) {
+                              EffectsStore.releaseMaskLayer(picked);
+                            }
+                            fx.clippingMaskLayerId = picked;
+                            if (picked == null) {
+                              fx.clippingMaskInvert = false;
+                            }
+                            widget.onChanged();
+                          },
+                  ),
+                  if (isMasked) ...[
+                    const SizedBox(height: 8),
+                    StudioCompactToggle(
+                      label: 'Invert Clipping Mask (Punch Hole)',
+                      subtitle: 'Hides video inside the shape/text instead',
+                      value: fx.clippingMaskInvert,
+                      activeColor: const Color(0xFFEC4899),
+                      enabled: !widget.isProcessing,
+                      boxed: true,
+                      onChanged: (v) {
+                        fx.clippingMaskInvert = v;
+                        widget.onChanged();
+                      },
+                    ),
+                    const SizedBox(height: 6),
+                    OutlinedButton.icon(
+                      onPressed: widget.isProcessing
+                          ? null
+                          : () {
+                              if (widget.onReleaseClippingMask != null) {
+                                widget.onReleaseClippingMask!(itemId);
+                              } else {
+                                fx.clippingMaskLayerId = null;
+                                fx.clippingMaskInvert = false;
+                                widget.onChanged();
+                              }
+                            },
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFFF472B6),
+                        side: BorderSide(
+                            color: const Color(0xFFEC4899).withAlpha(135)),
+                      ),
+                      icon: const Icon(Icons.link_off_rounded, size: 13.5),
+                      label: const Text('Release Clipping Mask',
+                          style: TextStyle(fontSize: 11)),
+                    ),
+                    const SizedBox(height: 5),
+                    const Text(
+                      'Tip: Drag the Shape/Text/Image on Preview to move the mask window, or adjust Video Scale & X/Y to pan inside it.',
+                      style: TextStyle(fontSize: 9.5, color: Colors.white54),
+                    ),
+                  ],
+                ],
+              ],
+            ),
+          );
+        }(),
 
         // 4. BLENDING MODES
         _collapsibleCard(
@@ -2718,6 +3095,87 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
           ),
         ),
 
+        if ((isShape || isText || layer.type == 'image') &&
+            (widget.onUseLayerAsClippingMask != null ||
+                widget.onReleaseClippingMask != null))
+          () {
+            final clippedTargetId =
+                EffectsStore.findTargetIdUsingMaskLayer(layer.id);
+            final isMaskActive = clippedTargetId != null;
+            return Container(
+              margin: const EdgeInsets.only(bottom: 7),
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+              decoration: BoxDecoration(
+                color: isMaskActive
+                    ? const Color(0xFFEC4899).withAlpha(28)
+                    : const Color(0xFF0F172A),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: isMaskActive
+                      ? const Color(0xFFEC4899).withAlpha(150)
+                      : Colors.white.withAlpha(20),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.filter_center_focus_rounded,
+                    size: 14.5,
+                    color: isMaskActive
+                        ? const Color(0xFFF472B6)
+                        : const Color(0xFF22D3EE),
+                  ),
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      isMaskActive
+                          ? '↳ Active Clipping Mask (Video Inside)'
+                          : 'Photoshop Clipping Mask',
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.bold,
+                        color: isMaskActive
+                            ? const Color(0xFFFBCFE8)
+                            : Colors.white70,
+                      ),
+                    ),
+                  ),
+                  if (isMaskActive)
+                    TextButton(
+                      onPressed: widget.isProcessing
+                          ? null
+                          : () => widget.onReleaseClippingMask?.call(layer.id),
+                      style: TextButton.styleFrom(
+                        foregroundColor: Colors.redAccent,
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 4),
+                        minimumSize: Size.zero,
+                      ),
+                      child: const Text('Release',
+                          style: TextStyle(
+                              fontSize: 10.5, fontWeight: FontWeight.bold)),
+                    )
+                  else
+                    ElevatedButton(
+                      onPressed: widget.isProcessing
+                          ? null
+                          : () => widget.onUseLayerAsClippingMask?.call(layer),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFFEC4899),
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 4),
+                        minimumSize: Size.zero,
+                      ),
+                      child: const Text('Clip Video Inside',
+                          style: TextStyle(
+                              fontSize: 10.5, fontWeight: FontWeight.bold)),
+                    ),
+                ],
+              ),
+            );
+          }(),
+
         if (!isAudio && !isNest)
           _subTabBar(
             currentIndex: _layerSubTab,
@@ -3473,6 +3931,9 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
               ),
             ),
 
+          if (layer.type == 'video' || layer.type == 'image')
+            _buildCropCard(fx),
+
           _collapsibleCard(
             cardKey: 'layer_timing',
             title: 'Layer Timing (${layer.type.toUpperCase()})',
@@ -3811,6 +4272,8 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
               ],
             ),
           ),
+
+          _buildCropCard(fx),
 
           _collapsibleCard(
             cardKey: 'clip_speed',
