@@ -327,6 +327,11 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
         fps: _fps,
         namePrefix: 'hf_${_selectedTemplate.layoutEngine}',
         removeGreenScreen: _greenScreenBg,
+        sourceDirPath: (!useCustomHtml &&
+                !_useGeminiRemix &&
+                _selectedTemplate.isCliLocal)
+            ? p.dirname(_selectedTemplate.localHtmlFilePath!)
+            : null,
         onProgress: (msg, prog) {
           if (!mounted) return;
           setState(() {
@@ -1635,15 +1640,6 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
               style: TextStyle(fontSize: 8.8, color: Color(0xFFC4B5FD)),
             ),
           ),
-                if (_cartoonArtStyle == 'illustrated')
-          const Padding(
-            padding: EdgeInsets.only(top: 5),
-            child: Text(
-              'Illustrated mode: Gemini paints each scene as a picture; camera, light & sparkles move. '
-              'Characters do NOT move arms/legs. Needs a Gemini API key (image generation).',
-              style: TextStyle(fontSize: 8.8, color: Color(0xFFC4B5FD)),
-            ),
-          ),
         const SizedBox(height: 8),
 
         // 1B. IN-APP GEMINI AI STORY WRITER (Write 1-Min Story right inside the app!)
@@ -2503,6 +2499,16 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
             });
           }
 
+          String? brollCliSourceDir;
+          if (cue.templateId != null && cue.templateId!.isNotEmpty) {
+            final matchedCli = _cliTemplates
+                .where((t) => t.id == cue.templateId && t.isCliLocal)
+                .firstOrNull;
+            if (matchedCli != null) {
+              brollCliSourceDir = p.dirname(matchedCli.localHtmlFilePath!);
+            }
+          }
+
           final movPath = await HyperFramesService.renderHtmlToVideo(
             htmlContent: gen.html,
             durationSec: cue.durationSec,
@@ -2511,6 +2517,7 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
             fps: _fps,
             namePrefix: 'broll_${cue.index.toString().padLeft(2, '0')}_${cue.brollType}',
             removeGreenScreen: true, // Always 100% Transparent RGBA .mov for V2!
+            sourceDirPath: brollCliSourceDir,
             onProgress: (msg, prog) {
               if (!mounted) return;
               final overall =
@@ -3712,43 +3719,6 @@ class _HyperFramesCardState extends State<HyperFramesCard> {
                     ),
                   ),
               ],
-            ),
-                        const SizedBox(height: 6),
-            InkWell(
-              onTap: busy
-                  ? null
-                  : () {
-                      setState(() {
-                        HyperFramesService.useHyperFramesSkill =
-                            !HyperFramesService.useHyperFramesSkill;
-                        HyperFramesService.saveProSettings();
-                      });
-                    },
-              borderRadius: BorderRadius.circular(5),
-              child: Row(
-                children: [
-                  Icon(
-                    HyperFramesService.useHyperFramesSkill
-                        ? Icons.check_box_rounded
-                        : Icons.check_box_outline_blank_rounded,
-                    size: 14,
-                    color: HyperFramesService.useHyperFramesSkill
-                        ? const Color(0xFF4ADE80)
-                        : Colors.white54,
-                  ),
-                  const SizedBox(width: 5),
-                  const Expanded(
-                    child: Text(
-                      'HyperFrames Skill + Auto-Fix + Consistent Characters',
-                      style: TextStyle(
-                        fontSize: 9.2,
-                        fontWeight: FontWeight.w600,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
             ),
             const SizedBox(height: 6),
             InkWell(
