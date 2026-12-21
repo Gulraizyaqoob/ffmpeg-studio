@@ -182,12 +182,21 @@ class FFmpegService {
   static String gpuMode = 'cpu'; // 'cpu', 'nvenc', 'qsv'
   static bool _gpuAutoChecked = false;
   static bool _cancelRequested = false;
+  static int _taskGeneration = 0;
   static Process? _activeProcess;
 
   static bool get isCancelRequested => _cancelRequested;
+  static bool get isTaskRunning => _activeProcess != null;
+
+  static String get defaultFontPath {
+    if (Platform.isWindows) return r'C:\Windows\Fonts\arial.ttf';
+    if (Platform.isMacOS) return '/System/Library/Fonts/Supplemental/Arial.ttf';
+    return '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf';
+  }
 
   /// Immediately stops any active FFmpeg Export / Render / Merge / Emoji-Prep task!
   static void cancelActiveTask() {
+    _taskGeneration++;
     _cancelRequested = true;
     final proc = _activeProcess;
     _activeProcess = null;
@@ -204,6 +213,7 @@ class FFmpegService {
   }
 
   static void resetCancelFlag() {
+    _taskGeneration++;
     _cancelRequested = false;
   }
 
@@ -238,7 +248,8 @@ class FFmpegService {
 
   static String get ffmpegPath {
     final exeDir = p.dirname(Platform.resolvedExecutable);
-    final bundled = p.join(exeDir, 'ffmpeg.exe');
+    final exeName = Platform.isWindows ? 'ffmpeg.exe' : 'ffmpeg';
+    final bundled = p.join(exeDir, exeName);
     if (File(bundled).existsSync()) return bundled;
     return 'ffmpeg';
   }
@@ -275,11 +286,72 @@ class FFmpegService {
     return gpuMode;
   }
 
-  static String _outPath(String inputPath, String suffix, [String? newExt]) {
+  /// Ensures user exports never silently overwrite an existing file on disk.
+  static String uniqueOutputPath(
+    String desiredPath, {
+    bool avoidOverwrite = true,
+  }) {
+    if (!avoidOverwrite || !File(desiredPath).existsSync()) {
+      return desiredPath;
+    }
+    final dir = p.dirname(desiredPath);
+    final base = p.basenameWithoutExtension(desiredPath);
+    final ext = p.extension(desiredPath);
+    for (int idx = 2; idx <= 9999; idx++) {
+      final candidate = p.join(dir, '${base}_$idx$ext');
+      if (!File(candidate).existsSync()) return candidate;
+    }
+    final stamp = DateTime.now().millisecondsSinceEpoch;
+    return p.join(dir, '${base}_$stamp$ext');
+  }
+
+  /// Chains FFmpeg `atempo` filters safely for any speed in 0.25x .. 4.0x.
+  static String buildAtempoFilterChain(double speed) {
+    double rem = speed.clamp(0.25, 4.0).toDouble();
+    final parts = <String>[];
+    while (rem > 2.0 + 0.0001) {
+      parts.add('atempo=2.0');
+      rem /= 2.0;
+    }
+    while (rem < 0.5 - 0.0001) {
+      parts.add('atempo=0.5');
+      rem /= 0.5;
+    }
+    parts.add('atempo=${rem.toStringAsFixed(4)}');
+    return parts.join(',');
+  }
+
+  /// Maps a timeline timestamp `t` into the stitched V1 stream when xfade transitions overlap clips.
+  static double mapTimeThroughTransitionOverlaps(
+    double t,
+    List<({double seamSec, double overlapSec})> overlaps,
+  ) {
+    double shifted = t;
+    for (final ov in overlaps) {
+      if (t >= ov.seamSec) {
+        shifted -= ov.overlapSec;
+      } else if (t > ov.seamSec - ov.overlapSec) {
+        final frac = ((t - (ov.seamSec - ov.overlapSec)) / ov.overlapSec)
+            .clamp(0.0, 1.0);
+        shifted -= ov.overlapSec * frac;
+      }
+    }
+    return shifted.clamp(0.0, 359999.0).toDouble();
+  }
+
+  static String _outPath(
+    String inputPath,
+    String suffix, [
+    String? newExt,
+    bool avoidOverwrite = true,
+  ]) {
     final dir = customOutputDir ?? p.dirname(inputPath);
     final base = p.basenameWithoutExtension(inputPath);
     final ext = newExt ?? p.extension(inputPath);
-    return p.join(dir, '$base$suffix$ext');
+    return uniqueOutputPath(
+      p.join(dir, '$base$suffix$ext'),
+      avoidOverwrite: avoidOverwrite,
+    );
   }
 
   static String _toFfmpegColor(String raw) {
@@ -1390,8 +1462,15 @@ class FFmpegService {
     double? totalDurationSec,
     void Function(double progress)? onProgress,
   }) async {
+    final int runGen = _taskGeneration;
     if (_cancelRequested) throw Exception('Cancelled');
     final process = await Process.start(ffmpegPath, args);
+    if (_cancelRequested || runGen != _taskGeneration) {
+      try {
+        process.kill(ProcessSignal.sigkill);
+      } catch (_) {}
+      throw Exception('Cancelled');
+    }
     _activeProcess = process;
     // Drain stdout asynchronously so FFmpeg can NEVER deadlock on a full Windows pipe buffer!
     final stdoutDrain = process.stdout.drain<void>().catchError((_) {});
@@ -1402,7 +1481,7 @@ class FFmpegService {
       await for (final line in process.stderr
           .transform(const Utf8Decoder(allowMalformed: true))
           .transform(const LineSplitter())) {
-        if (_cancelRequested) {
+        if (_cancelRequested || runGen != _taskGeneration) {
           try {
             process.kill(ProcessSignal.sigkill);
           } catch (_) {}
@@ -1424,7 +1503,9 @@ class FFmpegService {
 
       final code = await process.exitCode;
       await stdoutDrain;
-      if (_cancelRequested) throw Exception('Cancelled');
+      if (_cancelRequested || runGen != _taskGeneration) {
+        throw Exception('Cancelled');
+      }
       if (code != 0) {
         // Auto-fallback for legacy FFmpeg (<7.0) if `-/filter_complex` is unrecognized
         if (code == -1414549496 && args.contains('-/filter_complex')) {
@@ -2226,14 +2307,16 @@ class FFmpegService {
     return outPath;
   }
 
-  /// Batch Runner
+  /// Batch Runner (resets cancel flag and stops cleanly if cancelled mid-batch)
   static Future<List<String>> runBatch(
     List<String> inputs,
     Future<String> Function(String path) singleTask, {
     void Function(int current, int total, String fileName)? onProgress,
   }) async {
+    resetCancelFlag();
     final outputs = <String>[];
     for (int i = 0; i < inputs.length; i++) {
+      if (_cancelRequested) throw Exception('Cancelled');
       onProgress?.call(i + 1, inputs.length, p.basename(inputs[i]));
       final out = await singleTask(inputs[i]);
       outputs.add(out);
@@ -2511,8 +2594,15 @@ class FFmpegService {
     String aspectFitMode = 'fit',
     double? baseClipDurationSec,
     double baseClipTrimStartSec = 0.0,
+    double baseClipSpeed = 1.0,
+    double baseClipStartOffsetSec = 0.0,
+    double baseClipScale = 1.0,
+    double baseClipRotation = 0.0,
+    double baseClipOpacity = 1.0,
     bool baseAudioMuted = false,
     double baseAudioVolume = 1.0,
+    double baseAudioFadeInSec = 0.0,
+    double baseAudioFadeOutSec = 0.0,
     AdvancedEffectsData? clipEffects,
     double brightness = 0.0,
     double contrast = 1.0,
@@ -2532,36 +2622,57 @@ class FFmpegService {
     double fadeOutSec = 0.0,
     String fadeColor = 'black',
     String? customOutputPath,
+    bool avoidOverwrite = true,
     void Function(double progress)? onProgress,
     void Function(String status)? onStatus,
   }) async {
-    _cancelRequested = false;
+    resetCancelFlag();
     final isBaseImage = isImageFile(baseVideo);
+    final safeSpeed = baseClipSpeed.clamp(0.25, 4.0).toDouble();
+    final hasSpeedChange = !isBaseImage && (safeSpeed - 1.0).abs() > 0.01;
+    final hasLeadingGap = baseClipStartOffsetSec > 0.05;
+    final hasBaseTransform = (baseClipScale - 1.0).abs() > 0.01 ||
+        baseClipRotation.abs() > 0.1 ||
+        baseClipOpacity < 0.99;
+
     final probedDur = isBaseImage ? 0.0 : await _probeDuration(baseVideo);
+    final effectiveSourceReadSec = baseClipDurationSec != null
+        ? (hasSpeedChange
+            ? (baseClipDurationSec * safeSpeed)
+            : baseClipDurationSec)
+        : null;
     final isStretchedLoop = !isBaseImage &&
-        baseClipDurationSec != null &&
-        baseClipDurationSec > (probedDur + 0.25);
+        effectiveSourceReadSec != null &&
+        effectiveSourceReadSec > (probedDur + 0.25);
     final isShortenedTrim = !isBaseImage &&
-        baseClipDurationSec != null &&
-        baseClipDurationSec > 0.1 &&
+        effectiveSourceReadSec != null &&
+        effectiveSourceReadSec > 0.1 &&
         (baseClipTrimStartSec > 0.01 ||
-            baseClipDurationSec < (probedDur - 0.05));
-    final dur = isBaseImage
+            effectiveSourceReadSec < (probedDur - 0.05));
+    final clipTimelineDur = isBaseImage
         ? (baseClipDurationSec != null && baseClipDurationSec > 0.1
             ? baseClipDurationSec
             : 5.0)
-        : ((isStretchedLoop || isShortenedTrim)
+        : ((isStretchedLoop || isShortenedTrim || hasSpeedChange) &&
+                baseClipDurationSec != null &&
+                baseClipDurationSec > 0.1
             ? baseClipDurationSec
-            : probedDur);
+            : (hasSpeedChange ? (probedDur / safeSpeed) : probedDur));
+    final dur =
+        clipTimelineDur + (hasLeadingGap ? baseClipStartOffsetSec : 0.0);
     final hasBaseAudio =
-        (isBaseImage || baseAudioMuted) ? false : await _probeHasAudio(baseVideo);
+        (isBaseImage || baseAudioMuted || baseAudioVolume <= 0.005)
+            ? false
+            : await _probeHasAudio(baseVideo);
     final ratioSuffix = aspectRatioMode != 'auto'
         ? '_${aspectRatioMode.replaceAll(':', 'x')}'
         : '';
     final resSuffix = targetHeight != null
         ? '_timeline${ratioSuffix}_${targetHeight}p'
         : '_timeline$ratioSuffix';
-    final out = customOutputPath ?? _outPath(baseVideo, resSuffix, '.mp4');
+    final out = customOutputPath != null
+        ? uniqueOutputPath(customOutputPath, avoidOverwrite: avoidOverwrite)
+        : _outPath(baseVideo, resSuffix, '.mp4', avoidOverwrite);
 
     final visibleLayers = TimelineLayer.flattenVisible(layers);
     final imageLayers = visibleLayers
@@ -2652,7 +2763,7 @@ class FFmpegService {
       }
     }
 
-    if (outPxSize == null && imageLayers.isNotEmpty) {
+    if (outPxSize == null && (imageLayers.isNotEmpty || hasLeadingGap)) {
       outPxSize = await _resolveOutputPixelSize(
         baseVideo,
         targetHeight: targetHeight,
@@ -2692,15 +2803,18 @@ class FFmpegService {
               '-stream_loop',
               '-1',
               '-t',
-              baseClipDurationSec.toStringAsFixed(3),
-            ] else if (isShortenedTrim || baseClipTrimStartSec > 0.01) ...[
+              effectiveSourceReadSec.toStringAsFixed(3),
+            ] else if (isShortenedTrim ||
+                baseClipTrimStartSec > 0.01 ||
+                (hasSpeedChange && effectiveSourceReadSec != null)) ...[
               if (baseClipTrimStartSec > 0.01) ...[
                 '-ss',
                 baseClipTrimStartSec.toStringAsFixed(3),
               ],
-              if (baseClipDurationSec != null && baseClipDurationSec > 0.1) ...[
+              if (effectiveSourceReadSec != null &&
+                  effectiveSourceReadSec > 0.1) ...[
                 '-t',
-                baseClipDurationSec.toStringAsFixed(3),
+                effectiveSourceReadSec.toStringAsFixed(3),
               ],
             ],
             '-i',
@@ -2750,7 +2864,35 @@ class FFmpegService {
           String vLabel = '0:v';
           int inputIdx = 1;
 
-          // 0. Target Aspect Ratio Canvas (16:9 / 9:16 / 1:1) — applied BEFORE overlays & captions
+          // 0. Base Clip Speed + Transform (Scale / Rotation / Opacity)
+          if (hasSpeedChange || hasBaseTransform) {
+            final baseVParts = <String>[];
+            if (hasSpeedChange) {
+              baseVParts.add(
+                'setpts=${(1.0 / safeSpeed).toStringAsFixed(4)}*PTS,fps=30',
+              );
+            }
+            if ((baseClipScale - 1.0).abs() > 0.01) {
+              final sStr = baseClipScale.clamp(0.1, 5.0).toStringAsFixed(3);
+              baseVParts.add('scale=trunc(iw*$sStr/2)*2:trunc(ih*$sStr/2)*2');
+            }
+            if (baseClipRotation.abs() > 0.1) {
+              final rad =
+                  (baseClipRotation * math.pi / 180.0).toStringAsFixed(5);
+              baseVParts.add('rotate=$rad:ow=rotw($rad):oh=roth($rad):c=black');
+            }
+            if (baseClipOpacity < 0.99) {
+              baseVParts.add(
+                'format=rgba,colorchannelmixer=aa=${baseClipOpacity.clamp(0.0, 1.0).toStringAsFixed(2)},format=yuv420p',
+              );
+            }
+            if (baseVParts.isNotEmpty) {
+              filters.add('[$vLabel]${baseVParts.join(',')}[v_bsp]');
+              vLabel = 'v_bsp';
+            }
+          }
+
+          // 0a-canvas. Target Aspect Ratio Canvas (16:9 / 9:16 / 1:1) — applied BEFORE overlays & captions
           final targetCanvas =
               resolveTargetCanvas(targetHeight, aspectRatioMode);
           if (targetCanvas != null) {
@@ -2960,6 +3102,26 @@ class FFmpegService {
               tagPrefix: 'tlcb',
             ));
             vLabel = 'v_cbars';
+          }
+
+          // 0e. Leading Timeline Gap (if single V1 clip starts after 0.0s — preserves exact overlay/caption sync)
+          if (hasLeadingGap) {
+            final gapPx =
+                targetCanvas ?? outPxSize ?? (width: 1920, height: 1080);
+            final gapStr = baseClipStartOffsetSec.toStringAsFixed(3);
+            filters.add(
+              'color=c=black:s=${gapPx.width}x${gapPx.height}:r=30:d=$gapStr,'
+              'format=yuv420p,setsar=1,settb=AVTB[v_lead_gap]',
+            );
+            filters.add(
+              '[$vLabel]scale=${gapPx.width}:${gapPx.height}:force_original_aspect_ratio=decrease:flags=bilinear,'
+              'pad=${gapPx.width}:${gapPx.height}:(ow-iw)/2:(oh-ih)/2:black,'
+              'fps=30,format=yuv420p,setsar=1,settb=AVTB[v_lead_main]',
+            );
+            filters.add(
+              '[v_lead_gap][v_lead_main]concat=n=2:v=1:a=0[v_with_lead]',
+            );
+            vLabel = 'v_with_lead';
           }
 
           // 1. Image / Logo Overlays (Full-Frame Fit + Unlimited Zoom Beyond Edges + Opacity/Rotation/ChromaKey!)
@@ -3280,13 +3442,41 @@ class FFmpegService {
             vLabel = 'v_emo';
           }
 
-          // 5. Audio Mixing + Base Clip Volume + Optional Auto-Ducking
+          // 5. Audio Mixing + Base Clip Speed, Volume, Fades, Leading Gap + Optional Auto-Ducking
           String? aLabel;
           String baseAudioTag = '0:a';
-          if (hasBaseAudio && (baseAudioVolume - 1.0).abs() > 0.01) {
-            final volStr = baseAudioVolume.clamp(0.0, 3.0).toStringAsFixed(2);
-            filters.add('[0:a]volume=$volStr[a_bvol]');
-            baseAudioTag = 'a_bvol';
+          if (hasBaseAudio) {
+            final baseAParts = <String>[];
+            if (hasSpeedChange) {
+              baseAParts.add(buildAtempoFilterChain(safeSpeed));
+            }
+            if ((baseAudioVolume - 1.0).abs() > 0.01) {
+              baseAParts.add(
+                'volume=${baseAudioVolume.clamp(0.0, 3.0).toStringAsFixed(2)}',
+              );
+            }
+            if (baseAudioFadeInSec > 0.05) {
+              baseAParts.add(
+                'afade=t=in:st=0:d=${baseAudioFadeInSec.clamp(0.05, 10.0).toStringAsFixed(2)}',
+              );
+            }
+            if (baseAudioFadeOutSec > 0.05 &&
+                clipTimelineDur > baseAudioFadeOutSec + 0.05) {
+              final fSt = (clipTimelineDur - baseAudioFadeOutSec)
+                  .clamp(0.0, clipTimelineDur)
+                  .toStringAsFixed(2);
+              baseAParts.add(
+                'afade=t=out:st=$fSt:d=${baseAudioFadeOutSec.clamp(0.05, 10.0).toStringAsFixed(2)}',
+              );
+            }
+            if (hasLeadingGap) {
+              final delayMs = (baseClipStartOffsetSec * 1000).round();
+              baseAParts.add('adelay=$delayMs|$delayMs');
+            }
+            if (baseAParts.isNotEmpty) {
+              filters.add('[0:a]${baseAParts.join(',')}[a_bproc]');
+              baseAudioTag = 'a_bproc';
+            }
           }
           if (audioLayers.isEmpty) {
             if (hasBaseAudio) aLabel = baseAudioTag;
@@ -3400,6 +3590,9 @@ class FFmpegService {
           if (vLabel == '0:v' &&
               !isStretchedLoop &&
               !isBaseImage &&
+              !hasSpeedChange &&
+              !hasLeadingGap &&
+              !hasBaseTransform &&
               baseClipTrimStartSec <= 0.01 &&
               !isShortenedTrim) {
             args.addAll(['-map', '0:v', '-c:v', 'copy']);
@@ -3431,6 +3624,8 @@ class FFmpegService {
           if (aLabel != null) {
             final canCopyAudio = aLabel == '0:a' &&
                 !isStretchedLoop &&
+                !hasSpeedChange &&
+                !hasLeadingGap &&
                 baseClipTrimStartSec <= 0.01 &&
                 !isShortenedTrim;
             if (canCopyAudio) {
@@ -3479,28 +3674,68 @@ class FFmpegService {
     }
   }
 
-  /// Merge Videos (Lossless, auto-encodes seamlessly if any input is an Image or Non-Destructively Trimmed)
+  /// Merge Videos (Lossless when contiguous/unmodified; auto-encodes seamlessly for images, trims, gaps, speed, volume, or mute)
   static Future<String> mergeVideos(
     List<String> paths, {
+    List<double>? clipStartSecs,
     List<double>? clipDurations,
     List<double>? clipTrimStarts,
+    List<double>? clipSpeeds,
+    List<double>? clipVolumes,
+    List<bool>? clipAudioMuted,
+    bool avoidOverwrite = true,
     void Function(double progress)? onProgress,
   }) async {
     final hasNonDestructiveTrim =
         clipTrimStarts != null && clipTrimStarts.any((t) => t > 0.02);
-    if (paths.any(isImageFile) || hasNonDestructiveTrim) {
+    final hasSpeedMod =
+        clipSpeeds != null && clipSpeeds.any((s) => (s - 1.0).abs() > 0.01);
+    final hasVolMod =
+        clipVolumes != null && clipVolumes.any((v) => (v - 1.0).abs() > 0.01);
+    final hasMute = clipAudioMuted != null && clipAudioMuted.any((m) => m);
+    bool hasGaps = false;
+    if (clipStartSecs != null &&
+        clipDurations != null &&
+        clipStartSecs.length == paths.length &&
+        clipDurations.length == paths.length) {
+      if (clipStartSecs.isNotEmpty && clipStartSecs.first > 0.05) {
+        hasGaps = true;
+      }
+      for (int i = 1; i < paths.length; i++) {
+        if ((clipStartSecs[i] - (clipStartSecs[i - 1] + clipDurations[i - 1])) >
+            0.05) {
+          hasGaps = true;
+          break;
+        }
+      }
+    }
+    if (paths.any(isImageFile) ||
+        hasNonDestructiveTrim ||
+        hasSpeedMod ||
+        hasVolMod ||
+        hasMute ||
+        hasGaps) {
       return mergeWithTransition(
         paths,
         transition: 'none',
-        duration: 0.03,
+        duration: 0.0,
+        clipStartSecs: clipStartSecs,
         clipDurations: clipDurations,
         clipTrimStarts: clipTrimStarts,
+        clipSpeeds: clipSpeeds,
+        clipVolumes: clipVolumes,
+        clipAudioMuted: clipAudioMuted,
+        avoidOverwrite: avoidOverwrite,
         onProgress: onProgress,
       );
     }
-    final out = _outPath(paths.first, '_merged', '.mp4');
-    final tempList =
-        File(p.join(Directory.systemTemp.path, 'ff_merge_list.txt'));
+    final out = _outPath(paths.first, '_merged', '.mp4', avoidOverwrite);
+    final tempList = File(
+      p.join(
+        Directory.systemTemp.path,
+        'ff_merge_list_${DateTime.now().microsecondsSinceEpoch}.txt',
+      ),
+    );
     final content =
         paths.map((f) => "file '${f.replaceAll("'", "'\\''")}'").join('\n');
     await tempList.writeAsString(content);
@@ -3527,45 +3762,71 @@ class FFmpegService {
     }
   }
 
-  /// Merge Videos with Global or Per-Cut xfade Transitions + Synced Multi-Clip Audio Crossfade!
-  /// Normalizes resolution, 30fps, pixel format (yuv420p) & AVTB timebase across ALL clips so mixed
-  /// videos / phone footage / Ken Burns clips NEVER fail with xfade timebase or dimension errors.
-  /// Supports per-cut 'none' (clean hard cut) alongside all 44 FFmpeg xfade transitions.
+  /// Merge Videos with Per-Cut xfade Transitions, Timeline Gaps, Per-Clip Speed/Volume/Fades/Transforms/Effects,
+  /// Zero-Drift Hard Cuts (true concat), and Transition Overlap Reporting!
   static Future<String> mergeWithTransition(
     List<String> paths, {
     String transition = 'dissolve',
     double duration = 1.0,
     List<String>? perCutTransitions,
     List<double>? perCutDurations,
+    List<double>? clipStartSecs,
     List<double>? clipDurations,
     List<double>? clipTrimStarts,
+    List<double>? clipSpeeds,
+    List<double>? clipVolumes,
+    List<double>? clipFadeIns,
+    List<double>? clipFadeOuts,
+    List<double>? clipScales,
+    List<double>? clipRotations,
+    List<double>? clipOpacities,
+    List<AdvancedEffectsData?>? clipEffectsList,
     List<bool>? clipAudioMuted,
     String? customOutputPath,
+    bool avoidOverwrite = true,
+    void Function(List<({double seamSec, double overlapSec})> overlaps)?
+        onTransitionsComputed,
     void Function(double progress)? onProgress,
   }) async {
     if (paths.length < 2) return paths.first;
     final hasCustomCuts =
         perCutTransitions != null && perCutTransitions.isNotEmpty;
-    final out = customOutputPath ??
-        _outPath(
-          paths.first,
-          hasCustomCuts ? '_transitions' : '_$transition',
-          '.mp4',
-        );
+    final out = customOutputPath != null
+        ? uniqueOutputPath(customOutputPath, avoidOverwrite: avoidOverwrite)
+        : _outPath(
+            paths.first,
+            hasCustomCuts ? '_transitions' : '_$transition',
+            '.mp4',
+            avoidOverwrite,
+          );
 
-    // If first clip is an image, use crisp 1920x1080 (or its probed size if larger/landscape/portrait)
+    // If first clip is an image, use crisp 1920x1080 (or its probed size if larger)
     final probedFirst = await _probeVideoPixelSize(paths.first);
     final basePx = isImageFile(paths.first) &&
             (probedFirst.width < 640 || probedFirst.height < 360)
         ? (width: 1920, height: 1080)
         : probedFirst;
+
     final durs = <double>[];
+    final speeds = <double>[];
+    final volumes = <double>[];
     final hasAudios = <bool>[];
     final isImgs = <bool>[];
+
     for (int i = 0; i < paths.length; i++) {
       final path = paths[i];
       final img = isImageFile(path);
       isImgs.add(img);
+      final sp = (!img && clipSpeeds != null && i < clipSpeeds.length)
+          ? clipSpeeds[i].clamp(0.25, 4.0).toDouble()
+          : 1.0;
+      speeds.add(sp);
+
+      final vol = (clipVolumes != null && i < clipVolumes.length)
+          ? clipVolumes[i].clamp(0.0, 3.0).toDouble()
+          : 1.0;
+      volumes.add(vol);
+
       final customDur = (clipDurations != null &&
               i < clipDurations.length &&
               clipDurations[i] > 0.2)
@@ -3575,147 +3836,354 @@ class FFmpegService {
         durs.add(customDur ?? 5.0);
         hasAudios.add(false);
       } else {
-        final d = customDur ?? await _probeDuration(path);
-        durs.add(d > 0.2 ? d : 3.0);
-        final isMuted = clipAudioMuted != null &&
-            i < clipAudioMuted.length &&
-            clipAudioMuted[i];
+        final rawD = customDur ?? (await _probeDuration(path) / sp);
+        durs.add(rawD > 0.2 ? rawD : 3.0);
+        final isMuted = (clipAudioMuted != null &&
+                i < clipAudioMuted.length &&
+                clipAudioMuted[i]) ||
+            vol <= 0.005;
         hasAudios.add(isMuted ? false : await _probeHasAudio(path));
       }
     }
     final anyAudio = hasAudios.any((h) => h);
 
-    // Pre-compute final expected duration for accurate 0% -> 100% progress reporting
-    double expectedTotalDur = durs[0];
-    final cutSpecs = <({String trans, double dur, bool isHardCut})>[];
+    final double leadingGapSec =
+        (clipStartSecs != null && clipStartSecs.isNotEmpty && clipStartSecs[0] > 0.05)
+            ? clipStartSecs[0]
+            : 0.0;
+
+    // Pre-compute gaps, cut specs, expected total duration, and exact xfade overlap shifts
+    double expectedTotalDur = leadingGapSec + durs[0];
+    final cutSpecs = <({
+      String trans,
+      double dur,
+      bool isHardCut,
+      double gapSec,
+    })>[];
+    final transitionOverlaps = <({double seamSec, double overlapSec})>[];
+
     for (int i = 1; i < paths.length; i++) {
       final cutIdx = i - 1;
+      final double gapSec = (clipStartSecs != null &&
+              i < clipStartSecs.length &&
+              cutIdx < clipStartSecs.length)
+          ? (clipStartSecs[i] - (clipStartSecs[cutIdx] + durs[cutIdx]))
+          : 0.0;
+      final bool hasGap = gapSec > 0.05;
+
       final rawTrans = (perCutTransitions != null &&
               cutIdx < perCutTransitions.length &&
               perCutTransitions[cutIdx].isNotEmpty)
           ? perCutTransitions[cutIdx]
           : transition;
-      final isHardCut = rawTrans == 'none';
-      final rawDur = (perCutDurations != null &&
-              cutIdx < perCutDurations.length)
+      final bool isHardCut = hasGap || rawTrans == 'none';
+      final rawDur = (perCutDurations != null && cutIdx < perCutDurations.length)
           ? perCutDurations[cutIdx]
           : duration;
       final maxAllowed = math.min(durs[i - 1], durs[i]) * 0.45;
       final cutDur = isHardCut
-          ? 0.03
+          ? 0.0
           : rawDur.clamp(0.20, maxAllowed.clamp(0.20, 3.0)).toDouble();
+
       cutSpecs.add((
-        trans: isHardCut ? 'fade' : rawTrans,
+        trans: isHardCut ? 'none' : rawTrans,
         dur: cutDur,
         isHardCut: isHardCut,
+        gapSec: hasGap ? gapSec : 0.0,
       ));
-      expectedTotalDur = (expectedTotalDur - cutDur).clamp(0.1, 99999.0) + durs[i];
+
+      if (hasGap) {
+        expectedTotalDur += gapSec + durs[i];
+      } else if (isHardCut) {
+        expectedTotalDur += durs[i];
+      } else {
+        final seamOnTimeline = (clipStartSecs != null && i < clipStartSecs.length)
+            ? clipStartSecs[i]
+            : expectedTotalDur;
+        transitionOverlaps.add((seamSec: seamOnTimeline, overlapSec: cutDur));
+        expectedTotalDur =
+            (expectedTotalDur - cutDur).clamp(0.1, 99999.0) + durs[i];
+      }
     }
 
-    await _runWithGpuFallback(
-      (activeGpu) {
-        final args = <String>['-y'];
-        for (int i = 0; i < paths.length; i++) {
-          if (isImgs[i]) {
-            args.addAll([
-              '-loop',
-              '1',
-              '-framerate',
-              '30',
-              '-t',
-              durs[i].toStringAsFixed(3),
-              '-i',
-              paths[i],
-            ]);
-          } else {
-            final tStart = (clipTrimStarts != null &&
-                    i < clipTrimStarts.length &&
-                    clipTrimStarts[i] > 0.02)
-                ? clipTrimStarts[i]
-                : 0.0;
-            if (tStart > 0.02) {
-              args.addAll(['-ss', tStart.toStringAsFixed(3)]);
-            }
-            if (clipDurations != null &&
-                i < clipDurations.length &&
-                clipDurations[i] > 0.2) {
-              args.addAll(['-t', clipDurations[i].toStringAsFixed(3)]);
-            }
-            args.addAll(['-i', paths[i]]);
-          }
-        }
+    onTransitionsComputed?.call(transitionOverlaps);
 
-        final filters = <String>[];
-        // 1. Normalize ALL video streams to identical dimensions, 30fps, yuv420p & AVTB timebase
-        for (int i = 0; i < paths.length; i++) {
-          filters.add(
-            '[$i:v]scale=${basePx.width}:${basePx.height}:force_original_aspect_ratio=decrease:flags=bilinear,'
-            'pad=${basePx.width}:${basePx.height}:(ow-iw)/2:(oh-ih)/2:black,'
-            'fps=30,format=yuv420p,setsar=1,settb=AVTB[vn$i]',
-          );
-          if (anyAudio) {
-            if (hasAudios[i]) {
-              filters.add(
-                '[$i:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,'
-                'atrim=0:${durs[i].toStringAsFixed(3)},asetpts=PTS-STARTPTS[an$i]',
+    Directory? tempFilterScriptDir;
+    try {
+      await _runWithGpuFallback(
+        (activeGpu) {
+          final args = <String>['-y'];
+          for (int i = 0; i < paths.length; i++) {
+            if (isImgs[i]) {
+              args.addAll([
+                '-loop',
+                '1',
+                '-framerate',
+                '30',
+                '-t',
+                durs[i].toStringAsFixed(3),
+                '-i',
+                paths[i],
+              ]);
+            } else {
+              final tStart = (clipTrimStarts != null &&
+                      i < clipTrimStarts.length &&
+                      clipTrimStarts[i] > 0.02)
+                  ? clipTrimStarts[i]
+                  : 0.0;
+              if (tStart > 0.02) {
+                args.addAll(['-ss', tStart.toStringAsFixed(3)]);
+              }
+              if (clipDurations != null &&
+                  i < clipDurations.length &&
+                  clipDurations[i] > 0.2) {
+                final srcReadSec = (durs[i] * speeds[i]).clamp(0.1, 99999.0);
+                args.addAll(['-t', srcReadSec.toStringAsFixed(3)]);
+              }
+              args.addAll(['-i', paths[i]]);
+            }
+          }
+
+          final filters = <String>[];
+          // 1. Normalize ALL clips individually (Speed, Per-Clip Transform, Per-Clip Effects, Scale/Pad, Volume, Fades)
+          for (int i = 0; i < paths.length; i++) {
+            final vParts = <String>[];
+            if (!isImgs[i] && (speeds[i] - 1.0).abs() > 0.01) {
+              vParts.add(
+                'setpts=${(1.0 / speeds[i]).toStringAsFixed(4)}*PTS',
               );
+            }
+            final clipFx =
+                (clipEffectsList != null && i < clipEffectsList.length)
+                    ? clipEffectsList[i]
+                    : null;
+            if (clipFx != null) {
+              vParts.addAll(buildAdvancedExportFilters(fx: clipFx));
+              if (clipFx.chromaKeyEnabled) {
+                final ckHex =
+                    clipFx.chromaKeyColor == 'blue' ? '0x0000FF' : '0x00FF00';
+                final sim = clipFx.chromaSimilarity
+                    .clamp(0.05, 0.80)
+                    .toStringAsFixed(2);
+                final blend =
+                    clipFx.chromaBlend.clamp(0.0, 0.60).toStringAsFixed(2);
+                vParts.add('format=rgba,colorkey=$ckHex:$sim:$blend');
+                if (clipFx.chromaDespill) {
+                  final dType =
+                      clipFx.chromaKeyColor == 'blue' ? 'blue' : 'green';
+                  vParts.add('despill=type=$dType:mix=0.45:expand=0');
+                }
+              }
+            }
+            final cScale = (clipScales != null && i < clipScales.length)
+                ? clipScales[i]
+                : 1.0;
+            if ((cScale - 1.0).abs() > 0.01) {
+              final sStr = cScale.clamp(0.1, 5.0).toStringAsFixed(3);
+              vParts.add('scale=trunc(iw*$sStr/2)*2:trunc(ih*$sStr/2)*2');
+            }
+            final cRot = (clipRotations != null && i < clipRotations.length)
+                ? clipRotations[i]
+                : 0.0;
+            if (cRot.abs() > 0.1) {
+              final rad = (cRot * math.pi / 180.0).toStringAsFixed(5);
+              vParts.add('rotate=$rad:ow=rotw($rad):oh=roth($rad):c=black');
+            }
+            final cOp = (clipOpacities != null && i < clipOpacities.length)
+                ? clipOpacities[i]
+                : 1.0;
+            if (cOp < 0.99) {
+              vParts.add(
+                'format=rgba,colorchannelmixer=aa=${cOp.clamp(0.0, 1.0).toStringAsFixed(2)}',
+              );
+            }
+            vParts.addAll([
+              'scale=${basePx.width}:${basePx.height}:force_original_aspect_ratio=decrease:flags=bilinear',
+              'pad=${basePx.width}:${basePx.height}:(ow-iw)/2:(oh-ih)/2:black',
+              'fps=30',
+              'format=yuv420p',
+              'setsar=1',
+              'trim=0:${durs[i].toStringAsFixed(3)}',
+              'setpts=PTS-STARTPTS',
+              'settb=AVTB',
+            ]);
+            filters.add('[$i:v]${vParts.join(',')}[vn$i]');
+
+            if (anyAudio) {
+              if (hasAudios[i]) {
+                final aParts = <String>[
+                  'aresample=48000',
+                  'aformat=sample_fmts=fltp:channel_layouts=stereo',
+                ];
+                if ((speeds[i] - 1.0).abs() > 0.01) {
+                  aParts.add(buildAtempoFilterChain(speeds[i]));
+                }
+                if ((volumes[i] - 1.0).abs() > 0.01) {
+                  aParts.add('volume=${volumes[i].toStringAsFixed(2)}');
+                }
+                final fIn = (clipFadeIns != null && i < clipFadeIns.length)
+                    ? clipFadeIns[i]
+                    : 0.0;
+                if (fIn > 0.05) {
+                  aParts.add(
+                    'afade=t=in:st=0:d=${fIn.clamp(0.05, 10.0).toStringAsFixed(2)}',
+                  );
+                }
+                final fOut = (clipFadeOuts != null && i < clipFadeOuts.length)
+                    ? clipFadeOuts[i]
+                    : 0.0;
+                if (fOut > 0.05 && durs[i] > fOut + 0.05) {
+                  final fSt = (durs[i] - fOut).clamp(0.0, durs[i]).toStringAsFixed(2);
+                  aParts.add(
+                    'afade=t=out:st=$fSt:d=${fOut.clamp(0.05, 10.0).toStringAsFixed(2)}',
+                  );
+                }
+                aParts.addAll([
+                  'atrim=0:${durs[i].toStringAsFixed(3)}',
+                  'asetpts=PTS-STARTPTS',
+                ]);
+                filters.add('[$i:a]${aParts.join(',')}[an$i]');
+              } else {
+                filters.add(
+                  'anullsrc=r=48000:cl=stereo,'
+                  'atrim=0:${durs[i].toStringAsFixed(3)},asetpts=PTS-STARTPTS[an$i]',
+                );
+              }
+            }
+          }
+
+          // 2. Optional leading gap before Clip 0
+          String prevV = 'vn0';
+          String prevA = 'an0';
+          double totalSoFar = durs[0];
+
+          if (leadingGapSec > 0.05) {
+            final lg = leadingGapSec.toStringAsFixed(3);
+            filters.add(
+              'color=c=black:s=${basePx.width}x${basePx.height}:r=30:d=$lg,'
+              'format=yuv420p,setsar=1,settb=AVTB[v_lgap]',
+            );
+            if (anyAudio) {
+              filters.add(
+                'anullsrc=r=48000:cl=stereo,atrim=0:$lg,asetpts=PTS-STARTPTS[a_lgap]',
+              );
+              filters.add(
+                '[v_lgap][a_lgap][vn0][an0]concat=n=2:v=1:a=1[v_init_raw][a_init]',
+              );
+              filters.add('[v_init_raw]settb=AVTB[v_init]');
+              prevA = 'a_init';
             } else {
               filters.add(
-                'anullsrc=r=48000:cl=stereo,'
-                'atrim=0:${durs[i].toStringAsFixed(3)},asetpts=PTS-STARTPTS[an$i]',
+                '[v_lgap][vn0]concat=n=2:v=1:a=0[v_init_raw]',
               );
+              filters.add('[v_init_raw]settb=AVTB[v_init]');
+            }
+            prevV = 'v_init';
+            totalSoFar = leadingGapSec + durs[0];
+          }
+
+          // 3. Chain Gaps (black+silence concat), Hard Cuts (zero-overlap concat), and xfade Transitions
+          for (int i = 1; i < paths.length; i++) {
+            final spec = cutSpecs[i - 1];
+            final nextV = 'v$i';
+            final nextA = 'a$i';
+
+            if (spec.gapSec > 0.05) {
+              final gStr = spec.gapSec.toStringAsFixed(3);
+              filters.add(
+                'color=c=black:s=${basePx.width}x${basePx.height}:r=30:d=$gStr,'
+                'format=yuv420p,setsar=1,settb=AVTB[v_gap_$i]',
+              );
+              if (anyAudio) {
+                filters.add(
+                  'anullsrc=r=48000:cl=stereo,atrim=0:$gStr,asetpts=PTS-STARTPTS[a_gap_$i]',
+                );
+                filters.add(
+                  '[$prevV][$prevA][v_gap_$i][a_gap_$i][vn$i][an$i]'
+                  'concat=n=3:v=1:a=1[${nextV}_raw][$nextA]',
+                );
+                filters.add('[${nextV}_raw]settb=AVTB[$nextV]');
+                prevA = nextA;
+              } else {
+                filters.add(
+                  '[$prevV][v_gap_$i][vn$i]concat=n=3:v=1:a=0[${nextV}_raw]',
+                );
+                filters.add('[${nextV}_raw]settb=AVTB[$nextV]');
+              }
+              prevV = nextV;
+              totalSoFar += spec.gapSec + durs[i];
+            } else if (spec.isHardCut) {
+              if (anyAudio) {
+                filters.add(
+                  '[$prevV][$prevA][vn$i][an$i]'
+                  'concat=n=2:v=1:a=1[${nextV}_raw][$nextA]',
+                );
+                filters.add('[${nextV}_raw]settb=AVTB[$nextV]');
+                prevA = nextA;
+              } else {
+                filters.add(
+                  '[$prevV][vn$i]concat=n=2:v=1:a=0[${nextV}_raw]',
+                );
+                filters.add('[${nextV}_raw]settb=AVTB[$nextV]');
+              }
+              prevV = nextV;
+              totalSoFar += durs[i];
+            } else {
+              final offset = (totalSoFar - spec.dur).clamp(0.05, 99999.0);
+              filters.add(
+                '[$prevV][vn$i]xfade=transition=${spec.trans}:'
+                'duration=${spec.dur.toStringAsFixed(3)}:offset=${offset.toStringAsFixed(3)}[$nextV]',
+              );
+              prevV = nextV;
+
+              if (anyAudio) {
+                filters.add(
+                  '[$prevA][an$i]acrossfade=d=${spec.dur.toStringAsFixed(3)}:c1=tri:c2=tri[$nextA]',
+                );
+                prevA = nextA;
+              }
+              totalSoFar = offset + durs[i];
             }
           }
-        }
 
-        // 2. Chain xfade video transitions + synced acrossfade audio transitions across all cuts
-        String prevV = 'vn0';
-        String prevA = 'an0';
-        double totalSoFar = durs[0];
-
-        for (int i = 1; i < paths.length; i++) {
-          final spec = cutSpecs[i - 1];
-          final offset = (totalSoFar - spec.dur).clamp(0.05, 99999.0);
-          final nextV = 'v$i';
-
-          filters.add(
-            '[$prevV][vn$i]xfade=transition=${spec.trans}:'
-            'duration=${spec.dur.toStringAsFixed(3)}:offset=${offset.toStringAsFixed(3)}[$nextV]',
-          );
-          prevV = nextV;
-
-          if (anyAudio) {
-            final nextA = 'a$i';
-            filters.add(
-              '[$prevA][an$i]acrossfade=d=${spec.dur.toStringAsFixed(3)}:c1=tri:c2=tri[$nextA]',
-            );
-            prevA = nextA;
+          final fcInline = filters.join(';');
+          if (fcInline.length > 16000) {
+            final fcDir = tempFilterScriptDir ??=
+                Directory.systemTemp.createTempSync('ff_merge_fc_');
+            final fcFile = File(p.join(fcDir.path, 'merge_filtergraph.txt'));
+            fcFile.writeAsStringSync(filters.join(';\n'), encoding: utf8);
+            args.addAll(['-/filter_complex', fcFile.path]);
+          } else {
+            args.addAll(['-filter_complex', fcInline]);
           }
 
-          totalSoFar = offset + durs[i];
-        }
+          args.addAll([
+            '-map',
+            '[$prevV]',
+            if (anyAudio) ...['-map', '[$prevA]'],
+            ..._videoEncodeArgs(activeGpu, 20),
+            '-pix_fmt',
+            'yuv420p',
+            '-movflags',
+            '+faststart',
+            if (anyAudio) ...['-c:a', 'aac', '-b:a', '192k'],
+            out,
+          ]);
+          return args;
+        },
+        totalDurationSec: expectedTotalDur,
+        onProgress: onProgress,
+      );
 
-        args.addAll([
-          '-filter_complex',
-          filters.join(';'),
-          '-map',
-          '[$prevV]',
-          if (anyAudio) ...['-map', '[$prevA]'],
-          ..._videoEncodeArgs(activeGpu, 20),
-          '-pix_fmt',
-          'yuv420p',
-          '-movflags',
-          '+faststart',
-          if (anyAudio) ...['-c:a', 'aac', '-b:a', '192k'],
-          out,
-        ]);
-        return args;
-      },
-      totalDurationSec: expectedTotalDur,
-      onProgress: onProgress,
-    );
-
-    return out;
+      return out;
+    } finally {
+      final fcDir = tempFilterScriptDir;
+      if (fcDir != null && await fcDir.exists()) {
+        try {
+          await fcDir.delete(recursive: true);
+        } catch (_) {}
+      }
+    }
   }
 
   /// Add Text Overlay
@@ -4772,30 +5240,37 @@ class FFmpegService {
     return out;
   }
 
-  /// Remove Middle Section (Lossless Stream Copy)
+  /// Remove Middle Section (Lossless Stream Copy using isolated temp directory)
   static Future<String> removeSection(
     String inputPath,
     String cutStart,
     String cutEnd, {
     void Function(double progress)? onProgress,
   }) async {
-    final p1 = _outPath(inputPath, '_sec1');
-    final p2 = _outPath(inputPath, '_sec2');
+    final ext = p.extension(inputPath);
     final out = _outPath(inputPath, '_cut');
+    final tempDir = await Directory.systemTemp.createTemp('ff_remsec_');
+    final p1 = p.join(tempDir.path, 'sec1$ext');
+    final p2 = p.join(tempDir.path, 'sec2$ext');
 
-    await _runWithProgress(
-        ['-y', '-i', inputPath, '-to', cutStart, '-c', 'copy', p1]);
-    onProgress?.call(0.4);
-    await _runWithProgress(
-        ['-y', '-ss', cutEnd, '-i', inputPath, '-c', 'copy', p2]);
-    onProgress?.call(0.7);
+    try {
+      await _runWithProgress(
+          ['-y', '-i', inputPath, '-to', cutStart, '-c', 'copy', p1]);
+      onProgress?.call(0.4);
+      await _runWithProgress(
+          ['-y', '-ss', cutEnd, '-i', inputPath, '-c', 'copy', p2]);
+      onProgress?.call(0.7);
 
-    final merged = await mergeVideos([p1, p2]);
-    await File(merged).rename(out);
-    if (await File(p1).exists()) await File(p1).delete();
-    if (await File(p2).exists()) await File(p2).delete();
-    onProgress?.call(1.0);
-    return out;
+      final merged = await mergeVideos([p1, p2], avoidOverwrite: false);
+      await File(merged).copy(out);
+      if (await File(merged).exists()) await File(merged).delete();
+      onProgress?.call(1.0);
+      return out;
+    } finally {
+      try {
+        if (await tempDir.exists()) await tempDir.delete(recursive: true);
+      } catch (_) {}
+    }
   }
 
   /// Split Video into Equal Segments (Lossless Stream Copy)
@@ -4831,16 +5306,18 @@ class FFmpegService {
     return p.join(dir, '${base}_part_000$ext');
   }
 
-  /// Change Video Speed
+  /// Change Video Speed (Supports 0.25x .. 4.0x with chained atempo + silent video safety)
   static Future<String> changeSpeed(
     String inputPath,
     double speed, {
     void Function(double progress)? onProgress,
   }) async {
+    final safeSpeed = speed.clamp(0.25, 4.0).toDouble();
     final dur = await _probeDuration(inputPath);
-    final out = _outPath(inputPath, '_${speed}x');
-    final vPts = (1.0 / speed).toStringAsFixed(4);
-    final aTempo = speed.clamp(0.5, 2.0).toStringAsFixed(2);
+    final hasAudio = await _probeHasAudio(inputPath);
+    final out = _outPath(inputPath, '_${safeSpeed}x');
+    final vPts = (1.0 / safeSpeed).toStringAsFixed(4);
+    final aTempoChain = buildAtempoFilterChain(safeSpeed);
 
     await _runWithGpuFallback(
       (activeGpu) => [
@@ -4849,14 +5326,12 @@ class FFmpegService {
         inputPath,
         '-vf',
         'setpts=$vPts*PTS',
-        '-af',
-        'atempo=$aTempo',
+        if (hasAudio) ...['-af', aTempoChain],
         ..._videoEncodeArgs(activeGpu, 20),
-        '-c:a',
-        'aac',
+        if (hasAudio) ...['-c:a', 'aac', '-b:a', '192k'] else '-an',
         out,
       ],
-      totalDurationSec: dur / speed,
+      totalDurationSec: dur / safeSpeed,
       onProgress: onProgress,
     );
     return out;
@@ -5699,6 +6174,163 @@ class FFmpegService {
     }
 
     return (outputPath: out, detectedHex: hex);
+  }
+
+  /// 1-Click Offline Smart Auto-Reframe (9:16 Reels/Shorts or 1:1 Square):
+  /// Samples frames across the clip to compute edge/saliency center-of-mass so the
+  /// main speaker/subject stays framed cleanly instead of blindly center-cropping!
+  static Future<({String outputPath, double focusX, double focusY})>
+      autoReframeVideo(
+    String inputPath, {
+    String targetRatio = '9:16',
+    int targetHeight = 1080,
+    void Function(double progress)? onProgress,
+  }) async {
+    resetCancelFlag();
+    final dur = await _probeDuration(inputPath);
+    final srcPx = await _probeVideoPixelSize(inputPath);
+    final canvas = resolveTargetCanvas(targetHeight, targetRatio) ??
+        (width: 1080, height: 1920);
+
+    onProgress?.call(0.08);
+    // Analyze 5 representative frames at 64x36 RGB to find horizontal/vertical subject energy center
+    double focusX = 0.50;
+    double focusY = 0.42;
+    try {
+      const sw = 64;
+      const sh = 36;
+      final sampleTimes = dur > 1.0
+          ? [dur * 0.12, dur * 0.30, dur * 0.50, dur * 0.70, dur * 0.88]
+          : [0.0];
+      double sumX = 0.0;
+      double sumY = 0.0;
+      double totalWeight = 0.0;
+
+      for (final ts in sampleTimes) {
+        if (_cancelRequested) throw Exception('Cancelled');
+        final res = await Process.run(
+          ffmpegPath,
+          [
+            '-v',
+            'error',
+            '-ss',
+            ts.toStringAsFixed(2),
+            '-i',
+            inputPath,
+            '-frames:v',
+            '1',
+            '-vf',
+            'scale=${sw}x$sh:flags=bilinear,format=rgb24',
+            '-f',
+            'rawvideo',
+            'pipe:1',
+          ],
+          stdoutEncoding: null,
+        ).timeout(const Duration(seconds: 6));
+
+        if (res.exitCode != 0 || res.stdout is! List<int>) continue;
+        final bytes = res.stdout as List<int>;
+        if (bytes.length < sw * sh * 3) continue;
+
+        double lumaAt(int x, int y) {
+          final off = (y * sw + x) * 3;
+          return 0.299 * bytes[off] +
+              0.587 * bytes[off + 1] +
+              0.114 * bytes[off + 2];
+        }
+
+        for (int y = 2; y < sh - 2; y++) {
+          for (int x = 2; x < sw - 2; x++) {
+            final gx = (lumaAt(x + 1, y) - lumaAt(x - 1, y)).abs();
+            final gy = (lumaAt(x, y + 1) - lumaAt(x, y - 1)).abs();
+            // Slight skin-tone & upper-center portrait bias so talking heads stay centered!
+            final off = (y * sw + x) * 3;
+            final r = bytes[off];
+            final g = bytes[off + 1];
+            final b = bytes[off + 2];
+            final skinBonus =
+                (r > 95 && g > 40 && b > 20 && r > g && r > b && (r - g) > 12)
+                    ? 1.65
+                    : 1.0;
+            final edgeEnergy = (gx + gy) * skinBonus;
+            if (edgeEnergy > 18.0) {
+              sumX += (x / sw) * edgeEnergy;
+              sumY += (y / sh) * edgeEnergy;
+              totalWeight += edgeEnergy;
+            }
+          }
+        }
+      }
+
+      if (totalWeight > 1.0) {
+        // Blend 75% detected subject center + 25% center-safe anchor to avoid extreme edge jitter
+        focusX = ((sumX / totalWeight) * 0.75 + 0.50 * 0.25)
+            .clamp(0.18, 0.82)
+            .toDouble();
+        focusY = ((sumY / totalWeight) * 0.70 + 0.42 * 0.30)
+            .clamp(0.18, 0.78)
+            .toDouble();
+      }
+    } catch (e) {
+      if (_cancelRequested) rethrow;
+    }
+
+    onProgress?.call(0.18);
+    // Compute exact even-pixel crop window matching targetRatio centered on (focusX, focusY)
+    final targetAspect = canvas.width / canvas.height;
+    final srcAspect = srcPx.width / math.max(1, srcPx.height);
+    int cropW;
+    int cropH;
+    if (srcAspect > targetAspect) {
+      cropH = srcPx.height;
+      cropW = (((cropH * targetAspect).round()) ~/ 2) * 2;
+    } else {
+      cropW = srcPx.width;
+      cropH = (((cropW / targetAspect).round()) ~/ 2) * 2;
+    }
+    cropW = cropW.clamp(32, srcPx.width);
+    cropH = cropH.clamp(32, srcPx.height);
+
+    final maxOffX = math.max(0, srcPx.width - cropW);
+    final maxOffY = math.max(0, srcPx.height - cropH);
+    final cropX = (((srcPx.width * focusX) - (cropW / 2.0))
+            .round()
+            .clamp(0, maxOffX) ~/
+        2) *
+        2;
+    final cropY = (((srcPx.height * focusY) - (cropH / 2.0))
+            .round()
+            .clamp(0, maxOffY) ~/
+        2) *
+        2;
+
+    final ratioTag = targetRatio.replaceAll(':', 'x');
+    final out = _outPath(inputPath, '_reframe_$ratioTag', '.mp4');
+
+    await _runWithGpuFallback(
+      (activeGpu) => [
+        '-y',
+        '-i',
+        inputPath,
+        '-vf',
+        'crop=$cropW:$cropH:$cropX:$cropY,'
+            'scale=${canvas.width}:${canvas.height}:flags=lanczos,'
+            'setsar=1,format=yuv420p',
+        ..._videoEncodeArgs(activeGpu, 19),
+        '-pix_fmt',
+        'yuv420p',
+        '-movflags',
+        '+faststart',
+        '-c:a',
+        'copy',
+        out,
+      ],
+      totalDurationSec: dur > 0.1 ? dur : null,
+      onProgress: (pVal) =>
+          onProgress?.call((0.18 + pVal * 0.82).clamp(0.18, 1.0)),
+    );
+
+    return (outputPath: out, focusX: focusX, focusY: focusY);
   }
 
   /// Extract Frame (JPG)
