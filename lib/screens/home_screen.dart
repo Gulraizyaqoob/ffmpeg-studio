@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart' hide ShortcutRegistry;
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:desktop_drop/desktop_drop.dart';
@@ -20,6 +21,7 @@ import '../widgets/welcome_quick_start.dart';
 import '../widgets/color_picker_dialog.dart';
 import '../widgets/properties_panel.dart';
 import '../widgets/timeline_panel.dart';
+import '../widgets/multicam_studio_dialog.dart';
 import '../widgets/ai_tools_tab.dart';
 import '../widgets/hyperframes_card.dart';
 import '../widgets/sfx_studio_card.dart';
@@ -4862,6 +4864,350 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+  /// Creates a Photoshop-Style Clipping Mask: puts a V1 Video Clip (or V2 Video/Image Layer)
+  /// inside a Shape, PNG Image, or Text layer above it!
+  void _handleCreateClippingMask(
+    List<String> selectedClipIds,
+    List<String> selectedLayerIds,
+  ) {
+    if (_isProcessing) return;
+
+    TimelineLayer? maskLayer;
+    for (final lid in selectedLayerIds.reversed) {
+      for (final l in _layers) {
+        if (l.id == lid &&
+            (l.type == 'shape' || l.type == 'image' || l.type == 'text')) {
+          maskLayer = l;
+          break;
+        }
+      }
+      if (maskLayer != null) break;
+    }
+    if (maskLayer == null) {
+      _setStatus(
+          'Select a Shape, PNG Image, or Text layer together with a Video clip to create a Clipping Mask.');
+      return;
+    }
+
+    String? targetId;
+    String targetName = 'Video';
+    for (final lid in selectedLayerIds) {
+      if (lid == maskLayer.id) continue;
+      for (final l in _layers) {
+        if (l.id == lid && (l.type == 'video' || l.type == 'image')) {
+          targetId = l.id;
+          targetName = l.name;
+          break;
+        }
+      }
+      if (targetId != null) break;
+    }
+    if (targetId == null && selectedClipIds.isNotEmpty) {
+      for (final c in _clips) {
+        if (selectedClipIds.contains(c.id)) {
+          targetId = c.id;
+          targetName = c.name;
+          break;
+        }
+      }
+    }
+    if (targetId == null && _clips.isNotEmpty) {
+      final atMask = _clipAtTime((maskLayer.startSec + maskLayer.endSec) / 2.0) ??
+          _activePreviewClip ??
+          _clips.first;
+      targetId = atMask.id;
+      targetName = atMask.name;
+    }
+
+    if (targetId == null) {
+      _setStatus('Add a video clip on V1 (or V2) first to put it inside "${maskLayer.name}".');
+      return;
+    }
+
+    _pushHistory();
+    EffectsStore.releaseMaskLayer(maskLayer.id);
+    final fx = EffectsStore.of(targetId);
+    setState(() {
+      fx.clippingMaskLayerId = maskLayer!.id;
+      fx.clippingMaskInvert = false;
+      maskLayer.isVisible = true;
+      _selectedLayerId = maskLayer.id;
+      _selectedClipId = null;
+      _statusMessage =
+          'Clipping Mask created: "$targetName" is now inside "${maskLayer.name}" (Drag mask on preview to move!)';
+      _showStatusCard = true;
+    });
+  }
+
+  void _handleUseLayerAsClippingMask(TimelineLayer maskLayer) {
+    final cIds = _selectedClipId != null ? <String>[_selectedClipId!] : <String>[];
+    _handleCreateClippingMask(cIds, <String>[maskLayer.id]);
+  }
+
+  void _handleReleaseClippingMask(String targetOrMaskId) {
+    if (_isProcessing) return;
+    _pushHistory();
+    setState(() {
+      final directFx = EffectsStore.of(targetOrMaskId);
+      if (directFx.hasClippingMask) {
+        directFx.clippingMaskLayerId = null;
+        directFx.clippingMaskInvert = false;
+      }
+      EffectsStore.releaseMaskLayer(targetOrMaskId);
+      _statusMessage = 'Clipping Mask released.';
+      _showStatusCard = true;
+    });
+  }
+
+  /// Opens the Lag-Free Multi-Cam Podcast Studio (2-4 Cameras + AI Auto-Switch)
+  Future<void> _openMultiCamStudio() async {
+    if (_isAnyBusy) return;
+    await _player.pause();
+    _stopVirtualPlayback();
+
+    final videoSet = <String>{};
+    for (final c in _clips) {
+      if (!_isImageClip(c) &&
+          !_isBlackVideoClip(c) &&
+          File(c.path).existsSync()) {
+        videoSet.add(c.path);
+      }
+    }
+    for (final m in _mediaPool) {
+      if (m.kind == 'video' && File(m.path).existsSync()) {
+        videoSet.add(m.path);
+      }
+    }
+    final audioSet = <String>{};
+    for (final m in _mediaPool) {
+      if (m.kind == 'audio' && File(m.path).existsSync()) {
+        audioSet.add(m.path);
+      }
+    }
+    for (final l in _layers) {
+      if (l.type == 'audio' && File(l.content).existsSync()) {
+        audioSet.add(l.content);
+      }
+    }
+
+    if (!mounted) return;
+    final result = await showMultiCamStudioDialog(
+      context,
+      availableProjectVideos: videoSet.toList(),
+      availableProjectAudios: audioSet.toList(),
+    );
+    if (result == null || !mounted) return;
+    await _applyMultiCamResultToTimeline(result);
+  }
+
+  /// Applies Multi-Cam Studio cuts (V1 Auto-Cut OR V1–V4 Stacked Layers) using ORIGINAL full-res files!
+  Future<void> _applyMultiCamResultToTimeline(MultiCamApplyResult res) async {
+    if (res.cameras.isEmpty) return;
+
+    for (final cam in res.cameras) {
+      _addFileToMediaPool(cam.videoPath, silent: true);
+      if (cam.micPath != null && File(cam.micPath!).existsSync()) {
+        _addFileToMediaPool(cam.micPath!, silent: true);
+      }
+    }
+    if (res.masterAudioPath != null &&
+        File(res.masterAudioPath!).existsSync()) {
+      _addFileToMediaPool(res.masterAudioPath!, silent: true);
+    }
+
+    _pushHistory();
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+
+    if (res.applyMode == 'stacked_layers') {
+      // STACKED MULTI-LAYER MODE: Cam 1 on V1, Cams 2-4 on V2/V3/V4 (Synced & Ready for Crop Split-Screen!)
+      final cam0 = res.cameras.first;
+      final baseClip = VideoClipItem(
+        id: 'mc_v1_$stamp',
+        path: cam0.videoPath,
+        name: '${cam0.label} • ${p.basename(cam0.videoPath)}',
+        startSec: cam0.offsetSec,
+        durationSec: cam0.durationSec,
+        sourceDurationSec: cam0.durationSec,
+        hasAudio: true,
+        isAudioLinked: true,
+        isAudioMuted: res.masterAudioPath != null,
+      );
+
+      final stackedLayers = <TimelineLayer>[];
+      for (int i = 1; i < res.cameras.length; i++) {
+        final cam = res.cameras[i];
+        final lid = 'mc_v${i + 1}_${stamp}_$i';
+        final layer = TimelineLayer(
+          id: lid,
+          type: 'video',
+          name: '${cam.label} • ${p.basename(cam.videoPath)}',
+          content: cam.videoPath,
+          startSec: cam.offsetSec,
+          endSec: cam.offsetSec + cam.durationSec,
+          position: 'center',
+          size: 500,
+          trackLane: i - 1,
+        )..sourceDurationSec = cam.durationSec;
+        stackedLayers.add(layer);
+      }
+
+      TimelineLayer? masterAudLayer;
+      if (res.masterAudioPath != null &&
+          File(res.masterAudioPath!).existsSync()) {
+        final mDur = await ClipService.probeDurationSec(res.masterAudioPath!);
+        masterAudLayer = TimelineLayer(
+          id: 'mc_aud_$stamp',
+          type: 'audio',
+          name: 'Podcast Master Audio',
+          content: res.masterAudioPath!,
+          startSec: res.masterAudioOffsetSec,
+          endSec: res.masterAudioOffsetSec + mDur,
+          position: 'a2',
+          trackLane: 0,
+        )..sourceDurationSec = mDur;
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _clips
+          ..clear()
+          ..add(baseClip);
+        for (final l in stackedLayers) {
+          _layers.add(l);
+          _layerStyles[l.id] = LayerStyle();
+        }
+        if (masterAudLayer != null) {
+          _layers.add(masterAudLayer);
+          _layerStyles[masterAudLayer.id] = LayerStyle();
+        }
+        _selectedClipId = baseClip.id;
+        _selectedLayerId = null;
+        _selectedCaptionId = null;
+        _currentPos = Duration.zero;
+        _playheadPosNotifier.value = Duration.zero;
+        _statusMessage =
+            'Multi-Cam Stacked Ready! ${res.cameras.length} synced angles on V1–V${res.cameras.length} (Use Properties → Crop Video for Split-Screen!)';
+        _showStatusCard = true;
+      });
+      for (final l in stackedLayers) {
+        _ensureV2OverlayPreviewFrames(l, EffectsStore.of(l.id));
+      }
+      await _loadPreview(baseClip.path, autoPlay: false, clipId: baseClip.id);
+      return;
+    }
+
+    // CLEAN PODCAST AUTO-CUT MODE (V1 Sequential Cuts + Smooth Continuous Audio Bed on A2!)
+    final cutClips = <VideoClipItem>[];
+    final useContinuousBed = res.continuousAudioBed;
+    final bedAudioPath = (res.masterAudioPath != null &&
+            File(res.masterAudioPath!).existsSync())
+        ? res.masterAudioPath!
+        : res.cameras.first.videoPath;
+    final bedOffsetSec = (res.masterAudioPath != null &&
+            File(res.masterAudioPath!).existsSync())
+        ? res.masterAudioOffsetSec
+        : res.cameras.first.offsetSec;
+
+    for (int i = 0; i < res.cuts.length; i++) {
+      final seg = res.cuts[i];
+      final cam = res.cameras[seg.cameraIndex.clamp(0, res.cameras.length - 1)];
+      final segDur = seg.durationSec;
+      if (segDur < 0.12) continue;
+
+      final trimStart = (seg.startSec - cam.offsetSec)
+          .clamp(0.0, math.max<double>(0.0, cam.durationSec - 0.15))
+          .toDouble();
+      final clampedDur = math
+          .min(segDur, math.max<double>(0.15, cam.durationSec - trimStart))
+          .toDouble();
+
+      cutClips.add(VideoClipItem(
+        id: 'mc_cut_${stamp}_$i',
+        path: cam.videoPath,
+        name: '${cam.label} • ${p.basename(cam.videoPath)}',
+        startSec: seg.startSec,
+        durationSec: clampedDur,
+        trimStartSec: trimStart,
+        sourceDurationSec: cam.durationSec,
+        hasAudio: true,
+        isAudioLinked: true,
+        isAudioMuted: useContinuousBed,
+      ));
+    }
+
+    if (cutClips.isEmpty) return;
+
+    final audioBedLayers = <TimelineLayer>[];
+    if (useContinuousBed) {
+      final hasExplicitMaster = res.masterAudioPath != null &&
+          File(res.masterAudioPath!).existsSync();
+      final linkedMicCams = res.cameras
+          .where((c) => c.micPath != null && File(c.micPath!).existsSync())
+          .toList();
+
+      if (!hasExplicitMaster && linkedMicCams.isNotEmpty) {
+        for (int m = 0; m < linkedMicCams.length; m++) {
+          final cam = linkedMicCams[m];
+          final mDur = await ClipService.probeDurationSec(cam.micPath!);
+          if (mDur > 0.2) {
+            audioBedLayers.add(TimelineLayer(
+              id: 'mc_mic_${stamp}_$m',
+              type: 'audio',
+              name: '${cam.label} Mic • ${p.basename(cam.micPath!)}',
+              content: cam.micPath!,
+              startSec: cam.micOffsetSec,
+              endSec: cam.micOffsetSec + mDur,
+              position: 'a2',
+              trackLane: m,
+            )..sourceDurationSec = mDur);
+          }
+        }
+      } else if (File(bedAudioPath).existsSync()) {
+        final bedDur = await ClipService.probeDurationSec(bedAudioPath);
+        if (bedDur > 0.2) {
+          audioBedLayers.add(TimelineLayer(
+            id: 'mc_bed_$stamp',
+            type: 'audio',
+            name: 'Multi-Cam Master Audio (Synced)',
+            content: bedAudioPath,
+            startSec: bedOffsetSec,
+            endSec: bedOffsetSec + bedDur,
+            position: 'a2',
+            trackLane: 0,
+          )..sourceDurationSec = bedDur);
+        }
+      }
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _clips
+        ..clear()
+        ..addAll(cutClips);
+      _cutTransitionsByClipId.clear();
+      _cutDurationsByClipId.clear();
+      for (final al in audioBedLayers) {
+        _layers.add(al);
+        _layerStyles[al.id] = LayerStyle();
+      }
+      _selectedClipId = cutClips.first.id;
+      _playingClipId = cutClips.first.id;
+      _selectedLayerId = null;
+      _selectedCaptionId = null;
+      _currentPos = Duration.zero;
+      _playheadPosNotifier.value = Duration.zero;
+      _statusMessage =
+          'Multi-Cam Podcast Applied! ${cutClips.length} full-resolution angle cuts on V1${audioBedLayers.isNotEmpty ? " + ${audioBedLayers.length} synced audio track(s) on A2+" : ""} (Ctrl+Z Undo)';
+      _showStatusCard = true;
+    });
+    await _loadPreview(
+      cutClips.first.path,
+      autoPlay: false,
+      clipId: cutClips.first.id,
+      seekLocalSec: cutClips.first.trimStartSec,
+    );
+  }
+
   /// Compact Premiere Pro-style Multi-Sequence Tab Strip right above the Timeline
   Widget _buildSequenceTabBar() {
     final th = StudioTheme.current;
@@ -6921,6 +7267,13 @@ class _HomeScreenState extends State<HomeScreen>
         action: _queueDualYoutubeAndReels,
       ),
       (
+        title: 'Multi-Cam Podcast Studio (2–4 Cameras + AI Auto-Switch)',
+        subtitle: 'Sync 2–4 cameras, lag-free grid preview & automatic speaker cuts',
+        shortcut: '',
+        icon: Icons.grid_view_rounded,
+        action: _openMultiCamStudio,
+      ),
+      (
         title: 'Smart Auto-Reframe (9:16 / 1:1)',
         subtitle: 'Detect subject position and reframe video automatically',
         shortcut: '',
@@ -8874,6 +9227,9 @@ class _HomeScreenState extends State<HomeScreen>
     if (_selectedLayerId != null) {
       _pushHistory();
       setState(() {
+        if (_selectedLayerId != null) {
+          EffectsStore.releaseMaskLayer(_selectedLayerId!);
+        }
         _layers.removeWhere((l) => l.id == _selectedLayerId);
         _layerStyles.remove(_selectedLayerId);
         _layerFontFamilies.remove(_selectedLayerId);
@@ -8914,7 +9270,14 @@ class _HomeScreenState extends State<HomeScreen>
     dstFx.maskSize = srcFx.maskSize;
     dstFx.maskX = srcFx.maskX;
     dstFx.maskY = srcFx.maskY;
+    dstFx.maskRadius = srcFx.maskRadius;
+    dstFx.maskFeather = srcFx.maskFeather;
     dstFx.maskInvert = srcFx.maskInvert;
+    dstFx.cropLeft = srcFx.cropLeft;
+    dstFx.cropRight = srcFx.cropRight;
+    dstFx.cropTop = srcFx.cropTop;
+    dstFx.cropBottom = srcFx.cropBottom;
+    dstFx.cropZoomFill = srcFx.cropZoomFill;
     dstFx.blendMode = srcFx.blendMode;
     dstFx.easing = srcFx.easing;
     dstFx.chromaKeyEnabled = srcFx.chromaKeyEnabled;
@@ -8941,6 +9304,7 @@ class _HomeScreenState extends State<HomeScreen>
             maskSize: k.maskSize,
             maskX: k.maskX,
             maskY: k.maskY,
+            maskRadius: k.maskRadius,
           )));
   }
 
@@ -9767,6 +10131,7 @@ class _HomeScreenState extends State<HomeScreen>
           maskSize: lerp(a.maskSize, b.maskSize),
           maskX: lerp(a.maskX, b.maskX),
           maskY: lerp(a.maskY, b.maskY),
+          maskRadius: lerp(a.maskRadius, b.maskRadius),
         );
       }
     }
@@ -9781,8 +10146,35 @@ class _HomeScreenState extends State<HomeScreen>
     required double maskSize,
     double maskX = 0.5,
     double maskY = 0.5,
+    double maskRadius = 0.20,
   }) {
     Widget result = child;
+
+    // 0. Live Non-Destructive Crop (Left / Right / Top / Bottom + optional Zoom to Fill)
+    if (fx != null && fx.hasCrop) {
+      final l = fx.cropLeft.clamp(0.0, 0.85);
+      final r = fx.cropRight.clamp(0.0, (0.90 - l).clamp(0.0, 0.85));
+      final t = fx.cropTop.clamp(0.0, 0.85);
+      final b = fx.cropBottom.clamp(0.0, (0.90 - t).clamp(0.0, 0.85));
+      result = ClipRect(
+        clipper: _StudioCropClipper(left: l, right: r, top: t, bottom: b),
+        child: result,
+      );
+      if (fx.cropZoomFill) {
+        final wFrac = (1.0 - l - r).clamp(0.10, 1.0);
+        final hFrac = (1.0 - t - b).clamp(0.10, 1.0);
+        final zoom = (1.0 / math.max(wFrac, hFrac)).clamp(1.0, 8.0);
+        final shiftX = (r - l) * 0.5;
+        final shiftY = (b - t) * 0.5;
+        result = Transform.scale(
+          scale: zoom,
+          child: FractionalTranslation(
+            translation: Offset(shiftX, shiftY),
+            child: result,
+          ),
+        );
+      }
+    }
 
     // 1. Live Blur (Gaussian / Box / Motion)
     if (blurSigma > 0.1) {
@@ -9797,7 +10189,7 @@ class _HomeScreenState extends State<HomeScreen>
       );
     }
 
-    // 2. Live Mask (Rectangle / Circle / Split H / Split V + Position X/Y + Invert)
+    // 2. Live Mask (Rectangle / Rounded Rect / Circle / Split H / Split V + Position X/Y + Corner Radius + Invert)
     if (fx != null && fx.maskType != 'none') {
       result = ClipPath(
         clipper: _StudioMaskClipper(
@@ -9805,6 +10197,7 @@ class _HomeScreenState extends State<HomeScreen>
           maskSize: maskSize,
           maskX: maskX,
           maskY: maskY,
+          maskRadius: maskRadius,
           invert: fx.maskInvert,
         ),
         child: result,
@@ -16747,6 +17140,41 @@ class _HomeScreenState extends State<HomeScreen>
                                   ),
                                 ),
                               ),
+                              const SizedBox(width: 6),
+                              Tooltip(
+                                message: 'Multi-Cam Podcast Studio (2–4 Cameras + AI Auto-Switch • Zero-Lag Grid)',
+                                child: InkWell(
+                                  onTap: _isAnyBusy ? null : _openMultiCamStudio,
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Container(
+                                    height: 28,
+                                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFA855F7).withAlpha(28),
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: Border.all(
+                                        color: const Color(0xFFA855F7).withAlpha(115),
+                                      ),
+                                    ),
+                                    child: const Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(Icons.grid_view_rounded,
+                                            size: 13, color: Color(0xFFD8B4FE)),
+                                        SizedBox(width: 5),
+                                        Text(
+                                          'Multi-Cam',
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: Color(0xFFE9D5FF),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
                               if (_exportQueue.isNotEmpty) ...[
                                 const SizedBox(width: 6),
                                 Tooltip(
@@ -17772,6 +18200,9 @@ class _HomeScreenState extends State<HomeScreen>
                             onAltDuplicateClip: _altDuplicateClip,
                             onAltDuplicateLayer: _altDuplicateLayer,
                             onSynchronize: _handleTimelineSynchronize,
+                            onCreateClippingMask: _handleCreateClippingMask,
+                            onReleaseClippingMask: _handleReleaseClippingMask,
+                            onOpenMultiCam: _openMultiCamStudio,
                             onRazorSplitAt: _handleRazorSplitAt,
                             onRippleDeleteClip: _rippleDeleteClip,
                             onRippleDeleteLayer: _rippleDeleteLayer,
@@ -18212,6 +18643,12 @@ class _HomeScreenState extends State<HomeScreen>
           getLayerFontFamily: (id) => _layerFontFamilies[id],
           onUnnestLayer: _unnestLayer,
           onExtractFromNest: _extractChildFromNest,
+          availableMaskLayers: TimelineLayer.flattenVisible(_layers)
+              .where((l) =>
+                  l.type == 'shape' || l.type == 'image' || l.type == 'text')
+              .toList(),
+          onUseLayerAsClippingMask: _handleUseLayerAsClippingMask,
+          onReleaseClippingMask: _handleReleaseClippingMask,
         );
       case 1:
         return _buildTextAndCaptionsTab(hasVideos);
@@ -21483,11 +21920,43 @@ class _HomeScreenState extends State<HomeScreen>
   }
 }
 
+class _StudioCropClipper extends CustomClipper<Rect> {
+  final double left;
+  final double right;
+  final double top;
+  final double bottom;
+
+  const _StudioCropClipper({
+    this.left = 0.0,
+    this.right = 0.0,
+    this.top = 0.0,
+    this.bottom = 0.0,
+  });
+
+  @override
+  Rect getClip(Size size) {
+    final l = (size.width * left).clamp(0.0, size.width);
+    final r = (size.width * (1.0 - right)).clamp(l + 1.0, size.width);
+    final t = (size.height * top).clamp(0.0, size.height);
+    final b = (size.height * (1.0 - bottom)).clamp(t + 1.0, size.height);
+    return Rect.fromLTRB(l, t, r, b);
+  }
+
+  @override
+  bool shouldReclip(covariant _StudioCropClipper oldClipper) {
+    return oldClipper.left != left ||
+        oldClipper.right != right ||
+        oldClipper.top != top ||
+        oldClipper.bottom != bottom;
+  }
+}
+
 class _StudioMaskClipper extends CustomClipper<Path> {
   final String maskType;
   final double maskSize;
   final double maskX;
   final double maskY;
+  final double maskRadius;
   final bool invert;
 
   _StudioMaskClipper({
@@ -21495,6 +21964,7 @@ class _StudioMaskClipper extends CustomClipper<Path> {
     required this.maskSize,
     this.maskX = 0.5,
     this.maskY = 0.5,
+    this.maskRadius = 0.20,
     required this.invert,
   });
 
@@ -21515,6 +21985,19 @@ class _StudioMaskClipper extends CustomClipper<Path> {
           center: Offset(cx, cy),
           width: rw,
           height: rh,
+        ));
+        break;
+      case 'rounded_rect':
+        final rw = w * s;
+        final rh = h * s;
+        final radiusPx = math.min(rw, rh) * maskRadius.clamp(0.0, 0.50);
+        shape.addRRect(RRect.fromRectAndRadius(
+          Rect.fromCenter(
+            center: Offset(cx, cy),
+            width: rw,
+            height: rh,
+          ),
+          Radius.circular(radiusPx),
         ));
         break;
       case 'split_h':
@@ -21545,7 +22028,65 @@ class _StudioMaskClipper extends CustomClipper<Path> {
         oldClipper.maskSize != maskSize ||
         oldClipper.maskX != maskX ||
         oldClipper.maskY != maskY ||
+        oldClipper.maskRadius != maskRadius ||
         oldClipper.invert != invert;
+  }
+}
+
+/// GPU Offscreen SaveLayer container for Photoshop-style Live Clipping Masks (`BlendMode.dstIn` / `dstOut`)
+class _SaveLayerBox extends SingleChildRenderObjectWidget {
+  const _SaveLayerBox({required super.child});
+
+  @override
+  RenderObject createRenderObject(BuildContext context) => _RenderSaveLayerBox();
+}
+
+class _RenderSaveLayerBox extends RenderProxyBox {
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (child == null) return;
+    context.canvas.saveLayer(offset & size, Paint());
+    super.paint(context, offset);
+    context.canvas.restore();
+  }
+}
+
+/// Applies an arbitrary Porter-Duff BlendMode (`dstIn` / `dstOut`) to a child mask stencil
+class _BlendModeBox extends SingleChildRenderObjectWidget {
+  final BlendMode blendMode;
+
+  const _BlendModeBox({required this.blendMode, required super.child});
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderBlendModeBox(blendMode);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant _RenderBlendModeBox renderObject,
+  ) {
+    renderObject.blendMode = blendMode;
+  }
+}
+
+class _RenderBlendModeBox extends RenderProxyBox {
+  BlendMode _blendMode;
+
+  _RenderBlendModeBox(this._blendMode);
+
+  set blendMode(BlendMode value) {
+    if (_blendMode == value) return;
+    _blendMode = value;
+    markNeedsPaint();
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (child == null) return;
+    context.canvas.saveLayer(offset & size, Paint()..blendMode = _blendMode);
+    super.paint(context, offset);
+    context.canvas.restore();
   }
 }
 
