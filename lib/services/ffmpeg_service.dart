@@ -468,7 +468,8 @@ class FFmpegService {
     for (final k in fx.keyframes) {
       if ((k.maskSize - first.maskSize).abs() > 0.005 ||
           (k.maskX - first.maskX).abs() > 0.005 ||
-          (k.maskY - first.maskY).abs() > 0.005) {
+          (k.maskY - first.maskY).abs() > 0.005 ||
+          (k.maskRadius - first.maskRadius).abs() > 0.005) {
         return true;
       }
     }
@@ -489,6 +490,37 @@ class FFmpegService {
 
     if (fx == null) return filters;
 
+    // 1b. Non-Destructive Video Crop (Left / Right / Top / Bottom)
+    if (fx.hasCrop) {
+      final l = fx.cropLeft.clamp(0.0, 0.85);
+      final r = fx.cropRight.clamp(0.0, (0.90 - l).clamp(0.0, 0.85));
+      final t = fx.cropTop.clamp(0.0, 0.85);
+      final b = fx.cropBottom.clamp(0.0, (0.90 - t).clamp(0.0, 0.85));
+      final wFrac = (1.0 - l - r).clamp(0.08, 1.0);
+      final hFrac = (1.0 - t - b).clamp(0.08, 1.0);
+      if (fx.cropZoomFill) {
+        filters.add(
+          'crop=max(2\,trunc(iw*${wFrac.toStringAsFixed(4)}/2)*2):'
+          'max(2\,trunc(ih*${hFrac.toStringAsFixed(4)}/2)*2):'
+          'trunc(iw*${l.toStringAsFixed(4)}/2)*2:'
+          'trunc(ih*${t.toStringAsFixed(4)}/2)*2',
+        );
+      } else {
+        if (l > 0.002) {
+          filters.add('drawbox=x=0:y=0:w=iw*${l.toStringAsFixed(4)}:h=ih:color=black:t=fill');
+        }
+        if (r > 0.002) {
+          filters.add('drawbox=x=iw*${(1.0 - r).toStringAsFixed(4)}:y=0:w=iw:h=ih:color=black:t=fill');
+        }
+        if (t > 0.002) {
+          filters.add('drawbox=x=0:y=0:w=iw:h=ih*${t.toStringAsFixed(4)}:color=black:t=fill');
+        }
+        if (b > 0.002) {
+          filters.add('drawbox=x=0:y=ih*${(1.0 - b).toStringAsFixed(4)}:w=iw:h=ih:color=black:t=fill');
+        }
+      }
+    }
+
     // 2. Blur (Gaussian / Box / Motion) — Keyframe ya static value
     final blurVal = fx.keyframes.isNotEmpty
         ? fx.keyframes.last.blur
@@ -504,9 +536,10 @@ class FFmpegService {
       }
     }
 
-    // 3. Fast Static Rectangular & Split Masks (Circle & Animated Keyframe Masks use scale2ref overlay)
+    // 3. Fast Static Rectangular & Split Masks (Circle, Rounded Rect & Animated Keyframe Masks use scale2ref overlay)
     if (fx.maskType != 'none' &&
         fx.maskType != 'circle' &&
+        fx.maskType != 'rounded_rect' &&
         !_hasAnimatedMaskKeyframes(fx)) {
       final s = (fx.keyframes.isNotEmpty
               ? fx.keyframes.last.maskSize
@@ -2581,6 +2614,168 @@ class FFmpegService {
     }
   }
 
+  /// Rasterizes ANY Shape, PNG Image, or Text TimelineLayer into a full-canvas RGBA PNG
+  /// stencil matching Live Preview 1-to-1 so FFmpeg `alphamerge` exports exact Clipping Masks!
+  static Future<String?> _rasterizeClippingMaskPng(
+    TimelineLayer maskLayer,
+    LayerStyle style,
+    String outPath, {
+    required int width,
+    required int height,
+  }) async {
+    try {
+      final w = width.clamp(64, 3840).toDouble();
+      final h = height.clamp(64, 3840).toDouble();
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder, Rect.fromLTWH(0, 0, w, h));
+
+      final lFx = EffectsStore.of(maskLayer.id);
+      final effX =
+          lFx.keyframes.isNotEmpty ? lFx.keyframes.last.xPos : maskLayer.xPos;
+      final effY =
+          lFx.keyframes.isNotEmpty ? lFx.keyframes.last.yPos : maskLayer.yPos;
+      final effScale =
+          lFx.keyframes.isNotEmpty ? lFx.keyframes.last.scale : style.scale;
+      final effRot = lFx.keyframes.isNotEmpty
+          ? lFx.keyframes.last.rotation
+          : style.rotation;
+
+      final cx = effX * w + (style.anchorX * (w / 640.0));
+      final cy = effY * h + (style.anchorY * (h / 360.0));
+
+      canvas.save();
+      canvas.translate(cx, cy);
+      if (effRot.abs() > 0.05) {
+        canvas.rotate(effRot * math.pi / 180.0);
+      }
+
+      if (maskLayer.type == 'shape') {
+        final unit = (h / 1080.0).clamp(0.08, 4.0);
+        final hPx = (maskLayer.size * unit * effScale)
+            .clamp(12.0, h * 6.0)
+            .toDouble();
+        final aspectW = (hPx * (w / h)).clamp(12.0, w * 6.0).toDouble();
+        final paint = Paint()
+          ..color = const Color(0xFFFFFFFF)
+          ..style = PaintingStyle.fill
+          ..isAntiAlias = true;
+        final kind = maskLayer.content.toLowerCase();
+
+        if (kind.contains('full')) {
+          canvas.drawRect(
+            Rect.fromCenter(
+                center: Offset.zero, width: w * effScale, height: h * effScale),
+            paint,
+          );
+        } else if (kind.contains('circle')) {
+          canvas.drawOval(
+            Rect.fromCenter(center: Offset.zero, width: hPx, height: hPx),
+            paint,
+          );
+        } else if (kind.contains('round')) {
+          final r = (18.0 * unit * 1.6 * effScale).clamp(4.0, hPx / 2.0);
+          canvas.drawRRect(
+            RRect.fromRectAndRadius(
+              Rect.fromCenter(center: Offset.zero, width: aspectW, height: hPx),
+              Radius.circular(r),
+            ),
+            paint,
+          );
+        } else if (kind.contains('line')) {
+          final lh = math.max(8.0 * unit * effScale, 4.0);
+          canvas.drawRRect(
+            RRect.fromRectAndRadius(
+              Rect.fromCenter(center: Offset.zero, width: aspectW, height: lh),
+              Radius.circular(3.0 * unit),
+            ),
+            paint,
+          );
+        } else {
+          canvas.drawRect(
+            Rect.fromCenter(center: Offset.zero, width: aspectW, height: hPx),
+            paint,
+          );
+        }
+      } else if (maskLayer.type == 'text') {
+        String? fontFam;
+        if (maskLayer.fontPath.isNotEmpty &&
+            File(maskLayer.fontPath).existsSync()) {
+          fontFam = await StudioFontManager.loadFontFamily(maskLayer.fontPath);
+        }
+        final fontSizePx =
+            (maskLayer.size * 0.45 * (h / 360.0) * effScale).clamp(12.0, 900.0);
+        final tp = TextPainter(
+          text: TextSpan(
+            text: _fixUrduBracketsBidi(maskLayer.formattedText, style.isRtl),
+            style: TextStyle(
+              fontSize: fontSizePx,
+              fontWeight: maskLayer.isBold ? FontWeight.bold : FontWeight.normal,
+              fontStyle: style.isItalic ? FontStyle.italic : FontStyle.normal,
+              decoration: style.isUnderline
+                  ? TextDecoration.underline
+                  : TextDecoration.none,
+              letterSpacing: maskLayer.letterSpacing * 0.5 * (h / 360.0),
+              height: maskLayer.lineSpacing,
+              fontFamily: fontFam,
+              fontFamilyFallback: const ['Nirmala UI', 'Tahoma', 'Arial'],
+              color: const Color(0xFFFFFFFF),
+            ),
+          ),
+          textAlign: maskLayer.align == 'left'
+              ? TextAlign.left
+              : maskLayer.align == 'right'
+                  ? TextAlign.right
+                  : TextAlign.center,
+          textDirection: style.isRtl ? TextDirection.rtl : TextDirection.ltr,
+        )..layout(maxWidth: w * 0.94 * effScale.clamp(1.0, 4.0));
+        tp.paint(canvas, Offset(-tp.width / 2.0, -tp.height / 2.0));
+      } else if (maskLayer.type == 'image' &&
+          maskLayer.content.isNotEmpty &&
+          File(maskLayer.content).existsSync()) {
+        final bytes = await File(maskLayer.content).readAsBytes();
+        final codec = await ui.instantiateImageCodec(bytes);
+        final frame = await codec.getNextFrame();
+        final uiImg = frame.image;
+        try {
+          final imgSizeFactor =
+              (maskLayer.size / 500.0).clamp(0.05, 12.0).toDouble();
+          final zoom = imgSizeFactor * effScale.clamp(0.05, 12.0).toDouble();
+          final boxW = w * zoom;
+          final boxH = h * zoom;
+          final srcW = uiImg.width.toDouble();
+          final srcH = uiImg.height.toDouble();
+          final fitScale = math.min(
+              boxW / math.max(1.0, srcW), boxH / math.max(1.0, srcH));
+          final dstW = srcW * fitScale;
+          final dstH = srcH * fitScale;
+          canvas.drawImageRect(
+            uiImg,
+            Rect.fromLTWH(0, 0, srcW, srcH),
+            Rect.fromCenter(center: Offset.zero, width: dstW, height: dstH),
+            Paint()..filterQuality = FilterQuality.high,
+          );
+        } finally {
+          uiImg.dispose();
+        }
+      }
+
+      canvas.restore();
+      final pic = recorder.endRecording();
+      final img = await pic.toImage(width, height);
+      final bd = await img.toByteData(format: ui.ImageByteFormat.rawRgba);
+      img.dispose();
+      pic.dispose();
+      if (bd == null) return null;
+      final rgba = Uint8List.fromList(
+        bd.buffer.asUint8List(bd.offsetInBytes, bd.lengthInBytes),
+      );
+      await _writeFastRgbaPngFile(outPath, rgba, width, height);
+      return outPath;
+    } catch (_) {
+      return null;
+    }
+  }
+
   static Future<String> exportTimeline(
     String baseVideo,
     List<TimelineLayer> layers, {
@@ -2675,15 +2870,52 @@ class FFmpegService {
         : _outPath(baseVideo, resSuffix, '.mp4', avoidOverwrite);
 
     final visibleLayers = TimelineLayer.flattenVisible(layers);
+    final visibleLayerById = <String, TimelineLayer>{
+      for (final l in visibleLayers) l.id: l,
+    };
+
+    // Detect active Photoshop-style Clipping Mask layers (consumed as alpha stencils, not drawn opaque!)
+    final consumedMaskLayerIds = <String>{};
+    TimelineLayer? baseClipMaskLayer;
+    if (clipEffects != null && clipEffects.hasClippingMask) {
+      final candidate = visibleLayerById[clipEffects.clippingMaskLayerId!];
+      if (candidate != null &&
+          (candidate.type == 'shape' ||
+              candidate.type == 'image' ||
+              candidate.type == 'text')) {
+        baseClipMaskLayer = candidate;
+        consumedMaskLayerIds.add(candidate.id);
+      }
+    }
+    final layerClipMaskMap = <String, TimelineLayer>{};
+    for (final l in visibleLayers) {
+      if (l.type != 'video' && l.type != 'image') continue;
+      final lFx = EffectsStore.of(l.id);
+      if (lFx.hasClippingMask) {
+        final ml = visibleLayerById[lFx.clippingMaskLayerId!];
+        if (ml != null &&
+            ml.id != l.id &&
+            (ml.type == 'shape' || ml.type == 'image' || ml.type == 'text')) {
+          layerClipMaskMap[l.id] = ml;
+          consumedMaskLayerIds.add(ml.id);
+        }
+      }
+    }
+
     final imageLayers = visibleLayers
         .where((l) =>
+            !consumedMaskLayerIds.contains(l.id) &&
             (l.type == 'image' || l.type == 'video') &&
             l.content.isNotEmpty &&
             File(l.content).existsSync())
         .toList()
       ..sort((a, b) => a.trackLane.compareTo(b.trackLane));
-    final shapeLayers = visibleLayers.where((l) => l.type == 'shape').toList();
-    final textLayers = visibleLayers.where((l) => l.type == 'text').toList();
+    final shapeLayers = visibleLayers
+        .where((l) => l.type == 'shape' && !consumedMaskLayerIds.contains(l.id))
+        .toList();
+    final textLayers = visibleLayers
+        .where((l) => l.type == 'text' && !consumedMaskLayerIds.contains(l.id))
+        .toList();
     final audioLayers = visibleLayers.where((l) => l.type == 'audio').toList();
 
     final allCaptionTracks = <({
@@ -2763,12 +2995,51 @@ class FFmpegService {
       }
     }
 
-    if (outPxSize == null && (imageLayers.isNotEmpty || hasLeadingGap)) {
+    final bool needsOutPx = imageLayers.isNotEmpty ||
+        hasLeadingGap ||
+        baseClipMaskLayer != null ||
+        layerClipMaskMap.isNotEmpty ||
+        (clipEffects != null && clipEffects.maskType != 'none');
+    if (outPxSize == null && needsOutPx) {
       outPxSize = await _resolveOutputPixelSize(
         baseVideo,
         targetHeight: targetHeight,
         aspectRatioMode: aspectRatioMode,
       );
+    }
+
+    Directory? tempClipMaskDir;
+    String? baseClipMaskPngPath;
+    final layerClipMaskPngPaths = <String, String>{};
+    if (baseClipMaskLayer != null || layerClipMaskMap.isNotEmpty) {
+      tempClipMaskDir = await Directory.systemTemp.createTemp('ff_clipmask_');
+      final cmW = outPxSize?.width ?? 1920;
+      final cmH = outPxSize?.height ?? 1080;
+      if (baseClipMaskLayer != null) {
+        final st = layerStyles?[baseClipMaskLayer.id] ?? LayerStyle();
+        baseClipMaskPngPath = await _rasterizeClippingMaskPng(
+          baseClipMaskLayer,
+          st,
+          p.join(tempClipMaskDir.path, 'cm_base.png'),
+          width: cmW,
+          height: cmH,
+        );
+      }
+      int cmIdx = 0;
+      for (final entry in layerClipMaskMap.entries) {
+        final ml = entry.value;
+        final st = layerStyles?[ml.id] ?? LayerStyle();
+        final pth = await _rasterizeClippingMaskPng(
+          ml,
+          st,
+          p.join(tempClipMaskDir.path, 'cm_l_${cmIdx++}.png'),
+          width: cmW,
+          height: cmH,
+        );
+        if (pth != null) {
+          layerClipMaskPngPaths[entry.key] = pth;
+        }
+      }
     }
 
     Directory? tempTlLutDir;
@@ -2846,9 +3117,9 @@ class FFmpegService {
             }
             args.addAll(['-t', audDur.toStringAsFixed(3), '-i', aud.content]);
           }
-          final int? emojiInputIdx = colorEmojiOverlay != null
-              ? (1 + imageLayers.length + audioLayers.length)
-              : null;
+          int nextExtraInputIdx = 1 + imageLayers.length + audioLayers.length;
+          final int? emojiInputIdx =
+              colorEmojiOverlay != null ? nextExtraInputIdx++ : null;
           if (colorEmojiOverlay != null) {
             args.addAll([
               '-f',
@@ -2858,6 +3129,19 @@ class FFmpegService {
               '-i',
               colorEmojiOverlay.concatPath,
             ]);
+          }
+          final int? baseClipMaskInputIdx =
+              baseClipMaskPngPath != null ? nextExtraInputIdx++ : null;
+          if (baseClipMaskPngPath != null) {
+            args.addAll(['-loop', '1', '-i', baseClipMaskPngPath]);
+          }
+          final layerClipMaskInputIdx = <String, int>{};
+          for (final img in imageLayers) {
+            final pth = layerClipMaskPngPaths[img.id];
+            if (pth != null) {
+              layerClipMaskInputIdx[img.id] = nextExtraInputIdx++;
+              args.addAll(['-loop', '1', '-i', pth]);
+            }
           }
 
           final filters = <String>[];
@@ -2938,10 +3222,11 @@ class FFmpegService {
             vLabel = 'v_ck_out';
           }
 
-          // 0c. Animated Keyframe Masks (All Shapes) OR Ultra-Fast Static Circle Mask
+          // 0c. Animated Keyframe Masks (All Shapes) OR Static Circle / Rounded Rectangle Mask
           if (clipEffects != null &&
               clipEffects.maskType != 'none' &&
               (clipEffects.maskType == 'circle' ||
+                  clipEffects.maskType == 'rounded_rect' ||
                   _hasAnimatedMaskKeyframes(clipEffects))) {
             final isAnimated = _hasAnimatedMaskKeyframes(clipEffects);
             final innerAlpha = clipEffects.maskInvert ? '255' : '0';
@@ -2950,6 +3235,7 @@ class FFmpegService {
             String sExpr;
             String xExpr;
             String yExpr;
+            String rExpr;
             if (isAnimated) {
               sExpr = _buildKeyframeExpr([
                 for (final k in clipEffects.keyframes)
@@ -2962,6 +3248,10 @@ class FFmpegService {
               yExpr = _buildKeyframeExpr([
                 for (final k in clipEffects.keyframes)
                   (t: k.timeSec, v: k.maskY.clamp(0.0, 1.0)),
+              ], easing: clipEffects.easing);
+              rExpr = _buildKeyframeExpr([
+                for (final k in clipEffects.keyframes)
+                  (t: k.timeSec, v: k.maskRadius.clamp(0.0, 0.50)),
               ], easing: clipEffects.easing);
             } else {
               final s = (clipEffects.keyframes.isNotEmpty
@@ -2976,9 +3266,14 @@ class FFmpegService {
                       ? clipEffects.keyframes.last.maskY
                       : clipEffects.maskY)
                   .clamp(0.0, 1.0);
+              final mr = (clipEffects.keyframes.isNotEmpty
+                      ? clipEffects.keyframes.last.maskRadius
+                      : clipEffects.maskRadius)
+                  .clamp(0.0, 0.50);
               sExpr = s.toStringAsFixed(3);
               xExpr = mx.toStringAsFixed(3);
               yExpr = my.toStringAsFixed(3);
+              rExpr = mr.toStringAsFixed(3);
             }
 
             String insideCond;
@@ -2986,6 +3281,11 @@ class FFmpegService {
               case 'circle':
                 insideCond =
                     'lte(hypot((X-W*($xExpr))/(W*($sExpr)/2),(Y-H*($yExpr))/(H*($sExpr)/2)),1)';
+                break;
+              case 'rounded_rect':
+                final cr = 'min(W*($sExpr),H*($sExpr))*($rExpr)';
+                insideCond =
+                    'lte(hypot(max(0,abs(X-W*($xExpr))-(W*($sExpr)/2-$cr)),max(0,abs(Y-H*($yExpr))-(H*($sExpr)/2-$cr))),$cr)';
                 break;
               case 'split_h':
                 insideCond = 'lte(Y,H*($sExpr))';
@@ -2999,24 +3299,62 @@ class FFmpegService {
                 break;
             }
 
+            final mRefW = outPxSize?.width ?? targetCanvas?.width ?? 1920;
+            final mRefH = outPxSize?.height ?? targetCanvas?.height ?? 1080;
+            final int mScaleLong = isAnimated ? 240 : 320;
+            final int maskW = mRefW >= mRefH
+                ? mScaleLong
+                : ((((mScaleLong * mRefW) / math.max(1, mRefH)).round() ~/ 2) * 2)
+                    .clamp(64, mScaleLong);
+            final int maskH = mRefH > mRefW
+                ? mScaleLong
+                : ((((mScaleLong * mRefH) / math.max(1, mRefW)).round() ~/ 2) * 2)
+                    .clamp(64, mScaleLong);
+            final featherBlur = clipEffects.maskFeather > 1.5
+                ? ',gblur=sigma=${(clipEffects.maskFeather * 0.14).clamp(0.4, 8.0).toStringAsFixed(2)}'
+                : '';
+
             if (isAnimated) {
               final safeDur = (dur > 0.5 ? dur : 60.0).toStringAsFixed(2);
               filters.add(
-                "color=c=black:s=240x135:d=$safeDur:r=25,format=rgba,"
+                "color=c=black:s=${maskW}x$maskH:d=$safeDur:r=25,format=rgba,"
                 "geq=r='0':g='0':b='0':"
-                "a='if($insideCond,$innerAlpha,$outerAlpha)'[msk_raw]",
+                "a='if($insideCond,$innerAlpha,$outerAlpha)'$featherBlur[msk_raw]",
               );
             } else {
               filters.add(
-                "color=c=black:s=160x160:d=0.04,format=rgba,"
+                "color=c=black:s=${maskW}x$maskH:d=0.04,format=rgba,"
                 "geq=r='0':g='0':b='0':"
-                "a='if($insideCond,$innerAlpha,$outerAlpha)',"
+                "a='if($insideCond,$innerAlpha,$outerAlpha)'$featherBlur,"
                 "loop=loop=-1:size=1:start=0[msk_raw]",
               );
             }
             filters.add('[msk_raw][$vLabel]scale2ref[msk_s][v_mref]');
             filters.add('[v_mref][msk_s]overlay=0:0:shortest=1[v_cmask]');
             vLabel = 'v_cmask';
+          }
+
+          // 0c-clip. Photoshop-Style Clipping Mask on Base V1 Video (Shape / PNG Image / Text!)
+          if (baseClipMaskLayer != null && baseClipMaskInputIdx != null) {
+            final cmW = outPxSize?.width ?? targetCanvas?.width ?? 1920;
+            final cmH = outPxSize?.height ?? targetCanvas?.height ?? 1080;
+            final invPart =
+                (clipEffects?.clippingMaskInvert ?? false) ? ',negate' : '';
+            filters.add('[$vLabel]split=2[v_cm_orig][v_cm_src]');
+            filters.add(
+              '[$baseClipMaskInputIdx:v]format=rgba,scale=$cmW:$cmH:flags=bilinear,alphaextract$invPart[cm_base_a]',
+            );
+            filters.add('[v_cm_src]format=rgba[v_cm_rgba]');
+            filters.add('[v_cm_rgba][cm_base_a]alphamerge[v_cm_cut]');
+            filters.add('color=c=black:s=${cmW}x$cmH:r=30[cm_base_blk]');
+            filters.add(
+              '[cm_base_blk][v_cm_cut]overlay=0:0:shortest=1:format=auto[v_cm_comp]',
+            );
+            filters.add(
+              "[v_cm_orig][v_cm_comp]overlay=0:0:shortest=1:"
+              "enable='between(t,${baseClipMaskLayer.startSec.toStringAsFixed(3)},${baseClipMaskLayer.endSec.toStringAsFixed(3)})'[v_clipmasked]",
+            );
+            vLabel = 'v_clipmasked';
           }
 
           // 0d. Non-Destructive Edit Tab Pro Color Grading + Built-In/Custom .CUBE LUT + Subject-Safe Cinematic Bars
@@ -3148,6 +3486,30 @@ class FFmpegService {
               'format=rgba',
               'scale=$fitBoxW:$fitBoxH:force_original_aspect_ratio=decrease:flags=bilinear',
             ];
+            double cropShiftXFrac = 0.0;
+            double cropShiftYFrac = 0.0;
+            if (imgFx.hasCrop) {
+              final l = imgFx.cropLeft.clamp(0.0, 0.85);
+              final r = imgFx.cropRight.clamp(0.0, (0.90 - l).clamp(0.0, 0.85));
+              final t = imgFx.cropTop.clamp(0.0, 0.85);
+              final b = imgFx.cropBottom.clamp(0.0, (0.90 - t).clamp(0.0, 0.85));
+              final wFrac = (1.0 - l - r).clamp(0.08, 1.0);
+              final hFrac = (1.0 - t - b).clamp(0.08, 1.0);
+              imgChain.add(
+                'crop=max(2\,trunc(iw*${wFrac.toStringAsFixed(4)}/2)*2):'
+                'max(2\,trunc(ih*${hFrac.toStringAsFixed(4)}/2)*2):'
+                'trunc(iw*${l.toStringAsFixed(4)}/2)*2:'
+                'trunc(ih*${t.toStringAsFixed(4)}/2)*2',
+              );
+              if (imgFx.cropZoomFill) {
+                imgChain.add(
+                  'scale=$fitBoxW:$fitBoxH:force_original_aspect_ratio=decrease:flags=bilinear',
+                );
+              } else {
+                cropShiftXFrac = (l - r) * 0.5;
+                cropShiftYFrac = (t - b) * 0.5;
+              }
+            }
             if (imgFx.chromaKeyEnabled) {
               final ckHex =
                   imgFx.chromaKeyColor == 'blue' ? '0x0000FF' : '0x00FF00';
@@ -3172,24 +3534,52 @@ class FFmpegService {
                   'format=rgba,colorchannelmixer=aa=${st.opacity.clamp(0.0, 1.0).toStringAsFixed(2)}');
             }
             filters.add('[$inputIdx:v]${imgChain.join(',')}[$scaledTag]');
+            final cxShiftPart = cropShiftXFrac.abs() > 0.001
+                ? '+${(cropShiftXFrac * fitBoxW).toStringAsFixed(1)}'
+                : '';
+            final cyShiftPart = cropShiftYFrac.abs() > 0.001
+                ? '+${(cropShiftYFrac * fitBoxH).toStringAsFixed(1)}'
+                : '';
             final xPosExpr = imgFx.keyframes.isNotEmpty
                 ? 'W*(${_buildKeyframeExpr([
                     for (final k in imgFx.keyframes) (t: k.timeSec, v: k.xPos)
-                  ], timeVar: 't', easing: imgFx.easing)})-w/2'
-                : 'W*${img.xPos.toStringAsFixed(3)}-w/2';
+                  ], timeVar: 't', easing: imgFx.easing)})-w/2$cxShiftPart'
+                : 'W*${img.xPos.toStringAsFixed(3)}-w/2$cxShiftPart';
             final yPosExpr = imgFx.keyframes.isNotEmpty
                 ? 'H*(${_buildKeyframeExpr([
                     for (final k in imgFx.keyframes) (t: k.timeSec, v: k.yPos)
-                  ], timeVar: 't', easing: imgFx.easing)})-h/2'
-                : 'H*${img.yPos.toStringAsFixed(3)}-h/2';
+                  ], timeVar: 't', easing: imgFx.easing)})-h/2$cyShiftPart'
+                : 'H*${img.yPos.toStringAsFixed(3)}-h/2$cyShiftPart';
             final eofAction =
                 img.type == 'video' ? ':eof_action=pass:shortest=0' : '';
-            filters.add(
-              "[$vLabel][$scaledTag]overlay="
-              "x='$xPosExpr':"
-              "y='$yPosExpr'$eofAction:format=auto:"
-              "enable='between(t,${img.startSec},${img.endSec})'[$nextV]",
-            );
+            final lMaskIdx = layerClipMaskInputIdx[img.id];
+            final lMaskObj = layerClipMaskMap[img.id];
+            if (lMaskIdx != null && lMaskObj != null) {
+              final invPart = imgFx.clippingMaskInvert ? ',negate' : '';
+              final effStart = math.max(img.startSec, lMaskObj.startSec);
+              final effEnd = math.min(img.endSec, lMaskObj.endSec);
+              filters.add(
+                'color=c=black@0.0:s=${refOutW}x$refOutH:r=30,format=rgba[cm_lbg$i]',
+              );
+              filters.add(
+                "[cm_lbg$i][$scaledTag]overlay=x='$xPosExpr':y='$yPosExpr':shortest=1:format=auto[cm_lpos$i]",
+              );
+              filters.add(
+                '[$lMaskIdx:v]format=rgba,scale=$refOutW:$refOutH:flags=bilinear,alphaextract$invPart[cm_la$i]',
+              );
+              filters.add('[cm_lpos$i][cm_la$i]alphamerge[cm_lcut$i]');
+              filters.add(
+                "[$vLabel][cm_lcut$i]overlay=0:0$eofAction:format=auto:"
+                "enable='between(t,${effStart.toStringAsFixed(3)},${effEnd.toStringAsFixed(3)})'[$nextV]",
+              );
+            } else {
+              filters.add(
+                "[$vLabel][$scaledTag]overlay="
+                "x='$xPosExpr':"
+                "y='$yPosExpr'$eofAction:format=auto:"
+                "enable='between(t,${img.startSec},${img.endSec})'[$nextV]",
+              );
+            }
             vLabel = nextV;
             inputIdx++;
           }
@@ -3669,6 +4059,12 @@ class FFmpegService {
       if (fcDir != null && await fcDir.exists()) {
         try {
           await fcDir.delete(recursive: true);
+        } catch (_) {}
+      }
+      final cmDir = tempClipMaskDir;
+      if (cmDir != null && await cmDir.exists()) {
+        try {
+          await cmDir.delete(recursive: true);
         } catch (_) {}
       }
     }
@@ -6331,6 +6727,825 @@ class FFmpegService {
     );
 
     return (outputPath: out, focusX: focusX, focusY: focusY);
+  }
+
+  /// Builds ONE ultra-lightweight 720p Multi-Cam Synced Grid Preview video (2x1 for 2 cams, 2x2 for 3-4 cams).
+  /// Playing a SINGLE proxy stream guarantees 100% smooth 60 FPS Playhead with ZERO stutter or A/V drift!
+  static Future<String> buildMultiCamSyncGridProxy({
+    required List<String> cameraPaths,
+    required List<double> cameraOffsetsSec,
+    required double totalDurationSec,
+    String? masterAudioPath,
+    double masterAudioOffsetSec = 0.0,
+    List<String?>? cameraMicPaths,
+    List<double>? cameraMicOffsetsSec,
+    void Function(double progress)? onProgress,
+  }) async {
+    if (cameraPaths.length < 2) {
+      throw Exception('Need at least 2 camera videos to build a Multi-Cam Grid.');
+    }
+    resetCancelFlag();
+
+    final camCount = cameraPaths.length.clamp(2, 4);
+    final safeDur = totalDurationSec.clamp(1.0, 14400.0);
+    final isTwoCam = camCount == 2;
+    final tileW = 640;
+    final tileH = isTwoCam ? 720 : 360;
+
+    final cacheDir = Directory(
+      p.join(Directory.systemTemp.path, 'ff_studio_multicam'),
+    );
+    if (!cacheDir.existsSync()) cacheDir.createSync(recursive: true);
+    final outPath = p.join(
+      cacheDir.path,
+      'mc_grid_${DateTime.now().millisecondsSinceEpoch}.mp4',
+    );
+
+    final hasMasterAud = masterAudioPath != null &&
+        masterAudioPath.isNotEmpty &&
+        File(masterAudioPath).existsSync() &&
+        await _probeHasAudio(masterAudioPath);
+
+    final linkedMics = <({String path, double offsetSec})>[];
+    if (!hasMasterAud && cameraMicPaths != null) {
+      for (int i = 0; i < camCount && i < cameraMicPaths.length; i++) {
+        final mp = cameraMicPaths[i];
+        if (mp != null && mp.isNotEmpty && File(mp).existsSync()) {
+          if (await _probeHasAudio(mp)) {
+            final off = (cameraMicOffsetsSec != null &&
+                    i < cameraMicOffsetsSec.length)
+                ? cameraMicOffsetsSec[i]
+                : (i < cameraOffsetsSec.length ? cameraOffsetsSec[i] : 0.0);
+            linkedMics.add((path: mp, offsetSec: off.clamp(0.0, 99999.0)));
+          }
+        }
+      }
+    }
+
+    int audioSourceCamIdx = -1;
+    if (!hasMasterAud && linkedMics.isEmpty) {
+      for (int i = 0; i < camCount; i++) {
+        if (await _probeHasAudio(cameraPaths[i])) {
+          audioSourceCamIdx = i;
+          break;
+        }
+      }
+    }
+
+    await _runWithGpuFallback(
+      (activeGpu) {
+        final args = <String>['-y'];
+        for (int i = 0; i < camCount; i++) {
+          args.addAll(['-i', cameraPaths[i]]);
+        }
+        final int extraStartIdx = camCount;
+        if (hasMasterAud) {
+          args.addAll(['-i', masterAudioPath]);
+        } else {
+          for (final lm in linkedMics) {
+            args.addAll(['-i', lm.path]);
+          }
+        }
+
+        final fc = <String>[];
+        for (int i = 0; i < camCount; i++) {
+          final off = (i < cameraOffsetsSec.length ? cameraOffsetsSec[i] : 0.0)
+              .clamp(0.0, 99999.0);
+          final padStart = off > 0.02
+              ? 'tpad=start_duration=${off.toStringAsFixed(3)}:start_mode=add:color=black,'
+              : '';
+          fc.add(
+            '[$i:v]scale=$tileW:$tileH:force_original_aspect_ratio=decrease:flags=bilinear,'
+            'pad=$tileW:$tileH:(ow-iw)/2:(oh-ih)/2:black,'
+            'fps=25,setsar=1,$padStart'
+            'tpad=stop_mode=add:stop_duration=${safeDur.toStringAsFixed(2)}:color=black,'
+            'trim=0:${safeDur.toStringAsFixed(3)},setpts=PTS-STARTPTS[mc$i]',
+          );
+        }
+
+        if (isTwoCam) {
+          fc.add('[mc0][mc1]hstack=inputs=2[v_grid]');
+        } else {
+          if (camCount == 3) {
+            fc.add(
+              'color=c=black:s=${tileW}x$tileH:r=25:d=${safeDur.toStringAsFixed(3)}[mc3]',
+            );
+          }
+          fc.add(
+            '[mc0][mc1][mc2][mc3]xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0[v_grid]',
+          );
+        }
+
+        String? aOut;
+        if (hasMasterAud) {
+          final dMs = (masterAudioOffsetSec.clamp(0.0, 99999.0) * 1000).round();
+          fc.add(
+            '[$extraStartIdx:a]adelay=$dMs|$dMs,atrim=0:${safeDur.toStringAsFixed(3)},asetpts=PTS-STARTPTS[a_mc]',
+          );
+          aOut = '[a_mc]';
+        } else if (linkedMics.isNotEmpty) {
+          final tags = <String>[];
+          for (int m = 0; m < linkedMics.length; m++) {
+            final dMs = (linkedMics[m].offsetSec * 1000).round();
+            final inIdx = extraStartIdx + m;
+            fc.add(
+              '[$inIdx:a]adelay=$dMs|$dMs,atrim=0:${safeDur.toStringAsFixed(3)},asetpts=PTS-STARTPTS[lm$m]',
+            );
+            tags.add('[lm$m]');
+          }
+          if (tags.length == 1) {
+            aOut = tags.first;
+          } else {
+            fc.add(
+              '${tags.join('')}amix=inputs=${tags.length}:duration=longest:normalize=0[a_mc]',
+            );
+            aOut = '[a_mc]';
+          }
+        } else if (audioSourceCamIdx >= 0) {
+          final off = (audioSourceCamIdx < cameraOffsetsSec.length
+                  ? cameraOffsetsSec[audioSourceCamIdx]
+                  : 0.0)
+              .clamp(0.0, 99999.0);
+          final dMs = (off * 1000).round();
+          fc.add(
+            '[$audioSourceCamIdx:a]adelay=$dMs|$dMs,atrim=0:${safeDur.toStringAsFixed(3)},asetpts=PTS-STARTPTS[a_mc]',
+          );
+          aOut = '[a_mc]';
+        }
+
+        args.addAll([
+          '-filter_complex',
+          fc.join(';'),
+          '-map',
+          '[v_grid]',
+          if (aOut != null) ...['-map', aOut],
+          ..._videoEncodeArgs(activeGpu, 27),
+          '-pix_fmt',
+          'yuv420p',
+          '-movflags',
+          '+faststart',
+          if (aOut != null) ...['-c:a', 'aac', '-b:a', '128k'] else '-an',
+          outPath,
+        ]);
+        return args;
+      },
+      totalDurationSec: safeDur,
+      onProgress: onProgress,
+    );
+
+    return outPath;
+  }
+
+  /// Offline Visual Speaker Motion Analyzer:
+  /// Samples 2 FPS tiny 64x36 grayscale frames from the synced Multi-Cam Grid Proxy and measures
+  /// normalized face/mouth/head/gesture motion inside each camera quadrant — works 100% OFFLINE
+  /// even when cameras have NO audio or only 1 shared room mic!
+  static Future<List<Float64List>> _extractMultiCamVisualMotionEnvelopes({
+    required String gridProxyPath,
+    required int camCount,
+    required int totalBins,
+    required double stepSec,
+  }) async {
+    final envelopes = List<Float64List>.generate(
+      camCount,
+      (_) => Float64List(totalBins),
+    );
+    if (gridProxyPath.isEmpty || !File(gridProxyPath).existsSync()) {
+      return envelopes;
+    }
+
+    const int w = 64;
+    const int h = 36;
+    const double fps = 2.0;
+
+    try {
+      final res = await Process.run(
+        ffmpegPath,
+        [
+          '-v',
+          'error',
+          '-i',
+          gridProxyPath,
+          '-vf',
+          'fps=$fps,scale=${w}x$h:flags=bilinear,format=gray',
+          '-f',
+          'rawvideo',
+          'pipe:1',
+        ],
+        stdoutEncoding: null,
+      ).timeout(const Duration(seconds: 45));
+
+      if (res.exitCode != 0 || res.stdout is! List<int>) return envelopes;
+      final bytes = res.stdout is Uint8List
+          ? res.stdout as Uint8List
+          : Uint8List.fromList(res.stdout as List<int>);
+      final frameSize = w * h;
+      final frameCount = bytes.length ~/ frameSize;
+      if (frameCount < 3) return envelopes;
+
+      final isTwoCam = camCount == 2;
+      final rawMotion = List<List<double>>.generate(
+        camCount,
+        (_) => List<double>.filled(frameCount, 0.0),
+      );
+
+      for (int f = 1; f < frameCount; f++) {
+        final curOff = f * frameSize;
+        final prevOff = (f - 1) * frameSize;
+        for (int c = 0; c < camCount; c++) {
+          final int tileX0 = isTwoCam ? (c == 0 ? 0 : w ~/ 2) : ((c % 2) * (w ~/ 2));
+          final int tileY0 = isTwoCam ? 0 : ((c ~/ 2) * (h ~/ 2));
+          final int tileW = w ~/ 2;
+          final int tileH = isTwoCam ? h : (h ~/ 2);
+
+          // Upper-center face/mouth/shoulders region (15%..85% X, 12%..82% Y)
+          final int rx0 = tileX0 + (tileW * 0.15).floor();
+          final int rx1 = tileX0 + (tileW * 0.85).ceil();
+          final int ry0 = tileY0 + (tileH * 0.12).floor();
+          final int ry1 = tileY0 + (tileH * 0.82).ceil();
+
+          double diffSum = 0.0;
+          int pxCount = 0;
+          for (int y = ry0; y < ry1; y++) {
+            final rowBase = y * w;
+            for (int x = rx0; x < rx1; x++) {
+              final d = (bytes[curOff + rowBase + x] -
+                      bytes[prevOff + rowBase + x])
+                  .abs();
+              if (d > 5) diffSum += d;
+              pxCount++;
+            }
+          }
+          rawMotion[c][f] = pxCount > 0 ? (diffSum / pxCount) : 0.0;
+        }
+      }
+
+      for (int c = 0; c < camCount; c++) {
+        final nonZero = rawMotion[c].where((v) => v > 0.3).toList()..sort();
+        if (nonZero.length < 3) continue;
+        final p90 = nonZero[(nonZero.length * 0.90)
+                .floor()
+                .clamp(0, nonZero.length - 1)]
+            .clamp(0.5, 255.0);
+        for (int b = 0; b < totalBins; b++) {
+          final tSec = b * stepSec;
+          final fIdx = (tSec * fps).floor().clamp(0, frameCount - 1);
+          envelopes[c][b] = (rawMotion[c][fIdx] / p90).clamp(0.0, 2.0);
+        }
+      }
+    } catch (_) {}
+    return envelopes;
+  }
+
+  /// Offline Hybrid AutoPod + Visual Face/Mouth Motion Speaker Auto-Cut Engine:
+  /// - Uses per-camera external Mic tracks (if linked!) OR camera audio tracks
+  /// - Automatically detects if camera audio is missing or identical room audio and blends
+  ///   Offline Visual Speaker Motion from the Grid Proxy so cuts STILL follow who is speaking!
+  /// - Supports Wide Shot auto-cut when 2+ speakers talk/react together.
+  static Future<List<({double startSec, double endSec, int camIndex, String reason})>>
+      analyzeMultiCamAiSpeakerCuts({
+    required List<String> cameraPaths,
+    required List<double> cameraOffsetsSec,
+    required double totalDurationSec,
+    List<String?>? cameraMicPaths,
+    List<double>? cameraMicOffsetsSec,
+    String? gridProxyPath,
+    bool useVisualMotion = true,
+    double minHoldSec = 2.5,
+    double sensitivity = 0.55,
+    int? wideCameraIndex,
+    void Function(double progress)? onProgress,
+  }) async {
+    final camCount = cameraPaths.length;
+    final safeTotal = totalDurationSec.clamp(0.5, 14400.0);
+    if (camCount < 2) {
+      return [
+        (startSec: 0.0, endSec: safeTotal, camIndex: 0, reason: 'Single Camera'),
+      ];
+    }
+
+    const int sr = 2000;
+    const int winSamples = 100; // 20 Hz (50ms per step)
+    const double stepSec = winSamples / sr;
+    final int totalBins = math.max(1, (safeTotal / stepSec).ceil());
+
+    final audioEnvs = List<Float64List>.generate(
+      camCount,
+      (_) => Float64List(totalBins),
+    );
+    final hasUsableAudio = List<bool>.filled(camCount, false);
+
+    // 1. Extract 20Hz normalized voice loudness from linked Mic (if set) or Camera Audio
+    for (int i = 0; i < camCount; i++) {
+      onProgress?.call((0.08 + (i / camCount) * 0.48).clamp(0.08, 0.56));
+      final linkedMic = (cameraMicPaths != null && i < cameraMicPaths.length)
+          ? cameraMicPaths[i]
+          : null;
+      final hasLinkedMic = linkedMic != null &&
+          linkedMic.isNotEmpty &&
+          File(linkedMic).existsSync();
+      final srcPath = hasLinkedMic ? linkedMic : cameraPaths[i];
+      final srcOffset = hasLinkedMic
+          ? ((cameraMicOffsetsSec != null && i < cameraMicOffsetsSec.length)
+              ? cameraMicOffsetsSec[i]
+              : (i < cameraOffsetsSec.length ? cameraOffsetsSec[i] : 0.0))
+          : (i < cameraOffsetsSec.length ? cameraOffsetsSec[i] : 0.0);
+
+      final pcm = await _extractMonoPcmSamples(
+        srcPath,
+        sampleRate: sr,
+        maxSec: safeTotal + 10.0,
+      );
+      if (pcm.length < winSamples * 4) continue;
+
+      final nBins = pcm.length ~/ winSamples;
+      final rms = Float64List(nBins);
+      final nonZero = <double>[];
+      for (int b = 0; b < nBins; b++) {
+        double acc = 0.0;
+        final base = b * winSamples;
+        for (int j = 0; j < winSamples; j++) {
+          final v = pcm[base + j];
+          acc += v * v;
+        }
+        final val = math.sqrt(acc / winSamples);
+        rms[b] = val;
+        if (val > 0.003) nonZero.add(val);
+      }
+
+      if (nonZero.length < 5) continue;
+      hasUsableAudio[i] = true;
+      nonZero.sort();
+      final p90 = nonZero[(nonZero.length * 0.90)
+              .floor()
+              .clamp(0, nonZero.length - 1)]
+          .clamp(0.01, 1.0);
+      final offBins = (srcOffset / stepSec).round();
+
+      for (int b = 0; b < nBins; b++) {
+        final dst = b + offBins;
+        if (dst >= 0 && dst < totalBins) {
+          audioEnvs[i][dst] = (rms[b] / p90).clamp(0.0, 2.0);
+        }
+      }
+    }
+
+    // 2. Check if camera audio channels are distinct (separate mics) or nearly identical room audio
+    final audibleCount = hasUsableAudio.where((b) => b).length;
+    bool audioIsIdenticalRoomBleed = false;
+    if (audibleCount >= 2) {
+      double avgDiff = 0.0;
+      int diffSamples = 0;
+      for (int b = 0; b < totalBins; b += 4) {
+        if (hasUsableAudio[0] && hasUsableAudio[1]) {
+          avgDiff += (audioEnvs[0][b] - audioEnvs[1][b]).abs();
+          diffSamples++;
+        }
+      }
+      if (diffSamples > 10 && (avgDiff / diffSamples) < 0.06) {
+        audioIsIdenticalRoomBleed = true;
+      }
+    }
+
+    // 3. Extract Offline Visual Face/Mouth/Gesture Motion if Hybrid mode is ON (or audio missing)
+    List<Float64List>? visualEnvs;
+    bool hasUsableVisual = false;
+    if ((useVisualMotion || audibleCount < 2 || audioIsIdenticalRoomBleed) &&
+        gridProxyPath != null &&
+        File(gridProxyPath).existsSync()) {
+      onProgress?.call(0.64);
+      visualEnvs = await _extractMultiCamVisualMotionEnvelopes(
+        gridProxyPath: gridProxyPath,
+        camCount: camCount,
+        totalBins: totalBins,
+        stepSec: stepSec,
+      );
+      for (final env in visualEnvs) {
+        if (env.any((v) => v > 0.25)) {
+          hasUsableVisual = true;
+          break;
+        }
+      }
+    }
+
+    onProgress?.call(0.84);
+
+    if (audibleCount == 0 && !hasUsableVisual) {
+      final pace = math.max(minHoldSec, 4.0);
+      final fallback =
+          <({double startSec, double endSec, int camIndex, String reason})>[];
+      double t = 0.0;
+      int cam = 0;
+      while (t < safeTotal - 0.1) {
+        final nextT = math.min(safeTotal, t + pace);
+        fallback.add((
+          startSec: t,
+          endSec: nextT,
+          camIndex: cam % camCount,
+          reason: 'Auto Paced Switch',
+        ));
+        t = nextT;
+        cam++;
+      }
+      onProgress?.call(1.0);
+      return fallback;
+    }
+
+    // 4. Fuse Audio + Visual Motion Intelligently!
+    final double audioWeight = (audibleCount >= 2 && !audioIsIdenticalRoomBleed)
+        ? (hasUsableVisual && useVisualMotion ? 0.75 : 1.0)
+        : (hasUsableVisual ? 0.20 : 1.0);
+    final double visualWeight = hasUsableVisual ? (1.0 - audioWeight) : 0.0;
+
+    final fusedEnvs = List<Float64List>.generate(camCount, (ci) {
+      final dst = Float64List(totalBins);
+      for (int b = 0; b < totalBins; b++) {
+        final a = audioEnvs[ci][b];
+        final v = visualEnvs != null ? visualEnvs[ci][b] : 0.0;
+        dst[b] = a * audioWeight + v * visualWeight;
+      }
+      return dst;
+    });
+
+    const smoothRadius = 4;
+    final smoothEnvs = List<Float64List>.generate(camCount, (ci) {
+      final src = fusedEnvs[ci];
+      final dst = Float64List(totalBins);
+      for (int b = 0; b < totalBins; b++) {
+        double sum = 0.0;
+        int cnt = 0;
+        final lo = math.max(0, b - smoothRadius);
+        final hi = math.min(totalBins - 1, b + smoothRadius);
+        for (int k = lo; k <= hi; k++) {
+          sum += src[k];
+          cnt++;
+        }
+        dst[b] = cnt > 0 ? (sum / cnt) : 0.0;
+      }
+      return dst;
+    });
+
+    final int minHoldBins = math.max(6, (minHoldSec / stepSec).round());
+    final double activityGate = 0.14;
+    final double switchRatio = (1.52 - (sensitivity.clamp(0.1, 0.95) * 0.42));
+
+    final cuts =
+        <({double startSec, double endSec, int camIndex, String reason})>[];
+    int activeCam = 0;
+    String activeReason = visualWeight > 0.5
+        ? 'Face/Motion Speaker'
+        : (visualWeight > 0.0 ? 'Hybrid Mic+Face' : 'Active Mic');
+    int segStartBin = 0;
+    int candidateCam = 0;
+    String candidateReason = activeReason;
+    int candidateStreak = 0;
+    const int confirmBins = 6; // 300ms sustained activity
+
+    for (int b = 0; b < totalBins; b++) {
+      int loudestCam = activeCam;
+      double bestLvl = -1.0;
+      int activeSpeakers = 0;
+
+      for (int c = 0; c < camCount; c++) {
+        if (wideCameraIndex != null && c == wideCameraIndex) continue;
+        final lvl = smoothEnvs[c][b];
+        if (lvl >= activityGate) activeSpeakers++;
+        if (lvl > bestLvl) {
+          bestLvl = lvl;
+          loudestCam = c;
+        }
+      }
+
+      int desiredCam = activeCam;
+      String desiredReason = activeReason;
+      if (wideCameraIndex != null && activeSpeakers >= 2) {
+        desiredCam = wideCameraIndex;
+        desiredReason = 'Multi-Speaker Wide Shot';
+      } else if (bestLvl >= activityGate) {
+        final curLvl = smoothEnvs[activeCam][b];
+        if (loudestCam != activeCam &&
+            (activeCam == wideCameraIndex || bestLvl >= curLvl * switchRatio)) {
+          desiredCam = loudestCam;
+          desiredReason = visualWeight > 0.5
+              ? 'Visual Speaker Motion'
+              : (visualWeight > 0.0 ? 'Hybrid Mic + Face' : 'Active Speaker Mic');
+        }
+      }
+
+      final heldLongEnough = (b - segStartBin) >= minHoldBins;
+      if (desiredCam != activeCam && heldLongEnough) {
+        if (desiredCam == candidateCam) {
+          candidateStreak++;
+        } else {
+          candidateCam = desiredCam;
+          candidateReason = desiredReason;
+          candidateStreak = 1;
+        }
+        if (candidateStreak >= confirmBins) {
+          final cutTime = (b * stepSec).clamp(0.0, safeTotal).toDouble();
+          final prevStart =
+              (segStartBin * stepSec).clamp(0.0, safeTotal).toDouble();
+          if (cutTime - prevStart >= 0.25) {
+            cuts.add((
+              startSec: prevStart,
+              endSec: cutTime,
+              camIndex: activeCam,
+              reason: activeReason,
+            ));
+            activeCam = candidateCam;
+            activeReason = candidateReason;
+            segStartBin = b;
+          }
+          candidateStreak = 0;
+        }
+      } else {
+        candidateStreak = 0;
+      }
+    }
+
+    final lastStart = (segStartBin * stepSec).clamp(0.0, safeTotal).toDouble();
+    if (safeTotal - lastStart > 0.05 || cuts.isEmpty) {
+      cuts.add((
+        startSec: lastStart,
+        endSec: safeTotal,
+        camIndex: activeCam,
+        reason: activeReason,
+      ));
+    }
+
+    onProgress?.call(1.0);
+    return cuts;
+  }
+
+  /// TRUE GEMINI VISION AI PODCAST DIRECTOR:
+  /// Extracts lightweight labeled contact-sheet frames from the synced Multi-Cam Grid Proxy
+  /// (showing CAM 1..4 side-by-side every ~2s with timestamps) and sends them to Gemini Vision
+  /// (gemini-2.5-flash -> gemini-2.0-flash fallback) via pure dart:io HttpClient (zero extra packages!)
+  /// to direct smart podcast camera cuts!
+  static Future<List<({double startSec, double endSec, int camIndex, String reason})>>
+      analyzeMultiCamWithGeminiVision({
+    required String apiKey,
+    required String gridProxyPath,
+    required int camCount,
+    required double totalDurationSec,
+    required List<String> cameraLabels,
+    int? wideCameraIndex,
+    double minHoldSec = 2.5,
+    String? audioSummaryHint,
+    void Function(String status, double progress)? onProgress,
+  }) async {
+    final cleanKey = apiKey.trim();
+    if (cleanKey.isEmpty) {
+      throw Exception('Gemini API Key is empty. Enter your free Gemini API Key first.');
+    }
+    if (!File(gridProxyPath).existsSync()) {
+      throw Exception('Build the Multi-Cam Grid Proxy first before running Gemini Vision AI.');
+    }
+
+    resetCancelFlag();
+    final safeTotal = totalDurationSec.clamp(1.0, 14400.0);
+
+    final double sampleIntervalSec = safeTotal <= 30.0
+        ? 2.0
+        : safeTotal <= 90.0
+            ? 3.0
+            : safeTotal <= 300.0
+                ? 5.0
+                : (safeTotal / 48.0).clamp(6.0, 20.0);
+
+    final tempDir =
+        await Directory.systemTemp.createTemp('ff_mc_gemini_sheets_');
+    try {
+      onProgress?.call(
+          'Gemini AI: Extracting timestamped Multi-Cam contact sheets...', 0.14);
+
+      final sheetPattern = p.join(tempDir.path, 'sheet_%02d.jpg');
+      final fpsExpr = (1.0 / sampleIntervalSec).toStringAsFixed(4);
+      final vf =
+          'fps=$fpsExpr,scale=480:270:flags=bilinear,'
+          'drawbox=x=0:y=0:w=115:h=24:color=black@0.72:t=fill,'
+          "drawtext=text='%{pts\\:hms}':x=6:y=5:fontsize=15:fontcolor=yellow,"
+          'tile=2x2';
+
+      await _runWithProgress([
+        '-y',
+        '-i',
+        gridProxyPath,
+        '-vf',
+        vf,
+        '-frames:v',
+        '6',
+        '-q:v',
+        '6',
+        sheetPattern,
+      ]);
+
+      final sheets = tempDir
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.toLowerCase().endsWith('.jpg'))
+          .toList()
+        ..sort((a, b) => a.path.compareTo(b.path));
+
+      if (sheets.isEmpty) {
+        throw Exception('Could not extract Multi-Cam frames for Gemini Vision.');
+      }
+
+      onProgress?.call(
+        'Gemini Vision AI Director: Watching ${sheets.length} Multi-Cam sheet(s) & directing cuts...',
+        0.48,
+      );
+
+      final layoutDesc = camCount == 2
+          ? 'Each snapshot is a 2-camera split screen: LEFT = CAM 1, RIGHT = CAM 2.'
+          : 'Each snapshot is a 2x2 grid: TOP-LEFT = CAM 1, TOP-RIGHT = CAM 2, BOTTOM-LEFT = CAM 3${camCount >= 4 ? ", BOTTOM-RIGHT = CAM 4" : ""}.';
+      final wideNote = wideCameraIndex != null
+          ? 'CAM ${wideCameraIndex + 1} is the Wide / Group Shot — cut to it during intros, laughter, or when multiple people speak/react together.'
+          : '';
+
+      final prompt = '''
+You are a professional YouTube Podcast & Multi-Camera Video Editor (like AutoPod / Premiere Pro director).
+You are viewing ${sheets.length} contact-sheet image(s) from a synced ${safeTotal.toStringAsFixed(1)}-second multi-camera video.
+Each contact sheet contains up to 4 chronological snapshots (left-to-right, top-to-bottom), sampled every ${sampleIntervalSec.toStringAsFixed(1)}s, with the exact yellow timestamp (HH:MM:SS) printed at the top-left of each snapshot.
+$layoutDesc
+Cameras: ${cameraLabels.asMap().entries.map((e) => "CAM ${e.key + 1} (${e.value})").join(", ")}.
+$wideNote
+${audioSummaryHint != null && audioSummaryHint.isNotEmpty ? "Audio activity hint: $audioSummaryHint" : ""}
+
+TASK:
+Observe who is actively speaking (open mouth, talking posture, gesturing, looking at guest/camera), reacting, or laughing at each timestamp, and direct clean, engaging podcast camera switches covering 0.0s to ${safeTotal.toStringAsFixed(1)}s.
+RULES:
+1. Keep every cut at least ${minHoldSec.toStringAsFixed(1)} seconds long (no frantic jitter cuts).
+2. Cover the entire duration continuously from 0.0 to ${safeTotal.toStringAsFixed(1)} without gaps or overlaps.
+3. "cam" MUST be an integer from 1 to $camCount.
+4. Return ONLY valid JSON (no markdown fences, no commentary) in this exact schema:
+{"cuts":[{"start":0.0,"end":4.5,"cam":1,"reason":"Host speaking"},{"start":4.5,"end":9.2,"cam":2,"reason":"Guest responding"}]}
+''';
+
+      final parts = <Map<String, dynamic>>[
+        {'text': prompt},
+        for (final sf in sheets)
+          {
+            'inline_data': {
+              'mime_type': 'image/jpeg',
+              'data': base64Encode(await sf.readAsBytes()),
+            },
+          },
+      ];
+
+      final payload = jsonEncode({
+        'contents': [
+          {'parts': parts},
+        ],
+        'generationConfig': {
+          'temperature': 0.25,
+          'responseMimeType': 'application/json',
+        },
+      });
+
+      String? rawResponseText;
+      String lastErr = '';
+      for (final model in const ['gemini-2.5-flash', 'gemini-2.0-flash']) {
+        final client = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 25);
+        try {
+          final uri = Uri.parse(
+            'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$cleanKey',
+          );
+          final req = await client.postUrl(uri);
+          req.headers.contentType = ContentType.json;
+          req.add(utf8.encode(payload));
+          final resp = await req.close().timeout(const Duration(seconds: 60));
+          final body = await resp.transform(utf8.decoder).join();
+          if (resp.statusCode >= 200 && resp.statusCode < 300) {
+            final decoded = jsonDecode(body);
+            final cands = decoded['candidates'];
+            if (cands is List && cands.isNotEmpty) {
+              final cParts = cands[0]?['content']?['parts'];
+              if (cParts is List && cParts.isNotEmpty) {
+                rawResponseText = cParts
+                    .whereType<Map>()
+                    .map((m) => (m['text'] ?? '').toString())
+                    .join('\n')
+                    .trim();
+                break;
+              }
+            }
+          } else {
+            lastErr =
+                'HTTP ${resp.statusCode}: ${body.length > 180 ? body.substring(0, 180) : body}';
+          }
+        } catch (e) {
+          lastErr = e.toString();
+        } finally {
+          client.close(force: true);
+        }
+      }
+
+      if (rawResponseText == null || rawResponseText.isEmpty) {
+        throw Exception('Gemini API failed ($lastErr)');
+      }
+
+      onProgress?.call('Gemini AI: Building smart timeline cuts...', 0.88);
+
+      String jsonText = rawResponseText
+          .replaceAll(RegExp(r'^```json\s*', multiLine: true), '')
+          .replaceAll(RegExp(r'^```\s*', multiLine: true), '')
+          .replaceAll(RegExp(r'\s*```$', multiLine: true), '')
+          .trim();
+      final firstBrace = jsonText.indexOf('{');
+      final lastBrace = jsonText.lastIndexOf('}');
+      if (firstBrace != -1 && lastBrace > firstBrace) {
+        jsonText = jsonText.substring(firstBrace, lastBrace + 1);
+      }
+
+      final parsed = jsonDecode(jsonText);
+      final rawCuts = (parsed is Map ? parsed['cuts'] : parsed) as List? ?? [];
+      final rawSegments =
+          <({double startSec, double endSec, int camIndex, String reason})>[];
+
+      for (final item in rawCuts) {
+        if (item is! Map) continue;
+        final st = (item['start'] is num)
+            ? (item['start'] as num).toDouble()
+            : double.tryParse('${item['start']}') ?? -1.0;
+        final en = (item['end'] is num)
+            ? (item['end'] as num).toDouble()
+            : double.tryParse('${item['end']}') ?? -1.0;
+        final camRaw = (item['cam'] is num)
+            ? (item['cam'] as num).round()
+            : int.tryParse('${item['cam']}') ?? 1;
+        final reason =
+            (item['reason'] ?? 'Gemini Vision Director').toString().trim();
+        if (st >= 0.0 && en > st + 0.15) {
+          rawSegments.add((
+            startSec: st.clamp(0.0, safeTotal).toDouble(),
+            endSec: en.clamp(0.0, safeTotal).toDouble(),
+            camIndex: (camRaw - 1).clamp(0, camCount - 1),
+            reason: reason.isEmpty ? 'Gemini AI Cut' : reason,
+          ));
+        }
+      }
+
+      if (rawSegments.isEmpty) {
+        throw Exception('Gemini returned no usable cuts.');
+      }
+
+      rawSegments.sort((a, b) => a.startSec.compareTo(b.startSec));
+      final clean =
+          <({double startSec, double endSec, int camIndex, String reason})>[];
+      double cursor = 0.0;
+      for (int i = 0; i < rawSegments.length; i++) {
+        final seg = rawSegments[i];
+        final s = cursor;
+        final e = (i == rawSegments.length - 1)
+            ? safeTotal
+            : seg.endSec.clamp(s + 0.25, safeTotal).toDouble();
+        if (e <= s + 0.1) continue;
+        if (clean.isNotEmpty && clean.last.camIndex == seg.camIndex) {
+          final prev = clean.removeLast();
+          clean.add((
+            startSec: prev.startSec,
+            endSec: e,
+            camIndex: prev.camIndex,
+            reason: prev.reason,
+          ));
+        } else {
+          clean.add((
+            startSec: s,
+            endSec: e,
+            camIndex: seg.camIndex,
+            reason: seg.reason,
+          ));
+        }
+        cursor = e;
+        if (cursor >= safeTotal - 0.05) break;
+      }
+
+      if (clean.isEmpty) {
+        clean.add((
+          startSec: 0.0,
+          endSec: safeTotal,
+          camIndex: 0,
+          reason: 'Gemini AI Default',
+        ));
+      } else if (clean.last.endSec < safeTotal - 0.05) {
+        final last = clean.removeLast();
+        clean.add((
+          startSec: last.startSec,
+          endSec: safeTotal,
+          camIndex: last.camIndex,
+          reason: last.reason,
+        ));
+      }
+
+      onProgress?.call('Gemini Vision AI Complete!', 1.0);
+      return clean;
+    } finally {
+      try {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      } catch (_) {}
+    }
   }
 
   /// Extract Frame (JPG)
