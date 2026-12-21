@@ -16906,8 +16906,7 @@ class _HomeScreenState extends State<HomeScreen>
         right: 10,
         bottom: 6,
         child: Tooltip(
-          message: '$_statusMessage
-(Click to view status)',
+          message: '$_statusMessage\n(Click to view status)',
           child: InkWell(
             onTap: () {
               _statusAutoHideTimer?.cancel();
