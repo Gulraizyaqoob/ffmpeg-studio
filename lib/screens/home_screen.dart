@@ -5378,14 +5378,19 @@ class _HomeScreenState extends State<HomeScreen>
   void _addOfflineAiMarkers(
     List<TimelineMarker> newMarkers, {
     String statusPrefix = 'AI Markers',
+    bool replaceExistingBeatMarkers = false,
   }) {
     if (newMarkers.isEmpty) return;
     _pushHistory();
     setState(() {
+      if (replaceExistingBeatMarkers) {
+        _markers.removeWhere((m) => m.id.startsWith('beat_'));
+      }
       _markers.addAll(newMarkers);
       _markers.sort((a, b) => a.timeSec.compareTo(b.timeSec));
-      _statusMessage =
-          '$statusPrefix: Added ${newMarkers.length} marker(s) on Timeline (Use YT Chapters button to copy/export!)';
+      _statusMessage = replaceExistingBeatMarkers
+          ? '$statusPrefix: Placed ${newMarkers.length} Beat Marker(s) on Timeline — ready for Auto-Cut or Beat-Sync!'
+          : '$statusPrefix: Added ${newMarkers.length} marker(s) on Timeline (Use YT Chapters button to copy/export!)';
       _showStatusCard = true;
     });
   }
@@ -5560,6 +5565,66 @@ class _HomeScreenState extends State<HomeScreen>
       }
       _statusMessage =
           'Beat-Synced ${_clips.length} V1 clip(s) cleanly onto every $step beats! (Ctrl+Z Undo)';
+      _showStatusCard = true;
+    });
+  }
+
+  /// Auto-Cut / Razor-Split V1 Video directly on every Beat Marker (100% Non-Destructive + Ctrl+Z Undo!)
+  void _autoCutV1OnBeats(List<double> beatTimes, {bool addBeatFlash = false}) {
+    if (_isProcessing || _clips.isEmpty || beatTimes.isEmpty) {
+      _setStatus('Add a video on V1 and mark beats first.');
+      return;
+    }
+
+    final sortedBeats = List<double>.from(beatTimes)..sort();
+    _pushHistory();
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    int splitSeq = 0;
+    int cutsApplied = 0;
+
+    setState(() {
+      for (final beatSec in sortedBeats) {
+        final idx = _clips.indexWhere(
+          (c) => beatSec > c.startSec + 0.18 && beatSec < c.endSec - 0.18,
+        );
+        if (idx == -1) continue;
+
+        final c = _clips[idx];
+        final sp = c.speed > 0.05 ? c.speed : 1.0;
+        final isStatic = _isImageClip(c) || _isBlackVideoClip(c);
+        final leftDur = (beatSec - c.startSec).clamp(0.15, c.durationSec).toDouble();
+        final rightDur = (c.endSec - beatSec).clamp(0.15, c.durationSec).toDouble();
+
+        final rightId = '${c.id}_bc_${stamp}_${splitSeq++}';
+        final rightClip = c.copy(newId: rightId, newStartSec: beatSec);
+        rightClip.durationSec = rightDur;
+        if (!isStatic) {
+          final elapsedSrc = leftDur * sp;
+          rightClip.trimStartSec = (c.trimStartSec + elapsedSrc)
+              .clamp(0.0, math.max<double>(0.0, c.sourceDurationSec - 0.1))
+              .toDouble();
+        }
+        c.durationSec = leftDur;
+        _copyEffectsTo(c.id, rightId);
+
+        final oldRightTr = _cutTransitionsByClipId.remove(c.id);
+        final oldRightDur = _cutDurationsByClipId.remove(c.id);
+        if (oldRightTr != null) {
+          _cutTransitionsByClipId[rightId] = oldRightTr;
+          if (oldRightDur != null) _cutDurationsByClipId[rightId] = oldRightDur;
+        }
+        if (addBeatFlash) {
+          _cutTransitionsByClipId[c.id] = 'fadewhite';
+          _cutDurationsByClipId[c.id] = 0.22;
+        }
+
+        _clips.insert(idx + 1, rightClip);
+        cutsApplied++;
+      }
+      _clips.sort((a, b) => a.startSec.compareTo(b.startSec));
+      _statusMessage = cutsApplied > 0
+          ? 'Auto-Cut V1 on $cutsApplied Beat Marker(s)${addBeatFlash ? " + Flash Transitions" : ""}! (Ctrl+Z Undo)'
+          : 'No Beat Markers fell inside V1 clips (make sure V1 spans the beat markers).';
       _showStatusCard = true;
     });
   }
@@ -19207,6 +19272,7 @@ class _HomeScreenState extends State<HomeScreen>
                   ? _playableTimelineEndSec
                   : (_totalDur.inMilliseconds / 1000.0).clamp(10.0, 7200.0),
               captions: _captions,
+              markers: _markers,
               onEnsureTranscript: _ensureTranscriptForAutoBRoll,
               onStatusUpdate: (busy, status, prog) {
                 setState(() {
@@ -19221,6 +19287,7 @@ class _HomeScreenState extends State<HomeScreen>
               onAddTimelineMarkers: _addOfflineAiMarkers,
               onCreateViralShortSequence: _createViralShortSequence,
               onAutoBeatSyncV1Clips: _autoBeatSyncV1Clips,
+              onAutoCutVideoOnBeats: _autoCutV1OnBeats,
               onVideoReady: (path, {replaceInPlace = false}) async {
                 final cur = _activePreviewClip;
                 if (replaceInPlace && cur != null) {
@@ -19229,11 +19296,27 @@ class _HomeScreenState extends State<HomeScreen>
                   await _addMediaToTimeline(path, autoPlay: true);
                 }
               },
-              onAudioReady: (audioPath) async => await _addMediaToTimeline(
-                audioPath,
-                autoPlay: false,
-                switchToPropertiesTab: false,
-              ),
+              onAudioReady: (audioPath, {removeActiveVideoClip = false}) async {
+                if (removeActiveVideoClip) {
+                  final cur = _activePreviewClip;
+                  if (cur != null) {
+                    _pushHistory();
+                    setState(() {
+                      _clips.removeWhere((c) => c.id == cur.id);
+                      _pruneOrphanedTransitions();
+                      if (_selectedClipId == cur.id) {
+                        _selectedClipId = _clips.isNotEmpty ? _clips.first.id : null;
+                      }
+                    });
+                    _syncPreviewAfterTimelineEdit();
+                  }
+                }
+                await _addMediaToTimeline(
+                  audioPath,
+                  autoPlay: false,
+                  switchToPropertiesTab: false,
+                );
+              },
               onOutputReady: (path) => setState(() {
                 _lastOutputPath = path;
                 _showStatusCard = true;
