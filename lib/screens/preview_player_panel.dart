@@ -8,7 +8,6 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
     final th = StudioTheme.current;
     final hasVideos = _clips.isNotEmpty;
     final activeClip = _activePreviewClip;
-    final activeCaption = _activeCaptionAtPlayhead;
                               return RepaintBoundary(
       child: Container(
                                 margin: _isFullScreen
@@ -98,7 +97,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                 TextOverflow
                                                                     .ellipsis,
                                                             style: TextStyle(
-                                                                fontSize: 10,
+                                                                fontSize: 11.0,
                                                                 color: th
                                                                     .textPrimary),
                                                           ),
@@ -142,7 +141,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                           'IN/OUT ${_formatDuration(Duration(milliseconds: (r.start * 1000).round()))}→${_formatDuration(Duration(milliseconds: (r.end * 1000).round()))} (${rDur.toStringAsFixed(1)}s)',
                                                           style:
                                                               const TextStyle(
-                                                            fontSize: 9,
+                                                            fontSize: 11.0,
                                                             fontFamily:
                                                                 'Consolas',
                                                             fontWeight:
@@ -156,6 +155,131 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                   }(),
                                                 ],
                                                 const Spacer(),
+                                                // Safe-Zone Guides Toggle (Reels/Shorts 9:16 | YouTube 16:9 | 3x3 Grid)
+                                                PopupMenuButton<String>(
+                                                  tooltip: 'Safe-Zone Guides & Composition Grid',
+                                                  color: th.bgPanel,
+                                                  onSelected: (mode) => setState(() {
+                                                    _safeZoneMode = mode;
+                                                    _statusMessage = mode == 'off'
+                                                        ? 'Safe-Zone Guides OFF'
+                                                        : 'Safe-Zone Guide: ${mode.toUpperCase()}';
+                                                  }),
+                                                  itemBuilder: (_) => [
+                                                    for (final opt in const [
+                                                      (id: 'off', label: 'Guides: Off', icon: Icons.grid_off_rounded),
+                                                      (id: 'reels', label: 'Reels / Shorts Safe Zone (9:16)', icon: Icons.smartphone_rounded),
+                                                      (id: 'youtube', label: 'YouTube Title / Action Safe (16:9)', icon: Icons.tv_rounded),
+                                                      (id: 'thirds', label: 'Rule of Thirds (3×3 Grid)', icon: Icons.grid_3x3_rounded),
+                                                    ])
+                                                      PopupMenuItem(
+                                                        value: opt.id,
+                                                        child: Row(children: [
+                                                          Icon(
+                                                            opt.icon,
+                                                            size: 14,
+                                                            color: _safeZoneMode == opt.id
+                                                                ? const Color(0xFF22D3EE)
+                                                                : Colors.white60,
+                                                          ),
+                                                          const SizedBox(width: 8),
+                                                          Text(
+                                                            opt.label,
+                                                            style: TextStyle(
+                                                              fontSize: 11.5,
+                                                              fontWeight: _safeZoneMode == opt.id
+                                                                  ? FontWeight.bold
+                                                                  : FontWeight.normal,
+                                                              color: _safeZoneMode == opt.id
+                                                                  ? const Color(0xFF67E8F9)
+                                                                  : Colors.white,
+                                                            ),
+                                                          ),
+                                                        ]),
+                                                      ),
+                                                  ],
+                                                  child: Container(
+                                                    height: 23,
+                                                    margin: const EdgeInsets.only(right: 5),
+                                                    padding: const EdgeInsets.symmetric(horizontal: 6.5),
+                                                    decoration: BoxDecoration(
+                                                      color: _safeZoneMode != 'off'
+                                                          ? const Color(0xFF06B6D4).withAlpha(34)
+                                                          : th.bgPanel,
+                                                      borderRadius: BorderRadius.circular(6),
+                                                      border: Border.all(
+                                                        color: _safeZoneMode != 'off'
+                                                            ? const Color(0xFF22D3EE).withAlpha(140)
+                                                            : th.border,
+                                                      ),
+                                                    ),
+                                                    child: Row(
+                                                      mainAxisSize: MainAxisSize.min,
+                                                      children: [
+                                                        Icon(
+                                                          Icons.crop_free_rounded,
+                                                          size: 11.5,
+                                                          color: _safeZoneMode != 'off'
+                                                              ? const Color(0xFF67E8F9)
+                                                              : th.textMuted,
+                                                        ),
+                                                        const SizedBox(width: 4),
+                                                        Text(
+                                                          _safeZoneMode == 'off'
+                                                              ? 'Safe'
+                                                              : _safeZoneMode == 'reels'
+                                                                  ? 'Reels'
+                                                                  : _safeZoneMode == 'youtube'
+                                                                      ? 'YT 16:9'
+                                                                      : '3×3',
+                                                          style: TextStyle(
+                                                            fontSize: 11.0,
+                                                            fontWeight: _safeZoneMode != 'off'
+                                                                ? FontWeight.bold
+                                                                : FontWeight.w500,
+                                                            color: _safeZoneMode != 'off'
+                                                                ? const Color(0xFF67E8F9)
+                                                                : th.textMuted,
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                ),
+                                                if (hasVideos)
+                                                  Tooltip(
+                                                    message: 'Smart Auto-Reframe (Center Subject for 9:16 Reels/Shorts or 1:1)',
+                                                    child: InkWell(
+                                                      onTap: _isAnyBusy ? null : _showAutoReframeDialog,
+                                                      borderRadius: BorderRadius.circular(6),
+                                                      child: Container(
+                                                        height: 23,
+                                                        margin: const EdgeInsets.only(right: 5),
+                                                        padding: const EdgeInsets.symmetric(horizontal: 6.5),
+                                                        decoration: BoxDecoration(
+                                                          color: th.bgPanel,
+                                                          borderRadius: BorderRadius.circular(6),
+                                                          border: Border.all(color: th.border),
+                                                        ),
+                                                        child: Row(
+                                                          mainAxisSize: MainAxisSize.min,
+                                                          children: [
+                                                            Icon(Icons.center_focus_strong_rounded,
+                                                                size: 11.5, color: th.accentSoft),
+                                                            const SizedBox(width: 3.5),
+                                                            Text(
+                                                              'Reframe',
+                                                              style: TextStyle(
+                                                                fontSize: 11.0,
+                                                                fontWeight: FontWeight.w600,
+                                                                color: th.textPrimary,
+                                                              ),
+                                                            ),
+                                                          ],
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
                                                 // Sleek Segmented Aspect Ratio Pill (Auto | 16:9 | 9:16 | 1:1)
                                                 Container(
                                                   padding:
@@ -229,7 +353,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                             child: Text(
                                                               opt.label,
                                                               style: TextStyle(
-                                                                fontSize: 9.5,
+                                                                fontSize: 11.0,
                                                                 fontWeight: _aspectRatioMode ==
                                                                         opt.key
                                                                     ? FontWeight
@@ -270,7 +394,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                     label: const Text(
                                                         'Exit [Esc]',
                                                         style: TextStyle(
-                                                            fontSize: 10.5)),
+                                                            fontSize: 11.5)),
                                                   ),
                                                 ],
                                               ],
@@ -368,6 +492,11 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                   .clamp(1.0,
                                                                       9999.0);
 
+                                                          return ValueListenableBuilder<Duration>(
+                                                            valueListenable: _playheadPosNotifier,
+                                                            builder: (context, livePos, _) {
+                                                          final liveSec = livePos.inMilliseconds / 1000.0;
+                                                          final activeCaption = _activeCaptionAtPlayhead;
                                                           final activeFx =
                                                               activeClip != null
                                                                   ? EffectsStore
@@ -593,7 +722,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                             CustomPaint(
                                                                               painter: _FilmGrainPainter(
                                                                                 intensity: _filmGrain,
-                                                                                seed: (_currentPos.inMilliseconds ~/ 60),
+                                                                                seed: (livePos.inMilliseconds ~/ 60),
                                                                               ),
                                                                             ),
                                                                           if (_colorVignette > 0.01)
@@ -664,7 +793,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                       child: const Text(
                                                                         'BEFORE',
                                                                         style: TextStyle(
-                                                                          fontSize: 8.5,
+                                                                          fontSize: 11.0,
                                                                           fontWeight: FontWeight.bold,
                                                                           color: Colors.white70,
                                                                           letterSpacing: 0.6,
@@ -686,7 +815,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                       child: const Text(
                                                                         'AFTER',
                                                                         style: TextStyle(
-                                                                          fontSize: 8.5,
+                                                                          fontSize: 11.0,
                                                                           fontWeight: FontWeight.bold,
                                                                           color: Colors.black,
                                                                           letterSpacing: 0.6,
@@ -821,8 +950,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                         'Audio-Only Preview',
                                                                         style:
                                                                             TextStyle(
-                                                                          fontSize:
-                                                                              10,
+                                                                          fontSize: 11.0,
                                                                           color:
                                                                               Colors.greenAccent,
                                                                         ),
@@ -1049,7 +1177,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                                 return Container(
                                                                                                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                                                                                                   decoration: BoxDecoration(
-                                                                                                    color: const Color(0xFF0F172A).withAlpha(205),
+                                                                                                    color: StudioTheme.current.bgPanel.withAlpha(205),
                                                                                                     borderRadius: BorderRadius.circular(8),
                                                                                                     border: Border.all(
                                                                                                       color: const Color(0xFF4ADE80),
@@ -1068,7 +1196,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                                       Text(
                                                                                                         'Loading Live Preview: ${layer.name}...',
                                                                                                         style: const TextStyle(
-                                                                                                          fontSize: 10.5,
+                                                                                                          fontSize: 11.5,
                                                                                                           fontWeight: FontWeight.bold,
                                                                                                           color: Colors.white,
                                                                                                         ),
@@ -1212,7 +1340,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                           Text(
                                                                             'Chroma Key: ${activeFx.chromaKeyColor == 'blue' ? 'BLUE' : 'GREEN'}',
                                                                             style: const TextStyle(
-                                                                              fontSize: 9.5,
+                                                                              fontSize: 11.0,
                                                                               fontWeight: FontWeight.bold,
                                                                               color: Colors.white,
                                                                             ),
@@ -1222,7 +1350,51 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                     ),
                                                                   ),
                                                                 ),
+                                                              if (_safeZoneMode != 'off')
+                                                                Positioned.fill(
+                                                                  child: IgnorePointer(
+                                                                    child: CustomPaint(
+                                                                      painter: _SafeZoneGuidePainter(
+                                                                        mode: _safeZoneMode,
+                                                                      ),
+                                                                    ),
+                                                                  ),
+                                                                ),
+                                                              if (_isDragging)
+                                                                Positioned.fill(
+                                                                  child: IgnorePointer(
+                                                                    child: Container(
+                                                                      color: th.bgBase.withAlpha(190),
+                                                                      alignment: Alignment.center,
+                                                                      child: Container(
+                                                                        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+                                                                        decoration: BoxDecoration(
+                                                                          color: th.bgPanel,
+                                                                          borderRadius: BorderRadius.circular(12),
+                                                                          border: Border.all(color: th.accent, width: 1.6),
+                                                                        ),
+                                                                        child: Column(
+                                                                          mainAxisSize: MainAxisSize.min,
+                                                                          children: [
+                                                                            Icon(Icons.file_upload_rounded, size: 28, color: th.accent),
+                                                                            const SizedBox(height: 8),
+                                                                            Text(
+                                                                              'Drop Video, Audio, Image or SRT Here',
+                                                                              style: TextStyle(
+                                                                                fontSize: 13,
+                                                                                fontWeight: FontWeight.w700,
+                                                                                color: th.textPrimary,
+                                                                              ),
+                                                                            ),
+                                                                          ],
+                                                                        ),
+                                                                      ),
+                                                                    ),
+                                                                  ),
+                                                                ),
                                                             ],
+                                                          );
+                                                            },
                                                           );
                                                         },
                                                       ),
@@ -1351,7 +1523,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                           Text(
                                                             '${_formatDuration(livePos)} / ${_formatDuration(Duration(milliseconds: (maxSec * 1000).round()))}',
                                                             style: const TextStyle(
-                                                                fontSize: 10.5,
+                                                                fontSize: 11.5,
                                                                 fontFamily: 'Consolas',
                                                                 color: Colors.white70),
                                                           ),
@@ -1421,7 +1593,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                       onChanged: (v) {
                                                         setState(
                                                             () => _volume = v);
-                                                        _player.setVolume(v);
+                                                        _syncActivePlayerVolume();
                                                       },
                                                     ),
                                                   ),
