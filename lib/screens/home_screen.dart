@@ -158,6 +158,36 @@ class _MediaPoolItem {
 
     return name;
   }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'path': path,
+        'name': name,
+        'kind': kind,
+        'binName': binName,
+        'durationSec': durationSec,
+        'resolution': resolution,
+        'fps': fps,
+        'fileSizeBytes': fileSizeBytes,
+        'extraInfo': extraInfo,
+      };
+
+  factory _MediaPoolItem.fromJson(Map<String, dynamic> j) => _MediaPoolItem(
+        id: (j['id'] ?? DateTime.now().microsecondsSinceEpoch.toString())
+            .toString(),
+        path: (j['path'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+        kind: (j['kind'] ?? 'video').toString(),
+        binName: (j['binName'] ?? 'Videos').toString(),
+        durationSec:
+            j['durationSec'] is num ? (j['durationSec'] as num).toDouble() : null,
+        resolution: (j['resolution'] ?? '').toString(),
+        fps: j['fps'] is num ? (j['fps'] as num).toDouble() : null,
+        fileSizeBytes: j['fileSizeBytes'] is num
+            ? (j['fileSizeBytes'] as num).round()
+            : 0,
+        extraInfo: (j['extraInfo'] ?? '').toString(),
+      );
 }
 
 class _SequenceData {
@@ -176,10 +206,15 @@ class _SequenceData {
   CaptionTrackStyle captionStyle;
   List<CaptionTrackData> extraCaptionTracks;
   String activeCaptionTrackId;
+  int maxWordsPerCaption;
   List<TimelineMarker> markers;
+  Map<String, String> cutTransitionsByClipId;
+  Map<String, double> cutDurationsByClipId;
+  String? selectedCutClipId;
   String? activeSrtPath;
   String aspectRatioMode;
   String aspectFitMode;
+  bool autoDucking;
   double fps;
   double videoAspectRatio;
   String resolutionBadge;
@@ -189,6 +224,22 @@ class _SequenceData {
   double brightness;
   double contrast;
   double saturation;
+  double warmth;
+  double vignette;
+  double sharpen;
+  double filmGrain;
+  double softGlow;
+  double rgbSplit;
+  String selectedColorPreset;
+  String? customLutPath;
+  String? selectedBuiltInLutId;
+  double lutIntensity;
+  bool cinematicBarsEnabled;
+  double cinematicBarsRatio;
+  double cinematicBarsFocus;
+  double fadeInSec;
+  double fadeOutSec;
+  String fadeColor;
   List<ProjectSnapshot> undoStack;
   List<ProjectSnapshot> redoStack;
 
@@ -208,10 +259,15 @@ class _SequenceData {
     CaptionTrackStyle? captionStyle,
     List<CaptionTrackData>? extraCaptionTracks,
     this.activeCaptionTrackId = 'C1',
+    this.maxWordsPerCaption = 4,
     List<TimelineMarker>? markers,
+    Map<String, String>? cutTransitionsByClipId,
+    Map<String, double>? cutDurationsByClipId,
+    this.selectedCutClipId,
     this.activeSrtPath,
     this.aspectRatioMode = 'auto',
     this.aspectFitMode = 'fit',
+    this.autoDucking = true,
     this.fps = 30.0,
     this.videoAspectRatio = 16.0 / 9.0,
     this.resolutionBadge = '',
@@ -221,6 +277,22 @@ class _SequenceData {
     this.brightness = 0.0,
     this.contrast = 1.0,
     this.saturation = 1.0,
+    this.warmth = 0.0,
+    this.vignette = 0.0,
+    this.sharpen = 0.0,
+    this.filmGrain = 0.0,
+    this.softGlow = 0.0,
+    this.rgbSplit = 0.0,
+    this.selectedColorPreset = 'Default (Reset)',
+    this.customLutPath,
+    this.selectedBuiltInLutId,
+    this.lutIntensity = 1.0,
+    this.cinematicBarsEnabled = false,
+    this.cinematicBarsRatio = 0.10,
+    this.cinematicBarsFocus = 0.80,
+    this.fadeInSec = 0.0,
+    this.fadeOutSec = 0.0,
+    this.fadeColor = 'black',
     List<ProjectSnapshot>? undoStack,
     List<ProjectSnapshot>? redoStack,
   })  : clips = clips ?? [],
@@ -232,8 +304,160 @@ class _SequenceData {
         captionStyle = captionStyle ?? CaptionTrackStyle(),
         extraCaptionTracks = extraCaptionTracks ?? [],
         markers = markers ?? [],
+        cutTransitionsByClipId = cutTransitionsByClipId ?? {},
+        cutDurationsByClipId = cutDurationsByClipId ?? {},
         undoStack = undoStack ?? [],
         redoStack = redoStack ?? [];
+
+  JsonMap toJson() => {
+        'id': id,
+        'name': name,
+        'clips': clips.map((c) => c.toJson()).toList(),
+        'layers': layers.map(ProjectFileService.layerToJson).toList(),
+        'layerStyles': layerStyles.map((k, v) => MapEntry(k, v.toJson())),
+        'captions': captions.map((c) => c.toJson()).toList(),
+        'rawCaptions': rawCaptions.map((c) => c.toJson()).toList(),
+        'captionStyle': captionStyle.toJson(),
+        'extraCaptionTracks':
+            extraCaptionTracks.map((t) => t.toJson()).toList(),
+        'activeCaptionTrackId': activeCaptionTrackId,
+        'maxWordsPerCaption': maxWordsPerCaption,
+        'markers': markers.map((m) => m.toJson()).toList(),
+        'cutTransitionsByClipId': cutTransitionsByClipId,
+        'cutDurationsByClipId': cutDurationsByClipId,
+        'activeSrtPath': activeSrtPath,
+        'aspectRatioMode': aspectRatioMode,
+        'aspectFitMode': aspectFitMode,
+        'autoDucking': autoDucking,
+        'fps': fps,
+        'videoAspectRatio': videoAspectRatio,
+        'resolutionBadge': resolutionBadge,
+        'previewPath': previewPath,
+        'currentPosMs': currentPos.inMilliseconds,
+        'totalDurMs': totalDur.inMilliseconds,
+        'brightness': brightness,
+        'contrast': contrast,
+        'saturation': saturation,
+        'warmth': warmth,
+        'vignette': vignette,
+        'sharpen': sharpen,
+        'filmGrain': filmGrain,
+        'softGlow': softGlow,
+        'rgbSplit': rgbSplit,
+        'selectedColorPreset': selectedColorPreset,
+        'customLutPath': customLutPath,
+        'selectedBuiltInLutId': selectedBuiltInLutId,
+        'lutIntensity': lutIntensity,
+        'cinematicBarsEnabled': cinematicBarsEnabled,
+        'cinematicBarsRatio': cinematicBarsRatio,
+        'cinematicBarsFocus': cinematicBarsFocus,
+        'fadeInSec': fadeInSec,
+        'fadeOutSec': fadeOutSec,
+        'fadeColor': fadeColor,
+      };
+
+  factory _SequenceData.fromJson(JsonMap j) {
+    final cutTr = <String, String>{};
+    if (j['cutTransitionsByClipId'] is Map) {
+      (j['cutTransitionsByClipId'] as Map).forEach((k, v) {
+        if (k != null && v != null) cutTr[k.toString()] = v.toString();
+      });
+    }
+    final cutDur = <String, double>{};
+    if (j['cutDurationsByClipId'] is Map) {
+      (j['cutDurationsByClipId'] as Map).forEach((k, v) {
+        if (k != null && v is num) cutDur[k.toString()] = v.toDouble();
+      });
+    }
+    final stylesMap = <String, LayerStyle>{};
+    if (j['layerStyles'] is Map) {
+      (j['layerStyles'] as Map).forEach((k, v) {
+        if (v is Map) stylesMap[k.toString()] = LayerStyle.fromJson(JsonMap.from(v));
+      });
+    }
+    final loadedClips = (j['clips'] as List<dynamic>? ?? [])
+        .whereType<Map>()
+        .map((e) => VideoClipItem.fromJson(JsonMap.from(e)))
+        .where((c) => c.path.isNotEmpty && File(c.path).existsSync())
+        .toList();
+    return _SequenceData(
+      id: (j['id'] ?? 'seq_${DateTime.now().microsecondsSinceEpoch}').toString(),
+      name: (j['name'] ?? 'Sequence').toString(),
+      clips: loadedClips,
+      layers: (j['layers'] as List<dynamic>? ?? [])
+          .whereType<Map>()
+          .map((e) => ProjectFileService.layerFromJson(JsonMap.from(e)))
+          .toList(),
+      layerStyles: stylesMap,
+      captions: (j['captions'] as List<dynamic>? ?? [])
+          .whereType<Map>()
+          .map((e) => CaptionItem.fromJson(JsonMap.from(e)))
+          .toList(),
+      rawCaptions: (j['rawCaptions'] as List<dynamic>? ?? [])
+          .whereType<Map>()
+          .map((e) => CaptionItem.fromJson(JsonMap.from(e)))
+          .toList(),
+      captionStyle: j['captionStyle'] is Map
+          ? CaptionTrackStyle.fromJson(JsonMap.from(j['captionStyle'] as Map))
+          : CaptionTrackStyle(),
+      extraCaptionTracks: (j['extraCaptionTracks'] as List<dynamic>? ?? [])
+          .whereType<Map>()
+          .map((e) => CaptionTrackData.fromJson(JsonMap.from(e)))
+          .toList(),
+      activeCaptionTrackId: (j['activeCaptionTrackId'] ?? 'C1').toString(),
+      maxWordsPerCaption:
+          j['maxWordsPerCaption'] is num ? (j['maxWordsPerCaption'] as num).round() : 4,
+      markers: (j['markers'] as List<dynamic>? ?? [])
+          .whereType<Map>()
+          .map((e) => TimelineMarker.fromJson(JsonMap.from(e)))
+          .toList(),
+      cutTransitionsByClipId: cutTr,
+      cutDurationsByClipId: cutDur,
+      activeSrtPath: j['activeSrtPath']?.toString(),
+      aspectRatioMode: (j['aspectRatioMode'] ?? 'auto').toString(),
+      aspectFitMode: (j['aspectFitMode'] ?? 'fit').toString(),
+      autoDucking: j['autoDucking'] ?? true,
+      fps: j['fps'] is num ? (j['fps'] as num).toDouble() : 30.0,
+      videoAspectRatio: j['videoAspectRatio'] is num
+          ? (j['videoAspectRatio'] as num).toDouble()
+          : 16.0 / 9.0,
+      resolutionBadge: (j['resolutionBadge'] ?? '').toString(),
+      previewPath: j['previewPath']?.toString(),
+      currentPos: Duration(
+          milliseconds: j['currentPosMs'] is num
+              ? (j['currentPosMs'] as num).round()
+              : 0),
+      totalDur: Duration(
+          milliseconds: j['totalDurMs'] is num
+              ? (j['totalDurMs'] as num).round()
+              : 30000),
+      brightness: j['brightness'] is num ? (j['brightness'] as num).toDouble() : 0.0,
+      contrast: j['contrast'] is num ? (j['contrast'] as num).toDouble() : 1.0,
+      saturation: j['saturation'] is num ? (j['saturation'] as num).toDouble() : 1.0,
+      warmth: j['warmth'] is num ? (j['warmth'] as num).toDouble() : 0.0,
+      vignette: j['vignette'] is num ? (j['vignette'] as num).toDouble() : 0.0,
+      sharpen: j['sharpen'] is num ? (j['sharpen'] as num).toDouble() : 0.0,
+      filmGrain: j['filmGrain'] is num ? (j['filmGrain'] as num).toDouble() : 0.0,
+      softGlow: j['softGlow'] is num ? (j['softGlow'] as num).toDouble() : 0.0,
+      rgbSplit: j['rgbSplit'] is num ? (j['rgbSplit'] as num).toDouble() : 0.0,
+      selectedColorPreset:
+          (j['selectedColorPreset'] ?? 'Default (Reset)').toString(),
+      customLutPath: j['customLutPath']?.toString(),
+      selectedBuiltInLutId: j['selectedBuiltInLutId']?.toString(),
+      lutIntensity:
+          j['lutIntensity'] is num ? (j['lutIntensity'] as num).toDouble() : 1.0,
+      cinematicBarsEnabled: j['cinematicBarsEnabled'] == true,
+      cinematicBarsRatio: j['cinematicBarsRatio'] is num
+          ? (j['cinematicBarsRatio'] as num).toDouble()
+          : 0.10,
+      cinematicBarsFocus: j['cinematicBarsFocus'] is num
+          ? (j['cinematicBarsFocus'] as num).toDouble()
+          : 0.80,
+      fadeInSec: j['fadeInSec'] is num ? (j['fadeInSec'] as num).toDouble() : 0.0,
+      fadeOutSec: j['fadeOutSec'] is num ? (j['fadeOutSec'] as num).toDouble() : 0.0,
+      fadeColor: (j['fadeColor'] ?? 'black').toString(),
+    );
+  }
 }
 
 
@@ -335,6 +559,34 @@ class _CustomColorGradePreset {
         builtInLutId: j['builtInLutId']?.toString(),
         lutIntensity: ((j['lutIntensity'] ?? 1.0) as num).toDouble(),
       );
+}
+
+class _ExportQueueJob {
+  final String id;
+  final String label;
+  final String ratioMode;
+  final String fitMode;
+  final int? targetHeight;
+  final bool exportInOutOnly;
+  final double estimatedMb;
+  String status; // 'pending', 'running', 'done', 'error', 'cancelled'
+  double progress;
+  String? outputPath;
+  String? error;
+
+  _ExportQueueJob({
+    required this.id,
+    required this.label,
+    required this.ratioMode,
+    required this.fitMode,
+    required this.targetHeight,
+    required this.exportInOutOnly,
+    required this.estimatedMb,
+    this.status = 'pending',
+    this.progress = 0.0,
+    this.outputPath,
+    this.error,
+  });
 }
 
 class HomeScreen extends StatefulWidget {
@@ -454,6 +706,7 @@ class _HomeScreenState extends State<HomeScreen>
   bool _isFullScreen = false;
   bool _showResourcesPanel = true;
   bool _showStatusCard = false;
+  final Set<String> _collapsedToolCards = {};
   String _gpuMode = 'cpu';
 
   double _progress = 0.0;
@@ -493,6 +746,15 @@ class _HomeScreenState extends State<HomeScreen>
   DateTime _seekLockUntil = DateTime.fromMillisecondsSinceEpoch(0);
   int _lastPosUiMs = 0;
   Timer? _virtualPlayTimer;
+  Stopwatch? _virtualPlayWatch;
+  double _virtualPlayStartSec = 0.0;
+  int _projectResetToken = 0;
+  int _activeTaskToken = 0;
+  bool _isCancellingTask = false;
+  String _safeZoneMode = 'off'; // 'off', 'reels', 'youtube', 'thirds'
+  final List<_ExportQueueJob> _exportQueue = [];
+  bool _isRunningExportQueue = false;
+  Stopwatch? _exportStopwatch;
   double _volume = 100.0;
   double _lastVolume = 100.0;
   double _pixelsPerSecond = 24.0;
@@ -510,11 +772,11 @@ class _HomeScreenState extends State<HomeScreen>
   double _transitionDuration = 1.0;
   String _defaultTransitionId = 'dissolve';
   double _defaultTransitionDuration = 1.0;
-  int _selectedCutIndex = 0;
+  String? _selectedCutClipId;
   String _transitionCategory = 'all'; // all, fades, slides, wipes, zoom, creative
   bool _isDraggingTransition = false;
-  final Map<int, String> _perCutTransitions = {};
-  final Map<int, double> _perCutDurations = {};
+  final Map<String, String> _cutTransitionsByClipId = {};
+  final Map<String, double> _cutDurationsByClipId = {};
   final Map<String, String> _transitionSeamFrameCache = {};
   final Set<String> _transitionSeamFrameLoading = {};
   final Map<String, ({List<String> frames, double fps, String sig})>
@@ -920,12 +1182,13 @@ class _HomeScreenState extends State<HomeScreen>
                       ),
                       Text(
                         'All 99 Whisper Languages + Saraiki, Pashto, Sindhi, Punjabi, Bengali, Marathi & Roman Modes',
-                        style: TextStyle(fontSize: 9.5, color: th.textMuted),
+                        style: TextStyle(fontSize: 11.0, color: th.textMuted),
                       ),
                     ],
                   ),
                 ),
                 IconButton(
+                  tooltip: 'Close',
                   visualDensity: VisualDensity.compact,
                   onPressed: () => Navigator.pop(ctx, null),
                   icon: const Icon(Icons.close_rounded, size: 18),
@@ -951,11 +1214,12 @@ class _HomeScreenState extends State<HomeScreen>
                         hintText:
                             'Search language (e.g. Saraiki, Pashto, Sindhi, Roman, Bengali, Japanese)...',
                         hintStyle: const TextStyle(
-                            fontSize: 10.5, color: Colors.white38),
+                            fontSize: 11.5, color: Colors.white38),
                         prefixIcon: const Icon(Icons.search_rounded,
                             size: 16, color: Colors.white54),
                         suffixIcon: query.isNotEmpty
                             ? IconButton(
+                                tooltip: 'Clear search',
                                 padding: EdgeInsets.zero,
                                 icon: const Icon(Icons.close_rounded, size: 15),
                                 onPressed: () {
@@ -1004,7 +1268,7 @@ class _HomeScreenState extends State<HomeScreen>
                               child: Text(
                                 opt.label,
                                 style: TextStyle(
-                                  fontSize: 10,
+                                  fontSize: 11.0,
                                   fontWeight: tab == opt.id
                                       ? FontWeight.bold
                                       : FontWeight.w500,
@@ -1089,7 +1353,7 @@ class _HomeScreenState extends State<HomeScreen>
                                             child: const Text(
                                               'ROMAN',
                                               style: TextStyle(
-                                                fontSize: 8,
+                                                fontSize: 11.0,
                                                 fontWeight: FontWeight.bold,
                                                 color: Color(0xFF22D3EE),
                                               ),
@@ -1110,7 +1374,7 @@ class _HomeScreenState extends State<HomeScreen>
                                             child: const Text(
                                               'RTL',
                                               style: TextStyle(
-                                                fontSize: 8,
+                                                fontSize: 11.0,
                                                 fontWeight: FontWeight.bold,
                                                 color: Color(0xFF4ADE80),
                                               ),
@@ -1119,7 +1383,7 @@ class _HomeScreenState extends State<HomeScreen>
                                         Text(
                                           item.key,
                                           style: TextStyle(
-                                            fontSize: 9.5,
+                                            fontSize: 11.0,
                                             fontFamily: 'Consolas',
                                             color: th.textMuted,
                                           ),
@@ -1559,7 +1823,7 @@ class _HomeScreenState extends State<HomeScreen>
     final savedName = await showDialog<String?>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF151E32),
+        backgroundColor: StudioTheme.current.bgPanel,
         title: Row(
           children: [
             const Icon(Icons.bookmark_add_rounded,
@@ -1579,7 +1843,7 @@ class _HomeScreenState extends State<HomeScreen>
               Container(
                 padding: const EdgeInsets.all(9),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF0B1120),
+                  color: StudioTheme.current.bgInput,
                   borderRadius: BorderRadius.circular(7),
                   border: Border.all(color: Colors.white.withAlpha(20)),
                 ),
@@ -1647,7 +1911,7 @@ class _HomeScreenState extends State<HomeScreen>
                       'Shadow: ${curStyle.hasShadow ? "ON" : "OFF"} • '
                       'Stroke: ${curStyle.hasStroke ? "ON" : "OFF"}',
                       style: const TextStyle(
-                        fontSize: 9.5,
+                        fontSize: 11.0,
                         color: Colors.white60,
                         height: 1.35,
                       ),
@@ -2654,7 +2918,7 @@ class _HomeScreenState extends State<HomeScreen>
   Future<void> _handleTranslateToTrack({String? targetTrackId}) async {
     if (_isAnyBusy) return;
     if (_captions.isEmpty) {
-      _setStatus('Pehle C1 captions generate ya .SRT import karein.');
+      _setStatus('Generate C1 captions or import an .SRT file first.');
       return;
     }
 
@@ -3094,7 +3358,7 @@ class _HomeScreenState extends State<HomeScreen>
   String get _activeFontPath =>
       _customFontPath ??
       FFmpegService.windowsFonts[_selectedFontName] ??
-      r'C:\Windows\Fonts\arial.ttf';
+      FFmpegService.defaultFontPath;
 
   double get _currentSec => _currentPos.inMilliseconds / 1000.0;
 
@@ -3161,8 +3425,9 @@ class _HomeScreenState extends State<HomeScreen>
         _totalDur = const Duration(seconds: 30);
         _timelineInSec = null;
         _timelineOutSec = null;
-        _perCutTransitions.clear();
-        _perCutDurations.clear();
+        _cutTransitionsByClipId.clear();
+        _cutDurationsByClipId.clear();
+        _selectedCutClipId = null;
       });
       _playheadPosNotifier.value = Duration.zero;
       _timelineController.clearInOut();
@@ -3208,8 +3473,9 @@ class _HomeScreenState extends State<HomeScreen>
         _currentPos = nextPos;
       });
       _playheadPosNotifier.value = nextPos;
+      final sp = target.speed > 0.05 ? target.speed : 1.0;
       final localSec =
-          (clampedSec - target.startSec + target.trimStartSec)
+          (((clampedSec - target.startSec) * sp) + target.trimStartSec)
               .clamp(0.0, math.max<double>(0.0, target.sourceDurationSec - 0.05))
               .toDouble();
       _loadPreview(
@@ -3221,15 +3487,203 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+  /// Syncs raw base captions after any delete, split, paste, or ripple edit
+  /// so live Words/Line switching never resurrects deleted captions or stale timing!
+  void _syncRawCaptionsAfterEdit({String? trackId}) {
+    if (trackId == null || trackId == 'C1') {
+      _rawCaptions
+        ..clear()
+        ..addAll(_buildRawBaseCaptions(_captions));
+    }
+    for (final t in _extraCaptionTracks) {
+      if (trackId == null || trackId == t.id) {
+        t.rawCaptions
+          ..clear()
+          ..addAll(_buildRawBaseCaptions(t.captions));
+      }
+    }
+  }
+
+  /// Removes orphaned transition entries whose left clip no longer exists
+  void _pruneOrphanedTransitions() {
+    final validIds = _clips.map((c) => c.id).toSet();
+    _cutTransitionsByClipId.removeWhere((id, _) => !validIds.contains(id));
+    _cutDurationsByClipId.removeWhere((id, _) => !validIds.contains(id));
+    if (_selectedCutClipId != null && !validIds.contains(_selectedCutClipId)) {
+      _selectedCutClipId = null;
+    }
+  }
+
+  /// Applies master volume respecting the active clip's mute & volume settings
+  void _syncActivePlayerVolume() {
+    final activeClip = _currentPlayingClip() ?? _activePreviewClip;
+    final effVol = (activeClip != null &&
+            (!activeClip.hasAudio || activeClip.isAudioMuted))
+        ? 0.0
+        : (_volume * (activeClip?.volume ?? 1.0)).clamp(0.0, 100.0).toDouble();
+    _player.setVolume(effVol);
+  }
+
+  /// Prompts confirmation before discarding unsaved project edits
+  Future<bool> _confirmDiscardUnsavedChanges(String actionLabel) async {
+    if (!_hasTimelineContent || !_hasUnsavedChanges || !mounted) return true;
+    final res = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: StudioTheme.current.bgPanel,
+        title: Row(
+          children: [
+            const Icon(Icons.warning_amber_rounded,
+                color: Color(0xFFFBBF24), size: 20),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text('Unsaved Changes Before $actionLabel',
+                  style: const TextStyle(fontSize: 13.5)),
+            ),
+          ],
+        ),
+        content: const Text(
+          'Your current project has unsaved edits. Save before continuing?',
+          style: TextStyle(fontSize: 12, color: Colors.white70),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'cancel'),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'discard'),
+            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
+            child: const Text('Discard'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, 'save'),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF06B6D4),
+              foregroundColor: Colors.black,
+            ),
+            child: const Text('Save First'),
+          ),
+        ],
+      ),
+    );
+    if (res == 'discard') return true;
+    if (res == 'save') {
+      return await _saveProject();
+    }
+    return false;
+  }
+
+  /// Single unified reset used by Load Project, Clear Timeline, and New Sequence
+  Future<void> _resetProjectState({
+    bool clearMediaPool = false,
+    bool resetSequences = false,
+    bool resetHistory = true,
+  }) async {
+    _stopVirtualPlayback();
+    _historyCoalesceTimer?.cancel();
+    await _player.stop();
+    if (!mounted) return;
+    setState(() {
+      _clips.clear();
+      _selectedClipId = null;
+      _selectedClipTarget = 'video';
+      _playingClipId = null;
+      _isPlaying = false;
+      _layers.clear();
+      _layerStyles.clear();
+      _layerFontFamilies.clear();
+      _selectedLayerId = null;
+      _captions.clear();
+      _rawCaptions.clear();
+      _extraCaptionTracks.clear();
+      _extraCaptionFontFamilies.clear();
+      _activeCaptionTrackId = 'C1';
+      _selectedCaptionId = null;
+      _captionStyle = CaptionTrackStyle();
+      _captionListRev++;
+      _markers.clear();
+      _activeSrtPath = null;
+      _cutTransitionsByClipId.clear();
+      _cutDurationsByClipId.clear();
+      _selectedCutClipId = null;
+      _previewPath = null;
+      _videoResolutionBadge = '';
+      _currentPos = Duration.zero;
+      _totalDur = const Duration(seconds: 30);
+      _timelineInSec = null;
+      _timelineOutSec = null;
+      _selectedColorPreset = 'Default (Reset)';
+      _activeCustomColorPresetId = null;
+      _brightness = 0.0;
+      _contrast = 1.0;
+      _saturation = 1.0;
+      _colorWarmth = 0.0;
+      _colorVignette = 0.0;
+      _colorSharpen = 0.0;
+      _filmGrain = 0.0;
+      _softGlow = 0.0;
+      _rgbSplit = 0.0;
+      _colorBeforeAfter = false;
+      _colorSplitScreen = false;
+      _customLutPath = null;
+      _selectedBuiltInLutId = null;
+      _activeLutPreviewMatrix = null;
+      _lutIntensity = 1.0;
+      _autoColorDiagnosis = null;
+      _cinematicBarsEnabled = false;
+      _cinematicBarsRatio = 0.10;
+      _cinematicBarsFocus = 0.80;
+      _fadeInSec = 0.0;
+      _fadeOutSec = 0.0;
+      _fadeColor = 'black';
+      _aspectRatioMode = 'auto';
+      _aspectFitMode = 'fit';
+      _autoDucking = true;
+      _maxWordsPerCaption = 4;
+      _projectResetToken++;
+      if (clearMediaPool) {
+        _mediaPool.clear();
+        _selectedResourceId = null;
+        _selectedResourceIds.clear();
+        _activeBinFilter = 'ALL';
+      }
+      if (resetSequences) {
+        _sequences
+          ..clear()
+          ..add(_SequenceData(id: 'seq_1', name: 'Sequence 01'));
+        _activeSequenceIndex = 0;
+        _activeSequenceName = 'Sequence 01';
+        _sequenceCounter = 1;
+        _currentProjectPath = null;
+      }
+      if (resetHistory) {
+        _undoStack.clear();
+        _redoStack.clear();
+        _hasPendingHistoryChange = false;
+        _hasUnsavedChanges = false;
+        _hasExportedSinceLastEdit = true;
+      }
+    });
+    _playheadPosNotifier.value = Duration.zero;
+    _timelineController.clearInOut();
+    if (resetHistory) {
+      _syncHistoryBaseline();
+    }
+  }
+
   late final AppLifecycleListener _lifecycleListener;
+  bool _hasUnsavedChanges = false;
   bool _hasExportedSinceLastEdit = true;
+  String? _currentProjectPath;
   Timer? _autosaveTimer;
   List<RecentProjectEntry> _recentProjects = const [];
   bool _hasAutosaveRecovery = false;
   DateTime? _autosaveTime;
 
   Future<ui.AppExitResponse> _handleWindowCloseRequest() async {
-    if (!_hasTimelineContent || _hasExportedSinceLastEdit) {
+    if (!_hasTimelineContent || !_hasUnsavedChanges) {
       return ui.AppExitResponse.exit;
     }
     if (!mounted) return ui.AppExitResponse.exit;
@@ -3238,16 +3692,16 @@ class _HomeScreenState extends State<HomeScreen>
       context: context,
       barrierDismissible: false,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF151E32),
+        backgroundColor: StudioTheme.current.bgPanel,
         title: const Row(
           children: [
             Icon(Icons.warning_amber_rounded, color: Color(0xFFFBBF24), size: 20),
             SizedBox(width: 8),
-            Text('Unsaved / Unexported Project', style: TextStyle(fontSize: 14)),
+            Text('Unsaved Project Changes', style: TextStyle(fontSize: 14)),
           ],
         ),
         content: const Text(
-          'Your timeline has unexported edits. Would you like to Save or Export before closing?',
+          'Your timeline has unsaved edits. Would you like to Save or Export before closing?',
           style: TextStyle(fontSize: 12, color: Colors.white70),
         ),
         actions: [
@@ -3262,7 +3716,7 @@ class _HomeScreenState extends State<HomeScreen>
           ),
           OutlinedButton(
             onPressed: () => Navigator.pop(ctx, 'save'),
-            child: const Text('Save Project'),
+            child: const Text('Save & Close'),
           ),
           ElevatedButton(
             onPressed: () => Navigator.pop(ctx, 'export'),
@@ -3278,8 +3732,8 @@ class _HomeScreenState extends State<HomeScreen>
 
     if (action == 'close') return ui.AppExitResponse.exit;
     if (action == 'save') {
-      await _saveProject();
-      return ui.AppExitResponse.cancel;
+      final saved = await _saveProject();
+      return saved ? ui.AppExitResponse.exit : ui.AppExitResponse.cancel;
     }
     if (action == 'export') {
       _exportTimeline();
@@ -3297,21 +3751,16 @@ class _HomeScreenState extends State<HomeScreen>
     _recentProjects = ProjectRecoveryService.loadRecentProjects();
     _hasAutosaveRecovery = ProjectRecoveryService.hasAutosave();
     _autosaveTime = ProjectRecoveryService.autosaveLastModified();
+    HardwareKeyboard.instance.addHandler(_handleGlobalPhase2Key);
     _autosaveTimer = Timer.periodic(const Duration(seconds: 60), (_) {
-      if (!mounted || !_hasTimelineContent || _hasExportedSinceLastEdit || _isAnyBusy) return;
-      ProjectFileService.saveProject(
-        filePath: ProjectRecoveryService.autosavePath,
-        clips: _clips,
-        layers: _layers,
-        layerStyles: _layerStyles,
-        captions: _captions,
-        captionStyle: _captionStyle,
-        extraCaptionTracks: _extraCaptionTracks,
-        markers: _markers,
-        brightness: _brightness,
-        contrast: _contrast,
-        saturation: _saturation,
-      ).catchError((_) {});
+      if (!mounted ||
+          !_hasTimelineContent ||
+          !_hasUnsavedChanges ||
+          _isAnyBusy) {
+        return;
+      }
+      ProjectRecoveryService.saveAutosaveSnapshot(_writeCompleteProjectFile)
+          .catchError((_) {});
     });
     _sequences.add(_SequenceData(id: 'seq_1', name: 'Sequence 01'));
     StudioTheme.load();
@@ -3338,37 +3787,26 @@ class _HomeScreenState extends State<HomeScreen>
       if (_virtualPlayTimer != null && _virtualPlayTimer!.isActive) return;
       if (!_isPlaying) return;
 
-      final nowMs = DateTime.now().millisecondsSinceEpoch;
-      final shouldRepaint = (nowMs - _lastPosUiMs) >= 90; // Smooth ValueNotifier transport + ~11fps full sync
-
       if (_clips.isNotEmpty) {
         final curClip = _currentPlayingClip();
         if (curClip != null) {
+          final sp = curClip.speed > 0.05 ? curClip.speed : 1.0;
           final localSec = pos.inMilliseconds / 1000.0;
           final globalSec =
-              (curClip.startSec + (localSec - curClip.trimStartSec))
+              (curClip.startSec + ((localSec - curClip.trimStartSec) / sp))
                   .clamp(curClip.startSec, curClip.endSec)
                   .toDouble();
           final nextDur = Duration(milliseconds: (globalSec * 1000).round());
           _currentPos = nextDur;
           _playheadPosNotifier.value = nextDur;
           if (globalSec >= curClip.endSec - 0.06) {
-            _lastPosUiMs = nowMs;
-            setState(() {});
             _advancePlaybackAfterClip(curClip);
-          } else if (shouldRepaint) {
-            _lastPosUiMs = nowMs;
-            setState(() {});
           }
           return;
         }
       }
       _currentPos = pos;
       _playheadPosNotifier.value = pos;
-      if (shouldRepaint) {
-        _lastPosUiMs = nowMs;
-        setState(() {});
-      }
     });
     _durSub = _player.stream.duration.listen((dur) {
       if (mounted &&
@@ -3398,8 +3836,21 @@ class _HomeScreenState extends State<HomeScreen>
     });
   }
 
+  bool _handleGlobalPhase2Key(KeyEvent event) {
+    if (!mounted || event is! KeyDownEvent) return false;
+    final isCtrl = HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed;
+    final isShift = HardwareKeyboard.instance.isShiftPressed;
+    if (isCtrl && isShift && event.logicalKey == LogicalKeyboardKey.keyP) {
+      _showCommandPaletteDialog();
+      return true;
+    }
+    return false;
+  }
+
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_handleGlobalPhase2Key);
     FFmpegService.cancelActiveTask();
     AiToolsService.cancelActiveTask();
     HyperFramesService.cancelActiveTask();
@@ -3463,7 +3914,7 @@ class _HomeScreenState extends State<HomeScreen>
           final previewCol = ColorUtils.parseColor(chosenHex,
               fallback: const Color(0xFF22C55E));
           return AlertDialog(
-            backgroundColor: const Color(0xFF151E32),
+            backgroundColor: StudioTheme.current.bgPanel,
             title: Row(
               children: [
                 Icon(Icons.bookmark_rounded, size: 17, color: previewCol),
@@ -3602,6 +4053,13 @@ class _HomeScreenState extends State<HomeScreen>
       ),
     );
 
+    final rawTimeStr = timeCtrl.text.trim();
+    final rawLabelStr = labelCtrl.text.trim();
+    final rawNoteStr = noteCtrl.text.trim();
+    labelCtrl.dispose();
+    noteCtrl.dispose();
+    timeCtrl.dispose();
+
     if (action == null) return;
     if (action == 'delete' && existing != null) {
       _deleteMarker(existing);
@@ -3609,13 +4067,11 @@ class _HomeScreenState extends State<HomeScreen>
     }
 
     final parsedTime =
-        (double.tryParse(timeCtrl.text.trim()) ?? initialTime)
+        (double.tryParse(rawTimeStr) ?? initialTime)
             .clamp(0.0, 99999.0)
             .toDouble();
-    final cleanLabel = labelCtrl.text.trim().isEmpty
-        ? 'Marker'
-        : labelCtrl.text.trim();
-    final cleanNote = noteCtrl.text.trim();
+    final cleanLabel = rawLabelStr.isEmpty ? 'Marker' : rawLabelStr;
+    final cleanNote = rawNoteStr;
 
     _pushHistory();
     setState(() {
@@ -3716,7 +4172,7 @@ class _HomeScreenState extends State<HomeScreen>
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
-          backgroundColor: const Color(0xFF151E32),
+          backgroundColor: StudioTheme.current.bgPanel,
           title: const Row(
             children: [
               Icon(Icons.folder_copy_rounded,
@@ -3747,7 +4203,7 @@ class _HomeScreenState extends State<HomeScreen>
                     Text(
                       'Select layers to Nest (${selectedIds.length}/${eligible.length}):',
                       style:
-                          const TextStyle(fontSize: 10.5, color: Colors.white70),
+                          const TextStyle(fontSize: 11.5, color: Colors.white70),
                     ),
                     const Spacer(),
                     TextButton(
@@ -3761,7 +4217,7 @@ class _HomeScreenState extends State<HomeScreen>
                           ..addAll(eligible.map((l) => l.id));
                       }),
                       child:
-                          const Text('All', style: TextStyle(fontSize: 10.5)),
+                          const Text('All', style: TextStyle(fontSize: 11.5)),
                     ),
                     TextButton(
                       style: TextButton.styleFrom(
@@ -3771,7 +4227,7 @@ class _HomeScreenState extends State<HomeScreen>
                       onPressed: () =>
                           setDialogState(() => selectedIds.clear()),
                       child:
-                          const Text('None', style: TextStyle(fontSize: 10.5)),
+                          const Text('None', style: TextStyle(fontSize: 11.5)),
                     ),
                   ],
                 ),
@@ -3780,7 +4236,7 @@ class _HomeScreenState extends State<HomeScreen>
                   constraints: const BoxConstraints(maxHeight: 210),
                   child: Container(
                     decoration: BoxDecoration(
-                      color: const Color(0xFF0A1020),
+                      color: StudioTheme.current.bgInput,
                       borderRadius: BorderRadius.circular(7),
                       border: Border.all(color: Colors.white.withAlpha(18)),
                     ),
@@ -3802,7 +4258,7 @@ class _HomeScreenState extends State<HomeScreen>
                             subtitle: Text(
                               '${l.type.toUpperCase()} • ${l.startSec.toStringAsFixed(1)}s – ${l.endSec.toStringAsFixed(1)}s',
                               style: const TextStyle(
-                                  fontSize: 9,
+                                  fontSize: 11.0,
                                   fontFamily: 'Consolas',
                                   color: Colors.white54),
                             ),
@@ -3844,6 +4300,8 @@ class _HomeScreenState extends State<HomeScreen>
       ),
     );
 
+    final rawNestName = nameCtrl.text.trim();
+    nameCtrl.dispose();
     if (confirmed != true || selectedIds.length < 2) return;
 
     final children = <TimelineLayer>[];
@@ -3863,9 +4321,9 @@ class _HomeScreenState extends State<HomeScreen>
       if (c.endSec > maxEnd) maxEnd = c.endSec;
     }
 
-    final nestName = nameCtrl.text.trim().isEmpty
+    final nestName = rawNestName.isEmpty
         ? 'Nested Sequence ${_nestCounter.toString().padLeft(2, '0')}'
-        : nameCtrl.text.trim();
+        : rawNestName;
 
     final nestLayer = TimelineLayer(
       id: 'nest_${DateTime.now().microsecondsSinceEpoch}',
@@ -3951,7 +4409,7 @@ class _HomeScreenState extends State<HomeScreen>
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
-          backgroundColor: const Color(0xFF151E32),
+          backgroundColor: StudioTheme.current.bgPanel,
           title: Row(
             children: [
               const Icon(Icons.create_new_folder_rounded,
@@ -3974,7 +4432,7 @@ class _HomeScreenState extends State<HomeScreen>
                 DropdownButtonFormField<String>(
                   value: (_bins.contains(selectedParent)) ? selectedParent : '',
                   isDense: true,
-                  dropdownColor: const Color(0xFF0F172A),
+                  dropdownColor: StudioTheme.current.bgPanel,
                   style: const TextStyle(fontSize: 11.5, color: Colors.white),
                   decoration: const InputDecoration(
                     labelText: 'Parent Folder (Location)',
@@ -4034,6 +4492,7 @@ class _HomeScreenState extends State<HomeScreen>
         ),
       ),
     );
+    nameCtrl.dispose();
     if (createdPath != null &&
         createdPath.isNotEmpty &&
         !_bins.contains(createdPath)) {
@@ -4116,10 +4575,15 @@ class _HomeScreenState extends State<HomeScreen>
       ..captionStyle = _captionStyle.copy()
       ..extraCaptionTracks = _extraCaptionTracks.map((t) => t.copy()).toList()
       ..activeCaptionTrackId = _activeCaptionTrackId
+      ..maxWordsPerCaption = _maxWordsPerCaption
       ..markers = List<TimelineMarker>.from(_markers)
+      ..cutTransitionsByClipId = Map<String, String>.from(_cutTransitionsByClipId)
+      ..cutDurationsByClipId = Map<String, double>.from(_cutDurationsByClipId)
+      ..selectedCutClipId = _selectedCutClipId
       ..activeSrtPath = _activeSrtPath
       ..aspectRatioMode = _aspectRatioMode
       ..aspectFitMode = _aspectFitMode
+      ..autoDucking = _autoDucking
       ..fps = _currentVideoFps
       ..videoAspectRatio = _videoAspectRatio
       ..resolutionBadge = _videoResolutionBadge
@@ -4129,6 +4593,22 @@ class _HomeScreenState extends State<HomeScreen>
       ..brightness = _brightness
       ..contrast = _contrast
       ..saturation = _saturation
+      ..warmth = _colorWarmth
+      ..vignette = _colorVignette
+      ..sharpen = _colorSharpen
+      ..filmGrain = _filmGrain
+      ..softGlow = _softGlow
+      ..rgbSplit = _rgbSplit
+      ..selectedColorPreset = _selectedColorPreset
+      ..customLutPath = _customLutPath
+      ..selectedBuiltInLutId = _selectedBuiltInLutId
+      ..lutIntensity = _lutIntensity
+      ..cinematicBarsEnabled = _cinematicBarsEnabled
+      ..cinematicBarsRatio = _cinematicBarsRatio
+      ..cinematicBarsFocus = _cinematicBarsFocus
+      ..fadeInSec = _fadeInSec
+      ..fadeOutSec = _fadeOutSec
+      ..fadeColor = _fadeColor
       ..undoStack = List<ProjectSnapshot>.from(_undoStack)
       ..redoStack = List<ProjectSnapshot>.from(_redoStack);
   }
@@ -4144,9 +4624,19 @@ class _HomeScreenState extends State<HomeScreen>
 
     _flushPendingHistory();
     _saveCurrentSequenceState();
+    _stopVirtualPlayback();
     await _player.pause();
 
     final next = _sequences[targetIndex];
+    List<double>? nextLutMat;
+    if (next.customLutPath != null &&
+        next.customLutPath!.isNotEmpty &&
+        File(next.customLutPath!).existsSync()) {
+      nextLutMat =
+          await FFmpegService.parseCubeLutPreviewMatrix(next.customLutPath!);
+    }
+    if (!mounted) return;
+
     setState(() {
       _activeSequenceIndex = targetIndex;
       _activeSequenceName = next.name;
@@ -4177,12 +4667,21 @@ class _HomeScreenState extends State<HomeScreen>
         ..clear()
         ..addAll(next.extraCaptionTracks.map((t) => t.copy()));
       _activeCaptionTrackId = next.activeCaptionTrackId;
+      _maxWordsPerCaption = next.maxWordsPerCaption;
       _markers
         ..clear()
         ..addAll(next.markers);
+      _cutTransitionsByClipId
+        ..clear()
+        ..addAll(next.cutTransitionsByClipId);
+      _cutDurationsByClipId
+        ..clear()
+        ..addAll(next.cutDurationsByClipId);
+      _selectedCutClipId = next.selectedCutClipId;
       _activeSrtPath = next.activeSrtPath;
       _aspectRatioMode = next.aspectRatioMode;
       _aspectFitMode = next.aspectFitMode;
+      _autoDucking = next.autoDucking;
       _currentVideoFps = next.fps;
       _videoAspectRatio = next.videoAspectRatio;
       _videoResolutionBadge = next.resolutionBadge;
@@ -4195,23 +4694,42 @@ class _HomeScreenState extends State<HomeScreen>
       _brightness = next.brightness;
       _contrast = next.contrast;
       _saturation = next.saturation;
+      _colorWarmth = next.warmth;
+      _colorVignette = next.vignette;
+      _colorSharpen = next.sharpen;
+      _filmGrain = next.filmGrain;
+      _softGlow = next.softGlow;
+      _rgbSplit = next.rgbSplit;
+      _selectedColorPreset = next.selectedColorPreset;
+      _customLutPath = next.customLutPath;
+      _selectedBuiltInLutId = next.selectedBuiltInLutId;
+      _activeLutPreviewMatrix = nextLutMat;
+      _lutIntensity = next.lutIntensity;
+      _cinematicBarsEnabled = next.cinematicBarsEnabled;
+      _cinematicBarsRatio = next.cinematicBarsRatio;
+      _cinematicBarsFocus = next.cinematicBarsFocus;
+      _fadeInSec = next.fadeInSec;
+      _fadeOutSec = next.fadeOutSec;
+      _fadeColor = next.fadeColor;
       _undoStack
         ..clear()
         ..addAll(next.undoStack);
       _redoStack
         ..clear()
         ..addAll(next.redoStack);
+      _captionListRev++;
       _statusMessage = 'Switched to ${next.name}';
     });
     _timelineController.clearInOut();
     _syncHistoryBaseline();
+    await _syncCaptionFontPreview();
 
     final reloadPath = next.previewPath ??
         (next.clips.isNotEmpty ? next.clips.first.path : null);
     if (reloadPath != null && File(reloadPath).existsSync()) {
       await _loadPreview(reloadPath, autoPlay: false);
       if (next.currentPos.inMilliseconds > 0) {
-        await _player.seek(next.currentPos);
+        await _seekToSeconds(next.currentPos.inMilliseconds / 1000.0);
       }
     } else {
       await _player.stop();
@@ -4233,11 +4751,56 @@ class _HomeScreenState extends State<HomeScreen>
     if (idx < 0 || idx >= _sequences.length) return;
 
     final closing = _sequences[idx];
+    final hasContent = idx == _activeSequenceIndex
+        ? _hasTimelineContent
+        : (closing.clips.isNotEmpty ||
+            closing.layers.isNotEmpty ||
+            closing.captions.isNotEmpty);
+    if (hasContent && mounted) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: StudioTheme.current.bgPanel,
+          title: Row(
+            children: [
+              const Icon(Icons.warning_amber_rounded,
+                  color: Color(0xFFFBBF24), size: 19),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text('Close "${closing.name}"?',
+                    style: const TextStyle(fontSize: 13.5)),
+              ),
+            ],
+          ),
+          content: const Text(
+            'Closing this sequence tab will permanently remove its clips, layers, and captions from this session.',
+            style: TextStyle(fontSize: 12, color: Colors.white70),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.redAccent,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Close Sequence'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+
     if (idx != _activeSequenceIndex) {
       setState(() {
         _sequences.removeAt(idx);
         if (idx < _activeSequenceIndex) _activeSequenceIndex--;
         _mediaPool.removeWhere((m) => m.path == 'sequence://${closing.id}');
+        _hasUnsavedChanges = true;
         _statusMessage = 'Closed ${closing.name}';
       });
       return;
@@ -4252,6 +4815,7 @@ class _HomeScreenState extends State<HomeScreen>
         _sequences.removeAt(removeIdx);
         if (removeIdx < _activeSequenceIndex) _activeSequenceIndex--;
         _mediaPool.removeWhere((m) => m.path == 'sequence://${closing.id}');
+        _hasUnsavedChanges = true;
         _statusMessage = 'Closed ${closing.name}';
       });
     }
@@ -4265,7 +4829,7 @@ class _HomeScreenState extends State<HomeScreen>
     final newName = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF151E32),
+        backgroundColor: StudioTheme.current.bgPanel,
         title: const Text('Rename Sequence', style: TextStyle(fontSize: 13)),
         content: TextField(
           controller: ctrl,
@@ -4286,6 +4850,7 @@ class _HomeScreenState extends State<HomeScreen>
         ],
       ),
     );
+    ctrl.dispose();
     if (newName != null && newName.isNotEmpty) {
       setState(() {
         _sequences[idx].name = newName;
@@ -4362,7 +4927,7 @@ class _HomeScreenState extends State<HomeScreen>
                         Text(
                           title,
                           style: TextStyle(
-                            fontSize: 10,
+                            fontSize: 11.0,
                             fontWeight:
                                 isActive ? FontWeight.bold : FontWeight.w500,
                             color: isActive
@@ -4382,7 +4947,7 @@ class _HomeScreenState extends State<HomeScreen>
                             child: Text(
                               ratio,
                               style: const TextStyle(
-                                fontSize: 8,
+                                fontSize: 11.0,
                                 fontWeight: FontWeight.bold,
                                 color: Color(0xFFD8B4FE),
                               ),
@@ -4394,7 +4959,7 @@ class _HomeScreenState extends State<HomeScreen>
                           Text(
                             '($clipCount)',
                             style: const TextStyle(
-                              fontSize: 8.5,
+                              fontSize: 11.0,
                               color: Colors.white38,
                             ),
                           ),
@@ -4446,7 +5011,7 @@ class _HomeScreenState extends State<HomeScreen>
                       Text(
                         'YT Chapters (${_markers.length})',
                         style: const TextStyle(
-                          fontSize: 8.8,
+                          fontSize: 11.0,
                           fontWeight: FontWeight.bold,
                           color: Color(0xFFFECACA),
                         ),
@@ -4478,7 +5043,7 @@ class _HomeScreenState extends State<HomeScreen>
                     Text(
                       'New Seq',
                       style: TextStyle(
-                        fontSize: 9,
+                        fontSize: 11.0,
                         fontWeight: FontWeight.bold,
                         color: Color(0xFF06B6D4),
                       ),
@@ -4515,7 +5080,7 @@ class _HomeScreenState extends State<HomeScreen>
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
-          backgroundColor: const Color(0xFF151E32),
+          backgroundColor: StudioTheme.current.bgPanel,
           title: const Row(
             children: [
               Icon(Icons.video_settings_rounded,
@@ -4542,7 +5107,7 @@ class _HomeScreenState extends State<HomeScreen>
                 DropdownButtonFormField<String>(
                   value: seqRatio,
                   isDense: true,
-                  dropdownColor: const Color(0xFF0F172A),
+                  dropdownColor: StudioTheme.current.bgPanel,
                   style: const TextStyle(fontSize: 12, color: Colors.white),
                   decoration: const InputDecoration(labelText: 'Aspect Ratio'),
                   items: const [
@@ -4564,7 +5129,7 @@ class _HomeScreenState extends State<HomeScreen>
                       child: DropdownButtonFormField<int>(
                         value: seqHeight,
                         isDense: true,
-                        dropdownColor: const Color(0xFF0F172A),
+                        dropdownColor: StudioTheme.current.bgPanel,
                         style:
                             const TextStyle(fontSize: 12, color: Colors.white),
                         decoration:
@@ -4583,7 +5148,7 @@ class _HomeScreenState extends State<HomeScreen>
                       child: DropdownButtonFormField<int>(
                         value: seqFps,
                         isDense: true,
-                        dropdownColor: const Color(0xFF0F172A),
+                        dropdownColor: StudioTheme.current.bgPanel,
                         style:
                             const TextStyle(fontSize: 12, color: Colors.white),
                         decoration: const InputDecoration(labelText: 'FPS'),
@@ -4637,6 +5202,7 @@ class _HomeScreenState extends State<HomeScreen>
       ),
     );
 
+    nameCtrl.dispose();
     if (result == null) return;
 
     // Preserve everything in the current sequence tab before creating the new tab!
@@ -4682,6 +5248,9 @@ class _HomeScreenState extends State<HomeScreen>
       _activeCaptionTrackId = 'C1';
       _selectedCaptionId = null;
       _markers.clear();
+      _cutTransitionsByClipId.clear();
+      _cutDurationsByClipId.clear();
+      _selectedCutClipId = null;
       _activeSrtPath = null;
       _previewPath = null;
       _playingClipId = null;
@@ -4691,6 +5260,24 @@ class _HomeScreenState extends State<HomeScreen>
       _totalDur = const Duration(seconds: 30);
       _timelineInSec = null;
       _timelineOutSec = null;
+      _brightness = 0.0;
+      _contrast = 1.0;
+      _saturation = 1.0;
+      _colorWarmth = 0.0;
+      _colorVignette = 0.0;
+      _colorSharpen = 0.0;
+      _filmGrain = 0.0;
+      _softGlow = 0.0;
+      _rgbSplit = 0.0;
+      _selectedColorPreset = 'Default (Reset)';
+      _customLutPath = null;
+      _selectedBuiltInLutId = null;
+      _activeLutPreviewMatrix = null;
+      _lutIntensity = 1.0;
+      _cinematicBarsEnabled = false;
+      _fadeInSec = 0.0;
+      _fadeOutSec = 0.0;
+      _hasUnsavedChanges = true;
       _undoStack.clear();
       _redoStack.clear();
       _hasPendingHistoryChange = false;
@@ -4744,7 +5331,7 @@ class _HomeScreenState extends State<HomeScreen>
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
-          backgroundColor: const Color(0xFF151E32),
+          backgroundColor: StudioTheme.current.bgPanel,
           title: const Row(
             children: [
               Icon(Icons.crop_din_rounded, size: 17, color: Colors.white),
@@ -4761,13 +5348,13 @@ class _HomeScreenState extends State<HomeScreen>
               children: [
                 const Text(
                   'Adds a solid black canvas clip you can stretch to any duration on the timeline (drag right edge).',
-                  style: TextStyle(fontSize: 10.5, color: Colors.white60),
+                  style: TextStyle(fontSize: 11.5, color: Colors.white60),
                 ),
                 const SizedBox(height: 10),
                 DropdownButtonFormField<String>(
                   value: ratio,
                   isDense: true,
-                  dropdownColor: const Color(0xFF0F172A),
+                  dropdownColor: StudioTheme.current.bgPanel,
                   style: const TextStyle(fontSize: 12, color: Colors.white),
                   decoration: const InputDecoration(labelText: 'Aspect Ratio'),
                   items: const [
@@ -4785,7 +5372,7 @@ class _HomeScreenState extends State<HomeScreen>
                 DropdownButtonFormField<String>(
                   value: colorKey,
                   isDense: true,
-                  dropdownColor: const Color(0xFF0F172A),
+                  dropdownColor: StudioTheme.current.bgPanel,
                   style: const TextStyle(fontSize: 12, color: Colors.white),
                   decoration: const InputDecoration(labelText: 'Matte Color'),
                   items: const [
@@ -5234,10 +5821,27 @@ class _HomeScreenState extends State<HomeScreen>
       extraCaptionTracks: _extraCaptionTracks.map((t) => t.copy()).toList(),
       activeCaptionTrackId: _activeCaptionTrackId,
       markers: _markers.map((m) => m.copy()).toList(),
+      cutTransitionsByClipId: Map<String, String>.from(_cutTransitionsByClipId),
+      cutDurationsByClipId: Map<String, double>.from(_cutDurationsByClipId),
       brightness: _brightness,
       contrast: _contrast,
       saturation: _saturation,
+      warmth: _colorWarmth,
+      vignette: _colorVignette,
+      sharpen: _colorSharpen,
+      filmGrain: _filmGrain,
+      softGlow: _softGlow,
+      rgbSplit: _rgbSplit,
       selectedColorPreset: _selectedColorPreset,
+      customLutPath: _customLutPath,
+      selectedBuiltInLutId: _selectedBuiltInLutId,
+      lutIntensity: _lutIntensity,
+      cinematicBarsEnabled: _cinematicBarsEnabled,
+      cinematicBarsRatio: _cinematicBarsRatio,
+      cinematicBarsFocus: _cinematicBarsFocus,
+      fadeInSec: _fadeInSec,
+      fadeOutSec: _fadeOutSec,
+      fadeColor: _fadeColor,
       aspectRatioMode: _aspectRatioMode,
       aspectFitMode: _aspectFitMode,
       autoDucking: _autoDucking,
@@ -5258,6 +5862,7 @@ class _HomeScreenState extends State<HomeScreen>
   /// 350ms coalescing so 1 drag = 1 crisp Undo step!
   void _markHistoryDirty({bool immediate = false}) {
     if (_isRestoringHistory) return;
+    _hasUnsavedChanges = true;
     _hasExportedSinceLastEdit = false;
     if (_committedBaseline == null) {
       _syncHistoryBaseline();
@@ -5304,6 +5909,7 @@ class _HomeScreenState extends State<HomeScreen>
 
   void _pushHistory() {
     if (_isRestoringHistory) return;
+    _hasUnsavedChanges = true;
     _hasExportedSinceLastEdit = false;
     // Commit any preceding slider/position/opacity edit as its own Undo step first!
     _flushPendingHistory();
@@ -5353,14 +5959,38 @@ class _HomeScreenState extends State<HomeScreen>
         _markers
           ..clear()
           ..addAll(snap.markers.map((m) => m.copy()));
+        _cutTransitionsByClipId
+          ..clear()
+          ..addAll(snap.cutTransitionsByClipId);
+        _cutDurationsByClipId
+          ..clear()
+          ..addAll(snap.cutDurationsByClipId);
+        _pruneOrphanedTransitions();
         _brightness = snap.brightness;
         _contrast = snap.contrast;
         _saturation = snap.saturation;
+        _colorWarmth = snap.warmth;
+        _colorVignette = snap.vignette;
+        _colorSharpen = snap.sharpen;
+        _filmGrain = snap.filmGrain;
+        _softGlow = snap.softGlow;
+        _rgbSplit = snap.rgbSplit;
         _selectedColorPreset = snap.selectedColorPreset;
+        _customLutPath = snap.customLutPath;
+        _selectedBuiltInLutId = snap.selectedBuiltInLutId;
+        _lutIntensity = snap.lutIntensity;
+        _cinematicBarsEnabled = snap.cinematicBarsEnabled;
+        _cinematicBarsRatio = snap.cinematicBarsRatio;
+        _cinematicBarsFocus = snap.cinematicBarsFocus;
+        _fadeInSec = snap.fadeInSec;
+        _fadeOutSec = snap.fadeOutSec;
+        _fadeColor = snap.fadeColor;
         _aspectRatioMode = snap.aspectRatioMode;
         _aspectFitMode = snap.aspectFitMode;
         _autoDucking = snap.autoDucking;
         _maxWordsPerCaption = snap.maxWordsPerCaption;
+        _hasUnsavedChanges = true;
+        _hasExportedSinceLastEdit = false;
 
         if (_selectedClipId != null &&
             !_clips.any((c) => c.id == _selectedClipId)) {
@@ -5381,10 +6011,20 @@ class _HomeScreenState extends State<HomeScreen>
         }
       });
 
+      if (_customLutPath != null && File(_customLutPath!).existsSync()) {
+        final lutPathSnap = _customLutPath!;
+        FFmpegService.parseCubeLutPreviewMatrix(lutPathSnap).then((mat) {
+          if (mounted && _customLutPath == lutPathSnap) {
+            setState(() => _activeLutPreviewMatrix = mat);
+          }
+        });
+      } else {
+        _activeLutPreviewMatrix = null;
+      }
+
       final c = _selectedClip;
       if (c != null) {
-        _player.setVolume(
-            (!c.hasAudio || c.isAudioMuted) ? 0.0 : _volume * c.volume);
+        _syncActivePlayerVolume();
         _player.setRate(c.speed);
       }
       _syncHistoryBaseline();
@@ -5422,43 +6062,92 @@ class _HomeScreenState extends State<HomeScreen>
     _setStatus('Redo applied (${_redoStack.length} left).');
   }
 
-  Future<void> _saveProject() async {
-    final chosen = await FilePicker.platform.saveFile(
-      dialogTitle: 'Save FFmpeg Studio Project',
-      fileName: 'project.ffproj',
-      type: FileType.custom,
-      allowedExtensions: ['ffproj'],
-    );
-    if (chosen == null) return;
-    final savePath = chosen.toLowerCase().endsWith('.ffproj')
-        ? chosen
-        : '$chosen.ffproj';
-
+  Future<void> _writeCompleteProjectFile(String filePath) async {
+    _saveCurrentSequenceState();
     await ProjectFileService.saveProject(
-      filePath: savePath,
+      filePath: filePath,
       clips: _clips,
       layers: _layers,
       layerStyles: _layerStyles,
       captions: _captions,
+      rawCaptions: _rawCaptions,
       captionStyle: _captionStyle,
       extraCaptionTracks: _extraCaptionTracks,
+      activeCaptionTrackId: _activeCaptionTrackId,
+      maxWordsPerCaption: _maxWordsPerCaption,
+      activeSrtPath: _activeSrtPath,
       markers: _markers,
+      cutTransitionsByClipId: _cutTransitionsByClipId,
+      cutDurationsByClipId: _cutDurationsByClipId,
       brightness: _brightness,
       contrast: _contrast,
       saturation: _saturation,
+      warmth: _colorWarmth,
+      vignette: _colorVignette,
+      sharpen: _colorSharpen,
+      filmGrain: _filmGrain,
+      softGlow: _softGlow,
+      rgbSplit: _rgbSplit,
+      selectedColorPreset: _selectedColorPreset,
+      customLutPath: _customLutPath,
+      selectedBuiltInLutId: _selectedBuiltInLutId,
+      lutIntensity: _lutIntensity,
+      cinematicBarsEnabled: _cinematicBarsEnabled,
+      cinematicBarsRatio: _cinematicBarsRatio,
+      cinematicBarsFocus: _cinematicBarsFocus,
+      fadeInSec: _fadeInSec,
+      fadeOutSec: _fadeOutSec,
+      fadeColor: _fadeColor,
+      aspectRatioMode: _aspectRatioMode,
+      aspectFitMode: _aspectFitMode,
+      autoDucking: _autoDucking,
+      sequencesData: _sequences.map((s) => s.toJson()).toList(),
+      activeSequenceIndex: _activeSequenceIndex,
+      mediaPoolData: _mediaPool
+          .where((m) => m.kind != 'sequence')
+          .map((m) => m.toJson())
+          .toList(),
     );
-    ProjectRecoveryService.recordRecentProject(savePath);
-    ProjectRecoveryService.clearAutosave();
-    setState(() {
-      _recentProjects = ProjectRecoveryService.loadRecentProjects();
-      _hasAutosaveRecovery = false;
-      _lastOutputPath = savePath;
-      _statusMessage = 'Project saved: ${p.basename(savePath)}';
-      _showStatusCard = true;
-    });
+  }
+
+  Future<bool> _saveProject({bool forceSaveAs = false}) async {
+    String? savePath = forceSaveAs ? null : _currentProjectPath;
+    if (savePath == null) {
+      final chosen = await FilePicker.platform.saveFile(
+        dialogTitle: 'Save FFmpeg Studio Project',
+        fileName: 'project.ffproj',
+        type: FileType.custom,
+        allowedExtensions: ['ffproj'],
+      );
+      if (chosen == null) return false;
+      savePath = chosen.toLowerCase().endsWith('.ffproj')
+          ? chosen
+          : '$chosen.ffproj';
+    }
+
+    try {
+      await _writeCompleteProjectFile(savePath);
+      ProjectRecoveryService.recordRecentProject(savePath);
+      ProjectRecoveryService.clearAutosave();
+      if (!mounted) return true;
+      setState(() {
+        _currentProjectPath = savePath;
+        _hasUnsavedChanges = false;
+        _recentProjects = ProjectRecoveryService.loadRecentProjects();
+        _hasAutosaveRecovery = false;
+        _lastOutputPath = savePath;
+        _statusMessage = 'Project saved: ${p.basename(savePath!)}';
+        _showStatusCard = true;
+      });
+      return true;
+    } catch (e) {
+      _setStatus('Failed to save project: $e');
+      return false;
+    }
   }
 
   Future<void> _loadProject() async {
+    if (!await _confirmDiscardUnsavedChanges('Opening Project')) return;
     final res = await FilePicker.platform.pickFiles(
       dialogTitle: 'Open FFmpeg Studio Project',
       type: FileType.custom,
@@ -5468,26 +6157,78 @@ class _HomeScreenState extends State<HomeScreen>
     await _loadProjectFromPath(res.files.single.path!);
   }
 
-  Future<void> _loadProjectFromPath(String projPath, {bool isRecovery = false}) async {
+  Future<void> _loadProjectFromPath(String projPath,
+      {bool isRecovery = false}) async {
     if (!File(projPath).existsSync()) {
       _setStatus('Project file not found: $projPath');
       return;
     }
     try {
       final loaded = await ProjectFileService.loadProject(projPath);
+      await _resetProjectState(
+        clearMediaPool: true,
+        resetSequences: true,
+        resetHistory: true,
+      );
+      if (!mounted) return;
+
       final loadedClips = loaded['clips'] as List<VideoClipItem>;
+      final allRawClips =
+          (loaded['allClips'] as List<VideoClipItem>?) ?? loadedClips;
       final loadedLayers = loaded['layers'] as List<TimelineLayer>;
       final loadedStyles = loaded['layerStyles'] as Map<String, LayerStyle>;
       final loadedCaptions = loaded['captions'] as List<CaptionItem>? ?? [];
+      final loadedRawCaptions =
+          loaded['rawCaptions'] as List<CaptionItem>? ?? [];
       final loadedCapStyle =
           loaded['captionStyle'] as CaptionTrackStyle? ?? CaptionTrackStyle();
       final loadedExtraTracks =
           loaded['extraCaptionTracks'] as List<CaptionTrackData>? ?? [];
       final loadedMarkers =
           loaded['markers'] as List<TimelineMarker>? ?? [];
+      final loadedCutTr =
+          loaded['cutTransitionsByClipId'] as Map<String, String>? ?? {};
+      final loadedCutDur =
+          loaded['cutDurationsByClipId'] as Map<String, double>? ?? {};
+      final loadedSeqJson =
+          loaded['sequences'] as List<JsonMap>? ?? const [];
+      final loadedMediaPoolJson =
+          loaded['mediaPool'] as List<JsonMap>? ?? const [];
+      final missingFiles = loaded['missingFiles'] as List<String>? ?? const [];
 
-      _pushHistory();
+      String? loadedLut = loaded['customLutPath'] as String?;
+      final loadedBuiltInLut = loaded['selectedBuiltInLutId'] as String?;
+      if (loadedBuiltInLut != null && loadedBuiltInLut.isNotEmpty) {
+        try {
+          loadedLut = await FFmpegService.ensureBuiltInLutFile(loadedBuiltInLut);
+        } catch (_) {}
+      }
+      List<double>? lutMat;
+      if (loadedLut != null &&
+          loadedLut.isNotEmpty &&
+          File(loadedLut).existsSync()) {
+        lutMat = await FFmpegService.parseCubeLutPreviewMatrix(loadedLut);
+      } else {
+        loadedLut = null;
+      }
+
+      if (!mounted) return;
       setState(() {
+        if (loadedSeqJson.isNotEmpty) {
+          final parsedSeqs =
+              loadedSeqJson.map(_SequenceData.fromJson).toList();
+          if (parsedSeqs.isNotEmpty) {
+            _sequences
+              ..clear()
+              ..addAll(parsedSeqs);
+            final rawIdx = (loaded['activeSequenceIndex'] as int? ?? 0)
+                .clamp(0, _sequences.length - 1);
+            _activeSequenceIndex = rawIdx;
+            _activeSequenceName = _sequences[rawIdx].name;
+            _sequenceCounter = _sequences.length;
+          }
+        }
+
         _clips
           ..clear()
           ..addAll(loadedClips);
@@ -5500,38 +6241,980 @@ class _HomeScreenState extends State<HomeScreen>
         _captions
           ..clear()
           ..addAll(loadedCaptions);
+        _rawCaptions
+          ..clear()
+          ..addAll(loadedRawCaptions.isNotEmpty
+              ? loadedRawCaptions
+              : _buildRawBaseCaptions(loadedCaptions));
         _captionStyle = loadedCapStyle;
         _extraCaptionTracks
           ..clear()
           ..addAll(loadedExtraTracks);
-        _activeCaptionTrackId = 'C1';
+        _activeCaptionTrackId =
+            (loaded['activeCaptionTrackId'] as String?) ?? 'C1';
+        if (_activeCaptionTrackId != 'C1' &&
+            _findExtraCaptionTrack(_activeCaptionTrackId) == null) {
+          _activeCaptionTrackId = 'C1';
+        }
+        _maxWordsPerCaption = loaded['maxWordsPerCaption'] as int? ?? 4;
+        _activeSrtPath = loaded['activeSrtPath'] as String?;
         _markers
           ..clear()
           ..addAll(loadedMarkers);
+        _cutTransitionsByClipId
+          ..clear()
+          ..addAll(loadedCutTr);
+        _cutDurationsByClipId
+          ..clear()
+          ..addAll(loadedCutDur);
+        _pruneOrphanedTransitions();
+
         _brightness = loaded['brightness'] as double;
         _contrast = loaded['contrast'] as double;
         _saturation = loaded['saturation'] as double;
+        _colorWarmth = loaded['warmth'] as double? ?? 0.0;
+        _colorVignette = loaded['vignette'] as double? ?? 0.0;
+        _colorSharpen = loaded['sharpen'] as double? ?? 0.0;
+        _filmGrain = loaded['filmGrain'] as double? ?? 0.0;
+        _softGlow = loaded['softGlow'] as double? ?? 0.0;
+        _rgbSplit = loaded['rgbSplit'] as double? ?? 0.0;
+        _selectedColorPreset =
+            loaded['selectedColorPreset'] as String? ?? 'Default (Reset)';
+        _customLutPath = loadedLut;
+        _selectedBuiltInLutId = loadedBuiltInLut;
+        _activeLutPreviewMatrix = lutMat;
+        _lutIntensity = loaded['lutIntensity'] as double? ?? 1.0;
+        _cinematicBarsEnabled =
+            loaded['cinematicBarsEnabled'] as bool? ?? false;
+        _cinematicBarsRatio = loaded['cinematicBarsRatio'] as double? ?? 0.10;
+        _cinematicBarsFocus = loaded['cinematicBarsFocus'] as double? ?? 0.80;
+        _fadeInSec = loaded['fadeInSec'] as double? ?? 0.0;
+        _fadeOutSec = loaded['fadeOutSec'] as double? ?? 0.0;
+        _fadeColor = loaded['fadeColor'] as String? ?? 'black';
+        _aspectRatioMode = loaded['aspectRatioMode'] as String? ?? 'auto';
+        _aspectFitMode = loaded['aspectFitMode'] as String? ?? 'fit';
+        _autoDucking = loaded['autoDucking'] as bool? ?? true;
+
         _selectedClipId = _clips.isNotEmpty ? _clips.first.id : null;
         _selectedLayerId = null;
         _selectedCaptionId = null;
+        _captionListRev++;
+        _hasUnsavedChanges = isRecovery;
+        _hasExportedSinceLastEdit = !isRecovery;
+
+        for (final mpJson in loadedMediaPoolJson) {
+          final item = _MediaPoolItem.fromJson(mpJson);
+          if (item.path.isNotEmpty &&
+              File(item.path).existsSync() &&
+              !_mediaPool.any((m) => m.path == item.path)) {
+            if (!_bins.contains(item.binName)) _bins.add(item.binName);
+            _mediaPool.add(item);
+          }
+        }
+
         if (!isRecovery) {
+          _currentProjectPath = projPath;
           ProjectRecoveryService.recordRecentProject(projPath);
           _recentProjects = ProjectRecoveryService.loadRecentProjects();
         } else {
           _hasAutosaveRecovery = false;
         }
+        final missingNote = missingFiles.isNotEmpty
+            ? ' (${missingFiles.length} missing media file(s) skipped)'
+            : '';
         _statusMessage = isRecovery
-            ? 'Recovered last auto-saved session!'
-            : 'Project loaded: ${p.basename(projPath)}';
+            ? 'Recovered last auto-saved session!$missingNote'
+            : 'Project loaded: ${p.basename(projPath)}$missingNote';
         _showStatusCard = true;
       });
+      _syncHistoryBaseline();
       _restoreMediaPoolFromTimeline();
       await _syncCaptionFontPreview();
       if (_clips.isNotEmpty) {
         await _loadPreview(_clips.first.path, autoPlay: false);
       }
+      if (missingFiles.isNotEmpty && mounted) {
+        final droppedClips = allRawClips
+            .where((c) => c.path.isNotEmpty && !File(c.path).existsSync())
+            .toList();
+        await _showRelinkMissingMediaDialog(
+          initialMissingPaths: missingFiles,
+          droppedClips: droppedClips,
+        );
+      }
     } catch (e) {
       _setStatus('Error loading project: $e');
+    }
+  }
+
+  /// Phase 2 Feature 1: Relink Missing Media Screen (single file Browse OR 1-Click Locate Folder)
+  Future<void> _showRelinkMissingMediaDialog({
+    List<String>? initialMissingPaths,
+    List<VideoClipItem> droppedClips = const [],
+  }) async {
+    final missingSet = <String>{
+      ...?initialMissingPaths,
+      for (final c in _clips)
+        if (c.path.isNotEmpty && !File(c.path).existsSync()) c.path,
+      for (final l in _layers)
+        if ((l.type == 'video' || l.type == 'image' || l.type == 'audio') &&
+            l.content.isNotEmpty &&
+            !File(l.content).existsSync())
+          l.content,
+    };
+    if (missingSet.isEmpty) {
+      _setStatus('All project media files are linked and present on disk!');
+      return;
+    }
+
+    final missingList = missingSet.toList();
+    final relinkMap = <String, String>{};
+    final th = StudioTheme.current;
+
+    final apply = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: th.bgPanel,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: th.borderStrong),
+          ),
+          title: Row(
+            children: [
+              const Icon(Icons.link_off_rounded,
+                  size: 19, color: Color(0xFFFBBF24)),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Relink Missing Media (${relinkMap.length}/${missingList.length} linked)',
+                  style: const TextStyle(fontSize: 13.5),
+                ),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: 500,
+            height: 330,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Some media files were moved or renamed. Relink individually or pick a folder to auto-match.',
+                        style: TextStyle(fontSize: 11, color: Colors.white70),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final dir = await FilePicker.platform.getDirectoryPath(
+                          dialogTitle: 'Select Folder Containing Missing Media',
+                        );
+                        if (dir == null) return;
+                        try {
+                          final filesInDir = Directory(dir)
+                              .listSync(recursive: true)
+                              .whereType<File>()
+                              .toList();
+                          final byName = <String, String>{};
+                          for (final f in filesInDir) {
+                            byName[p.basename(f.path).toLowerCase()] = f.path;
+                          }
+                          setDlg(() {
+                            for (final mPath in missingList) {
+                              final match =
+                                  byName[p.basename(mPath).toLowerCase()];
+                              if (match != null) {
+                                relinkMap[mPath] = match;
+                              }
+                            }
+                          });
+                        } catch (_) {}
+                      },
+                      icon: const Icon(Icons.folder_open_rounded, size: 14),
+                      label: const Text('Auto-Match Folder',
+                          style: TextStyle(fontSize: 11.5)),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Expanded(
+                  child: ListView.separated(
+                    itemCount: missingList.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 6),
+                    itemBuilder: (_, idx) {
+                      final oldPath = missingList[idx];
+                      final linkedPath = relinkMap[oldPath];
+                      final isLinked = linkedPath != null;
+                      return Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 7),
+                        decoration: BoxDecoration(
+                          color: isLinked
+                              ? const Color(0xFF10B981).withAlpha(26)
+                              : const Color(0xFFEF4444).withAlpha(20),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: isLinked
+                                ? const Color(0xFF34D399).withAlpha(120)
+                                : Colors.redAccent.withAlpha(100),
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              isLinked
+                                  ? Icons.check_circle_rounded
+                                  : Icons.error_outline_rounded,
+                              size: 16,
+                              color: isLinked
+                                  ? const Color(0xFF4ADE80)
+                                  : Colors.redAccent,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    p.basename(oldPath),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.bold,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                  Text(
+                                    isLinked ? '→ $linkedPath' : oldPath,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11.0,
+                                      color: isLinked
+                                          ? const Color(0xFF86EFAC)
+                                          : Colors.white54,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            TextButton.icon(
+                              onPressed: () async {
+                                final res = await FilePicker.platform.pickFiles(
+                                  dialogTitle:
+                                      'Locate ${p.basename(oldPath)}',
+                                );
+                                final newP = res?.files.single.path;
+                                if (newP != null && File(newP).existsSync()) {
+                                  setDlg(() => relinkMap[oldPath] = newP);
+                                }
+                              },
+                              icon: const Icon(Icons.search_rounded, size: 14),
+                              label: Text(
+                                isLinked ? 'Change' : 'Browse',
+                                style: const TextStyle(fontSize: 11.5),
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Skip Missing'),
+            ),
+            ElevatedButton.icon(
+              onPressed: relinkMap.isEmpty
+                  ? null
+                  : () => Navigator.pop(ctx, true),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF06B6D4),
+                foregroundColor: Colors.black,
+              ),
+              icon: const Icon(Icons.link_rounded, size: 15),
+              label: Text('Relink (${relinkMap.length})'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (apply != true || relinkMap.isEmpty || !mounted) return;
+    _pushHistory();
+    setState(() {
+      for (final c in _clips) {
+        final repl = relinkMap[c.path];
+        if (repl != null) {
+          c.path = repl;
+          c.name = p.basename(repl);
+        }
+      }
+      for (final dc in droppedClips) {
+        final repl = relinkMap[dc.path];
+        if (repl != null && !_clips.any((c) => c.id == dc.id)) {
+          dc.path = repl;
+          dc.name = p.basename(repl);
+          _clips.add(dc);
+        }
+      }
+      _clips.sort((a, b) => a.startSec.compareTo(b.startSec));
+
+      void relinkLayers(List<TimelineLayer> list) {
+        for (final l in list) {
+          if (l.type == 'nest') {
+            relinkLayers(l.nestedChildren);
+          } else {
+            final repl = relinkMap[l.content];
+            if (repl != null) {
+              l.content = repl;
+              l.name = p.basename(repl);
+            }
+          }
+        }
+      }
+      relinkLayers(_layers);
+      _selectedClipId ??= _clips.isNotEmpty ? _clips.first.id : null;
+      _statusMessage = 'Relinked ${relinkMap.length} media file(s) successfully!';
+      _showStatusCard = true;
+    });
+    _restoreMediaPoolFromTimeline();
+    if (_clips.isNotEmpty && _previewPath == null) {
+      await _loadPreview(_clips.first.path, autoPlay: false);
+    }
+  }
+
+  /// Phase 2 Feature 2: Multi-Version Auto-Save History Restore Dialog
+  Future<void> _showAutosaveVersionsDialog() async {
+    final versions = ProjectRecoveryService.listAutosaveVersions();
+    if (versions.isEmpty) {
+      _setStatus('No auto-save history snapshots available yet.');
+      return;
+    }
+    final th = StudioTheme.current;
+    String fmtDate(DateTime dt) {
+      String two(int n) => n.toString().padLeft(2, '0');
+      return '${dt.year}-${two(dt.month)}-${two(dt.day)}  ${two(dt.hour)}:${two(dt.minute)}:${two(dt.second)}';
+    }
+
+    final chosen = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: th.bgPanel,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: th.borderStrong),
+        ),
+        title: const Row(
+          children: [
+            Icon(Icons.history_rounded, size: 18, color: Color(0xFF22D3EE)),
+            SizedBox(width: 8),
+            Text('Restore Auto-Save Version', style: TextStyle(fontSize: 13.5)),
+          ],
+        ),
+        content: SizedBox(
+          width: 400,
+          height: 260,
+          child: ListView.separated(
+            itemCount: versions.length,
+            separatorBuilder: (_, __) => const SizedBox(height: 6),
+            itemBuilder: (_, i) {
+              final v = versions[i];
+              return InkWell(
+                onTap: () => Navigator.pop(ctx, v.path),
+                borderRadius: BorderRadius.circular(8),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: th.bgInput,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: i == 0
+                          ? const Color(0xFF22D3EE).withAlpha(130)
+                          : th.border,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        i == 0
+                            ? Icons.restore_rounded
+                            : Icons.schedule_rounded,
+                        size: 16,
+                        color: i == 0 ? const Color(0xFF22D3EE) : Colors.white54,
+                      ),
+                      const SizedBox(width: 9),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              i == 0
+                                  ? 'Latest Snapshot (${fmtDate(v.savedAt)})'
+                                  : 'Snapshot #${i + 1} (${fmtDate(v.savedAt)})',
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.white,
+                              ),
+                            ),
+                            Text(
+                              'Size: ${v.formattedSize}',
+                              style: const TextStyle(
+                                fontSize: 11.0,
+                                color: Colors.white54,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const Icon(Icons.chevron_right_rounded,
+                          size: 16, color: Colors.white54),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, null),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+    if (chosen != null && mounted) {
+      await _loadProjectFromPath(chosen, isRecovery: true);
+    }
+  }
+
+  /// Phase 2 Feature 6: 1-Click Reels / Shorts 9:16 Quick Template
+  void _applyReelsShortsTemplate() {
+    _pushHistory();
+    setState(() {
+      _aspectRatioMode = '9:16';
+      _aspectFitMode = 'crop';
+      _safeZoneMode = 'reels';
+      _captionStyle.yPosition = 0.72;
+      _captionStyle.xPosition = 0.50;
+      _captionStyle.fontSize = 36.0;
+      _statusMessage =
+          'Reels / Shorts 9:16 Template applied (Safe-Zone Guides ON, Caption Y=72%)';
+      _showStatusCard = true;
+    });
+  }
+
+  /// Phase 2 Feature 7: 1-Click Offline Smart Auto-Reframe Dialog (9:16 or 1:1)
+  Future<void> _showAutoReframeDialog() async {
+    final activeClip = _activePreviewClip;
+    if (_isAnyBusy || activeClip == null || _isImageClip(activeClip)) {
+      _setStatus('Select a video clip on V1 to run Smart Auto-Reframe.');
+      return;
+    }
+    String targetRatio = '9:16';
+    int targetHeight = 1080;
+    bool replaceInPlace = true;
+    final th = StudioTheme.current;
+
+    final picked = await showDialog<
+        ({String ratio, int height, bool replaceInPlace})?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: th.bgPanel,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: th.borderStrong),
+          ),
+          title: const Row(
+            children: [
+              Icon(Icons.center_focus_strong_rounded,
+                  size: 18, color: Color(0xFF22D3EE)),
+              SizedBox(width: 8),
+              Text('Smart Auto-Reframe (Subject Tracker)',
+                  style: TextStyle(fontSize: 13.5)),
+            ],
+          ),
+          content: SizedBox(
+            width: 360,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Automatically analyzes where the main speaker/subject sits in the frame and crops smoothly to keep them centered.',
+                  style: TextStyle(fontSize: 11, color: Colors.white70),
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<String>(
+                  value: targetRatio,
+                  isDense: true,
+                  dropdownColor: StudioTheme.current.bgPanel,
+                  style: const TextStyle(fontSize: 12, color: Colors.white),
+                  decoration: const InputDecoration(labelText: 'Target Format'),
+                  items: const [
+                    DropdownMenuItem(
+                        value: '9:16',
+                        child: Text('9:16 Vertical (Reels / Shorts / TikTok)')),
+                    DropdownMenuItem(
+                        value: '1:1', child: Text('1:1 Square (Instagram)')),
+                  ],
+                  onChanged: (v) => setDlg(() => targetRatio = v ?? '9:16'),
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<int>(
+                  value: targetHeight,
+                  isDense: true,
+                  dropdownColor: StudioTheme.current.bgPanel,
+                  style: const TextStyle(fontSize: 12, color: Colors.white),
+                  decoration: const InputDecoration(labelText: 'Resolution'),
+                  items: const [
+                    DropdownMenuItem(value: 1080, child: Text('1080p Full HD')),
+                    DropdownMenuItem(value: 720, child: Text('720p HD (Fast)')),
+                  ],
+                  onChanged: (v) => setDlg(() => targetHeight = v ?? 1080),
+                ),
+                const SizedBox(height: 8),
+                StudioCompactToggle(
+                  label: 'Replace Clip In-Place on V1',
+                  subtitle: 'Original stays safe in Resources + Ctrl+Z Undo',
+                  value: replaceInPlace,
+                  activeColor: const Color(0xFF06B6D4),
+                  boxed: true,
+                  onChanged: (v) => setDlg(() => replaceInPlace = v),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton.icon(
+              onPressed: () => Navigator.pop(
+                ctx,
+                (
+                  ratio: targetRatio,
+                  height: targetHeight,
+                  replaceInPlace: replaceInPlace,
+                ),
+              ),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF06B6D4),
+                foregroundColor: Colors.black,
+              ),
+              icon: const Icon(Icons.auto_awesome_rounded, size: 15),
+              label: const Text('Auto-Reframe Now'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+
+    final int myToken = ++_activeTaskToken;
+    setState(() {
+      _isProcessing = true;
+      _isCancellingTask = false;
+      _showStatusCard = true;
+      _progress = 0.04;
+      _statusMessage = 'Analyzing subject framing for ${picked.ratio}...';
+    });
+    _syncSpinner();
+
+    try {
+      final res = await FFmpegService.autoReframeVideo(
+        ProjectRecoveryService.resolveOriginalForExport(activeClip.path),
+        targetRatio: picked.ratio,
+        targetHeight: picked.height,
+        onProgress: (v) {
+          if (mounted && myToken == _activeTaskToken) {
+            setState(() {
+              _progress = v;
+              _statusMessage = v < 0.2
+                  ? 'Analyzing subject position...'
+                  : 'Auto-Reframing ${picked.ratio} (${(v * 100).round()}%)...';
+            });
+          }
+        },
+      );
+      if (!mounted) return;
+      _addFileToMediaPool(res.outputPath);
+      if (picked.replaceInPlace) {
+        await _replaceClipInTimeline(activeClip, res.outputPath, autoPlay: true);
+      }
+      if (mounted) {
+        setState(() {
+          _aspectRatioMode = picked.ratio;
+          if (picked.ratio == '9:16') _safeZoneMode = 'reels';
+          _lastOutputPath = res.outputPath;
+          _statusMessage =
+              'Auto-Reframed ${picked.ratio} (Subject X=${(res.focusX * 100).round()}%, Y=${(res.focusY * 100).round()}%): ${p.basename(res.outputPath)}';
+          _showStatusCard = true;
+        });
+      }
+    } catch (e) {
+      if (FFmpegService.isCancelRequested) {
+        _setStatus('Auto-Reframe cancelled.');
+      } else {
+        _setStatus('Auto-Reframe Error: $e');
+      }
+    } finally {
+      if (mounted && myToken == _activeTaskToken) {
+        setState(() {
+          _isProcessing = false;
+          _isCancellingTask = false;
+        });
+        _syncSpinner();
+      }
+    }
+  }
+
+  /// Phase 2 Feature 5: Command Palette (Ctrl+Shift+P) for instant tool & action search
+  Future<void> _showCommandPaletteDialog() async {
+    final th = StudioTheme.current;
+    final searchCtrl = TextEditingController();
+    String query = '';
+
+    final commands = <({
+      String title,
+      String subtitle,
+      String shortcut,
+      IconData icon,
+      VoidCallback action,
+    })>[
+      (
+        title: 'Export Video...',
+        subtitle: 'Open Export dialog with estimated file size & queue',
+        shortcut: 'Ctrl+E',
+        icon: Icons.movie_creation_rounded,
+        action: _exportTimeline,
+      ),
+      (
+        title: 'Open Export Queue',
+        subtitle: 'Batch export 16:9 + 9:16 with live ETA',
+        shortcut: '',
+        icon: Icons.queue_play_next_rounded,
+        action: _showExportQueueDialog,
+      ),
+      (
+        title: 'Queue 16:9 + 9:16 Dual Export',
+        subtitle: 'Add both YouTube 1080p & Reels/Shorts 1080p to Queue',
+        shortcut: '',
+        icon: Icons.dynamic_feed_rounded,
+        action: _queueDualYoutubeAndReels,
+      ),
+      (
+        title: 'Smart Auto-Reframe (9:16 / 1:1)',
+        subtitle: 'Detect subject position and reframe video automatically',
+        shortcut: '',
+        icon: Icons.center_focus_strong_rounded,
+        action: _showAutoReframeDialog,
+      ),
+      (
+        title: 'Apply Reels / Shorts 9:16 Template',
+        subtitle: 'Set 9:16 Crop + Reels Safe-Zone Guides + viral caption layout',
+        shortcut: '',
+        icon: Icons.smartphone_rounded,
+        action: _applyReelsShortsTemplate,
+      ),
+      (
+        title: 'Toggle Reels / Shorts Safe-Zone Guide',
+        subtitle: 'Overlay TikTok/Reels/Shorts UI safe areas on preview',
+        shortcut: '',
+        icon: Icons.crop_free_rounded,
+        action: () => setState(() {
+          _safeZoneMode = _safeZoneMode == 'reels' ? 'off' : 'reels';
+        }),
+      ),
+      (
+        title: 'Relink Missing Media...',
+        subtitle: 'Locate moved or renamed clips and layers',
+        shortcut: '',
+        icon: Icons.link_rounded,
+        action: () => _showRelinkMissingMediaDialog(),
+      ),
+      (
+        title: 'Restore Auto-Save Version...',
+        subtitle: 'Pick from rolling auto-save recovery snapshots',
+        shortcut: '',
+        icon: Icons.history_rounded,
+        action: _showAutosaveVersionsDialog,
+      ),
+      (
+        title: 'Import Media to Resources',
+        subtitle: 'Add videos, audio, images, or SRT subtitles',
+        shortcut: '',
+        icon: Icons.add_photo_alternate_rounded,
+        action: _importAnyResource,
+      ),
+      (
+        title: 'Save Project (.ffproj)',
+        subtitle: 'Save all sequences, transitions, grades & layers',
+        shortcut: 'Ctrl+S',
+        icon: Icons.save_rounded,
+        action: () => _saveProject(),
+      ),
+      (
+        title: 'Save Project As...',
+        subtitle: 'Save a new copy of the project file',
+        shortcut: '',
+        icon: Icons.save_as_rounded,
+        action: () => _saveProject(forceSaveAs: true),
+      ),
+      (
+        title: 'Open Project (.ffproj)',
+        subtitle: 'Load an existing saved project',
+        shortcut: 'Ctrl+O',
+        icon: Icons.folder_open_rounded,
+        action: _loadProject,
+      ),
+      (
+        title: 'Split / Razor at Playhead',
+        subtitle: 'Non-destructive instant split on V1/V2/C1',
+        shortcut: 'Ctrl+K',
+        icon: Icons.content_cut_rounded,
+        action: _runBladeSplit,
+      ),
+      (
+        title: 'New Sequence Tab...',
+        subtitle: 'Create a new timeline sequence (16:9, 9:16, 1:1)',
+        shortcut: '',
+        icon: Icons.view_timeline_rounded,
+        action: _showNewSequenceDialog,
+      ),
+      (
+        title: 'Create Black Video / Color Matte',
+        subtitle: 'Add a stretchable background canvas clip',
+        shortcut: '',
+        icon: Icons.crop_din_rounded,
+        action: _showCreateBlackVideoDialog,
+      ),
+      (
+        title: 'Auto Color Enhance (Offline)',
+        subtitle: 'Analyze exposure, contrast, saturation & white balance',
+        shortcut: '',
+        icon: Icons.auto_fix_high_rounded,
+        action: () {
+          if (!_isAnyBusy) _handleAutoColorEnhance();
+        },
+      ),
+      (
+        title: 'Insert Freeze Frame at Playhead',
+        subtitle: 'Hold current frame seamlessly on V1',
+        shortcut: '',
+        icon: Icons.pause_presentation_rounded,
+        action: () {
+          if (!_isAnyBusy) _handleInsertFreezeFrame();
+        },
+      ),
+      (
+        title: 'Synchronize Audio & Video...',
+        subtitle: 'Offline waveform auto-sync or start/end alignment',
+        shortcut: '',
+        icon: Icons.sync_rounded,
+        action: () {
+          if (!_isAnyBusy) {
+            _handleTimelineSynchronize(
+              _timelineController.selectedClipIds,
+              _timelineController.selectedLayerIds,
+            );
+          }
+        },
+      ),
+      (
+        title: 'Add Timeline Marker at Playhead',
+        subtitle: 'Place a colored marker with note',
+        shortcut: 'Shift+M',
+        icon: Icons.bookmark_add_rounded,
+        action: () {
+          if (!_isProcessing) _showMarkerDialog(atSec: _currentSec);
+        },
+      ),
+      (
+        title: 'Keyboard Shortcuts Manager',
+        subtitle: 'View and customize all editor hotkeys',
+        shortcut: '',
+        icon: Icons.keyboard_rounded,
+        action: () => showShortcutManagerDialog(
+          context,
+          onUpdated: () => setState(() {}),
+        ),
+      ),
+      (
+        title: 'Fit Timeline to Screen',
+        subtitle: 'Zoom timeline to show full duration',
+        shortcut: 'Backslash',
+        icon: Icons.fit_screen_rounded,
+        action: () => _timelineController.fitToScreen(),
+      ),
+      (
+        title: 'Undo Last Edit',
+        subtitle: 'Revert previous timeline/effect/caption change',
+        shortcut: 'Ctrl+Z',
+        icon: Icons.undo_rounded,
+        action: _undo,
+      ),
+      (
+        title: 'Redo Edit',
+        subtitle: 'Re-apply undone change',
+        shortcut: 'Ctrl+Y',
+        icon: Icons.redo_rounded,
+        action: _redo,
+      ),
+    ];
+
+    final chosenAction = await showDialog<VoidCallback?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) {
+          final q = query.trim().toLowerCase();
+          final filtered = q.isEmpty
+              ? commands
+              : commands
+                  .where((c) =>
+                      c.title.toLowerCase().contains(q) ||
+                      c.subtitle.toLowerCase().contains(q))
+                  .toList();
+          return AlertDialog(
+            backgroundColor: th.bgPanel,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: th.borderStrong),
+            ),
+            titlePadding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+            contentPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+            title: TextField(
+              controller: searchCtrl,
+              autofocus: true,
+              style: const TextStyle(fontSize: 13, color: Colors.white),
+              decoration: InputDecoration(
+                isDense: true,
+                filled: true,
+                fillColor: th.bgInput,
+                prefixIcon: const Icon(Icons.search_rounded,
+                    size: 17, color: Color(0xFF22D3EE)),
+                hintText: 'Type a command (e.g. Export, Queue, Reframe, Relink, Safe Zone)...',
+                hintStyle: const TextStyle(fontSize: 11.5, color: Colors.white38),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(8),
+                  borderSide: BorderSide(color: th.border),
+                ),
+              ),
+              onChanged: (v) => setDlg(() => query = v),
+              onSubmitted: (_) {
+                if (filtered.isNotEmpty) {
+                  Navigator.pop(ctx, filtered.first.action);
+                }
+              },
+            ),
+            content: SizedBox(
+              width: 470,
+              height: 360,
+              child: filtered.isEmpty
+                  ? const Center(
+                      child: Text(
+                        'No matching studio command found.',
+                        style: TextStyle(fontSize: 12, color: Colors.white54),
+                      ),
+                    )
+                  : ListView.builder(
+                      itemCount: filtered.length,
+                      itemBuilder: (_, i) {
+                        final item = filtered[i];
+                        return InkWell(
+                          onTap: () => Navigator.pop(ctx, item.action),
+                          borderRadius: BorderRadius.circular(7),
+                          child: Container(
+                            margin: const EdgeInsets.only(bottom: 4),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 7),
+                            decoration: BoxDecoration(
+                              color: i == 0
+                                  ? th.accent.withAlpha(24)
+                                  : th.bgInput,
+                              borderRadius: BorderRadius.circular(7),
+                              border: Border.all(
+                                color: i == 0
+                                    ? th.accent.withAlpha(110)
+                                    : th.border,
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(item.icon,
+                                    size: 16, color: const Color(0xFF22D3EE)),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        item.title,
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                          color: Colors.white,
+                                        ),
+                                      ),
+                                      Text(
+                                        item.subtitle,
+                                        style: const TextStyle(
+                                          fontSize: 11.0,
+                                          color: Colors.white54,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                if (item.shortcut.isNotEmpty)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 6, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: Colors.white.withAlpha(14),
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                    child: Text(
+                                      item.shortcut,
+                                      style: const TextStyle(
+                                        fontSize: 11.0,
+                                        fontFamily: 'Consolas',
+                                        color: Colors.white70,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          );
+        },
+      ),
+    );
+    searchCtrl.dispose();
+    if (chosenAction != null && mounted) {
+      chosenAction();
     }
   }
 
@@ -5981,10 +7664,10 @@ class _HomeScreenState extends State<HomeScreen>
       return;
     }
 
-    _pushHistory();
-
     if (audioExts.contains(ext)) {
       final dur = await ClipService.probeDurationSec(path);
+      if (!mounted) return;
+      _pushHistory();
       final targetLane = _clips.isEmpty ? 'a1' : 'a2';
       final newLayer = TimelineLayer(
         id: DateTime.now().microsecondsSinceEpoch.toString(),
@@ -6026,10 +7709,12 @@ class _HomeScreenState extends State<HomeScreen>
       maxStretchDur = 36000.0; // Drag right edge to stretch image duration freely!
     } else {
       final probedDur = await ClipService.probeDurationSec(path);
+      if (!mounted) return;
       initialDur = isBlackMatte ? math.max(probedDur, 30.0) : probedDur;
       maxStretchDur = isBlackMatte ? 36000.0 : probedDur;
     }
 
+    _pushHistory();
     double maxEnd = 0.0;
     for (final c in _clips) {
       if (c.endSec > maxEnd) maxEnd = c.endSec;
@@ -6385,10 +8070,11 @@ class _HomeScreenState extends State<HomeScreen>
     setState(() {
       if (autoTransitions && valid.length >= 2) {
         final firstCut = startClipIndex;
-        final lastCut = startClipIndex + valid.length - 2;
+        final lastCut = math.min(_clips.length - 2, startClipIndex + valid.length - 2);
         for (int cut = firstCut; cut <= lastCut; cut++) {
-          _perCutTransitions[cut] = 'dissolve';
-          _perCutDurations[cut] = 0.5;
+          final leftId = _clips[cut].id;
+          _cutTransitionsByClipId[leftId] = 'dissolve';
+          _cutDurationsByClipId[leftId] = 0.5;
         }
         _statusMessage =
             'Joined ${valid.length} 2D Cartoon Scenes on V1 with smooth Dissolve transitions!';
@@ -6881,12 +8567,16 @@ class _HomeScreenState extends State<HomeScreen>
       _setStatus('No valid subtitle entries found in SRT.');
       return;
     }
+    // Always edit a protected working copy so the user's original external .SRT is never silently overwritten!
+    final workingSrtPath =
+        await ProjectRecoveryService.createWorkingSrtCopy(srtPath);
+    if (!mounted) return;
     final tid = targetTrackId ?? _activeCaptionTrackId;
     final extra = tid == 'C1' ? null : _findExtraCaptionTrack(tid);
     _pushHistory();
     setState(() {
       if (extra != null) {
-        extra.srtPath = srtPath;
+        extra.srtPath = workingSrtPath;
         extra.rawCaptions
           ..clear()
           ..addAll(_buildRawBaseCaptions(loaded));
@@ -6896,7 +8586,7 @@ class _HomeScreenState extends State<HomeScreen>
         extra.style.isVisible = true;
         _selectedCaptionId = extra.captions.first.id;
       } else {
-        _activeSrtPath = srtPath;
+        _activeSrtPath = workingSrtPath;
         _rawCaptions
           ..clear()
           ..addAll(_buildRawBaseCaptions(loaded));
@@ -6971,22 +8661,30 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   void _deleteCaption(CaptionItem cap, {String? trackId}) {
+    if (_isProcessing) return;
     _pushHistory();
     setState(() {
       String removedFrom = trackId ?? 'C1';
       if (trackId == null || trackId == 'C1') {
         final before = _captions.length;
         _captions.removeWhere((c) => c.id == cap.id);
-        if (_captions.length != before) removedFrom = 'C1';
+        if (_captions.length != before) {
+          removedFrom = 'C1';
+          _syncRawCaptionsAfterEdit(trackId: 'C1');
+        }
       }
       for (final t in _extraCaptionTracks) {
         if (trackId == null || trackId == t.id) {
           final before = t.captions.length;
           t.captions.removeWhere((c) => c.id == cap.id);
-          if (t.captions.length != before) removedFrom = t.id;
+          if (t.captions.length != before) {
+            removedFrom = t.id;
+            _syncRawCaptionsAfterEdit(trackId: t.id);
+          }
         }
       }
       if (_selectedCaptionId == cap.id) _selectedCaptionId = null;
+      _captionListRev++;
       _statusMessage = 'Deleted caption block from $removedFrom Track.';
     });
   }
@@ -7098,8 +8796,9 @@ class _HomeScreenState extends State<HomeScreen>
     final playheadInside =
         _currentSec >= clip.startSec - 0.05 && _currentSec <= clip.endSec + 0.05;
     final targetGlobal = playheadInside ? _currentSec : clip.startSec;
+    final sp = clip.speed > 0.05 ? clip.speed : 1.0;
     final localSec =
-        (targetGlobal - clip.startSec + clip.trimStartSec)
+        (((targetGlobal - clip.startSec) * sp) + clip.trimStartSec)
             .clamp(0.0, math.max<double>(0.0, clip.sourceDurationSec - 0.05))
             .toDouble();
     if (!playheadInside && mounted) {
@@ -7165,6 +8864,7 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   void _deleteSelected() {
+    if (_isProcessing) return;
     if (_timelineController.deleteMultiSelectedIfAny()) return;
     if (_selectedCaptionId != null) {
       final cap = _selectedCaption;
@@ -7196,6 +8896,7 @@ class _HomeScreenState extends State<HomeScreen>
       } else {
         setState(() {
           _clips.removeWhere((c) => c.id == clip.id);
+          _pruneOrphanedTransitions();
           _selectedClipId = _clips.isNotEmpty ? _clips.last.id : null;
           _statusMessage = 'Video clip deleted from timeline.';
         });
@@ -7343,13 +9044,30 @@ class _HomeScreenState extends State<HomeScreen>
         _copyEffectsTo(src.id, newId);
       }
       setState(() {
+        // Shift following V1 clips right if pasting would overlap an existing clip
+        final shiftNeeded = pasted.durationSec;
+        for (final existing in _clips) {
+          if (existing.startSec < pasted.endSec - 0.02 &&
+              existing.endSec > pasted.startSec + 0.02) {
+            final push = pasted.endSec - existing.startSec;
+            if (push > 0.02) {
+              for (final later in _clips) {
+                if (later.startSec >= existing.startSec - 0.02) {
+                  later.startSec += math.max(push, shiftNeeded);
+                }
+              }
+            }
+            break;
+          }
+        }
         _clips.add(pasted);
         _selectedClipId = pasted.id;
         _selectedClipTarget = 'video';
         _selectedLayerId = null;
         _selectedCaptionId = null;
-        _currentPos =
-            Duration(milliseconds: (pasted.endSec * 1000).round());
+        final nextPos = Duration(milliseconds: (pasted.endSec * 1000).round());
+        _currentPos = nextPos;
+        _playheadPosNotifier.value = nextPos;
         _statusMessage =
             'Pasted "${pasted.name}" on V1 at ${pasted.startSec.toStringAsFixed(1)}s (Press Ctrl+V again to chain!)';
         _showStatusCard = true;
@@ -7396,8 +9114,11 @@ class _HomeScreenState extends State<HomeScreen>
       setState(() {
         list.add(pasted);
         list.sort((a, b) => a.startSec.compareTo(b.startSec));
+        _syncRawCaptionsAfterEdit(trackId: _activeCaptionTrackId);
         _selectedCaptionId = pasted.id;
-        _currentPos = Duration(milliseconds: (pasted.endSec * 1000).round());
+        final nextPos = Duration(milliseconds: (pasted.endSec * 1000).round());
+        _currentPos = nextPos;
+        _playheadPosNotifier.value = nextPos;
         _captionListRev++;
         _statusMessage = 'Pasted caption at ${pasted.startSec.toStringAsFixed(1)}s';
       });
@@ -7426,6 +9147,7 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   void _duplicateClip(VideoClipItem clip) {
+    if (_isProcessing) return;
     _pushHistory();
     final newId = 'dup_${DateTime.now().microsecondsSinceEpoch}';
     final dup = clip.copy(
@@ -7434,6 +9156,13 @@ class _HomeScreenState extends State<HomeScreen>
     );
     _copyEffectsTo(clip.id, newId);
     setState(() {
+      // Shift downstream V1 clips right so duplicate never overlaps following clips
+      for (final other in _clips) {
+        if (other.id == clip.id) continue;
+        if (other.startSec >= clip.endSec - 0.05) {
+          other.startSec += dup.durationSec;
+        }
+      }
       _clips.add(dup);
       _selectedClipId = dup.id;
       _statusMessage = 'Duplicated "${clip.name}" right after on V1';
@@ -7495,7 +9224,7 @@ class _HomeScreenState extends State<HomeScreen>
     final totalItems = targetClips.length + targetLayers.length;
     if (totalItems < 2) {
       _setStatus(
-        'Synchronize ke liye Timeline par kam az kam 1 Video + 1 Audio (ya 2 clips) hona zaroori hai.',
+        'Add at least 1 video and 1 audio clip (or 2 clips) on the timeline to synchronize.',
       );
       return;
     }
@@ -7552,7 +9281,7 @@ class _HomeScreenState extends State<HomeScreen>
                       child: Text(
                         'Items to Sync: ${targetClips.length} Video Clip(s) + ${targetLayers.length} Track Layer(s)',
                         style: const TextStyle(
-                          fontSize: 10.5,
+                          fontSize: 11.5,
                           fontWeight: FontWeight.w600,
                           color: Color(0xFF67E8F9),
                         ),
@@ -7563,7 +9292,7 @@ class _HomeScreenState extends State<HomeScreen>
                       DropdownButtonFormField<String>(
                         value: refClipId,
                         isDense: true,
-                        dropdownColor: const Color(0xFF0F172A),
+                        dropdownColor: StudioTheme.current.bgPanel,
                         style:
                             const TextStyle(fontSize: 11.5, color: Colors.white),
                         decoration: const InputDecoration(
@@ -7608,7 +9337,7 @@ class _HomeScreenState extends State<HomeScreen>
                       ),
                       subtitle: const Text(
                         'Matches camera audio & external mic/voiceover waveform to exact millisecond',
-                        style: TextStyle(fontSize: 9.5, color: Colors.white54),
+                        style: TextStyle(fontSize: 11.0, color: Colors.white54),
                       ),
                       onChanged: (v) =>
                           setDialogState(() => chosenMode = v ?? 'audio'),
@@ -7627,7 +9356,7 @@ class _HomeScreenState extends State<HomeScreen>
                       ),
                       subtitle: const Text(
                         'Aligns all selected video & audio tracks to exact same start time',
-                        style: TextStyle(fontSize: 9.5, color: Colors.white54),
+                        style: TextStyle(fontSize: 11.0, color: Colors.white54),
                       ),
                       onChanged: (v) =>
                           setDialogState(() => chosenMode = v ?? 'start'),
@@ -7978,7 +9707,7 @@ class _HomeScreenState extends State<HomeScreen>
         _volume = _lastVolume > 0 ? _lastVolume : 100.0;
       }
     });
-    _player.setVolume(_volume);
+    _syncActivePlayerVolume();
   }
 
   String _formatDuration(Duration d) {
@@ -8215,22 +9944,22 @@ class _HomeScreenState extends State<HomeScreen>
     String trId,
     double progress,
   })? _activeTransitionAtTime(double t) {
-    if (_clips.length < 2 || _perCutTransitions.isEmpty) return null;
+    if (_clips.length < 2 || _cutTransitionsByClipId.isEmpty) return null;
     final sorted = List<VideoClipItem>.from(_clips)
       ..sort((a, b) => a.startSec.compareTo(b.startSec));
 
     for (int i = 0; i < sorted.length - 1; i++) {
-      final trId = _perCutTransitions[i];
-      if (trId == null || trId.isEmpty || trId == 'none') continue;
       final clipA = sorted[i];
       final clipB = sorted[i + 1];
+      final trId = _cutTransitionsByClipId[clipA.id];
+      if (trId == null || trId.isEmpty || trId == 'none') continue;
       final gapSec = clipB.startSec - clipA.endSec;
       if (gapSec > 2.5 || gapSec < -0.5) continue;
 
       final seamSec = (gapSec >= -0.2 && gapSec <= 2.5)
           ? ((clipA.endSec + clipB.startSec) / 2.0)
           : clipA.endSec;
-      final rawDur = _perCutDurations[i] ?? _transitionDuration;
+      final rawDur = _cutDurationsByClipId[clipA.id] ?? _transitionDuration;
       final maxAllowed =
           math.min(clipA.durationSec, clipB.durationSec) * 0.90;
       final dur = rawDur.clamp(0.15, maxAllowed.clamp(0.15, 4.0)).toDouble();
@@ -8403,7 +10132,10 @@ class _HomeScreenState extends State<HomeScreen>
     String? clipId,
     double seekLocalSec = 0.0,
   }) async {
-    if (!File(path).existsSync()) return;
+    if (!File(path).existsSync()) {
+      _setStatus('Media file missing on disk: ${p.basename(path)}');
+      return;
+    }
     final wasEmpty = _previewPath == null;
     _isSwitchingClip = true;
     _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 450));
@@ -8481,6 +10213,8 @@ class _HomeScreenState extends State<HomeScreen>
   void _stopVirtualPlayback() {
     _virtualPlayTimer?.cancel();
     _virtualPlayTimer = null;
+    _virtualPlayWatch?.stop();
+    _virtualPlayWatch = null;
   }
 
   double get _playableTimelineEndSec {
@@ -8512,18 +10246,23 @@ class _HomeScreenState extends State<HomeScreen>
     _stopVirtualPlayback();
     final endSec = _playableTimelineEndSec;
     if (_currentSec >= endSec - 0.05) {
+      _currentPos = Duration.zero;
       _playheadPosNotifier.value = Duration.zero;
-      setState(() => _currentPos = Duration.zero);
     }
+    _virtualPlayStartSec = _currentSec;
+    final watch = Stopwatch()..start();
+    _virtualPlayWatch = watch;
     setState(() => _isPlaying = true);
+
     _virtualPlayTimer =
-        Timer.periodic(const Duration(milliseconds: 33), (timer) {
+        Timer.periodic(const Duration(milliseconds: 16), (timer) {
       if (!mounted || !_isPlaying) {
         timer.cancel();
+        watch.stop();
         return;
       }
-      final nextMs = _currentPos.inMilliseconds + 33;
-      final nextSec = nextMs / 1000.0;
+      final nextSec = _virtualPlayStartSec + (watch.elapsedMilliseconds / 1000.0);
+      final nextMs = (nextSec * 1000).round();
       final maxMs = (endSec * 1000).round();
 
       // Hand off to real video player when entering a V1 VIDEO clip; keep virtual timer for V1 IMAGE / Black Video clips!
@@ -8531,44 +10270,53 @@ class _HomeScreenState extends State<HomeScreen>
         final enteredClip = _clipAtTime(nextSec);
         if (enteredClip != null) {
           if (_isImageClip(enteredClip) || _isBlackVideoClip(enteredClip)) {
-            if (_playingClipId != enteredClip.id || _previewPath != enteredClip.path) {
+            if (_playingClipId != enteredClip.id ||
+                _previewPath != enteredClip.path) {
               _playingClipId = enteredClip.id;
               _previewPath = enteredClip.path;
             }
-          } else if (enteredClip.sourceDurationSec >= enteredClip.durationSec - 0.15) {
-            timer.cancel();
-            _virtualPlayTimer = null;
-            setState(() => _currentPos = Duration(milliseconds: nextMs));
-            final localSec = (nextSec - enteredClip.startSec + enteredClip.trimStartSec)
-                .clamp(0.0, math.max<double>(0.0, enteredClip.sourceDurationSec - 0.05))
-                .toDouble();
-            _loadPreview(
-              enteredClip.path,
-              autoPlay: true,
-              clipId: enteredClip.id,
-              seekLocalSec: localSec,
-            );
-            return;
+          } else {
+            final sp = enteredClip.speed > 0.05 ? enteredClip.speed : 1.0;
+            final neededSrcDur = enteredClip.durationSec * sp;
+            if (enteredClip.sourceDurationSec >= neededSrcDur - 0.15) {
+              _stopVirtualPlayback();
+              final handoffDur = Duration(milliseconds: nextMs);
+              _currentPos = handoffDur;
+              _playheadPosNotifier.value = handoffDur;
+              final localSec =
+                  (((nextSec - enteredClip.startSec) * sp) +
+                          enteredClip.trimStartSec)
+                      .clamp(
+                          0.0,
+                          math.max<double>(
+                              0.0, enteredClip.sourceDurationSec - 0.05))
+                      .toDouble();
+              _loadPreview(
+                enteredClip.path,
+                autoPlay: true,
+                clipId: enteredClip.id,
+                seekLocalSec: localSec,
+              );
+              return;
+            }
           }
         }
       }
 
       if (nextMs >= maxMs) {
-        timer.cancel();
-        _virtualPlayTimer = null;
+        _stopVirtualPlayback();
         _player.pause();
         final endDur = Duration(milliseconds: maxMs);
+        _currentPos = endDur;
         _playheadPosNotifier.value = endDur;
-        setState(() {
-          _currentPos = endDur;
-          _isPlaying = false;
-        });
+        if (mounted) {
+          setState(() => _isPlaying = false);
+        }
       } else {
+        // Zero full-screen rebuild: ValueListenableBuilder in Preview + Timeline updates at 60 FPS!
         final stepDur = Duration(milliseconds: nextMs);
+        _currentPos = stepDur;
         _playheadPosNotifier.value = stepDur;
-        setState(() {
-          _currentPos = stepDur;
-        });
       }
     });
   }
@@ -8603,9 +10351,10 @@ class _HomeScreenState extends State<HomeScreen>
           _startVirtualPlayback();
           return;
         }
+        final sp = clip.speed > 0.05 ? clip.speed : 1.0;
         final isStretchedBlack =
-            clip.durationSec > clip.sourceDurationSec + 0.35;
-        final rawLocal = playAtSec - clip.startSec + clip.trimStartSec;
+            (clip.durationSec * sp) > clip.sourceDurationSec + 0.35;
+        final rawLocal = ((playAtSec - clip.startSec) * sp) + clip.trimStartSec;
         final localSec = (isStretchedBlack && clip.sourceDurationSec > 0.2
             ? (rawLocal % clip.sourceDurationSec)
             : rawLocal.clamp(0.0, math.max<double>(0.0, clip.sourceDurationSec - 0.05)))
@@ -8701,8 +10450,9 @@ class _HomeScreenState extends State<HomeScreen>
           }
           return;
         }
-        final rawLocal = clamped - clip.startSec + clip.trimStartSec;
-        final localSec = ((clip.durationSec > clip.sourceDurationSec + 0.35 &&
+        final sp = clip.speed > 0.05 ? clip.speed : 1.0;
+        final rawLocal = ((clamped - clip.startSec) * sp) + clip.trimStartSec;
+        final localSec = (((clip.durationSec * sp) > clip.sourceDurationSec + 0.35 &&
                 clip.sourceDurationSec > 0.2)
             ? (rawLocal % clip.sourceDurationSec)
             : rawLocal.clamp(0.0, math.max<double>(0.0, clip.sourceDurationSec - 0.05)))
@@ -8773,12 +10523,30 @@ class _HomeScreenState extends State<HomeScreen>
   Future<void> _openOutputFolder() async {
     final target = _lastOutputPath ?? _outputFolder;
     if (target == null) return;
-    if (FileSystemEntity.isDirectorySync(target)) {
-      await Process.run('explorer', [target]);
-    } else if (FileSystemEntity.isFileSync(target)) {
-      await Process.run('explorer', ['/select,', target]);
-    } else {
-      await Process.run('explorer', [p.dirname(target)]);
+    try {
+      if (Platform.isWindows) {
+        if (FileSystemEntity.isDirectorySync(target)) {
+          await Process.run('explorer', [target]);
+        } else if (FileSystemEntity.isFileSync(target)) {
+          await Process.run('explorer', ['/select,', target]);
+        } else {
+          await Process.run('explorer', [p.dirname(target)]);
+        }
+      } else if (Platform.isMacOS) {
+        if (FileSystemEntity.isFileSync(target)) {
+          await Process.run('open', ['-R', target]);
+        } else {
+          await Process.run('open', [
+            FileSystemEntity.isDirectorySync(target) ? target : p.dirname(target)
+          ]);
+        }
+      } else {
+        await Process.run('xdg-open', [
+          FileSystemEntity.isDirectorySync(target) ? target : p.dirname(target)
+        ]);
+      }
+    } catch (e) {
+      _setStatus('Could not open folder: $e');
     }
   }
 
@@ -8926,13 +10694,27 @@ class _HomeScreenState extends State<HomeScreen>
           newId: rightId,
           newStartSec: splitSec,
         );
+        final sp = orig.speed > 0.05 ? orig.speed : 1.0;
         rightClip.durationSec = rightDur;
         rightClip.trimStartSec = isImgOrBlack
             ? 0.0
-            : (orig.trimStartSec + leftDur)
+            : (orig.trimStartSec + (leftDur * sp))
                 .clamp(0.0, math.max<double>(0.0, orig.sourceDurationSec - 0.1))
                 .toDouble();
         rightClip.sourceDurationSec = orig.sourceDurationSec;
+
+        // Transfer any outgoing cut transition from orig -> rightClip so it stays between rightClip and the next clip!
+        if (_cutTransitionsByClipId.containsKey(orig.id)) {
+          _cutTransitionsByClipId[rightId] =
+              _cutTransitionsByClipId.remove(orig.id)!;
+          if (_cutDurationsByClipId.containsKey(orig.id)) {
+            _cutDurationsByClipId[rightId] =
+                _cutDurationsByClipId.remove(orig.id)!;
+          }
+          if (_selectedCutClipId == orig.id) {
+            _selectedCutClipId = rightId;
+          }
+        }
 
         orig.durationSec = leftDur;
         _copyEffectsTo(orig.id, rightId);
@@ -9007,6 +10789,9 @@ class _HomeScreenState extends State<HomeScreen>
         _captionListRev++;
         cutCount++;
       }
+      if (capsToCut.isNotEmpty) {
+        _syncRawCaptionsAfterEdit();
+      }
 
       if (newlySelectedClipId != null) {
         _selectedClipId = newlySelectedClipId;
@@ -9022,8 +10807,8 @@ class _HomeScreenState extends State<HomeScreen>
         Duration(milliseconds: (splitSec * 1000).round()),
       );
       _statusMessage = cutAllTracks
-          ? 'Razor Split ALL Tracks: $cutCount cut(s) at $tStr (Instant • Ctrl+Z Undo)'
-          : 'Instant Non-Destructive Split at $tStr ($cutCount cut • Ctrl+Z Undo)';
+          ? 'Split all tracks at $tStr ($cutCount cuts)'
+          : 'Split at $tStr ($cutCount cut)';
       _showStatusCard = true;
     });
   }
@@ -9041,14 +10826,23 @@ class _HomeScreenState extends State<HomeScreen>
     _pushHistory();
     setState(() {
       _clips.removeAt(idx);
+      _pruneOrphanedTransitions();
       for (final c in _clips) {
         if (c.startSec >= delEnd - 0.05) {
           c.startSec = (c.startSec - shiftDur).clamp(0.0, 99999.0).toDouble();
         }
       }
-      for (final l in _layers) {
+      // Remove layers strictly inside the deleted span, trim overlapping ones, and shift downstream layers left!
+      final removedLayerIds = <String>{};
+      for (int i = _layers.length - 1; i >= 0; i--) {
+        final l = _layers[i];
         if (l.type == 'empty_video' || l.type == 'empty_audio') continue;
-        if (l.startSec >= delEnd - 0.05) {
+        if (l.startSec >= delStart - 0.05 && l.endSec <= delEnd + 0.05) {
+          removedLayerIds.add(l.id);
+          _layers.removeAt(i);
+          _layerStyles.remove(l.id);
+          _layerFontFamilies.remove(l.id);
+        } else if (l.startSec >= delEnd - 0.05) {
           if (l.type == 'nest') {
             l.shiftTiming(-shiftDur);
           } else {
@@ -9056,22 +10850,57 @@ class _HomeScreenState extends State<HomeScreen>
             l.startSec = (l.startSec - shiftDur).clamp(0.0, 99999.0).toDouble();
             l.endSec = l.startSec + dur;
           }
+        } else if (l.startSec < delStart && l.endSec > delEnd) {
+          l.endSec = math.max(l.startSec + 0.2, l.endSec - shiftDur);
+        } else if (l.startSec < delStart && l.endSec > delStart + 0.05) {
+          l.endSec = math.max(l.startSec + 0.2, delStart);
+        } else if (l.startSec >= delStart - 0.05 &&
+            l.startSec < delEnd &&
+            l.endSec > delEnd) {
+          final cutFront = delEnd - l.startSec;
+          if (l.type == 'audio' || l.type == 'video') {
+            l.sourceOffsetSec =
+                (l.sourceOffsetSec + cutFront).clamp(0.0, 99999.0).toDouble();
+          }
+          l.startSec = delStart;
+          l.endSec = math.max(delStart + 0.2, l.endSec - shiftDur);
         }
       }
-      void shiftCaps(List<CaptionItem> list) {
+      if (_selectedLayerId != null &&
+          removedLayerIds.contains(_selectedLayerId)) {
+        _selectedLayerId = null;
+      }
+
+      void rippleCaps(List<CaptionItem> list) {
+        list.removeWhere(
+            (cap) => cap.startSec >= delStart - 0.05 && cap.endSec <= delEnd + 0.05);
         for (final cap in list) {
           if (cap.startSec >= delEnd - 0.05) {
             final dur = cap.endSec - cap.startSec;
             cap.startSec =
                 (cap.startSec - shiftDur).clamp(0.0, 99999.0).toDouble();
             cap.endSec = cap.startSec + dur;
+          } else if (cap.startSec < delStart && cap.endSec > delEnd) {
+            cap.endSec = math.max(cap.startSec + 0.15, cap.endSec - shiftDur);
+          } else if (cap.startSec < delStart && cap.endSec > delStart + 0.05) {
+            cap.endSec = math.max(cap.startSec + 0.15, delStart);
+          } else if (cap.startSec >= delStart - 0.05 &&
+              cap.startSec < delEnd &&
+              cap.endSec > delEnd) {
+            cap.startSec = delStart;
+            cap.endSec = math.max(delStart + 0.15, cap.endSec - shiftDur);
           }
         }
       }
-      shiftCaps(_captions);
+
+      rippleCaps(_captions);
       for (final tr in _extraCaptionTracks) {
-        shiftCaps(tr.captions);
+        rippleCaps(tr.captions);
       }
+      _syncRawCaptionsAfterEdit();
+
+      _markers.removeWhere(
+          (mk) => mk.timeSec >= delStart - 0.05 && mk.timeSec <= delEnd + 0.05);
       for (final mk in _markers) {
         if (mk.timeSec >= delEnd - 0.05) {
           mk.timeSec = (mk.timeSec - shiftDur).clamp(0.0, 99999.0).toDouble();
@@ -9080,6 +10909,9 @@ class _HomeScreenState extends State<HomeScreen>
 
       if (_selectedClipId == clip.id) {
         _selectedClipId = _clips.isNotEmpty ? _clips.first.id : null;
+      }
+      if (_selectedCaptionId != null && _selectedCaption == null) {
+        _selectedCaptionId = null;
       }
       _captionListRev++;
       _statusMessage =
@@ -9178,6 +11010,7 @@ class _HomeScreenState extends State<HomeScreen>
           mk.timeSec = (mk.timeSec - shiftDur).clamp(0.0, 99999.0).toDouble();
         }
       }
+      _syncRawCaptionsAfterEdit();
       _captionListRev++;
       _statusMessage =
           'Closed ${shiftDur.toStringAsFixed(1)}s empty gap on Timeline (Ctrl+Z Undo)';
@@ -9309,9 +11142,12 @@ class _HomeScreenState extends State<HomeScreen>
       final out = await ClipService.renderClipEdits(
         clip,
         gpuMode: _gpuMode,
-        onProgress: (v) => setState(() => _progress = v),
+        onProgress: (v) {
+          if (mounted) setState(() => _progress = v);
+        },
       );
       final newDur = await ClipService.probeDurationSec(out);
+      if (!mounted) return;
       setState(() {
         clip.path = out;
         clip.name = p.basename(out);
@@ -9333,8 +11169,10 @@ class _HomeScreenState extends State<HomeScreen>
     } catch (e) {
       _setStatus('Error: $e');
     } finally {
-      setState(() => _isProcessing = false);
-      _syncSpinner();
+      if (mounted) {
+        setState(() => _isProcessing = false);
+        _syncSpinner();
+      }
     }
   }
 
@@ -9364,7 +11202,7 @@ class _HomeScreenState extends State<HomeScreen>
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
-          backgroundColor: const Color(0xFF151E32),
+          backgroundColor: StudioTheme.current.bgPanel,
           title: Text(
               type == 'audio'
                   ? 'Add Audio Layer'
@@ -9503,15 +11341,360 @@ class _HomeScreenState extends State<HomeScreen>
         ),
       ),
     );
+    startCtrl.dispose();
+    endCtrl.dispose();
+    textCtrl.dispose();
   }
 
-  /// Export se pehle Aspect Ratio, Fit Mode, Resolution aur Mark In/Out Range dialog
+  double _estimateExportSizeMb(double durSec, int? targetHeight) {
+    final h = targetHeight ?? 1080;
+    // Realistic H.264 CRF-20 + 192kbps AAC bitrate estimates in Mbps
+    final videoMbps = h >= 2160
+        ? 22.0
+        : (h >= 1440
+            ? 12.0
+            : (h >= 1080 ? 6.5 : (h >= 720 ? 3.4 : 1.6)));
+    final totalMbps = videoMbps + 0.192;
+    return ((durSec.clamp(0.5, 36000.0) * totalMbps) / 8.0);
+  }
+
+  String _formatEtaString(double progress, Stopwatch? sw) {
+    if (sw == null || progress <= 0.03 || progress >= 0.995) return '';
+    final elapsedSec = sw.elapsedMilliseconds / 1000.0;
+    if (elapsedSec < 1.0) return '';
+    final remSec = ((elapsedSec / progress) - elapsedSec)
+        .clamp(1.0, 86400.0)
+        .round();
+    final m = remSec ~/ 60;
+    final s = remSec % 60;
+    return m > 0 ? ' • ETA ${m}m ${s}s' : ' • ETA ${s}s';
+  }
+
+  void _queueDualYoutubeAndReels() {
+    if (_activePreviewClip == null) {
+      _setStatus('Add a video clip to Timeline first.');
+      return;
+    }
+    final dur = _playableTimelineEndSec;
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    setState(() {
+      _exportQueue.add(_ExportQueueJob(
+        id: 'q_${stamp}_169',
+        label: 'YouTube 16:9 • 1080p',
+        ratioMode: '16:9',
+        fitMode: 'fit',
+        targetHeight: 1080,
+        exportInOutOnly: false,
+        estimatedMb: _estimateExportSizeMb(dur, 1080),
+      ));
+      _exportQueue.add(_ExportQueueJob(
+        id: 'q_${stamp}_916',
+        label: 'Reels / Shorts 9:16 • 1080p',
+        ratioMode: '9:16',
+        fitMode: 'crop',
+        targetHeight: 1080,
+        exportInOutOnly: false,
+        estimatedMb: _estimateExportSizeMb(dur, 1080),
+      ));
+      _statusMessage = 'Queued 16:9 (YouTube) + 9:16 (Reels/Shorts) — Ready to render!';
+      _showStatusCard = true;
+    });
+    _showExportQueueDialog();
+  }
+
+  /// Phase 2 Feature 3: Export Queue Manager Dialog (Batch 16:9 + 9:16 + Estimated Size + Live ETA)
+  Future<void> _showExportQueueDialog() async {
+    final th = StudioTheme.current;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) {
+          final pendingCount =
+              _exportQueue.where((j) => j.status == 'pending').length;
+          final totalEstMb = _exportQueue
+              .where((j) => j.status == 'pending' || j.status == 'running')
+              .fold<double>(0.0, (sum, j) => sum + j.estimatedMb);
+          return AlertDialog(
+            backgroundColor: th.bgPanel,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: th.borderStrong),
+            ),
+            title: Row(
+              children: [
+                const Icon(Icons.queue_play_next_rounded,
+                    size: 18, color: Color(0xFF22D3EE)),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Export Queue (${_exportQueue.length} jobs • ~${totalEstMb.toStringAsFixed(1)} MB)',
+                    style: const TextStyle(fontSize: 13.5),
+                  ),
+                ),
+                if (_exportQueue.isNotEmpty && !_isRunningExportQueue)
+                  TextButton(
+                    onPressed: () {
+                      setState(() => _exportQueue.clear());
+                      setDlg(() {});
+                    },
+                    child: const Text('Clear',
+                        style: TextStyle(fontSize: 11, color: Colors.redAccent)),
+                  ),
+              ],
+            ),
+            content: SizedBox(
+              width: 470,
+              height: 310,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: _activePreviewClip == null
+                            ? null
+                            : () {
+                                final dur = _playableTimelineEndSec;
+                                final stamp =
+                                    DateTime.now().microsecondsSinceEpoch;
+                                setState(() {
+                                  _exportQueue.add(_ExportQueueJob(
+                                    id: 'q_${stamp}_169',
+                                    label: 'YouTube 16:9 • 1080p',
+                                    ratioMode: '16:9',
+                                    fitMode: 'fit',
+                                    targetHeight: 1080,
+                                    exportInOutOnly: false,
+                                    estimatedMb: _estimateExportSizeMb(dur, 1080),
+                                  ));
+                                  _exportQueue.add(_ExportQueueJob(
+                                    id: 'q_${stamp}_916',
+                                    label: 'Reels / Shorts 9:16 • 1080p',
+                                    ratioMode: '9:16',
+                                    fitMode: 'crop',
+                                    targetHeight: 1080,
+                                    exportInOutOnly: false,
+                                    estimatedMb: _estimateExportSizeMb(dur, 1080),
+                                  ));
+                                });
+                                setDlg(() {});
+                              },
+                        icon: const Icon(Icons.add_rounded, size: 14),
+                        label: const Text('+ Add 16:9 & 9:16 Pair',
+                            style: TextStyle(fontSize: 11.5)),
+                      ),
+                      const SizedBox(width: 6),
+                      OutlinedButton.icon(
+                        onPressed: _activePreviewClip == null
+                            ? null
+                            : () {
+                                final dur = _playableTimelineEndSec;
+                                setState(() {
+                                  _exportQueue.add(_ExportQueueJob(
+                                    id: 'q_${DateTime.now().microsecondsSinceEpoch}',
+                                    label: 'Square 1:1 • 1080p',
+                                    ratioMode: '1:1',
+                                    fitMode: 'crop',
+                                    targetHeight: 1080,
+                                    exportInOutOnly: false,
+                                    estimatedMb: _estimateExportSizeMb(dur, 1080),
+                                  ));
+                                });
+                                setDlg(() {});
+                              },
+                        icon: const Icon(Icons.crop_square_rounded, size: 14),
+                        label: const Text('+ 1:1 Square',
+                            style: TextStyle(fontSize: 11.5)),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Expanded(
+                    child: _exportQueue.isEmpty
+                        ? const Center(
+                            child: Text(
+                              'Queue is empty. Add 16:9 + 9:16 above or click "+ Queue" inside the Export dialog.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                  fontSize: 11.5, color: Colors.white54),
+                            ),
+                          )
+                        : ListView.separated(
+                            itemCount: _exportQueue.length,
+                            separatorBuilder: (_, __) =>
+                                const SizedBox(height: 6),
+                            itemBuilder: (_, i) {
+                              final job = _exportQueue[i];
+                              final statusCol = job.status == 'done'
+                                  ? const Color(0xFF4ADE80)
+                                  : job.status == 'error'
+                                      ? Colors.redAccent
+                                      : job.status == 'running'
+                                          ? const Color(0xFF22D3EE)
+                                          : Colors.white60;
+                              return Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 10, vertical: 7),
+                                decoration: BoxDecoration(
+                                  color: th.bgInput,
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(
+                                    color: job.status == 'running'
+                                        ? const Color(0xFF22D3EE)
+                                        : th.border,
+                                  ),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      job.status == 'done'
+                                          ? Icons.check_circle_rounded
+                                          : job.status == 'error'
+                                              ? Icons.error_rounded
+                                              : job.status == 'running'
+                                                  ? Icons.downloading_rounded
+                                                  : Icons.schedule_rounded,
+                                      size: 16,
+                                      color: statusCol,
+                                    ),
+                                    const SizedBox(width: 9),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            job.label,
+                                            style: const TextStyle(
+                                              fontSize: 11.5,
+                                              fontWeight: FontWeight.w600,
+                                              color: Colors.white,
+                                            ),
+                                          ),
+                                          Text(
+                                            job.status == 'done' &&
+                                                    job.outputPath != null
+                                                ? 'Saved: ${p.basename(job.outputPath!)}'
+                                                : job.status == 'error'
+                                                    ? (job.error ?? 'Failed')
+                                                    : '~${job.estimatedMb.toStringAsFixed(1)} MB • Fit: ${job.fitMode}${job.exportInOutOnly ? " • In→Out" : ""}',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 11.0,
+                                              color: statusCol,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    if (job.status == 'pending' &&
+                                        !_isRunningExportQueue)
+                                      IconButton(
+                                        tooltip: 'Remove from Export Queue',
+                                        visualDensity: VisualDensity.compact,
+                                        icon: const Icon(Icons.close_rounded,
+                                            size: 14, color: Colors.white54),
+                                        onPressed: () {
+                                          setState(
+                                              () => _exportQueue.removeAt(i));
+                                          setDlg(() {});
+                                        },
+                                      ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Close'),
+              ),
+              ElevatedButton.icon(
+                onPressed: (pendingCount == 0 || _isProcessing || _isRunningExportQueue)
+                    ? null
+                    : () {
+                        Navigator.pop(ctx);
+                        _runExportQueue();
+                      },
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF06B6D4),
+                  foregroundColor: Colors.black,
+                ),
+                icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                label: Text('Start Queue ($pendingCount)'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _runExportQueue() async {
+    if (_isRunningExportQueue || _isProcessing) return;
+    final pending =
+        _exportQueue.where((j) => j.status == 'pending').toList();
+    if (pending.isEmpty) return;
+
+    setState(() => _isRunningExportQueue = true);
+    int completedCount = 0;
+    try {
+      for (int i = 0; i < pending.length; i++) {
+        if (!mounted) break;
+        final job = pending[i];
+        setState(() {
+          job.status = 'running';
+          job.progress = 0.0;
+        });
+        final out = await _executeSingleExportJob(
+          targetHeight: job.targetHeight,
+          chosenRatio: job.ratioMode,
+          chosenFit: job.fitMode,
+          exportInOutOnly: job.exportInOutOnly,
+          queuePrefix: '[Queue ${i + 1}/${pending.length}] ',
+          onJobProgress: (pVal) => job.progress = pVal,
+        );
+        if (!mounted) break;
+        if (out != null) {
+          setState(() {
+            job.status = 'done';
+            job.progress = 1.0;
+            job.outputPath = out;
+          });
+          completedCount++;
+        } else if (FFmpegService.isCancelRequested) {
+          setState(() => job.status = 'cancelled');
+          break;
+        } else {
+          setState(() {
+            job.status = 'error';
+            job.error = _statusMessage;
+          });
+        }
+      }
+      if (mounted && completedCount > 0) {
+        _setStatus('Export Queue finished: $completedCount/${pending.length} video(s) saved!');
+      }
+    } finally {
+      if (mounted) setState(() => _isRunningExportQueue = false);
+    }
+  }
+
+  /// Export se pehle Aspect Ratio, Fit Mode, Resolution, Estimated Size, Queue aur Mark In/Out Range dialog
   Future<
       ({
         int? height,
         String ratioMode,
         String fitMode,
         bool exportInOutOnly,
+        bool addToQueue,
+        bool queueDualPair,
       })?> _showExportResolutionDialog() async {
     int? chosenHeight = 1080; // Default: 1080p Full HD
     String chosenRatio = _aspectRatioMode;
@@ -9537,11 +11720,13 @@ class _HomeScreenState extends State<HomeScreen>
           String ratioMode,
           String fitMode,
           bool exportInOutOnly,
+          bool addToQueue,
+          bool queueDualPair,
         })?>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
-          backgroundColor: const Color(0xFF151E32),
+          backgroundColor: StudioTheme.current.bgPanel,
           title: const Row(
             children: [
               Icon(Icons.high_quality_rounded,
@@ -9561,7 +11746,7 @@ class _HomeScreenState extends State<HomeScreen>
                   DropdownButtonFormField<bool>(
                     value: exportInOutOnly,
                     isDense: true,
-                    dropdownColor: const Color(0xFF0F172A),
+                    dropdownColor: StudioTheme.current.bgPanel,
                     style: const TextStyle(fontSize: 12, color: Colors.white),
                     decoration: const InputDecoration(
                       labelText: 'Source Range (Mark In / Out)',
@@ -9590,7 +11775,7 @@ class _HomeScreenState extends State<HomeScreen>
                 DropdownButtonFormField<String>(
                   value: chosenRatio,
                   isDense: true,
-                  dropdownColor: const Color(0xFF0F172A),
+                  dropdownColor: StudioTheme.current.bgPanel,
                   style: const TextStyle(fontSize: 12, color: Colors.white),
                   decoration: const InputDecoration(
                     labelText: 'Aspect Ratio (Dimensions)',
@@ -9619,7 +11804,7 @@ class _HomeScreenState extends State<HomeScreen>
                   DropdownButtonFormField<String>(
                     value: chosenFit,
                     isDense: true,
-                    dropdownColor: const Color(0xFF0F172A),
+                    dropdownColor: StudioTheme.current.bgPanel,
                     style: const TextStyle(fontSize: 12, color: Colors.white),
                     decoration: const InputDecoration(
                       labelText: 'Frame Fit Mode',
@@ -9648,7 +11833,7 @@ class _HomeScreenState extends State<HomeScreen>
                       ? 1080
                       : (chosenHeight ?? 0),
                   isDense: true,
-                  dropdownColor: const Color(0xFF0F172A),
+                  dropdownColor: StudioTheme.current.bgPanel,
                   style: const TextStyle(fontSize: 12, color: Colors.white),
                   decoration:
                       const InputDecoration(labelText: 'Output Resolution'),
@@ -9699,8 +11884,8 @@ class _HomeScreenState extends State<HomeScreen>
                       'Cinematic Bars (${(_cinematicBarsRatio * 100).round()}%)',
                     if (_fadeInSec > 0.05 || _fadeOutSec > 0.05)
                       'Fade In/Out',
-                    if (_clips.length >= 2 && _perCutTransitions.isNotEmpty)
-                      '${_perCutTransitions.length} Transition(s)',
+                    if (_clips.length >= 2 && _cutTransitionsByClipId.isNotEmpty)
+                      '${_cutTransitionsByClipId.length} Transition(s)',
                   ];
                   if (activeEditFx.isEmpty) return const SizedBox.shrink();
                   return Container(
@@ -9722,9 +11907,45 @@ class _HomeScreenState extends State<HomeScreen>
                           child: Text(
                             'Auto-Included: ${activeEditFx.join(' • ')}',
                             style: const TextStyle(
-                              fontSize: 10,
+                              fontSize: 11.0,
                               fontWeight: FontWeight.w600,
                               color: Color(0xFFA5F3FC),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }(),
+                const SizedBox(height: 8),
+                () {
+                  final estDur = (ioRange != null && exportInOutOnly)
+                      ? (ioRange.end - ioRange.start)
+                      : _playableTimelineEndSec;
+                  final effH = (chosenRatio != 'auto' && chosenHeight == null)
+                      ? 1080
+                      : chosenHeight;
+                  final estMb = _estimateExportSizeMb(estDur, effH);
+                  return Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 9, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withAlpha(10),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: Colors.white.withAlpha(22)),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.storage_rounded,
+                            size: 13.5, color: Color(0xFFFACC15)),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            'Duration: ${estDur.toStringAsFixed(1)}s  •  Est. Size: ~${estMb.toStringAsFixed(1)} MB',
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontFamily: 'Consolas',
+                              color: Colors.white70,
                             ),
                           ),
                         ),
@@ -9740,6 +11961,43 @@ class _HomeScreenState extends State<HomeScreen>
               onPressed: () => Navigator.pop(ctx, null),
               child: const Text('Cancel'),
             ),
+            Tooltip(
+              message: 'Add both 16:9 (YouTube) and 9:16 (Reels/Shorts) to Export Queue',
+              child: OutlinedButton(
+                onPressed: () => Navigator.pop(
+                  ctx,
+                  (
+                    height: (chosenRatio != 'auto' && chosenHeight == null)
+                        ? 1080
+                        : chosenHeight,
+                    ratioMode: chosenRatio,
+                    fitMode: chosenFit,
+                    exportInOutOnly: exportInOutOnly,
+                    addToQueue: true,
+                    queueDualPair: true,
+                  ),
+                ),
+                child: const Text('16:9 + 9:16',
+                    style: TextStyle(fontSize: 11)),
+              ),
+            ),
+            OutlinedButton.icon(
+              onPressed: () => Navigator.pop(
+                ctx,
+                (
+                  height: (chosenRatio != 'auto' && chosenHeight == null)
+                      ? 1080
+                      : chosenHeight,
+                  ratioMode: chosenRatio,
+                  fitMode: chosenFit,
+                  exportInOutOnly: exportInOutOnly,
+                  addToQueue: true,
+                  queueDualPair: false,
+                ),
+              ),
+              icon: const Icon(Icons.queue_play_next_rounded, size: 13.5),
+              label: const Text('+ Queue', style: TextStyle(fontSize: 11)),
+            ),
             ElevatedButton.icon(
               onPressed: () => Navigator.pop(
                 ctx,
@@ -9750,6 +12008,8 @@ class _HomeScreenState extends State<HomeScreen>
                   ratioMode: chosenRatio,
                   fitMode: chosenFit,
                   exportInOutOnly: exportInOutOnly,
+                  addToQueue: false,
+                  queueDualPair: false,
                 ),
               ),
               icon: const Icon(Icons.movie_creation_rounded, size: 14),
@@ -9766,21 +12026,64 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _exportTimeline() async {
-    final activeLayers = _exportableLayers;
     final activeClip = _activePreviewClip;
-    final activeFx = activeClip != null ? EffectsStore.of(activeClip.id) : null;
-
     if (_isProcessing || activeClip == null) {
       return;
     }
 
-    // Export se pehle user se Aspect Ratio, Range (In->Out / Full), Fit Mode aur Resolution poochein
     final picked = await _showExportResolutionDialog();
-    if (picked == null) return; // User ne Cancel kiya
-    final int? targetHeight = picked.height;
-    final String chosenRatio = picked.ratioMode;
-    final String chosenFit = picked.fitMode;
-    final ioRange = picked.exportInOutOnly ? _resolvedInOutRange() : null;
+    if (picked == null) return;
+
+    if (picked.addToQueue) {
+      if (picked.queueDualPair) {
+        _queueDualYoutubeAndReels();
+        return;
+      }
+      final ioRange = picked.exportInOutOnly ? _resolvedInOutRange() : null;
+      final dur = ioRange != null
+          ? (ioRange.end - ioRange.start)
+          : _playableTimelineEndSec;
+      final resTxt =
+          picked.height == null ? 'Original' : '${picked.height}p';
+      final ratioTxt = picked.ratioMode == 'auto' ? 'Auto' : picked.ratioMode;
+      setState(() {
+        _exportQueue.add(_ExportQueueJob(
+          id: 'q_${DateTime.now().microsecondsSinceEpoch}',
+          label: '$ratioTxt • $resTxt',
+          ratioMode: picked.ratioMode,
+          fitMode: picked.fitMode,
+          targetHeight: picked.height,
+          exportInOutOnly: picked.exportInOutOnly,
+          estimatedMb: _estimateExportSizeMb(dur, picked.height),
+        ));
+        _statusMessage = 'Added "$ratioTxt • $resTxt" to Export Queue (${_exportQueue.length} total)';
+        _showStatusCard = true;
+      });
+      await _showExportQueueDialog();
+      return;
+    }
+
+    await _executeSingleExportJob(
+      targetHeight: picked.height,
+      chosenRatio: picked.ratioMode,
+      chosenFit: picked.fitMode,
+      exportInOutOnly: picked.exportInOutOnly,
+    );
+  }
+
+  Future<String?> _executeSingleExportJob({
+    required int? targetHeight,
+    required String chosenRatio,
+    required String chosenFit,
+    required bool exportInOutOnly,
+    String queuePrefix = '',
+    void Function(double)? onJobProgress,
+  }) async {
+    final activeLayers = _exportableLayers;
+    final activeClip = _activePreviewClip;
+    final activeFx = activeClip != null ? EffectsStore.of(activeClip.id) : null;
+    if (_isProcessing || activeClip == null) return null;
+    final ioRange = exportInOutOnly ? _resolvedInOutRange() : null;
 
     if (ioRange != null && _clips.length == 1) {
       final ovStart = math.max(activeClip.startSec, ioRange.start);
@@ -9789,7 +12092,7 @@ class _HomeScreenState extends State<HomeScreen>
         _setStatus(
           'Selected Mark In / Out range does not overlap the V1 clip. Adjust I/O or choose Entire Timeline.',
         );
-        return;
+        return null;
       }
     }
 
@@ -9806,35 +12109,47 @@ class _HomeScreenState extends State<HomeScreen>
         '$rangeTagLabel$ratioLabel${targetHeight == null ? 'Original' : '${targetHeight}p'}';
 
     FFmpegService.resetCancelFlag();
+    final int myTaskToken = ++_activeTaskToken;
+    final expWatch = Stopwatch()..start();
+    _exportStopwatch = expWatch;
     setState(() {
       _isProcessing = true;
+      _isCancellingTask = false;
       _showStatusCard = true;
       _progress = 0.0;
       _statusMessage = _clips.length > 1
-          ? 'Stitching ${_clips.length} V1 clips + transitions...'
-          : 'Exporting ($resLabel)...';
+          ? '${queuePrefix}Stitching ${_clips.length} V1 clips + transitions...'
+          : '${queuePrefix}Exporting ($resLabel)...';
     });
     _syncSpinner();
     Directory? tempStitchDir;
     final tempExportIds = <String>[];
     try {
+      final isMultiClip = _clips.length >= 2;
       String baseVideoPath =
           ProjectRecoveryService.resolveOriginalForExport(activeClip.path);
       double? baseDurOverride = activeClip.durationSec;
       double baseTrimStartOverride = activeClip.trimStartSec;
+      double baseSpeedOverride = isMultiClip ? 1.0 : activeClip.speed;
+      double baseStartOffsetOverride =
+          (!isMultiClip && ioRange == null) ? activeClip.startSec : 0.0;
       double effectiveRangeStart = 0.0;
       double? effectiveRangeEnd;
+      List<({double seamSec, double overlapSec})> transitionOverlaps = const [];
+      VideoClipItem? firstSortedClip;
 
-      if (_clips.length >= 2) {
+      if (isMultiClip) {
         final sortedClips = List<VideoClipItem>.from(_clips)
           ..sort((a, b) => a.startSec.compareTo(b.startSec));
+        firstSortedClip = sortedClips.first;
         final cutCount = sortedClips.length - 1;
         final cutTransList = [
-          for (int i = 0; i < cutCount; i++) _perCutTransitions[i] ?? 'none'
+          for (int i = 0; i < cutCount; i++)
+            _cutTransitionsByClipId[sortedClips[i].id] ?? 'none'
         ];
         final cutDurList = [
           for (int i = 0; i < cutCount; i++)
-            _perCutDurations[i] ?? _transitionDuration
+            _cutDurationsByClipId[sortedClips[i].id] ?? _transitionDuration
         ];
         tempStitchDir = await Directory.systemTemp.createTemp('ff_stitch_');
         final tempStitchedPath = p.join(tempStitchDir.path, 'stitched_v1.mp4');
@@ -9846,14 +12161,26 @@ class _HomeScreenState extends State<HomeScreen>
           duration: _transitionDuration,
           perCutTransitions: cutTransList,
           perCutDurations: cutDurList,
+          clipStartSecs: sortedClips.map((c) => c.startSec).toList(),
           clipDurations: sortedClips.map((c) => c.durationSec).toList(),
           clipTrimStarts: sortedClips.map((c) => c.trimStartSec).toList(),
+          clipSpeeds: sortedClips.map((c) => c.speed).toList(),
+          clipVolumes: sortedClips.map((c) => c.volume).toList(),
+          clipFadeIns: sortedClips.map((c) => c.fadeInSec).toList(),
+          clipFadeOuts: sortedClips.map((c) => c.fadeOutSec).toList(),
+          clipScales: sortedClips.map((c) => c.scale).toList(),
+          clipRotations: sortedClips.map((c) => c.rotation).toList(),
+          clipOpacities: sortedClips.map((c) => c.opacity).toList(),
+          clipEffectsList:
+              sortedClips.map((c) => EffectsStore.of(c.id)).toList(),
           clipAudioMuted: sortedClips
               .map((c) => !c.hasAudio || c.isAudioMuted)
               .toList(),
           customOutputPath: tempStitchedPath,
+          avoidOverwrite: false,
+          onTransitionsComputed: (ov) => transitionOverlaps = ov,
           onProgress: (val) {
-            if (mounted) {
+            if (mounted && myTaskToken == _activeTaskToken) {
               setState(() {
                 _progress = (val * 0.45).clamp(0.0, 0.45);
                 _statusMessage =
@@ -9863,19 +12190,20 @@ class _HomeScreenState extends State<HomeScreen>
           },
         );
         if (ioRange != null) {
-          final v1Origin = sortedClips.first.startSec;
           effectiveRangeStart = ioRange.start;
           effectiveRangeEnd = ioRange.end;
-          baseTrimStartOverride =
-              (effectiveRangeStart - v1Origin).clamp(0.0, 99999.0).toDouble();
-          baseDurOverride = (effectiveRangeEnd - effectiveRangeStart)
-              .clamp(0.1, 99999.0)
-              .toDouble();
+          final mappedStart = FFmpegService.mapTimeThroughTransitionOverlaps(
+              effectiveRangeStart, transitionOverlaps);
+          final mappedEnd = FFmpegService.mapTimeThroughTransitionOverlaps(
+              effectiveRangeEnd, transitionOverlaps);
+          baseTrimStartOverride = mappedStart.clamp(0.0, 99999.0).toDouble();
+          baseDurOverride =
+              (mappedEnd - mappedStart).clamp(0.1, 99999.0).toDouble();
         } else {
           baseDurOverride = null;
           baseTrimStartOverride = 0.0;
         }
-        if (mounted) {
+        if (mounted && myTaskToken == _activeTaskToken) {
           setState(() => _statusMessage = 'Finalizing Export ($resLabel)...');
         }
       } else if (ioRange != null) {
@@ -9891,19 +12219,31 @@ class _HomeScreenState extends State<HomeScreen>
             (effectiveRangeEnd - effectiveRangeStart).clamp(0.1, 99999.0).toDouble();
       }
 
-      // Build range-shifted copies of layers, captions, styles & keyframes when exporting In -> Out
+      // Build range-shifted AND xfade-overlap-compensated copies of layers, captions, styles & keyframes
       List<TimelineLayer> exportLayers = activeLayers;
       Map<String, LayerStyle> exportLayerStyles = _layerStyles;
       List<CaptionItem> exportCaptions = _captions;
       List<CaptionTrackData> exportExtraTracks = _extraCaptionTracks;
-      AdvancedEffectsData? exportClipFx = activeFx;
+      // In multi-clip mode, each clip's own effects were already baked per-clip in mergeWithTransition!
+      AdvancedEffectsData? exportClipFx = isMultiClip ? null : activeFx;
 
-      if (effectiveRangeEnd != null) {
-        final rStart = effectiveRangeStart;
-        final rEnd = effectiveRangeEnd;
+      final needsTimeRemap =
+          effectiveRangeEnd != null || transitionOverlaps.isNotEmpty;
+      if (needsTimeRemap) {
+        final rStart = effectiveRangeEnd != null ? effectiveRangeStart : 0.0;
+        final rEnd = effectiveRangeEnd ?? 359999.0;
+        final mappedRangeOrigin = FFmpegService.mapTimeThroughTransitionOverlaps(
+            rStart, transitionOverlaps);
+        double mapOutTime(double timelineSec) =>
+            (FFmpegService.mapTimeThroughTransitionOverlaps(
+                        timelineSec, transitionOverlaps) -
+                    mappedRangeOrigin)
+                .clamp(0.0, 359999.0)
+                .toDouble();
+
         final stamp = DateTime.now().microsecondsSinceEpoch;
 
-        // 1. Shift & clip V2+ visual & A2+ audio layers cleanly without mutating live timeline
+        // 1. Remap V2+ visual & A2+ audio layers cleanly without mutating live timeline
         final shiftedLayers = <TimelineLayer>[];
         final shiftedStyles = <String, LayerStyle>{..._layerStyles};
         for (int i = 0; i < activeLayers.length; i++) {
@@ -9913,6 +12253,10 @@ class _HomeScreenState extends State<HomeScreen>
           final clippedEnd = math.min(l.endSec, rEnd);
           if (clippedEnd - clippedStart < 0.05) continue;
 
+          final outStart = mapOutTime(clippedStart);
+          final outEnd =
+              math.max(outStart + 0.05, mapOutTime(clippedEnd)).toDouble();
+
           final tmpId = 'exp_rng_${stamp}_$i';
           tempExportIds.add(tmpId);
           final shifted = TimelineLayer(
@@ -9920,8 +12264,8 @@ class _HomeScreenState extends State<HomeScreen>
             type: l.type,
             name: l.name,
             content: l.content,
-            startSec: (clippedStart - rStart).clamp(0.0, 99999.0).toDouble(),
-            endSec: (clippedEnd - rStart).clamp(0.05, 99999.0).toDouble(),
+            startSec: outStart,
+            endSec: outEnd,
             position: l.position,
             xPos: l.xPos,
             yPos: l.yPos,
@@ -9945,24 +12289,22 @@ class _HomeScreenState extends State<HomeScreen>
             shifted.sourceDurationSec = l.sourceDurationSec;
           }
           shiftedStyles[tmpId] = (_layerStyles[l.id] ?? LayerStyle()).copy();
-          _copyEffectsShifted(l.id, tmpId, -rStart);
+          _copyEffectsShifted(l.id, tmpId, outStart - clippedStart);
           shiftedLayers.add(shifted);
         }
         exportLayers = shiftedLayers;
         exportLayerStyles = shiftedStyles;
 
-        // 2. Shift & clip C1 + extra caption tracks
+        // 2. Remap C1 + extra caption tracks
         List<CaptionItem> clipCapList(List<CaptionItem> src) {
           final outCaps = <CaptionItem>[];
           for (final c in src) {
             if (c.endSec <= rStart + 0.02 || c.startSec >= rEnd - 0.02) {
               continue;
             }
-            final ns = (math.max(c.startSec, rStart) - rStart)
-                .clamp(0.0, 99999.0)
-                .toDouble();
-            final ne = (math.min(c.endSec, rEnd) - rStart)
-                .clamp(ns + 0.05, 99999.0)
+            final ns = mapOutTime(math.max(c.startSec, rStart));
+            final ne = math
+                .max(ns + 0.05, mapOutTime(math.min(c.endSec, rEnd)))
                 .toDouble();
             outCaps.add(CaptionItem(
               id: c.id,
@@ -9983,8 +12325,8 @@ class _HomeScreenState extends State<HomeScreen>
           return copyTrack;
         }).toList();
 
-        // 3. Shift V1 clipEffects keyframes (if any)
-        if (activeFx != null && activeFx.keyframes.isNotEmpty) {
+        // 3. Shift V1 clipEffects keyframes (single-clip mode only)
+        if (!isMultiClip && activeFx != null && activeFx.keyframes.isNotEmpty) {
           final tmpClipFxId = 'exp_clipfx_$stamp';
           tempExportIds.add(tmpClipFxId);
           _copyEffectsShifted(activeClip.id, tmpClipFxId, -rStart);
@@ -9993,8 +12335,16 @@ class _HomeScreenState extends State<HomeScreen>
       }
 
       // Always write final exported MP4 to user's output folder (or source clip's folder), NEVER inside tempStitchDir!
-      final exportDir = FFmpegService.customOutputDir ?? p.dirname(activeClip.path);
-      final exportBase = p.basenameWithoutExtension(activeClip.path);
+      final refClipForDir = firstSortedClip ?? activeClip;
+      final exportDir =
+          FFmpegService.customOutputDir ?? p.dirname(refClipForDir.path);
+      final seqSafeName = _activeSequenceName
+          .trim()
+          .replaceAll(RegExp(r'[^\w\-]+'), '_')
+          .replaceAll(RegExp(r'_+'), '_');
+      final exportBase = isMultiClip && seqSafeName.isNotEmpty
+          ? seqSafeName
+          : p.basenameWithoutExtension(refClipForDir.path);
       final exportRatioTag = chosenRatio != 'auto'
           ? '_${chosenRatio.replaceAll(':', 'x')}'
           : '';
@@ -10002,7 +12352,10 @@ class _HomeScreenState extends State<HomeScreen>
       final exportResTag = targetHeight != null
           ? '_timeline$exportRangeSuffix${exportRatioTag}_${targetHeight}p'
           : '_timeline$exportRangeSuffix$exportRatioTag';
-      final finalExportPath = p.join(exportDir, '$exportBase$exportResTag.mp4');
+      final finalExportPath = FFmpegService.uniqueOutputPath(
+        p.join(exportDir, '$exportBase$exportResTag.mp4'),
+        avoidOverwrite: true,
+      );
 
       final out = await FFmpegService.exportTimeline(
         baseVideoPath,
@@ -10017,9 +12370,16 @@ class _HomeScreenState extends State<HomeScreen>
         aspectFitMode: chosenFit,
         baseClipDurationSec: baseDurOverride,
         baseClipTrimStartSec: baseTrimStartOverride,
-        baseAudioMuted: _clips.length == 1 &&
-            (!activeClip.hasAudio || activeClip.isAudioMuted),
-        baseAudioVolume: _clips.length == 1 ? activeClip.volume : 1.0,
+        baseClipSpeed: baseSpeedOverride,
+        baseClipStartOffsetSec: baseStartOffsetOverride,
+        baseClipScale: isMultiClip ? 1.0 : activeClip.scale,
+        baseClipRotation: isMultiClip ? 0.0 : activeClip.rotation,
+        baseClipOpacity: isMultiClip ? 1.0 : activeClip.opacity,
+        baseAudioMuted:
+            !isMultiClip && (!activeClip.hasAudio || activeClip.isAudioMuted),
+        baseAudioVolume: isMultiClip ? 1.0 : activeClip.volume,
+        baseAudioFadeInSec: isMultiClip ? 0.0 : activeClip.fadeInSec,
+        baseAudioFadeOutSec: isMultiClip ? 0.0 : activeClip.fadeOutSec,
         clipEffects: exportClipFx,
         brightness: _brightness,
         contrast: _contrast,
@@ -10039,36 +12399,45 @@ class _HomeScreenState extends State<HomeScreen>
         fadeOutSec: _fadeOutSec,
         fadeColor: _fadeColor,
         customOutputPath: finalExportPath,
+        avoidOverwrite: true,
         onStatus: (msg) {
-          if (mounted) setState(() => _statusMessage = msg);
+          if (mounted && myTaskToken == _activeTaskToken) {
+            setState(() => _statusMessage = msg);
+          }
         },
         onProgress: (val) {
-          if (!mounted) return;
+          if (!mounted || myTaskToken != _activeTaskToken) return;
+          final totalP =
+              isMultiClip ? (0.45 + val * 0.55).clamp(0.45, 1.0) : val;
+          onJobProgress?.call(totalP);
+          final etaStr = _formatEtaString(totalP, expWatch);
           setState(() {
-            _progress =
-                _clips.length >= 2 ? (0.45 + val * 0.55).clamp(0.45, 1.0) : val;
-            if (val > 0.14 &&
-                _statusMessage.startsWith('Preparing Color Emoji')) {
-              _statusMessage = 'Rendering Final Video ($resLabel)...';
+            _progress = totalP;
+            if (val > 0.14 || !_statusMessage.startsWith('Preparing Color Emoji')) {
+              _statusMessage =
+                  '${queuePrefix}Exporting ($resLabel) ${(totalP * 100).round()}%$etaStr';
             }
           });
         },
       );
-      ProjectRecoveryService.clearAutosave();
+      if (!mounted) return out;
       setState(() {
         _hasExportedSinceLastEdit = true;
-        _hasAutosaveRecovery = false;
         _lastOutputPath = out;
-        _statusMessage = 'Exported ($resLabel): ${p.basename(out)}';
+        _statusMessage = '${queuePrefix}Exported ($resLabel): ${p.basename(out)}';
         _showStatusCard = true;
       });
+      return out;
     } catch (e) {
       if (FFmpegService.isCancelRequested) {
         _setStatus('Export cancelled.');
       } else {
         _setStatus('Error: $e');
       }
+      return null;
     } finally {
+      expWatch.stop();
+      if (_exportStopwatch == expWatch) _exportStopwatch = null;
       for (final tmpId in tempExportIds) {
         TimelineLayer.savedTrackLanes.remove(tmpId);
         TimelineLayer.savedSourceOffsets.remove(tmpId);
@@ -10079,8 +12448,13 @@ class _HomeScreenState extends State<HomeScreen>
           tempStitchDir.deleteSync(recursive: true);
         }
       } catch (_) {}
-      setState(() => _isProcessing = false);
-      _syncSpinner();
+      if (mounted && myTaskToken == _activeTaskToken) {
+        setState(() {
+          _isProcessing = false;
+          _isCancellingTask = false;
+        });
+        _syncSpinner();
+      }
     }
   }
 
@@ -10089,9 +12463,23 @@ class _HomeScreenState extends State<HomeScreen>
         singleTask,
     String label,
   ) async {
-    final targets = _batchMode ? _videoPaths : [_activePreviewClip!.path];
+    if (_isProcessing) return;
+    final active = _activePreviewClip;
+    final targets = _batchMode
+        ? _videoPaths.where((pth) => File(pth).existsSync()).toList()
+        : (active != null && File(active.path).existsSync()
+            ? [active.path]
+            : const <String>[]);
+    if (targets.isEmpty) {
+      _setStatus('No valid video clip available for $label.');
+      return;
+    }
+
+    FFmpegService.resetCancelFlag();
+    final int myTaskToken = ++_activeTaskToken;
     setState(() {
       _isProcessing = true;
+      _isCancellingTask = false;
       _showStatusCard = true;
       _progress = 0.0;
       _statusMessage = '$label started...';
@@ -10100,24 +12488,41 @@ class _HomeScreenState extends State<HomeScreen>
     try {
       final outputs = await FFmpegService.runBatch(
         targets,
-        (path) => singleTask(path, (val) => setState(() => _progress = val)),
+        (path) => singleTask(path, (val) {
+          if (mounted && myTaskToken == _activeTaskToken) {
+            setState(() => _progress = val);
+          }
+        }),
         onProgress: (current, total, fileName) {
-          setState(() {
-            _progress = 0.0;
-            _statusMessage = '$label ($current/$total): $fileName';
-          });
+          if (mounted && myTaskToken == _activeTaskToken) {
+            setState(() {
+              _progress = 0.0;
+              _statusMessage = '$label ($current/$total): $fileName';
+            });
+          }
         },
       );
-      setState(() {
-        _lastOutputPath = outputs.last;
-        _statusMessage = 'Done! Saved: ${p.basename(outputs.last)}';
-        _showStatusCard = true;
-      });
+      if (mounted && outputs.isNotEmpty) {
+        setState(() {
+          _lastOutputPath = outputs.last;
+          _statusMessage = 'Done! Saved: ${p.basename(outputs.last)}';
+          _showStatusCard = true;
+        });
+      }
     } catch (e) {
-      _setStatus('Error: $e');
+      if (FFmpegService.isCancelRequested) {
+        _setStatus('$label cancelled.');
+      } else {
+        _setStatus('Error: $e');
+      }
     } finally {
-      setState(() => _isProcessing = false);
-      _syncSpinner();
+      if (mounted && myTaskToken == _activeTaskToken) {
+        setState(() {
+          _isProcessing = false;
+          _isCancellingTask = false;
+        });
+        _syncSpinner();
+      }
     }
   }
 
@@ -10261,9 +12666,10 @@ class _HomeScreenState extends State<HomeScreen>
     _pushHistory();
     setState(() {
       for (final cutIdx in targetCuts) {
-        _perCutTransitions[cutIdx] = trId;
-        _perCutDurations[cutIdx] = dur;
-        _selectedCutIndex = cutIdx;
+        final leftClipId = sorted[cutIdx].id;
+        _cutTransitionsByClipId[leftClipId] = trId;
+        _cutDurationsByClipId[leftClipId] = dur;
+        _selectedCutClipId = leftClipId;
       }
       final cutDesc = targetCuts.length == 1
           ? 'Cut ${targetCuts.first + 1}↔${targetCuts.first + 2}'
@@ -10297,32 +12703,38 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _runMerge({bool withTransition = false}) async {
+    if (_isProcessing || _clips.length < 2) return;
     final sortedClips = List<VideoClipItem>.from(_clips)
       ..sort((a, b) => a.startSec.compareTo(b.startSec));
-    final sortedPaths = sortedClips.map((c) => ProjectRecoveryService.resolveOriginalForExport(c.path)).toList();
+    final sortedPaths = sortedClips
+        .map((c) => ProjectRecoveryService.resolveOriginalForExport(c.path))
+        .toList();
     final cutCount = math.max(0, sortedClips.length - 1);
-    final hasAnyAssigned = _perCutTransitions.values
+    final hasAnyAssigned = _cutTransitionsByClipId.values
         .any((v) => v.isNotEmpty && v != 'none');
     final cutTransList = withTransition && cutCount > 0
         ? [
             for (int i = 0; i < cutCount; i++)
               hasAnyAssigned
-                  ? (_perCutTransitions[i] ?? 'none')
+                  ? (_cutTransitionsByClipId[sortedClips[i].id] ?? 'none')
                   : _selectedTransition
           ]
         : null;
     final cutDurList = withTransition && cutCount > 0
         ? [
             for (int i = 0; i < cutCount; i++)
-              _perCutDurations[i] ?? _transitionDuration
+              _cutDurationsByClipId[sortedClips[i].id] ?? _transitionDuration
           ]
         : null;
     final activeTrCount = cutTransList == null
         ? 0
         : cutTransList.where((t) => t != 'none').length;
 
+    FFmpegService.resetCancelFlag();
+    final int myTaskToken = ++_activeTaskToken;
     setState(() {
       _isProcessing = true;
+      _isCancellingTask = false;
       _showStatusCard = true;
       _progress = 0.0;
       _statusMessage = withTransition
@@ -10331,8 +12743,13 @@ class _HomeScreenState extends State<HomeScreen>
     });
     _syncSpinner();
     try {
+      final clipStarts = sortedClips.map((c) => c.startSec).toList();
       final clipDurs = sortedClips.map((c) => c.durationSec).toList();
       final clipTrims = sortedClips.map((c) => c.trimStartSec).toList();
+      final clipSpeeds = sortedClips.map((c) => c.speed).toList();
+      final clipVolumes = sortedClips.map((c) => c.volume).toList();
+      final clipMuted =
+          sortedClips.map((c) => !c.hasAudio || c.isAudioMuted).toList();
       final output = withTransition
           ? await FFmpegService.mergeWithTransition(
               sortedPaths,
@@ -10340,16 +12757,35 @@ class _HomeScreenState extends State<HomeScreen>
               duration: _transitionDuration,
               perCutTransitions: cutTransList,
               perCutDurations: cutDurList,
+              clipStartSecs: clipStarts,
               clipDurations: clipDurs,
               clipTrimStarts: clipTrims,
-              onProgress: (val) => setState(() => _progress = val),
+              clipSpeeds: clipSpeeds,
+              clipVolumes: clipVolumes,
+              clipEffectsList:
+                  sortedClips.map((c) => EffectsStore.of(c.id)).toList(),
+              clipAudioMuted: clipMuted,
+              onProgress: (val) {
+                if (mounted && myTaskToken == _activeTaskToken) {
+                  setState(() => _progress = val);
+                }
+              },
             )
           : await FFmpegService.mergeVideos(
               sortedPaths,
+              clipStartSecs: clipStarts,
               clipDurations: clipDurs,
               clipTrimStarts: clipTrims,
-              onProgress: (val) => setState(() => _progress = val),
+              clipSpeeds: clipSpeeds,
+              clipVolumes: clipVolumes,
+              clipAudioMuted: clipMuted,
+              onProgress: (val) {
+                if (mounted && myTaskToken == _activeTaskToken) {
+                  setState(() => _progress = val);
+                }
+              },
             );
+      if (!mounted) return;
       _addFileToMediaPool(output);
       setState(() {
         _lastOutputPath = output;
@@ -10358,10 +12794,19 @@ class _HomeScreenState extends State<HomeScreen>
         _showStatusCard = true;
       });
     } catch (e) {
-      _setStatus('Error: $e');
+      if (FFmpegService.isCancelRequested) {
+        _setStatus('Merge cancelled.');
+      } else {
+        _setStatus('Error: $e');
+      }
     } finally {
-      setState(() => _isProcessing = false);
-      _syncSpinner();
+      if (mounted && myTaskToken == _activeTaskToken) {
+        setState(() {
+          _isProcessing = false;
+          _isCancellingTask = false;
+        });
+        _syncSpinner();
+      }
     }
   }
 
@@ -10422,7 +12867,7 @@ class _HomeScreenState extends State<HomeScreen>
     final savedName = await showDialog<String?>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF151E32),
+        backgroundColor: StudioTheme.current.bgPanel,
         title: const Row(
           children: [
             Icon(Icons.bookmark_add_rounded,
@@ -10441,7 +12886,7 @@ class _HomeScreenState extends State<HomeScreen>
               Container(
                 padding: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF0B1120),
+                  color: StudioTheme.current.bgInput,
                   borderRadius: BorderRadius.circular(7),
                   border: Border.all(color: Colors.white.withAlpha(20)),
                 ),
@@ -10451,7 +12896,7 @@ class _HomeScreenState extends State<HomeScreen>
                   'Film FX: Grain ${(_filmGrain * 100).round()}% • Glow ${(_softGlow * 100).round()}% • RGB ${(_rgbSplit * 100).round()}%\n'
                   'LUT: ${_customLutPath != null ? "${p.basename(_customLutPath!)} (${(_lutIntensity * 100).round()}%)" : "None"}',
                   style: const TextStyle(
-                    fontSize: 9.5,
+                    fontSize: 11.0,
                     color: Colors.white70,
                     height: 1.4,
                     fontFamily: 'Consolas',
@@ -10889,8 +13334,10 @@ class _HomeScreenState extends State<HomeScreen>
   Future<void> _handleInsertFreezeFrame() async {
     final activeClip = _activePreviewClip;
     if (activeClip == null || _isAnyBusy) return;
-    final atSec = (_currentSec - activeClip.startSec + activeClip.trimStartSec)
-        .clamp(0.1, math.max<double>(0.2, activeClip.durationSec - 0.1))
+    final sp = activeClip.speed > 0.05 ? activeClip.speed : 1.0;
+    final atSec = (((_currentSec - activeClip.startSec) * sp) +
+            activeClip.trimStartSec)
+        .clamp(0.1, math.max<double>(0.2, activeClip.sourceDurationSec - 0.1))
         .toDouble();
     setState(() {
       _isProcessing = true;
@@ -10979,15 +13426,44 @@ class _HomeScreenState extends State<HomeScreen>
     HyperFramesService.cancelActiveTask();
     SfxService.cancelActiveTask();
     StudioFontManager.cancelFontDownload();
+    if (_isCancellingTask) {
+      // Force-clear UI only if user clicks Cancel a second time
+      _activeTaskToken++;
+      setState(() {
+        _isCancellingTask = false;
+        _isDownloadingFonts = false;
+        _isCaptioning = false;
+        _isProcessing = false;
+        _progress = 0.0;
+        _statusMessage = 'Task cancelled.';
+        _showStatusCard = true;
+      });
+      _syncSpinner();
+      return;
+    }
     setState(() {
-      _isDownloadingFonts = false;
-      _isCaptioning = false;
-      _isProcessing = false;
-      _progress = 0.0;
-      _statusMessage = 'Task cancelled.';
+      _isCancellingTask = true;
+      _statusMessage = 'Cancelling active task...';
       _showStatusCard = true;
     });
-    _syncSpinner();
+    // Safety fallback if a third-party task doesn't invoke finally within 2.5s
+    final cancelSnapToken = _activeTaskToken;
+    Future.delayed(const Duration(milliseconds: 2500), () {
+      if (!mounted || !_isCancellingTask || cancelSnapToken != _activeTaskToken) {
+        return;
+      }
+      if (!FFmpegService.isTaskRunning) {
+        setState(() {
+          _isCancellingTask = false;
+          _isDownloadingFonts = false;
+          _isCaptioning = false;
+          _isProcessing = false;
+          _progress = 0.0;
+          _statusMessage = 'Task cancelled.';
+        });
+        _syncSpinner();
+      }
+    });
   }
 
   Future<void> _handleDownloadWhisperModelOnly() async {
@@ -11183,7 +13659,7 @@ class _HomeScreenState extends State<HomeScreen>
         _geminiProofread = true;
         AiToolsService.enableGeminiProofread = true;
         _statusMessage =
-            'Gemini API Key empty hai — pehle AIza... key paste karein.';
+            'Gemini API key is empty — paste your AIza... key first.';
         _showStatusCard = true;
       });
       return;
@@ -11486,8 +13962,11 @@ class _HomeScreenState extends State<HomeScreen>
     final extra = _activeExtraCaptionTrack;
     final list = extra?.captions ?? _captions;
     if (list.isEmpty) return;
-    String? targetPath =
-        forceSaveAs ? null : (extra != null ? extra.srtPath : _activeSrtPath);
+    final workingPath = extra != null ? extra.srtPath : _activeSrtPath;
+    String? targetPath = forceSaveAs
+        ? null
+        : (ProjectRecoveryService.resolveOriginalSrtPath(workingPath) ??
+            workingPath);
     if (targetPath == null) {
       final chosen = await FilePicker.platform.saveFile(
         dialogTitle: 'Export $tid Captions as .SRT',
@@ -11498,13 +13977,13 @@ class _HomeScreenState extends State<HomeScreen>
       if (chosen == null) return;
       targetPath =
           chosen.toLowerCase().endsWith('.srt') ? chosen : '$chosen.srt';
-      if (extra != null) {
-        extra.srtPath = targetPath;
-      } else {
-        _activeSrtPath = targetPath;
-      }
     }
     await AiToolsService.saveCaptionsToSrt(targetPath, list);
+    if (workingPath != null && workingPath != targetPath) {
+      await AiToolsService.saveCaptionsToSrt(workingPath, list)
+          .catchError((_) {});
+    }
+    if (!mounted) return;
     setState(() {
       _lastOutputPath = targetPath;
       _statusMessage = 'Saved $tid SRT: ${p.basename(targetPath!)}';
@@ -11831,7 +14310,7 @@ class _HomeScreenState extends State<HomeScreen>
                           : 'Gap < 10s between chapters')));
 
           return AlertDialog(
-            backgroundColor: const Color(0xFF151E32),
+            backgroundColor: StudioTheme.current.bgPanel,
             title: Row(
               children: [
                 const Icon(Icons.bookmarks_rounded,
@@ -11851,7 +14330,7 @@ class _HomeScreenState extends State<HomeScreen>
                   child: Text(
                     statusLabel,
                     style: TextStyle(
-                      fontSize: 9,
+                      fontSize: 11.0,
                       fontWeight: FontWeight.bold,
                       color: statusCol,
                     ),
@@ -11900,7 +14379,7 @@ class _HomeScreenState extends State<HomeScreen>
                         const BoxConstraints(minHeight: 110, maxHeight: 240),
                     padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF0B1120),
+                      color: StudioTheme.current.bgInput,
                       borderRadius: BorderRadius.circular(7),
                       border: Border.all(color: Colors.white.withAlpha(20)),
                     ),
@@ -11996,7 +14475,7 @@ class _HomeScreenState extends State<HomeScreen>
           child: Text(
             label,
             style: TextStyle(
-              fontSize: 8.8,
+              fontSize: 11.0,
               fontWeight: active ? FontWeight.bold : FontWeight.w500,
               color: active ? Colors.white : Colors.white60,
             ),
@@ -12023,7 +14502,7 @@ class _HomeScreenState extends State<HomeScreen>
                 child: Text(
                   badgeText,
                   style: TextStyle(
-                    fontSize: 8.5,
+                    fontSize: 11.0,
                     fontWeight: FontWeight.bold,
                     fontFamily: 'Consolas',
                     color: badgeCol,
@@ -12056,7 +14535,7 @@ class _HomeScreenState extends State<HomeScreen>
                         Text(
                           '+ Marker',
                           style: TextStyle(
-                            fontSize: 8.8,
+                            fontSize: 11.0,
                             fontWeight: FontWeight.bold,
                             color: Color(0xFF86EFAC),
                           ),
@@ -12073,14 +14552,14 @@ class _HomeScreenState extends State<HomeScreen>
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
               decoration: BoxDecoration(
-                color: const Color(0xFF0B1120),
+                color: StudioTheme.current.bgInput,
                 borderRadius: BorderRadius.circular(6),
                 border: Border.all(color: Colors.white.withAlpha(14)),
               ),
               child: const Text(
                 'Add Timeline Markers (Shift+M or "+ Marker") to auto-generate YouTube Chapters (00:00 Intro, 01:20 Topic...) for 1-click Copy & .TXT Export.',
                 style: TextStyle(
-                  fontSize: 9.5,
+                  fontSize: 11.0,
                   color: Colors.white54,
                   height: 1.35,
                 ),
@@ -12114,7 +14593,7 @@ class _HomeScreenState extends State<HomeScreen>
               constraints: const BoxConstraints(maxHeight: 120),
               padding: const EdgeInsets.all(6),
               decoration: BoxDecoration(
-                color: const Color(0xFF0B1120),
+                color: StudioTheme.current.bgInput,
                 borderRadius: BorderRadius.circular(6),
                 border: Border.all(color: Colors.white.withAlpha(18)),
               ),
@@ -12148,7 +14627,7 @@ class _HomeScreenState extends State<HomeScreen>
                           Text(
                             e.timeStr,
                             style: const TextStyle(
-                              fontSize: 9.8,
+                              fontSize: 11.0,
                               fontFamily: 'Consolas',
                               fontWeight: FontWeight.bold,
                               color: Color(0xFF22D3EE),
@@ -12161,7 +14640,7 @@ class _HomeScreenState extends State<HomeScreen>
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontSize: 10,
+                                fontSize: 11.0,
                                 fontStyle: mk == null
                                     ? FontStyle.italic
                                     : FontStyle.normal,
@@ -12224,7 +14703,7 @@ class _HomeScreenState extends State<HomeScreen>
                           ? 'Copied ✓'
                           : 'Copy Chapters (${data.entries.length})',
                       style: const TextStyle(
-                          fontSize: 9.8, fontWeight: FontWeight.bold),
+                          fontSize: 11.0, fontWeight: FontWeight.bold),
                     ),
                   ),
                 ),
@@ -12248,7 +14727,7 @@ class _HomeScreenState extends State<HomeScreen>
                     label: const Text(
                       'Export .TXT',
                       style:
-                          TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold),
+                          TextStyle(fontSize: 11.0, fontWeight: FontWeight.bold),
                     ),
                   ),
                 ),
@@ -12286,8 +14765,11 @@ class _HomeScreenState extends State<HomeScreen>
         extraCaptionTracks: _extraCaptionTracks,
         aspectRatioMode: _aspectRatioMode,
         aspectFitMode: _aspectFitMode,
-        onProgress: (v) => setState(() => _progress = v),
+        onProgress: (v) {
+          if (mounted) setState(() => _progress = v);
+        },
       );
+      if (!mounted) return;
       setState(() {
         _lastOutputPath = out;
         _captionStyle.isVisible = false;
@@ -12302,8 +14784,10 @@ class _HomeScreenState extends State<HomeScreen>
     } catch (e) {
       _setStatus('Error: $e');
     } finally {
-      setState(() => _isProcessing = false);
-      _syncSpinner();
+      if (mounted) {
+        setState(() => _isProcessing = false);
+        _syncSpinner();
+      }
     }
   }
 
@@ -12542,7 +15026,7 @@ class _HomeScreenState extends State<HomeScreen>
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  fontSize: 9.5,
+                  fontSize: 11.0,
                   fontWeight: active ? FontWeight.bold : FontWeight.w600,
                   color: active ? const Color(0xFF06B6D4) : Colors.white60,
                 ),
@@ -12582,7 +15066,7 @@ class _HomeScreenState extends State<HomeScreen>
         child: Text(
           label,
           style: TextStyle(
-            fontSize: 8.5,
+            fontSize: 11.0,
             fontWeight: active ? FontWeight.w600 : FontWeight.w500,
             color: active ? th.accentSoft : th.textMuted,
           ),
@@ -12722,7 +15206,7 @@ class _HomeScreenState extends State<HomeScreen>
                 : isHovered
                     ? Colors.white.withAlpha(14)
                     : (rowIndex.isEven
-                        ? const Color(0xFF0F172A)
+                        ? StudioTheme.current.bgPanel
                         : const Color(0xFF121B2E)),
             border: Border(
               bottom: BorderSide(color: Colors.white.withAlpha(10)),
@@ -12760,7 +15244,7 @@ class _HomeScreenState extends State<HomeScreen>
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            fontSize: 10.6,
+                            fontSize: 11.5,
                             fontWeight:
                                 isSelected ? FontWeight.bold : FontWeight.w500,
                             color: Colors.white,
@@ -12803,7 +15287,7 @@ class _HomeScreenState extends State<HomeScreen>
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontSize: 8.8,
+                        fontSize: 11.0,
                         color: _folderVisuals(item.binName).accent.withAlpha(210),
                       ),
                     ),
@@ -12836,7 +15320,7 @@ class _HomeScreenState extends State<HomeScreen>
                             child: const Text(
                               'NoBG',
                               style: TextStyle(
-                                fontSize: 7.8,
+                                fontSize: 11.0,
                                 fontWeight: FontWeight.bold,
                                 color: Colors.white,
                               ),
@@ -12866,7 +15350,7 @@ class _HomeScreenState extends State<HomeScreen>
                             child: const Text(
                               'NoGreen',
                               style: TextStyle(
-                                fontSize: 7.5,
+                                fontSize: 11.0,
                                 fontWeight: FontWeight.bold,
                                 color: Color(0xFF86EFAC),
                               ),
@@ -12896,7 +15380,7 @@ class _HomeScreenState extends State<HomeScreen>
                             child: const Text(
                               'Proxy',
                               style: TextStyle(
-                                fontSize: 7.5,
+                                fontSize: 11.0,
                                 fontWeight: FontWeight.bold,
                                 color: Color(0xFF7DD3FC),
                               ),
@@ -12929,7 +15413,7 @@ class _HomeScreenState extends State<HomeScreen>
                             child: const Text(
                               'Open',
                               style: TextStyle(
-                                fontSize: 8,
+                                fontSize: 11.0,
                                 fontWeight: FontWeight.bold,
                                 color: Color(0xFF06B6D4),
                               ),
@@ -12955,7 +15439,7 @@ class _HomeScreenState extends State<HomeScreen>
                     PopupMenuButton<String>(
                       padding: EdgeInsets.zero,
                       tooltip: 'Move to Folder',
-                      color: const Color(0xFF151E32),
+                      color: StudioTheme.current.bgPanel,
                       icon: const Icon(Icons.drive_file_move_rounded,
                           size: 12.5, color: Colors.amberAccent),
                       onSelected: (targetBin) =>
@@ -13001,7 +15485,7 @@ class _HomeScreenState extends State<HomeScreen>
                       textAlign: TextAlign.right,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
-                        fontSize: 9.2,
+                        fontSize: 11.0,
                         fontFamily: 'Consolas',
                         color: Colors.white60,
                       ),
@@ -13018,7 +15502,7 @@ class _HomeScreenState extends State<HomeScreen>
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
-                          fontSize: 8.8,
+                          fontSize: 11.0,
                           color: Colors.white54,
                         ),
                       ),
@@ -13035,7 +15519,7 @@ class _HomeScreenState extends State<HomeScreen>
                         textAlign: TextAlign.right,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
-                          fontSize: 8.8,
+                          fontSize: 11.0,
                           fontFamily: 'Consolas',
                           color: Colors.white54,
                         ),
@@ -13102,7 +15586,7 @@ class _HomeScreenState extends State<HomeScreen>
         },
         child: Container(
           decoration: BoxDecoration(
-            color: const Color(0xFF0F172A),
+            color: StudioTheme.current.bgPanel,
             borderRadius: BorderRadius.circular(7),
             border: Border.all(
               color: isSelected
@@ -13182,7 +15666,7 @@ class _HomeScreenState extends State<HomeScreen>
                           child: Text(
                             item.formattedDuration,
                             style: const TextStyle(
-                              fontSize: 8.5,
+                              fontSize: 11.0,
                               fontFamily: 'Consolas',
                               fontWeight: FontWeight.bold,
                               color: Colors.white,
@@ -13206,7 +15690,7 @@ class _HomeScreenState extends State<HomeScreen>
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
-                          fontSize: 9.5,
+                          fontSize: 11.0,
                           fontWeight: FontWeight.w600,
                           color: Colors.white,
                         ),
@@ -13221,7 +15705,7 @@ class _HomeScreenState extends State<HomeScreen>
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
-                                fontSize: 8, color: Colors.white54),
+                                fontSize: 11.0, color: Colors.white54),
                           ),
                         ),
                         if (showHoverActions) ...[
@@ -13241,7 +15725,7 @@ class _HomeScreenState extends State<HomeScreen>
                                 ),
                                 child: const Text('NoBG',
                                     style: TextStyle(
-                                        fontSize: 7.5,
+                                        fontSize: 11.0,
                                         fontWeight: FontWeight.bold,
                                         color: Colors.white)),
                               ),
@@ -13265,7 +15749,7 @@ class _HomeScreenState extends State<HomeScreen>
                                   ),
                                   child: const Text('NoGreen',
                                       style: TextStyle(
-                                          fontSize: 7.2,
+                                          fontSize: 11.0,
                                           fontWeight: FontWeight.bold,
                                           color: Color(0xFF86EFAC))),
                                 ),
@@ -13291,7 +15775,7 @@ class _HomeScreenState extends State<HomeScreen>
                                   ),
                                   child: const Text('Proxy',
                                       style: TextStyle(
-                                          fontSize: 7.2,
+                                          fontSize: 11.0,
                                           fontWeight: FontWeight.bold,
                                           color: Color(0xFF7DD3FC))),
                                 ),
@@ -13344,7 +15828,7 @@ class _HomeScreenState extends State<HomeScreen>
         width: 225,
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         decoration: BoxDecoration(
-          color: const Color(0xFF0F172A).withAlpha(245),
+          color: StudioTheme.current.bgPanel.withAlpha(245),
           borderRadius: BorderRadius.circular(7),
           border: Border.all(
             color: multiCount > 1 ? const Color(0xFF06B6D4) : accent,
@@ -13368,7 +15852,7 @@ class _HomeScreenState extends State<HomeScreen>
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
-                    fontSize: 10.5,
+                    fontSize: 11.5,
                     fontWeight: FontWeight.bold,
                     color: Colors.white),
               ),
@@ -13406,7 +15890,7 @@ class _HomeScreenState extends State<HomeScreen>
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  fontSize: 9,
+                  fontSize: 11.0,
                   fontWeight: FontWeight.w500,
                   color: StudioTheme.current.textPrimary,
                 ),
@@ -13469,7 +15953,7 @@ class _HomeScreenState extends State<HomeScreen>
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
-                        fontSize: 10.8,
+                        fontSize: 11.5,
                         fontWeight: FontWeight.bold,
                         color: Colors.white,
                       ),
@@ -13479,7 +15963,7 @@ class _HomeScreenState extends State<HomeScreen>
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontSize: 8.6,
+                        fontSize: 11.0,
                         color: usedCount > 0
                             ? const Color(0xFF86EFAC)
                             : Colors.white54,
@@ -13498,7 +15982,7 @@ class _HomeScreenState extends State<HomeScreen>
                 child: Text(
                   '$count',
                   style: TextStyle(
-                    fontSize: 9.5,
+                    fontSize: 11.0,
                     fontFamily: 'Consolas',
                     fontWeight: FontWeight.bold,
                     color: fv.accent,
@@ -13539,7 +16023,7 @@ class _HomeScreenState extends State<HomeScreen>
           : (d) async {
               final choice = await showMenu<String>(
                 context: context,
-                color: const Color(0xFF151E32),
+                color: StudioTheme.current.bgPanel,
                 position: RelativeRect.fromLTRB(
                   d.globalPosition.dx,
                   d.globalPosition.dy,
@@ -13597,7 +16081,7 @@ class _HomeScreenState extends State<HomeScreen>
               Text(
                 label,
                 style: TextStyle(
-                  fontSize: 9,
+                  fontSize: 11.0,
                   fontWeight: active ? FontWeight.bold : FontWeight.normal,
                   color: active ? const Color(0xFF06B6D4) : Colors.white60,
                 ),
@@ -13622,30 +16106,33 @@ class _HomeScreenState extends State<HomeScreen>
 
   Widget _buildCornerProgressWidget() {
     if (_isFullScreen) return const SizedBox.shrink();
+    final th = StudioTheme.current;
 
     if (!_showStatusCard && !_isAnyBusy) {
       return Positioned(
         right: 14,
         bottom: 12,
-        child: InkWell(
-          onTap: () => setState(() => _showStatusCard = true),
-          borderRadius: BorderRadius.circular(16),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-            decoration: BoxDecoration(
-              color: const Color(0xFF151E32).withAlpha(235),
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: const Color(0xFF06B6D4).withAlpha(110)),
-            ),
-            child: const Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.info_outline_rounded,
-                    size: 12, color: Color(0xFF06B6D4)),
-                SizedBox(width: 4),
-                Text('Status',
-                    style: TextStyle(fontSize: 10, color: Colors.white70)),
-              ],
+        child: Tooltip(
+          message: 'Show latest status notification',
+          child: InkWell(
+            onTap: () => setState(() => _showStatusCard = true),
+            borderRadius: BorderRadius.circular(16),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              decoration: BoxDecoration(
+                color: th.bgPanel.withAlpha(240),
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: th.accent.withAlpha(110)),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.info_outline_rounded, size: 13, color: th.accentSoft),
+                  const SizedBox(width: 5),
+                  Text('Status',
+                      style: TextStyle(fontSize: 11.5, color: th.textPrimary)),
+                ],
+              ),
             ),
           ),
         ),
@@ -13654,31 +16141,30 @@ class _HomeScreenState extends State<HomeScreen>
 
     final isErrorMsg = _statusMessage.toLowerCase().contains('error') ||
         _statusMessage.toLowerCase().contains('failed');
+    final canQuickUndo = !_isAnyBusy && !isErrorMsg && _undoStack.isNotEmpty;
 
     return Positioned(
       right: 14,
       bottom: 12,
-      width: isErrorMsg ? 440 : 360,
+      width: isErrorMsg ? 440 : 376,
       child: Material(
         color: Colors.transparent,
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
           decoration: BoxDecoration(
-            color: const Color(0xFF0F172A).withAlpha(245),
-            borderRadius: BorderRadius.circular(9),
+            color: th.bgPanel.withAlpha(248),
+            borderRadius: BorderRadius.circular(10),
             border: Border.all(
               color: isErrorMsg
-                  ? Colors.redAccent.withAlpha(180)
-                  : (_isAnyBusy
-                      ? const Color(0xFF06B6D4)
-                      : Colors.white.withAlpha(30)),
+                  ? Colors.redAccent.withAlpha(185)
+                  : (_isAnyBusy ? th.accent : th.borderStrong),
               width: (_isAnyBusy || isErrorMsg) ? 1.3 : 1,
             ),
             boxShadow: const [
               BoxShadow(
                 color: Colors.black54,
-                blurRadius: 12,
-                offset: Offset(0, 3),
+                blurRadius: 14,
+                offset: Offset(0, 4),
               ),
             ],
           ),
@@ -13690,90 +16176,91 @@ class _HomeScreenState extends State<HomeScreen>
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Padding(
-                    padding: const EdgeInsets.only(top: 1),
+                    padding: const EdgeInsets.only(top: 1.5),
                     child: _isAnyBusy
                         ? RotationTransition(
                             turns: _spinCtrl,
                             child: Icon(
                               Icons.sync_rounded,
-                              size: 13.5,
-                              color: _isCaptioning
-                                  ? const Color(0xFFA855F7)
-                                  : const Color(0xFF06B6D4),
+                              size: 14.5,
+                              color: _isCaptioning ? th.accentAlt : th.accent,
                             ),
                           )
                         : Icon(
                             isErrorMsg
                                 ? Icons.error_outline_rounded
-                                : Icons.info_outline_rounded,
-                            size: 13.5,
-                            color: isErrorMsg
-                                ? Colors.redAccent
-                                : const Color(0xFF06B6D4),
+                                : Icons.check_circle_outline_rounded,
+                            size: 14.5,
+                            color: isErrorMsg ? Colors.redAccent : th.accentSoft,
                           ),
                   ),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 8),
                   Expanded(
                     child: SelectableText(
                       _statusMessage,
                       maxLines: isErrorMsg ? 5 : 2,
                       style: TextStyle(
-                        fontSize: 10.5,
+                        fontSize: 12,
                         color: isErrorMsg
                             ? const Color(0xFFFCA5A5)
-                            : Colors.white,
+                            : th.textPrimary,
                       ),
                     ),
                   ),
                   if (_isAnyBusy && _progress > 0) ...[
-                    const SizedBox(width: 5),
+                    const SizedBox(width: 6),
                     Text(
                       '${(_progress * 100).toStringAsFixed(0)}%',
-                      style: const TextStyle(
-                        fontSize: 10.5,
+                      style: TextStyle(
+                        fontSize: 11.5,
                         fontWeight: FontWeight.bold,
                         fontFamily: 'Consolas',
-                        color: Color(0xFF06B6D4),
+                        color: th.accentSoft,
                       ),
                     ),
                   ],
                   if (!_isAnyBusy) ...[
-                    const SizedBox(width: 4),
-                    InkWell(
-                      onTap: () => setState(() => _showStatusCard = false),
-                      child: const Icon(Icons.close_rounded,
-                          size: 13.5, color: Colors.white54),
+                    const SizedBox(width: 6),
+                    Tooltip(
+                      message: 'Dismiss notification',
+                      child: InkWell(
+                        onTap: () => setState(() => _showStatusCard = false),
+                        borderRadius: BorderRadius.circular(4),
+                        child: Padding(
+                          padding: const EdgeInsets.all(2),
+                          child: Icon(Icons.close_rounded,
+                              size: 14.5, color: th.textMuted),
+                        ),
+                      ),
                     ),
                   ],
                 ],
               ),
               if (_isAnyBusy) ...[
-                const SizedBox(height: 5),
+                const SizedBox(height: 6),
                 ClipRRect(
                   borderRadius: BorderRadius.circular(4),
                   child: LinearProgressIndicator(
-                    minHeight: 4,
+                    minHeight: 4.5,
                     value: _progress > 0 ? _progress : null,
-                    backgroundColor: const Color(0xFF1E293B),
-                    color: _isCaptioning
-                        ? const Color(0xFFA855F7)
-                        : const Color(0xFF06B6D4),
+                    backgroundColor: th.bgSurface,
+                    color: _isCaptioning ? th.accentAlt : th.accent,
                   ),
                 ),
-                const SizedBox(height: 6),
+                const SizedBox(height: 8),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
                     ElevatedButton.icon(
                       onPressed: _handleCancelActiveAiTask,
-                      icon: const Icon(Icons.stop_circle_rounded, size: 12.5),
+                      icon: const Icon(Icons.stop_circle_rounded, size: 13),
                       label: const Text('Cancel',
-                          style: TextStyle(fontSize: 10)),
+                          style: TextStyle(fontSize: 11.5)),
                       style: ElevatedButton.styleFrom(
                         backgroundColor: Colors.redAccent,
                         foregroundColor: Colors.white,
                         padding: const EdgeInsets.symmetric(
-                            horizontal: 9, vertical: 4),
+                            horizontal: 10, vertical: 5),
                         minimumSize: Size.zero,
                         shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(6)),
@@ -13781,45 +16268,68 @@ class _HomeScreenState extends State<HomeScreen>
                     ),
                   ],
                 ),
-              ] else if (_canPreviewLastOutput ||
+              ] else if (canQuickUndo ||
+                  _canPreviewLastOutput ||
                   _lastOutputPath != null ||
                   _outputFolder != null) ...[
-                const SizedBox(height: 5),
+                const SizedBox(height: 6),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
+                    if (canQuickUndo)
+                      Tooltip(
+                        message: 'Undo last edit (Ctrl+Z)',
+                        child: OutlinedButton.icon(
+                          onPressed: _undo,
+                          icon: const Icon(Icons.undo_rounded, size: 13),
+                          label: const Text('Undo',
+                              style: TextStyle(fontSize: 11.5)),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: const Color(0xFFFBBF24),
+                            side: BorderSide(
+                                color: const Color(0xFFFBBF24).withAlpha(130)),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 4),
+                            minimumSize: Size.zero,
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(6)),
+                          ),
+                        ),
+                      ),
+                    if (canQuickUndo &&
+                        (_canPreviewLastOutput ||
+                            _lastOutputPath != null ||
+                            _outputFolder != null))
+                      const SizedBox(width: 6),
                     if (_canPreviewLastOutput)
                       OutlinedButton.icon(
                         onPressed: () => _addMediaToTimeline(_lastOutputPath!,
                             autoPlay: true),
-                        icon: const Icon(Icons.play_arrow_rounded, size: 12),
+                        icon: const Icon(Icons.play_arrow_rounded, size: 13),
                         label: const Text('Load Output',
-                            style: TextStyle(fontSize: 10)),
+                            style: TextStyle(fontSize: 11.5)),
                         style: OutlinedButton.styleFrom(
-                          foregroundColor: const Color(0xFFA855F7),
-                          side: BorderSide(
-                              color: const Color(0xFFA855F7).withAlpha(140)),
+                          foregroundColor: th.accentAlt,
+                          side: BorderSide(color: th.accentAlt.withAlpha(140)),
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 7, vertical: 3),
+                              horizontal: 8, vertical: 4),
                           minimumSize: Size.zero,
                           shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(6)),
                         ),
                       ),
-                    if (_canPreviewLastOutput) const SizedBox(width: 5),
+                    if (_canPreviewLastOutput) const SizedBox(width: 6),
                     if (_lastOutputPath != null || _outputFolder != null)
                       OutlinedButton.icon(
                         onPressed: _openOutputFolder,
-                        icon:
-                            const Icon(Icons.folder_open_rounded, size: 12),
+                        icon: const Icon(Icons.folder_open_rounded, size: 13),
                         label: const Text('Open Folder',
-                            style: TextStyle(fontSize: 10)),
+                            style: TextStyle(fontSize: 11.5)),
                         style: OutlinedButton.styleFrom(
-                          foregroundColor: const Color(0xFF06B6D4),
-                          side: BorderSide(
-                              color: const Color(0xFF06B6D4).withAlpha(120)),
+                          foregroundColor: th.accentSoft,
+                          side: BorderSide(color: th.accent.withAlpha(120)),
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 7, vertical: 3),
+                              horizontal: 8, vertical: 4),
                           minimumSize: Size.zero,
                           shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(6)),
@@ -13842,24 +16352,27 @@ class _HomeScreenState extends State<HomeScreen>
     final radius = BorderRadius.circular(6);
 
     return base.copyWith(
+      focusColor: th.accent.withAlpha(65),
+      hoverColor: th.accent.withAlpha(24),
+      highlightColor: th.accent.withAlpha(32),
       textTheme: base.textTheme.copyWith(
-        titleMedium: const TextStyle(
-            fontSize: 11.5, color: Colors.white, fontWeight: FontWeight.w500),
-        bodyLarge: const TextStyle(fontSize: 11.5, color: Colors.white),
-        bodyMedium: const TextStyle(fontSize: 11, color: Colors.white70),
-        bodySmall: const TextStyle(fontSize: 10, color: Colors.white54),
+        titleMedium: TextStyle(
+            fontSize: 13, color: th.textPrimary, fontWeight: FontWeight.w600),
+        bodyLarge: TextStyle(fontSize: 12.5, color: th.textPrimary),
+        bodyMedium: TextStyle(fontSize: 12, color: th.textPrimary),
+        bodySmall: TextStyle(fontSize: 11, color: th.textMuted),
         labelLarge:
-            const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+            const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
       ),
       inputDecorationTheme: InputDecorationTheme(
         isDense: true,
         filled: true,
         fillColor: th.bgInput,
         contentPadding:
-            const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
-        labelStyle: TextStyle(fontSize: 10.5, color: th.textMuted),
+            const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        labelStyle: TextStyle(fontSize: 11.5, color: th.textMuted),
         floatingLabelStyle:
-            TextStyle(fontSize: 10.5, color: th.accentSoft),
+            TextStyle(fontSize: 11.5, color: th.accentSoft),
         border: OutlineInputBorder(borderRadius: radius, borderSide: borderSide),
         enabledBorder:
             OutlineInputBorder(borderRadius: radius, borderSide: borderSide),
@@ -13868,20 +16381,20 @@ class _HomeScreenState extends State<HomeScreen>
       ),
       elevatedButtonTheme: ElevatedButtonThemeData(
         style: ElevatedButton.styleFrom(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-          minimumSize: const Size(0, 28),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          minimumSize: const Size(0, 30),
           textStyle:
-              const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+              const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
           shape: RoundedRectangleBorder(borderRadius: radius),
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
         style: OutlinedButton.styleFrom(
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
-          minimumSize: const Size(0, 28),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          minimumSize: const Size(0, 30),
           textStyle:
-              const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w500),
-          side: BorderSide(color: Colors.white.withAlpha(45)),
+              const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500),
+          side: BorderSide(color: th.borderStrong),
           shape: RoundedRectangleBorder(borderRadius: radius),
         ),
       ),
@@ -13999,9 +16512,9 @@ class _HomeScreenState extends State<HomeScreen>
         appBar: _isFullScreen
             ? null
             : PreferredSize(
-                preferredSize: const Size.fromHeight(38),
+                preferredSize: const Size.fromHeight(42),
                 child: Container(
-                  height: 38,
+                  height: 42,
                   padding: const EdgeInsets.symmetric(horizontal: 12),
                   decoration: BoxDecoration(
                     color: th.bgHeader,
@@ -14010,174 +16523,346 @@ class _HomeScreenState extends State<HomeScreen>
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
-                      // Brand Mark
-                      Container(
-                        width: 22,
-                        height: 22,
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                            colors: [th.accent, th.accentAlt],
-                          ),
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: const Icon(Icons.bolt_rounded,
-                            color: Colors.white, size: 13.5),
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        'FFmpeg Studio',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.15,
-                          color: th.textPrimary,
-                        ),
-                      ),
-                      Container(
-                        margin: const EdgeInsets.only(left: 5),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 4.5, vertical: 1),
-                        decoration: BoxDecoration(
-                          color: th.accent.withAlpha(26),
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: Text(
-                          'PRO',
-                          style: TextStyle(
-                            fontSize: 8,
-                            fontWeight: FontWeight.bold,
-                            letterSpacing: 0.6,
-                            color: th.accentSoft,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-
-                      // Clean Ghost Pill: Resources
-                      InkWell(
-                        onTap: () => setState(
-                            () => _showResourcesPanel = !_showResourcesPanel),
-                        borderRadius: BorderRadius.circular(6),
-                        child: Container(
-                          height: 25,
-                          padding: const EdgeInsets.symmetric(horizontal: 8.5),
-                          decoration: BoxDecoration(
-                            color: _showResourcesPanel
-                                ? th.accent.withAlpha(26)
-                                : Colors.transparent,
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(
-                              color: _showResourcesPanel
-                                  ? th.accent.withAlpha(90)
-                                  : th.border,
-                            ),
-                          ),
+                      // LEFT ZONE: Brand + Project Menu + Quick Workspace Pills (Overflow-Safe)
+                      Flexible(
+                        flex: 4,
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(Icons.perm_media_rounded,
-                                  size: 12,
-                                  color: _showResourcesPanel
-                                      ? th.accentSoft
-                                      : th.textMuted),
-                              const SizedBox(width: 5),
-                              Text(
-                                'Resources',
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w500,
-                                  color: _showResourcesPanel
-                                      ? th.textPrimary
-                                      : th.textMuted,
+                              Container(
+                                width: 24,
+                                height: 24,
+                                decoration: BoxDecoration(
+                                  gradient: LinearGradient(
+                                    begin: Alignment.topLeft,
+                                    end: Alignment.bottomRight,
+                                    colors: [th.accent, th.accentAlt],
+                                  ),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: const Icon(Icons.bolt_rounded,
+                                    color: Colors.white, size: 14),
+                              ),
+                              const SizedBox(width: 8),
+                              // Project Menu (File / Save / Open / Recovery)
+                              PopupMenuButton<String>(
+                                enabled: !_isProcessing,
+                                tooltip: 'Project Menu (New, Open, Save, Relink, Recovery)',
+                                color: th.bgPanel,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                  side: BorderSide(color: th.borderStrong),
+                                ),
+                                onSelected: (act) async {
+                                  switch (act) {
+                                    case 'new_seq':
+                                      await _showNewSequenceDialog();
+                                      break;
+                                    case 'open':
+                                      await _loadProject();
+                                      break;
+                                    case 'save':
+                                      await _saveProject();
+                                      break;
+                                    case 'save_as':
+                                      await _saveProject(forceSaveAs: true);
+                                      break;
+                                    case 'relink':
+                                      await _showRelinkMissingMediaDialog();
+                                      break;
+                                    case 'autosave':
+                                      await _showAutosaveVersionsDialog();
+                                      break;
+                                    case 'shortcuts':
+                                      showShortcutManagerDialog(
+                                        context,
+                                        onUpdated: () => setState(() {}),
+                                      );
+                                      break;
+                                  }
+                                },
+                                itemBuilder: (_) => const [
+                                  PopupMenuItem(
+                                    value: 'new_seq',
+                                    child: Row(children: [
+                                      Icon(Icons.view_timeline_rounded, size: 15, color: Color(0xFF22D3EE)),
+                                      SizedBox(width: 8),
+                                      Text('New Sequence...', style: TextStyle(fontSize: 12)),
+                                    ]),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'open',
+                                    child: Row(children: [
+                                      Icon(Icons.folder_open_rounded, size: 15, color: Colors.white70),
+                                      SizedBox(width: 8),
+                                      Text('Open Project (Ctrl+O)', style: TextStyle(fontSize: 12)),
+                                    ]),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'save',
+                                    child: Row(children: [
+                                      Icon(Icons.save_rounded, size: 15, color: Color(0xFF4ADE80)),
+                                      SizedBox(width: 8),
+                                      Text('Save Project (Ctrl+S)', style: TextStyle(fontSize: 12)),
+                                    ]),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'save_as',
+                                    child: Row(children: [
+                                      Icon(Icons.save_as_rounded, size: 15, color: Colors.white70),
+                                      SizedBox(width: 8),
+                                      Text('Save Project As...', style: TextStyle(fontSize: 12)),
+                                    ]),
+                                  ),
+                                  PopupMenuDivider(),
+                                  PopupMenuItem(
+                                    value: 'relink',
+                                    child: Row(children: [
+                                      Icon(Icons.link_rounded, size: 15, color: Color(0xFFFBBF24)),
+                                      SizedBox(width: 8),
+                                      Text('Relink Missing Media...', style: TextStyle(fontSize: 12)),
+                                    ]),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'autosave',
+                                    child: Row(children: [
+                                      Icon(Icons.history_rounded, size: 15, color: Color(0xFF22D3EE)),
+                                      SizedBox(width: 8),
+                                      Text('Restore Auto-Save Version...', style: TextStyle(fontSize: 12)),
+                                    ]),
+                                  ),
+                                  PopupMenuDivider(),
+                                  PopupMenuItem(
+                                    value: 'shortcuts',
+                                    child: Row(children: [
+                                      Icon(Icons.keyboard_rounded, size: 15, color: Colors.white70),
+                                      SizedBox(width: 8),
+                                      Text('Keyboard Shortcuts...', style: TextStyle(fontSize: 12)),
+                                    ]),
+                                  ),
+                                ],
+                                child: Container(
+                                  height: 28,
+                                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                                  decoration: BoxDecoration(
+                                    color: th.bgSurface,
+                                    borderRadius: BorderRadius.circular(6),
+                                    border: Border.all(color: th.border),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        'Project',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                          color: th.textPrimary,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 2),
+                                      Icon(Icons.keyboard_arrow_down_rounded,
+                                          size: 15, color: th.textMuted),
+                                    ],
+                                  ),
                                 ),
                               ),
+                              const SizedBox(width: 8),
+                              Tooltip(
+                                message: 'Show or Hide Project Resources Panel',
+                                child: InkWell(
+                                  onTap: () => setState(() =>
+                                      _showResourcesPanel = !_showResourcesPanel),
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Container(
+                                    height: 28,
+                                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                                    decoration: BoxDecoration(
+                                      color: _showResourcesPanel
+                                          ? th.accent.withAlpha(26)
+                                          : Colors.transparent,
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: Border.all(
+                                        color: _showResourcesPanel
+                                            ? th.accent.withAlpha(90)
+                                            : th.border,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(Icons.perm_media_rounded,
+                                            size: 13,
+                                            color: _showResourcesPanel
+                                                ? th.accentSoft
+                                                : th.textMuted),
+                                        const SizedBox(width: 5),
+                                        Text(
+                                          'Resources',
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w500,
+                                            color: _showResourcesPanel
+                                                ? th.textPrimary
+                                                : th.textMuted,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Tooltip(
+                                message: 'Command Palette — Search Any Tool or Action (Ctrl+Shift+P)',
+                                child: InkWell(
+                                  onTap: _showCommandPaletteDialog,
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Container(
+                                    height: 28,
+                                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                                    decoration: BoxDecoration(
+                                      color: th.bgSurface,
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: Border.all(color: th.border),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(Icons.search_rounded,
+                                            size: 13.5, color: th.accentSoft),
+                                        const SizedBox(width: 5),
+                                        Text(
+                                          'Commands',
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w500,
+                                            color: th.textPrimary,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              if (_exportQueue.isNotEmpty) ...[
+                                const SizedBox(width: 6),
+                                Tooltip(
+                                  message: 'Open Export Queue (${_exportQueue.length} jobs)',
+                                  child: InkWell(
+                                    onTap: _showExportQueueDialog,
+                                    borderRadius: BorderRadius.circular(6),
+                                    child: Container(
+                                      height: 28,
+                                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                                      decoration: BoxDecoration(
+                                        color: th.accent.withAlpha(32),
+                                        borderRadius: BorderRadius.circular(6),
+                                        border: Border.all(
+                                          color: th.accent.withAlpha(135),
+                                        ),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(Icons.queue_play_next_rounded,
+                                              size: 13.5, color: th.accentSoft),
+                                          const SizedBox(width: 4),
+                                          Text(
+                                            'Queue (${_exportQueue.length})',
+                                            style: TextStyle(
+                                              fontSize: 11.5,
+                                              fontWeight: FontWeight.bold,
+                                              color: th.accentSoft,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ],
                           ),
                         ),
                       ),
-                      const SizedBox(width: 6),
 
-                      // Clean Ghost Pill: Shortcuts Manager
-                      Tooltip(
-                        message: 'View & Customize Keyboard Shortcuts',
-                        child: InkWell(
-                          onTap: () => showShortcutManagerDialog(
-                            context,
-                            onUpdated: () => setState(() {}),
-                          ),
-                          borderRadius: BorderRadius.circular(6),
+                      const SizedBox(width: 8),
+
+                      // CENTER ZONE: Project Name + Sequence Specs + Saved / Unsaved Status Badge
+                      Expanded(
+                        flex: 4,
+                        child: Center(
                           child: Container(
-                            height: 25,
-                            padding:
-                                const EdgeInsets.symmetric(horizontal: 8.5),
+                            height: 28,
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
                             decoration: BoxDecoration(
-                              color: th.bgSurface,
-                              borderRadius: BorderRadius.circular(6),
+                              color: th.bgInput,
+                              borderRadius: BorderRadius.circular(14),
                               border: Border.all(color: th.border),
                             ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Icon(Icons.keyboard_rounded,
-                                    size: 12.5, color: th.textMuted),
-                                const SizedBox(width: 5),
-                                Text(
-                                  'Shortcuts',
-                                  style: TextStyle(
-                                    fontSize: 10.5,
-                                    fontWeight: FontWeight.w500,
-                                    color: th.textPrimary,
+                                Container(
+                                  width: 7,
+                                  height: 7,
+                                  decoration: BoxDecoration(
+                                    color: !_hasTimelineContent
+                                        ? th.textMuted.withAlpha(140)
+                                        : (_hasUnsavedChanges
+                                            ? const Color(0xFFFBBF24)
+                                            : const Color(0xFF22C55E)),
+                                    shape: BoxShape.circle,
                                   ),
                                 ),
+                                const SizedBox(width: 6),
+                                Flexible(
+                                  child: Text(
+                                    '${_currentProjectPath != null ? p.basenameWithoutExtension(_currentProjectPath!) : _activeSequenceName}'
+                                    '${_videoResolutionBadge.isNotEmpty ? "  •  $_videoResolutionBadge" : ""}'
+                                    '  •  ${_currentVideoFps.round()}fps',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontFamily: 'Consolas',
+                                      color: th.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                                if (_hasTimelineContent) ...[
+                                  const SizedBox(width: 6),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 6, vertical: 1.5),
+                                    decoration: BoxDecoration(
+                                      color: _hasUnsavedChanges
+                                          ? const Color(0xFFFBBF24).withAlpha(32)
+                                          : const Color(0xFF22C55E).withAlpha(28),
+                                      borderRadius: BorderRadius.circular(8),
+                                    ),
+                                    child: Text(
+                                      _hasUnsavedChanges ? 'Unsaved' : 'Saved',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: _hasUnsavedChanges
+                                            ? const Color(0xFFFBBF24)
+                                            : const Color(0xFF4ADE80),
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ],
                             ),
                           ),
                         ),
                       ),
 
-                      const Spacer(),
-
-                      // Center Studio Sequence Info Pill (CapCut / DaVinci Style)
-                      Container(
-                        height: 24,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: th.bgInput,
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: th.border),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              width: 6,
-                              height: 6,
-                              decoration: BoxDecoration(
-                                color: hasVideos
-                                    ? const Color(0xFF22C55E)
-                                    : th.textMuted.withAlpha(140),
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            Text(
-                              '$_activeSequenceName'
-                              '${_videoResolutionBadge.isNotEmpty ? "  •  $_videoResolutionBadge" : ""}'
-                              '  •  ${_currentVideoFps.round()}fps',
-                              style: TextStyle(
-                                fontSize: 10,
-                                fontFamily: 'Consolas',
-                                color: th.textMuted,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-
-                      const Spacer(),
+                      const SizedBox(width: 8),
 
                       // 3-Theme Live Switcher (Obsidian Pro / Premiere Graphite / Midnight Neon)
                       PopupMenuButton<String>(
@@ -14232,7 +16917,7 @@ class _HomeScreenState extends State<HomeScreen>
                                         Text(
                                           item.subtitle,
                                           style: const TextStyle(
-                                            fontSize: 9,
+                                            fontSize: 11.0,
                                             color: Colors.white54,
                                           ),
                                         ),
@@ -14263,7 +16948,7 @@ class _HomeScreenState extends State<HomeScreen>
                               Text(
                                 th.name.split(' ').first,
                                 style: TextStyle(
-                                  fontSize: 10,
+                                  fontSize: 11.0,
                                   fontWeight: FontWeight.w500,
                                   color: th.textPrimary,
                                 ),
@@ -14301,39 +16986,24 @@ class _HomeScreenState extends State<HomeScreen>
                             _clearOutputFolder();
                           } else if (action == 'toggle_batch') {
                             setState(() => _batchMode = !_batchMode);
+                          } else if (action == 'open_palette') {
+                            await _showCommandPaletteDialog();
+                          } else if (action == 'open_queue') {
+                            await _showExportQueueDialog();
+                          } else if (action == 'auto_reframe') {
+                            await _showAutoReframeDialog();
+                          } else if (action == 'relink_media') {
+                            await _showRelinkMissingMediaDialog();
+                          } else if (action == 'autosave_versions') {
+                            await _showAutosaveVersionsDialog();
                           } else if (action == 'clear_timeline') {
                             _pushHistory();
-                            _stopVirtualPlayback();
-                            await _player.stop();
-                            setState(() {
-                              _clips.clear();
-                              _selectedClipId = null;
-                              _playingClipId = null;
-                              _isPlaying = false;
-                              _layers.clear();
-                              _layerStyles.clear();
-                              _layerFontFamilies.clear();
-                              _selectedLayerId = null;
-                              _captions.clear();
-                              _rawCaptions.clear();
-                              _extraCaptionTracks.clear();
-                              _extraCaptionFontFamilies.clear();
-                              _activeCaptionTrackId = 'C1';
-                              _selectedCaptionId = null;
-                              _markers.clear();
-                              _activeSrtPath = null;
-                              _previewPath = null;
-                              _videoResolutionBadge = '';
-                              _currentPos = Duration.zero;
-                              _totalDur = const Duration(seconds: 30);
-                              _timelineInSec = null;
-                              _timelineOutSec = null;
-                              _perCutTransitions.clear();
-                              _perCutDurations.clear();
-                              _statusMessage = 'Timeline cleared.';
-                            });
-                            _playheadPosNotifier.value = Duration.zero;
-                            _timelineController.clearInOut();
+                            await _resetProjectState(
+                              clearMediaPool: false,
+                              resetSequences: false,
+                              resetHistory: false,
+                            );
+                            _setStatus('Timeline cleared (Ctrl+Z to Undo).');
                           }
                         },
                         itemBuilder: (_) => [
@@ -14435,6 +17105,57 @@ class _HomeScreenState extends State<HomeScreen>
                               ),
                             ]),
                           ),
+                          const PopupMenuDivider(),
+                          const PopupMenuItem(
+                            value: 'open_palette',
+                            child: Row(children: [
+                              Icon(Icons.search_rounded,
+                                  size: 14, color: Color(0xFF22D3EE)),
+                              SizedBox(width: 8),
+                              Text('Command Palette (Ctrl+Shift+P)',
+                                  style: TextStyle(fontSize: 11.5)),
+                            ]),
+                          ),
+                          const PopupMenuItem(
+                            value: 'open_queue',
+                            child: Row(children: [
+                              Icon(Icons.queue_play_next_rounded,
+                                  size: 14, color: Color(0xFF22D3EE)),
+                              SizedBox(width: 8),
+                              Text('Export Queue (16:9 + 9:16)',
+                                  style: TextStyle(fontSize: 11.5)),
+                            ]),
+                          ),
+                          const PopupMenuItem(
+                            value: 'auto_reframe',
+                            child: Row(children: [
+                              Icon(Icons.center_focus_strong_rounded,
+                                  size: 14, color: Color(0xFFA855F7)),
+                              SizedBox(width: 8),
+                              Text('Smart Auto-Reframe (9:16 / 1:1)',
+                                  style: TextStyle(fontSize: 11.5)),
+                            ]),
+                          ),
+                          const PopupMenuItem(
+                            value: 'relink_media',
+                            child: Row(children: [
+                              Icon(Icons.link_rounded,
+                                  size: 14, color: Color(0xFFFBBF24)),
+                              SizedBox(width: 8),
+                              Text('Relink Missing Media...',
+                                  style: TextStyle(fontSize: 11.5)),
+                            ]),
+                          ),
+                          const PopupMenuItem(
+                            value: 'autosave_versions',
+                            child: Row(children: [
+                              Icon(Icons.history_rounded,
+                                  size: 14, color: Color(0xFF4ADE80)),
+                              SizedBox(width: 8),
+                              Text('Restore Auto-Save Version...',
+                                  style: TextStyle(fontSize: 11.5)),
+                            ]),
+                          ),
                           if (hasVideos ||
                               _layers.isNotEmpty ||
                               _mediaPool.isNotEmpty) ...[
@@ -14485,76 +17206,89 @@ class _HomeScreenState extends State<HomeScreen>
                       const SizedBox(width: 6),
 
                       // Clean Ghost Import Button
-                      InkWell(
-                        onTap: _isProcessing ? null : _pickVideos,
-                        borderRadius: BorderRadius.circular(6),
-                        child: Container(
-                          height: 25,
-                          padding: const EdgeInsets.symmetric(horizontal: 10),
-                          decoration: BoxDecoration(
-                            color: th.bgSurface,
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(color: th.borderStrong),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(Icons.add_rounded,
-                                  size: 13.5, color: th.textPrimary),
-                              const SizedBox(width: 4),
-                              Text(
-                                'Import',
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: th.textPrimary,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-
-                      // Primary Hero CTA: Export Button (Single Focal Accent!)
-                      if (hasVideos) ...[
-                        const SizedBox(width: 6),
-                        InkWell(
-                          onTap: _isProcessing ? null : _exportTimeline,
+                      Tooltip(
+                        message: 'Import Video, Audio, Image or SRT Media',
+                        child: InkWell(
+                          onTap: _isProcessing ? null : _pickVideos,
                           borderRadius: BorderRadius.circular(6),
                           child: Container(
-                            height: 25,
-                            padding:
-                                const EdgeInsets.symmetric(horizontal: 11),
+                            height: 28,
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
                             decoration: BoxDecoration(
-                              color: th.accent,
+                              color: th.bgSurface,
                               borderRadius: BorderRadius.circular(6),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: th.accent.withAlpha(65),
-                                  blurRadius: 8,
-                                  offset: const Offset(0, 1),
-                                ),
-                              ],
+                              border: Border.all(color: th.borderStrong),
                             ),
-                            child: const Row(
+                            child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Icon(Icons.movie_creation_rounded,
-                                    size: 12.5, color: Colors.black),
-                                SizedBox(width: 5),
+                                Icon(Icons.add_rounded,
+                                    size: 14, color: th.textPrimary),
+                                const SizedBox(width: 4),
                                 Text(
-                                  'Export',
+                                  'Import',
                                   style: TextStyle(
-                                    fontSize: 10.5,
-                                    fontWeight: FontWeight.bold,
-                                    color: Colors.black,
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: th.textPrimary,
                                   ),
                                 ),
                               ],
                             ),
                           ),
                         ),
-                      ],
+                      ),
+
+                      // Primary Hero CTA: Export Button (Prominent Focal Accent!)
+                      const SizedBox(width: 8),
+                      Tooltip(
+                        message: hasVideos
+                            ? 'Export Video or Add to Export Queue (Ctrl+E)'
+                            : 'Add a video clip to timeline to enable Export',
+                        child: InkWell(
+                          onTap: (_isProcessing || !hasVideos)
+                              ? null
+                              : _exportTimeline,
+                          borderRadius: BorderRadius.circular(6),
+                          child: Opacity(
+                            opacity: hasVideos ? 1.0 : 0.45,
+                            child: Container(
+                              height: 28,
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 12),
+                              decoration: BoxDecoration(
+                                color: th.accent,
+                                borderRadius: BorderRadius.circular(6),
+                                boxShadow: hasVideos
+                                    ? [
+                                        BoxShadow(
+                                          color: th.accent.withAlpha(75),
+                                          blurRadius: 8,
+                                          offset: const Offset(0, 1),
+                                        ),
+                                      ]
+                                    : null,
+                              ),
+                              child: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(Icons.movie_creation_rounded,
+                                      size: 13.5, color: Colors.black),
+                                  SizedBox(width: 5),
+                                  Text(
+                                    'Export',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.bold,
+                                      color: Colors.black,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                     ],
                   ),
                 ),
@@ -14836,48 +17570,60 @@ class _HomeScreenState extends State<HomeScreen>
                             activeCaptionTrackId: _activeCaptionTrackId,
                             markers: _markers,
                             previewPath: _previewPath,
+                            sequenceId: _sequences.isNotEmpty &&
+                                    _activeSequenceIndex >= 0 &&
+                                    _activeSequenceIndex < _sequences.length
+                                ? _sequences[_activeSequenceIndex].id
+                                : null,
+                            projectResetToken: _projectResetToken,
                             currentPos: _currentPos,
+                            playheadPosListenable: _playheadPosNotifier,
                             totalDur: _totalDur,
                             totalSec: _totalSec,
                             isPlaying: _isPlaying,
                             isProcessing: _isProcessing,
                             pixelsPerSecond: _pixelsPerSecond,
                             selectedTransition: _selectedTransition,
-                            perCutTransitions: _perCutTransitions,
-                            perCutDurations: _perCutDurations,
-                            selectedCutIndex: _selectedCutIndex,
+                            cutTransitionsByClipId: _cutTransitionsByClipId,
+                            cutDurationsByClipId: _cutDurationsByClipId,
+                            selectedCutClipId: _selectedCutClipId,
                             isDraggingTransition: _isDraggingTransition,
-                            onDropCutTransition: (cutIdx, trId) {
+                            onDropCutTransition: (leftClipId, trId) {
+                              _pushHistory();
                               setState(() {
-                                _perCutTransitions[cutIdx] = trId;
-                                _perCutDurations.putIfAbsent(
-                                    cutIdx, () => _transitionDuration);
-                                _selectedCutIndex = cutIdx;
+                                _cutTransitionsByClipId[leftClipId] = trId;
+                                _cutDurationsByClipId.putIfAbsent(
+                                    leftClipId, () => _transitionDuration);
+                                _selectedCutClipId = leftClipId;
                                 _selectedTransition = trId;
                                 _isDraggingTransition = false;
                                 _statusMessage =
-                                    'Dropped "$trId" onto Cut ${cutIdx + 1}↔${cutIdx + 2} (${(_perCutDurations[cutIdx] ?? _transitionDuration).toStringAsFixed(1)}s)';
+                                    'Dropped "$trId" onto cut (${(_cutDurationsByClipId[leftClipId] ?? _transitionDuration).toStringAsFixed(1)}s • Ctrl+Z Undo)';
                                 _showStatusCard = true;
                               });
                             },
-                            onSelectCutTransition: (cutIdx) {
+                            onSelectCutTransition: (leftClipId) {
                               setState(() {
-                                _selectedCutIndex = cutIdx;
+                                _selectedCutClipId = leftClipId;
                                 _selectedTab = 2; // Open Edit Tab right on Transitions!
-                                final existing = _perCutTransitions[cutIdx];
+                                final existing =
+                                    _cutTransitionsByClipId[leftClipId];
                                 if (existing != null && existing != 'none') {
                                   _selectedTransition = existing;
                                 }
-                                _statusMessage =
-                                    'Editing Cut ${cutIdx + 1}↔${cutIdx + 2} transition';
+                                _statusMessage = 'Editing cut transition';
                               });
                             },
-                            onRemoveCutTransition: (cutIdx) {
+                            onRemoveCutTransition: (leftClipId) {
+                              _pushHistory();
                               setState(() {
-                                _perCutTransitions.remove(cutIdx);
-                                _perCutDurations.remove(cutIdx);
+                                _cutTransitionsByClipId.remove(leftClipId);
+                                _cutDurationsByClipId.remove(leftClipId);
+                                if (_selectedCutClipId == leftClipId) {
+                                  _selectedCutClipId = null;
+                                }
                                 _statusMessage =
-                                    'Removed transition from Cut ${cutIdx + 1}↔${cutIdx + 2}';
+                                    'Removed cut transition (Ctrl+Z Undo)';
                                 _showStatusCard = true;
                               });
                             },
@@ -14939,9 +17685,11 @@ class _HomeScreenState extends State<HomeScreen>
                               });
                             },
                             onDeleteClip: (clip) {
+                              if (_isProcessing) return;
                               _pushHistory();
                               setState(() {
                                 _clips.removeWhere((c) => c.id == clip.id);
+                                _pruneOrphanedTransitions();
                                 if (_selectedClipId == clip.id) {
                                   _selectedClipId = _clips.isNotEmpty
                                       ? _clips.first.id
@@ -15125,7 +17873,7 @@ class _HomeScreenState extends State<HomeScreen>
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  fontSize: 8.5,
+                  fontSize: 11.0,
                   fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
                   color: isSelected ? th.textPrimary : th.textMuted,
                 ),
@@ -15137,14 +17885,80 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  Widget _buildToolCard(String title, Widget child,
-      {Color accent = const Color(0xFF22D3EE)}) {
+  void _resetColorGradingGroup() {
+    if (_isProcessing) return;
+    _pushHistory();
+    setState(() {
+      _selectedColorPreset = 'Default (Reset)';
+      _activeCustomColorPresetId = null;
+      _brightness = 0.0;
+      _contrast = 1.0;
+      _saturation = 1.0;
+      _colorWarmth = 0.0;
+      _colorVignette = 0.0;
+      _colorSharpen = 0.0;
+      _colorBeforeAfter = false;
+      _colorSplitScreen = false;
+      _customLutPath = null;
+      _selectedBuiltInLutId = null;
+      _activeLutPreviewMatrix = null;
+      _lutIntensity = 1.0;
+      _autoColorDiagnosis = null;
+      _statusMessage = 'Color Grading reset to default.';
+      _showStatusCard = true;
+    });
+  }
+
+  void _resetFilmFxGroup() {
+    if (_isProcessing) return;
+    _pushHistory();
+    setState(() {
+      _filmGrain = 0.0;
+      _softGlow = 0.0;
+      _rgbSplit = 0.0;
+      _statusMessage = 'Film FX reset to default.';
+      _showStatusCard = true;
+    });
+  }
+
+  void _resetCinematicBarsGroup() {
+    if (_isProcessing) return;
+    _pushHistory();
+    setState(() {
+      _cinematicBarsEnabled = false;
+      _cinematicBarsRatio = 0.10;
+      _cinematicBarsFocus = 0.80;
+      _statusMessage = 'Cinematic Bars reset to default.';
+      _showStatusCard = true;
+    });
+  }
+
+  void _resetFadeGroup() {
+    if (_isProcessing) return;
+    _pushHistory();
+    setState(() {
+      _fadeInSec = 0.0;
+      _fadeOutSec = 0.0;
+      _fadeColor = 'black';
+      _statusMessage = 'Fade In/Out reset to default.';
+      _showStatusCard = true;
+    });
+  }
+
+  Widget _buildToolCard(
+    String title,
+    Widget child, {
+    Color accent = const Color(0xFF22D3EE),
+    VoidCallback? onReset,
+    bool collapsible = true,
+  }) {
     final th = StudioTheme.current;
     final effAccent =
         accent == const Color(0xFF22D3EE) ? th.accentSoft : accent;
+    final isCollapsed = collapsible && _collapsedToolCards.contains(title);
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.fromLTRB(10, 9, 10, 10),
+      padding: EdgeInsets.fromLTRB(12, 8, 12, isCollapsed ? 8 : 12),
       decoration: BoxDecoration(
         color: th.bgSurface,
         borderRadius: BorderRadius.circular(8),
@@ -15155,32 +17969,90 @@ class _HomeScreenState extends State<HomeScreen>
         children: [
           Row(
             children: [
-              Container(
-                width: 2.5,
-                height: 11,
-                decoration: BoxDecoration(
-                  color: effAccent,
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-              const SizedBox(width: 6),
               Expanded(
-                child: Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.15,
-                    color: th.textPrimary,
+                child: InkWell(
+                  onTap: collapsible
+                      ? () => setState(() {
+                            if (isCollapsed) {
+                              _collapsedToolCards.remove(title);
+                            } else {
+                              _collapsedToolCards.add(title);
+                            }
+                          })
+                      : null,
+                  borderRadius: BorderRadius.circular(4),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 3,
+                          height: 13,
+                          decoration: BoxDecoration(
+                            color: effAccent,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.15,
+                              color: th.textPrimary,
+                            ),
+                          ),
+                        ),
+                        if (collapsible)
+                          Icon(
+                            isCollapsed
+                                ? Icons.keyboard_arrow_right_rounded
+                                : Icons.keyboard_arrow_down_rounded,
+                            size: 16,
+                            color: th.textMuted,
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               ),
+              if (onReset != null) ...[
+                const SizedBox(width: 6),
+                Tooltip(
+                  message: 'Reset $title',
+                  child: InkWell(
+                    onTap: _isProcessing ? null : onReset,
+                    borderRadius: BorderRadius.circular(4),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: th.bgInput,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: th.border),
+                      ),
+                      child: Text(
+                        'Reset',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: th.textMuted,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
-          const SizedBox(height: 8),
-          child,
+          if (!isCollapsed) ...[
+            const SizedBox(height: 8),
+            child,
+          ],
         ],
       ),
     );
@@ -15233,7 +18105,7 @@ class _HomeScreenState extends State<HomeScreen>
                     child: Text(
                       '${StudioFontManager.allFonts.length}+',
                       style: TextStyle(
-                        fontSize: 8.5,
+                        fontSize: 11.0,
                         fontWeight: FontWeight.bold,
                         color: th.accentSoft,
                       ),
@@ -15251,7 +18123,7 @@ class _HomeScreenState extends State<HomeScreen>
               : () => _pickSingleFile(FileType.custom, ['ttf', 'otf'],
                   (path) => _loadCustomTextFont(path)),
           icon: const Icon(Icons.upload_file_rounded, size: 12.5),
-          label: const Text('TTF', style: TextStyle(fontSize: 10)),
+          label: const Text('TTF', style: TextStyle(fontSize: 11.0)),
         ),
       ],
     );
@@ -15441,14 +18313,24 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Widget _buildEditTab(bool hasVideos) {
-    final cutCount = math.max(0, _clips.length - 1);
-    final activeCutIdx =
-        cutCount > 0 ? _selectedCutIndex.clamp(0, cutCount - 1) : 0;
-    final activeCutTrans = cutCount > 0
-        ? (_perCutTransitions[activeCutIdx] ?? _selectedTransition)
+    final sortedCutClips = List<VideoClipItem>.from(_clips)
+      ..sort((a, b) => a.startSec.compareTo(b.startSec));
+    final cutCount = math.max(0, sortedCutClips.length - 1);
+    int activeCutIdx = 0;
+    if (cutCount > 0 && _selectedCutClipId != null) {
+      final foundIdx = sortedCutClips
+          .take(cutCount)
+          .toList()
+          .indexWhere((c) => c.id == _selectedCutClipId);
+      if (foundIdx != -1) activeCutIdx = foundIdx;
+    }
+    final activeCutLeftId =
+        cutCount > 0 ? sortedCutClips[activeCutIdx].id : null;
+    final activeCutTrans = activeCutLeftId != null
+        ? (_cutTransitionsByClipId[activeCutLeftId] ?? _selectedTransition)
         : _selectedTransition;
-    final activeCutDur = cutCount > 0
-        ? (_perCutDurations[activeCutIdx] ?? _transitionDuration)
+    final activeCutDur = activeCutLeftId != null
+        ? (_cutDurationsByClipId[activeCutLeftId] ?? _transitionDuration)
         : _transitionDuration;
 
     const transitionCards = <({
@@ -15635,7 +18517,7 @@ class _HomeScreenState extends State<HomeScreen>
                             ? 'Drag any transition & drop between clips on V1 (or click a cut below).'
                             : 'Add or Split 2+ clips on V1, then Drag & Drop transitions between cuts!',
                         style: const TextStyle(
-                          fontSize: 9.0,
+                          fontSize: 11.0,
                           color: Color(0xFFA5F3FC),
                         ),
                       ),
@@ -15665,7 +18547,7 @@ class _HomeScreenState extends State<HomeScreen>
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
-                          fontSize: 9.2,
+                          fontSize: 11.0,
                           fontWeight: FontWeight.bold,
                           color: Color(0xFFFEF08A),
                         ),
@@ -15692,7 +18574,7 @@ class _HomeScreenState extends State<HomeScreen>
                             child: const Text(
                               'Apply',
                               style: TextStyle(
-                                fontSize: 8.4,
+                                fontSize: 11.0,
                                 fontWeight: FontWeight.bold,
                                 color: Color(0xFFFEF08A),
                               ),
@@ -15710,7 +18592,8 @@ class _HomeScreenState extends State<HomeScreen>
                     children: [
                       for (int i = 0; i < cutCount; i++)
                         () {
-                          final assigned = _perCutTransitions[i];
+                          final leftId = sortedCutClips[i].id;
+                          final assigned = _cutTransitionsByClipId[leftId];
                           final hasTr = assigned != null &&
                               assigned.isNotEmpty &&
                               assigned != 'none';
@@ -15720,7 +18603,8 @@ class _HomeScreenState extends State<HomeScreen>
                             child: InkWell(
                               onTap: _isProcessing
                                   ? null
-                                  : () => setState(() => _selectedCutIndex = i),
+                                  : () => setState(
+                                      () => _selectedCutClipId = leftId),
                               borderRadius: BorderRadius.circular(6),
                               child: Container(
                                 padding: const EdgeInsets.fromLTRB(7, 3.5, 5, 3.5),
@@ -15729,7 +18613,7 @@ class _HomeScreenState extends State<HomeScreen>
                                       ? const Color(0xFF06B6D4).withAlpha(42)
                                       : (hasTr
                                           ? const Color(0xFF7C3AED).withAlpha(32)
-                                          : const Color(0xFF0B1120)),
+                                          : StudioTheme.current.bgInput),
                                   borderRadius: BorderRadius.circular(6),
                                   border: Border.all(
                                     color: isCur
@@ -15745,7 +18629,7 @@ class _HomeScreenState extends State<HomeScreen>
                                     Text(
                                       'Cut ${i + 1}↔${i + 2}: ${hasTr ? assigned : "None"}',
                                       style: TextStyle(
-                                        fontSize: 9.0,
+                                        fontSize: 11.0,
                                         fontWeight: isCur || hasTr
                                             ? FontWeight.bold
                                             : FontWeight.w500,
@@ -15761,10 +18645,15 @@ class _HomeScreenState extends State<HomeScreen>
                                       InkWell(
                                         onTap: _isProcessing
                                             ? null
-                                            : () => setState(() {
-                                                  _perCutTransitions.remove(i);
-                                                  _perCutDurations.remove(i);
-                                                }),
+                                            : () {
+                                                _pushHistory();
+                                                setState(() {
+                                                  _cutTransitionsByClipId
+                                                      .remove(leftId);
+                                                  _cutDurationsByClipId
+                                                      .remove(leftId);
+                                                });
+                                              },
                                         child: const Icon(Icons.close_rounded,
                                             size: 11, color: Colors.white60),
                                       ),
@@ -15805,7 +18694,7 @@ class _HomeScreenState extends State<HomeScreen>
                             decoration: BoxDecoration(
                               color: _transitionCategory == cat.id
                                   ? const Color(0xFF06B6D4).withAlpha(42)
-                                  : const Color(0xFF0B1120),
+                                  : StudioTheme.current.bgInput,
                               borderRadius: BorderRadius.circular(5),
                               border: Border.all(
                                 color: _transitionCategory == cat.id
@@ -15816,7 +18705,7 @@ class _HomeScreenState extends State<HomeScreen>
                             child: Text(
                               cat.label,
                               style: TextStyle(
-                                fontSize: 8.8,
+                                fontSize: 11.0,
                                 fontWeight: _transitionCategory == cat.id
                                     ? FontWeight.bold
                                     : FontWeight.w500,
@@ -15855,7 +18744,7 @@ class _HomeScreenState extends State<HomeScreen>
                             ? const Color(0xFF06B6D4).withAlpha(38)
                             : (isDef
                                 ? const Color(0xFFFACC15).withAlpha(18)
-                                : const Color(0xFF0B1120)),
+                                : StudioTheme.current.bgInput),
                         borderRadius: BorderRadius.circular(6),
                         border: Border.all(
                           color: isSel
@@ -15884,7 +18773,7 @@ class _HomeScreenState extends State<HomeScreen>
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontSize: 9.4,
+                                fontSize: 11.0,
                                 fontWeight: isSel || isDef
                                     ? FontWeight.bold
                                     : FontWeight.w500,
@@ -15945,7 +18834,7 @@ class _HomeScreenState extends State<HomeScreen>
                               Text(
                                 '${tr.label} — Drop between clips on V1',
                                 style: const TextStyle(
-                                  fontSize: 10.5,
+                                  fontSize: 11.5,
                                   fontWeight: FontWeight.bold,
                                   color: Colors.white,
                                 ),
@@ -15965,12 +18854,18 @@ class _HomeScreenState extends State<HomeScreen>
                             onTap: _isProcessing
                                 ? null
                                 : () {
+                                    if (activeCutLeftId != null) {
+                                      _pushHistory();
+                                    }
                                     setState(() {
                                       _selectedTransition = tr.id;
-                                      if (cutCount > 0) {
-                                        _perCutTransitions[activeCutIdx] = tr.id;
-                                        _perCutDurations.putIfAbsent(
-                                            activeCutIdx, () => _transitionDuration);
+                                      if (activeCutLeftId != null) {
+                                        _cutTransitionsByClipId[activeCutLeftId] =
+                                            tr.id;
+                                        _cutDurationsByClipId.putIfAbsent(
+                                            activeCutLeftId,
+                                            () => _transitionDuration);
+                                        _selectedCutClipId = activeCutLeftId;
                                         _statusMessage =
                                             'Applied "${tr.label}" to Cut ${activeCutIdx + 1}↔${activeCutIdx + 2}';
                                       }
@@ -16000,12 +18895,12 @@ class _HomeScreenState extends State<HomeScreen>
                     cutCount > 0
                         ? 'Cut ${activeCutIdx + 1}↔${activeCutIdx + 2} Duration:'
                         : 'Duration:',
-                    style: const TextStyle(fontSize: 10, color: Colors.white70),
+                    style: const TextStyle(fontSize: 11.0, color: Colors.white70),
                   ),
                   Text(
                     '${activeCutDur.toStringAsFixed(1)}s',
                     style: const TextStyle(
-                      fontSize: 10,
+                      fontSize: 11.0,
                       fontWeight: FontWeight.bold,
                       fontFamily: 'Consolas',
                       color: Color(0xFF22D3EE),
@@ -16024,10 +18919,11 @@ class _HomeScreenState extends State<HomeScreen>
                     : (v) {
                         setState(() {
                           _transitionDuration = v;
-                          if (cutCount > 0) {
-                            _perCutDurations[activeCutIdx] = v;
+                          if (activeCutLeftId != null) {
+                            _cutDurationsByClipId[activeCutLeftId] = v;
                           }
                         });
+                        _markHistoryDirty();
                       },
               ),
               // 1-Click Save Current Transition + Duration as Persistent Default (Ctrl+D)
@@ -16073,7 +18969,7 @@ class _HomeScreenState extends State<HomeScreen>
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
-                        fontSize: 9.4,
+                        fontSize: 11.0,
                         fontWeight: FontWeight.bold,
                       ),
                     ),
@@ -16088,13 +18984,16 @@ class _HomeScreenState extends State<HomeScreen>
                         onPressed: _isProcessing
                             ? null
                             : () {
+                                _pushHistory();
                                 final rng = math.Random();
                                 setState(() {
                                   for (int i = 0; i < cutCount; i++) {
-                                    _perCutTransitions[i] = transitionCards[
+                                    final lid = sortedCutClips[i].id;
+                                    _cutTransitionsByClipId[lid] = transitionCards[
                                             rng.nextInt(transitionCards.length)]
                                         .id;
-                                    _perCutDurations[i] = _transitionDuration;
+                                    _cutDurationsByClipId[lid] =
+                                        _transitionDuration;
                                   }
                                   _statusMessage =
                                       'Randomized $cutCount cut transitions!';
@@ -16107,7 +19006,7 @@ class _HomeScreenState extends State<HomeScreen>
                         ),
                         icon: const Icon(Icons.shuffle_rounded, size: 12),
                         label: const Text('Random',
-                            style: TextStyle(fontSize: 9.2)),
+                            style: TextStyle(fontSize: 11.0)),
                       ),
                     ),
                     const SizedBox(width: 4),
@@ -16116,10 +19015,12 @@ class _HomeScreenState extends State<HomeScreen>
                         onPressed: _isProcessing
                             ? null
                             : () {
+                                _pushHistory();
                                 setState(() {
                                   for (int i = 0; i < cutCount; i++) {
-                                    _perCutTransitions[i] = activeCutTrans;
-                                    _perCutDurations[i] = activeCutDur;
+                                    final lid = sortedCutClips[i].id;
+                                    _cutTransitionsByClipId[lid] = activeCutTrans;
+                                    _cutDurationsByClipId[lid] = activeCutDur;
                                   }
                                   _statusMessage =
                                       'Applied "$activeCutTrans" to all $cutCount cuts.';
@@ -16132,10 +19033,10 @@ class _HomeScreenState extends State<HomeScreen>
                         ),
                         icon: const Icon(Icons.done_all_rounded, size: 12),
                         label: const Text('Apply All',
-                            style: TextStyle(fontSize: 9.2)),
+                            style: TextStyle(fontSize: 11.0)),
                       ),
                     ),
-                    if (_perCutTransitions.isNotEmpty) ...[
+                    if (_cutTransitionsByClipId.isNotEmpty) ...[
                       const SizedBox(width: 4),
                       Tooltip(
                         message: 'Clear All Cut Transitions',
@@ -16143,11 +19044,13 @@ class _HomeScreenState extends State<HomeScreen>
                           onPressed: _isProcessing
                               ? null
                               : () {
+                                  _pushHistory();
                                   setState(() {
-                                    _perCutTransitions.clear();
-                                    _perCutDurations.clear();
+                                    _cutTransitionsByClipId.clear();
+                                    _cutDurationsByClipId.clear();
+                                    _selectedCutClipId = null;
                                     _statusMessage =
-                                        'Cleared all cut transitions.';
+                                        'Cleared all cut transitions (Ctrl+Z Undo).';
                                   });
                                 },
                           style: OutlinedButton.styleFrom(
@@ -16182,7 +19085,7 @@ class _HomeScreenState extends State<HomeScreen>
                       child: Text(
                         'Live Preview Active! Hit Play to watch transitions live — they render automatically on Export.',
                         style: TextStyle(
-                          fontSize: 9.2,
+                          fontSize: 11.0,
                           color: Color(0xFFA7F3D0),
                           height: 1.25,
                         ),
@@ -16200,9 +19103,14 @@ class _HomeScreenState extends State<HomeScreen>
                           : () async {
                               final sorted = List<VideoClipItem>.from(_clips)
                                 ..sort((a, b) => a.startSec.compareTo(b.startSec));
-                              final cIdx = _selectedCutIndex
-                                  .clamp(0, math.max(0, sorted.length - 2))
-                                  .toInt();
+                              int cIdx = 0;
+                              if (_selectedCutClipId != null) {
+                                final fIdx = sorted
+                                    .indexWhere((c) => c.id == _selectedCutClipId);
+                                if (fIdx != -1 && fIdx < sorted.length - 1) {
+                                  cIdx = fIdx;
+                                }
+                              }
                               final seam = sorted[cIdx].endSec;
                               final jumpSec = (seam - 1.2)
                                   .clamp(0.0, _playableTimelineEndSec)
@@ -16224,7 +19132,7 @@ class _HomeScreenState extends State<HomeScreen>
                       label: const Text(
                         'Preview Cut',
                         style: TextStyle(
-                            fontSize: 10, fontWeight: FontWeight.bold),
+                            fontSize: 11.0, fontWeight: FontWeight.bold),
                       ),
                     ),
                   ),
@@ -16243,7 +19151,7 @@ class _HomeScreenState extends State<HomeScreen>
                       label: const Text(
                         'Export Video',
                         style: TextStyle(
-                            fontSize: 10, fontWeight: FontWeight.bold),
+                            fontSize: 11.0, fontWeight: FontWeight.bold),
                       ),
                     ),
                   ),
@@ -16284,7 +19192,7 @@ class _HomeScreenState extends State<HomeScreen>
                       ? 'Analyzing Video Colors...'
                       : 'AI Auto Color Enhance (1-Click)',
                   style: const TextStyle(
-                    fontSize: 10.5,
+                    fontSize: 11.5,
                     fontWeight: FontWeight.bold,
                   ),
                 ),
@@ -16311,7 +19219,7 @@ class _HomeScreenState extends State<HomeScreen>
                         child: Text(
                           _autoColorDiagnosis!,
                           style: const TextStyle(
-                            fontSize: 9.2,
+                            fontSize: 11.0,
                             color: Color(0xFFA5F3FC),
                             height: 1.25,
                           ),
@@ -16339,7 +19247,7 @@ class _HomeScreenState extends State<HomeScreen>
                           decoration: BoxDecoration(
                             color: _colorSplitScreen
                                 ? const Color(0xFF06B6D4).withAlpha(42)
-                                : const Color(0xFF0B1120),
+                                : StudioTheme.current.bgInput,
                             borderRadius: BorderRadius.circular(6),
                             border: Border.all(
                               color: _colorSplitScreen
@@ -16361,7 +19269,7 @@ class _HomeScreenState extends State<HomeScreen>
                               Text(
                                 _colorSplitScreen ? 'Split ON' : 'Split View',
                                 style: TextStyle(
-                                  fontSize: 9.2,
+                                  fontSize: 11.0,
                                   fontWeight: FontWeight.bold,
                                   color: _colorSplitScreen
                                       ? const Color(0xFF67E8F9)
@@ -16388,7 +19296,7 @@ class _HomeScreenState extends State<HomeScreen>
                         decoration: BoxDecoration(
                           color: _colorBeforeAfter
                               ? const Color(0xFFFACC15).withAlpha(38)
-                              : const Color(0xFF0B1120),
+                              : StudioTheme.current.bgInput,
                           borderRadius: BorderRadius.circular(6),
                           border: Border.all(
                             color: _colorBeforeAfter
@@ -16412,7 +19320,7 @@ class _HomeScreenState extends State<HomeScreen>
                             Text(
                               _colorBeforeAfter ? 'Original' : 'Before/After',
                               style: TextStyle(
-                                fontSize: 9.2,
+                                fontSize: 11.0,
                                 fontWeight: FontWeight.bold,
                                 color: _colorBeforeAfter
                                     ? const Color(0xFFFDE047)
@@ -16475,7 +19383,7 @@ class _HomeScreenState extends State<HomeScreen>
                           ? 'My Saved Grades'
                           : 'My Saved Grades (${_customColorPresets.length})',
                       style: const TextStyle(
-                        fontSize: 9.5,
+                        fontSize: 11.0,
                         fontWeight: FontWeight.bold,
                         color: Colors.white70,
                       ),
@@ -16502,7 +19410,7 @@ class _HomeScreenState extends State<HomeScreen>
                           Text(
                             '+ Save Grade',
                             style: TextStyle(
-                              fontSize: 8.8,
+                              fontSize: 11.0,
                               fontWeight: FontWeight.bold,
                               color: Color(0xFF67E8F9),
                             ),
@@ -16532,7 +19440,7 @@ class _HomeScreenState extends State<HomeScreen>
                             decoration: BoxDecoration(
                               color: isSel
                                   ? const Color(0xFF06B6D4).withAlpha(42)
-                                  : const Color(0xFF0B1120),
+                                  : StudioTheme.current.bgInput,
                               borderRadius: BorderRadius.circular(5),
                               border: Border.all(
                                 color: isSel
@@ -16559,7 +19467,7 @@ class _HomeScreenState extends State<HomeScreen>
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
-                                      fontSize: 9.2,
+                                      fontSize: 11.0,
                                       fontWeight: isSel
                                           ? FontWeight.bold
                                           : FontWeight.w500,
@@ -16619,7 +19527,7 @@ class _HomeScreenState extends State<HomeScreen>
                       decoration: BoxDecoration(
                         color: isSel
                             ? const Color(0xFF06B6D4).withAlpha(32)
-                            : const Color(0xFF0B1120),
+                            : StudioTheme.current.bgInput,
                         borderRadius: BorderRadius.circular(6),
                         border: Border.all(
                           color: isSel
@@ -16650,7 +19558,7 @@ class _HomeScreenState extends State<HomeScreen>
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontSize: 9.6,
+                                fontSize: 11.0,
                                 fontWeight:
                                     isSel ? FontWeight.bold : FontWeight.w500,
                                 color: isSel ? Colors.white : Colors.white70,
@@ -16665,7 +19573,7 @@ class _HomeScreenState extends State<HomeScreen>
               ),
               const SizedBox(height: 8),
               Text('Brightness: ${_brightness.toStringAsFixed(2)}',
-                  style: const TextStyle(fontSize: 10)),
+                  style: const TextStyle(fontSize: 11.0)),
               Slider(
                 value: _brightness,
                 min: -0.5,
@@ -16679,7 +19587,7 @@ class _HomeScreenState extends State<HomeScreen>
                       },
               ),
               Text('Contrast: ${_contrast.toStringAsFixed(2)}',
-                  style: const TextStyle(fontSize: 10)),
+                  style: const TextStyle(fontSize: 11.0)),
               Slider(
                 value: _contrast,
                 min: 0.5,
@@ -16693,7 +19601,7 @@ class _HomeScreenState extends State<HomeScreen>
                       },
               ),
               Text('Saturation: ${_saturation.toStringAsFixed(2)}',
-                  style: const TextStyle(fontSize: 10)),
+                  style: const TextStyle(fontSize: 11.0)),
               Slider(
                 value: _saturation,
                 min: 0.0,
@@ -16708,7 +19616,7 @@ class _HomeScreenState extends State<HomeScreen>
               ),
               Text(
                 'Warmth / Temp: ${_colorWarmth >= 0 ? "+" : ""}${(_colorWarmth * 100).round()}%',
-                style: const TextStyle(fontSize: 10),
+                style: const TextStyle(fontSize: 11.0),
               ),
               Slider(
                 value: _colorWarmth,
@@ -16717,11 +19625,14 @@ class _HomeScreenState extends State<HomeScreen>
                 activeColor: const Color(0xFFF59E0B),
                 onChanged: _isProcessing
                     ? null
-                    : (v) => setState(() => _colorWarmth = v),
+                    : (v) {
+                        setState(() => _colorWarmth = v);
+                        _markHistoryDirty();
+                      },
               ),
               Text(
                 'Vignette (Cinematic Edges): ${(_colorVignette * 100).round()}%',
-                style: const TextStyle(fontSize: 10),
+                style: const TextStyle(fontSize: 11.0),
               ),
               Slider(
                 value: _colorVignette,
@@ -16730,11 +19641,14 @@ class _HomeScreenState extends State<HomeScreen>
                 activeColor: const Color(0xFFA855F7),
                 onChanged: _isProcessing
                     ? null
-                    : (v) => setState(() => _colorVignette = v),
+                    : (v) {
+                        setState(() => _colorVignette = v);
+                        _markHistoryDirty();
+                      },
               ),
               Text(
                 'Sharpen / Clarity: ${_colorSharpen.toStringAsFixed(2)}',
-                style: const TextStyle(fontSize: 10),
+                style: const TextStyle(fontSize: 11.0),
               ),
               Slider(
                 value: _colorSharpen,
@@ -16743,13 +19657,16 @@ class _HomeScreenState extends State<HomeScreen>
                 activeColor: const Color(0xFF22C55E),
                 onChanged: _isProcessing
                     ? null
-                    : (v) => setState(() => _colorSharpen = v),
+                    : (v) {
+                        setState(() => _colorSharpen = v);
+                        _markHistoryDirty();
+                      },
               ),
               Container(
                 padding: const EdgeInsets.all(7),
                 margin: const EdgeInsets.only(bottom: 8),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF0B1120),
+                  color: StudioTheme.current.bgInput,
                   borderRadius: BorderRadius.circular(7),
                   border: Border.all(
                     color: _customLutPath != null
@@ -16768,7 +19685,7 @@ class _HomeScreenState extends State<HomeScreen>
                         const Text(
                           'Built-In Cinematic .CUBE LUTs (10)',
                           style: TextStyle(
-                            fontSize: 9.5,
+                            fontSize: 11.0,
                             fontWeight: FontWeight.bold,
                             color: Color(0xFF67E8F9),
                           ),
@@ -16801,7 +19718,7 @@ class _HomeScreenState extends State<HomeScreen>
                             decoration: BoxDecoration(
                               color: isSel
                                   ? const Color(0xFF06B6D4).withAlpha(40)
-                                  : const Color(0xFF151E32),
+                                  : StudioTheme.current.bgPanel,
                               borderRadius: BorderRadius.circular(5),
                               border: Border.all(
                                 color: isSel
@@ -16832,7 +19749,7 @@ class _HomeScreenState extends State<HomeScreen>
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
-                                      fontSize: 9.2,
+                                      fontSize: 11.0,
                                       fontWeight: isSel
                                           ? FontWeight.bold
                                           : FontWeight.w500,
@@ -16868,7 +19785,7 @@ class _HomeScreenState extends State<HomeScreen>
                                   : 'Import Custom .CUBE LUT',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 9.8),
+                              style: const TextStyle(fontSize: 11.0),
                             ),
                           ),
                         ),
@@ -16907,11 +19824,11 @@ class _HomeScreenState extends State<HomeScreen>
                         children: [
                           const Text('LUT Strength:',
                               style: TextStyle(
-                                  fontSize: 9.8, color: Colors.white70)),
+                                  fontSize: 11.0, color: Colors.white70)),
                           Text(
                             '${(_lutIntensity * 100).round()}%',
                             style: const TextStyle(
-                              fontSize: 9.8,
+                              fontSize: 11.0,
                               fontWeight: FontWeight.bold,
                               fontFamily: 'Consolas',
                               color: Color(0xFF22D3EE),
@@ -16946,7 +19863,7 @@ class _HomeScreenState extends State<HomeScreen>
                             ? 'Live LUT + Grading auto-included when you click Export!'
                             : 'Live Grading auto-included when you click Export!',
                         style: const TextStyle(
-                          fontSize: 9.0,
+                          fontSize: 11.0,
                           color: Color(0xFF86EFAC),
                         ),
                       ),
@@ -16987,6 +19904,7 @@ class _HomeScreenState extends State<HomeScreen>
               ),
             ],
           ),
+          onReset: _resetColorGradingGroup,
         ),
 
         // 2B. CINEMATIC FILM FX (Film Grain + Dreamy Soft Glow + RGB Chromatic Split)
@@ -16999,11 +19917,11 @@ class _HomeScreenState extends State<HomeScreen>
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   const Text('Film Grain (35mm Texture):',
-                      style: TextStyle(fontSize: 10, color: Colors.white70)),
+                      style: TextStyle(fontSize: 11.0, color: Colors.white70)),
                   Text(
                     '${(_filmGrain * 100).round()}%',
                     style: const TextStyle(
-                      fontSize: 10,
+                      fontSize: 11.0,
                       fontWeight: FontWeight.bold,
                       fontFamily: 'Consolas',
                       color: Color(0xFFFBBF24),
@@ -17018,17 +19936,20 @@ class _HomeScreenState extends State<HomeScreen>
                 activeColor: const Color(0xFFF59E0B),
                 onChanged: _isProcessing
                     ? null
-                    : (v) => setState(() => _filmGrain = v),
+                    : (v) {
+                        setState(() => _filmGrain = v);
+                        _markHistoryDirty();
+                      },
               ),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   const Text('Soft Glow / Dreamy Bloom:',
-                      style: TextStyle(fontSize: 10, color: Colors.white70)),
+                      style: TextStyle(fontSize: 11.0, color: Colors.white70)),
                   Text(
                     '${(_softGlow * 100).round()}%',
                     style: const TextStyle(
-                      fontSize: 10,
+                      fontSize: 11.0,
                       fontWeight: FontWeight.bold,
                       fontFamily: 'Consolas',
                       color: Color(0xFFFDE047),
@@ -17043,17 +19964,20 @@ class _HomeScreenState extends State<HomeScreen>
                 activeColor: const Color(0xFFFACC15),
                 onChanged: _isProcessing
                     ? null
-                    : (v) => setState(() => _softGlow = v),
+                    : (v) {
+                        setState(() => _softGlow = v);
+                        _markHistoryDirty();
+                      },
               ),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   const Text('RGB Split (Chromatic Fringe):',
-                      style: TextStyle(fontSize: 10, color: Colors.white70)),
+                      style: TextStyle(fontSize: 11.0, color: Colors.white70)),
                   Text(
                     '${(_rgbSplit * 100).round()}%',
                     style: const TextStyle(
-                      fontSize: 10,
+                      fontSize: 11.0,
                       fontWeight: FontWeight.bold,
                       fontFamily: 'Consolas',
                       color: Color(0xFFF472B6),
@@ -17068,7 +19992,10 @@ class _HomeScreenState extends State<HomeScreen>
                 activeColor: const Color(0xFFEC4899),
                 onChanged: _isProcessing
                     ? null
-                    : (v) => setState(() => _rgbSplit = v),
+                    : (v) {
+                        setState(() => _rgbSplit = v);
+                        _markHistoryDirty();
+                      },
               ),
               Row(
                 children: [
@@ -17078,7 +20005,7 @@ class _HomeScreenState extends State<HomeScreen>
                   const Expanded(
                     child: Text(
                       'Live Preview + Auto-Included in Main Export',
-                      style: TextStyle(fontSize: 9.0, color: Color(0xFF86EFAC)),
+                      style: TextStyle(fontSize: 11.0, color: Color(0xFF86EFAC)),
                     ),
                   ),
                   if (_filmGrain > 0.01 || _softGlow > 0.01 || _rgbSplit > 0.01)
@@ -17093,7 +20020,7 @@ class _HomeScreenState extends State<HomeScreen>
                       child: const Text(
                         'Reset FX',
                         style: TextStyle(
-                          fontSize: 9.2,
+                          fontSize: 11.0,
                           fontWeight: FontWeight.bold,
                           color: Colors.redAccent,
                         ),
@@ -17104,6 +20031,7 @@ class _HomeScreenState extends State<HomeScreen>
             ],
           ),
           accent: const Color(0xFFEC4899),
+          onReset: _resetFilmFxGroup,
         ),
 
         // 3. SUBJECT-SAFE CINEMATIC BLACK BARS (TOP & BOTTOM ONLY)
@@ -17118,7 +20046,10 @@ class _HomeScreenState extends State<HomeScreen>
                 value: _cinematicBarsEnabled,
                 activeColor: const Color(0xFFA855F7),
                 enabled: !_isProcessing,
-                onChanged: (v) => setState(() => _cinematicBarsEnabled = v),
+                onChanged: (v) {
+                  _pushHistory();
+                  setState(() => _cinematicBarsEnabled = v);
+                },
               ),
               if (_cinematicBarsEnabled) ...[
                 const SizedBox(height: 5),
@@ -17126,11 +20057,11 @@ class _HomeScreenState extends State<HomeScreen>
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     const Text('Bar Thickness:',
-                        style: TextStyle(fontSize: 10, color: Colors.white70)),
+                        style: TextStyle(fontSize: 11.0, color: Colors.white70)),
                     Text(
                       '${(_cinematicBarsRatio * 100).round()}%',
                       style: const TextStyle(
-                        fontSize: 10,
+                        fontSize: 11.0,
                         fontWeight: FontWeight.bold,
                         fontFamily: 'Consolas',
                         color: Color(0xFFD8B4FE),
@@ -17151,7 +20082,7 @@ class _HomeScreenState extends State<HomeScreen>
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     const Text('Subject Framing (No Head Cut):',
-                        style: TextStyle(fontSize: 10, color: Colors.white70)),
+                        style: TextStyle(fontSize: 11.0, color: Colors.white70)),
                     Text(
                       _cinematicBarsFocus >= 0.45
                           ? 'Head Safe'
@@ -17159,7 +20090,7 @@ class _HomeScreenState extends State<HomeScreen>
                               ? 'Bottom'
                               : 'Center'),
                       style: const TextStyle(
-                        fontSize: 10,
+                        fontSize: 11.0,
                         fontWeight: FontWeight.bold,
                         color: Color(0xFF4ADE80),
                       ),
@@ -17190,7 +20121,7 @@ class _HomeScreenState extends State<HomeScreen>
                               decoration: BoxDecoration(
                                 color: (_cinematicBarsFocus - opt.val).abs() < 0.12
                                     ? const Color(0xFFA855F7).withAlpha(42)
-                                    : const Color(0xFF0B1120),
+                                    : StudioTheme.current.bgInput,
                                 borderRadius: BorderRadius.circular(5),
                                 border: Border.all(
                                   color: (_cinematicBarsFocus - opt.val).abs() < 0.12
@@ -17201,7 +20132,7 @@ class _HomeScreenState extends State<HomeScreen>
                               child: Text(
                                 opt.label,
                                 style: TextStyle(
-                                  fontSize: 8.8,
+                                  fontSize: 11.0,
                                   fontWeight:
                                       (_cinematicBarsFocus - opt.val).abs() < 0.12
                                           ? FontWeight.bold
@@ -17247,6 +20178,7 @@ class _HomeScreenState extends State<HomeScreen>
             ],
           ),
           accent: const Color(0xFFA855F7),
+          onReset: _resetCinematicBarsGroup,
         ),
 
         // 4. AUTO REMOVE SILENCE (JUMP-CUT)
@@ -17257,18 +20189,18 @@ class _HomeScreenState extends State<HomeScreen>
             children: [
               const Text(
                 'Automatically detects and cuts out dead silent pauses from talking-head or voiceover videos.',
-                style: TextStyle(fontSize: 9.5, color: Colors.white60),
+                style: TextStyle(fontSize: 11.0, color: Colors.white60),
               ),
               const SizedBox(height: 6),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   const Text('Silence Threshold:',
-                      style: TextStyle(fontSize: 10)),
+                      style: TextStyle(fontSize: 11.0)),
                   Text(
                     '${_silenceThresholdDb.round()} dB',
                     style: const TextStyle(
-                      fontSize: 10,
+                      fontSize: 11.0,
                       fontWeight: FontWeight.bold,
                       fontFamily: 'Consolas',
                       color: Color(0xFF4ADE80),
@@ -17290,11 +20222,11 @@ class _HomeScreenState extends State<HomeScreen>
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   const Text('Min Pause Length:',
-                      style: TextStyle(fontSize: 10)),
+                      style: TextStyle(fontSize: 11.0)),
                   Text(
                     '${_silenceMinDurSec.toStringAsFixed(1)}s',
                     style: const TextStyle(
-                      fontSize: 10,
+                      fontSize: 11.0,
                       fontWeight: FontWeight.bold,
                       fontFamily: 'Consolas',
                       color: Color(0xFF4ADE80),
@@ -17380,7 +20312,7 @@ class _HomeScreenState extends State<HomeScreen>
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            fontSize: 9.2,
+                            fontSize: 11.0,
                             fontWeight: FontWeight.bold,
                             color: isImg
                                 ? const Color(0xFFA5F3FC)
@@ -17394,7 +20326,7 @@ class _HomeScreenState extends State<HomeScreen>
               }(),
               const Text(
                 'Works on BOTH Photos/Images (converts to smooth 30fps video) AND Videos (documentary zoom/pan).',
-                style: TextStyle(fontSize: 9.2, color: Colors.white60),
+                style: TextStyle(fontSize: 11.0, color: Colors.white60),
               ),
               const SizedBox(height: 6),
               GridView.builder(
@@ -17426,7 +20358,7 @@ class _HomeScreenState extends State<HomeScreen>
                       decoration: BoxDecoration(
                         color: isSel
                             ? const Color(0xFFF59E0B).withAlpha(36)
-                            : const Color(0xFF0B1120),
+                            : StudioTheme.current.bgInput,
                         borderRadius: BorderRadius.circular(6),
                         border: Border.all(
                           color: isSel
@@ -17451,7 +20383,7 @@ class _HomeScreenState extends State<HomeScreen>
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontSize: 9.8,
+                                fontSize: 11.0,
                                 fontWeight:
                                     isSel ? FontWeight.bold : FontWeight.w500,
                                 color: isSel ? Colors.white : Colors.white70,
@@ -17469,11 +20401,11 @@ class _HomeScreenState extends State<HomeScreen>
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   const Text('Zoom Strength:',
-                      style: TextStyle(fontSize: 10)),
+                      style: TextStyle(fontSize: 11.0)),
                   Text(
                     '+${_kenBurnsAmount.round()}%',
                     style: const TextStyle(
-                      fontSize: 10,
+                      fontSize: 11.0,
                       fontWeight: FontWeight.bold,
                       fontFamily: 'Consolas',
                       color: Color(0xFFFBBF24),
@@ -17504,11 +20436,11 @@ class _HomeScreenState extends State<HomeScreen>
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
                           const Text('Image Motion Duration:',
-                              style: TextStyle(fontSize: 10)),
+                              style: TextStyle(fontSize: 11.0)),
                           Text(
                             '${(kbImg.endSec - kbImg.startSec).clamp(1.0, 60.0).toStringAsFixed(1)}s',
                             style: const TextStyle(
-                              fontSize: 10,
+                              fontSize: 11.0,
                               fontWeight: FontWeight.bold,
                               fontFamily: 'Consolas',
                               color: Color(0xFF22D3EE),
@@ -17577,7 +20509,7 @@ class _HomeScreenState extends State<HomeScreen>
                   Text(
                     'Playhead Position: ${_formatDuration(_currentPos)}',
                     style: const TextStyle(
-                      fontSize: 10,
+                      fontSize: 11.0,
                       fontWeight: FontWeight.bold,
                       fontFamily: 'Consolas',
                       color: Color(0xFF38BDF8),
@@ -17603,7 +20535,7 @@ class _HomeScreenState extends State<HomeScreen>
                             decoration: BoxDecoration(
                               color: (_freezeHoldSec - sec).abs() < 0.05
                                   ? const Color(0xFF38BDF8).withAlpha(38)
-                                  : const Color(0xFF0B1120),
+                                  : StudioTheme.current.bgInput,
                               borderRadius: BorderRadius.circular(5),
                               border: Border.all(
                                 color: (_freezeHoldSec - sec).abs() < 0.05
@@ -17614,7 +20546,7 @@ class _HomeScreenState extends State<HomeScreen>
                             child: Text(
                               '${sec.round()}s',
                               style: TextStyle(
-                                fontSize: 9.8,
+                                fontSize: 11.0,
                                 fontWeight: (_freezeHoldSec - sec).abs() < 0.05
                                     ? FontWeight.bold
                                     : FontWeight.w500,
@@ -17634,11 +20566,11 @@ class _HomeScreenState extends State<HomeScreen>
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   const Text('Hold Duration:',
-                      style: TextStyle(fontSize: 10)),
+                      style: TextStyle(fontSize: 11.0)),
                   Text(
                     '${_freezeHoldSec.toStringAsFixed(1)}s',
                     style: const TextStyle(
-                      fontSize: 10,
+                      fontSize: 11.0,
                       fontWeight: FontWeight.bold,
                       fontFamily: 'Consolas',
                       color: Color(0xFF7DD3FC),
@@ -17701,7 +20633,7 @@ class _HomeScreenState extends State<HomeScreen>
                             decoration: BoxDecoration(
                               color: _fadeColor == colOpt.id
                                   ? const Color(0xFF818CF8).withAlpha(42)
-                                  : const Color(0xFF0B1120),
+                                  : StudioTheme.current.bgInput,
                               borderRadius: BorderRadius.circular(5),
                               border: Border.all(
                                 color: _fadeColor == colOpt.id
@@ -17712,7 +20644,7 @@ class _HomeScreenState extends State<HomeScreen>
                             child: Text(
                               colOpt.label,
                               style: TextStyle(
-                                fontSize: 9.5,
+                                fontSize: 11.0,
                                 fontWeight: _fadeColor == colOpt.id
                                     ? FontWeight.bold
                                     : FontWeight.w500,
@@ -17732,11 +20664,11 @@ class _HomeScreenState extends State<HomeScreen>
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   const Text('Fade In (Start):',
-                      style: TextStyle(fontSize: 10)),
+                      style: TextStyle(fontSize: 11.0)),
                   Text(
                     '${_fadeInSec.toStringAsFixed(1)}s',
                     style: const TextStyle(
-                      fontSize: 10,
+                      fontSize: 11.0,
                       fontWeight: FontWeight.bold,
                       fontFamily: 'Consolas',
                       color: Color(0xFFA5B4FC),
@@ -17752,17 +20684,20 @@ class _HomeScreenState extends State<HomeScreen>
                 activeColor: const Color(0xFF818CF8),
                 onChanged: _isProcessing
                     ? null
-                    : (v) => setState(() => _fadeInSec = v),
+                    : (v) {
+                        setState(() => _fadeInSec = v);
+                        _markHistoryDirty();
+                      },
               ),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   const Text('Fade Out (End):',
-                      style: TextStyle(fontSize: 10)),
+                      style: TextStyle(fontSize: 11.0)),
                   Text(
                     '${_fadeOutSec.toStringAsFixed(1)}s',
                     style: const TextStyle(
-                      fontSize: 10,
+                      fontSize: 11.0,
                       fontWeight: FontWeight.bold,
                       fontFamily: 'Consolas',
                       color: Color(0xFFA5B4FC),
@@ -17778,7 +20713,10 @@ class _HomeScreenState extends State<HomeScreen>
                 activeColor: const Color(0xFF818CF8),
                 onChanged: _isProcessing
                     ? null
-                    : (v) => setState(() => _fadeOutSec = v),
+                    : (v) {
+                        setState(() => _fadeOutSec = v);
+                        _markHistoryDirty();
+                      },
               ),
               Padding(
                 padding: const EdgeInsets.only(bottom: 5),
@@ -17790,7 +20728,7 @@ class _HomeScreenState extends State<HomeScreen>
                     const Expanded(
                       child: Text(
                         'Live Preview + Auto-Included in Main Export',
-                        style: TextStyle(fontSize: 9.0, color: Color(0xFF86EFAC)),
+                        style: TextStyle(fontSize: 11.0, color: Color(0xFF86EFAC)),
                       ),
                     ),
                     if (_fadeInSec > 0.01 || _fadeOutSec > 0.01)
@@ -17804,7 +20742,7 @@ class _HomeScreenState extends State<HomeScreen>
                         child: const Text(
                           'Reset',
                           style: TextStyle(
-                            fontSize: 9.2,
+                            fontSize: 11.0,
                             fontWeight: FontWeight.bold,
                             color: Colors.redAccent,
                           ),
@@ -17834,6 +20772,7 @@ class _HomeScreenState extends State<HomeScreen>
             ],
           ),
           accent: const Color(0xFF818CF8),
+          onReset: _resetFadeGroup,
         ),
 
         // 8. AUTO RETENTION PUNCH-IN ZOOM (YOUTUBE RETENTION BOOST)
@@ -17844,7 +20783,7 @@ class _HomeScreenState extends State<HomeScreen>
             children: [
               const Text(
                 'Automatically alternates 100% <-> Zoomed shots every few seconds (Head-Safe) to keep YouTube & Reels viewers hooked.',
-                style: TextStyle(fontSize: 9.5, color: Colors.white60),
+                style: TextStyle(fontSize: 11.0, color: Colors.white60),
               ),
               const SizedBox(height: 6),
               Row(
@@ -17864,7 +20803,7 @@ class _HomeScreenState extends State<HomeScreen>
                             decoration: BoxDecoration(
                               color: (_punchZoomIntervalSec - sec).abs() < 0.1
                                   ? const Color(0xFFFB7185).withAlpha(40)
-                                  : const Color(0xFF0B1120),
+                                  : StudioTheme.current.bgInput,
                               borderRadius: BorderRadius.circular(5),
                               border: Border.all(
                                 color: (_punchZoomIntervalSec - sec).abs() < 0.1
@@ -17875,7 +20814,7 @@ class _HomeScreenState extends State<HomeScreen>
                             child: Text(
                               'Every ${sec.round()}s',
                               style: TextStyle(
-                                fontSize: 8.8,
+                                fontSize: 11.0,
                                 fontWeight:
                                     (_punchZoomIntervalSec - sec).abs() < 0.1
                                         ? FontWeight.bold
@@ -17896,11 +20835,11 @@ class _HomeScreenState extends State<HomeScreen>
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   const Text('Punch Zoom Depth:',
-                      style: TextStyle(fontSize: 10)),
+                      style: TextStyle(fontSize: 11.0)),
                   Text(
                     '${(100 + _punchZoomPercent).round()}%',
                     style: const TextStyle(
-                      fontSize: 10,
+                      fontSize: 11.0,
                       fontWeight: FontWeight.bold,
                       fontFamily: 'Consolas',
                       color: Color(0xFFFDA4AF),
@@ -18316,7 +21255,7 @@ class _HomeScreenState extends State<HomeScreen>
               ),
               const SizedBox(height: 6),
               Text('CRF: $_compressCrf',
-                  style: const TextStyle(fontSize: 10)),
+                  style: const TextStyle(fontSize: 11.0)),
               Slider(
                 value: _compressCrf.toDouble(),
                 min: 18,
@@ -18401,7 +21340,7 @@ class _HomeScreenState extends State<HomeScreen>
                 Expanded(
                   child: ChoiceChip(
                     label: const Center(
-                        child: Text('Logo', style: TextStyle(fontSize: 10.5))),
+                        child: Text('Logo', style: TextStyle(fontSize: 11.5))),
                     selected: !_isTextWatermark,
                     selectedColor: const Color(0xFF06B6D4),
                     onSelected: (_) =>
@@ -18412,7 +21351,7 @@ class _HomeScreenState extends State<HomeScreen>
                 Expanded(
                   child: ChoiceChip(
                     label: const Center(
-                        child: Text('Text', style: TextStyle(fontSize: 10.5))),
+                        child: Text('Text', style: TextStyle(fontSize: 11.5))),
                     selected: _isTextWatermark,
                     selectedColor: const Color(0xFFA855F7),
                     onSelected: (_) => setState(() => _isTextWatermark = true),
@@ -18785,4 +21724,93 @@ class _TransitionClipper extends CustomClipper<Path> {
   @override
   bool shouldReclip(covariant _TransitionClipper oldDelegate) =>
       oldDelegate.trId != trId || oldDelegate.progress != progress;
+}
+
+
+/// Phase 2 Feature 6: Non-destructive Safe-Zone & Composition Grid Overlay for Preview Player
+class _SafeZoneGuidePainter extends CustomPainter {
+  final String mode; // 'reels', 'youtube', 'thirds'
+
+  _SafeZoneGuidePainter({required this.mode});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+
+    if (mode == 'thirds') {
+      final gridPaint = Paint()
+        ..color = Colors.white.withAlpha(110)
+        ..strokeWidth = 1.0;
+      canvas.drawLine(Offset(w / 3, 0), Offset(w / 3, h), gridPaint);
+      canvas.drawLine(Offset(w * 2 / 3, 0), Offset(w * 2 / 3, h), gridPaint);
+      canvas.drawLine(Offset(0, h / 3), Offset(w, h / 3), gridPaint);
+      canvas.drawLine(Offset(0, h * 2 / 3), Offset(w, h * 2 / 3), gridPaint);
+      return;
+    }
+
+    if (mode == 'youtube') {
+      final actionPaint = Paint()
+        ..color = const Color(0xFF22D3EE).withAlpha(150)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.0;
+      final titlePaint = Paint()
+        ..color = const Color(0xFFFACC15).withAlpha(170)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.0;
+      canvas.drawRect(
+        Rect.fromLTRB(w * 0.035, h * 0.035, w * 0.965, h * 0.965),
+        actionPaint,
+      );
+      canvas.drawRect(
+        Rect.fromLTRB(w * 0.075, h * 0.075, w * 0.925, h * 0.925),
+        titlePaint,
+      );
+      // Bottom YouTube player progress bar danger strip
+      canvas.drawRect(
+        Rect.fromLTRB(0, h * 0.88, w, h),
+        Paint()..color = const Color(0xFFEF4444).withAlpha(42),
+      );
+      return;
+    }
+
+    if (mode == 'reels') {
+      final dangerFill = Paint()..color = const Color(0xFFEF4444).withAlpha(48);
+      final safeBorder = Paint()
+        ..color = const Color(0xFF22D3EE).withAlpha(195)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2;
+
+      // Top status / Following-ForYou bar (top 12%)
+      canvas.drawRect(Rect.fromLTRB(0, 0, w, h * 0.12), dangerFill);
+      // Bottom username, caption & audio ticker (bottom 22%)
+      canvas.drawRect(Rect.fromLTRB(0, h * 0.78, w, h), dangerFill);
+      // Right-side Like / Comment / Share / Remix buttons column (right 17%, middle-bottom)
+      canvas.drawRect(Rect.fromLTRB(w * 0.83, h * 0.44, w, h * 0.78), dangerFill);
+
+      // Safe content box outline
+      canvas.drawRect(
+        Rect.fromLTRB(w * 0.04, h * 0.12, w * 0.83, h * 0.78),
+        safeBorder,
+      );
+
+      final tp = TextPainter(
+        text: const TextSpan(
+          text: 'SAFE ZONE (REELS / SHORTS)',
+          style: TextStyle(
+            fontSize: 11.0,
+            fontWeight: FontWeight.bold,
+            color: Color(0xFF67E8F9),
+            backgroundColor: Color(0xAA000000),
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      tp.paint(canvas, Offset(w * 0.05, h * 0.13));
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _SafeZoneGuidePainter oldDelegate) =>
+      oldDelegate.mode != mode;
 }
