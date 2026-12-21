@@ -183,6 +183,10 @@ class TimelinePanel extends StatefulWidget {
   final void Function(TimelineMarker marker)? onEditMarker;
   final void Function(TimelineMarker marker)? onDeleteMarker;
   final void Function(List<String> preselectedLayerIds)? onNestLayers;
+  final void Function(List<String> clipIds, List<String> layerIds)?
+      onCreateClippingMask;
+  final void Function(String targetOrMaskId)? onReleaseClippingMask;
+  final VoidCallback? onOpenMultiCam;
   final void Function(int nestLayerIdx)? onUnnestLayer;
   final VoidCallback? onCopySelected;
   final VoidCallback? onPasteAtPlayhead;
@@ -305,6 +309,9 @@ class TimelinePanel extends StatefulWidget {
     this.onEditMarker,
     this.onDeleteMarker,
     this.onNestLayers,
+    this.onCreateClippingMask,
+    this.onReleaseClippingMask,
+    this.onOpenMultiCam,
     this.onUnnestLayer,
     this.onCopySelected,
     this.onPasteAtPlayhead,
@@ -1998,6 +2005,43 @@ class _TimelinePanelState extends State<TimelinePanel> {
         globalPos.dy + 1,
       ),
       items: [
+        if (widget.onCreateClippingMask != null &&
+            _multiSelectedLayerIds.any((lid) => widget.layers.any((l) =>
+                l.id == lid &&
+                (l.type == 'shape' || l.type == 'image' || l.type == 'text'))))
+          const PopupMenuItem(
+            value: 'create_clip_mask',
+            child: Row(children: [
+              Icon(Icons.filter_center_focus_rounded,
+                  size: 15, color: Color(0xFFEC4899)),
+              SizedBox(width: 8),
+              Text(
+                'Create Clipping Mask (Video Inside Layer)',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFFF472B6),
+                ),
+              ),
+            ]),
+          ),
+        if (widget.onReleaseClippingMask != null &&
+            EffectsStore.of(clip.id).hasClippingMask)
+          const PopupMenuItem(
+            value: 'release_clip_mask',
+            child: Row(children: [
+              Icon(Icons.link_off_rounded, size: 15, color: Color(0xFFF472B6)),
+              SizedBox(width: 8),
+              Text(
+                'Release Clipping Mask',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFFF472B6),
+                ),
+              ),
+            ]),
+          ),
         if (widget.onSynchronize != null) ...[
           PopupMenuItem(
             value: 'sync_dialog',
@@ -2178,6 +2222,17 @@ class _TimelinePanelState extends State<TimelinePanel> {
     );
     if (!mounted || choice == null || widget.isProcessing) return;
     switch (choice) {
+      case 'create_clip_mask':
+        final cIds = _multiSelectedClipIds.isNotEmpty
+            ? _multiSelectedClipIds.toList()
+            : <String>[clip.id];
+        final lIds = _multiSelectedLayerIds.toList();
+        _clearMultiSelection();
+        widget.onCreateClippingMask?.call(cIds, lIds);
+        break;
+      case 'release_clip_mask':
+        widget.onReleaseClippingMask?.call(clip.id);
+        break;
       case 'sync_dialog':
         final cIds = _multiSelectedClipIds.isNotEmpty
             ? _multiSelectedClipIds.toList()
@@ -2377,6 +2432,66 @@ class _TimelinePanelState extends State<TimelinePanel> {
                       color: Color(0xFF10B981))),
             ]),
           ),
+        if ((layer.type == 'shape' ||
+                layer.type == 'image' ||
+                layer.type == 'text') &&
+            widget.onReleaseClippingMask != null &&
+            EffectsStore.findTargetIdUsingMaskLayer(layer.id) != null)
+          const PopupMenuItem(
+            value: 'release_clip_mask',
+            child: Row(children: [
+              Icon(Icons.link_off_rounded, size: 15, color: Color(0xFFF472B6)),
+              SizedBox(width: 8),
+              Text(
+                'Release Clipping Mask',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFFF472B6),
+                ),
+              ),
+            ]),
+          )
+        else if ((layer.type == 'shape' ||
+                layer.type == 'image' ||
+                layer.type == 'text') &&
+            widget.onCreateClippingMask != null)
+          PopupMenuItem(
+            value: 'create_clip_mask',
+            child: Row(children: [
+              const Icon(Icons.filter_center_focus_rounded,
+                  size: 15, color: Color(0xFFEC4899)),
+              const SizedBox(width: 8),
+              Text(
+                _totalMultiSelected >= 2
+                    ? 'Create Clipping Mask (Selected Video Inside)'
+                    : 'Create Clipping Mask (Put Video Inside)',
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFFF472B6),
+                ),
+              ),
+            ]),
+          ),
+        if (layer.type == 'video' &&
+            widget.onReleaseClippingMask != null &&
+            EffectsStore.of(layer.id).hasClippingMask)
+          const PopupMenuItem(
+            value: 'release_clip_mask',
+            child: Row(children: [
+              Icon(Icons.link_off_rounded, size: 15, color: Color(0xFFF472B6)),
+              SizedBox(width: 8),
+              Text(
+                'Release Clipping Mask',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFFF472B6),
+                ),
+              ),
+            ]),
+          ),
         if (widget.onNestLayers != null &&
             _multiSelectedLayerIds.length >= 2 &&
             _multiSelectedLayerIds.contains(layer.id))
@@ -2517,7 +2632,17 @@ class _TimelinePanelState extends State<TimelinePanel> {
       ],
     );
     if (!mounted || choice == null || widget.isProcessing) return;
-    if (choice == 'remove_green_layer') {
+    if (choice == 'create_clip_mask') {
+      final cIds = _multiSelectedClipIds.toList();
+      final lIds = _multiSelectedLayerIds.isNotEmpty
+          ? _multiSelectedLayerIds.toList()
+          : <String>[layer.id];
+      if (!lIds.contains(layer.id)) lIds.add(layer.id);
+      _clearMultiSelection();
+      widget.onCreateClippingMask?.call(cIds, lIds);
+    } else if (choice == 'release_clip_mask') {
+      widget.onReleaseClippingMask?.call(layer.id);
+    } else if (choice == 'remove_green_layer') {
       widget.onRemoveLayerGreenScreen?.call(idx);
     } else if (choice == 'unnest') {
       widget.onUnnestLayer?.call(idx);
@@ -3285,6 +3410,49 @@ class _TimelinePanelState extends State<TimelinePanel> {
                               ),
                             ),
                           ],
+                          if (widget.onOpenMultiCam != null) ...[
+                            const SizedBox(width: 5),
+                            Tooltip(
+                              message:
+                                  'Multi-Cam Podcast Studio (2–4 Cameras + AI Auto-Switch • Zero-Lag Grid)',
+                              child: InkWell(
+                                onTap: widget.isProcessing
+                                    ? null
+                                    : widget.onOpenMultiCam,
+                                borderRadius: BorderRadius.circular(5),
+                                child: Container(
+                                  height: 20,
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 6.5),
+                                  decoration: BoxDecoration(
+                                    color:
+                                        const Color(0xFFA855F7).withAlpha(32),
+                                    borderRadius: BorderRadius.circular(5),
+                                    border: Border.all(
+                                      color: const Color(0xFFA855F7)
+                                          .withAlpha(135),
+                                    ),
+                                  ),
+                                  child: const Row(
+                                    children: [
+                                      Icon(Icons.grid_view_rounded,
+                                          size: 11,
+                                          color: Color(0xFFD8B4FE)),
+                                      SizedBox(width: 3.5),
+                                      Text(
+                                        'Multi-Cam',
+                                        style: TextStyle(
+                                          fontSize: 9.8,
+                                          fontWeight: FontWeight.bold,
+                                          color: Color(0xFFE9D5FF),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                           if (widget.onSynchronize != null) ...[
                             const SizedBox(width: 5),
                             PopupMenuButton<String>(
@@ -3531,6 +3699,42 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                     fontSize: 9.5,
                                                     fontWeight: FontWeight.bold,
                                                     color: Color(0xFF67E8F9))),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                  if (_totalMultiSelected >= 2 &&
+                                      widget.onCreateClippingMask != null &&
+                                      _multiSelectedLayerIds.any((lid) => widget.layers.any((l) =>
+                                          l.id == lid &&
+                                          (l.type == 'shape' ||
+                                              l.type == 'image' ||
+                                              l.type == 'text')))) ...[
+                                    const SizedBox(width: 5),
+                                    Tooltip(
+                                      message:
+                                          'Create Photoshop-Style Clipping Mask (Put Video Inside Selected Shape / Image / Text)',
+                                      child: InkWell(
+                                        onTap: widget.isProcessing
+                                            ? null
+                                            : () {
+                                                final cIds = _multiSelectedClipIds.toList();
+                                                final lIds = _multiSelectedLayerIds.toList();
+                                                _clearMultiSelection();
+                                                widget.onCreateClippingMask!(cIds, lIds);
+                                              },
+                                        child: const Row(
+                                          children: [
+                                            Icon(Icons.filter_center_focus_rounded,
+                                                size: 12,
+                                                color: Color(0xFFEC4899)),
+                                            SizedBox(width: 2),
+                                            Text('Clip Mask',
+                                                style: TextStyle(
+                                                    fontSize: 9.5,
+                                                    fontWeight: FontWeight.bold,
+                                                    color: Color(0xFFF472B6))),
                                           ],
                                         ),
                                       ),
@@ -8836,7 +9040,11 @@ class _TimelinePanelState extends State<TimelinePanel> {
                         child: Text(
                           isNest
                               ? '${layer.name} (${layer.nestedChildren.length} layers)'
-                              : layer.name,
+                              : (EffectsStore.findTargetIdUsingMaskLayer(layer.id) != null
+                                  ? '↳ MASK • ${layer.name}'
+                                  : (EffectsStore.of(layer.id).hasClippingMask
+                                      ? '◰ ${layer.name}'
+                                      : layer.name)),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
