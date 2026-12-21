@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -111,20 +112,24 @@ class TimelinePanel extends StatefulWidget {
   final String activeCaptionTrackId;
   final List<TimelineMarker> markers;
   final String? previewPath;
+  final String? sequenceId;
+  final int projectResetToken;
   final Duration currentPos;
+  final ValueListenable<Duration>? playheadPosListenable;
   final Duration totalDur;
   final double totalSec;
   final bool isPlaying;
   final bool isProcessing;
   final double pixelsPerSecond;
   final String selectedTransition;
-  final Map<int, String> perCutTransitions;
-  final Map<int, double> perCutDurations;
-  final int selectedCutIndex;
+  final Map<String, String> cutTransitionsByClipId;
+  final Map<String, double> cutDurationsByClipId;
+  final String? selectedCutClipId;
   final bool isDraggingTransition;
-  final void Function(int cutIdx, String transitionId)? onDropCutTransition;
-  final void Function(int cutIdx)? onSelectCutTransition;
-  final void Function(int cutIdx)? onRemoveCutTransition;
+  final void Function(String leftClipId, String transitionId)?
+      onDropCutTransition;
+  final void Function(String leftClipId)? onSelectCutTransition;
+  final void Function(String leftClipId)? onRemoveCutTransition;
 
   final bool canUndo;
   final bool canRedo;
@@ -236,16 +241,19 @@ class TimelinePanel extends StatefulWidget {
     this.activeCaptionTrackId = 'C1',
     this.markers = const [],
     required this.previewPath,
+    this.sequenceId,
+    this.projectResetToken = 0,
     required this.currentPos,
+    this.playheadPosListenable,
     required this.totalDur,
     required this.totalSec,
     required this.isPlaying,
     required this.isProcessing,
     required this.pixelsPerSecond,
     required this.selectedTransition,
-    this.perCutTransitions = const {},
-    this.perCutDurations = const {},
-    this.selectedCutIndex = 0,
+    this.cutTransitionsByClipId = const {},
+    this.cutDurationsByClipId = const {},
+    this.selectedCutClipId,
     this.isDraggingTransition = false,
     this.onDropCutTransition,
     this.onSelectCutTransition,
@@ -569,6 +577,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
   }
 
   bool _nudgeSelectedByFrames(int frames) {
+    if (widget.isProcessing) return false;
     final fps = widget.fps > 1.0 ? widget.fps : 30.0;
     final deltaSec = frames / fps;
 
@@ -813,10 +822,41 @@ class _TimelinePanelState extends State<TimelinePanel> {
     });
   }
 
+  void _onExternalPlayheadChanged() {
+    if (!mounted || _scrubSec != null) return;
+    final dur = widget.playheadPosListenable?.value ?? widget.currentPos;
+    final liveSec = dur.inMilliseconds / 1000.0;
+    if ((_playheadSecNotifier.value - liveSec).abs() > 0.0005) {
+      _playheadSecNotifier.value = liveSec;
+    }
+    _autoFollowPlayhead(liveSec);
+  }
+
+  void _autoFollowPlayhead(double liveSec) {
+    if (widget.isPlaying &&
+        _followPlayhead &&
+        _scrubSec == null &&
+        _horizontalCtrl.hasClients) {
+      final pps = widget.pixelsPerSecond.clamp(_minPps, _maxPps);
+      final playheadX = liveSec * pps;
+      final offset = _horizontalCtrl.offset;
+      final viewW = _horizontalCtrl.position.viewportDimension;
+      if (playheadX > offset + viewW - 36.0 || playheadX < offset) {
+        final target = (playheadX - viewW * 0.15)
+            .clamp(0.0, _horizontalCtrl.position.maxScrollExtent)
+            .toDouble();
+        _horizontalCtrl.jumpTo(target);
+      }
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     _attachController(widget.controller);
+    widget.playheadPosListenable?.addListener(_onExternalPlayheadChanged);
+    final initDur = widget.playheadPosListenable?.value ?? widget.currentPos;
+    _playheadSecNotifier.value = initDur.inMilliseconds / 1000.0;
     HardwareKeyboard.instance.addHandler(_handleTimelineKey);
     _horizontalCtrl.addListener(_onHorizontalScroll);
   }
@@ -841,15 +881,24 @@ class _TimelinePanelState extends State<TimelinePanel> {
       oldWidget.controller?._detach(this);
       _attachController(widget.controller);
     }
+    if (oldWidget.playheadPosListenable != widget.playheadPosListenable) {
+      oldWidget.playheadPosListenable?.removeListener(_onExternalPlayheadChanged);
+      widget.playheadPosListenable?.addListener(_onExternalPlayheadChanged);
+    }
 
-    final liveSec = _scrubSec ?? (widget.currentPos.inMilliseconds / 1000.0);
+    final srcDur = widget.playheadPosListenable?.value ?? widget.currentPos;
+    final liveSec = _scrubSec ?? (srcDur.inMilliseconds / 1000.0);
     if ((_playheadSecNotifier.value - liveSec).abs() > 0.0005) {
       _playheadSecNotifier.value = liveSec;
     }
 
-    // Reset local track states when switching to a different project/sequence
-    final switchedProject = oldWidget.previewPath != widget.previewPath &&
-        widget.previewPath != null;
+    // Reset local track states ONLY when switching sequence or resetting/loading a project
+    // (NOT when playback moves across different V1 clips!)
+    final switchedProject =
+        oldWidget.projectResetToken != widget.projectResetToken ||
+            (widget.sequenceId != null &&
+                oldWidget.sequenceId != null &&
+                oldWidget.sequenceId != widget.sequenceId);
     if (switchedProject) {
       _lockedTracks.clear();
       _mutedAudioTracks.clear();
@@ -885,26 +934,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
     }
 
     // Auto-Scroll Playhead Page-Follow during playback
-    if (widget.isPlaying &&
-        _followPlayhead &&
-        _scrubSec == null &&
-        _horizontalCtrl.hasClients) {
-      final pps = widget.pixelsPerSecond.clamp(_minPps, _maxPps);
-      final playheadX = liveSec * pps;
-      final offset = _horizontalCtrl.offset;
-      final viewW = _horizontalCtrl.position.viewportDimension;
-      if (playheadX > offset + viewW - 36.0 || playheadX < offset) {
-        final target = (playheadX - viewW * 0.15)
-            .clamp(0.0, _horizontalCtrl.position.maxScrollExtent)
-            .toDouble();
-        _horizontalCtrl.jumpTo(target);
-      }
-    }
+    _autoFollowPlayhead(liveSec);
   }
 
   @override
   void dispose() {
     widget.controller?._detach(this);
+    widget.playheadPosListenable?.removeListener(_onExternalPlayheadChanged);
     _horizontalCtrl.removeListener(_onHorizontalScroll);
     HardwareKeyboard.instance.removeHandler(_handleTimelineKey);
     _horizontalCtrl.dispose();
@@ -1157,6 +1193,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
 
   /// Triggers Ripple Delete on currently selected unlocked clip or layer (Shift+Delete)
   bool _triggerRippleDeleteCurrent() {
+    if (widget.isProcessing) return false;
     if (widget.selectedClipId != null && widget.onRippleDeleteClip != null) {
       for (final c in widget.clips) {
         if (c.id == widget.selectedClipId && !_isClipLockedForEdit(c)) {
@@ -2277,6 +2314,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
           ..clear()
           ..addAll(widget.captions.map((c) => c.id));
       });
+    } else if (widget.isProcessing) {
+      return;
     } else if (choice == 'delete_multi') {
       _deleteMultiSelected();
     } else if (choice == 'delete') {
@@ -2477,7 +2516,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
         ),
       ],
     );
-    if (!mounted || choice == null) return;
+    if (!mounted || choice == null || widget.isProcessing) return;
     if (choice == 'remove_green_layer') {
       widget.onRemoveLayerGreenScreen?.call(idx);
     } else if (choice == 'unnest') {
@@ -2564,6 +2603,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
     if (!mounted || choice == null) return;
     if (choice == 'jump') {
       widget.onSeek(marker.timeSec);
+    } else if (widget.isProcessing) {
+      return;
     } else if (choice == 'edit') {
       widget.onEditMarker?.call(marker);
     } else if (choice == 'delete') {
@@ -2631,7 +2672,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
         widget.captions.isNotEmpty ||
         extraCapTrackCount > 0 ||
         widget.clips.length > 1 ||
-        widget.perCutTransitions.isNotEmpty;
+        widget.cutTransitionsByClipId.isNotEmpty;
     final exportBadgeCount = realLayerCount +
         (widget.captions.isNotEmpty ? 1 : 0) +
         extraCapTrackCount +
@@ -6261,6 +6302,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
                           if (!mounted || choice == null) return;
                           if (choice == 'jump') {
                             widget.onSeek(cap.startSec + 0.05);
+                          } else if (widget.isProcessing) {
+                            return;
                           } else if (choice == 'delete_cap') {
                             widget.onDeleteExtraCaption?.call(track.id, cap);
                           } else if (choice == 'delete_track') {
@@ -6896,6 +6939,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
     BuildContext context,
     Offset globalPos,
     int cutIdx,
+    String leftClipId,
     String? assignedId,
   ) async {
     final choice = await showMenu<String>(
@@ -6960,11 +7004,11 @@ class _TimelinePanelState extends State<TimelinePanel> {
     );
     if (!mounted || choice == null || widget.isProcessing) return;
     if (choice == 'edit') {
-      widget.onSelectCutTransition?.call(cutIdx);
+      widget.onSelectCutTransition?.call(leftClipId);
     } else if (choice == 'remove') {
-      widget.onRemoveCutTransition?.call(cutIdx);
+      widget.onRemoveCutTransition?.call(leftClipId);
     } else if (choice.startsWith('set_')) {
-      widget.onDropCutTransition?.call(cutIdx, choice.substring(4));
+      widget.onDropCutTransition?.call(leftClipId, choice.substring(4));
     }
   }
 
@@ -6983,8 +7027,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
     for (int i = 0; i < sorted.length - 1; i++) {
       final clipA = sorted[i];
       final clipB = sorted[i + 1];
+      final leftClipId = clipA.id;
       final gapSec = clipB.startSec - clipA.endSec;
-      final assignedRaw = widget.perCutTransitions[i];
+      final assignedRaw = widget.cutTransitionsByClipId[leftClipId];
       final hasAssigned =
           assignedRaw != null && assignedRaw.isNotEmpty && assignedRaw != 'none';
       if (gapSec > 2.5 && !hasAssigned) continue;
@@ -6994,8 +7039,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
               : clipA.endSec;
       if (!_isVisibleInViewport(seamSec - 1.0, seamSec + 1.0, pps)) continue;
       final seamX = (seamSec * pps).clamp(0.0, timelineWidth).toDouble();
-      final cutDur = widget.perCutDurations[i] ?? 1.0;
-      final isSelectedCut = widget.selectedCutIndex == i && hasAssigned;
+      final cutDur = widget.cutDurationsByClipId[leftClipId] ?? 1.0;
+      final isSelectedCut =
+          widget.selectedCutClipId == leftClipId && hasAssigned;
 
       // Compact top-pill when idle so V1 clip left/right resize handles are 100% unobstructed;
       // expands automatically to 64px wide when dragging a transition!
@@ -7022,7 +7068,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
             onAcceptWithDetails: (details) {
               final trId = details.data.replaceFirst('transition:', '').trim();
               if (trId.isNotEmpty) {
-                widget.onDropCutTransition?.call(i, trId);
+                widget.onDropCutTransition?.call(leftClipId, trId);
               }
             },
             builder: (ctx, candidateData, rejectedData) {
@@ -7043,13 +7089,14 @@ class _TimelinePanelState extends State<TimelinePanel> {
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTap: () {
-                      widget.onSelectCutTransition?.call(i);
+                      widget.onSelectCutTransition?.call(leftClipId);
                       widget.onSeek((seamSec - 1.2).clamp(0.0, 359999.0).toDouble());
                     },
                     onSecondaryTapUp: (d) => _showCutTransitionContextMenu(
                       context,
                       d.globalPosition,
                       i,
+                      leftClipId,
                       hasAssigned ? assignedRaw : null,
                     ),
                     child: Center(
