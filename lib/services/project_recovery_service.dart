@@ -3,6 +3,23 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'ffmpeg_service.dart';
 
+class AutosaveVersionEntry {
+  final String path;
+  final DateTime savedAt;
+  final int sizeBytes;
+
+  const AutosaveVersionEntry({
+    required this.path,
+    required this.savedAt,
+    required this.sizeBytes,
+  });
+
+  String get formattedSize {
+    if (sizeBytes < 1024) return '${sizeBytes}B';
+    return '${(sizeBytes / 1024).toStringAsFixed(1)} KB';
+  }
+}
+
 class RecentProjectEntry {
   final String name;
   final String path;
@@ -29,13 +46,17 @@ class RecentProjectEntry {
       );
 }
 
-/// Handles Auto-Save Crash Recovery, Recent Projects History, and 1-Click 720p Proxies.
+/// Handles Auto-Save Crash Recovery, Recent Projects History, Protected Working SRT Copies, and 1-Click 720p Proxies.
 class ProjectRecoveryService {
   static final Map<String, String> _proxyToOriginal = {};
   static final Map<String, String> _originalToProxy = {};
+  static bool _proxyMapLoaded = false;
+
+  static final Map<String, String> _workingSrtToOriginal = {};
 
   static String get _appDataRoot {
     final appData = Platform.environment['LOCALAPPDATA'] ??
+        Platform.environment['HOME'] ??
         Platform.environment['USERPROFILE'] ??
         Directory.systemTemp.path;
     final dir = p.join(appData, 'FFmpegStudioPro');
@@ -44,12 +65,140 @@ class ProjectRecoveryService {
   }
 
   static String get autosavePath => p.join(_appDataRoot, 'autosave.ffproj');
+  static String get _autosaveHistoryDirPath {
+    final dir = p.join(_appDataRoot, 'autosaves');
+    Directory(dir).createSync(recursive: true);
+    return dir;
+  }
+
+  /// Writes main autosave.ffproj AND stores up to 5 rolling timestamped history snapshots.
+  static Future<void> saveAutosaveSnapshot(
+    Future<void> Function(String targetPath) writer, {
+    int maxVersions = 5,
+  }) async {
+    await writer(autosavePath);
+    try {
+      final histDir = Directory(_autosaveHistoryDirPath);
+      final stamp = DateTime.now().millisecondsSinceEpoch;
+      final versionPath = p.join(histDir.path, 'autosave_v_$stamp.ffproj');
+      await File(autosavePath).copy(versionPath);
+
+      final existing = histDir
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.toLowerCase().endsWith('.ffproj'))
+          .toList()
+        ..sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
+      if (existing.length > maxVersions) {
+        for (int i = maxVersions; i < existing.length; i++) {
+          try {
+            existing[i].deleteSync();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// Returns all available Auto-Save history versions (newest first).
+  static List<AutosaveVersionEntry> listAutosaveVersions() {
+    final results = <AutosaveVersionEntry>[];
+    try {
+      final histDir = Directory(_autosaveHistoryDirPath);
+      if (histDir.existsSync()) {
+        for (final ent in histDir.listSync().whereType<File>()) {
+          if (!ent.path.toLowerCase().endsWith('.ffproj')) continue;
+          final len = ent.lengthSync();
+          if (len > 20) {
+            results.add(AutosaveVersionEntry(
+              path: ent.path,
+              savedAt: ent.lastModifiedSync(),
+              sizeBytes: len,
+            ));
+          }
+        }
+      }
+      final mainFile = File(autosavePath);
+      if (mainFile.existsSync() && mainFile.lengthSync() > 20) {
+        final mainMod = mainFile.lastModifiedSync();
+        final alreadyNear = results.any(
+            (e) => (e.savedAt.difference(mainMod).inSeconds).abs() <= 2);
+        if (!alreadyNear) {
+          results.add(AutosaveVersionEntry(
+            path: mainFile.path,
+            savedAt: mainMod,
+            sizeBytes: mainFile.lengthSync(),
+          ));
+        }
+      }
+      results.sort((a, b) => b.savedAt.compareTo(a.savedAt));
+    } catch (_) {}
+    return results;
+  }
   static String get _recentFilePath =>
       p.join(_appDataRoot, 'recent_projects.json');
+  static String get _proxyMapFilePath => p.join(_appDataRoot, 'proxy_map.json');
   static String get _proxiesDirPath {
     final dir = p.join(_appDataRoot, 'proxies');
     Directory(dir).createSync(recursive: true);
     return dir;
+  }
+
+  static String get _workingSrtDirPath {
+    final dir = p.join(_appDataRoot, 'working_srt');
+    Directory(dir).createSync(recursive: true);
+    return dir;
+  }
+
+  static void _ensureProxyMapLoaded() {
+    if (_proxyMapLoaded) return;
+    _proxyMapLoaded = true;
+    try {
+      final f = File(_proxyMapFilePath);
+      if (!f.existsSync()) return;
+      final decoded = jsonDecode(f.readAsStringSync(encoding: utf8));
+      if (decoded is Map) {
+        decoded.forEach((proxy, orig) {
+          final pStr = proxy.toString();
+          final oStr = orig.toString();
+          if (pStr.isNotEmpty &&
+              oStr.isNotEmpty &&
+              File(pStr).existsSync() &&
+              File(oStr).existsSync()) {
+            _proxyToOriginal[pStr] = oStr;
+            _originalToProxy[oStr] = pStr;
+          }
+        });
+      }
+    } catch (_) {}
+  }
+
+  static void _persistProxyMap() {
+    try {
+      File(_proxyMapFilePath).writeAsStringSync(
+        const JsonEncoder.withIndent('  ').convert(_proxyToOriginal),
+        encoding: utf8,
+      );
+    } catch (_) {}
+  }
+
+  /// Copies an imported external `.srt` into a safe working folder so timeline edits
+  /// NEVER overwrite the user's original `.srt` on disk unless they explicitly click Save SRT!
+  static Future<String> createWorkingSrtCopy(String originalSrtPath) async {
+    final workingDir = _workingSrtDirPath;
+    if (p.isWithin(workingDir, originalSrtPath)) {
+      return originalSrtPath;
+    }
+    final safeHash = originalSrtPath.hashCode.abs();
+    final base = p.basenameWithoutExtension(originalSrtPath);
+    final workingPath = p.join(workingDir, '${base}_work_$safeHash.srt');
+    await File(originalSrtPath).copy(workingPath);
+    _workingSrtToOriginal[workingPath] = originalSrtPath;
+    return workingPath;
+  }
+
+  static String? resolveOriginalSrtPath(String? workingPath) {
+    if (workingPath == null || workingPath.isEmpty) return null;
+    return _workingSrtToOriginal[workingPath];
   }
 
   static bool hasAutosave() {
@@ -139,8 +288,9 @@ class ProjectRecoveryService {
   }
 
   /// Generates a fast, lightweight 720p H.264 proxy for smooth editing on Core i5 laptops.
-  /// Original high-res file is automatically remembered for final export!
+  /// Original high-res file is automatically remembered (and persisted) for final export!
   static Future<String> createProxy720p(String originalPath) async {
+    _ensureProxyMapLoaded();
     final existing = _originalToProxy[originalPath];
     if (existing != null && File(existing).existsSync()) return existing;
 
@@ -176,9 +326,12 @@ class ProjectRecoveryService {
 
     _proxyToOriginal[proxyPath] = originalPath;
     _originalToProxy[originalPath] = proxyPath;
+    _persistProxyMap();
     return proxyPath;
   }
 
-  static String resolveOriginalForExport(String path) =>
-      _proxyToOriginal[path] ?? path;
+  static String resolveOriginalForExport(String path) {
+    _ensureProxyMapLoaded();
+    return _proxyToOriginal[path] ?? path;
+  }
 }
