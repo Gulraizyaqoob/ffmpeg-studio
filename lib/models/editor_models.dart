@@ -706,10 +706,27 @@ class ProjectSnapshot {
   final List<CaptionTrackData> extraCaptionTracks;
   final String activeCaptionTrackId;
   final List<TimelineMarker> markers;
+  final Map<String, String> cutTransitionsByClipId;
+  final Map<String, double> cutDurationsByClipId;
   final double brightness;
   final double contrast;
   final double saturation;
+  final double warmth;
+  final double vignette;
+  final double sharpen;
+  final double filmGrain;
+  final double softGlow;
+  final double rgbSplit;
   final String selectedColorPreset;
+  final String? customLutPath;
+  final String? selectedBuiltInLutId;
+  final double lutIntensity;
+  final bool cinematicBarsEnabled;
+  final double cinematicBarsRatio;
+  final double cinematicBarsFocus;
+  final double fadeInSec;
+  final double fadeOutSec;
+  final String fadeColor;
   final String aspectRatioMode;
   final String aspectFitMode;
   final bool autoDucking;
@@ -725,10 +742,27 @@ class ProjectSnapshot {
     List<CaptionTrackData>? extraCaptionTracks,
     this.activeCaptionTrackId = 'C1',
     List<TimelineMarker>? markers,
+    Map<String, String>? cutTransitionsByClipId,
+    Map<String, double>? cutDurationsByClipId,
     required this.brightness,
     required this.contrast,
     required this.saturation,
+    this.warmth = 0.0,
+    this.vignette = 0.0,
+    this.sharpen = 0.0,
+    this.filmGrain = 0.0,
+    this.softGlow = 0.0,
+    this.rgbSplit = 0.0,
     this.selectedColorPreset = 'Default (Reset)',
+    this.customLutPath,
+    this.selectedBuiltInLutId,
+    this.lutIntensity = 1.0,
+    this.cinematicBarsEnabled = false,
+    this.cinematicBarsRatio = 0.10,
+    this.cinematicBarsFocus = 0.80,
+    this.fadeInSec = 0.0,
+    this.fadeOutSec = 0.0,
+    this.fadeColor = 'black',
     this.aspectRatioMode = 'auto',
     this.aspectFitMode = 'fit',
     this.autoDucking = true,
@@ -737,7 +771,11 @@ class ProjectSnapshot {
         rawCaptions = rawCaptions ?? const [],
         captionStyle = captionStyle ?? CaptionTrackStyle(),
         extraCaptionTracks = extraCaptionTracks ?? const [],
-        markers = markers ?? const [];
+        markers = markers ?? const [],
+        cutTransitionsByClipId =
+            Map<String, String>.from(cutTransitionsByClipId ?? const {}),
+        cutDurationsByClipId =
+            Map<String, double>.from(cutDurationsByClipId ?? const {});
 
   String signatureJson() => jsonEncode({
         'clips': clips.map((c) => c.toJson()).toList(),
@@ -749,10 +787,27 @@ class ProjectSnapshot {
         'extraTracks': extraCaptionTracks.map((t) => t.toJson()).toList(),
         'activeTrack': activeCaptionTrackId,
         'markers': markers.map((m) => m.toJson()).toList(),
+        'cutTr': cutTransitionsByClipId,
+        'cutDur': cutDurationsByClipId,
         'b': brightness,
         'c': contrast,
         's': saturation,
+        'w': warmth,
+        'v': vignette,
+        'sh': sharpen,
+        'fg': filmGrain,
+        'sg': softGlow,
+        'rgb': rgbSplit,
         'cp': selectedColorPreset,
+        'lut': customLutPath,
+        'blut': selectedBuiltInLutId,
+        'luti': lutIntensity,
+        'cb': cinematicBarsEnabled,
+        'cbh': cinematicBarsRatio,
+        'cbf': cinematicBarsFocus,
+        'fi': fadeInSec,
+        'fo': fadeOutSec,
+        'fc': fadeColor,
         'ar': aspectRatioMode,
         'af': aspectFitMode,
         'ad': autoDucking,
@@ -760,7 +815,7 @@ class ProjectSnapshot {
       });
 }
 
-/// Save & Load .ffproj Project Files
+/// Save & Load .ffproj Project Files (Complete Project State + Atomic Write)
 class ProjectFileService {
   static JsonMap layerToJson(TimelineLayer l) => {
         'id': l.id,
@@ -782,6 +837,9 @@ class ProjectFileService {
         'lineSpacing': l.lineSpacing,
         'bgOpacity': l.bgOpacity,
         'isBold': l.isBold,
+        'trackLane': l.trackLane,
+        'sourceOffsetSec': l.sourceOffsetSec,
+        'sourceDurationSec': l.sourceDurationSec,
         if (l.nestedChildren.isNotEmpty)
           'nestedChildren': l.nestedChildren.map(layerToJson).toList(),
       };
@@ -800,18 +858,25 @@ class ProjectFileService {
       position: j['position'] ?? 'center',
       size: (j['size'] ?? 48) is int ? j['size'] : (j['size'] as num).round(),
       color: j['color'] ?? 'white',
-      fontPath: j['fontPath'] ?? r'C:\Windows\Fonts\arial.ttf',
+      fontPath: j['fontPath'] ?? FFmpegService.defaultFontPath,
       align: j['align'] ?? 'center',
       textCase: j['textCase'] ?? 'normal',
       letterSpacing: (j['letterSpacing'] ?? 0.0).toDouble(),
       lineSpacing: (j['lineSpacing'] ?? 1.2).toDouble(),
       bgOpacity: (j['bgOpacity'] ?? 0.55).toDouble(),
       isBold: j['isBold'] ?? true,
+      trackLane: j['trackLane'] is num ? (j['trackLane'] as num).round() : null,
       nestedChildren: nestedList,
     );
     l.xPos = (j['xPos'] ?? 0.5).toDouble();
     l.yPos = (j['yPos'] ?? 0.5).toDouble();
     l.isVisible = j['isVisible'] ?? true;
+    if (j['sourceOffsetSec'] is num) {
+      l.sourceOffsetSec = (j['sourceOffsetSec'] as num).toDouble();
+    }
+    if (j['sourceDurationSec'] is num) {
+      l.sourceDurationSec = (j['sourceDurationSec'] as num).toDouble();
+    }
     return l;
   }
 
@@ -821,45 +886,131 @@ class ProjectFileService {
     required List<TimelineLayer> layers,
     required Map<String, LayerStyle> layerStyles,
     List<CaptionItem> captions = const [],
+    List<CaptionItem> rawCaptions = const [],
     CaptionTrackStyle? captionStyle,
     List<CaptionTrackData> extraCaptionTracks = const [],
+    String activeCaptionTrackId = 'C1',
+    int maxWordsPerCaption = 4,
+    String? activeSrtPath,
     List<TimelineMarker> markers = const [],
+    Map<String, String> cutTransitionsByClipId = const {},
+    Map<String, double> cutDurationsByClipId = const {},
     required double brightness,
     required double contrast,
     required double saturation,
+    double warmth = 0.0,
+    double vignette = 0.0,
+    double sharpen = 0.0,
+    double filmGrain = 0.0,
+    double softGlow = 0.0,
+    double rgbSplit = 0.0,
+    String selectedColorPreset = 'Default (Reset)',
+    String? customLutPath,
+    String? selectedBuiltInLutId,
+    double lutIntensity = 1.0,
+    bool cinematicBarsEnabled = false,
+    double cinematicBarsRatio = 0.10,
+    double cinematicBarsFocus = 0.80,
+    double fadeInSec = 0.0,
+    double fadeOutSec = 0.0,
+    String fadeColor = 'black',
+    String aspectRatioMode = 'auto',
+    String aspectFitMode = 'fit',
+    bool autoDucking = true,
+    List<JsonMap> sequencesData = const [],
+    int activeSequenceIndex = 0,
+    List<JsonMap> mediaPoolData = const [],
   }) async {
     final data = {
-      'version': 3,
+      'version': 4,
       'savedAt': DateTime.now().toIso8601String(),
       'clips': clips.map((c) => c.toJson()).toList(),
       'layers': layers.map(layerToJson).toList(),
       'layerStyles': layerStyles.map((k, v) => MapEntry(k, v.toJson())),
       'captions': captions.map((c) => c.toJson()).toList(),
+      'rawCaptions': rawCaptions.map((c) => c.toJson()).toList(),
       'captionStyle': (captionStyle ?? CaptionTrackStyle()).toJson(),
       'extraCaptionTracks': extraCaptionTracks.map((t) => t.toJson()).toList(),
+      'activeCaptionTrackId': activeCaptionTrackId,
+      'maxWordsPerCaption': maxWordsPerCaption,
+      'activeSrtPath': activeSrtPath,
       'markers': markers.map((m) => m.toJson()).toList(),
+      'cutTransitionsByClipId': cutTransitionsByClipId,
+      'cutDurationsByClipId': cutDurationsByClipId,
       'color': {
         'brightness': brightness,
         'contrast': contrast,
         'saturation': saturation,
+        'warmth': warmth,
+        'vignette': vignette,
+        'sharpen': sharpen,
+        'filmGrain': filmGrain,
+        'softGlow': softGlow,
+        'rgbSplit': rgbSplit,
+        'selectedColorPreset': selectedColorPreset,
+        'customLutPath': customLutPath,
+        'selectedBuiltInLutId': selectedBuiltInLutId,
+        'lutIntensity': lutIntensity,
       },
+      'effects': {
+        'cinematicBarsEnabled': cinematicBarsEnabled,
+        'cinematicBarsRatio': cinematicBarsRatio,
+        'cinematicBarsFocus': cinematicBarsFocus,
+        'fadeInSec': fadeInSec,
+        'fadeOutSec': fadeOutSec,
+        'fadeColor': fadeColor,
+      },
+      'projectSettings': {
+        'aspectRatioMode': aspectRatioMode,
+        'aspectFitMode': aspectFitMode,
+        'autoDucking': autoDucking,
+      },
+      'sequences': sequencesData,
+      'activeSequenceIndex': activeSequenceIndex,
+      'mediaPool': mediaPoolData,
     };
-    await File(filePath)
-        .writeAsString(const JsonEncoder.withIndent('  ').convert(data));
+
+    final targetFile = File(filePath);
+    await targetFile.parent.create(recursive: true);
+    final tmpFile = File('$filePath.tmp');
+    await tmpFile.writeAsString(
+      const JsonEncoder.withIndent('  ').convert(data),
+      encoding: utf8,
+      flush: true,
+    );
+    if (await targetFile.exists()) {
+      await targetFile.delete();
+    }
+    await tmpFile.rename(filePath);
   }
 
   static Future<JsonMap> loadProject(String filePath) async {
-    final raw = await File(filePath).readAsString();
+    final raw = await File(filePath).readAsString(encoding: utf8);
     final decoded = jsonDecode(raw) as JsonMap;
 
-    final clipsList = (decoded['clips'] as List<dynamic>? ?? [])
+    final missingFiles = <String>[];
+    final rawClips = (decoded['clips'] as List<dynamic>? ?? [])
         .map((e) => VideoClipItem.fromJson(JsonMap.from(e)))
-        .where((c) => File(c.path).existsSync())
         .toList();
+    final clipsList = <VideoClipItem>[];
+    for (final c in rawClips) {
+      if (c.path.isNotEmpty && File(c.path).existsSync()) {
+        clipsList.add(c);
+      } else if (c.path.isNotEmpty) {
+        missingFiles.add(c.path);
+      }
+    }
 
     final layersList = (decoded['layers'] as List<dynamic>? ?? [])
         .map((e) => layerFromJson(JsonMap.from(e)))
         .toList();
+    for (final l in layersList) {
+      if ((l.type == 'video' || l.type == 'image' || l.type == 'audio') &&
+          l.content.isNotEmpty &&
+          !File(l.content).existsSync()) {
+        missingFiles.add(l.content);
+      }
+    }
 
     final stylesMap = <String, LayerStyle>{};
     final rawStyles = decoded['layerStyles'] as JsonMap? ?? {};
@@ -871,32 +1022,96 @@ class ProjectFileService {
         .map((e) => CaptionItem.fromJson(JsonMap.from(e)))
         .toList();
 
+    final rawCaptionsList = (decoded['rawCaptions'] as List<dynamic>? ?? [])
+        .map((e) => CaptionItem.fromJson(JsonMap.from(e)))
+        .toList();
+
     final rawCaptionStyle = decoded['captionStyle'] as JsonMap?;
     final captionStyle = rawCaptionStyle != null
         ? CaptionTrackStyle.fromJson(rawCaptionStyle)
         : CaptionTrackStyle();
 
-    final extraTracksList = (decoded['extraCaptionTracks'] as List<dynamic>? ?? [])
-        .map((e) => CaptionTrackData.fromJson(JsonMap.from(e)))
-        .toList();
+    final extraTracksList =
+        (decoded['extraCaptionTracks'] as List<dynamic>? ?? [])
+            .map((e) => CaptionTrackData.fromJson(JsonMap.from(e)))
+            .toList();
 
     final markersList = (decoded['markers'] as List<dynamic>? ?? [])
         .map((e) => TimelineMarker.fromJson(JsonMap.from(e)))
         .toList();
 
+    final cutTransMap = <String, String>{};
+    final rawCutTrans = decoded['cutTransitionsByClipId'];
+    if (rawCutTrans is Map) {
+      rawCutTrans.forEach((k, v) {
+        if (k != null && v != null) cutTransMap[k.toString()] = v.toString();
+      });
+    }
+
+    final cutDurMap = <String, double>{};
+    final rawCutDur = decoded['cutDurationsByClipId'];
+    if (rawCutDur is Map) {
+      rawCutDur.forEach((k, v) {
+        if (k != null && v is num) cutDurMap[k.toString()] = v.toDouble();
+      });
+    }
+
     final colorMap = decoded['color'] as JsonMap? ?? {};
+    final effectsMap = decoded['effects'] as JsonMap? ?? {};
+    final settingsMap = decoded['projectSettings'] as JsonMap? ?? {};
 
     return {
       'clips': clipsList,
+      'allClips': rawClips,
       'layers': layersList,
       'layerStyles': stylesMap,
       'captions': captionsList,
+      'rawCaptions': rawCaptionsList,
       'captionStyle': captionStyle,
       'extraCaptionTracks': extraTracksList,
+      'activeCaptionTrackId':
+          (decoded['activeCaptionTrackId'] ?? 'C1').toString(),
+      'maxWordsPerCaption': (decoded['maxWordsPerCaption'] ?? 4) as int,
+      'activeSrtPath': decoded['activeSrtPath']?.toString(),
       'markers': markersList,
+      'cutTransitionsByClipId': cutTransMap,
+      'cutDurationsByClipId': cutDurMap,
       'brightness': (colorMap['brightness'] ?? 0.0).toDouble(),
       'contrast': (colorMap['contrast'] ?? 1.0).toDouble(),
       'saturation': (colorMap['saturation'] ?? 1.0).toDouble(),
+      'warmth': (colorMap['warmth'] ?? 0.0).toDouble(),
+      'vignette': (colorMap['vignette'] ?? 0.0).toDouble(),
+      'sharpen': (colorMap['sharpen'] ?? 0.0).toDouble(),
+      'filmGrain': (colorMap['filmGrain'] ?? 0.0).toDouble(),
+      'softGlow': (colorMap['softGlow'] ?? 0.0).toDouble(),
+      'rgbSplit': (colorMap['rgbSplit'] ?? 0.0).toDouble(),
+      'selectedColorPreset':
+          (colorMap['selectedColorPreset'] ?? 'Default (Reset)').toString(),
+      'customLutPath': colorMap['customLutPath']?.toString(),
+      'selectedBuiltInLutId': colorMap['selectedBuiltInLutId']?.toString(),
+      'lutIntensity': (colorMap['lutIntensity'] ?? 1.0).toDouble(),
+      'cinematicBarsEnabled': effectsMap['cinematicBarsEnabled'] == true,
+      'cinematicBarsRatio':
+          (effectsMap['cinematicBarsRatio'] ?? 0.10).toDouble(),
+      'cinematicBarsFocus':
+          (effectsMap['cinematicBarsFocus'] ?? 0.80).toDouble(),
+      'fadeInSec': (effectsMap['fadeInSec'] ?? 0.0).toDouble(),
+      'fadeOutSec': (effectsMap['fadeOutSec'] ?? 0.0).toDouble(),
+      'fadeColor': (effectsMap['fadeColor'] ?? 'black').toString(),
+      'aspectRatioMode':
+          (settingsMap['aspectRatioMode'] ?? 'auto').toString(),
+      'aspectFitMode': (settingsMap['aspectFitMode'] ?? 'fit').toString(),
+      'autoDucking': settingsMap['autoDucking'] ?? true,
+      'sequences': (decoded['sequences'] as List<dynamic>? ?? [])
+          .whereType<Map>()
+          .map((e) => JsonMap.from(e))
+          .toList(),
+      'activeSequenceIndex': (decoded['activeSequenceIndex'] ?? 0) as int,
+      'mediaPool': (decoded['mediaPool'] as List<dynamic>? ?? [])
+          .whereType<Map>()
+          .map((e) => JsonMap.from(e))
+          .toList(),
+      'missingFiles': missingFiles,
     };
   }
 }
@@ -977,7 +1192,7 @@ class ClipService {
       } else {
         final aFilters = <String>[];
         if ((clip.speed - 1.0).abs() > 0.01) {
-          aFilters.add('atempo=${clip.speed.clamp(0.5, 2.0).toStringAsFixed(2)}');
+          aFilters.add(FFmpegService.buildAtempoFilterChain(clip.speed));
         }
         if ((clip.volume - 1.0).abs() > 0.01) {
           aFilters.add('volume=${clip.volume.toStringAsFixed(2)}');
