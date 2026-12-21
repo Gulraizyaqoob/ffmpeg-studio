@@ -207,7 +207,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
                 const SizedBox(width: 4),
                 const Text(
                   'Resources',
-                  style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold),
+                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(width: 5),
                 Container(
@@ -224,7 +224,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
                         ? '${_selectedResourceIds.length} sel'
                         : countLabel,
                     style: TextStyle(
-                      fontSize: 8.8,
+                      fontSize: 11.0,
                       fontFamily: 'Consolas',
                       fontWeight: FontWeight.w600,
                       color: _selectedResourceIds.length > 1
@@ -275,7 +275,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
                           Text(
                             _resourceFolderView ? 'Folders' : 'Flat',
                             style: TextStyle(
-                              fontSize: 8.8,
+                              fontSize: 11.0,
                               fontWeight: FontWeight.w600,
                               color: _resourceFolderView
                                   ? Colors.amberAccent
@@ -550,7 +550,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
                         Text(
                           'Import',
                           style: TextStyle(
-                            fontSize: 9,
+                            fontSize: 11.0,
                             fontWeight: FontWeight.bold,
                             color: Colors.white,
                           ),
@@ -615,14 +615,14 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
                     child: TextField(
                       controller: _resourceSearchController,
                       style:
-                          const TextStyle(fontSize: 10, color: Colors.white),
+                          const TextStyle(fontSize: 11.0, color: Colors.white),
                       decoration: InputDecoration(
                         isDense: true,
                         filled: true,
                         fillColor: th.bgInput,
                         hintText: 'Search media or B-Roll...',
                         hintStyle: const TextStyle(
-                            fontSize: 9.5, color: Colors.white38),
+                            fontSize: 11.0, color: Colors.white38),
                         prefixIcon: const Icon(Icons.search_rounded,
                             size: 13, color: Colors.white54),
                         prefixIconConstraints:
@@ -705,7 +705,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
                         Text(
                           kindLabels[_resourceKindFilter] ?? 'All',
                           style: TextStyle(
-                            fontSize: 9.2,
+                            fontSize: 11.0,
                             fontWeight: FontWeight.w600,
                             color: _resourceKindFilter != 'all'
                                 ? const Color(0xFF67E8F9)
@@ -759,7 +759,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
                           Text(
                             'Back',
                             style: TextStyle(
-                              fontSize: 8.8,
+                              fontSize: 11.0,
                               fontWeight: FontWeight.bold,
                               color: Color(0xFF67E8F9),
                             ),
@@ -780,7 +780,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
                             child: const Text(
                               'Folders',
                               style: TextStyle(
-                                fontSize: 9,
+                                fontSize: 11.0,
                                 color: Color(0xFF06B6D4),
                                 decoration: TextDecoration.underline,
                               ),
@@ -797,7 +797,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
                               final fv = _folderVisuals(target);
                               widgets.add(const Text(' / ',
                                   style: TextStyle(
-                                      fontSize: 9, color: Colors.white38)));
+                                      fontSize: 11.0, color: Colors.white38)));
                               widgets.add(InkWell(
                                 onTap: isLast
                                     ? null
@@ -806,7 +806,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
                                 child: Text(
                                   parts[i],
                                   style: TextStyle(
-                                    fontSize: 9.2,
+                                    fontSize: 11.0,
                                     fontWeight: isLast
                                         ? FontWeight.bold
                                         : FontWeight.normal,
@@ -834,38 +834,106 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
               onDoubleTap: _isProcessing ? null : _importAnyResource,
               child: (itemsToShow.isEmpty && directSubBins.isEmpty)
                   ? Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(12),
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.all(16),
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Icon(
-                              isFiltering
-                                  ? Icons.search_off_rounded
-                                  : Icons.folder_open_rounded,
-                              size: 24,
-                              color: Colors.white.withAlpha(55),
+                            Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: StudioTheme.current.accent.withAlpha(20),
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: StudioTheme.current.accent.withAlpha(90),
+                                ),
+                              ),
+                              child: Icon(
+                                isFiltering
+                                    ? Icons.search_off_rounded
+                                    : Icons.video_call_rounded,
+                                size: 26,
+                                color: StudioTheme.current.accentSoft,
+                              ),
                             ),
-                            const SizedBox(height: 6),
+                            const SizedBox(height: 10),
                             Text(
                               isFiltering
-                                  ? 'No matching clips found'
-                                  : 'Double-Click to Import Media',
+                                  ? 'No matching media found'
+                                  : 'Drop Video or Media Here',
                               textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: Colors.white60),
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w700,
+                                color: StudioTheme.current.textPrimary,
+                              ),
                             ),
-                            const SizedBox(height: 3),
+                            const SizedBox(height: 4),
                             Text(
                               isFiltering
-                                  ? 'Clear search or switch filter above'
-                                  : 'Auto-organizes into Videos, B-Rolls, Audio & Images',
+                                  ? 'Clear search or switch the filter above'
+                                  : 'Or double-click anywhere here to import files',
                               textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                  fontSize: 9, color: Colors.white38),
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: StudioTheme.current.textMuted,
+                              ),
                             ),
+                            if (!isFiltering) ...[
+                              const SizedBox(height: 14),
+                              Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: StudioTheme.current.bgSurface,
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(color: StudioTheme.current.border),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    for (final step in const [
+                                      ('1', 'Import or drop Video, Audio, Images or SRT'),
+                                      ('2', 'Trim, add Captions, Transitions & Color Grade'),
+                                      ('3', 'Export 16:9 YouTube or 9:16 Reels / Shorts'),
+                                    ])
+                                      Padding(
+                                        padding: const EdgeInsets.symmetric(vertical: 3),
+                                        child: Row(
+                                          children: [
+                                            Container(
+                                              width: 18,
+                                              height: 18,
+                                              alignment: Alignment.center,
+                                              decoration: BoxDecoration(
+                                                color: StudioTheme.current.accent.withAlpha(32),
+                                                borderRadius: BorderRadius.circular(4),
+                                              ),
+                                              child: Text(
+                                                step.$1,
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  fontWeight: FontWeight.bold,
+                                                  color: StudioTheme.current.accentSoft,
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Expanded(
+                                              child: Text(
+                                                step.$2,
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  color: StudioTheme.current.textPrimary,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ],
                           ],
                         ),
                       ),
@@ -910,7 +978,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
-                        fontSize: 9,
+                        fontSize: 11.0,
                         fontWeight: FontWeight.bold,
                         color: Color(0xFF67E8F9),
                       ),
@@ -933,7 +1001,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
                         child: Text(
                           '+ Add ${selectedDraggablePaths.length}',
                           style: const TextStyle(
-                            fontSize: 8.8,
+                            fontSize: 11.0,
                             fontWeight: FontWeight.bold,
                             color: Colors.black,
                           ),
@@ -957,7 +1025,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
               width: double.infinity,
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
               decoration: BoxDecoration(
-                color: const Color(0xFF0A1020),
+                color: StudioTheme.current.bgInput,
                 border: Border(
                   top: BorderSide(color: const Color(0xFF06B6D4).withAlpha(65)),
                 ),
@@ -987,7 +1055,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
-                        fontSize: 8.8,
+                        fontSize: 11.0,
                         fontFamily: 'Consolas',
                         color: Colors.white70,
                       ),
@@ -1109,7 +1177,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
                           const SizedBox(width: 2),
                           Text('Seq',
                               style: TextStyle(
-                                  fontSize: 8.5,
+                                  fontSize: 11.0,
                                   fontWeight: FontWeight.w600,
                                   color: th.textPrimary)),
                         ],
@@ -1139,7 +1207,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
                           const SizedBox(width: 2),
                           Text('Black',
                               style: TextStyle(
-                                  fontSize: 8.5,
+                                  fontSize: 11.0,
                                   fontWeight: FontWeight.w600,
                                   color: th.textPrimary)),
                         ],
@@ -1216,7 +1284,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
             Container(
               height: 22,
               decoration: BoxDecoration(
-                color: const Color(0xFF0A1020),
+                color: StudioTheme.current.bgInput,
                 border: Border(
                   bottom: BorderSide(color: Colors.white.withAlpha(20)),
                 ),
@@ -1235,7 +1303,7 @@ extension _ResourcesBinPanelExt on _HomeScreenState {
                         child: Text(
                           'Folder',
                           style: TextStyle(
-                            fontSize: 9,
+                            fontSize: 11.0,
                             fontWeight: FontWeight.w600,
                             color: Colors.white54,
                           ),
