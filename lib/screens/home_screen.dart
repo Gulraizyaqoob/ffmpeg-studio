@@ -16,6 +16,7 @@ import '../services/ffmpeg_service.dart';
 import '../services/ai_tools_service.dart';
 import '../services/hyperframes_service.dart';
 import '../services/sfx_service.dart';
+import '../services/offline_ai_service.dart';
 import '../services/project_recovery_service.dart';
 import '../widgets/welcome_quick_start.dart';
 import '../widgets/color_picker_dialog.dart';
@@ -25,6 +26,7 @@ import '../widgets/multicam_studio_dialog.dart';
 import '../widgets/ai_tools_tab.dart';
 import '../widgets/hyperframes_card.dart';
 import '../widgets/sfx_studio_card.dart';
+import '../widgets/offline_ai_studio_card.dart';
 import '../widgets/shortcut_handler.dart';
 
 part 'resources_bin_panel.dart';
@@ -708,6 +710,9 @@ class _HomeScreenState extends State<HomeScreen>
   bool _isFullScreen = false;
   bool _showResourcesPanel = true;
   bool _showStatusCard = false;
+  Timer? _statusAutoHideTimer;
+  String _lastAutoHideStatusKey = '';
+  bool _statusManualPinned = false;
   final Set<String> _collapsedToolCards = {};
   String _gpuMode = 'cpu';
 
@@ -3857,7 +3862,9 @@ class _HomeScreenState extends State<HomeScreen>
     AiToolsService.cancelActiveTask();
     HyperFramesService.cancelActiveTask();
     SfxService.cancelActiveTask();
+    OfflineAiService.cancelActiveTask();
     _autosaveTimer?.cancel();
+    _statusAutoHideTimer?.cancel();
     _playheadPosNotifier.dispose();
     _lifecycleListener.dispose();
     _historyCoalesceTimer?.cancel();
@@ -5206,6 +5213,355 @@ class _HomeScreenState extends State<HomeScreen>
       clipId: cutClips.first.id,
       seekLocalSec: cutClips.first.trimStartSec,
     );
+  }
+
+  /// Descript-Style Text-Based Video Editing:
+  /// Non-destructively slices & ripple-deletes struck-through transcript time ranges across
+  /// V1 Clips, V2+/A2+ Layers, C1/C2/C3 Captions, and Markers (100% Undoable with Ctrl+Z!).
+  void _applyTextBasedRippleCuts(List<({double start, double end})> rawRanges) {
+    if (_isProcessing || rawRanges.isEmpty) return;
+
+    final sorted = List<({double start, double end})>.from(rawRanges)
+      ..sort((a, b) => a.start.compareTo(b.start));
+    final merged = <({double start, double end})>[];
+    for (final r in sorted) {
+      if (r.end - r.start < 0.06) continue;
+      if (merged.isEmpty || r.start > merged.last.end + 0.08) {
+        merged.add(r);
+      } else {
+        final prev = merged.removeLast();
+        merged.add((start: prev.start, end: math.max(prev.end, r.end)));
+      }
+    }
+    if (merged.isEmpty) return;
+
+    double totalCutSec = 0.0;
+    for (final r in merged) {
+      totalCutSec += (r.end - r.start);
+    }
+
+    _pushHistory();
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    int splitSeq = 0;
+
+    setState(() {
+      for (final cut in merged.reversed) {
+        final cutS = cut.start;
+        final cutE = cut.end;
+        final cutDur = cutE - cutS;
+
+        // A. Slice & Ripple V1 Clips
+        final nextClips = <VideoClipItem>[];
+        for (final c in _clips) {
+          if (c.endSec <= cutS + 0.02) {
+            nextClips.add(c);
+          } else if (c.startSec >= cutE - 0.02) {
+            c.startSec = (c.startSec - cutDur).clamp(0.0, 99999.0).toDouble();
+            nextClips.add(c);
+          } else if (c.startSec >= cutS - 0.02 && c.endSec <= cutE + 0.02) {
+            continue;
+          } else {
+            final sp = c.speed > 0.05 ? c.speed : 1.0;
+            final isStatic = _isImageClip(c) || _isBlackVideoClip(c);
+            if (cutS - c.startSec >= 0.12) {
+              final leftDur =
+                  (cutS - c.startSec).clamp(0.1, c.durationSec).toDouble();
+              final leftClip = c.copy(newId: c.id, newStartSec: c.startSec);
+              leftClip.durationSec = leftDur;
+              nextClips.add(leftClip);
+            }
+            if (c.endSec - cutE >= 0.12) {
+              final rightDur =
+                  (c.endSec - cutE).clamp(0.1, c.durationSec).toDouble();
+              final rightId = '${c.id}_tc_${stamp}_${splitSeq++}';
+              final rightClip = c.copy(
+                newId: rightId,
+                newStartSec: (cutE - cutDur).clamp(0.0, 99999.0).toDouble(),
+              );
+              rightClip.durationSec = rightDur;
+              if (!isStatic) {
+                final elapsedSrc = (cutE - c.startSec) * sp;
+                rightClip.trimStartSec = (c.trimStartSec + elapsedSrc)
+                    .clamp(0.0, math.max<double>(0.0, c.sourceDurationSec - 0.1))
+                    .toDouble();
+              }
+              _copyEffectsTo(c.id, rightId);
+              nextClips.add(rightClip);
+            }
+          }
+        }
+        _clips
+          ..clear()
+          ..addAll(nextClips);
+
+        // B. Ripple Layers
+        final nextLayers = <TimelineLayer>[];
+        for (final l in _layers) {
+          if (l.type == 'empty_video' || l.type == 'empty_audio') {
+            nextLayers.add(l);
+            continue;
+          }
+          if (l.endSec <= cutS + 0.02) {
+            nextLayers.add(l);
+          } else if (l.startSec >= cutE - 0.02) {
+            if (l.type == 'nest') {
+              l.shiftTiming(-cutDur);
+            } else {
+              final dur = l.endSec - l.startSec;
+              l.startSec = (l.startSec - cutDur).clamp(0.0, 99999.0).toDouble();
+              l.endSec = l.startSec + dur;
+            }
+            nextLayers.add(l);
+          } else if (l.startSec >= cutS - 0.02 && l.endSec <= cutE + 0.02) {
+            _layerStyles.remove(l.id);
+            continue;
+          } else {
+            final ov = (math.min(l.endSec, cutE) - math.max(l.startSec, cutS))
+                .clamp(0.0, cutDur);
+            final newDur = ((l.endSec - l.startSec) - ov).clamp(0.2, 99999.0);
+            if (l.startSec > cutS) l.startSec = cutS;
+            l.endSec = l.startSec + newDur;
+            nextLayers.add(l);
+          }
+        }
+        _layers
+          ..clear()
+          ..addAll(nextLayers);
+
+        // C. Ripple Captions across C1 + Extra Tracks
+        void rippleCapList(List<CaptionItem> list) {
+          final kept = <CaptionItem>[];
+          for (final cap in list) {
+            final mid = (cap.startSec + cap.endSec) * 0.5;
+            if (mid >= cutS - 0.02 && mid <= cutE + 0.02) continue;
+            if (cap.startSec >= cutE - 0.02) {
+              final d = cap.endSec - cap.startSec;
+              cap.startSec =
+                  (cap.startSec - cutDur).clamp(0.0, 99999.0).toDouble();
+              cap.endSec = cap.startSec + d;
+            } else if (cap.endSec > cutS) {
+              cap.endSec = math.max(cap.startSec + 0.15, cutS);
+            }
+            kept.add(cap);
+          }
+          list
+            ..clear()
+            ..addAll(kept);
+        }
+
+        rippleCapList(_captions);
+        for (final tr in _extraCaptionTracks) {
+          rippleCapList(tr.captions);
+        }
+
+        // D. Ripple Timeline Markers
+        _markers.removeWhere((m) => m.timeSec >= cutS && m.timeSec <= cutE);
+        for (final m in _markers) {
+          if (m.timeSec > cutE) {
+            m.timeSec = (m.timeSec - cutDur).clamp(0.0, 99999.0).toDouble();
+          }
+        }
+      }
+
+      _pruneOrphanedTransitions();
+      _syncRawCaptionsAfterEdit();
+      _captionListRev++;
+      _selectedCaptionId = null;
+      _statusMessage =
+          'Text-Based Edit Applied: Cut ${merged.length} section(s), saved ${totalCutSec.toStringAsFixed(1)}s (Ctrl+Z Undo)';
+      _showStatusCard = true;
+    });
+    _syncPreviewAfterTimelineEdit();
+  }
+
+  /// Adds AI-detected Chapters or Beat Markers cleanly onto the Timeline ruler
+  void _addOfflineAiMarkers(
+    List<TimelineMarker> newMarkers, {
+    String statusPrefix = 'AI Markers',
+  }) {
+    if (newMarkers.isEmpty) return;
+    _pushHistory();
+    setState(() {
+      _markers.addAll(newMarkers);
+      _markers.sort((a, b) => a.timeSec.compareTo(b.timeSec));
+      _statusMessage =
+          '$statusPrefix: Added ${newMarkers.length} marker(s) on Timeline (Use YT Chapters button to copy/export!)';
+      _showStatusCard = true;
+    });
+  }
+
+  /// Opens a 1-Click 9:16 Viral Short Sequence Tab pre-trimmed to the AI-detected highlight + synced captions!
+  Future<void> _createViralShortSequence({
+    required String title,
+    required double startSec,
+    required double endSec,
+  }) async {
+    final activeClip =
+        _clipAtTime((startSec + endSec) * 0.5) ?? _activePreviewClip;
+    if (activeClip == null || !File(activeClip.path).existsSync()) {
+      _setStatus('Add a video clip on V1 first.');
+      return;
+    }
+
+    _flushPendingHistory();
+    _saveCurrentSequenceState();
+    _stopVirtualPlayback();
+    await _player.pause();
+
+    final clipDur = (endSec - startSec).clamp(1.0, 180.0).toDouble();
+    final sp = activeClip.speed > 0.05 ? activeClip.speed : 1.0;
+    final relStart =
+        (startSec - activeClip.startSec).clamp(0.0, activeClip.durationSec);
+    final newTrimStart = (activeClip.trimStartSec + relStart * sp)
+        .clamp(0.0, math.max<double>(0.0, activeClip.sourceDurationSec - 0.5))
+        .toDouble();
+    final safeDur = math
+        .min(
+          clipDur,
+          math.max<double>(
+              0.5, (activeClip.sourceDurationSec - newTrimStart) / sp),
+        )
+        .toDouble();
+
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    final shortClip = VideoClipItem(
+      id: 'short_v1_$stamp',
+      path: activeClip.path,
+      name: p.basename(activeClip.path),
+      startSec: 0.0,
+      durationSec: safeDur,
+      trimStartSec: newTrimStart,
+      sourceDurationSec: activeClip.sourceDurationSec,
+      speed: activeClip.speed,
+      hasAudio: activeClip.hasAudio,
+      isAudioLinked: activeClip.isAudioLinked,
+      isAudioMuted: activeClip.isAudioMuted,
+      volume: activeClip.volume,
+    );
+
+    final shortCaps = <CaptionItem>[];
+    for (final c in _captions) {
+      if (c.endSec <= startSec + 0.05 || c.startSec >= endSec - 0.05) continue;
+      final ns = (c.startSec - startSec).clamp(0.0, safeDur).toDouble();
+      final ne = (c.endSec - startSec).clamp(ns + 0.15, safeDur).toDouble();
+      shortCaps.add(CaptionItem(
+        id: 'sc_${stamp}_${shortCaps.length}',
+        startSec: ns,
+        endSec: ne,
+        text: c.text,
+      ));
+    }
+
+    final shortStyle = _captionStyle.copy()
+      ..yPosition = 0.72
+      ..xPosition = 0.50
+      ..fontSize = 36.0;
+
+    final cleanTitle =
+        title.length > 26 ? '${title.substring(0, 25)}…' : title;
+    final newSeqId = 'seq_short_$stamp';
+    final newSeq = _SequenceData(
+      id: newSeqId,
+      name: cleanTitle,
+      clips: [shortClip],
+      selectedClipId: shortClip.id,
+      captions: shortCaps,
+      rawCaptions: _buildRawBaseCaptions(shortCaps),
+      captionStyle: shortStyle,
+      aspectRatioMode: '9:16',
+      aspectFitMode: 'crop',
+      fps: _currentVideoFps,
+      videoAspectRatio: 9.0 / 16.0,
+      resolutionBadge: '1080x1920',
+      previewPath: shortClip.path,
+    );
+
+    setState(() {
+      _sequenceCounter++;
+      _sequences.add(newSeq);
+      _activeSequenceIndex = _sequences.length - 1;
+      _activeSequenceName = newSeq.name;
+      _aspectRatioMode = '9:16';
+      _aspectFitMode = 'crop';
+      _safeZoneMode = 'reels';
+      _videoAspectRatio = 9.0 / 16.0;
+      _videoResolutionBadge = '1080x1920';
+      _clips
+        ..clear()
+        ..add(shortClip);
+      _selectedClipId = shortClip.id;
+      _playingClipId = shortClip.id;
+      _layers.clear();
+      _layerStyles.clear();
+      _captions
+        ..clear()
+        ..addAll(shortCaps);
+      _rawCaptions
+        ..clear()
+        ..addAll(newSeq.rawCaptions);
+      _extraCaptionTracks.clear();
+      _activeCaptionTrackId = 'C1';
+      _captionStyle = shortStyle;
+      _markers.clear();
+      _cutTransitionsByClipId.clear();
+      _cutDurationsByClipId.clear();
+      _currentPos = Duration.zero;
+      _playheadPosNotifier.value = Duration.zero;
+      _captionListRev++;
+      _hasUnsavedChanges = true;
+      _undoStack.clear();
+      _redoStack.clear();
+      _statusMessage =
+          'Opened Viral 9:16 Short Tab "$cleanTitle" (${safeDur.toStringAsFixed(1)}s + ${shortCaps.length} synced captions)!';
+      _showStatusCard = true;
+    });
+    _syncHistoryBaseline();
+    await _loadPreview(
+      shortClip.path,
+      autoPlay: false,
+      clipId: shortClip.id,
+      seekLocalSec: shortClip.trimStartSec,
+    );
+  }
+
+  /// Auto Beat-Sync V1 Clips/Photos: aligns & trims V1 clips cleanly onto detected music beats!
+  void _autoBeatSyncV1Clips(List<double> beatsSec, int beatsPerCut) {
+    if (_isProcessing || _clips.isEmpty || beatsSec.length < 2) {
+      _setStatus('Add clips/photos to V1 and detect beats first.');
+      return;
+    }
+    final step = beatsPerCut.clamp(1, 16);
+    final beatCuts = <double>[0.0];
+    for (int i = step; i < beatsSec.length; i += step) {
+      if (beatsSec[i] - beatCuts.last >= 0.35) {
+        beatCuts.add(beatsSec[i]);
+      }
+    }
+    if (beatCuts.length < 2) return;
+
+    _pushHistory();
+    setState(() {
+      _clips.sort((a, b) => a.startSec.compareTo(b.startSec));
+      for (int i = 0; i < _clips.length && i < beatCuts.length - 1; i++) {
+        final clip = _clips[i];
+        final targetStart = beatCuts[i];
+        final targetDur = (beatCuts[i + 1] - targetStart).clamp(0.35, 9999.0);
+        clip.startSec = targetStart;
+        if (_isImageClip(clip) || _isBlackVideoClip(clip)) {
+          clip.durationSec = targetDur;
+        } else {
+          final maxDur = math.max<double>(
+            0.35,
+            (clip.sourceDurationSec - clip.trimStartSec) /
+                (clip.speed > 0.05 ? clip.speed : 1.0),
+          );
+          clip.durationSec = math.min(targetDur, maxDur);
+        }
+      }
+      _statusMessage =
+          'Beat-Synced ${_clips.length} V1 clip(s) cleanly onto every $step beats! (Ctrl+Z Undo)';
+      _showStatusCard = true;
+    });
   }
 
   /// Compact Premiere Pro-style Multi-Sequence Tab Strip right above the Timeline
@@ -13818,6 +14174,7 @@ class _HomeScreenState extends State<HomeScreen>
     AiToolsService.cancelActiveTask();
     HyperFramesService.cancelActiveTask();
     SfxService.cancelActiveTask();
+    OfflineAiService.cancelActiveTask();
     StudioFontManager.cancelFontDownload();
     if (_isCancellingTask) {
       // Force-clear UI only if user clicks Cancel a second time
@@ -16500,30 +16857,93 @@ class _HomeScreenState extends State<HomeScreen>
   Widget _buildCornerProgressWidget() {
     if (_isFullScreen) return const SizedBox.shrink();
     final th = StudioTheme.current;
+    final lowerMsg = _statusMessage.toLowerCase();
+    final isErrorMsg = lowerMsg.contains('error') || lowerMsg.contains('failed');
 
+    // Auto-collapse normal (non-busy, non-error) status toast back to tiny pill after 3.5s
+    // so it NEVER blocks the timeline or forces repetitive clicking of 'X'!
+    if (_showStatusCard && !_isAnyBusy && !isErrorMsg) {
+      if (_statusMessage != _lastAutoHideStatusKey) {
+        _lastAutoHideStatusKey = _statusMessage;
+        _statusManualPinned = false;
+        _statusAutoHideTimer?.cancel();
+        _statusAutoHideTimer = Timer(const Duration(milliseconds: 3500), () {
+          if (mounted &&
+              !_isAnyBusy &&
+              !_statusManualPinned &&
+              _showStatusCard) {
+            setState(() => _showStatusCard = false);
+          }
+        });
+      }
+    } else if (_isAnyBusy || isErrorMsg) {
+      _statusAutoHideTimer?.cancel();
+      _lastAutoHideStatusKey = _statusMessage;
+    }
+
+    Widget microIconBtn({
+      required IconData icon,
+      required String tooltip,
+      required Color color,
+      required VoidCallback onTap,
+    }) {
+      return Tooltip(
+        message: tooltip,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(4),
+          child: Padding(
+            padding: const EdgeInsets.all(2.5),
+            child: Icon(icon, size: 13, color: color),
+          ),
+        ),
+      );
+    }
+
+    // 1. Collapsed Tiny Chip (takes almost zero space at bottom-right corner)
     if (!_showStatusCard && !_isAnyBusy) {
       return Positioned(
-        right: 14,
-        bottom: 12,
+        right: 10,
+        bottom: 6,
         child: Tooltip(
-          message: 'Show latest status notification',
+          message: '$_statusMessage
+(Click to view status)',
           child: InkWell(
-            onTap: () => setState(() => _showStatusCard = true),
-            borderRadius: BorderRadius.circular(16),
+            onTap: () {
+              _statusAutoHideTimer?.cancel();
+              setState(() {
+                _statusManualPinned = true;
+                _showStatusCard = true;
+              });
+            },
+            borderRadius: BorderRadius.circular(14),
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
               decoration: BoxDecoration(
-                color: th.bgPanel.withAlpha(240),
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: th.accent.withAlpha(110)),
+                color: th.bgPanel.withAlpha(228),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: isErrorMsg
+                      ? Colors.redAccent.withAlpha(150)
+                      : th.accent.withAlpha(95),
+                  width: 0.9,
+                ),
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(Icons.info_outline_rounded, size: 13, color: th.accentSoft),
-                  const SizedBox(width: 5),
-                  Text('Status',
-                      style: TextStyle(fontSize: 11.5, color: th.textPrimary)),
+                  Icon(
+                    isErrorMsg
+                        ? Icons.error_outline_rounded
+                        : Icons.info_outline_rounded,
+                    size: 11.5,
+                    color: isErrorMsg ? Colors.redAccent : th.accentSoft,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    'Status',
+                    style: TextStyle(fontSize: 10.5, color: th.textPrimary),
+                  ),
                 ],
               ),
             ),
@@ -16532,206 +16952,250 @@ class _HomeScreenState extends State<HomeScreen>
       );
     }
 
-    final isErrorMsg = _statusMessage.toLowerCase().contains('error') ||
-        _statusMessage.toLowerCase().contains('failed');
     final canQuickUndo = !_isAnyBusy && !isErrorMsg && _undoStack.isNotEmpty;
 
-    return Positioned(
-      right: 14,
-      bottom: 12,
-      width: isErrorMsg ? 440 : 376,
-      child: Material(
-        color: Colors.transparent,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-          decoration: BoxDecoration(
-            color: th.bgPanel.withAlpha(248),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: isErrorMsg
-                  ? Colors.redAccent.withAlpha(185)
-                  : (_isAnyBusy ? th.accent : th.borderStrong),
-              width: (_isAnyBusy || isErrorMsg) ? 1.3 : 1,
-            ),
-            boxShadow: const [
-              BoxShadow(
-                color: Colors.black54,
-                blurRadius: 14,
-                offset: Offset(0, 4),
+    // 2. Compact Error Toast (readable & copyable, still compact so timeline stays clear)
+    if (isErrorMsg && !_isAnyBusy) {
+      return Positioned(
+        right: 10,
+        bottom: 6,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 340, minWidth: 190),
+          child: Material(
+            color: Colors.transparent,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+              decoration: BoxDecoration(
+                color: th.bgPanel.withAlpha(245),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: Colors.redAccent.withAlpha(185),
+                  width: 1.1,
+                ),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Colors.black54,
+                    blurRadius: 10,
+                    offset: Offset(0, 3),
+                  ),
+                ],
               ),
-            ],
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
+              child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Padding(
-                    padding: const EdgeInsets.only(top: 1.5),
-                    child: _isAnyBusy
+                  const Padding(
+                    padding: EdgeInsets.only(top: 1),
+                    child: Icon(
+                      Icons.error_outline_rounded,
+                      size: 13.5,
+                      color: Colors.redAccent,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: SelectableText(
+                      _statusMessage,
+                      maxLines: 3,
+                      style: const TextStyle(
+                        fontSize: 10.8,
+                        height: 1.25,
+                        color: Color(0xFFFCA5A5),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  microIconBtn(
+                    icon: Icons.copy_rounded,
+                    tooltip: 'Copy full error',
+                    color: Colors.white60,
+                    onTap: () {
+                      Clipboard.setData(ClipboardData(text: _statusMessage));
+                    },
+                  ),
+                  microIconBtn(
+                    icon: Icons.close_rounded,
+                    tooltip: 'Dismiss',
+                    color: th.textMuted,
+                    onTap: () {
+                      _statusAutoHideTimer?.cancel();
+                      setState(() {
+                        _statusManualPinned = false;
+                        _showStatusCard = false;
+                      });
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    // 3. Ultra-Slim Single-Line Status Pill (Never covers the timeline!)
+    return Positioned(
+      right: 10,
+      bottom: 6,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 320, minWidth: 140),
+        child: Material(
+          color: Colors.transparent,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
+            decoration: BoxDecoration(
+              color: th.bgPanel.withAlpha(238),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: _isAnyBusy
+                    ? th.accent.withAlpha(180)
+                    : th.borderStrong.withAlpha(180),
+                width: _isAnyBusy ? 1.15 : 0.9,
+              ),
+              boxShadow: const [
+                BoxShadow(
+                  color: Colors.black45,
+                  blurRadius: 8,
+                  offset: Offset(0, 2),
+                ),
+              ],
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _isAnyBusy
                         ? RotationTransition(
                             turns: _spinCtrl,
                             child: Icon(
                               Icons.sync_rounded,
-                              size: 14.5,
+                              size: 12.5,
                               color: _isCaptioning ? th.accentAlt : th.accent,
                             ),
                           )
                         : Icon(
-                            isErrorMsg
-                                ? Icons.error_outline_rounded
-                                : Icons.check_circle_outline_rounded,
-                            size: 14.5,
-                            color: isErrorMsg ? Colors.redAccent : th.accentSoft,
+                            Icons.check_circle_outline_rounded,
+                            size: 12.5,
+                            color: th.accentSoft,
                           ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: SelectableText(
-                      _statusMessage,
-                      maxLines: isErrorMsg ? 5 : 2,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: isErrorMsg
-                            ? const Color(0xFFFCA5A5)
-                            : th.textPrimary,
-                      ),
-                    ),
-                  ),
-                  if (_isAnyBusy && _progress > 0) ...[
                     const SizedBox(width: 6),
-                    Text(
-                      '${(_progress * 100).toStringAsFixed(0)}%',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.bold,
-                        fontFamily: 'Consolas',
-                        color: th.accentSoft,
-                      ),
-                    ),
-                  ],
-                  if (!_isAnyBusy) ...[
-                    const SizedBox(width: 6),
-                    Tooltip(
-                      message: 'Dismiss notification',
-                      child: InkWell(
-                        onTap: () => setState(() => _showStatusCard = false),
-                        borderRadius: BorderRadius.circular(4),
-                        child: Padding(
-                          padding: const EdgeInsets.all(2),
-                          child: Icon(Icons.close_rounded,
-                              size: 14.5, color: th.textMuted),
+                    Flexible(
+                      child: Tooltip(
+                        message: _statusMessage,
+                        child: Text(
+                          _statusMessage,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 10.8,
+                            color: th.textPrimary,
+                          ),
                         ),
                       ),
                     ),
-                  ],
-                ],
-              ),
-              if (_isAnyBusy) ...[
-                const SizedBox(height: 6),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(4),
-                  child: LinearProgressIndicator(
-                    minHeight: 4.5,
-                    value: _progress > 0 ? _progress : null,
-                    backgroundColor: th.bgSurface,
-                    color: _isCaptioning ? th.accentAlt : th.accent,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    ElevatedButton.icon(
-                      onPressed: _handleCancelActiveAiTask,
-                      icon: const Icon(Icons.stop_circle_rounded, size: 13),
-                      label: const Text('Cancel',
-                          style: TextStyle(fontSize: 11.5)),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.redAccent,
-                        foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 5),
-                        minimumSize: Size.zero,
-                        shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(6)),
-                      ),
-                    ),
-                  ],
-                ),
-              ] else if (canQuickUndo ||
-                  _canPreviewLastOutput ||
-                  _lastOutputPath != null ||
-                  _outputFolder != null) ...[
-                const SizedBox(height: 6),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    if (canQuickUndo)
+                    if (_isAnyBusy) ...[
+                      if (_progress > 0) ...[
+                        const SizedBox(width: 5),
+                        Text(
+                          '${(_progress * 100).toStringAsFixed(0)}%',
+                          style: TextStyle(
+                            fontSize: 10.2,
+                            fontWeight: FontWeight.bold,
+                            fontFamily: 'Consolas',
+                            color: th.accentSoft,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(width: 5),
                       Tooltip(
-                        message: 'Undo last edit (Ctrl+Z)',
-                        child: OutlinedButton.icon(
-                          onPressed: _undo,
-                          icon: const Icon(Icons.undo_rounded, size: 13),
-                          label: const Text('Undo',
-                              style: TextStyle(fontSize: 11.5)),
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: const Color(0xFFFBBF24),
-                            side: BorderSide(
-                                color: const Color(0xFFFBBF24).withAlpha(130)),
+                        message: 'Cancel active task',
+                        child: InkWell(
+                          onTap: _handleCancelActiveAiTask,
+                          borderRadius: BorderRadius.circular(10),
+                          child: Container(
                             padding: const EdgeInsets.symmetric(
-                                horizontal: 8, vertical: 4),
-                            minimumSize: Size.zero,
-                            shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(6)),
+                                horizontal: 5, vertical: 1.5),
+                            decoration: BoxDecoration(
+                              color: Colors.redAccent.withAlpha(210),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.stop_rounded,
+                                    size: 11, color: Colors.white),
+                                SizedBox(width: 2),
+                                Text(
+                                  'Stop',
+                                  style: TextStyle(
+                                    fontSize: 9.8,
+                                    fontWeight: FontWeight.bold,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
-                    if (canQuickUndo &&
-                        (_canPreviewLastOutput ||
-                            _lastOutputPath != null ||
-                            _outputFolder != null))
-                      const SizedBox(width: 6),
-                    if (_canPreviewLastOutput)
-                      OutlinedButton.icon(
-                        onPressed: () => _addMediaToTimeline(_lastOutputPath!,
-                            autoPlay: true),
-                        icon: const Icon(Icons.play_arrow_rounded, size: 13),
-                        label: const Text('Load Output',
-                            style: TextStyle(fontSize: 11.5)),
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: th.accentAlt,
-                          side: BorderSide(color: th.accentAlt.withAlpha(140)),
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 8, vertical: 4),
-                          minimumSize: Size.zero,
-                          shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(6)),
+                    ] else ...[
+                      const SizedBox(width: 4),
+                      if (canQuickUndo)
+                        microIconBtn(
+                          icon: Icons.undo_rounded,
+                          tooltip: 'Undo (Ctrl+Z)',
+                          color: const Color(0xFFFBBF24),
+                          onTap: _undo,
                         ),
-                      ),
-                    if (_canPreviewLastOutput) const SizedBox(width: 6),
-                    if (_lastOutputPath != null || _outputFolder != null)
-                      OutlinedButton.icon(
-                        onPressed: _openOutputFolder,
-                        icon: const Icon(Icons.folder_open_rounded, size: 13),
-                        label: const Text('Open Folder',
-                            style: TextStyle(fontSize: 11.5)),
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: th.accentSoft,
-                          side: BorderSide(color: th.accent.withAlpha(120)),
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 8, vertical: 4),
-                          minimumSize: Size.zero,
-                          shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(6)),
+                      if (_canPreviewLastOutput)
+                        microIconBtn(
+                          icon: Icons.play_arrow_rounded,
+                          tooltip: 'Load Output to Timeline',
+                          color: th.accentAlt,
+                          onTap: () => _addMediaToTimeline(
+                            _lastOutputPath!,
+                            autoPlay: true,
+                          ),
                         ),
+                      if (_lastOutputPath != null || _outputFolder != null)
+                        microIconBtn(
+                          icon: Icons.folder_open_rounded,
+                          tooltip: 'Open Output Folder',
+                          color: th.accentSoft,
+                          onTap: _openOutputFolder,
+                        ),
+                      microIconBtn(
+                        icon: Icons.close_rounded,
+                        tooltip: 'Hide',
+                        color: th.textMuted,
+                        onTap: () {
+                          _statusAutoHideTimer?.cancel();
+                          setState(() {
+                            _statusManualPinned = false;
+                            _showStatusCard = false;
+                          });
+                        },
                       ),
+                    ],
                   ],
                 ),
+                if (_isAnyBusy) ...[
+                  const SizedBox(height: 3.5),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(3),
+                    child: LinearProgressIndicator(
+                      minHeight: 2.5,
+                      value: _progress > 0 ? _progress : null,
+                      backgroundColor: th.bgSurface,
+                      color: _isCaptioning ? th.accentAlt : th.accent,
+                    ),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),
@@ -18721,6 +19185,61 @@ class _HomeScreenState extends State<HomeScreen>
                 _lastOutputPath = path;
                 _showStatusCard = true;
               }),
+            ),
+            const SizedBox(height: 10),
+            OfflineAiStudioCard(
+              isProcessing: _isAnyBusy,
+              activeVideoPath: _activePreviewClip?.path,
+              activeAudioPath: () {
+                final selL = _selectedLayer;
+                if (selL != null &&
+                    selL.type == 'audio' &&
+                    File(selL.content).existsSync()) {
+                  return selL.content;
+                }
+                for (final l in _layers) {
+                  if (l.type == 'audio' && File(l.content).existsSync()) {
+                    return l.content;
+                  }
+                }
+                return null;
+              }(),
+              totalDurationSec: _clips.isNotEmpty
+                  ? _playableTimelineEndSec
+                  : (_totalDur.inMilliseconds / 1000.0).clamp(10.0, 7200.0),
+              captions: _captions,
+              onEnsureTranscript: _ensureTranscriptForAutoBRoll,
+              onStatusUpdate: (busy, status, prog) {
+                setState(() {
+                  _isProcessing = busy;
+                  _statusMessage = status;
+                  _progress = prog;
+                  _showStatusCard = true;
+                });
+                _syncSpinner();
+              },
+              onApplyTextCuts: _applyTextBasedRippleCuts,
+              onAddTimelineMarkers: _addOfflineAiMarkers,
+              onCreateViralShortSequence: _createViralShortSequence,
+              onAutoBeatSyncV1Clips: _autoBeatSyncV1Clips,
+              onVideoReady: (path, {replaceInPlace = false}) async {
+                final cur = _activePreviewClip;
+                if (replaceInPlace && cur != null) {
+                  await _replaceClipInTimeline(cur, path, autoPlay: true);
+                } else {
+                  await _addMediaToTimeline(path, autoPlay: true);
+                }
+              },
+              onAudioReady: (audioPath) async => await _addMediaToTimeline(
+                audioPath,
+                autoPlay: false,
+                switchToPropertiesTab: false,
+              ),
+              onOutputReady: (path) => setState(() {
+                _lastOutputPath = path;
+                _showStatusCard = true;
+              }),
+              onSeekTo: _seekToSeconds,
             ),
             const SizedBox(height: 10),
             AiToolsTab(
