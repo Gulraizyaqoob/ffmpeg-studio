@@ -41,7 +41,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
             child: Text(
               label,
               style: TextStyle(
-                fontSize: 8.8,
+                fontSize: 11.0,
                 fontWeight: active ? FontWeight.bold : FontWeight.w500,
                 color: active ? Colors.white : Colors.white60,
               ),
@@ -90,7 +90,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                     Text(
                       'Find',
                       style: TextStyle(
-                        fontSize: 9.2,
+                        fontSize: 11.0,
                         fontWeight: FontWeight.bold,
                         color: _showCaptionFindReplace
                             ? Colors.white
@@ -146,7 +146,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                       Text(
                         'Sync / Shift',
                         style: TextStyle(
-                          fontSize: 9.2,
+                          fontSize: 11.0,
                           fontWeight: FontWeight.bold,
                           color: _showCaptionTimingShift
                               ? Colors.white
@@ -182,7 +182,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                       ? '$totalOccurrences in ${matches.length}'
                       : '0 matches',
                   style: TextStyle(
-                    fontSize: 8.5,
+                    fontSize: 11.0,
                     fontWeight: FontWeight.bold,
                     color: matches.isNotEmpty
                         ? const Color(0xFF4ADE80)
@@ -193,7 +193,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
             Text(
               '$totalBlocks blocks',
               style: const TextStyle(
-                fontSize: 9,
+                fontSize: 11.0,
                 fontFamily: 'Consolas',
                 color: Colors.white38,
               ),
@@ -205,7 +205,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
           Container(
             padding: const EdgeInsets.all(7),
             decoration: BoxDecoration(
-              color: const Color(0xFF0B1120),
+              color: StudioTheme.current.bgInput,
               borderRadius: BorderRadius.circular(7),
               border: Border.all(color: trackAccent.withAlpha(90)),
             ),
@@ -228,7 +228,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                               ? 'غلط لفظ تلاش کریں...'
                               : 'Find word or name...',
                           hintStyle: const TextStyle(
-                              fontSize: 10, color: Colors.white38),
+                              fontSize: 11.0, color: Colors.white38),
                           prefixIcon: const Icon(Icons.search_rounded,
                               size: 14, color: Colors.white54),
                           prefixIconConstraints:
@@ -320,7 +320,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                         ? 'درست لفظ لکھیں (خالی = ڈیلیٹ)...'
                         : 'Replace with (empty = remove)...',
                     hintStyle:
-                        const TextStyle(fontSize: 10, color: Colors.white38),
+                        const TextStyle(fontSize: 11.0, color: Colors.white38),
                     prefixIcon: const Icon(Icons.edit_rounded,
                         size: 13.5, color: Colors.white54),
                     prefixIconConstraints:
@@ -396,7 +396,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                         minimumSize: const Size(0, 26),
                       ),
                       child:
-                          const Text('Replace', style: TextStyle(fontSize: 10)),
+                          const Text('Replace', style: TextStyle(fontSize: 11.0)),
                     ),
                     const SizedBox(width: 6),
                     Expanded(
@@ -417,7 +417,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                               ? 'Replace All'
                               : 'Replace All ($totalOccurrences)',
                           style: const TextStyle(
-                              fontSize: 10, fontWeight: FontWeight.bold),
+                              fontSize: 11.0, fontWeight: FontWeight.bold),
                         ),
                       ),
                     ),
@@ -432,7 +432,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
           Container(
             padding: const EdgeInsets.all(7),
             decoration: BoxDecoration(
-              color: const Color(0xFF0B1120),
+              color: StudioTheme.current.bgInput,
               borderRadius: BorderRadius.circular(7),
               border: Border.all(
                   color: const Color(0xFF06B6D4).withAlpha(110)),
@@ -453,7 +453,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
-                          fontSize: 9.5,
+                          fontSize: 11.0,
                           fontWeight: FontWeight.bold,
                           color: Colors.white,
                         ),
@@ -508,7 +508,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                               child: Text(
                                 step.label,
                                 style: TextStyle(
-                                  fontSize: 9,
+                                  fontSize: 11.0,
                                   fontWeight: FontWeight.bold,
                                   fontFamily: 'Consolas',
                                   color: step.neg
@@ -543,7 +543,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                           isDense: true,
                           hintText: 'Offset sec (e.g. -0.35 or +1.2)',
                           hintStyle:
-                              TextStyle(fontSize: 9.5, color: Colors.white38),
+                              TextStyle(fontSize: 11.0, color: Colors.white38),
                           prefixIcon: Icon(Icons.tune_rounded,
                               size: 13.5, color: Colors.white54),
                           prefixIconConstraints:
@@ -607,7 +607,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                       ),
                       child: const Text('Apply',
                           style: TextStyle(
-                              fontSize: 10, fontWeight: FontWeight.bold)),
+                              fontSize: 11.0, fontWeight: FontWeight.bold)),
                     ),
                   ],
                 ),
@@ -627,7 +627,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                   label: Text(
                     'Snap ${_selectedCaption != null ? "Selected" : "#1"} Start -> Playhead (${_currentSec.toStringAsFixed(2)}s)',
                     style: const TextStyle(
-                        fontSize: 9.5, fontWeight: FontWeight.bold),
+                        fontSize: 11.0, fontWeight: FontWeight.bold),
                   ),
                 ),
               ],
@@ -765,7 +765,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
-                  fontSize: 10,
+                  fontSize: 11.0,
                   fontWeight: FontWeight.bold,
                   color: Colors.white70,
                 ),
@@ -795,7 +795,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                       Text(
                         '+ Save Style',
                         style: TextStyle(
-                          fontSize: 8.8,
+                          fontSize: 11.0,
                           fontWeight: FontWeight.bold,
                           color: Color(0xFF22D3EE),
                         ),
@@ -863,7 +863,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
-                                      fontSize: 8.5,
+                                      fontSize: 11.0,
                                       fontWeight: FontWeight.bold,
                                       color: pr.accentCol,
                                       height: 1.05,
@@ -874,7 +874,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
-                                      fontSize: 8,
+                                      fontSize: 11.0,
                                       fontWeight: FontWeight.w600,
                                       color: pr.textCol,
                                       height: 1.05,
@@ -890,7 +890,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                     : TextDirection.ltr,
                                 text: TextSpan(
                                   style: TextStyle(
-                                    fontSize: 10,
+                                    fontSize: 11.0,
                                     fontWeight: FontWeight.w900,
                                     color: pr.textCol,
                                     shadows: pr.glow
@@ -940,7 +940,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              fontSize: 8.5,
+                              fontSize: 11.0,
                               fontWeight:
                                   isSel ? FontWeight.bold : FontWeight.w500,
                               color: isSel ? Colors.white : Colors.white60,
@@ -965,7 +965,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
               Text(
                 'My Custom Presets (${_customCaptionPresets.length})',
                 style: const TextStyle(
-                  fontSize: 9.5,
+                  fontSize: 11.0,
                   fontWeight: FontWeight.bold,
                   color: Color(0xFF22D3EE),
                 ),
@@ -1026,7 +1026,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                             child: Text(
                               'Aa',
                               style: TextStyle(
-                                fontSize: 9.5,
+                                fontSize: 11.0,
                                 fontWeight: FontWeight.bold,
                                 color: tCol,
                               ),
@@ -1040,7 +1040,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontSize: 9.5,
+                                fontSize: 11.0,
                                 fontWeight:
                                     isSel ? FontWeight.bold : FontWeight.w500,
                                 color: Colors.white,
@@ -1148,7 +1148,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                     Text(
                                       '$tid',
                                       style: TextStyle(
-                                        fontSize: 10.5,
+                                        fontSize: 11.5,
                                         fontWeight: FontWeight.bold,
                                         color: isSel ? col : Colors.white70,
                                       ),
@@ -1160,7 +1160,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: const TextStyle(
-                                          fontSize: 8.5,
+                                          fontSize: 11.0,
                                           color: Colors.white54,
                                         ),
                                       ),
@@ -1205,7 +1205,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                             child: Text(
                               '+ ${!hasC2 ? "C2" : "C3"}',
                               style: TextStyle(
-                                fontSize: 10,
+                                fontSize: 11.0,
                                 fontWeight: FontWeight.bold,
                                 color: StudioTheme.current.accentSoft,
                               ),
@@ -1262,7 +1262,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                   child: Text(
                                     '${AiToolsService.supportedLanguages.length}',
                                     style: TextStyle(
-                                      fontSize: 8.5,
+                                      fontSize: 11.0,
                                       fontWeight: FontWeight.bold,
                                       color: trackAccent,
                                     ),
@@ -1311,7 +1311,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                       Text(
                         '$activeTrackId Words:',
                         style: const TextStyle(
-                            fontSize: 9.5, color: Colors.white60),
+                            fontSize: 11.0, color: Colors.white60),
                       ),
                       const SizedBox(width: 5),
                       Expanded(
@@ -1354,7 +1354,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                       child: Text(
                                         opt.label,
                                         style: TextStyle(
-                                          fontSize: 8.5,
+                                          fontSize: 11.0,
                                           fontWeight: editMaxWords == opt.val
                                               ? FontWeight.bold
                                               : FontWeight.w500,
@@ -1404,7 +1404,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                       icon: const Icon(Icons.cloud_download_rounded,
                           size: 13, color: Colors.amberAccent),
                       label: Text('Download $_whisperModel',
-                          style: const TextStyle(fontSize: 10.5)),
+                          style: const TextStyle(fontSize: 11.5)),
                     ),
                   ],
                 ],
@@ -1503,7 +1503,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                   : (!hasC3
                                       ? 'Auto-Translate -> +C3'
                                       : 'Translate -> C2'),
-                              style: const TextStyle(fontSize: 10),
+                              style: const TextStyle(fontSize: 11.0),
                             ),
                           ),
                         ),
@@ -1524,7 +1524,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                           icon: const Icon(Icons.auto_awesome_rounded,
                               size: 13),
                           label: const Text('Fix AI',
-                              style: TextStyle(fontSize: 10)),
+                              style: TextStyle(fontSize: 11.0)),
                         ),
                       ),
                     ],
@@ -1563,7 +1563,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                   Container(
                     padding: const EdgeInsets.all(3),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF0B1120),
+                      color: StudioTheme.current.bgInput,
                       borderRadius: BorderRadius.circular(7),
                       border: Border.all(
                         color: const Color(0xFFFACC15).withAlpha(65),
@@ -1626,7 +1626,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
-                                      fontSize: 9.2,
+                                      fontSize: 11.0,
                                       fontWeight: _autoEmojiDensity == opt.id
                                           ? FontWeight.bold
                                           : FontWeight.w500,
@@ -1676,7 +1676,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                     ? 'Refresh $activeTrackId (${AiToolsService.emojiDensityLabel(_autoEmojiDensity)}) ✨'
                                     : '+ Add Emojis (${AiToolsService.emojiDensityLabel(_autoEmojiDensity)}) ✨',
                                 style: const TextStyle(
-                                    fontSize: 9.8,
+                                    fontSize: 11.0,
                                     fontWeight: FontWeight.bold),
                               ),
                             ),
@@ -1702,7 +1702,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                               icon: const Icon(Icons.cleaning_services_rounded,
                                   size: 12),
                               label: const Text('No Emoji',
-                                  style: TextStyle(fontSize: 9.2)),
+                                  style: TextStyle(fontSize: 11.0)),
                             ),
                           ),
                         ],
@@ -1763,7 +1763,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                   showDialog<void>(
                                     context: context,
                                     builder: (ctx) => AlertDialog(
-                                      backgroundColor: const Color(0xFF151E32),
+                                      backgroundColor: StudioTheme.current.bgPanel,
                                       title: Row(
                                         children: [
                                           Icon(
@@ -1823,7 +1823,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                           ),
                           child: const Text('Test',
                               style: TextStyle(
-                                  fontSize: 10, fontWeight: FontWeight.bold)),
+                                  fontSize: 11.0, fontWeight: FontWeight.bold)),
                         ),
                       ),
                     ],
@@ -1927,7 +1927,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                   child: Text(
                                     '${StudioFontManager.allFonts.length} Fonts',
                                     style: TextStyle(
-                                      fontSize: 8.5,
+                                      fontSize: 11.0,
                                       fontWeight: FontWeight.bold,
                                       color: trackAccent,
                                     ),
@@ -1951,7 +1951,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                       style: OutlinedButton.styleFrom(
                         padding: const EdgeInsets.symmetric(horizontal: 9),
                       ),
-                      child: const Text('TTF', style: TextStyle(fontSize: 10)),
+                      child: const Text('TTF', style: TextStyle(fontSize: 11.0)),
                     ),
                   ],
                 ),
@@ -1983,7 +1983,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                       _isDownloadingFonts
                           ? 'Stop Font Download (${(_progress * 100).round()}%)'
                           : 'Download Pro Font Pack (${StudioFontManager.proPackDownloadedCount}/${StudioFontManager.proPackTotalCount} • ~15 MB)',
-                      style: const TextStyle(fontSize: 10),
+                      style: const TextStyle(fontSize: 11.0),
                     ),
                   ),
                 ],
@@ -2152,7 +2152,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                               child: Text(
                                 'Depth: ${editStyle.shadowDistance.toStringAsFixed(1)}',
                                 style: const TextStyle(
-                                    fontSize: 9, color: Colors.white70),
+                                    fontSize: 11.0, color: Colors.white70),
                               ),
                             ),
                             Expanded(
@@ -2180,7 +2180,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                               child: Text(
                                 'Blur: ${editStyle.shadowBlur.toStringAsFixed(1)}px',
                                 style: const TextStyle(
-                                    fontSize: 9, color: Colors.white70),
+                                    fontSize: 11.0, color: Colors.white70),
                               ),
                             ),
                             Expanded(
@@ -2212,7 +2212,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                       Text(
                         'Box Opacity: ${(editStyle.bgOpacity * 100).round()}%',
                         style: const TextStyle(
-                            fontSize: 9.5, color: Colors.white70),
+                            fontSize: 11.0, color: Colors.white70),
                       ),
                       const SizedBox(width: 6),
                       Expanded(
@@ -2243,7 +2243,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                     Text(
                       '$activeTrackId Size: ${editStyle.fontSize.round()}px',
                       style: const TextStyle(
-                          fontSize: 10, fontWeight: FontWeight.w600),
+                          fontSize: 11.0, fontWeight: FontWeight.w600),
                     ),
                     const Spacer(),
                     for (final presetSz in const [28.0, 48.0, 80.0, 120.0])
@@ -2275,7 +2275,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                             child: Text(
                               '${presetSz.round()}',
                               style: const TextStyle(
-                                fontSize: 8.5,
+                                fontSize: 11.0,
                                 fontFamily: 'Consolas',
                                 color: Colors.white70,
                               ),
@@ -2295,7 +2295,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                 final res = await showDialog<double?>(
                                   context: context,
                                   builder: (ctx) => AlertDialog(
-                                    backgroundColor: const Color(0xFF151E32),
+                                    backgroundColor: StudioTheme.current.bgPanel,
                                     title: Text('$activeTrackId Font Size (px)',
                                         style: const TextStyle(fontSize: 13)),
                                     content: TextField(
@@ -2340,7 +2340,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                           child: Text(
                             'Edit',
                             style: TextStyle(
-                              fontSize: 8.5,
+                              fontSize: 11.0,
                               fontWeight: FontWeight.bold,
                               color: StudioTheme.current.accentSoft,
                             ),
@@ -2371,7 +2371,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                         children: [
                           Text(
                             '$activeTrackId X-Pos: ${(editStyle.xPosition * 100).round()}%',
-                            style: const TextStyle(fontSize: 10),
+                            style: const TextStyle(fontSize: 11.0),
                           ),
                           Slider(
                             value: editStyle.xPosition.clamp(-0.50, 1.50),
@@ -2394,7 +2394,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                         children: [
                           Text(
                             '$activeTrackId Y-Pos: ${(editStyle.yPosition * 100).round()}%',
-                            style: const TextStyle(fontSize: 10),
+                            style: const TextStyle(fontSize: 11.0),
                           ),
                           Slider(
                             value: editStyle.yPosition.clamp(-0.50, 1.50),
@@ -2417,7 +2417,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                   children: [
                     const Text(
                       'Drag on preview or snap:',
-                      style: TextStyle(fontSize: 9, color: Colors.white54),
+                      style: TextStyle(fontSize: 11.0, color: Colors.white54),
                     ),
                     const Spacer(),
                     for (final snap in const [
@@ -2457,7 +2457,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                             child: Text(
                               snap.label,
                               style: const TextStyle(
-                                  fontSize: 8.5, color: Colors.white70),
+                                  fontSize: 11.0, color: Colors.white70),
                             ),
                           ),
                         ),
@@ -2507,7 +2507,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
-                                        fontSize: 9.2,
+                                        fontSize: 11.0,
                                         fontWeight: FontWeight.bold,
                                         color: Color(0xFFFDE68A),
                                       ),
@@ -2560,7 +2560,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
-                                        fontSize: 9.2,
+                                        fontSize: 11.0,
                                         fontWeight: FontWeight.bold,
                                         color: editCaps.length >= 2
                                             ? const Color(0xFFA7F3D0)
@@ -2633,7 +2633,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
-                                          fontSize: 9.2,
+                                          fontSize: 11.0,
                                           fontWeight: FontWeight.bold,
                                           color: hasIssues
                                               ? Colors.white
@@ -2651,7 +2651,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                       child: Text(
                                         badgeText,
                                         style: TextStyle(
-                                          fontSize: 8.2,
+                                          fontSize: 11.0,
                                           fontWeight: FontWeight.bold,
                                           fontFamily: 'Consolas',
                                           color: hasOverlaps
@@ -2696,7 +2696,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                 child: Text(
                                   'All',
                                   style: TextStyle(
-                                    fontSize: 8.8,
+                                    fontSize: 11.0,
                                     fontWeight: _capCleanupAllTracks
                                         ? FontWeight.bold
                                         : FontWeight.w500,
@@ -2734,7 +2734,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                       height: 155,
                       padding: const EdgeInsets.all(5),
                       decoration: BoxDecoration(
-                        color: const Color(0xFF0B1120),
+                        color: StudioTheme.current.bgInput,
                         borderRadius: BorderRadius.circular(7),
                         border: Border.all(color: Colors.white.withAlpha(16)),
                       ),
@@ -2743,7 +2743,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                               child: Text(
                                 'No matching caption blocks',
                                 style: TextStyle(
-                                    fontSize: 10.5, color: Colors.white38),
+                                    fontSize: 11.5, color: Colors.white38),
                               ),
                             )
                           : ListView.builder(
@@ -2773,7 +2773,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                           : (isMatch
                                               ? const Color(0xFF22C55E)
                                                   .withAlpha(20)
-                                              : const Color(0xFF151E32)),
+                                              : StudioTheme.current.bgPanel),
                                       borderRadius: BorderRadius.circular(6),
                                       border: Border.all(
                                         color: isSel
@@ -2794,7 +2794,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                               child: Text(
                                                 '$activeTrackId #${entry.num}  ${cap.timecode}',
                                                 style: const TextStyle(
-                                                    fontSize: 9,
+                                                    fontSize: 11.0,
                                                     fontFamily: 'Consolas',
                                                     color: Colors.white54),
                                               ),
@@ -2825,7 +2825,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                                   child: const Text(
                                                     'OVERLAP',
                                                     style: TextStyle(
-                                                      fontSize: 7.2,
+                                                      fontSize: 11.0,
                                                       fontWeight:
                                                           FontWeight.bold,
                                                       color: Color(0xFFFDA4AF),
@@ -2850,7 +2850,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                                 child: Text(
                                                   '${entry.hits}x',
                                                   style: const TextStyle(
-                                                    fontSize: 8,
+                                                    fontSize: 11.0,
                                                     fontWeight: FontWeight.bold,
                                                     color: Color(0xFF4ADE80),
                                                   ),
@@ -2996,7 +2996,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                   Text(
                                     '.SRT',
                                     style: TextStyle(
-                                      fontSize: 9.2,
+                                      fontSize: 11.0,
                                       fontWeight: FontWeight.bold,
                                       color: Colors.white,
                                     ),
@@ -3035,7 +3035,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                   Text(
                                     '.VTT',
                                     style: TextStyle(
-                                      fontSize: 9.2,
+                                      fontSize: 11.0,
                                       fontWeight: FontWeight.bold,
                                       color: Color(0xFF67E8F9),
                                     ),
@@ -3076,7 +3076,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                   Text(
                                     '.TXT',
                                     style: TextStyle(
-                                      fontSize: 9.2,
+                                      fontSize: 11.0,
                                       fontWeight: FontWeight.bold,
                                       color: Color(0xFFE9D5FF),
                                     ),
@@ -3133,7 +3133,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
-                                        fontSize: 9.2,
+                                        fontSize: 11.0,
                                         fontWeight: FontWeight.bold,
                                         color: _copiedTranscriptJustNow
                                             ? const Color(0xFF86EFAC)
@@ -3152,7 +3152,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                         enabled: !_isAnyBusy,
                         tooltip:
                             'More Export & Copy Options (Timestamped TXT, Save As SRT, Export All Tracks)',
-                        color: const Color(0xFF151E32),
+                        color: StudioTheme.current.bgPanel,
                         padding: EdgeInsets.zero,
                         onSelected: (action) {
                           switch (action) {
@@ -3350,7 +3350,7 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text('Size: ${_textSize.round()}px',
-                            style: const TextStyle(fontSize: 10)),
+                            style: const TextStyle(fontSize: 11.0)),
                         Slider(
                           value: _textSize,
                           min: 18,
