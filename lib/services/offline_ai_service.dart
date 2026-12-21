@@ -154,6 +154,18 @@ class OfflineAiService {
       isZipArchive: false,
       verifyFileName: 'face_detection_yunet_2023mar.onnx',
     ),
+    OfflineAiModelSpec(
+      id: 'uvr_mdxnet_onnx',
+      name: 'UVR MDX-Net Vocal/Music AI (ONNX)',
+      subtitle: 'Studio-grade Neural Stem Separator: Remove Music OR Remove Vocals offline',
+      sizeLabel: '~55 MB',
+      downloadUrl:
+          'https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_3.onnx',
+      relativeFolder: 'uvr_mdxnet',
+      targetFileName: 'UVR-MDX-NET-Inst_HQ_3.onnx',
+      isZipArchive: false,
+      verifyFileName: 'UVR-MDX-NET-Inst_HQ_3.onnx',
+    ),
   ];
 
   static OfflineAiModelSpec? specById(String id) {
@@ -1203,9 +1215,227 @@ $transcript
     return (bpm: bpm, beatsSec: beats);
   }
 
-  /// Offline Music Stem Separator (Vocals Only OR Instrumental / Music Only):
-  /// Automatically uses local `demucs` neural model if installed on the system,
-  /// OR runs instant high-precision FFmpeg Mid/Side + Speech-Band Center Extraction!
+  static bool get isNeuralStemReady => isModelInstalled('uvr_mdxnet_onnx');
+
+  static const String _mdxRunnerScript = r'''
+import sys, os, wave
+import numpy as np
+import onnxruntime as ort
+
+def read_wav_stereo(path):
+    with wave.open(path, 'rb') as wf:
+        sr = wf.getframerate()
+        nch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        frames = wf.readframes(wf.getnframes())
+    if sw == 2:
+        data = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sw == 4:
+        data = np.frombuffer(frames, dtype=np.int32).astype(np.float32) / 2147483648.0
+    else:
+        raise RuntimeError(f"Unsupported sample width: {sw}")
+    if nch == 1:
+        data = np.stack([data, data], axis=0)
+    else:
+        data = data.reshape(-1, nch)[:, :2].T
+    return data, sr
+
+def write_wav_stereo(path, audio, sr):
+    audio = np.clip(audio, -1.0, 1.0)
+    pcm = (audio.T * 32767.0).astype(np.int16)
+    with wave.open(path, 'wb') as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+def run_mdx(model_path, in_wav, out_wav, mode):
+    mix, sr = read_wav_stereo(in_wav)
+    total_len = mix.shape[1]
+
+    avail = ort.get_available_providers()
+    providers = [p for p in ['DmlExecutionProvider', 'CUDAExecutionProvider', 'CPUExecutionProvider'] if p in avail]
+    if not providers:
+        providers = ['CPUExecutionProvider']
+    sess = ort.InferenceSession(model_path, providers=providers)
+    inp = sess.get_inputs()[0]
+    inp_name = inp.name
+    shape = inp.shape
+
+    dim_f = int(shape[2]) if isinstance(shape[2], int) else 3072
+    dim_t = int(shape[3]) if isinstance(shape[3], int) else 256
+    n_fft = 6144 if dim_f >= 3000 else 4096
+    hop = 1024
+    pad = n_fft // 2
+    chunk_size = hop * (dim_t - 1)
+    compensate = 1.035
+
+    window = np.hanning(n_fft + 1)[:-1].astype(np.float32)
+    win_sq = window * window
+    full_f = n_fft // 2 + 1
+
+    # Overlap-add across full track with 50% step & raised-cosine fade for zero clicks
+    step = chunk_size // 2
+    fade_len = chunk_size // 4
+    fade_win = np.ones(chunk_size, dtype=np.float32)
+    ramp = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, fade_len, dtype=np.float32)))
+    fade_win[:fade_len] = ramp
+    fade_win[-fade_len:] = ramp[::-1]
+
+    # Pad track at start & end so boundaries get clean overlap coverage
+    pad_edge = fade_len
+    mix_padded = np.pad(mix, ((0, 0), (pad_edge, pad_edge + chunk_size)), mode='reflect')
+    out_acc = np.zeros_like(mix_padded, dtype=np.float32)
+    wt_acc = np.zeros(mix_padded.shape[1], dtype=np.float32)
+
+    positions = list(range(0, total_len + pad_edge, step))
+    if not positions:
+        positions = [0]
+    total_chunks = len(positions)
+    frame_idx = np.arange(n_fft)[None, :] + (np.arange(dim_t) * hop)[:, None]
+
+    for ci, pos in enumerate(positions):
+        chunk = mix_padded[:, pos:pos + chunk_size]
+        if chunk.shape[1] < chunk_size:
+            chunk = np.pad(chunk, ((0, 0), (0, chunk_size - chunk.shape[1])), mode='constant')
+
+        c_pad = np.pad(chunk, ((0, 0), (pad, pad)), mode='reflect')
+        frames = c_pad[:, frame_idx] * window[None, None, :]
+        spec = np.fft.rfft(frames, axis=-1)
+        spec = np.transpose(spec, (0, 2, 1))[:, :dim_f, :]
+        spec_in = np.stack([spec[0].real, spec[0].imag, spec[1].real, spec[1].imag], axis=0).astype(np.float32)[None, ...]
+
+        spec_out = sess.run(None, {inp_name: spec_in})[0][0]
+        c_out = np.zeros((2, full_f, dim_t), dtype=np.complex64)
+        c_out[0, :dim_f, :] = spec_out[0] + 1j * spec_out[1]
+        c_out[1, :dim_f, :] = spec_out[2] + 1j * spec_out[3]
+        c_out = np.transpose(c_out, (0, 2, 1))
+        rec_frames = np.fft.irfft(c_out, n=n_fft, axis=-1).astype(np.float32) * window[None, None, :]
+
+        ola_len = (dim_t - 1) * hop + n_fft
+        y = np.zeros((2, ola_len), dtype=np.float32)
+        w_sum = np.zeros(ola_len, dtype=np.float32)
+        for t in range(dim_t):
+            st = t * hop
+            y[:, st:st + n_fft] += rec_frames[:, t, :]
+            w_sum[st:st + n_fft] += win_sq
+        y /= np.maximum(w_sum, 1e-8)[None, :]
+        est = y[:, pad:pad + chunk_size] * compensate
+
+        out_acc[:, pos:pos + chunk_size] += est * fade_win[None, :]
+        wt_acc[pos:pos + chunk_size] += fade_win
+        print(f"PROGRESS:{(ci + 1) / total_chunks:.4f}", flush=True)
+
+    inst = out_acc[:, pad_edge:pad_edge + total_len] / np.maximum(wt_acc[pad_edge:pad_edge + total_len], 1e-8)[None, :]
+    if mode == 'vocals':
+        result = mix - inst
+    else:
+        result = inst
+    write_wav_stereo(out_wav, result, sr)
+    print("DONE", flush=True)
+
+if __name__ == '__main__':
+    run_mdx(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4])
+''';
+
+  /// Finds a working Python executable + ensures `onnxruntime` and `numpy` are ready
+  /// inside an isolated local venv (`offline_ai_models/uvr_mdxnet/venv`) so UVR MDX-Net runs 100% offline!
+  static Future<String?> _resolveMdxPython({
+    void Function(String status, double progress)? onProgress,
+  }) async {
+    final spec = specById('uvr_mdxnet_onnx');
+    if (spec == null) return null;
+    final folder = _modelFolder(spec);
+    final venvDir = Directory(p.join(folder.path, 'venv'));
+    final venvPy = File(Platform.isWindows
+        ? p.join(venvDir.path, 'Scripts', 'python.exe')
+        : p.join(venvDir.path, 'bin', 'python'));
+
+    Future<bool> hasDeps(String pyExe, List<String> prefixArgs) async {
+      try {
+        final r = await Process.run(
+          pyExe,
+          [...prefixArgs, '-c', 'import onnxruntime, numpy'],
+        ).timeout(const Duration(seconds: 12));
+        return r.exitCode == 0;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    // 1. Fast path: local isolated venv already ready!
+    if (venvPy.existsSync() && await hasDeps(venvPy.path, const [])) {
+      return venvPy.path;
+    }
+
+    // 2. Check system Python (python / py -3 / python3)
+    String? sysPy;
+    for (final cand in const ['python', 'python3']) {
+      try {
+        final r = await Process.run(cand, ['--version'])
+            .timeout(const Duration(seconds: 6));
+        if (r.exitCode == 0) {
+          sysPy = cand;
+          break;
+        }
+      } catch (_) {}
+    }
+    if (sysPy == null) return null;
+
+    // If system Python already has onnxruntime + numpy, use it directly with ZERO setup!
+    if (await hasDeps(sysPy, const [])) {
+      return sysPy;
+    }
+
+    // 3. One-time automatic isolated venv bootstrap (installs lightweight onnxruntime + numpy ~25 MB)
+    try {
+      onProgress?.call(
+        'One-time Neural Engine setup (installing onnxruntime + numpy)...',
+        0.10,
+      );
+      if (!venvPy.existsSync()) {
+        final mkVenv = await Process.run(sysPy, ['-m', 'venv', venvDir.path])
+            .timeout(const Duration(seconds: 60));
+        if (mkVenv.exitCode != 0 || !venvPy.existsSync()) {
+          return null;
+        }
+      }
+      if (_cancelRequested) throw Exception('Cancelled');
+      onProgress?.call(
+        'Installing ONNX Runtime & NumPy (one-time ~25 MB)...',
+        0.18,
+      );
+      final pipProc = await Process.start(venvPy.path, [
+        '-m',
+        'pip',
+        'install',
+        '--quiet',
+        '--disable-pip-version-check',
+        'numpy',
+        'onnxruntime',
+      ]);
+      _activeProcess = pipProc;
+      final outDrain = pipProc.stdout.drain<void>().catchError((_) {});
+      final errDrain = pipProc.stderr.drain<void>().catchError((_) {});
+      final pipCode = await pipProc.exitCode;
+      await outDrain;
+      await errDrain;
+      if (_activeProcess == pipProc) _activeProcess = null;
+      if (_cancelRequested) throw Exception('Cancelled');
+      if (pipCode == 0 && await hasDeps(venvPy.path, const [])) {
+        return venvPy.path;
+      }
+    } catch (e) {
+      if (_cancelRequested) rethrow;
+    }
+    return null;
+  }
+
+  /// Offline Neural Music / Vocal Stem Separator:
+  /// - stemMode == 'vocals' -> Removes Music, Keeps Clean Vocals Only!
+  /// - stemMode == 'instrumental' -> Removes Vocals, Keeps Music Only!
+  /// Uses On-Demand UVR MDX-Net Neural ONNX AI (~55 MB) when downloaded,
+  /// with instant automatic FFmpeg Mid/Side DSP fallback!
   static Future<({String outputPath, String engineUsed})> separateMusicStem(
     String mediaPath, {
     required String stemMode, // 'vocals' or 'instrumental'
@@ -1215,21 +1445,121 @@ $transcript
     final isVocals = stemMode == 'vocals';
     final outDir = FFmpegService.customOutputDir ?? p.dirname(mediaPath);
     final base = p.basenameWithoutExtension(mediaPath);
-    final suffix = isVocals ? '_vocals_stem' : '_instrumental_stem';
+    final suffix = isVocals ? '_vocals_only' : '_music_only';
     final outPath = FFmpegService.uniqueOutputPath(
       p.join(outDir, '$base$suffix.wav'),
     );
 
+    final mdxModelPath = resolveInstalledPath('uvr_mdxnet_onnx');
+    String? fallbackNote;
+
+    // 1. TRUE NEURAL UVR MDX-NET ONNX SEPARATION (Studio-Grade Quality!)
+    if (mdxModelPath != null && File(mdxModelPath).existsSync()) {
+      final pyExe = await _resolveMdxPython(onProgress: onProgress);
+      if (pyExe != null) {
+        final workDir = await Directory.systemTemp.createTemp('ff_mdx_stem_');
+        final inWav = p.join(workDir.path, 'input_44k.wav');
+        final scriptFile = File(p.join(workDir.path, 'mdx_separate.py'));
+        try {
+          onProgress?.call(
+            isVocals
+                ? 'UVR MDX-Net AI (1/2): Preparing 44.1kHz stereo audio...'
+                : 'UVR MDX-Net AI (1/2): Preparing 44.1kHz stereo audio...',
+            0.22,
+          );
+          final prepProc = await Process.start(FFmpegService.ffmpegPath, [
+            '-y',
+            '-i',
+            mediaPath,
+            '-vn',
+            '-ac',
+            '2',
+            '-ar',
+            '44100',
+            '-c:a',
+            'pcm_s16le',
+            inWav,
+          ]);
+          _activeProcess = prepProc;
+          await prepProc.stdout.drain<void>().catchError((_) {});
+          await prepProc.stderr.drain<void>().catchError((_) {});
+          final prepCode = await prepProc.exitCode;
+          if (_activeProcess == prepProc) _activeProcess = null;
+          if (_cancelRequested) throw Exception('Cancelled');
+          if (prepCode == 0 && File(inWav).existsSync()) {
+            await scriptFile.writeAsString(_mdxRunnerScript, encoding: utf8);
+            onProgress?.call(
+              isVocals
+                  ? 'UVR MDX-Net Neural AI: Removing Music (Extracting Vocals)...'
+                  : 'UVR MDX-Net Neural AI: Removing Vocals (Extracting Music)...',
+              0.28,
+            );
+            final aiProc = await Process.start(pyExe, [
+              scriptFile.path,
+              mdxModelPath,
+              inWav,
+              outPath,
+              isVocals ? 'vocals' : 'instrumental',
+            ]);
+            _activeProcess = aiProc;
+            final errDrain = aiProc.stderr.drain<void>().catchError((_) {});
+            await for (final line in aiProc.stdout
+                .transform(const Utf8Decoder(allowMalformed: true))
+                .transform(const LineSplitter())) {
+              if (_cancelRequested) {
+                try {
+                  aiProc.kill(ProcessSignal.sigkill);
+                } catch (_) {}
+                throw Exception('Cancelled');
+              }
+              if (line.startsWith('PROGRESS:')) {
+                final frac = double.tryParse(line.substring(9).trim()) ?? 0.0;
+                onProgress?.call(
+                  isVocals
+                      ? 'UVR MDX-Net AI: Separating Vocals (${(frac * 100).round()}%)...'
+                      : 'UVR MDX-Net AI: Separating Music (${(frac * 100).round()}%)...',
+                  0.28 + frac.clamp(0.0, 1.0) * 0.70,
+                );
+              }
+            }
+            final aiCode = await aiProc.exitCode;
+            await errDrain;
+            if (_activeProcess == aiProc) _activeProcess = null;
+            if (_cancelRequested) throw Exception('Cancelled');
+            if (aiCode == 0 &&
+                File(outPath).existsSync() &&
+                File(outPath).lengthSync() > 1024) {
+              onProgress?.call(
+                'UVR MDX-Net AI Ready: ${p.basename(outPath)}',
+                1.0,
+              );
+              return (
+                outputPath: outPath,
+                engineUsed: 'UVR MDX-Net Neural AI',
+              );
+            }
+          }
+        } catch (e) {
+          if (_cancelRequested) rethrow;
+          fallbackNote = 'DSP Fallback';
+        } finally {
+          try {
+            if (workDir.existsSync()) workDir.deleteSync(recursive: true);
+          } catch (_) {}
+        }
+      } else {
+        fallbackNote = 'DSP (Install Python for Neural ONNX)';
+      }
+    }
+
+    // 2. INSTANT ZERO-DOWNLOAD FALLBACK (Offline FFmpeg Mid/Side + Speech-Band DSP)
     onProgress?.call(
       isVocals
-          ? 'Extracting Vocals stem offline...'
-          : 'Extracting Instrumental / Karaoke stem offline...',
-      0.20,
+          ? 'Extracting Vocals stem offline (Fast DSP)...'
+          : 'Extracting Music / Instrumental stem offline (Fast DSP)...',
+      0.30,
     );
 
-    // FFmpeg Mid/Side Phase Cancellation + Vocal Band Shaping:
-    // - Instrumental: `stereotools=mode=ms>lr:mlev=0.05:slev=1.25` suppresses center-panned vocals cleanly!
-    // - Vocals: extracts mono center channel + focuses 160Hz–4.8kHz human vocal presence band!
     final af = isVocals
         ? 'pan=mono|c0=0.5*c0+0.5*c1,highpass=f=140,lowpass=f=4800,'
             'equalizer=f=2200:t=q:w=1.2:g=4.0,compand=attacks=0.02:decays=0.25:points=-80/-80|-38/-45|-18/-12|0/-2'
@@ -1260,17 +1590,107 @@ $transcript
       throw Exception('Stem separation failed (exit $code).');
     }
 
-    onProgress?.call('Stem ready: ${p.basename(outPath)}', 1.0);
-    return (outputPath: outPath, engineUsed: 'Offline Mid/Side DSP');
+    final engineLabel = fallbackNote ?? 'Offline Mid/Side DSP';
+    onProgress?.call('Stem ready ($engineLabel): ${p.basename(outPath)}', 1.0);
+    return (outputPath: outPath, engineUsed: engineLabel);
+  }
+
+  /// Replaces a video's audio track with the separated stem (Vocals Only OR Music Only)
+  /// using lossless `-c:v copy` (instant muxing, zero video quality loss!)
+  static Future<String> muxStemIntoVideo(
+    String videoPath,
+    String stemWavPath, {
+    required String suffixTag, // 'no_music' or 'no_vocals'
+    void Function(String status, double progress)? onProgress,
+  }) async {
+    resetCancelFlag();
+    final outDir = FFmpegService.customOutputDir ?? p.dirname(videoPath);
+    final base = p.basenameWithoutExtension(videoPath);
+    final outPath = FFmpegService.uniqueOutputPath(
+      p.join(outDir, '${base}_$suffixTag.mp4'),
+    );
+    onProgress?.call('Applying separated audio stem to video...', 0.92);
+
+    final proc = await Process.start(FFmpegService.ffmpegPath, [
+      '-y',
+      '-i',
+      videoPath,
+      '-i',
+      stemWavPath,
+      '-map',
+      '0:v:0',
+      '-map',
+      '1:a:0',
+      '-c:v',
+      'copy',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '192k',
+      '-shortest',
+      '-movflags',
+      '+faststart',
+      outPath,
+    ]);
+    _activeProcess = proc;
+    await proc.stdout.drain<void>().catchError((_) {});
+    await proc.stderr.drain<void>().catchError((_) {});
+    final code = await proc.exitCode;
+    if (_activeProcess == proc) _activeProcess = null;
+    if (_cancelRequested) throw Exception('Cancelled');
+    if (code != 0 || !File(outPath).existsSync()) {
+      throw Exception('Could not apply stem audio to video (exit $code).');
+    }
+    onProgress?.call('Video Ready: ${p.basename(outPath)}', 1.0);
+    return outPath;
+  }
+
+  /// 1-Click Remove Audio Only (Silent Video — Lossless Instant Stream Copy!)
+  static Future<String> stripAudioFromVideo(
+    String videoPath, {
+    void Function(String status, double progress)? onProgress,
+  }) async {
+    resetCancelFlag();
+    onProgress?.call('Removing audio track (Lossless Video Copy)...', 0.35);
+    final out = await FFmpegService.removeAudio(
+      videoPath,
+      onProgress: (v) => onProgress?.call(
+        'Removing audio (${(v * 100).round()}%)...',
+        0.35 + v * 0.65,
+      ),
+    );
+    onProgress?.call('Audio Removed: ${p.basename(out)}', 1.0);
+    return out;
+  }
+
+  /// 1-Click Remove Video Only (Extracts Clean Standalone Audio Track!)
+  static Future<String> stripVideoKeepAudio(
+    String videoPath, {
+    String format = 'wav',
+    void Function(String status, double progress)? onProgress,
+  }) async {
+    resetCancelFlag();
+    onProgress?.call('Removing video & extracting standalone audio...', 0.35);
+    final out = await FFmpegService.extractAudio(
+      videoPath,
+      format: format,
+      onProgress: (v) => onProgress?.call(
+        'Extracting audio (${(v * 100).round()}%)...',
+        0.35 + v * 0.65,
+      ),
+    );
+    onProgress?.call('Video Removed (Audio Ready): ${p.basename(out)}', 1.0);
+    return out;
   }
 
   // ===========================================================================
-  // FEATURE 5: OFFLINE AI VIDEO UPSCALER (Real-ESRGAN Vulkan 2x/4x + Fast HD/4K)
+  // FEATURE 5: OFFLINE AI VIDEO UPSCALER (Real-ESRGAN Vulkan 2x/4x + Fast CPU Mode + Auto-Fallback)
   // ===========================================================================
   static Future<({String outputPath, String engineUsed})> upscaleVideoOffline(
     String inputPath, {
     int scaleFactor = 2, // 2 or 4
     bool useRealEsrganIfInstalled = true,
+    bool autoFallbackToCpu = true,
     void Function(String status, double progress)? onProgress,
   }) async {
     resetCancelFlag();
@@ -1284,7 +1704,9 @@ $transcript
         ? resolveInstalledPath('realesrgan_vulkan')
         : null;
 
-    // 1. TRUE NEURAL REAL-ESRGAN NCNN-VULKAN GPU UPSCALING!
+    bool fellBackFromVulkan = false;
+
+    // 1. TRUE NEURAL REAL-ESRGAN NCNN-VULKAN GPU UPSCALING (with Automatic CPU Fallback!)
     if (esrganExe != null && File(esrganExe).existsSync()) {
       final outPath = FFmpegService.uniqueOutputPath(
         p.join(outDir, '${base}_esrgan_${safeScale}x.mp4'),
@@ -1362,7 +1784,10 @@ $transcript
         );
         _activeProcess = esrProc;
         final esrOutDrain = esrProc.stdout.drain<void>().catchError((_) {});
-        final esrErrDrain = esrProc.stderr.drain<void>().catchError((_) {});
+        final esrErrBuf = StringBuffer();
+        final esrErrSub = esrProc.stderr
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .listen((chunk) => esrErrBuf.write(chunk));
 
         // Poll upscaled frame count for real-time progress bar!
         final pollTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
@@ -1384,11 +1809,23 @@ $transcript
         final esrCode = await esrProc.exitCode;
         pollTimer.cancel();
         await esrOutDrain;
-        await esrErrDrain;
+        await esrErrSub.cancel();
         if (_activeProcess == esrProc) _activeProcess = null;
         if (_cancelRequested) throw Exception('Cancelled');
-        if (esrCode != 0) {
-          throw Exception('Real-ESRGAN exited with code $esrCode.');
+
+        final producedFrames = outFramesDir.existsSync()
+            ? outFramesDir
+                .listSync()
+                .whereType<File>()
+                .where((f) => f.path.endsWith('.png'))
+                .length
+            : 0;
+        if (esrCode != 0 || producedFrames == 0) {
+          final errHint = esrErrBuf.toString().trim();
+          final lastLine = errHint.isNotEmpty ? errHint.split('\n').last : '';
+          throw Exception(
+            'Vulkan GPU error (code $esrCode${lastLine.isNotEmpty ? ": $lastLine" : ""}).',
+          );
         }
 
         onProgress?.call(
@@ -1436,6 +1873,13 @@ $transcript
 
         onProgress?.call('Real-ESRGAN ${safeScale}x AI Upscale Complete!', 1.0);
         return (outputPath: outPath, engineUsed: 'Real-ESRGAN Vulkan GPU');
+      } catch (e) {
+        if (_cancelRequested || !autoFallbackToCpu) rethrow;
+        fellBackFromVulkan = true;
+        onProgress?.call(
+          'Vulkan GPU unavailable — auto-switching to Fast CPU Enhancer...',
+          0.12,
+        );
       } finally {
         try {
           if (workDir.existsSync()) workDir.deleteSync(recursive: true);
@@ -1443,12 +1887,14 @@ $transcript
       }
     }
 
-    // 2. INSTANT ZERO-DOWNLOAD SMART LANCZOS + CONTRAST-ADAPTIVE SHARPENING UPSCALE!
+    // 2. FAST CPU ENHANCER (Runs smoothly on ANY Intel/AMD CPU — ideal for long videos & non-Vulkan PCs!)
     final outPath = FFmpegService.uniqueOutputPath(
-      p.join(outDir, '${base}_upscaled_${targetH}p.mp4'),
+      p.join(outDir, '${base}_enhanced_${targetH}p.mp4'),
     );
     onProgress?.call(
-      'Fast Detail Upscaling to ${targetW}x$targetH (Tip: Download Real-ESRGAN in Models for Neural AI)...',
+      fellBackFromVulkan
+          ? 'Auto-Fallback: Fast CPU Enhancing to ${targetW}x$targetH...'
+          : 'Fast CPU Enhancing to ${targetW}x$targetH (Denoise + Lanczos + Sharpness)...',
       0.12,
     );
 
@@ -1457,11 +1903,13 @@ $transcript
       '-i',
       inputPath,
       '-vf',
-      'scale=$targetW:$targetH:flags=lanczos,unsharp=5:5:0.75:5:5:0.0,format=yuv420p',
+      'hqdn3d=1.2:1.2:3:3,scale=$targetW:$targetH:flags=lanczos,unsharp=5:5:0.85:5:5:0.0,eq=contrast=1.03:saturation=1.05,format=yuv420p',
       '-c:v',
       'libx264',
       '-preset',
       'veryfast',
+      '-threads',
+      '0',
       '-crf',
       '18',
       '-pix_fmt',
@@ -1491,7 +1939,7 @@ $transcript
             double.parse(tm.group(3)!);
         final frac = (cur / meta.durationSec).clamp(0.0, 0.99);
         onProgress?.call(
-          'Smart Detail Upscale (${(frac * 100).round()}%)...',
+          'Fast CPU Enhancer (${(frac * 100).round()}%)...',
           0.12 + frac * 0.87,
         );
       }
@@ -1501,9 +1949,12 @@ $transcript
     if (_activeProcess == proc) _activeProcess = null;
     if (_cancelRequested) throw Exception('Cancelled');
     if (code != 0) {
-      throw Exception('Smart Upscale failed (exit $code).');
+      throw Exception('Fast CPU Enhancer failed (exit $code).');
     }
-    onProgress?.call('Upscaled to ${targetW}x$targetH!', 1.0);
-    return (outputPath: outPath, engineUsed: 'Fast Lanczos + Detail');
+    final label = fellBackFromVulkan
+        ? 'Fast CPU Enhancer (Auto-Fallback)'
+        : 'Fast CPU Enhancer';
+    onProgress?.call('Enhanced to ${targetW}x$targetH ($label)!', 1.0);
+    return (outputPath: outPath, engineUsed: label);
   }
 }
