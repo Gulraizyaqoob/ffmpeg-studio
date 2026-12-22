@@ -27,6 +27,7 @@ import '../widgets/ai_tools_tab.dart';
 import '../widgets/hyperframes_card.dart';
 import '../widgets/sfx_studio_card.dart';
 import '../widgets/offline_ai_studio_card.dart';
+import '../widgets/image_editor_studio.dart';
 import '../widgets/shortcut_handler.dart';
 
 part 'resources_bin_panel.dart';
@@ -708,6 +709,8 @@ class _HomeScreenState extends State<HomeScreen>
   bool _autoDucking = true;
   bool _v1TrackVisible = true;
   bool _isFullScreen = false;
+  bool _showImageStudio = false;
+  bool _imageStudioMounted = false;
   bool _showResourcesPanel = true;
   bool _showStatusCard = false;
   Timer? _statusAutoHideTimer;
@@ -3844,7 +3847,7 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   bool _handleGlobalPhase2Key(KeyEvent event) {
-    if (!mounted || event is! KeyDownEvent) return false;
+    if (!mounted || _showImageStudio || event is! KeyDownEvent) return false;
     final isCtrl = HardwareKeyboard.instance.isControlPressed ||
         HardwareKeyboard.instance.isMetaPressed;
     final isShift = HardwareKeyboard.instance.isShiftPressed;
@@ -17332,13 +17335,104 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
+  String? get _activeImageForStudio {
+    final selL = _selectedLayer;
+    if (selL != null && selL.type == 'image' && File(selL.content).existsSync()) {
+      return selL.content;
+    }
+    final activeC = _activePreviewClip;
+    if (activeC != null &&
+        _isImageClip(activeC) &&
+        File(activeC.path).existsSync()) {
+      return activeC.path;
+    }
+    for (final m in _mediaPool) {
+      if (m.kind == 'image' && File(m.path).existsSync()) return m.path;
+    }
+    return null;
+  }
+
+  List<String> get _projectImagePaths {
+    final seen = <String>{};
+    final out = <String>[];
+    void addIfImg(String? path) {
+      if (path == null || path.isEmpty) return;
+      if (_isImagePath(path) && File(path).existsSync() && seen.add(path)) {
+        out.add(path);
+      }
+    }
+    for (final m in _mediaPool) {
+      if (m.kind == 'image') addIfImg(m.path);
+    }
+    for (final l in _layers) {
+      if (l.type == 'image') addIfImg(l.content);
+    }
+    for (final c in _clips) {
+      if (_isImageClip(c)) addIfImg(c.path);
+    }
+    return out;
+  }
+
+  void _openImageEditorStudio() {
+    if (_isPlaying) {
+      _stopVirtualPlayback();
+      _player.pause();
+    }
+    setState(() {
+      _isPlaying = false;
+      _imageStudioMounted = true;
+      _showImageStudio = true;
+    });
+  }
+
+  Future<void> _handleSendFromImageStudio(
+    String imgPath, {
+    bool addAsOverlay = false,
+  }) async {
+    if (!File(imgPath).existsSync()) return;
+    _addFileToMediaPool(imgPath);
+    if (addAsOverlay && _clips.isNotEmpty) {
+      _pushHistory();
+      final startAt = _currentSec.clamp(0.0, 99999.0).toDouble();
+      final newLayer = TimelineLayer(
+        id: 'img_studio_${DateTime.now().microsecondsSinceEpoch}',
+        type: 'image',
+        name: p.basename(imgPath),
+        content: imgPath,
+        startSec: startAt,
+        endSec: startAt + 5.0,
+        position: 'center',
+        size: 500,
+        trackLane: 0,
+      );
+      setState(() {
+        _layers.add(newLayer);
+        _layerStyles[newLayer.id] = LayerStyle();
+        _selectedLayerId = newLayer.id;
+        _selectedClipId = null;
+        _selectedCaptionId = null;
+        _selectedTab = 0;
+        _lastOutputPath = imgPath;
+        _statusMessage =
+            'Added Image Studio overlay "${p.basename(imgPath)}" on V2!';
+        _showStatusCard = true;
+      });
+    } else {
+      await _addMediaToTimeline(imgPath, autoPlay: false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final hasVideos = _clips.isNotEmpty;
     final activeClip = _activePreviewClip;
     final activeCaption = _activeCaptionAtPlayhead;
 
-    return ShortcutHandler(
+    return Stack(
+      children: [
+        IgnorePointer(
+          ignoring: _showImageStudio,
+          child: ShortcutHandler(
       onPlayPause: _togglePlayPause,
       onBladeSplit: _runBladeSplit,
       onDeleteSelected: _deleteSelected,
@@ -18440,8 +18534,8 @@ class _HomeScreenState extends State<HomeScreen>
                                             const SizedBox(width: 2),
                                             _buildTabButton(
                                                 5,
-                                                Icons.transform_rounded,
-                                                'Convert'),
+                                                Icons.photo_library_rounded,
+                                                'Images'),
                                             const SizedBox(width: 2),
                                             _buildTabButton(
                                                 6,
@@ -18797,6 +18891,36 @@ class _HomeScreenState extends State<HomeScreen>
         ),
       );
       }),
+        ),
+        ),
+        if (_imageStudioMounted)
+          Positioned.fill(
+            child: Offstage(
+              offstage: !_showImageStudio,
+              child: ImageEditorStudio(
+                initialImagePath: _activeImageForStudio,
+                projectImagePaths: _projectImagePaths,
+                onClose: () => setState(() {
+                  _showImageStudio = false;
+                  if (_selectedTab == 5) _selectedTab = 0;
+                }),
+                onSendToTimeline: _handleSendFromImageStudio,
+                onImageExported: (savedPath) {
+                  _addFileToMediaPool(savedPath);
+                  setState(() {
+                    _lastOutputPath = savedPath;
+                    _statusMessage =
+                        'Image Studio saved: ${p.basename(savedPath)}';
+                    _showStatusCard = true;
+                  });
+                },
+                onStatusMessage: (m) {
+                  if (mounted) _statusMessage = m;
+                },
+              ),
+            ),
+          ),
+      ],
     );
   }
 
@@ -18805,7 +18929,14 @@ class _HomeScreenState extends State<HomeScreen>
     final th = StudioTheme.current;
     return Expanded(
       child: InkWell(
-        onTap: () => setState(() => _selectedTab = index),
+        onTap: () {
+          if (index == 5) {
+            setState(() => _selectedTab = 5);
+            _openImageEditorStudio();
+            return;
+          }
+          setState(() => _selectedTab = index);
+        },
         borderRadius: const BorderRadius.vertical(top: Radius.circular(6)),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 140),
@@ -19187,7 +19318,7 @@ class _HomeScreenState extends State<HomeScreen>
       case 4:
         return _buildAudioTab(hasVideos);
       case 5:
-        return _buildConvertTab(hasVideos);
+        return _buildImagesLauncherTab();
       case 6:
         return _buildProTab(hasVideos);
       default:
@@ -22250,7 +22381,92 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  Widget _buildConvertTab(bool hasVideos) {
+  Widget _buildImagesLauncherTab() {
+    final th = StudioTheme.current;
+    final projImgs = _projectImagePaths;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildToolCard(
+          'Photoshop-Style Image Studio',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Full-window Image Editor with Layers, Non-Destructive Layer Masks (Black/White Brush), Pen Tool, Shapes, Gradients, Text, Crop, 1-Click BG Removal, Color/LUTs & Batch Enhancer.',
+                style: TextStyle(fontSize: 11, color: Colors.white70, height: 1.35),
+              ),
+              const SizedBox(height: 10),
+              ElevatedButton.icon(
+                onPressed: _openImageEditorStudio,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF06B6D4),
+                  foregroundColor: Colors.black,
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                ),
+                icon: const Icon(Icons.brush_rounded, size: 16),
+                label: const Text(
+                  'Open Image Studio (Full Workspace)',
+                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold),
+                ),
+              ),
+              if (projImgs.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Text(
+                  'Project Images (${projImgs.length}) — click to edit:',
+                  style: TextStyle(fontSize: 10.5, color: th.textMuted),
+                ),
+                const SizedBox(height: 6),
+                for (final pth in projImgs.take(6))
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 4),
+                    child: InkWell(
+                      onTap: () {
+                        setState(() => _selectedLayerId = _layers
+                            .where((l) => l.content == pth)
+                            .firstOrNull
+                            ?.id);
+                        _openImageEditorStudio();
+                      },
+                      borderRadius: BorderRadius.circular(6),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: th.bgInput,
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: th.border),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.image_rounded,
+                                size: 14, color: Color(0xFF22D3EE)),
+                            const SizedBox(width: 7),
+                            Expanded(
+                              child: Text(
+                                p.basename(pth),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    fontSize: 11, color: Colors.white),
+                              ),
+                            ),
+                            const Icon(Icons.open_in_new_rounded,
+                                size: 13, color: Colors.white54),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildProTab(bool hasVideos) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -22361,14 +22577,7 @@ class _HomeScreenState extends State<HomeScreen>
             ],
           ),
         ),
-      ],
-    );
-  }
-
-  Widget _buildProTab(bool hasVideos) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
+        const SizedBox(height: 8),
         _buildToolCard(
           'Watermark & Frame',
           Column(
