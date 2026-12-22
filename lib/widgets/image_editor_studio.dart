@@ -1387,6 +1387,28 @@ class _PsShortcutStore {
           PsShortcutBinding(keyId: LogicalKeyboardKey.keyA.keyId, ctrl: true),
     ),
     PsShortcutSpec(
+      id: 'layer_select_up',
+      category: 'Layers',
+      title: 'Select Layer Above (Up)',
+      subtitle: 'Step selection up to next layer (Also ↑ in Layers Panel or Alt+↑)',
+      icon: Icons.keyboard_arrow_up_rounded,
+      defaultBinding: PsShortcutBinding(
+        keyId: LogicalKeyboardKey.bracketRight.keyId,
+        alt: true,
+      ),
+    ),
+    PsShortcutSpec(
+      id: 'layer_select_down',
+      category: 'Layers',
+      title: 'Select Layer Below (Down)',
+      subtitle: 'Step selection down to previous layer (Also ↓ in Layers Panel or Alt+↓)',
+      icon: Icons.keyboard_arrow_down_rounded,
+      defaultBinding: PsShortcutBinding(
+        keyId: LogicalKeyboardKey.bracketLeft.keyId,
+        alt: true,
+      ),
+    ),
+    PsShortcutSpec(
       id: 'layer_group',
       category: 'Layers',
       title: 'Group Selected Layers',
@@ -1818,6 +1840,16 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   static final Map<String, String> _fontPathFamilyCache = {};
   List<({String name, String path, bool isUrdu})>? _scannedSystemFonts;
   final ScrollController _rightPropsScrollCtrl = ScrollController();
+  final ScrollController _layersScrollCtrl = ScrollController();
+  bool _layersPanelFocused = false;
+  final GlobalKey _layersListKey = GlobalKey();
+  final Map<String, GlobalKey> _layerRowKeys = <String, GlobalKey>{};
+  Offset? _layersRubberBandStart;
+  Offset? _layersRubberBandEnd;
+  double? _layersRubberBandStartGlobalY;
+  bool? _eyeSwipeTargetVisible;
+  final Set<String> _eyeSwipedLayerIds = <String>{};
+  int? _eyeSwipeLastRowIdx;
 
   // Text Styles Tab (160+ Presets) Filter, Search & Live Editable Style Properties
   String _styleCategoryFilter = 'all';
@@ -2119,6 +2151,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _canvasTickNotifier.dispose();
     _splitCompareFracNotifier.dispose();
     _rightPropsScrollCtrl.dispose();
+    _layersScrollCtrl.dispose();
     super.dispose();
   }
 
@@ -3138,6 +3171,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
 
     setState(() {
+      _layersPanelFocused = !fromMaskThumb;
       if (isShift && !fromMaskThumb) {
         final rows = _buildVisibleLayerDisplayRows();
         final anchorId = _layerSelectionAnchorId ?? _selectedLayerId ?? layer.id;
@@ -3217,6 +3251,82 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     });
     _studioFocusNode.requestFocus();
     _scheduleCanvasTick();
+  }
+
+  /// Auto-scrolls the Layers Panel so the newly selected layer stays cleanly visible even with 50+ layers!
+  void _scrollLayerRowIntoView(int rowIndex) {
+    if (!_layersScrollCtrl.hasClients) return;
+    final double estRowH = _layerRowSizeMode == 0
+        ? 26.0
+        : (_layerRowSizeMode == 1 ? 33.0 : 42.0);
+    final double targetTop = rowIndex * estRowH;
+    final double targetBottom = targetTop + estRowH + 8.0;
+    final pos = _layersScrollCtrl.position;
+    final double viewTop = pos.pixels;
+    final double viewBottom = viewTop + pos.viewportDimension;
+
+    if (targetTop < viewTop) {
+      _layersScrollCtrl.jumpTo(targetTop.clamp(0.0, pos.maxScrollExtent));
+    } else if (targetBottom > viewBottom) {
+      final nextOffset = (targetBottom - pos.viewportDimension)
+          .clamp(0.0, pos.maxScrollExtent);
+      _layersScrollCtrl.jumpTo(nextOffset);
+    }
+  }
+
+  /// Photoshop-Style Layer Stack Navigation (↑ = Select Layer Above, ↓ = Select Layer Below, Shift+↑/↓ = Multi-Select!)
+  bool _selectAdjacentLayer({
+    required bool moveUp,
+    bool extendSelection = false,
+  }) {
+    final displayRows = _buildVisibleLayerDisplayRows();
+    if (displayRows.isEmpty) return false;
+
+    final int curIdx =
+        displayRows.indexWhere((r) => r.layer.id == _selectedLayerId);
+    final int nextIdx;
+    if (curIdx == -1) {
+      nextIdx = moveUp ? displayRows.length - 1 : 0;
+    } else {
+      nextIdx = (moveUp ? (curIdx - 1) : (curIdx + 1))
+          .clamp(0, displayRows.length - 1);
+    }
+
+    final target = displayRows[nextIdx].layer;
+    setState(() {
+      _layersPanelFocused = true;
+      _editingMask = false;
+      if (extendSelection) {
+        final anchorId =
+            _layerSelectionAnchorId ?? _selectedLayerId ?? target.id;
+        final anchorIdx =
+            displayRows.indexWhere((r) => r.layer.id == anchorId);
+        if (anchorIdx != -1) {
+          final lo = math.min(anchorIdx, nextIdx);
+          final hi = math.max(anchorIdx, nextIdx);
+          _selectedLayerIds.clear();
+          for (int k = lo; k <= hi; k++) {
+            _selectedLayerIds.add(displayRows[k].layer.id);
+          }
+          _selectedLayerId = target.id;
+          _layerSelectionAnchorId = anchorId;
+        } else {
+          _setSingleLayerSelection(target.id, clearMaskMode: true);
+        }
+      } else {
+        _setSingleLayerSelection(target.id, clearMaskMode: true);
+      }
+      if (target.type == 'text') {
+        _textEditCtrl.text = target.text;
+      }
+      final stackNum = displayRows.length - nextIdx;
+      _statusText = _selectedLayerIds.length > 1
+          ? 'Selected ${_selectedLayerIds.length} layers (Active: "${target.name}" • ↑↓ Navigate • Backspace Delete)'
+          : 'Layer $stackNum/${displayRows.length}: "${target.name}" (↑↓ Switch Layer • Click Canvas to Move with Arrows)';
+    });
+    _scrollLayerRowIntoView(nextIdx);
+    _scheduleCanvasTick();
+    return true;
   }
 
   /// Reorders one dragged layer (or ALL Shift/Ctrl multi-selected layers, plus any group children!)
@@ -7819,6 +7929,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   void _startDirectBrushStroke(Offset localPos) {
     if (_activeTool != PsTool.brush && _activeTool != PsTool.eraser) return;
+    if (_layersPanelFocused) setState(() => _layersPanelFocused = false);
     _studioFocusNode.requestFocus();
     if (_showPenFlyout || _showTextFlyout) {
       setState(() {
@@ -7987,6 +8098,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   void _onCanvasPanStart(DragStartDetails d) {
     if (_isDraggingSplitDivider) return;
+    if (_layersPanelFocused) _layersPanelFocused = false;
     if (_activeTool != PsTool.text) {
       _studioFocusNode.requestFocus();
     }
@@ -9266,6 +9378,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   }
 
   void _onCanvasTapUp(TapUpDetails d) {
+    if (_layersPanelFocused) setState(() => _layersPanelFocused = false);
     final docPt = _screenToDoc(d.localPosition);
 
     if (_activeTool == PsTool.zoom) {
@@ -9985,6 +10098,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       case 'layer_select_all':
         _selectAllLayers();
         return true;
+      case 'layer_select_up':
+        _selectAdjacentLayer(moveUp: true);
+        return true;
+      case 'layer_select_down':
+        _selectAdjacentLayer(moveUp: false);
+        return true;
       case 'layer_group':
         _addLayerGroup(wrapSelected: true);
         return true;
@@ -10126,17 +10245,56 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     final isShift = HardwareKeyboard.instance.isShiftPressed;
     final isAlt = HardwareKeyboard.instance.isAltPressed;
 
-    // 1B. PHOTOSHOP KEYBOARD ARROW NUDGE (↑ ↓ ← → = 1px, Shift+Arrow = 10px, smooth KeyRepeat!)
-    if (!isCtrl && !isAlt) {
-      final double step = isShift ? 10.0 : 1.0;
-      if (key == LogicalKeyboardKey.arrowLeft) {
-        if (_nudgeSelectedLayersByArrow(-step, 0)) return KeyEventResult.handled;
-      } else if (key == LogicalKeyboardKey.arrowRight) {
-        if (_nudgeSelectedLayersByArrow(step, 0)) return KeyEventResult.handled;
-      } else if (key == LogicalKeyboardKey.arrowUp) {
-        if (_nudgeSelectedLayersByArrow(0, -step)) return KeyEventResult.handled;
+    // 1B. GLOBAL LAYER NAVIGATION ANYTIME (Alt+↑ / Alt+↓ or Shift+Alt+↑/↓ — works even while editing on Canvas!)
+    if (isAlt && !isCtrl) {
+      if (key == LogicalKeyboardKey.arrowUp) {
+        if (_selectAdjacentLayer(moveUp: true, extendSelection: isShift)) {
+          return KeyEventResult.handled;
+        }
       } else if (key == LogicalKeyboardKey.arrowDown) {
-        if (_nudgeSelectedLayersByArrow(0, step)) return KeyEventResult.handled;
+        if (_selectAdjacentLayer(moveUp: false, extendSelection: isShift)) {
+          return KeyEventResult.handled;
+        }
+      }
+    }
+
+    // 1C. CONTEXT-AWARE ARROW KEYS:
+    //     - If Layers Panel is focused: ↑ / ↓ steps through layers (Shift+↑/↓ multi-selects, ←/→ collapses/expands Group)!
+    //     - If Canvas is focused: ↑ ↓ ← → nudges selected layer(s) by 1px (Shift = 10px)!
+    if (!isCtrl && !isAlt) {
+      if (_layersPanelFocused) {
+        if (key == LogicalKeyboardKey.arrowUp) {
+          if (_selectAdjacentLayer(moveUp: true, extendSelection: isShift)) {
+            return KeyEventResult.handled;
+          }
+        } else if (key == LogicalKeyboardKey.arrowDown) {
+          if (_selectAdjacentLayer(moveUp: false, extendSelection: isShift)) {
+            return KeyEventResult.handled;
+          }
+        } else if (key == LogicalKeyboardKey.arrowLeft ||
+            key == LogicalKeyboardKey.arrowRight) {
+          final sel = _selectedLayer;
+          if (sel != null && sel.type == 'group') {
+            setState(() => sel.groupExpanded = key == LogicalKeyboardKey.arrowRight);
+            return KeyEventResult.handled;
+          }
+          final double step = isShift ? 10.0 : 1.0;
+          if (_nudgeSelectedLayersByArrow(
+              key == LogicalKeyboardKey.arrowLeft ? -step : step, 0)) {
+            return KeyEventResult.handled;
+          }
+        }
+      } else {
+        final double step = isShift ? 10.0 : 1.0;
+        if (key == LogicalKeyboardKey.arrowLeft) {
+          if (_nudgeSelectedLayersByArrow(-step, 0)) return KeyEventResult.handled;
+        } else if (key == LogicalKeyboardKey.arrowRight) {
+          if (_nudgeSelectedLayersByArrow(step, 0)) return KeyEventResult.handled;
+        } else if (key == LogicalKeyboardKey.arrowUp) {
+          if (_nudgeSelectedLayersByArrow(0, -step)) return KeyEventResult.handled;
+        } else if (key == LogicalKeyboardKey.arrowDown) {
+          if (_nudgeSelectedLayersByArrow(0, step)) return KeyEventResult.handled;
+        }
       }
     }
 
@@ -18415,6 +18573,123 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   }
 
   /// Builds visible top-to-bottom display list honoring collapsed Layer Group folders!
+  GlobalKey _keyForLayerRow(String id) =>
+      _layerRowKeys.putIfAbsent(id, () => GlobalKey());
+
+  /// Returns global vertical [top, bottom] bounds of a rendered layer row, or null if off-screen.
+  ({double top, double bottom})? _getLayerRowGlobalYBounds(String layerId) {
+    final ctx = _layerRowKeys[layerId]?.currentContext;
+    if (ctx == null) return null;
+    final box = ctx.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return null;
+    final topLeft = box.localToGlobal(Offset.zero);
+    return (top: topLeft.dy, bottom: topLeft.dy + box.size.height);
+  }
+
+  /// Checks whether a global pointer position falls inside ANY rendered layer row.
+  bool _isPointerOverAnyLayerRow(
+    Offset globalPos,
+    List<({PsLayer layer, bool isChild})> displayRows,
+  ) {
+    for (final entry in displayRows) {
+      final ctx = _layerRowKeys[entry.layer.id]?.currentContext;
+      if (ctx == null) continue;
+      final box = ctx.findRenderObject();
+      if (box is! RenderBox || !box.hasSize) continue;
+      final tl = box.localToGlobal(Offset.zero);
+      final rect = tl & box.size;
+      if (rect.contains(globalPos)) return true;
+    }
+    return false;
+  }
+
+  /// Applies Photoshop-style Eye-Button drag visibility across all rows swiped through!
+  void _handleEyeSwipePointerMove(
+    Offset globalPos,
+    List<({PsLayer layer, bool isChild})> displayRows,
+  ) {
+    final targetVis = _eyeSwipeTargetVisible;
+    if (targetVis == null || displayRows.isEmpty) return;
+
+    int? hitIdx;
+    for (int i = 0; i < displayRows.length; i++) {
+      final b = _getLayerRowGlobalYBounds(displayRows[i].layer.id);
+      if (b != null && globalPos.dy >= b.top && globalPos.dy <= b.bottom) {
+        hitIdx = i;
+        break;
+      }
+    }
+    if (hitIdx == null) return;
+
+    final int fromIdx = _eyeSwipeLastRowIdx ?? hitIdx;
+    final int lo = math.min(fromIdx, hitIdx);
+    final int hi = math.max(fromIdx, hitIdx);
+    bool changed = false;
+
+    for (int i = lo; i <= hi; i++) {
+      final l = displayRows[i].layer;
+      if (_eyeSwipedLayerIds.add(l.id) || l.visible != targetVis) {
+        if (l.visible != targetVis) {
+          l.visible = targetVis;
+          changed = true;
+        }
+      }
+    }
+    _eyeSwipeLastRowIdx = hitIdx;
+
+    if (changed) {
+      setState(() {
+        _statusText = targetVis
+            ? 'Showing ${_eyeSwipedLayerIds.length} layer(s)...'
+            : 'Hiding ${_eyeSwipedLayerIds.length} layer(s)...';
+      });
+      _scheduleCanvasTick();
+    }
+  }
+
+  /// Updates live Rubber-Band multi-selection inside the Layers Panel!
+  void _updateLayersPanelRubberBand(
+    Offset localPos,
+    double globalY,
+    List<({PsLayer layer, bool isChild})> displayRows,
+  ) {
+    final startGlobalY = _layersRubberBandStartGlobalY;
+    if (startGlobalY == null) return;
+    final double minY = math.min(startGlobalY, globalY);
+    final double maxY = math.max(startGlobalY, globalY);
+
+    final hitIds = <String>{};
+    PsLayer? lastHit;
+    if ((localPos - _layersRubberBandStart!).distance >= 4.0) {
+      for (final entry in displayRows) {
+        final b = _getLayerRowGlobalYBounds(entry.layer.id);
+        if (b != null && b.bottom >= minY && b.top <= maxY) {
+          hitIds.add(entry.layer.id);
+          lastHit = entry.layer;
+        }
+      }
+    }
+
+    setState(() {
+      _layersRubberBandEnd = localPos;
+      _layersPanelFocused = true;
+      if (!HardwareKeyboard.instance.isShiftPressed) {
+        _selectedLayerIds
+          ..clear()
+          ..addAll(hitIds);
+      } else {
+        _selectedLayerIds.addAll(hitIds);
+      }
+      _selectedLayerId = lastHit?.id ??
+          (_selectedLayerIds.isNotEmpty ? _selectedLayerIds.last : null);
+      _editingMask = false;
+      _statusText = _selectedLayerIds.isEmpty
+          ? 'Drag across layers to select them...'
+          : 'Selected ${_selectedLayerIds.length} layer(s) in Layers Panel';
+    });
+    _scheduleCanvasTick();
+  }
+
   List<({PsLayer layer, bool isChild})> _buildVisibleLayerDisplayRows() {
     final rows = <({PsLayer layer, bool isChild})>[];
     final groups = <String, PsLayer>{
@@ -18509,6 +18784,31 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                     ),
                   ),
                 ),
+                if (_layersPanelFocused && _layers.length > 1) ...[
+                  const SizedBox(width: 4),
+                  Tooltip(
+                    message:
+                        'Layers Focused: Press ↑ / ↓ to step through layers (Shift+↑/↓ multi-select • Click Canvas to move with arrows)',
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 4, vertical: 1),
+                      decoration: BoxDecoration(
+                        color: _proAccent.withAlpha(42),
+                        borderRadius: BorderRadius.circular(3),
+                        border: Border.all(
+                            color: _proAccent.withAlpha(140), width: 0.8),
+                      ),
+                      child: const Text(
+                        '↑↓',
+                        style: TextStyle(
+                          fontSize: 8.6,
+                          fontWeight: FontWeight.w700,
+                          color: _proAccentLight,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
                 const Spacer(),
                 if (_layers.length > 1)
                   Tooltip(
@@ -18651,7 +18951,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               ),
             ),
 
-          // Full-Height Layer List (Shift+Click Range, Ctrl+Click Toggle, Backspace Delete!)
+          // Full-Height Layer List (Drag-Select Box, Eye-Swipe Hide/Show, Shift+Click Range, Ctrl+Click!)
           Expanded(
             child: displayRows.isEmpty
                 ? const Center(
@@ -18664,10 +18964,101 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       ),
                     ),
                   )
-                : ListView.builder(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 5, vertical: 3),
-                    itemCount: displayRows.length,
+                : Listener(
+                    key: _layersListKey,
+                    behavior: HitTestBehavior.translucent,
+                    onPointerDown: (ev) {
+                      if ((ev.buttons & kPrimaryButton) == 0) return;
+                      if (_eyeSwipeTargetVisible != null) return;
+                      final isCtrl = HardwareKeyboard.instance.isControlPressed ||
+                          HardwareKeyboard.instance.isMetaPressed;
+                      final overRow =
+                          _isPointerOverAnyLayerRow(ev.position, displayRows);
+                      // Start Rubber-Band Drag-Select when dragging from empty space below layers (or Ctrl+Drag)
+                      if (!overRow || isCtrl) {
+                        setState(() {
+                          _layersRubberBandStart = ev.localPosition;
+                          _layersRubberBandEnd = ev.localPosition;
+                          _layersRubberBandStartGlobalY = ev.position.dy;
+                          _layersPanelFocused = true;
+                          if (!HardwareKeyboard.instance.isShiftPressed) {
+                            _selectedLayerId = null;
+                            _selectedLayerIds.clear();
+                            _layerSelectionAnchorId = null;
+                            _editingMask = false;
+                          }
+                        });
+                        _studioFocusNode.requestFocus();
+                        _scheduleCanvasTick();
+                      }
+                    },
+                    onPointerMove: (ev) {
+                      if (_eyeSwipeTargetVisible != null) {
+                        _handleEyeSwipePointerMove(ev.position, displayRows);
+                        return;
+                      }
+                      if (_layersRubberBandStart != null) {
+                        _updateLayersPanelRubberBand(
+                          ev.localPosition,
+                          ev.position.dy,
+                          displayRows,
+                        );
+                      }
+                    },
+                    onPointerUp: (_) {
+                      if (_eyeSwipeTargetVisible != null) {
+                        final count = _eyeSwipedLayerIds.length;
+                        final vis = _eyeSwipeTargetVisible!;
+                        setState(() {
+                          _eyeSwipeTargetVisible = null;
+                          _eyeSwipedLayerIds.clear();
+                          _eyeSwipeLastRowIdx = null;
+                          if (count > 1) {
+                            _statusText = vis
+                                ? 'Shown $count layers'
+                                : 'Hidden $count layers';
+                          }
+                        });
+                      }
+                      if (_layersRubberBandStart != null) {
+                        final count = _selectedLayerIds.length;
+                        setState(() {
+                          _layersRubberBandStart = null;
+                          _layersRubberBandEnd = null;
+                          _layersRubberBandStartGlobalY = null;
+                          if (count == 1) {
+                            final only = _selectedLayer;
+                            if (only != null && only.type == 'text') {
+                              _textEditCtrl.text = only.text;
+                            }
+                            _statusText = 'Selected "${only?.name ?? "Layer"}"';
+                          } else if (count > 1) {
+                            _statusText =
+                                'Selected $count layers (Drag, Move with Arrows, Group, or Delete)';
+                          }
+                        });
+                      }
+                    },
+                    onPointerCancel: (_) {
+                      if (_eyeSwipeTargetVisible != null ||
+                          _layersRubberBandStart != null) {
+                        setState(() {
+                          _eyeSwipeTargetVisible = null;
+                          _eyeSwipedLayerIds.clear();
+                          _eyeSwipeLastRowIdx = null;
+                          _layersRubberBandStart = null;
+                          _layersRubberBandEnd = null;
+                          _layersRubberBandStartGlobalY = null;
+                        });
+                      }
+                    },
+                    child: Stack(
+                      children: [
+                        ListView.builder(
+                          controller: _layersScrollCtrl,
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 5, vertical: 3),
+                          itemCount: displayRows.length,
                     itemBuilder: (_, rIdx) {
                       final entry = displayRows[rIdx];
                       final l = entry.layer;
@@ -18790,6 +19181,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                         onSecondaryTapUp: (d) =>
                             _showLayerContextMenu(l, d.globalPosition),
                         child: Container(
+                          key: _keyForLayerRow(l.id),
                           margin: EdgeInsets.only(
                             bottom: _layerRowSizeMode == 0 ? 0.5 : 1.0,
                             left: rowLeftIndent,
@@ -18827,24 +19219,37 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                   color: _proTextDim,
                                 ),
                               ),
-                              // Visibility Eye
-                              InkWell(
-                                onTap: () {
-                                  _pushUndo('Toggle Visibility');
-                                  setState(() => l.visible = !l.visible);
+                              // Visibility Eye (Click = Toggle • Click & Drag Up/Down = Hide/Show Multiple Layers!)
+                              Listener(
+                                behavior: HitTestBehavior.opaque,
+                                onPointerDown: (ev) {
+                                  if ((ev.buttons & kPrimaryButton) == 0) return;
+                                  final nextVis = !l.visible;
+                                  _pushUndo(nextVis ? 'Show Layers' : 'Hide Layers');
+                                  setState(() {
+                                    _eyeSwipeTargetVisible = nextVis;
+                                    _eyeSwipedLayerIds
+                                      ..clear()
+                                      ..add(l.id);
+                                    _eyeSwipeLastRowIdx = rIdx;
+                                    l.visible = nextVis;
+                                  });
                                   _scheduleCanvasTick();
                                 },
-                                child: Padding(
-                                  padding: EdgeInsets.all(
-                                      _layerRowSizeMode == 0 ? 1 : 1.5),
-                                  child: Icon(
-                                    l.visible
-                                        ? Icons.visibility_outlined
-                                        : Icons.visibility_off_outlined,
-                                    size: rowIconSz,
-                                    color: l.visible
-                                        ? _proTextMuted
-                                        : _proTextDim.withAlpha(120),
+                                child: MouseRegion(
+                                  cursor: SystemMouseCursors.click,
+                                  child: Padding(
+                                    padding: EdgeInsets.all(
+                                        _layerRowSizeMode == 0 ? 1 : 1.5),
+                                    child: Icon(
+                                      l.visible
+                                          ? Icons.visibility_outlined
+                                          : Icons.visibility_off_outlined,
+                                      size: rowIconSz,
+                                      color: l.visible
+                                          ? _proTextMuted
+                                          : _proTextDim.withAlpha(120),
+                                    ),
                                   ),
                                 ),
                               ),
@@ -19239,8 +19644,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                               Draggable<String>(
                                 data: l.id,
                                 axis: Axis.vertical,
-                                maxSimultaneousDrags:
-                                    _renamingLayerId == l.id ? 0 : 1,
+                                maxSimultaneousDrags: (_renamingLayerId == l.id ||
+                                        _eyeSwipeTargetVisible != null ||
+                                        _layersRubberBandStart != null)
+                                    ? 0
+                                    : 1,
                                 dragAnchorStrategy: pointerDragAnchorStrategy,
                                 onDragStarted: () => setState(() {
                                   _draggingLayerId = l.id;
@@ -19440,6 +19848,37 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                         ),
                       );
                     },
+                        ),
+                        if (_layersRubberBandStart != null &&
+                            _layersRubberBandEnd != null)
+                          Builder(
+                            builder: (_) {
+                              final r = Rect.fromPoints(
+                                _layersRubberBandStart!,
+                                _layersRubberBandEnd!,
+                              );
+                              return Positioned(
+                                left: r.left,
+                                top: r.top,
+                                width: math.max(1.0, r.width),
+                                height: math.max(1.0, r.height),
+                                child: IgnorePointer(
+                                  child: Container(
+                                    decoration: BoxDecoration(
+                                      color: _proAccent.withAlpha(42),
+                                      border: Border.all(
+                                        color: _proAccentLight,
+                                        width: 1.2,
+                                      ),
+                                      borderRadius: BorderRadius.circular(2),
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                      ],
+                    ),
                   ),
           ),
 
