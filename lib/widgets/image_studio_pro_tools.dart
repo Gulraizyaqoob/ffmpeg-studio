@@ -1214,6 +1214,7 @@ class PsProjectCodec {
       'imageBase64': imgBase64,
       'paintStrokes': [for (final s in l.paintStrokes) _strokeToJson(s)],
       'hasMask': l.hasMask,
+      'maskLinked': l.maskLinked,
       'maskInverted': l.maskInverted,
       'maskStrokes': [for (final s in l.maskStrokes) _strokeToJson(s)],
       'maskFeather': l.maskFeather,
@@ -1420,6 +1421,7 @@ class PsProjectCodec {
               .toList()
           : [],
       hasMask: j['hasMask'] == true,
+      maskLinked: j['maskLinked'] != false,
       maskInverted: j['maskInverted'] == true,
       maskStrokes: (j['maskStrokes'] is List)
           ? (j['maskStrokes'] as List)
