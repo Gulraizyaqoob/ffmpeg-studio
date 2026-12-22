@@ -297,6 +297,7 @@ class AiImageService {
   static bool _cancelRequested = false;
   static Process? _activeProcess;
   static HttpClient? _activeHttpClient;
+  static String? lastGeminiImageError;
 
   static bool get isCancelRequested => _cancelRequested;
 
@@ -1438,13 +1439,85 @@ class AiImageService {
     throw lastErr ?? Exception('Gemini Vision request failed.');
   }
 
+  /// Direct Gemini API Image Generation OR Image-to-Image Editing (from Contextual AI Bar!)
+  /// - If [baseImagePath] is null -> Generates a brand-new image from [prompt]
+  /// - If [baseImagePath] is provided (and optional [maskPngPath]) -> Edits the image directly via Gemini!
+  static Future<String> generateOrEditWithGemini({
+    required String prompt,
+    String? baseImagePath,
+    String? maskPngPath,
+    int? targetWidth,
+    int? targetHeight,
+    void Function(String status, double progress)? onProgress,
+  }) async {
+    resetCancelFlag();
+    final key = AiToolsService.geminiApiKey.trim();
+    if (key.isEmpty) {
+      throw Exception('Please add your Gemini API Key first (click API Key).');
+    }
+    final cleanPrompt = prompt.trim();
+    if (cleanPrompt.isEmpty) {
+      throw Exception('Please type a prompt first.');
+    }
+
+    final isEdit = baseImagePath != null && File(baseImagePath).existsSync();
+    final hasMask = maskPngPath != null && File(maskPngPath).existsSync();
+
+    final String fullPrompt;
+    final List<String> imgs;
+    if (isEdit && hasMask) {
+      imgs = [baseImagePath, maskPngPath];
+      fullPrompt =
+          'Image 1 is the current canvas image. Image 2 is a binary mask where WHITE marks the exact area to edit. '
+          'Follow this user request (may be Urdu or English) inside the WHITE area while matching lighting, perspective, and realism: $cleanPrompt. '
+          'Keep unmasked areas identical.';
+      onProgress?.call('Gemini AI: Editing selected region...', 0.25);
+    } else if (isEdit) {
+      imgs = [baseImagePath];
+      fullPrompt =
+          'Edit the provided image according to this user request (may be Urdu or English). '
+          'Keep the main subject identity and composition natural unless asked to change them. '
+          'Return a clean, high-resolution edited image with no extra watermarks: $cleanPrompt';
+      onProgress?.call('Gemini AI: Editing canvas image...', 0.25);
+    } else {
+      imgs = const [];
+      final sizeHint = (targetWidth != null && targetHeight != null)
+          ? ' Compose cleanly for a ${targetWidth}x$targetHeight frame.'
+          : '';
+      fullPrompt =
+          'Generate a crisp, professional, high-resolution image for this request (may be Urdu or English): $cleanPrompt.$sizeHint';
+      onProgress?.call('Gemini AI: Generating new image...', 0.25);
+    }
+
+    final out = await _callGeminiImageEdit(
+      imagePaths: imgs,
+      prompt: fullPrompt,
+      outPrefix: isEdit ? 'gemini_edit' : 'gemini_gen',
+    );
+    if (out == null || !File(out).existsSync()) {
+      throw Exception(
+        lastGeminiImageError ??
+            'Gemini did not return an image. Check API Key / quota or try another prompt.',
+      );
+    }
+    onProgress?.call(
+      isEdit ? 'Gemini AI Edit applied!' : 'Gemini AI Image generated!',
+      1.0,
+    );
+    return out;
+  }
+
   static Future<String?> _callGeminiImageEdit({
     required List<String> imagePaths,
     required String prompt,
     required String outPrefix,
   }) async {
     final key = AiToolsService.geminiApiKey.trim();
-    if (key.isEmpty) return null;
+    if (key.isEmpty) {
+      lastGeminiImageError = 'Gemini API Key is empty.';
+      return null;
+    }
+    lastGeminiImageError = null;
 
     final parts = <Map<String, dynamic>>[
       {'text': prompt},
@@ -1466,11 +1539,13 @@ class AiImageService {
 
     const imgModels = [
       'gemini-2.5-flash-image',
+      'gemini-2.5-flash-image-preview',
       'gemini-2.0-flash-exp-image-generation',
     ];
     for (final model in imgModels) {
+      if (_cancelRequested) return null;
       final client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 40);
+        ..connectionTimeout = const Duration(seconds: 45);
       _activeHttpClient = client;
       try {
         final uri = Uri.parse(
@@ -1488,12 +1563,23 @@ class AiImageService {
         }));
         final resp = await req.close();
         final body = await resp.transform(utf8.decoder).join();
-        if (resp.statusCode != 200) continue;
+        if (resp.statusCode != 200) {
+          try {
+            final errObj = jsonDecode(body);
+            final errMsg = errObj['error']?['message']?.toString();
+            lastGeminiImageError =
+                'Gemini ($model) HTTP ${resp.statusCode}: ${errMsg ?? body}';
+          } catch (_) {
+            lastGeminiImageError = 'Gemini ($model) HTTP ${resp.statusCode}';
+          }
+          continue;
+        }
         final decoded = jsonDecode(body);
         final cands = decoded['candidates'];
         if (cands is List && cands.isNotEmpty) {
           final resParts = cands[0]?['content']?['parts'];
           if (resParts is List) {
+            String? textReply;
             for (final part in resParts) {
               if (part is! Map) continue;
               final inline = part['inlineData'] ?? part['inline_data'];
@@ -1501,13 +1587,61 @@ class AiImageService {
                 final outBytes = base64Decode(inline['data'] as String);
                 final outPath = _newOutPng(outPrefix);
                 await File(outPath).writeAsBytes(outBytes, flush: true);
+                lastGeminiImageError = null;
                 return outPath;
               }
+              if (part['text'] is String && (part['text'] as String).trim().isNotEmpty) {
+                textReply = (part['text'] as String).trim();
+              }
+            }
+            if (textReply != null) {
+              lastGeminiImageError = 'Gemini replied text only: $textReply';
+            }
+          }
+        }
+      } catch (e) {
+        lastGeminiImageError = 'Gemini ($model) error: $e';
+      } finally {
+        try {
+          client.close(force: true);
+        } catch (_) {}
+        if (_activeHttpClient == client) _activeHttpClient = null;
+      }
+    }
+
+    // Fallback for pure Text-to-Image generation: try Imagen 3 REST endpoint if Gemini Flash Image didn't return an image
+    if (imagePaths.isEmpty && !_cancelRequested) {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 45);
+      _activeHttpClient = client;
+      try {
+        final uri = Uri.parse(
+          'https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict?key=$key',
+        );
+        final req = await client.postUrl(uri);
+        req.headers.contentType = ContentType.json;
+        req.write(jsonEncode({
+          'instances': [
+            {'prompt': prompt}
+          ],
+          'parameters': {'sampleCount': 1},
+        }));
+        final resp = await req.close();
+        final body = await resp.transform(utf8.decoder).join();
+        if (resp.statusCode == 200) {
+          final decoded = jsonDecode(body);
+          final preds = decoded['predictions'];
+          if (preds is List && preds.isNotEmpty && preds[0] is Map) {
+            final b64 = preds[0]['bytesBase64Encoded'];
+            if (b64 is String && b64.isNotEmpty) {
+              final outPath = _newOutPng(outPrefix);
+              await File(outPath).writeAsBytes(base64Decode(b64), flush: true);
+              lastGeminiImageError = null;
+              return outPath;
             }
           }
         }
       } catch (_) {
-        // Try next image model
       } finally {
         try {
           client.close(force: true);
