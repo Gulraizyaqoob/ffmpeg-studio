@@ -1,3 +1,4 @@
+// Image Studio Pro — Hybrid AI Image Service (Latest Verified Release)
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -298,6 +299,9 @@ class AiImageService {
   static Process? _activeProcess;
   static HttpClient? _activeHttpClient;
   static String? lastGeminiImageError;
+  static String? _discoveredModelsKey;
+  static List<String> _discoveredGenImageModels = const [];
+  static List<String> _discoveredImagenModels = const [];
 
   static bool get isCancelRequested => _cancelRequested;
 
@@ -1507,6 +1511,90 @@ class AiImageService {
     return out;
   }
 
+  /// Queries Google's `/v1beta/models` endpoint once per API key so the app ALWAYS
+  /// uses live, non-deprecated Gemini Image & Imagen models available to this key!
+  static Future<void> _ensureDiscoveredImageModels(String key) async {
+    if (_discoveredModelsKey == key &&
+        (_discoveredGenImageModels.isNotEmpty ||
+            _discoveredImagenModels.isNotEmpty)) {
+      return;
+    }
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15);
+    try {
+      final uri = Uri.parse(
+        'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=$key',
+      );
+      final req = await client.getUrl(uri);
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      if (resp.statusCode != 200) return;
+      final decoded = jsonDecode(body);
+      final rawModels = decoded['models'];
+      if (rawModels is! List) return;
+
+      final genImgs = <String>[];
+      final imagens = <String>[];
+      for (final m in rawModels) {
+        if (m is! Map) continue;
+        final fullName = (m['name'] ?? '').toString();
+        final shortName =
+            fullName.startsWith('models/') ? fullName.substring(7) : fullName;
+        final low = shortName.toLowerCase();
+        final methods = (m['supportedGenerationMethods'] is List)
+            ? (m['supportedGenerationMethods'] as List)
+                .map((e) => '$e')
+                .toSet()
+            : <String>{};
+
+        // Discover live Gemini native image models (exclude retired 2.0-flash-exp)
+        if (low.contains('gemini') &&
+            low.contains('image') &&
+            !low.contains('2.0-flash-exp') &&
+            methods.contains('generateContent')) {
+          genImgs.add(shortName);
+        }
+        // Discover live Imagen predict models (e.g. imagen-4.0-fast-generate-001, imagen-4.0-generate-001)
+        if (low.contains('imagen') && methods.contains('predict')) {
+          imagens.add(shortName);
+        }
+      }
+
+      // Prefer newest / fastest flash models first
+      genImgs.sort((a, b) {
+        int score(String s) {
+          final l = s.toLowerCase();
+          if (l == 'gemini-2.5-flash-image') return 0;
+          if (l.contains('3.1-flash-image')) return 1;
+          if (l.contains('2.5-flash-image')) return 2;
+          if (l.contains('3-pro-image')) return 3;
+          return 10;
+        }
+        return score(a).compareTo(score(b));
+      });
+      imagens.sort((a, b) {
+        int score(String s) {
+          final l = s.toLowerCase();
+          if (l.contains('imagen-4.0-fast')) return 0;
+          if (l.contains('imagen-4.0-generate')) return 1;
+          if (l.contains('imagen-4.0-ultra')) return 2;
+          if (l.contains('imagen-3.0')) return 3;
+          return 10;
+        }
+        return score(a).compareTo(score(b));
+      });
+
+      _discoveredModelsKey = key;
+      _discoveredGenImageModels = genImgs;
+      _discoveredImagenModels = imagens;
+    } catch (_) {
+    } finally {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+    }
+  }
+
   static Future<String?> _callGeminiImageEdit({
     required List<String> imagePaths,
     required String prompt,
@@ -1518,6 +1606,8 @@ class AiImageService {
       return null;
     }
     lastGeminiImageError = null;
+
+    await _ensureDiscoveredImageModels(key);
 
     final parts = <Map<String, dynamic>>[
       {'text': prompt},
@@ -1537,11 +1627,38 @@ class AiImageService {
       });
     }
 
-    const imgModels = [
+    // Build deduplicated live Gemini image model list (discovered models FIRST, then current active IDs — NO dead 2.0-flash-exp!)
+    final imgModels = <String>[];
+    for (final m in [
+      ..._discoveredGenImageModels,
       'gemini-2.5-flash-image',
-      'gemini-2.5-flash-image-preview',
-      'gemini-2.0-flash-exp-image-generation',
-    ];
+      'gemini-3.1-flash-image-preview',
+      'gemini-3-pro-image-preview',
+    ]) {
+      if (!imgModels.contains(m)) imgModels.add(m);
+    }
+
+    String? quotaErr;
+    String? authErr;
+    String? firstOtherErr;
+
+    void recordErr(String model, int code, String msg) {
+      final clean = msg.replaceAll(RegExp(r'\s+'), ' ').trim();
+      final shortMsg = clean.length > 180 ? '${clean.substring(0, 177)}...' : clean;
+      if (code == 429 ||
+          clean.toLowerCase().contains('quota') ||
+          clean.toLowerCase().contains('resource_exhausted') ||
+          clean.toLowerCase().contains('billing')) {
+        quotaErr ??=
+            'Gemini Quota / Billing Required (HTTP $code on $model): Image generation requires active billing/quota in Google AI Studio. ($shortMsg)';
+      } else if (code == 401 || code == 403) {
+        authErr ??=
+            'Gemini API Key Error (HTTP $code on $model): $shortMsg';
+      } else {
+        firstOtherErr ??= 'Gemini ($model) HTTP $code: $shortMsg';
+      }
+    }
+
     for (final model in imgModels) {
       if (_cancelRequested) return null;
       final client = HttpClient()
@@ -1564,14 +1681,14 @@ class AiImageService {
         final resp = await req.close();
         final body = await resp.transform(utf8.decoder).join();
         if (resp.statusCode != 200) {
+          String errMsg = body;
           try {
             final errObj = jsonDecode(body);
-            final errMsg = errObj['error']?['message']?.toString();
-            lastGeminiImageError =
-                'Gemini ($model) HTTP ${resp.statusCode}: ${errMsg ?? body}';
-          } catch (_) {
-            lastGeminiImageError = 'Gemini ($model) HTTP ${resp.statusCode}';
-          }
+            errMsg = errObj['error']?['message']?.toString() ?? body;
+          } catch (_) {}
+          recordErr(model, resp.statusCode, errMsg);
+          // If API key itself is invalid (401/403), stop retrying other models immediately
+          if (resp.statusCode == 401 || resp.statusCode == 403) break;
           continue;
         }
         final decoded = jsonDecode(body);
@@ -1590,17 +1707,18 @@ class AiImageService {
                 lastGeminiImageError = null;
                 return outPath;
               }
-              if (part['text'] is String && (part['text'] as String).trim().isNotEmpty) {
+              if (part['text'] is String &&
+                  (part['text'] as String).trim().isNotEmpty) {
                 textReply = (part['text'] as String).trim();
               }
             }
             if (textReply != null) {
-              lastGeminiImageError = 'Gemini replied text only: $textReply';
+              firstOtherErr ??= 'Gemini ($model) replied text only: $textReply';
             }
           }
         }
       } catch (e) {
-        lastGeminiImageError = 'Gemini ($model) error: $e';
+        firstOtherErr ??= 'Gemini ($model) error: $e';
       } finally {
         try {
           client.close(force: true);
@@ -1609,46 +1727,73 @@ class AiImageService {
       }
     }
 
-    // Fallback for pure Text-to-Image generation: try Imagen 3 REST endpoint if Gemini Flash Image didn't return an image
-    if (imagePaths.isEmpty && !_cancelRequested) {
-      final client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 45);
-      _activeHttpClient = client;
-      try {
-        final uri = Uri.parse(
-          'https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict?key=$key',
-        );
-        final req = await client.postUrl(uri);
-        req.headers.contentType = ContentType.json;
-        req.write(jsonEncode({
-          'instances': [
-            {'prompt': prompt}
-          ],
-          'parameters': {'sampleCount': 1},
-        }));
-        final resp = await req.close();
-        final body = await resp.transform(utf8.decoder).join();
-        if (resp.statusCode == 200) {
-          final decoded = jsonDecode(body);
-          final preds = decoded['predictions'];
-          if (preds is List && preds.isNotEmpty && preds[0] is Map) {
-            final b64 = preds[0]['bytesBase64Encoded'];
-            if (b64 is String && b64.isNotEmpty) {
-              final outPath = _newOutPng(outPrefix);
-              await File(outPath).writeAsBytes(base64Decode(b64), flush: true);
-              lastGeminiImageError = null;
-              return outPath;
-            }
-          }
-        }
-      } catch (_) {
-      } finally {
+    // Fallback for pure Text-to-Image generation: try live Imagen 4 / Imagen 3 predict models!
+    if (imagePaths.isEmpty && authErr == null && !_cancelRequested) {
+      final imagenModels = <String>[];
+      for (final m in [
+        ..._discoveredImagenModels,
+        'imagen-4.0-fast-generate-001',
+        'imagen-4.0-generate-001',
+        'imagen-3.0-generate-002',
+      ]) {
+        if (!imagenModels.contains(m)) imagenModels.add(m);
+      }
+
+      for (final imModel in imagenModels) {
+        if (_cancelRequested) return null;
+        final client = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 45);
+        _activeHttpClient = client;
         try {
-          client.close(force: true);
-        } catch (_) {}
-        if (_activeHttpClient == client) _activeHttpClient = null;
+          final uri = Uri.parse(
+            'https://generativelanguage.googleapis.com/v1beta/models/$imModel:predict?key=$key',
+          );
+          final req = await client.postUrl(uri);
+          req.headers.contentType = ContentType.json;
+          req.write(jsonEncode({
+            'instances': [
+              {'prompt': prompt}
+            ],
+            'parameters': {'sampleCount': 1},
+          }));
+          final resp = await req.close();
+          final body = await resp.transform(utf8.decoder).join();
+          if (resp.statusCode == 200) {
+            final decoded = jsonDecode(body);
+            final preds = decoded['predictions'];
+            if (preds is List && preds.isNotEmpty && preds[0] is Map) {
+              final b64 = preds[0]['bytesBase64Encoded'];
+              if (b64 is String && b64.isNotEmpty) {
+                final outPath = _newOutPng(outPrefix);
+                await File(outPath).writeAsBytes(base64Decode(b64), flush: true);
+                lastGeminiImageError = null;
+                return outPath;
+              }
+            }
+          } else {
+            String errMsg = body;
+            try {
+              final errObj = jsonDecode(body);
+              errMsg = errObj['error']?['message']?.toString() ?? body;
+            } catch (_) {}
+            recordErr(imModel, resp.statusCode, errMsg);
+          }
+        } catch (e) {
+          firstOtherErr ??= 'Imagen ($imModel) error: $e';
+        } finally {
+          try {
+            client.close(force: true);
+          } catch (_) {}
+          if (_activeHttpClient == client) _activeHttpClient = null;
+        }
       }
     }
+
+    // Prioritize showing the REAL actionable error (Auth -> Quota/Billing -> First Model Error)
+    lastGeminiImageError = authErr ??
+        quotaErr ??
+        firstOtherErr ??
+        'No active Gemini image model returned an image for this API key.';
     return null;
   }
 
