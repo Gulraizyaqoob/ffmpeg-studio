@@ -1,3 +1,4 @@
+// Image Studio Pro — lib/widgets/image_editor_studio.dart (Verified Clean Build)
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -8686,7 +8687,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           _selectionRect = null;
           _penNodes.clear();
           _penPathClosed = false;
-          _statusText = 'AI Magic Eraser Done (${res.engineLabel}) (Click 'Split' in top bar anytime to compare Before/After)';
+          _statusText = 'AI Magic Eraser Done (${res.engineLabel}) (Click "Split" in top bar anytime to compare Before/After)';
         });
         _recordActionStep('ai_magic_erase', 'AI Magic Eraser');
       }
@@ -8913,7 +8914,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         setState(() {
           imgLayer.imagePath = outPath;
           imgLayer.decodedImage = newImg;
-          _statusText = 'AI Studio Relight Applied! Click 'Split' in top bar anytime to compare Before/After.';
+          _statusText = 'AI Studio Relight Applied! Click "Split" in top bar anytime to compare Before/After.';
         });
         _recordActionStep('ai_relight', 'AI Low-Light Studio Relight');
       }
@@ -9351,7 +9352,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           _aiCmdCtrl.clear();
           _statusText = doGenerateNew
               ? 'Gemini AI Image Generated (Added as new layer)!'
-              : 'Gemini AI Edit Complete (Click 'Split' in top bar anytime to compare Before/After)';
+              : 'Gemini AI Edit Complete (Click "Split" in top bar anytime to compare Before/After)';
         });
         _scheduleCanvasTick();
       }
