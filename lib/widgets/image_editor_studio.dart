@@ -832,6 +832,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   String? _selectedLayerId;
   final Set<String> _selectedLayerIds = <String>{};
   String? _layerSelectionAnchorId;
+  String? _draggingLayerId;
+  String? _dragHoverLayerId;
+  /// 'above' | 'below' | 'into'
+  String? _dragHoverPlacement;
   bool _editingMask = false; // TRUE = Brush/Eraser paints the Layer Mask (Black=Hide, White=Reveal)!
 
   // Unified Pro-Studio Neutral Dark Palette (Photoshop CC / DaVinci Resolve aesthetic)
@@ -875,9 +879,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   final TextEditingController _brushSizeCtrl = TextEditingController(text: '60');
   final FocusNode _brushSizeFocusNode = FocusNode(debugLabel: 'BrushSizeInput');
 
-  // AI Image Studio, Contextual Bar, Natural-Language Command Bar & Split Compare State
-  bool _showAiCommandBar = true;
+  // AI Image Studio, Contextual Bar (with Embedded AI Generate/Edit Prompt) & Split Compare State
   bool _showContextualBar = true;
+  bool _ctxAiPromptOpen = false;
+  /// 'edit' (Gemini Edit Canvas/Selection) | 'generate' (Gemini New Image Layer) | 'fx' (Instant Offline Sliders/FX)
+  String _ctxAiMode = 'edit';
   bool _splitCompareActive = false;
   double _splitCompareFrac = 0.50;
   ui.Image? _beforeCompareImage;
@@ -1753,6 +1759,121 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _editingMask = false;
       _statusText =
           'Selected all ${_selectedLayerIds.length} layers (Press Backspace to delete all)';
+    });
+    _studioFocusNode.requestFocus();
+    _scheduleCanvasTick();
+  }
+
+  /// Reorders one dragged layer (or ALL Shift/Ctrl multi-selected layers, plus any group children!)
+  /// relative to [targetLayerId] with placement: 'above' | 'below' | 'into' (for groups).
+  void _reorderDraggedLayers({
+    required String draggedId,
+    required String targetLayerId,
+    required String placement, // 'above' | 'below' | 'into'
+  }) {
+    if (draggedId == targetLayerId) return;
+    final targetLayer =
+        _layers.where((l) => l.id == targetLayerId).firstOrNull;
+    if (targetLayer == null) return;
+
+    // Determine exact set of layer IDs to move (multi-select block OR single layer)
+    final moveIds = <String>{};
+    if (_selectedLayerIds.contains(draggedId) && _selectedLayerIds.length > 1) {
+      moveIds.addAll(_selectedLayerIds);
+    } else {
+      moveIds.add(draggedId);
+    }
+
+    // If any moved item is a Group folder, bring all of its child layers along so the group stays intact!
+    final movedGroupIds = _layers
+        .where((l) => moveIds.contains(l.id) && l.type == 'group')
+        .map((l) => l.id)
+        .toSet();
+    if (movedGroupIds.isNotEmpty) {
+      for (final l in _layers) {
+        if (l.groupId != null && movedGroupIds.contains(l.groupId)) {
+          moveIds.add(l.id);
+        }
+      }
+    }
+
+    // Never allow dropping onto one of the dragged layers themselves
+    if (moveIds.contains(targetLayerId)) return;
+
+    // Extract moved layers preserving their existing relative z-order in _layers
+    final movedLayers =
+        _layers.where((l) => moveIds.contains(l.id)).toList();
+    if (movedLayers.isEmpty) return;
+
+    final movingAnyGroup = movedLayers.any((l) => l.type == 'group');
+    final draggedPrimary =
+        movedLayers.where((l) => l.id == draggedId).firstOrNull ??
+            movedLayers.first;
+
+    _pushUndo(movedLayers.length == 1
+        ? 'Move "${draggedPrimary.name}"'
+        : 'Reorder ${movedLayers.length} Layers');
+
+    setState(() {
+      _layers.removeWhere((l) => moveIds.contains(l.id));
+
+      final tIdx = _layers.indexWhere((l) => l.id == targetLayerId);
+      if (tIdx == -1) {
+        _layers.addAll(movedLayers);
+      } else {
+        // Update group membership cleanly for non-group dragged layers
+        if (!movingAnyGroup) {
+          if (targetLayer.type == 'group' && placement == 'into') {
+            for (final ml in movedLayers) {
+              ml.groupId = targetLayer.id;
+            }
+            targetLayer.groupExpanded = true;
+          } else if (targetLayer.type == 'group' &&
+              placement == 'below' &&
+              targetLayer.groupExpanded) {
+            for (final ml in movedLayers) {
+              ml.groupId = targetLayer.id;
+            }
+          } else if (targetLayer.type != 'group' &&
+              targetLayer.groupId != null) {
+            for (final ml in movedLayers) {
+              ml.groupId = targetLayer.groupId;
+            }
+          } else {
+            for (final ml in movedLayers) {
+              ml.groupId = null;
+            }
+          }
+        }
+
+        // Remember: _layers is bottom-to-top (0 = back, length = front),
+        // while the Layers Panel displays top-to-bottom!
+        // So 'above' in display => HIGHER index (tIdx + 1) in _layers.
+        // And 'below' / 'into' in display => LOWER index (tIdx) in _layers.
+        final int insertIdx =
+            (placement == 'above') ? (tIdx + 1) : tIdx;
+        _layers.insertAll(insertIdx.clamp(0, _layers.length), movedLayers);
+      }
+
+      // Keep selection focused on the dragged layer(s)
+      if (movedLayers.length == 1) {
+        _setSingleLayerSelection(draggedPrimary.id);
+      } else {
+        _selectedLayerId = draggedPrimary.id;
+      }
+
+      _draggingLayerId = null;
+      _dragHoverLayerId = null;
+      _dragHoverPlacement = null;
+
+      final posWord = placement == 'into'
+          ? 'into "${targetLayer.name}"'
+          : (placement == 'above'
+              ? 'above "${targetLayer.name}"'
+              : 'below "${targetLayer.name}"');
+      _statusText = movedLayers.length == 1
+          ? 'Moved "${draggedPrimary.name}" $posWord'
+          : 'Moved ${movedLayers.length} layers $posWord';
     });
     _studioFocusNode.requestFocus();
     _scheduleCanvasTick();
@@ -6214,6 +6335,109 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
   }
 
+  /// Unified Contextual Bar AI Prompt Runner (Gemini Generate New Image | Gemini Edit Canvas/Selection | Offline FX)
+  Future<void> _runContextualAiPrompt([String? overridePrompt]) async {
+    if (_isBusy) return;
+    final raw = (overridePrompt ?? _aiCmdCtrl.text).trim();
+    if (raw.isEmpty) {
+      _setStatus('Type what you want to generate or edit (English or Urdu).');
+      return;
+    }
+    _studioFocusNode.requestFocus();
+
+    // 1. Offline FX mode -> run instant local sliders/cutout/upscale command bar
+    if (_ctxAiMode == 'fx') {
+      await _runAiCommandBar(raw);
+      return;
+    }
+
+    // 2. Gemini API modes ('generate' or 'edit'): ensure Gemini API Key is set!
+    if (AiToolsService.geminiApiKey.trim().isEmpty) {
+      _setStatus('Add your Gemini API Key to generate or edit images with AI.');
+      await _showGeminiKeyDialog();
+      if (AiToolsService.geminiApiKey.trim().isEmpty) return;
+    }
+
+    final bool doGenerateNew = _ctxAiMode == 'generate' || _layers.isEmpty;
+    await _captureBeforeCompareSnapshot();
+    setState(() {
+      _isBusy = true;
+      _busyProgress = 0.18;
+      _statusText = doGenerateNew
+          ? 'Gemini AI: Generating "$raw"...'
+          : 'Gemini AI: Editing canvas "$raw"...';
+    });
+
+    try {
+      String? baseImgPath;
+      String? maskPngPath;
+      if (!doGenerateNew) {
+        baseImgPath = await _exportCurrentCanvasTempPng();
+        maskPngPath = await _exportSelectionOrMaskToBinaryPng();
+      }
+
+      final outPath = await AiImageService.generateOrEditWithGemini(
+        prompt: raw,
+        baseImagePath: baseImgPath,
+        maskPngPath: maskPngPath,
+        targetWidth: _docWidth,
+        targetHeight: _docHeight,
+        onProgress: (m, pr) {
+          if (mounted) {
+            setState(() {
+              _statusText = m;
+              _busyProgress = pr;
+            });
+          }
+        },
+      );
+
+      final uiImg = await _decodeFileToUiImage(outPath);
+      if (uiImg != null && mounted) {
+        _pushUndo(doGenerateNew ? 'Gemini AI Generate' : 'Gemini AI Edit');
+        final fitScale = math.min(
+          _docWidth / math.max(1, uiImg.width),
+          _docHeight / math.max(1, uiImg.height),
+        );
+        final lw = (uiImg.width * fitScale).clamp(64.0, _docWidth.toDouble());
+        final lh = (uiImg.height * fitScale).clamp(64.0, _docHeight.toDouble());
+        final shortName = raw.length > 18 ? '${raw.substring(0, 17)}…' : raw;
+        final newLayer = PsLayer(
+          id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
+          name: doGenerateNew ? 'AI Gen: $shortName' : 'AI Edit: $shortName',
+          type: 'image',
+          x: _docWidth / 2.0,
+          y: _docHeight / 2.0,
+          width: doGenerateNew ? lw : _docWidth.toDouble(),
+          height: doGenerateNew ? lh : _docHeight.toDouble(),
+          imagePath: outPath,
+          originalImagePath: outPath,
+          decodedImage: uiImg,
+        );
+        setState(() {
+          _layers.add(newLayer);
+          _setSingleLayerSelection(newLayer.id);
+          _selectionRect = null;
+          _penNodes.clear();
+          _penPathClosed = false;
+          _aiCmdCtrl.clear();
+          if (!doGenerateNew) {
+            _splitCompareActive = true;
+            _splitCompareFrac = 0.50;
+          }
+          _statusText = doGenerateNew
+              ? 'Gemini AI Image Generated (Added as new layer)!'
+              : 'Gemini AI Edit Complete — Drag Split Bar to compare Before vs After!';
+        });
+        _scheduleCanvasTick();
+      }
+    } catch (e) {
+      _setStatus('Gemini AI: $e');
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
   /// 11. AI Prompt Command Bar Runner (Natural-Language Urdu & English Editing!)
   Future<void> _runAiCommandBar([String? overridePrompt]) async {
     if (_isBusy) return;
@@ -7219,20 +7443,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               ],
             ),
           ),
-          const SizedBox(width: 4),
-          barChip(
-            onTap: () => setState(() => _showAiCommandBar = !_showAiCommandBar),
-            active: _showAiCommandBar,
-            tip: 'Toggle AI Command Bar',
-            child: const Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.auto_awesome_rounded, size: 12.5, color: _proText),
-                SizedBox(width: 4),
-                Text('AI Bar', style: TextStyle(fontSize: 10, color: _proText)),
-              ],
-            ),
-          ),
+
 
           const Spacer(),
 
@@ -7892,15 +8103,15 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       ),
                     ),
 
-                    // DIRECT ON-CANVAS INLINE TEXT EDITOR (WYSIWYG Type + Mouse Drag-Select + Remove!)
+                    // DIRECT ON-CANVAS INLINE TEXT EDITOR (Clean Photoshop Transparent Typing + Properly Fitted Toolbar!)
                     if (_inlineEditingTextLayerId != null)
-                      () {
+                      ...() {
                         final editLayer = _layers
                             .where((l) =>
                                 l.id == _inlineEditingTextLayerId &&
                                 l.type == 'text')
                             .firstOrNull;
-                        if (editLayer == null) return const SizedBox.shrink();
+                        if (editLayer == null) return const <Widget>[];
 
                         final effSz = _getEffectiveLayerBoxSize(editLayer);
                         final screenCenter = Offset(
@@ -7911,132 +8122,77 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                               _panOffset.dy +
                               (editLayer.y - _docHeight / 2.0) * _zoom,
                         );
-                        final boxW = (effSz.width * _zoom + 28.0)
-                            .clamp(160.0, _viewportSize.width * 0.92);
-                        final boxH = (effSz.height * _zoom + 22.0)
-                            .clamp(48.0, _viewportSize.height * 0.85);
+                        final boxW = (effSz.width * _zoom + 24.0)
+                            .clamp(140.0, _viewportSize.width * 0.90);
+                        final boxH = (effSz.height * _zoom + 16.0)
+                            .clamp(38.0, _viewportSize.height * 0.80);
                         final scaledFontSz =
                             (editLayer.fontSize * editLayer.scale.abs() * _zoom)
                                 .clamp(13.0, 220.0);
 
-                        return Positioned(
-                          left: screenCenter.dx - boxW / 2.0,
-                          top: screenCenter.dy - boxH / 2.0 - 30.0,
-                          width: boxW,
-                          child: Transform.rotate(
-                            angle: editLayer.rotationDeg * math.pi / 180.0,
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                // Floating Quick Text Bar (Select All | Clear | Remove Layer | Done)
-                                Container(
-                                  height: 25,
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 6),
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xFF0F172A).withAlpha(242),
-                                    borderRadius: BorderRadius.circular(12),
-                                    border: Border.all(
-                                        color: const Color(0xFF22D3EE)),
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      InkWell(
-                                        onTap: () {
-                                          _textEditCtrl.selection =
-                                              TextSelection(
-                                            baseOffset: 0,
-                                            extentOffset:
-                                                _textEditCtrl.text.length,
-                                          );
-                                          _inlineCanvasTextFocusNode
-                                              .requestFocus();
-                                        },
-                                        child: const Padding(
-                                          padding: EdgeInsets.symmetric(
-                                              horizontal: 5, vertical: 2),
-                                          child: Text('Select All',
-                                              style: TextStyle(
-                                                  fontSize: 9.2,
-                                                  fontWeight: FontWeight.bold,
-                                                  color: Color(0xFF67E8F9))),
-                                        ),
-                                      ),
-                                      const VerticalDivider(width: 6),
-                                      InkWell(
-                                        onTap: () {
-                                          _textEditCtrl.clear();
-                                          setState(() {
-                                            editLayer.text = '';
-                                            editLayer.name = 'Text';
-                                          });
-                                          _inlineCanvasTextFocusNode
-                                              .requestFocus();
-                                        },
-                                        child: const Padding(
-                                          padding: EdgeInsets.symmetric(
-                                              horizontal: 5, vertical: 2),
-                                          child: Text('Clear',
-                                              style: TextStyle(
-                                                  fontSize: 9.2,
-                                                  color: Colors.white70)),
-                                        ),
-                                      ),
-                                      const VerticalDivider(width: 6),
-                                      InkWell(
-                                        onTap: () {
-                                          _pushUndo('Delete Text Layer');
-                                          setState(() {
-                                            _layers.removeWhere(
-                                                (l) => l.id == editLayer.id);
-                                            _inlineEditingTextLayerId = null;
-                                            _selectedLayerId = _layers.isNotEmpty
-                                                ? _layers.last.id
-                                                : null;
-                                          });
-                                          _studioFocusNode.requestFocus();
-                                        },
-                                        child: const Padding(
-                                          padding: EdgeInsets.symmetric(
-                                              horizontal: 5, vertical: 2),
-                                          child: Text('Remove Layer',
-                                              style: TextStyle(
-                                                  fontSize: 9.2,
-                                                  fontWeight: FontWeight.bold,
-                                                  color: Color(0xFFFCA5A5))),
-                                        ),
-                                      ),
-                                      const VerticalDivider(width: 6),
-                                      InkWell(
-                                        onTap: _commitInlineCanvasTextEditor,
-                                        child: const Padding(
-                                          padding: EdgeInsets.symmetric(
-                                              horizontal: 5, vertical: 2),
-                                          child: Text('✓ Done',
-                                              style: TextStyle(
-                                                  fontSize: 9.2,
-                                                  fontWeight: FontWeight.bold,
-                                                  color: Color(0xFF4ADE80))),
-                                        ),
-                                      ),
-                                    ],
+                        // Toolbar sits independently above the text box & is clamped inside viewport so it NEVER clips!
+                        const double barW = 246.0;
+                        final double barLeft = (screenCenter.dx - barW / 2.0)
+                            .clamp(8.0, math.max(8.0, _viewportSize.width - barW - 8.0));
+                        final double barTop = (screenCenter.dy - boxH / 2.0 - 38.0)
+                            .clamp(8.0, math.max(8.0, _viewportSize.height - 80.0));
+
+                        Widget txtBarBtn(String label, VoidCallback onTap,
+                            {bool primary = false, bool danger = false}) {
+                          return InkWell(
+                            onTap: onTap,
+                            borderRadius: BorderRadius.circular(4),
+                            child: Container(
+                              height: 22,
+                              padding: const EdgeInsets.symmetric(horizontal: 7),
+                              decoration: BoxDecoration(
+                                color: primary ? _proAccent : Colors.transparent,
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Center(
+                                widthFactor: 1.0,
+                                child: Text(
+                                  label,
+                                  style: TextStyle(
+                                    fontSize: 9.8,
+                                    fontWeight: primary
+                                        ? FontWeight.w600
+                                        : FontWeight.w500,
+                                    color: primary
+                                        ? Colors.white
+                                        : (danger ? _proDanger : _proText),
                                   ),
                                 ),
-                                const SizedBox(height: 5),
+                              ),
+                            ),
+                          );
+                        }
 
-                                // Live WYSIWYG Editable TextField Directly Over the Canvas!
-                                Container(
-                                  constraints: BoxConstraints(minHeight: boxH),
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 8, vertical: 4),
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xFF090D16).withAlpha(115),
-                                    borderRadius: BorderRadius.circular(6),
-                                    border: Border.all(
-                                      color: const Color(0xFF22D3EE),
-                                      width: 1.8,
-                                    ),
+                        return <Widget>[
+                          // 1. Clean Transparent WYSIWYG TextField Directly Over Canvas
+                          Positioned(
+                            left: screenCenter.dx - boxW / 2.0,
+                            top: screenCenter.dy - boxH / 2.0,
+                            width: boxW,
+                            child: Transform.rotate(
+                              angle: editLayer.rotationDeg * math.pi / 180.0,
+                              child: Container(
+                                constraints: BoxConstraints(minHeight: boxH),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 6, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withAlpha(32),
+                                  borderRadius: BorderRadius.circular(4),
+                                  border: Border.all(
+                                    color: _proAccent,
+                                    width: 1.2,
+                                  ),
+                                ),
+                                child: TextSelectionTheme(
+                                  data: TextSelectionThemeData(
+                                    cursorColor: _proAccentLight,
+                                    selectionColor: _proAccent.withAlpha(115),
+                                    selectionHandleColor: _proAccent,
                                   ),
                                   child: TextField(
                                     controller: _textEditCtrl,
@@ -8047,8 +8203,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                     textDirection: editLayer.isRtl
                                         ? TextDirection.rtl
                                         : TextDirection.ltr,
-                                    cursorColor: const Color(0xFF22D3EE),
-                                    cursorWidth: 2.4,
+                                    cursorColor: _proAccentLight,
+                                    cursorWidth: 2.0,
                                     style: TextStyle(
                                       fontSize: scaledFontSz,
                                       fontFamily: editLayer.fontFamily,
@@ -8061,21 +8217,18 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                       color: editLayer.textColor,
                                       height: editLayer.lineHeight
                                           .clamp(0.7, 3.0),
-                                      shadows: const [
-                                        Shadow(
-                                            color: Colors.black,
-                                            blurRadius: 6),
-                                      ],
                                     ),
                                     decoration: const InputDecoration(
                                       isDense: true,
+                                      filled: false,
+                                      fillColor: Colors.transparent,
+                                      hoverColor: Colors.transparent,
                                       border: InputBorder.none,
                                       enabledBorder: InputBorder.none,
                                       focusedBorder: InputBorder.none,
                                       contentPadding: EdgeInsets.zero,
                                       hintText: 'Type here...',
-                                      hintStyle:
-                                          TextStyle(color: Colors.white38),
+                                      hintStyle: TextStyle(color: Colors.white38),
                                     ),
                                     onChanged: (v) {
                                       setState(() {
@@ -8094,10 +8247,90 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                     },
                                   ),
                                 ),
-                              ],
+                              ),
                             ),
                           ),
-                        );
+
+                          // 2. Independent Non-Clipping Floating Action Bar cleanly positioned above the text
+                          Positioned(
+                            left: barLeft,
+                            top: barTop,
+                            child: Container(
+                              height: 30,
+                              padding: const EdgeInsets.symmetric(horizontal: 4),
+                              decoration: BoxDecoration(
+                                color: _proBgHeader.withAlpha(246),
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(color: _proBorder),
+                                boxShadow: const [
+                                  BoxShadow(
+                                    color: Colors.black54,
+                                    blurRadius: 8,
+                                    offset: Offset(0, 2),
+                                  ),
+                                ],
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  txtBarBtn('Select All', () {
+                                    _textEditCtrl.selection = TextSelection(
+                                      baseOffset: 0,
+                                      extentOffset: _textEditCtrl.text.length,
+                                    );
+                                    _inlineCanvasTextFocusNode.requestFocus();
+                                  }),
+                                  Container(
+                                      width: 1,
+                                      height: 13,
+                                      margin: const EdgeInsets.symmetric(
+                                          horizontal: 2),
+                                      color: _proBorder),
+                                  txtBarBtn('Clear', () {
+                                    _textEditCtrl.clear();
+                                    setState(() {
+                                      editLayer.text = '';
+                                      editLayer.name = 'Text';
+                                    });
+                                    _inlineCanvasTextFocusNode.requestFocus();
+                                  }),
+                                  Container(
+                                      width: 1,
+                                      height: 13,
+                                      margin: const EdgeInsets.symmetric(
+                                          horizontal: 2),
+                                      color: _proBorder),
+                                  txtBarBtn(
+                                    'Delete',
+                                    () {
+                                      _pushUndo('Delete Text Layer');
+                                      setState(() {
+                                        _layers.removeWhere(
+                                            (l) => l.id == editLayer.id);
+                                        _inlineEditingTextLayerId = null;
+                                        if (_layers.isNotEmpty) {
+                                          _setSingleLayerSelection(
+                                              _layers.last.id);
+                                        } else {
+                                          _setSingleLayerSelection(null);
+                                        }
+                                      });
+                                      _studioFocusNode.requestFocus();
+                                      _scheduleCanvasTick();
+                                    },
+                                    danger: true,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  txtBarBtn(
+                                    'Done',
+                                    _commitInlineCanvasTextEditor,
+                                    primary: true,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ];
                       }(),
 
                     // Lightweight Brush/Eraser Size Ring Overlay (All other tools use 0ms OS hardware cursor!)
@@ -8435,8 +8668,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                         ),
                       ),
 
-                    // SIMPLE MINIMAL CONTEXTUAL TASKBAR (Collapsible in 1 click)
-                    if (_layers.isNotEmpty)
+                    // SIMPLE PHOTOSHOP CONTEXTUAL TASKBAR (Includes Embedded Gemini AI Generate / Edit Prompt!)
+                    if (true)
                       Positioned(
                         left: 12,
                         right: 12,
@@ -11904,7 +12137,44 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                         );
                       }
 
-                      return GestureDetector(
+                      final isBeingDragged = _draggingLayerId != null &&
+                          (_draggingLayerId == l.id ||
+                              (_selectedLayerIds.contains(_draggingLayerId) &&
+                                  _selectedLayerIds.contains(l.id)));
+                      final isDropTarget = _dragHoverLayerId == l.id;
+                      final showDropAbove =
+                          isDropTarget && _dragHoverPlacement == 'above';
+                      final showDropBelow =
+                          isDropTarget && _dragHoverPlacement == 'below';
+                      final showDropInto =
+                          isDropTarget && _dragHoverPlacement == 'into';
+
+                      Widget dropLine() => Container(
+                            height: 2.5,
+                            margin: EdgeInsets.only(
+                              left: isChild ? 16.0 : 2.0,
+                              right: 2.0,
+                              top: 1,
+                              bottom: 1,
+                            ),
+                            decoration: BoxDecoration(
+                              color: _proAccentLight,
+                              borderRadius: BorderRadius.circular(2),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: _proAccent.withAlpha(160),
+                                  blurRadius: 4,
+                                ),
+                              ],
+                            ),
+                          );
+
+                      final dragCount = (_selectedLayerIds.contains(l.id) &&
+                              _selectedLayerIds.length > 1)
+                          ? _selectedLayerIds.length
+                          : 1;
+
+                      final rowCard = GestureDetector(
                         behavior: HitTestBehavior.opaque,
                         onTap: () => _handleLayerRowClick(l),
                         child: Container(
@@ -11913,23 +12183,38 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                             left: isChild ? 16.0 : 0.0,
                           ),
                           padding: EdgeInsets.symmetric(
-                              horizontal: 6, vertical: rowVPad),
+                              horizontal: 5, vertical: rowVPad),
                           decoration: BoxDecoration(
-                            color: isSel
-                                ? _proAccent.withAlpha(42)
-                                : (isGroup ? _proBgControl : _proBgCard),
+                            color: showDropInto
+                                ? _proAccent.withAlpha(72)
+                                : (isSel
+                                    ? _proAccent.withAlpha(42)
+                                    : (isGroup ? _proBgControl : _proBgCard)),
                             borderRadius: BorderRadius.circular(5),
                             border: Border.all(
-                              color: isSel
-                                  ? (isPrimarySel
-                                      ? _proAccent
-                                      : _proAccent.withAlpha(155))
-                                  : _proBorderSubtle,
-                              width: isPrimarySel ? 1.1 : 0.8,
+                              color: showDropInto
+                                  ? _proAccentLight
+                                  : (isSel
+                                      ? (isPrimarySel
+                                          ? _proAccent
+                                          : _proAccent.withAlpha(155))
+                                      : _proBorderSubtle),
+                              width: showDropInto
+                                  ? 1.5
+                                  : (isPrimarySel ? 1.1 : 0.8),
                             ),
                           ),
                           child: Row(
                             children: [
+                              // Subtle Drag Handle Grip Indicator
+                              const Padding(
+                                padding: EdgeInsets.only(right: 2),
+                                child: Icon(
+                                  Icons.drag_indicator_rounded,
+                                  size: 12,
+                                  color: _proTextDim,
+                                ),
+                              ),
                               // Visibility Eye
                               InkWell(
                                 onTap: () {
@@ -12104,6 +12389,145 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                   color: l.locked ? _proText : _proTextDim,
                                 ),
                               ),
+                            ],
+                          ),
+                        ),
+                      );
+
+                      return Builder(
+                        builder: (rowCtx) => DragTarget<String>(
+                          onWillAcceptWithDetails: (details) =>
+                              details.data != l.id,
+                          onMove: (details) {
+                            final box =
+                                rowCtx.findRenderObject() as RenderBox?;
+                            if (box == null) return;
+                            final localY =
+                                box.globalToLocal(details.offset).dy;
+                            final h = math.max(1.0, box.size.height);
+                            final draggedIsGroup = _layers.any((x) =>
+                                x.id == details.data && x.type == 'group');
+                            String nextPlace;
+                            if (isGroup && !draggedIsGroup) {
+                              if (localY < h * 0.28) {
+                                nextPlace = 'above';
+                              } else if (localY > h * 0.72) {
+                                nextPlace = 'below';
+                              } else {
+                                nextPlace = 'into';
+                              }
+                            } else {
+                              nextPlace =
+                                  (localY < h * 0.5) ? 'above' : 'below';
+                            }
+                            if (_dragHoverLayerId != l.id ||
+                                _dragHoverPlacement != nextPlace) {
+                              setState(() {
+                                _dragHoverLayerId = l.id;
+                                _dragHoverPlacement = nextPlace;
+                              });
+                            }
+                          },
+                          onLeave: (_) {
+                            if (_dragHoverLayerId == l.id) {
+                              setState(() {
+                                _dragHoverLayerId = null;
+                                _dragHoverPlacement = null;
+                              });
+                            }
+                          },
+                          onAcceptWithDetails: (details) {
+                            final place = (_dragHoverLayerId == l.id &&
+                                    _dragHoverPlacement != null)
+                                ? _dragHoverPlacement!
+                                : 'above';
+                            _reorderDraggedLayers(
+                              draggedId: details.data,
+                              targetLayerId: l.id,
+                              placement: place,
+                            );
+                          },
+                          builder: (_, __, ___) => Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              if (showDropAbove) dropLine(),
+                              Draggable<String>(
+                                data: l.id,
+                                axis: Axis.vertical,
+                                maxSimultaneousDrags: 1,
+                                dragAnchorStrategy: pointerDragAnchorStrategy,
+                                onDragStarted: () => setState(() {
+                                  _draggingLayerId = l.id;
+                                }),
+                                onDragEnd: (_) {
+                                  if (_draggingLayerId != null ||
+                                      _dragHoverLayerId != null) {
+                                    setState(() {
+                                      _draggingLayerId = null;
+                                      _dragHoverLayerId = null;
+                                      _dragHoverPlacement = null;
+                                    });
+                                  }
+                                },
+                                onDraggableCanceled: (_, __) {
+                                  if (_draggingLayerId != null ||
+                                      _dragHoverLayerId != null) {
+                                    setState(() {
+                                      _draggingLayerId = null;
+                                      _dragHoverLayerId = null;
+                                      _dragHoverPlacement = null;
+                                    });
+                                  }
+                                },
+                                feedback: Transform.translate(
+                                  offset: const Offset(10, -14),
+                                  child: Material(
+                                    color: Colors.transparent,
+                                    elevation: 8,
+                                    borderRadius: BorderRadius.circular(6),
+                                    child: Container(
+                                      height: 30,
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 10),
+                                      decoration: BoxDecoration(
+                                        color: _proBgHeader.withAlpha(245),
+                                        borderRadius: BorderRadius.circular(6),
+                                        border: Border.all(
+                                            color: _proAccentLight, width: 1.2),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(icon,
+                                              size: 14,
+                                              color: _proAccentLight),
+                                          const SizedBox(width: 6),
+                                          Text(
+                                            dragCount > 1
+                                                ? 'Moving $dragCount Layers'
+                                                : l.name,
+                                            style: const TextStyle(
+                                              fontSize: 10.5,
+                                              fontWeight: FontWeight.w600,
+                                              color: _proText,
+                                              decoration: TextDecoration.none,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                childWhenDragging: Opacity(
+                                  opacity: 0.35,
+                                  child: rowCard,
+                                ),
+                                child: isBeingDragged
+                                    ? Opacity(opacity: 0.35, child: rowCard)
+                                    : rowCard,
+                              ),
+                              if (showDropBelow) dropLine(),
                             ],
                           ),
                         ),
@@ -12306,7 +12730,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     );
   }
 
-  /// Simple, Minimal Photoshop-Style Contextual Task Bar (2–3 key actions + ⋯ More + × Hide)
+  /// Unified Photoshop-Style Contextual Task Bar with Embedded Gemini AI Generate / Edit / FX!
   Widget _buildContextualFloatingAiBar(StudioThemePalette th) {
     final hasSelection = (_selectionRect != null &&
             _selectionRect!.width.abs() > 4 &&
@@ -12314,6 +12738,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _penNodes.length >= 3;
     final sel = _selectedLayer;
     final isText = sel != null && sel.type == 'text';
+    final hasKey = AiToolsService.geminiApiKey.trim().isNotEmpty;
 
     Widget btn(String label, IconData icon, VoidCallback? onTap,
         {bool primary = false}) {
@@ -12348,6 +12773,36 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       );
     }
 
+    Widget modeTab(String id, String label, String tip) {
+      final active = _ctxAiMode == id;
+      return Tooltip(
+        message: tip,
+        child: InkWell(
+          onTap: () => setState(() => _ctxAiMode = id),
+          borderRadius: BorderRadius.circular(4),
+          child: Container(
+            height: 22,
+            padding: const EdgeInsets.symmetric(horizontal: 7),
+            decoration: BoxDecoration(
+              color: active ? _proAccent : Colors.transparent,
+              borderRadius: BorderRadius.circular(4),
+            ),
+            child: Center(
+              widthFactor: 1.0,
+              child: Text(
+                label,
+                style: TextStyle(
+                  fontSize: 9.6,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                  color: active ? Colors.white : _proTextMuted,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
     Widget vSep() => Container(
           width: 1,
           height: 14,
@@ -12355,6 +12810,160 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           color: _proBorder,
         );
 
+    // EXPANDED AI PROMPT MODE (Direct Gemini Generate / Gemini Edit / Offline FX right in Contextual Bar!)
+    if (_ctxAiPromptOpen) {
+      final hint = switch (_ctxAiMode) {
+        'generate' => 'Describe new image to generate with Gemini (EN / Urdu)...',
+        'fx' => 'Quick FX: e.g. "blur bg", "warm cinematic", "upscale 2x"...',
+        _ => hasSelection
+            ? 'Describe what to generate inside selection (Gemini AI)...'
+            : 'Describe how to edit this image with Gemini (EN / Urdu)...',
+      };
+      final runLabel = _ctxAiMode == 'generate'
+          ? 'Generate'
+          : (_ctxAiMode == 'fx' ? 'Apply' : 'Edit');
+
+      return Container(
+        height: 36,
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        decoration: BoxDecoration(
+          color: _proBgHeader.withAlpha(248),
+          borderRadius: BorderRadius.circular(7),
+          border: Border.all(color: _proAccent.withAlpha(155)),
+          boxShadow: const [
+            BoxShadow(
+                color: Colors.black54, blurRadius: 12, offset: Offset(0, 3)),
+          ],
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Tooltip(
+              message: 'Back to Quick Tools',
+              child: InkWell(
+                onTap: () => setState(() => _ctxAiPromptOpen = false),
+                borderRadius: BorderRadius.circular(4),
+                child: const SizedBox(
+                  width: 24,
+                  height: 24,
+                  child: Icon(Icons.arrow_back_rounded,
+                      size: 14.5, color: _proTextMuted),
+                ),
+              ),
+            ),
+            const SizedBox(width: 3),
+            // 3 Clear Modes: Generate (New Image) | Edit (Current Canvas/Selection) | FX (Offline)
+            Container(
+              height: 24,
+              padding: const EdgeInsets.all(1),
+              decoration: BoxDecoration(
+                color: _proBgCard,
+                borderRadius: BorderRadius.circular(5),
+                border: Border.all(color: _proBorder),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  modeTab('generate', 'Generate',
+                      'Generate a brand-new image layer with Gemini AI'),
+                  modeTab('edit', 'Edit',
+                      'Edit current image or selected area with Gemini AI'),
+                  modeTab('fx', 'FX',
+                      'Fast offline color, blur & cutout commands (no API key needed)'),
+                ],
+              ),
+            ),
+            const SizedBox(width: 7),
+            SizedBox(
+              width: 270,
+              height: 26,
+              child: TextField(
+                controller: _aiCmdCtrl,
+                focusNode: _aiCmdFocusNode,
+                style: const TextStyle(fontSize: 10.8, color: _proText),
+                decoration: InputDecoration(
+                  isDense: true,
+                  filled: true,
+                  fillColor: _proBgCard,
+                  contentPadding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                  hintText: hint,
+                  hintStyle: const TextStyle(fontSize: 9.8, color: _proTextDim),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(4),
+                    borderSide: const BorderSide(color: _proBorder),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(4),
+                    borderSide: const BorderSide(color: _proBorder),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(4),
+                    borderSide: const BorderSide(color: _proAccent),
+                  ),
+                ),
+                onSubmitted: (_) => _runContextualAiPrompt(),
+              ),
+            ),
+            const SizedBox(width: 6),
+            btn(
+              _isBusy ? 'Working...' : runLabel,
+              Icons.auto_awesome_rounded,
+              _isBusy ? null : _runContextualAiPrompt,
+              primary: true,
+            ),
+            if (!hasKey && _ctxAiMode != 'fx') ...[
+              const SizedBox(width: 4),
+              Tooltip(
+                message: 'Add your Gemini API Key to enable AI Generate & Edit',
+                child: InkWell(
+                  onTap: _showGeminiKeyDialog,
+                  borderRadius: BorderRadius.circular(4),
+                  child: Container(
+                    height: 24,
+                    padding: const EdgeInsets.symmetric(horizontal: 7),
+                    decoration: BoxDecoration(
+                      color: _proBgControl,
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: _proBorder),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.key_rounded,
+                            size: 12, color: _proAccentLight),
+                        SizedBox(width: 4),
+                        Text('API Key',
+                            style: TextStyle(fontSize: 9.6, color: _proText)),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+            vSep(),
+            Tooltip(
+              message: 'Hide Contextual Bar',
+              child: InkWell(
+                onTap: () => setState(() {
+                  _ctxAiPromptOpen = false;
+                  _showContextualBar = false;
+                }),
+                borderRadius: BorderRadius.circular(4),
+                child: const SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: Icon(Icons.close_rounded,
+                      size: 13.5, color: _proTextDim),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    // COMPACT QUICK-ACTION CONTEXTUAL BAR (Single Clean Row!)
     return Container(
       height: 32,
       padding: const EdgeInsets.symmetric(horizontal: 5),
@@ -12370,10 +12979,44 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (hasSelection) ...[
-            btn('Gen Fill', Icons.auto_awesome_outlined,
-                _handleAiGenerativeFill,
-                primary: true),
+          if (_layers.isEmpty) ...[
+            btn(
+              'AI Generate',
+              Icons.auto_awesome_rounded,
+              () {
+                setState(() {
+                  _ctxAiMode = 'generate';
+                  _ctxAiPromptOpen = true;
+                });
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) _aiCmdFocusNode.requestFocus();
+                });
+              },
+              primary: true,
+            ),
+            vSep(),
+            btn('Open Image', Icons.add_photo_alternate_outlined,
+                _pickAndImportImage),
+            btn(
+              'Add Text',
+              Icons.title_rounded,
+              () => _addTextLayerAt(Offset(_docWidth / 2.0, _docHeight / 2.0)),
+            ),
+          ] else if (hasSelection) ...[
+            btn(
+              'AI Fill / Edit',
+              Icons.auto_awesome_rounded,
+              () {
+                setState(() {
+                  _ctxAiMode = 'edit';
+                  _ctxAiPromptOpen = true;
+                });
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) _aiCmdFocusNode.requestFocus();
+                });
+              },
+              primary: true,
+            ),
             vSep(),
             btn('Erase', Icons.auto_fix_normal_outlined, _handleAiMagicEraser),
             btn('Mask', Icons.masks_outlined,
@@ -12386,6 +13029,15 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               primary: true,
             ),
             vSep(),
+            btn('AI Prompt', Icons.auto_awesome_outlined, () {
+              setState(() {
+                _ctxAiMode = 'generate';
+                _ctxAiPromptOpen = true;
+              });
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted) _aiCmdFocusNode.requestFocus();
+              });
+            }),
             btn('Behind Subject', Icons.flip_to_back_rounded,
                 _handleAiTextBehindSubject),
             PopupMenuButton<String>(
@@ -12424,10 +13076,23 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               ),
             ),
           ] else ...[
-            btn('Remove BG', Icons.auto_fix_high_rounded,
-                _handleRemoveBackgroundOnSelected,
-                primary: true),
+            btn(
+              'AI Generate / Edit',
+              Icons.auto_awesome_rounded,
+              () {
+                setState(() {
+                  _ctxAiMode = 'edit';
+                  _ctxAiPromptOpen = true;
+                });
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) _aiCmdFocusNode.requestFocus();
+                });
+              },
+              primary: true,
+            ),
             vSep(),
+            btn('Remove BG', Icons.auto_fix_high_rounded,
+                _handleRemoveBackgroundOnSelected),
             btn('Select Subject', Icons.ads_click_rounded,
                 _handleAiSmartSelect),
             PopupMenuButton<String>(
@@ -12438,6 +13103,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                 if (v == 'behind') _handleAiTextBehindSubject();
                 if (v == 'relight') _handleAiLowLightRelight();
                 if (v == 'studiobg') _handleAiStudioBackground();
+                if (v == 'apikey') _showGeminiKeyDialog();
               },
               itemBuilder: (_) => const [
                 PopupMenuItem(
@@ -12464,6 +13130,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   child: Text('Generate Studio BG',
                       style: TextStyle(fontSize: 11, color: _proText)),
                 ),
+                PopupMenuItem(
+                  value: 'apikey',
+                  height: 30,
+                  child: Text('Gemini API Key Settings',
+                      style: TextStyle(fontSize: 11, color: _proAccentLight)),
+                ),
               ],
               child: const SizedBox(
                 width: 24,
@@ -12485,88 +13157,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                 child: Icon(Icons.close_rounded,
                     size: 13.5, color: _proTextDim),
               ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildAiCommandBar(StudioThemePalette th) {
-    return Container(
-      height: 36,
-      padding: const EdgeInsets.symmetric(horizontal: 10),
-      decoration: const BoxDecoration(
-        color: _proBgPanel,
-        border: Border(bottom: BorderSide(color: _proBorder)),
-      ),
-      child: Row(
-        children: [
-          const Icon(Icons.auto_awesome_rounded,
-              size: 13.5, color: _proAccentLight),
-          const SizedBox(width: 7),
-          Expanded(
-            child: TextField(
-              controller: _aiCmdCtrl,
-              focusNode: _aiCmdFocusNode,
-              style: const TextStyle(fontSize: 11, color: _proText),
-              decoration: const InputDecoration(
-                isDense: true,
-                border: InputBorder.none,
-                enabledBorder: InputBorder.none,
-                focusedBorder: InputBorder.none,
-                contentPadding: EdgeInsets.symmetric(vertical: 6),
-                hintText:
-                    'AI Command (English / Urdu): e.g. "blur background and boost contrast" or "warm cinematic thumbnail"',
-                hintStyle: TextStyle(fontSize: 10.5, color: _proTextDim),
-              ),
-              onSubmitted: (_) => _runAiCommandBar(),
-            ),
-          ),
-          const SizedBox(width: 6),
-          for (final chip in const [
-            ('Cinematic', 'warm cinematic + vignette'),
-            ('Thumb Pop', 'thumbnail pop + shadow'),
-            ('Blur BG', 'blur background + contrast'),
-          ])
-            Padding(
-              padding: const EdgeInsets.only(right: 4),
-              child: InkWell(
-                onTap: _isBusy ? null : () => _runAiCommandBar(chip.$2),
-                borderRadius: BorderRadius.circular(4),
-                child: Container(
-                  height: 24,
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  decoration: BoxDecoration(
-                    color: _proBgControl,
-                    borderRadius: BorderRadius.circular(4),
-                    border: Border.all(color: _proBorder),
-                  ),
-                  child: Center(
-                    widthFactor: 1.0,
-                    child: Text(
-                      chip.$1,
-                      style: const TextStyle(fontSize: 9.5, color: _proTextMuted),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          SizedBox(
-            height: 24,
-            child: ElevatedButton(
-              onPressed: _isBusy ? null : () => _runAiCommandBar(),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: _proAccent,
-                foregroundColor: Colors.white,
-                elevation: 0,
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(4),
-                ),
-              ),
-              child: const Text('Apply',
-                  style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600)),
             ),
           ),
         ],
@@ -14198,7 +14788,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         child: Column(
           children: [
             _buildTopBar(th),
-            if (_showAiCommandBar) _buildAiCommandBar(th),
             if (_isBusy)
               LinearProgressIndicator(
                 minHeight: 2.5,
@@ -15584,8 +16173,8 @@ class _PsDocumentPainter extends CustomPainter {
       canvas.drawCircle(gradPreviewEnd!, 8, Paint()..color = gradPreviewC2);
     }
 
-    // 7. Selected Layer Interactive Free-Transform Bounding Box (Photoshop Style: 4 Corners + 4 Edges + Rotate Knob!)
-    if (selectedLayerId != null) {
+    // 7. Selected Layer Interactive Free-Transform Bounding Box (Hidden while live Inline Text Editor is open!)
+    if (selectedLayerId != null && selectedLayerId != inlineEditingTextLayerId) {
       for (final l in layers) {
         if (l.id == selectedLayerId &&
             l.visible &&
