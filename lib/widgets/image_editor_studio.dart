@@ -14962,28 +14962,18 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               ),
             ),
             const SizedBox(width: 6),
-            Container(
-              width: 50,
-              height: 20,
-              alignment: Alignment.centerRight,
-              padding: const EdgeInsets.symmetric(horizontal: 4),
-              decoration: BoxDecoration(
-                color: _proBgHeader,
-                borderRadius: BorderRadius.circular(4),
-                border: Border.all(color: _proBorderSubtle),
-              ),
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.centerRight,
-                child: Text(
-                  valStr,
-                  style: const TextStyle(
-                    fontSize: 9.8,
-                    fontFamily: 'Consolas',
-                    color: _proText,
-                  ),
-                ),
-              ),
+            _PsEditableNumericBox(
+              value: value,
+              min: min,
+              max: max,
+              suffix: suffix,
+              displayText: valStr,
+              onCommit: (nextVal) {
+                if (recordUndo) _pushUndo('Set $label');
+                onChanged(nextVal);
+                _studioFocusNode.requestFocus();
+              },
+              onCancel: () => _studioFocusNode.requestFocus(),
             ),
           ],
         ),
@@ -25050,4 +25040,203 @@ class _LeftSplitClipper extends CustomClipper<Rect> {
   @override
   bool shouldReclip(covariant _LeftSplitClipper oldClipper) =>
       oldClipper.splitX != splitX;
+}
+
+
+/// Photoshop-Style Click-to-Type Editable Numeric Value Box (used by ALL 84+ sliders!)
+class _PsEditableNumericBox extends StatefulWidget {
+  final double value;
+  final double min;
+  final double max;
+  final String? suffix;
+  final String displayText;
+  final ValueChanged<double> onCommit;
+  final VoidCallback? onCancel;
+
+  const _PsEditableNumericBox({
+    required this.value,
+    required this.min,
+    required this.max,
+    required this.suffix,
+    required this.displayText,
+    required this.onCommit,
+    this.onCancel,
+  });
+
+  @override
+  State<_PsEditableNumericBox> createState() => _PsEditableNumericBoxState();
+}
+
+class _PsEditableNumericBoxState extends State<_PsEditableNumericBox> {
+  bool _editing = false;
+  bool _cancelled = false;
+  late final TextEditingController _ctrl;
+  late final FocusNode _focus;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController();
+    _focus = FocusNode(debugLabel: 'PsNumericBoxInput');
+    _focus.addListener(_onFocusChange);
+  }
+
+  @override
+  void dispose() {
+    _focus.removeListener(_onFocusChange);
+    _focus.dispose();
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  String _rawEditableString() {
+    if (widget.suffix == '%') {
+      return (widget.value * 100).round().toString();
+    }
+    if (widget.value.abs() < 10 && widget.suffix != 'px') {
+      final s = widget.value.toStringAsFixed(2);
+      if (s.endsWith('.00')) return s.substring(0, s.length - 3);
+      if (s.endsWith('0')) return s.substring(0, s.length - 1);
+      return s;
+    }
+    return widget.value.round().toString();
+  }
+
+  void _startEditing() {
+    final raw = _rawEditableString();
+    _cancelled = false;
+    _ctrl.value = TextEditingValue(
+      text: raw,
+      selection: TextSelection(baseOffset: 0, extentOffset: raw.length),
+    );
+    setState(() => _editing = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _focus.requestFocus();
+    });
+  }
+
+  void _onFocusChange() {
+    if (!_focus.hasFocus && _editing) {
+      if (_cancelled) {
+        setState(() => _editing = false);
+      } else {
+        _commitText();
+      }
+    }
+  }
+
+  void _commitText() {
+    if (!_editing) return;
+    final cleaned = _ctrl.text
+        .trim()
+        .replaceAll('%', '')
+        .replaceAll('px', '')
+        .replaceAll('°', '')
+        .replaceAll('x', '')
+        .replaceAll('X', '')
+        .replaceAll(',', '.')
+        .trim();
+    final parsed = double.tryParse(cleaned);
+    setState(() => _editing = false);
+    if (parsed != null) {
+      final scaled = widget.suffix == '%' ? (parsed / 100.0) : parsed;
+      final clamped = scaled.clamp(widget.min, widget.max);
+      if ((clamped - widget.value).abs() > 0.0001) {
+        widget.onCommit(clamped);
+      }
+    }
+  }
+
+  void _cancelEditing() {
+    _cancelled = true;
+    setState(() => _editing = false);
+    widget.onCancel?.call();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_editing) {
+      return Container(
+        width: 52,
+        height: 20,
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        decoration: BoxDecoration(
+          color: const Color(0xFF141518),
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(color: const Color(0xFF3B82F6), width: 1.2),
+        ),
+        child: Focus(
+          onKeyEvent: (_, ev) {
+            if (ev is KeyDownEvent &&
+                ev.logicalKey == LogicalKeyboardKey.escape) {
+              _cancelEditing();
+              return KeyEventResult.handled;
+            }
+            return KeyEventResult.ignored;
+          },
+          child: TextField(
+            controller: _ctrl,
+            focusNode: _focus,
+            autofocus: true,
+            textAlign: TextAlign.right,
+            keyboardType: const TextInputType.numberWithOptions(
+              signed: true,
+              decimal: true,
+            ),
+            style: const TextStyle(
+              fontSize: 9.8,
+              fontFamily: 'Consolas',
+              color: Color(0xFFE5E7EB),
+            ),
+            cursorColor: const Color(0xFF60A5FA),
+            cursorWidth: 1.4,
+            decoration: const InputDecoration(
+              isDense: true,
+              filled: false,
+              border: InputBorder.none,
+              enabledBorder: InputBorder.none,
+              focusedBorder: InputBorder.none,
+              contentPadding: EdgeInsets.only(bottom: 10),
+            ),
+            onSubmitted: (_) => _commitText(),
+          ),
+        ),
+      );
+    }
+
+    return Tooltip(
+      message: 'Click to type exact value',
+      waitDuration: const Duration(milliseconds: 500),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.text,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _startEditing,
+          child: Container(
+            width: 52,
+            height: 20,
+            alignment: Alignment.centerRight,
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            decoration: BoxDecoration(
+              color: const Color(0xFF18191C),
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: const Color(0xFF2A2D34)),
+            ),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerRight,
+              child: Text(
+                widget.displayText,
+                style: const TextStyle(
+                  fontSize: 9.8,
+                  fontFamily: 'Consolas',
+                  color: Color(0xFFE5E7EB),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
