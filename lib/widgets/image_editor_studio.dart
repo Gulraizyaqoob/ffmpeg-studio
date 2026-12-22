@@ -16,6 +16,7 @@ import '../models/text_style_presets.dart';
 import '../services/ai_image_service.dart';
 import '../services/ai_tools_service.dart';
 import '../services/ffmpeg_service.dart';
+import '../services/project_recovery_service.dart';
 import 'color_picker_dialog.dart';
 import 'image_studio_pro_tools.dart';
 import 'image_studio_stock_panel.dart';
@@ -522,9 +523,9 @@ class PsLayer {
   bool isStrikethrough;
   bool isOverline;
   String textCase;         // 'normal', 'upper', 'lower', 'title', 'small_caps'
-  double lineHeight;       // Line spacing / Leading multiplier (0.70..3.00)
-  double letterSpacing;    // Character spacing / Tracking (-10..40 px)
-  double wordSpacing;      // Extra word spacing (-10..40 px)
+  double lineHeight;       // Line spacing / Leading multiplier (0.20..4.00)
+  double letterSpacing;    // Character spacing / Tracking (-100..150 px)
+  double wordSpacing;      // Extra word spacing (-100..150 px)
   bool isRtl;
   bool isVertical;         // Vertical stacked text orientation (Shift+T)
   double textCurveBend;    // -100 (Down/Smile) .. 0 (Straight) .. +100 (Up/Arch/Circle)
@@ -1525,6 +1526,28 @@ class _PsShortcutStore {
       defaultBinding: PsShortcutBinding(keyId: LogicalKeyboardKey.keyX.keyId),
     ),
     PsShortcutSpec(
+      id: 'color_fill_foreground',
+      category: 'Brush & Color',
+      title: 'Fill with Foreground Color',
+      subtitle: 'Fill active layer, selection, shape, text or mask with Foreground color',
+      icon: Icons.format_color_fill_rounded,
+      defaultBinding: PsShortcutBinding(
+        keyId: LogicalKeyboardKey.backspace.keyId,
+        alt: true,
+      ),
+    ),
+    PsShortcutSpec(
+      id: 'color_fill_background',
+      category: 'Brush & Color',
+      title: 'Fill with Background Color',
+      subtitle: 'Fill active layer, selection, shape, text or mask with Background color',
+      icon: Icons.format_color_fill_outlined,
+      defaultBinding: PsShortcutBinding(
+        keyId: LogicalKeyboardKey.backspace.keyId,
+        ctrl: true,
+      ),
+    ),
+    PsShortcutSpec(
       id: 'mask_red_overlay',
       category: 'Brush & Color',
       title: 'Toggle Red Mask Overlay',
@@ -1951,6 +1974,20 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   final List<_PsHistorySnapshot> _undoStack = [];
   final List<_PsHistorySnapshot> _redoStack = [];
 
+  // 60-Second Auto-Save, Crash Recovery & Unsaved-Changes Close Guard (Linked with ProjectRecoveryService!)
+  late final AppLifecycleListener _lifecycleListener;
+  Timer? _autosaveTimer;
+  bool _hasUnsavedChanges = false;
+  bool _isAutosaving = false;
+  bool _isClosePromptOpen = false;
+  String? _currentProjectPath;
+  DateTime? _lastAutosaveAt;
+  bool _hasImageAutosaveRecovery = false;
+  DateTime? _imageAutosaveTime;
+
+  bool get _hasEditableCanvasContent =>
+      _layers.isNotEmpty || _canvasBgMode != 'transparent';
+
   // Processing / Busy Indicator
   bool _isBusy = false;
   double _busyProgress = 0.0;
@@ -2004,15 +2041,34 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   void initState() {
     super.initState();
     HardwareKeyboard.instance.addHandler(_onGlobalHardwareKey);
+    _lifecycleListener = AppLifecycleListener(
+      onExitRequested: _handleWindowCloseRequest,
+    );
     _shortcuts = _PsShortcutStore.load();
     _recordedActions = PsActionStorage.loadActions();
     // Prewarm brush sprite tip for instant first-frame GPU/Skia drawAtlas!
     _PsBrushSpriteCache.prewarm(_brushHardness);
+
+    // Check for unsaved crash / power-cut auto-save recovery snapshot!
+    _hasImageAutosaveRecovery = ProjectRecoveryService.hasImageAutosave();
+    _imageAutosaveTime = ProjectRecoveryService.imageAutosaveLastModified();
+
+    // Automatic 60-Second Background Auto-Save (Non-blocking, Atomic Write + 5 Rolling Backups)
+    _autosaveTimer = Timer.periodic(const Duration(seconds: 60), (_) {
+      _runBackgroundImageAutosave();
+    });
+
     if (widget.initialImagePath != null &&
         File(widget.initialImagePath!).existsSync()) {
       _lastAutoLoadedInitialPath = widget.initialImagePath;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _importImageFileAsLayer(widget.initialImagePath!, matchCanvasIfEmpty: true);
+      });
+    } else if (_hasImageAutosaveRecovery) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _hasImageAutosaveRecovery && _layers.isEmpty) {
+          _promptRecoverUnsavedImageSession();
+        }
       });
     }
   }
@@ -2031,6 +2087,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   @override
   void dispose() {
+    _autosaveTimer?.cancel();
+    _lifecycleListener.dispose();
     HardwareKeyboard.instance.removeHandler(_onGlobalHardwareKey);
     _textEditCtrl.dispose();
     _customWCtrl.dispose();
@@ -2107,6 +2165,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       );
 
   void _pushUndo([String label = 'Edit']) {
+    _hasUnsavedChanges = true;
     _undoStack.add(_captureHistory(label: label));
     if (_undoStack.length > _maxHistorySteps) {
       _undoStack.removeAt(0);
@@ -2125,6 +2184,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   void _restoreHistory(_PsHistorySnapshot snap) {
     setState(() {
+      _hasUnsavedChanges = true;
       _docWidth = snap.docWidth;
       _docHeight = snap.docHeight;
       _customWCtrl.text = '$_docWidth';
@@ -5735,16 +5795,86 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
   }
 
-  /// Saves full editable multi-layer project to `.fspimg` file!
-  Future<void> _saveEditableProject() async {
-    if (_isBusy) return;
-    final savePath = await FilePicker.platform.saveFile(
-      dialogTitle: 'Save Editable Image Studio Project (.fspimg)',
-      fileName: 'project_${DateTime.now().millisecondsSinceEpoch % 100000}.fspimg',
-      type: FileType.custom,
-      allowedExtensions: ['fspimg'],
+  /// Serializes the complete Image Studio project (layers, masks, fonts, guides, grades, LUTs) to [targetPath].
+  Future<void> _writeProjectFileToPath(String targetPath) async {
+    final snapshotLayers = List<PsLayer>.from(_layers);
+    final layersJson = <Map<String, dynamic>>[];
+    for (final l in snapshotLayers) {
+      layersJson.add(await PsProjectCodec.layerToJson(l));
+    }
+    final payload = {
+      'version': 2,
+      'savedAt': DateTime.now().toIso8601String(),
+      'docWidth': _docWidth,
+      'docHeight': _docHeight,
+      'canvasBgMode': _canvasBgMode,
+      'canvasBgColor1': _canvasBgColor1.value,
+      'canvasBgColor2': _canvasBgColor2.value,
+      'canvasBgBlur': _canvasBgBlur,
+      'brightness': _brightness,
+      'contrast': _contrast,
+      'saturation': _saturation,
+      'warmth': _warmth,
+      'highlights': _highlights,
+      'shadows': _shadows,
+      'vignette': _vignette,
+      'sharpen': _sharpen,
+      'selectedLutId': _selectedLutId,
+      'customLutPath': _customLutPath,
+      'lutIntensity': _lutIntensity,
+      'hGuides': List<double>.from(_hGuides),
+      'vGuides': List<double>.from(_vGuides),
+      'layers': layersJson,
+    };
+    await File(targetPath).writeAsString(
+      const JsonEncoder.withIndent('  ').convert(payload),
+      flush: true,
     );
-    if (savePath == null) return;
+  }
+
+  /// Runs silently every 60 seconds (or on manual click) to protect all layers against crashes & power outages!
+  Future<void> _runBackgroundImageAutosave({bool manualTrigger = false}) async {
+    if (!mounted || _isBusy || _isAutosaving) return;
+    if (!_hasEditableCanvasContent) return;
+    if (!manualTrigger && !_hasUnsavedChanges) return;
+
+    setState(() => _isAutosaving = true);
+    try {
+      await ProjectRecoveryService.saveImageAutosaveSnapshot(
+        _writeProjectFileToPath,
+        maxVersions: 5,
+      );
+      if (mounted) {
+        final now = DateTime.now();
+        final hh = now.hour.toString().padLeft(2, '0');
+        final mm = now.minute.toString().padLeft(2, '0');
+        setState(() {
+          _lastAutosaveAt = now;
+          _imageAutosaveTime = now;
+          if (manualTrigger) {
+            _statusText = 'Auto-Save backup updated ($hh:$mm) — ${_layers.length} layer(s) protected!';
+          }
+        });
+      }
+    } catch (_) {
+    } finally {
+      if (mounted) setState(() => _isAutosaving = false);
+    }
+  }
+
+  /// Saves full editable multi-layer project to `.fspimg` file! Returns true if saved successfully.
+  Future<bool> _saveEditableProject({bool forceSaveAs = false}) async {
+    if (_isBusy) return false;
+    String? savePath = forceSaveAs ? null : _currentProjectPath;
+    if (savePath == null) {
+      savePath = await FilePicker.platform.saveFile(
+        dialogTitle: 'Save Editable Image Studio Project (.fspimg)',
+        fileName: 'project_${DateTime.now().millisecondsSinceEpoch % 100000}.fspimg',
+        type: FileType.custom,
+        allowedExtensions: ['fspimg'],
+      );
+      if (savePath == null) return false;
+    }
     final outPath = savePath.toLowerCase().endsWith('.fspimg')
         ? savePath
         : '$savePath.fspimg';
@@ -5755,45 +5885,44 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _statusText = 'Saving editable project (${_layers.length} layers)...';
     });
     try {
-      final layersJson = <Map<String, dynamic>>[];
-      for (final l in _layers) {
-        layersJson.add(await PsProjectCodec.layerToJson(l));
+      await _writeProjectFileToPath(outPath);
+      ProjectRecoveryService.clearImageAutosave();
+      if (mounted) {
+        setState(() {
+          _currentProjectPath = outPath;
+          _hasUnsavedChanges = false;
+          _hasImageAutosaveRecovery = false;
+          _lastAutosaveAt = DateTime.now();
+          _statusText =
+              'Saved Editable Project: ${p.basename(outPath)} (${_layers.length} layers)';
+        });
       }
-      final payload = {
-        'version': 1,
-        'docWidth': _docWidth,
-        'docHeight': _docHeight,
-        'canvasBgMode': _canvasBgMode,
-        'canvasBgColor1': _canvasBgColor1.value,
-        'canvasBgColor2': _canvasBgColor2.value,
-        'canvasBgBlur': _canvasBgBlur,
-        'brightness': _brightness,
-        'contrast': _contrast,
-        'saturation': _saturation,
-        'warmth': _warmth,
-        'highlights': _highlights,
-        'shadows': _shadows,
-        'vignette': _vignette,
-        'sharpen': _sharpen,
-        'hGuides': _hGuides,
-        'vGuides': _vGuides,
-        'layers': layersJson,
-      };
-      await File(outPath).writeAsString(
-        const JsonEncoder.withIndent('  ').convert(payload),
-        flush: true,
-      );
-      _setStatus('Saved Editable Project: ${p.basename(outPath)} (${_layers.length} layers)');
+      return true;
     } catch (e) {
       _setStatus('Project Save Error: $e');
+      return false;
     } finally {
       if (mounted) setState(() => _isBusy = false);
     }
   }
 
-  /// Loads an editable `.fspimg` multi-layer project file back into Image Studio!
+  /// Opens file picker and loads an editable `.fspimg` multi-layer project file!
   Future<void> _loadEditableProject() async {
     if (_isBusy) return;
+    if (_hasUnsavedChanges && _hasEditableCanvasContent) {
+      final decision = await _showUnsavedCloseDialog(
+        title: 'Unsaved Changes Before Opening',
+        message:
+            'Your current canvas (${_layers.length} layer(s)) has unsaved edits. Save before opening another project?',
+        primaryCloseLabel: 'Discard & Open',
+        showExport: false,
+      );
+      if (decision == 'cancel' || decision == null) return;
+      if (decision == 'save') {
+        final ok = await _saveEditableProject();
+        if (!ok) return;
+      }
+    }
     final res = await FilePicker.platform.pickFiles(
       dialogTitle: 'Open Editable Image Studio Project (.fspimg)',
       type: FileType.custom,
@@ -5801,11 +5930,21 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     );
     final pth = res?.files.single.path;
     if (pth == null || !File(pth).existsSync()) return;
+    await _loadEditableProjectFromPath(pth, isRecovery: false);
+  }
 
+  /// Loads any `.fspimg` file (manual project OR crash auto-save recovery snapshot)!
+  Future<void> _loadEditableProjectFromPath(
+    String pth, {
+    bool isRecovery = false,
+  }) async {
+    if (_isBusy || !File(pth).existsSync()) return;
     setState(() {
       _isBusy = true;
       _busyProgress = 0.25;
-      _statusText = 'Opening project ${p.basename(pth)}...';
+      _statusText = isRecovery
+          ? 'Recovering auto-saved Image Studio project...'
+          : 'Opening project ${p.basename(pth)}...';
     });
     try {
       final raw = jsonDecode(await File(pth).readAsString());
@@ -5826,8 +5965,26 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           }
         }
       }
+      String? loadedLutId = raw['selectedLutId']?.toString();
+      String? loadedLutPath = raw['customLutPath']?.toString();
+      List<double>? loadedLutMat;
+      if (loadedLutId != null &&
+          loadedLutId.isNotEmpty &&
+          loadedLutId != 'custom') {
+        try {
+          loadedLutPath = await FFmpegService.ensureBuiltInLutFile(loadedLutId);
+        } catch (_) {}
+      }
+      if (loadedLutPath != null &&
+          loadedLutPath.isNotEmpty &&
+          File(loadedLutPath).existsSync()) {
+        loadedLutMat = await FFmpegService.parseCubeLutPreviewMatrix(loadedLutPath);
+      } else {
+        loadedLutPath = null;
+      }
+
       if (!mounted) return;
-      _pushUndo('Load Project');
+      _pushUndo(isRecovery ? 'Recover Auto-Save' : 'Load Project');
       setState(() {
         _docWidth = ((raw['docWidth'] as num?)?.toInt() ?? 1920).clamp(64, 4096);
         _docHeight = ((raw['docHeight'] as num?)?.toInt() ?? 1080).clamp(64, 4096);
@@ -5845,6 +6002,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _shadows = (raw['shadows'] as num?)?.toDouble() ?? 0.0;
         _vignette = (raw['vignette'] as num?)?.toDouble() ?? 0.0;
         _sharpen = (raw['sharpen'] as num?)?.toDouble() ?? 0.0;
+        _selectedLutId = loadedLutId;
+        _customLutPath = loadedLutPath;
+        _activeLutMatrix = loadedLutMat;
+        _lutIntensity = (raw['lutIntensity'] as num?)?.toDouble() ?? 1.0;
         _hGuides
           ..clear()
           ..addAll(((raw['hGuides'] as List?) ?? const [])
@@ -5861,13 +6022,330 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _sanitizeClippingMasks();
         _setSingleLayerSelection(_layers.isNotEmpty ? _layers.last.id : null);
         _autoFitPending = true;
-        _statusText = 'Opened Project "${p.basename(pth)}" (${_layers.length} layers)!';
+        _hasImageAutosaveRecovery = false;
+        if (isRecovery) {
+          _hasUnsavedChanges = true;
+          _statusText =
+              'Recovered auto-saved session (${_layers.length} layer(s)) — Save Project (.fspimg) to keep permanently!';
+        } else {
+          _currentProjectPath = pth;
+          _hasUnsavedChanges = false;
+          _statusText =
+              'Opened Project "${p.basename(pth)}" (${_layers.length} layers)!';
+        }
       });
       _scheduleCanvasTick();
     } catch (e) {
       _setStatus('Project Open Error: $e');
     } finally {
       if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  /// Startup Crash / Power-Cut Recovery Dialog when an unsaved Image Studio auto-save is detected!
+  Future<void> _promptRecoverUnsavedImageSession() async {
+    if (!mounted || !_hasImageAutosaveRecovery) return;
+    final dt = _imageAutosaveTime;
+    String timeStr = 'recent session';
+    if (dt != null) {
+      String two(int n) => n.toString().padLeft(2, '0');
+      timeStr =
+          '${dt.year}-${two(dt.month)}-${two(dt.day)} at ${two(dt.hour)}:${two(dt.minute)}:${two(dt.second)}';
+    }
+
+    final action = await showDialog<String>(
+      context: context,
+      barrierDismissible: true,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _proBgPanel,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: const BorderSide(color: _proBorder),
+        ),
+        title: const Row(
+          children: [
+            Icon(Icons.restore_rounded, size: 20, color: Color(0xFFFBBF24)),
+            SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Recover Unsaved Image Project?',
+                style: TextStyle(fontSize: 13.5, color: _proText),
+              ),
+            ),
+          ],
+        ),
+        content: Text(
+          'An auto-saved Image Studio session from $timeStr was found (possibly from a crash or power cut).\n\nWould you like to restore all your layers and edits?',
+          style: const TextStyle(fontSize: 11.5, color: _proTextMuted, height: 1.4),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'discard'),
+            style: TextButton.styleFrom(foregroundColor: _proDanger),
+            child: const Text('Discard'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'versions'),
+            child: const Text('All Backups', style: TextStyle(color: _proTextMuted)),
+          ),
+          ElevatedButton.icon(
+            onPressed: () => Navigator.pop(ctx, 'recover'),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: _proAccent,
+              foregroundColor: Colors.white,
+            ),
+            icon: const Icon(Icons.restore_rounded, size: 15),
+            label: const Text('Recover Layers'),
+          ),
+        ],
+      ),
+    );
+
+    if (!mounted) return;
+    if (action == 'recover') {
+      await _loadEditableProjectFromPath(
+        ProjectRecoveryService.imageAutosavePath,
+        isRecovery: true,
+      );
+    } else if (action == 'versions') {
+      await _showImageAutosaveVersionsDialog();
+    } else if (action == 'discard') {
+      ProjectRecoveryService.clearImageAutosave();
+      setState(() {
+        _hasImageAutosaveRecovery = false;
+        _statusText = 'Discarded previous auto-save recovery.';
+      });
+    }
+  }
+
+  /// Rolling 5-Version Image Studio Auto-Save History Restore Dialog (Matches Video Editor!)
+  Future<void> _showImageAutosaveVersionsDialog() async {
+    final versions = ProjectRecoveryService.listImageAutosaveVersions();
+    if (versions.isEmpty) {
+      _setStatus('No Image Studio auto-save backups available yet (auto-saves every 60s).');
+      return;
+    }
+    String fmtDate(DateTime dt) {
+      String two(int n) => n.toString().padLeft(2, '0');
+      return '${dt.year}-${two(dt.month)}-${two(dt.day)}  ${two(dt.hour)}:${two(dt.minute)}:${two(dt.second)}';
+    }
+
+    final chosen = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _proBgPanel,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: const BorderSide(color: _proBorder),
+        ),
+        title: const Row(
+          children: [
+            Icon(Icons.history_rounded, size: 18, color: _proAccentLight),
+            SizedBox(width: 8),
+            Text('Restore Image Auto-Save Version',
+                style: TextStyle(fontSize: 13.5, color: _proText)),
+          ],
+        ),
+        content: SizedBox(
+          width: 410,
+          height: 265,
+          child: ListView.separated(
+            itemCount: versions.length,
+            separatorBuilder: (_, __) => const SizedBox(height: 6),
+            itemBuilder: (_, i) {
+              final v = versions[i];
+              return InkWell(
+                onTap: () => Navigator.pop(ctx, v.path),
+                borderRadius: BorderRadius.circular(7),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: _proBgCard,
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(
+                      color: i == 0 ? _proAccent : _proBorder,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        i == 0 ? Icons.restore_rounded : Icons.schedule_rounded,
+                        size: 16,
+                        color: i == 0 ? _proAccentLight : _proTextMuted,
+                      ),
+                      const SizedBox(width: 9),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              i == 0
+                                  ? 'Latest Backup (${fmtDate(v.savedAt)})'
+                                  : 'Backup #${i + 1} (${fmtDate(v.savedAt)})',
+                              style: const TextStyle(
+                                fontSize: 11.2,
+                                fontWeight: FontWeight.w600,
+                                color: _proText,
+                              ),
+                            ),
+                            Text(
+                              'Size: ${v.formattedSize}',
+                              style: const TextStyle(
+                                fontSize: 10.2,
+                                color: _proTextMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const Icon(Icons.chevron_right_rounded,
+                          size: 16, color: _proTextMuted),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, null),
+            child: const Text('Close', style: TextStyle(color: _proTextMuted)),
+          ),
+        ],
+      ),
+    );
+    if (chosen != null && mounted) {
+      await _loadEditableProjectFromPath(chosen, isRecovery: true);
+    }
+  }
+
+  /// Unified Photoshop-Style Unsaved Changes Confirmation Dialog!
+  Future<String?> _showUnsavedCloseDialog({
+    required String title,
+    required String message,
+    String primaryCloseLabel = "Don't Save",
+    bool showExport = true,
+  }) async {
+    if (!mounted || _isClosePromptOpen) return 'cancel';
+    _isClosePromptOpen = true;
+    try {
+      return await showDialog<String>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: _proBgPanel,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: const BorderSide(color: _proBorder),
+          ),
+          title: Row(
+            children: [
+              const Icon(Icons.warning_amber_rounded,
+                  color: Color(0xFFFBBF24), size: 20),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(title,
+                    style: const TextStyle(fontSize: 13.5, color: _proText)),
+              ),
+            ],
+          ),
+          content: Text(
+            message,
+            style: const TextStyle(
+                fontSize: 11.8, color: _proTextMuted, height: 1.4),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'cancel'),
+              child: const Text('Cancel', style: TextStyle(color: _proTextMuted)),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'close'),
+              style: TextButton.styleFrom(foregroundColor: _proDanger),
+              child: Text(primaryCloseLabel),
+            ),
+            if (showExport)
+              OutlinedButton(
+                onPressed: () => Navigator.pop(ctx, 'export'),
+                style: OutlinedButton.styleFrom(
+                  side: const BorderSide(color: _proBorder),
+                  foregroundColor: _proText,
+                ),
+                child: const Text('Export Image'),
+              ),
+            ElevatedButton.icon(
+              onPressed: () => Navigator.pop(ctx, 'save'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _proAccent,
+                foregroundColor: Colors.white,
+              ),
+              icon: const Icon(Icons.save_outlined, size: 15),
+              label: const Text('Save Project & Close'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      _isClosePromptOpen = false;
+    }
+  }
+
+  /// Intercepts Windows Main Window [X] Close Button when user has unsaved Image Studio layers!
+  Future<ui.AppExitResponse> _handleWindowCloseRequest() async {
+    if (!_hasEditableCanvasContent || !_hasUnsavedChanges) {
+      return ui.AppExitResponse.exit;
+    }
+    if (!mounted) return ui.AppExitResponse.exit;
+
+    final action = await _showUnsavedCloseDialog(
+      title: 'Unsaved Image Studio Project',
+      message:
+          'You have unsaved edits (${_layers.length} layer(s)) in Image Studio.\nWould you like to Save Project (.fspimg) or Export before closing?',
+      primaryCloseLabel: 'Close Anyway',
+      showExport: true,
+    );
+
+    if (action == 'close') {
+      ProjectRecoveryService.clearImageAutosave();
+      return ui.AppExitResponse.exit;
+    }
+    if (action == 'save') {
+      final saved = await _saveEditableProject();
+      return saved ? ui.AppExitResponse.exit : ui.AppExitResponse.cancel;
+    }
+    if (action == 'export') {
+      await _openProExportDialogAndSave();
+      return ui.AppExitResponse.cancel;
+    }
+    return ui.AppExitResponse.cancel;
+  }
+
+  /// Intercepts Image Studio's Top-Right [X] Button so accidental clicks never lose layers!
+  Future<void> _handleStudioCloseButton() async {
+    if (_isBusy) return;
+    if (!_hasEditableCanvasContent || !_hasUnsavedChanges) {
+      widget.onClose();
+      return;
+    }
+
+    final action = await _showUnsavedCloseDialog(
+      title: 'Save Image Project Before Closing?',
+      message:
+          'You have unsaved work (${_layers.length} layer(s)) in Image Studio.\nSave as editable project (.fspimg) so you can continue editing later?',
+      primaryCloseLabel: "Don't Save",
+      showExport: true,
+    );
+
+    if (!mounted) return;
+    if (action == 'close') {
+      ProjectRecoveryService.clearImageAutosave();
+      widget.onClose();
+    } else if (action == 'save') {
+      final saved = await _saveEditableProject();
+      if (saved && mounted) widget.onClose();
+    } else if (action == 'export') {
+      await _openProExportDialogAndSave();
     }
   }
 
@@ -9052,6 +9530,191 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     return spec?.defaultBinding.displayLabel ?? '';
   }
 
+  /// Photoshop-Exact Color Fill:
+  /// - Alt+Backspace  -> Fill with Foreground Color (_activeColor)
+  /// - Ctrl+Backspace -> Fill with Background Color (_secondaryColor)
+  /// Works on Layer Masks, Active Selections (Marquee/Lasso/Pen), Paint/Empty Layers,
+  /// Shapes, Text Layers, Solid Color Adjustments, and Empty Canvas!
+  void _fillCanvasOrLayerWithColor({required bool useBackground}) {
+    final Color fillColor = useBackground ? _secondaryColor : _activeColor;
+    final String roleLabel = useBackground ? 'Background' : 'Foreground';
+    final String hexLabel = ColorUtils.toHex(fillColor);
+    final String shortcutHint =
+        useBackground ? _sc('color_fill_background') : _sc('color_fill_foreground');
+
+    final double w = _docWidth.toDouble();
+    final double h = _docHeight.toDouble();
+
+    // 1. Resolve active selection area (Marquee / Lasso / Closed Pen Path) OR full canvas!
+    List<Offset> fillPts = [
+      const Offset(0, 0),
+      Offset(w, 0),
+      Offset(w, h),
+      Offset(0, h),
+    ];
+    bool isOval = false;
+    bool hasSelection = false;
+
+    if (_selectionRect != null &&
+        _selectionRect!.width.abs() > 2.0 &&
+        _selectionRect!.height.abs() > 2.0) {
+      final r = _selectionRect!;
+      hasSelection = true;
+      if (_marqueeIsEllipse) {
+        fillPts = [r.topLeft, r.bottomRight];
+        isOval = true;
+      } else {
+        fillPts = [r.topLeft, r.topRight, r.bottomRight, r.bottomLeft];
+      }
+    } else if (_lassoPoints.length >= 3) {
+      hasSelection = true;
+      fillPts = List<Offset>.from(_lassoPoints);
+    } else if (_penNodes.length >= 3) {
+      hasSelection = true;
+      fillPts = PsPenPathHelper.sampleSmoothPoints(_penNodes, closed: true);
+    }
+
+    final sel = _selectedLayer;
+
+    // Case A: Editing a Layer Mask -> White reveals, Black hides (exact Photoshop behavior!)
+    if (_editingMask && sel != null && sel.hasMask && !sel.locked) {
+      final bool shouldReveal =
+          useBackground ? !_maskBrushReveal : _maskBrushReveal;
+      _pushUndo(shouldReveal
+          ? 'Fill Mask White (Reveal)'
+          : 'Fill Mask Black (Hide)');
+      setState(() {
+        if (!hasSelection) {
+          sel.maskInverted = !shouldReveal;
+          sel.maskStrokes.clear();
+        } else {
+          sel.maskStrokes.add(PsStroke(
+            points: fillPts,
+            color: shouldReveal ? Colors.white : Colors.black,
+            opacity: 1.0,
+            isReveal: shouldReveal,
+            isFilledShape: true,
+            isEllipse: isOval,
+            feather: _brushFeather,
+          ));
+        }
+        sel.invalidateMaskCache();
+        _statusText =
+            'Filled Mask of "${sel.name}" with ${shouldReveal ? "WHITE (Reveal)" : "BLACK (Hide)"} ($shortcutHint)';
+      });
+      _bakeLayerMaskCache(sel);
+      _scheduleCanvasTick();
+      return;
+    }
+
+    // Case B: Shape Layer selected (no active marquee/lasso/pen selection)
+    if (sel != null && !sel.locked && sel.type == 'shape' && !hasSelection) {
+      _pushUndo('Fill Shape ($roleLabel)');
+      setState(() {
+        sel.fillColor = fillColor;
+        sel.hasFill = true;
+        _statusText =
+            'Filled "${sel.name}" with $roleLabel Color $hexLabel ($shortcutHint)';
+      });
+      _scheduleCanvasTick();
+      return;
+    }
+
+    // Case C: Text Layer selected (no active marquee/lasso/pen selection)
+    if (sel != null && !sel.locked && sel.type == 'text' && !hasSelection) {
+      _pushUndo('Fill Text ($roleLabel)');
+      setState(() {
+        sel.textColor = fillColor;
+        sel.textHasGradient = false;
+        _statusText =
+            'Filled Text "${sel.name}" with $roleLabel Color $hexLabel ($shortcutHint)';
+      });
+      _scheduleCanvasTick();
+      return;
+    }
+
+    // Case D: Solid Color Adjustment Layer selected
+    if (sel != null &&
+        !sel.locked &&
+        sel.type == 'adjustment' &&
+        sel.adjKind == 'solid_color' &&
+        !hasSelection) {
+      _pushUndo('Fill Solid Color ($roleLabel)');
+      setState(() {
+        sel.adjColor = fillColor;
+        _statusText =
+            'Updated Solid Color Layer to $roleLabel $hexLabel ($shortcutHint)';
+      });
+      _scheduleCanvasTick();
+      return;
+    }
+
+    // Case E: Paint / Empty Layer selected -> fill directly inside that layer!
+    if (sel != null && !sel.locked && sel.type == 'paint') {
+      _pushUndo('Fill Layer ($roleLabel)');
+      setState(() {
+        if (!hasSelection) {
+          sel.paintStrokes.clear();
+        }
+        sel.paintStrokes.add(PsStroke(
+          points: fillPts,
+          color: fillColor,
+          opacity: 1.0,
+          isFilledShape: true,
+          isEllipse: isOval,
+        ));
+        _statusText =
+            'Filled "${sel.name}"${hasSelection ? " selection" : ""} with $roleLabel Color $hexLabel ($shortcutHint)';
+      });
+      _scheduleCanvasTick();
+      return;
+    }
+
+    // Case F: Empty Canvas, No Layer Selected, or Image/Group/Locked Layer ->
+    // Create a clean non-destructive Fill Layer filled with Foreground / Background color!
+    _pushUndo('Fill Canvas ($roleLabel)');
+    final nextNum = _layers.where((l) => l.type == 'paint').length + 1;
+    final fillLayer = PsLayer(
+      id: 'fill_${DateTime.now().microsecondsSinceEpoch}',
+      name: hasSelection
+          ? 'Selection Fill $nextNum'
+          : 'Color Fill $nextNum',
+      type: 'paint',
+      groupId: sel?.type == 'group' ? sel!.id : sel?.groupId,
+      x: _docWidth / 2.0,
+      y: _docHeight / 2.0,
+      width: w,
+      height: h,
+      paintStrokes: [
+        PsStroke(
+          points: fillPts,
+          color: fillColor,
+          opacity: 1.0,
+          isFilledShape: true,
+          isEllipse: isOval,
+        ),
+      ],
+    );
+
+    setState(() {
+      if (sel != null) {
+        final idx = _layers.indexOf(sel);
+        if (idx != -1 && sel.type != 'group') {
+          _layers.insert((idx + 1).clamp(0, _layers.length), fillLayer);
+        } else {
+          _layers.add(fillLayer);
+        }
+      } else {
+        _layers.add(fillLayer);
+      }
+      _setSingleLayerSelection(fillLayer.id);
+      _editingMask = false;
+      _statusText =
+          'Filled ${hasSelection ? "Selection" : "Canvas"} with $roleLabel Color $hexLabel ($shortcutHint)';
+    });
+    _scheduleCanvasTick();
+  }
+
   void _duplicateSelectedLayer() {
     final sel = _selectedLayer;
     if (sel == null || sel.type == 'group') return;
@@ -9380,6 +10043,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           }
         });
         return true;
+      case 'color_fill_foreground':
+        _fillCanvasOrLayerWithColor(useBackground: false);
+        return true;
+      case 'color_fill_background':
+        _fillCanvasOrLayerWithColor(useBackground: true);
+        return true;
       case 'mask_red_overlay':
         setState(() {
           _showMaskOverlay = !_showMaskOverlay;
@@ -9489,10 +10158,20 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       }
     }
 
-    // 3. Secondary friendly Delete key fallback when Delete isn't bound elsewhere
-    if (!isCtrl && !isShift && !isAlt && key == LogicalKeyboardKey.delete) {
-      if (_executeShortcutAction('edit_delete')) {
-        return KeyEventResult.handled;
+    // 3. Secondary friendly Delete key fallbacks (Delete = Remove, Alt+Delete = Fill FG, Ctrl+Delete = Fill BG)
+    if (key == LogicalKeyboardKey.delete) {
+      if (!isCtrl && !isShift && !isAlt) {
+        if (_executeShortcutAction('edit_delete')) {
+          return KeyEventResult.handled;
+        }
+      } else if (isAlt && !isCtrl && !isShift) {
+        if (_executeShortcutAction('color_fill_foreground')) {
+          return KeyEventResult.handled;
+        }
+      } else if (isCtrl && !isAlt && !isShift) {
+        if (_executeShortcutAction('color_fill_background')) {
+          return KeyEventResult.handled;
+        }
       }
     }
 
@@ -11706,13 +12385,18 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             ),
           ),
           const SizedBox(width: 4),
-          // Save / Load Editable .fspimg Project Menu
+          // Save / Load / Auto-Save Recovery Editable .fspimg Project Menu
           PopupMenuButton<String>(
-            tooltip: 'Save or Open Editable Layered Project (.fspimg)',
+            tooltip: _lastAutosaveAt != null
+                ? 'Editable Project (.fspimg) • Auto-Saves every 60s (Last: ${_lastAutosaveAt!.hour.toString().padLeft(2, '0')}:${_lastAutosaveAt!.minute.toString().padLeft(2, '0')})'
+                : 'Save, Open or Recover Editable Layered Project (.fspimg) • Auto-Saves every 60s',
             color: _proBgPanel,
             onSelected: (v) {
               if (v == 'save') _saveEditableProject();
+              if (v == 'save_as') _saveEditableProject(forceSaveAs: true);
               if (v == 'load') _loadEditableProject();
+              if (v == 'autosave_now') _runBackgroundImageAutosave(manualTrigger: true);
+              if (v == 'recover_versions') _showImageAutosaveVersionsDialog();
             },
             itemBuilder: (_) => [
               PopupMenuItem(
@@ -11729,6 +12413,19 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                 ),
               ),
               const PopupMenuItem(
+                value: 'save_as',
+                height: 30,
+                child: Row(
+                  children: [
+                    Icon(Icons.save_as_outlined,
+                        size: 14, color: _proTextMuted),
+                    SizedBox(width: 7),
+                    Text('Save Project As...',
+                        style: TextStyle(fontSize: 11, color: _proText)),
+                  ],
+                ),
+              ),
+              const PopupMenuItem(
                 value: 'load',
                 height: 30,
                 child: Row(
@@ -11741,6 +12438,33 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   ],
                 ),
               ),
+              const PopupMenuDivider(height: 6),
+              const PopupMenuItem(
+                value: 'autosave_now',
+                height: 30,
+                child: Row(
+                  children: [
+                    Icon(Icons.backup_outlined,
+                        size: 14, color: Color(0xFF4ADE80)),
+                    SizedBox(width: 7),
+                    Text('Auto-Save Backup Now (Every 60s)',
+                        style: TextStyle(fontSize: 11, color: _proText)),
+                  ],
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'recover_versions',
+                height: 30,
+                child: Row(
+                  children: [
+                    Icon(Icons.history_rounded,
+                        size: 14, color: Color(0xFFFBBF24)),
+                    SizedBox(width: 7),
+                    Text('Restore Auto-Save Version...',
+                        style: TextStyle(fontSize: 11, color: _proText)),
+                  ],
+                ),
+              ),
             ],
             child: Container(
               height: 28,
@@ -11748,21 +12472,69 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               decoration: BoxDecoration(
                 color: _proBgControl,
                 borderRadius: BorderRadius.circular(5),
-                border: Border.all(color: _proBorder),
+                border: Border.all(
+                  color: _hasUnsavedChanges && _hasEditableCanvasContent
+                      ? const Color(0xFFFBBF24).withAlpha(140)
+                      : _proBorder,
+                ),
               ),
-              child: const Row(
+              child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(Icons.save_outlined, size: 13, color: _proTextMuted),
-                  SizedBox(width: 4),
-                  Text('Project',
-                      style: TextStyle(fontSize: 10.2, color: _proText)),
-                  Icon(Icons.arrow_drop_down_rounded,
+                  Icon(
+                    _isAutosaving
+                        ? Icons.sync_rounded
+                        : Icons.save_outlined,
+                    size: 13,
+                    color: _isAutosaving
+                        ? const Color(0xFF4ADE80)
+                        : _proTextMuted,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    _isAutosaving ? 'Saving...' : 'Project',
+                    style: const TextStyle(fontSize: 10.2, color: _proText),
+                  ),
+                  if (_hasUnsavedChanges &&
+                      _hasEditableCanvasContent &&
+                      !_isAutosaving) ...[
+                    const SizedBox(width: 4),
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: const BoxDecoration(
+                        color: Color(0xFFFBBF24),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ],
+                  const Icon(Icons.arrow_drop_down_rounded,
                       size: 14, color: _proTextMuted),
                 ],
               ),
             ),
           ),
+          if (_hasImageAutosaveRecovery) ...[
+            const SizedBox(width: 4),
+            barChip(
+              onTap: _promptRecoverUnsavedImageSession,
+              active: true,
+              tip: 'Recover auto-saved Image Studio layers from last session',
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.restore_rounded,
+                      size: 13, color: Color(0xFFFBBF24)),
+                  SizedBox(width: 4),
+                  Text('Recover',
+                      style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.white)),
+                ],
+              ),
+            ),
+          ],
 
           // Project Images Picker
           if (widget.projectImagePaths.isNotEmpty) ...[
@@ -12067,10 +12839,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           ),
           const SizedBox(width: 6),
 
-          // Close back to Timeline
+          // Close back to Timeline (Protected by Unsaved Changes Prompt!)
           barChip(
-            onTap: widget.onClose,
-            tip: 'Close Image Studio & Return to Timeline',
+            onTap: _handleStudioCloseButton,
+            tip: 'Close Image Studio (Prompts to Save if Unsaved)',
             child: const Icon(Icons.close_rounded, size: 15, color: _proTextMuted),
           ),
         ],
@@ -12355,7 +13127,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                             ? (_maskBrushReveal
                                 ? 'Mask BLACK (Hide) — Click or press X to bring to Foreground'
                                 : 'Mask WHITE (Reveal) — Click or press X to bring to Foreground')
-                            : 'Background Color (${ColorUtils.toHex(_secondaryColor)}) — Click to pick color',
+                            : 'Background Color (${ColorUtils.toHex(_secondaryColor)}) — Click to pick • ${_sc('color_fill_background')} to Fill',
                         child: InkWell(
                           onTap: () {
                             if (_editingMask) {
@@ -12404,7 +13176,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                             ? (_maskBrushReveal
                                 ? 'Active Mask Brush: WHITE (Reveal) — Press X to swap to Black'
                                 : 'Active Mask Brush: BLACK (Hide / Erase) — Press X to swap to White')
-                            : 'Foreground Color (${ColorUtils.toHex(_activeColor)}) — Click to pick color',
+                            : 'Foreground Color (${ColorUtils.toHex(_activeColor)}) — Click to pick • ${_sc('color_fill_foreground')} to Fill',
                         child: InkWell(
                           onTap: () {
                             if (_editingMask) {
@@ -12992,7 +13764,19 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                           : FontStyle.normal,
                                       color: editLayer.textColor,
                                       height: editLayer.lineHeight
-                                          .clamp(0.7, 3.0),
+                                          .clamp(0.20, 4.0),
+                                      letterSpacing: (editLayer.isRtl ||
+                                              editLayer.isVertical)
+                                          ? null
+                                          : (editLayer.letterSpacing *
+                                              editLayer.scale.abs() *
+                                              _zoom),
+                                      wordSpacing:
+                                          editLayer.wordSpacing.abs() > 0.05
+                                              ? (editLayer.wordSpacing *
+                                                  editLayer.scale.abs() *
+                                                  _zoom)
+                                              : null,
                                     ),
                                     decoration: const InputDecoration(
                                       isDense: true,
@@ -14021,21 +14805,25 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             ),
             const SizedBox(width: 6),
             Container(
-              width: 44,
+              width: 50,
               height: 20,
               alignment: Alignment.centerRight,
-              padding: const EdgeInsets.symmetric(horizontal: 5),
+              padding: const EdgeInsets.symmetric(horizontal: 4),
               decoration: BoxDecoration(
                 color: _proBgHeader,
                 borderRadius: BorderRadius.circular(4),
                 border: Border.all(color: _proBorderSubtle),
               ),
-              child: Text(
-                valStr,
-                style: const TextStyle(
-                  fontSize: 9.8,
-                  fontFamily: 'Consolas',
-                  color: _proText,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerRight,
+                child: Text(
+                  valStr,
+                  style: const TextStyle(
+                    fontSize: 9.8,
+                    fontFamily: 'Consolas',
+                    color: _proText,
+                  ),
                 ),
               ),
             ),
@@ -15300,34 +16088,52 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   _miniSlider(
                     'Line Space',
                     curLeading,
-                    0.70,
-                    3.00,
-                    (v) => setState(() {
-                      _defaultLineHeight = v;
-                      if (txtL != null) txtL.lineHeight = v;
-                    }),
+                    0.20,
+                    4.00,
+                    (v) {
+                      setState(() {
+                        _defaultLineHeight = v;
+                        if (txtL != null) {
+                          txtL.lineHeight = v;
+                          txtL.cachedTextMeasureKey = null;
+                        }
+                      });
+                      _scheduleCanvasTick();
+                    },
                     suffix: 'x',
                   ),
                   _miniSlider(
                     'Char Space',
                     curTracking,
-                    -10.0,
-                    40.0,
-                    (v) => setState(() {
-                      _defaultLetterSpacing = v;
-                      if (txtL != null) txtL.letterSpacing = v;
-                    }),
+                    -100.0,
+                    150.0,
+                    (v) {
+                      setState(() {
+                        _defaultLetterSpacing = v;
+                        if (txtL != null) {
+                          txtL.letterSpacing = v;
+                          txtL.cachedTextMeasureKey = null;
+                        }
+                      });
+                      _scheduleCanvasTick();
+                    },
                     suffix: 'px',
                   ),
                   _miniSlider(
                     'Word Space',
                     curWordSp,
-                    -10.0,
-                    40.0,
-                    (v) => setState(() {
-                      _defaultWordSpacing = v;
-                      if (txtL != null) txtL.wordSpacing = v;
-                    }),
+                    -100.0,
+                    150.0,
+                    (v) {
+                      setState(() {
+                        _defaultWordSpacing = v;
+                        if (txtL != null) {
+                          txtL.wordSpacing = v;
+                          txtL.cachedTextMeasureKey = null;
+                        }
+                      });
+                      _scheduleCanvasTick();
+                    },
                     suffix: 'px',
                   ),
                   if (txtL != null)
@@ -21995,7 +22801,7 @@ class _PsDocumentPainter extends CustomPainter {
           fontStyle: l.isItalic ? FontStyle.italic : FontStyle.normal,
           fontFamily: l.fontFamily,
           height: (l.isVertical ? (l.lineHeight * 0.88) : l.lineHeight)
-              .clamp(0.65, 3.5),
+              .clamp(0.20, 4.5),
           letterSpacing: (l.isRtl || l.isVertical) ? null : l.letterSpacing,
           wordSpacing: l.wordSpacing.abs() > 0.05 ? l.wordSpacing : null,
         ),
@@ -22047,7 +22853,10 @@ class _PsDocumentPainter extends CustomPainter {
         textDirection: l.isRtl ? TextDirection.rtl : TextDirection.ltr,
       )..layout();
       glyphPainters.add(gp);
-      totalChord += gp.width + (i < tokens.length - 1 ? extraStep : 0.0);
+      final stepW = i < tokens.length - 1
+          ? math.max(gp.width * 0.12, gp.width + extraStep)
+          : gp.width;
+      totalChord += stepW;
     }
     if (totalChord <= 1.0) return;
 
@@ -22150,7 +22959,7 @@ class _PsDocumentPainter extends CustomPainter {
       }
 
       canvas.restore();
-      cursorArc += gp.width + extraStep;
+      cursorArc += math.max(gp.width * 0.12, gp.width + extraStep);
     }
   }
 
@@ -22180,7 +22989,7 @@ class _PsDocumentPainter extends CustomPainter {
           color: foreground == null ? color : null,
           foreground: foreground,
           height: (l.isVertical ? (l.lineHeight * 0.88) : l.lineHeight)
-              .clamp(0.65, 3.5),
+              .clamp(0.20, 4.5),
           letterSpacing: (l.isRtl || l.isVertical) ? null : l.letterSpacing,
           wordSpacing: l.wordSpacing.abs() > 0.05 ? l.wordSpacing : null,
           decoration: combinedDeco,
