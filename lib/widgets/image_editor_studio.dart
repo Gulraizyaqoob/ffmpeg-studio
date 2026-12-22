@@ -1741,6 +1741,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   double _dragLastDocX = 0.0;
   double _dragLastDocY = 0.0;
   bool _draggingMaskOnly = false;
+  Offset? _moveRubberBandStartScreen;
+  Offset? _moveRubberBandEndScreen;
+  final Map<String, Offset> _multiDragOrigPositions = {};
+  int _lastArrowUndoMs = 0;
   double _depthBokehSigma = 18.0;
   AiThumbnailSuggestion? _lastThumbSuggestion;
   String? _downloadingModelId;
@@ -7203,6 +7207,97 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _ => SystemMouseCursors.move,
       };
 
+  /// Returns the axis-aligned document-space bounding box of [l] (accounts for scale & rotation!)
+  Rect _getLayerDocBoundingRect(PsLayer l) {
+    final sz = _getEffectiveLayerBoxSize(l);
+    final hw = sz.width * 0.5;
+    final hh = sz.height * 0.5;
+    if (l.rotationDeg.abs() <= 0.01) {
+      return Rect.fromLTRB(l.x - hw, l.y - hh, l.x + hw, l.y + hh);
+    }
+    final rad = l.rotationDeg * math.pi / 180.0;
+    final c = math.cos(rad).abs();
+    final s = math.sin(rad).abs();
+    final rotHalfW = hw * c + hh * s;
+    final rotHalfH = hw * s + hh * c;
+    return Rect.fromLTRB(
+      l.x - rotHalfW,
+      l.y - rotHalfH,
+      l.x + rotHalfW,
+      l.y + rotHalfH,
+    );
+  }
+
+  /// Debounced micro-undo for Keyboard Arrow nudging (groups rapid arrow holds cleanly)
+  void _pushDebouncedArrowUndo(String label) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastArrowUndoMs > 850) {
+      _pushUndo(label);
+    }
+    _lastArrowUndoMs = now;
+  }
+
+  /// Nudges ALL selected unlocked layers (or unlinked mask) by (dx, dy) via Keyboard Arrow keys!
+  bool _nudgeSelectedLayersByArrow(double dx, double dy) {
+    final ids = <String>{..._selectedLayerIds};
+    if (ids.isEmpty && _selectedLayerId != null) {
+      ids.add(_selectedLayerId!);
+    }
+    if (ids.isEmpty) return false;
+
+    final curSel = _selectedLayer;
+    if (_editingMask &&
+        curSel != null &&
+        !curSel.locked &&
+        curSel.hasMask &&
+        !curSel.maskLinked) {
+      _pushDebouncedArrowUndo('Nudge Mask');
+      setState(() {
+        _shiftLayerMaskStrokes(curSel, dx, dy);
+        _statusText =
+            'Nudged Mask of "${curSel.name}" (${dx.round() >= 0 ? "+${dx.round()}" : "${dx.round()}"}, ${dy.round() >= 0 ? "+${dy.round()}" : "${dy.round()}"} px)';
+      });
+      _scheduleCanvasTick();
+      return true;
+    }
+
+    final targets = _layers
+        .where((l) =>
+            ids.contains(l.id) &&
+            !l.locked &&
+            l.type != 'group' &&
+            l.type != 'adjustment' &&
+            l.type != 'paint' &&
+            l.type != 'gradient')
+        .toList();
+    if (targets.isEmpty) return false;
+
+    _pushDebouncedArrowUndo(
+      targets.length == 1
+          ? 'Nudge "${targets.first.name}"'
+          : 'Nudge ${targets.length} Layers',
+    );
+    setState(() {
+      for (final l in targets) {
+        l.x += dx;
+        l.y += dy;
+        if (l.hasMask && l.maskLinked) {
+          _shiftLayerMaskStrokes(l, dx, dy);
+        }
+      }
+      if (targets.length == 1) {
+        final t = targets.first;
+        _statusText =
+            'Moved "${t.name}" → X: ${t.x.round()}, Y: ${t.y.round()} (Hold Shift+Arrow for 10px)';
+      } else {
+        _statusText =
+            'Nudged ${targets.length} layers (${dx.round()}px, ${dy.round()}px • Shift+Arrow = 10px)';
+      }
+    });
+    _scheduleCanvasTick();
+    return true;
+  }
+
   PsLayer? _hitTestLayer(Offset docPt) {
     for (int i = _layers.length - 1; i >= 0; i--) {
       final l = _layers[i];
@@ -7706,23 +7801,79 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       }
 
       _draggingMaskOnly = false;
-      final hit = _hitTestLayer(docPt);
+      _multiDragOrigPositions.clear();
+
+      final isCtrl = HardwareKeyboard.instance.isControlPressed ||
+          HardwareKeyboard.instance.isMetaPressed;
+      final isShift = HardwareKeyboard.instance.isShiftPressed;
+      final startedOutsideDoc = docPt.dx < 0 ||
+          docPt.dx > _docWidth ||
+          docPt.dy < 0 ||
+          docPt.dy > _docHeight;
+
+      // Start Photoshop Rubber-Band Drag-Select if:
+      // 1) Drag starts outside canvas pasteboard, OR
+      // 2) Holding Ctrl (forces drag-select even over an unlocked background), OR
+      // 3) Drag starts on empty space / locked background layer!
+      final hit = (startedOutsideDoc || isCtrl) ? null : _hitTestLayer(docPt);
+
       if (hit != null && !hit.locked && hit.type != 'group') {
-        _pushUndo('Move ${hit.name}');
+        final alreadyInMulti =
+            _selectedLayerIds.contains(hit.id) && _selectedLayerIds.length > 1;
         final keepMaskFocus = _editingMask && hit.id == curSel?.id && hit.hasMask;
+
         setState(() {
-          _setSingleLayerSelection(hit.id);
-          _editingMask = keepMaskFocus;
+          if (isShift) {
+            if (_selectedLayerIds.isEmpty && _selectedLayerId != null) {
+              _selectedLayerIds.add(_selectedLayerId!);
+            }
+            _selectedLayerIds.add(hit.id);
+            _selectedLayerId = hit.id;
+            _editingMask = false;
+          } else if (alreadyInMulti) {
+            _selectedLayerId = hit.id;
+            _editingMask = false;
+          } else {
+            _setSingleLayerSelection(hit.id);
+            _editingMask = keepMaskFocus;
+          }
           if (hit.type == 'text') _textEditCtrl.text = hit.text;
         });
+
+        final moveIds = <String>{..._selectedLayerIds};
+        if (moveIds.isEmpty) moveIds.add(hit.id);
+        for (final l in _layers) {
+          if (moveIds.contains(l.id) &&
+              !l.locked &&
+              l.type != 'group' &&
+              l.type != 'adjustment' &&
+              l.type != 'paint' &&
+              l.type != 'gradient') {
+            _multiDragOrigPositions[l.id] = Offset(l.x, l.y);
+          }
+        }
+        _pushUndo(_multiDragOrigPositions.length > 1
+            ? 'Move ${_multiDragOrigPositions.length} Layers'
+            : 'Move ${hit.name}');
         _dragStartDoc = docPt;
         _dragLayerOrigX = hit.x;
         _dragLayerOrigY = hit.y;
         _dragLastDocX = hit.x;
         _dragLastDocY = hit.y;
       } else {
-        // Clicked empty canvas space or outside canvas -> Deselect layer immediately!
-        _deselectActiveLayer();
+        setState(() {
+          _moveRubberBandStartScreen = d.localPosition;
+          _moveRubberBandEndScreen = d.localPosition;
+          if (!isShift) {
+            _selectedLayerId = null;
+            _selectedLayerIds.clear();
+            _layerSelectionAnchorId = null;
+            _editingMask = false;
+            _perspectiveEditMode = false;
+            _inlineEditingTextLayerId = null;
+          }
+        });
+        _scheduleCanvasTick();
       }
       return;
     }
@@ -7974,6 +8125,46 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return;
     }
 
+    if (_activeTool == PsTool.move && _moveRubberBandStartScreen != null) {
+      final docA = _screenToDoc(_moveRubberBandStartScreen!);
+      final docB = docPt;
+      final dragDocRect = Rect.fromPoints(docA, docB);
+      final hitIds = <String>{};
+      PsLayer? topHit;
+      if ((d.localPosition - _moveRubberBandStartScreen!).distance >= 4.0) {
+        for (final l in _layers) {
+          if (!l.visible || l.locked) continue;
+          if (l.type == 'group' ||
+              l.type == 'adjustment' ||
+              l.type == 'paint' ||
+              l.type == 'gradient') {
+            continue;
+          }
+          if (_getLayerDocBoundingRect(l).overlaps(dragDocRect)) {
+            hitIds.add(l.id);
+            topHit = l;
+          }
+        }
+      }
+      setState(() {
+        _moveRubberBandEndScreen = d.localPosition;
+        if (!HardwareKeyboard.instance.isShiftPressed) {
+          _selectedLayerIds
+            ..clear()
+            ..addAll(hitIds);
+        } else {
+          _selectedLayerIds.addAll(hitIds);
+        }
+        _selectedLayerId = topHit?.id ??
+            (_selectedLayerIds.isNotEmpty ? _selectedLayerIds.last : null);
+        _statusText = _selectedLayerIds.isEmpty
+            ? 'Drag box across unlocked layers to select them...'
+            : 'Selecting ${_selectedLayerIds.length} layer(s) — release to move or nudge with Arrow keys';
+      });
+      _scheduleCanvasTick();
+      return;
+    }
+
     if (_activeTool == PsTool.move && _dragStartDoc != null) {
       final sel = _selectedLayer;
       if (sel != null && !sel.locked && sel.type != 'group') {
@@ -7997,10 +8188,22 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _dragLastDocX = snapped.dx;
         _dragLastDocY = snapped.dy;
         setState(() {
-          sel.x = snapped.dx;
-          sel.y = snapped.dy;
-          if (sel.hasMask && sel.maskLinked) {
-            _shiftLayerMaskStrokes(sel, moveDx, moveDy);
+          if (_multiDragOrigPositions.length > 1) {
+            for (final l in _layers) {
+              if (_multiDragOrigPositions.containsKey(l.id)) {
+                l.x += moveDx;
+                l.y += moveDy;
+                if (l.hasMask && l.maskLinked) {
+                  _shiftLayerMaskStrokes(l, moveDx, moveDy);
+                }
+              }
+            }
+          } else {
+            sel.x = snapped.dx;
+            sel.y = snapped.dy;
+            if (sel.hasMask && sel.maskLinked) {
+              _shiftLayerMaskStrokes(sel, moveDx, moveDy);
+            }
           }
         });
         _scheduleCanvasTick();
@@ -8070,12 +8273,37 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     if (_activeTransformHandle != null) {
       setState(() => _activeTransformHandle = null);
     }
+    if (_moveRubberBandStartScreen != null) {
+      final count = _selectedLayerIds.length;
+      setState(() {
+        _moveRubberBandStartScreen = null;
+        _moveRubberBandEndScreen = null;
+        if (count == 0) {
+          _selectedLayerId = null;
+          _statusText = 'Deselected layers.';
+        } else if (count == 1) {
+          final only = _selectedLayer;
+          if (only != null && only.type == 'text') _textEditCtrl.text = only.text;
+          _statusText =
+              'Selected "${only?.name ?? "Layer"}" — Drag or use Arrow keys (↑↓←→) to move!';
+        } else {
+          _statusText =
+              'Selected $count layers — Drag any selected layer or press Arrow keys (↑↓←→) to move all together!';
+        }
+      });
+      _scheduleCanvasTick();
+    }
     if (_dragStartDoc != null) {
-      final sel = _selectedLayer;
-      if (sel != null && sel.hasMask && sel.cachedMaskImage == null) {
-        _bakeLayerMaskCache(sel);
+      for (final l in _layers) {
+        if ((l.id == _selectedLayerId ||
+                _multiDragOrigPositions.containsKey(l.id)) &&
+            l.hasMask &&
+            l.cachedMaskImage == null) {
+          _bakeLayerMaskCache(l);
+        }
       }
     }
+    _multiDragOrigPositions.clear();
     _draggingMaskOnly = false;
     _handDragStartScreen = null;
     _dragStartDoc = null;
@@ -8748,12 +8976,34 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
     if (_activeTool == PsTool.move) {
       final hit = _hitTestLayer(docPt);
+      final isShift = HardwareKeyboard.instance.isShiftPressed;
       if (hit != null) {
         setState(() {
-          _setSingleLayerSelection(hit.id);
+          if (isShift) {
+            if (_selectedLayerIds.isEmpty && _selectedLayerId != null) {
+              _selectedLayerIds.add(_selectedLayerId!);
+            }
+            if (_selectedLayerIds.contains(hit.id)) {
+              _selectedLayerIds.remove(hit.id);
+              if (_selectedLayerId == hit.id) {
+                _selectedLayerId = _selectedLayerIds.isNotEmpty
+                    ? _selectedLayerIds.last
+                    : null;
+              }
+            } else {
+              _selectedLayerIds.add(hit.id);
+              _selectedLayerId = hit.id;
+            }
+            _statusText = _selectedLayerIds.length > 1
+                ? 'Selected ${_selectedLayerIds.length} layers (Drag or use Arrow keys ↑↓←→ to move together!)'
+                : 'Selected "${_selectedLayer?.name ?? hit.name}"';
+          } else {
+            _setSingleLayerSelection(hit.id);
+          }
           if (hit.type == 'text') _textEditCtrl.text = hit.text;
         });
-      } else {
+        _scheduleCanvasTick();
+      } else if (!isShift) {
         _deselectActiveLayer();
       }
     }
@@ -9179,12 +9429,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       setState(() => _shiftHeld = nowShift);
     }
 
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final bool isKeyDown = event is KeyDownEvent;
+    final bool isKeyRepeat = event is KeyRepeatEvent;
+    if (!isKeyDown && !isKeyRepeat) return KeyEventResult.ignored;
     final key = event.logicalKey;
 
-    // 1. STRICT TYPING ISOLATION: When typing inside ANY TextField, NEVER switch tools!
+    // 1. STRICT TYPING ISOLATION: When typing inside ANY TextField, NEVER switch tools or steal Arrow keys!
     if (_isTypingInTextField()) {
-      if (key == LogicalKeyboardKey.escape) {
+      if (isKeyDown && key == LogicalKeyboardKey.escape) {
         if (_renamingLayerId != null) {
           _commitLayerRename(cancel: true);
         } else if (_inlineEditingTextLayerId != null) {
@@ -9204,6 +9456,23 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         HardwareKeyboard.instance.isMetaPressed;
     final isShift = HardwareKeyboard.instance.isShiftPressed;
     final isAlt = HardwareKeyboard.instance.isAltPressed;
+
+    // 1B. PHOTOSHOP KEYBOARD ARROW NUDGE (↑ ↓ ← → = 1px, Shift+Arrow = 10px, smooth KeyRepeat!)
+    if (!isCtrl && !isAlt) {
+      final double step = isShift ? 10.0 : 1.0;
+      if (key == LogicalKeyboardKey.arrowLeft) {
+        if (_nudgeSelectedLayersByArrow(-step, 0)) return KeyEventResult.handled;
+      } else if (key == LogicalKeyboardKey.arrowRight) {
+        if (_nudgeSelectedLayersByArrow(step, 0)) return KeyEventResult.handled;
+      } else if (key == LogicalKeyboardKey.arrowUp) {
+        if (_nudgeSelectedLayersByArrow(0, -step)) return KeyEventResult.handled;
+      } else if (key == LogicalKeyboardKey.arrowDown) {
+        if (_nudgeSelectedLayersByArrow(0, step)) return KeyEventResult.handled;
+      }
+    }
+
+    // All other shortcuts fire only on initial KeyDownEvent (never repeat!)
+    if (!isKeyDown) return KeyEventResult.ignored;
 
     // 2. Match against User-Customizable Shortcuts Map (exact modifier combo first!)
     for (final spec in _PsShortcutStore.allSpecs) {
@@ -12557,6 +12826,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                           _showBeforeOriginal ? 0.0 : _vignette,
                                       showBeforeOriginal: _showBeforeOriginal,
                                       selectedLayerId: _selectedLayerId,
+                                      selectedLayerIds: _selectedLayerIds,
                                       inlineEditingTextLayerId:
                                           _inlineEditingTextLayerId,
                                       selectionRect: _selectionRect,
@@ -12840,6 +13110,35 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       }(),
 
                     // Lightweight Brush/Eraser Size Ring Overlay (All other tools use 0ms OS hardware cursor!)
+                    // Live Photoshop Move Tool Rubber-Band Drag-Select Box (Works starting outside & inside canvas!)
+                    if (_moveRubberBandStartScreen != null &&
+                        _moveRubberBandEndScreen != null)
+                      Builder(
+                        builder: (_) {
+                          final r = Rect.fromPoints(
+                            _moveRubberBandStartScreen!,
+                            _moveRubberBandEndScreen!,
+                          );
+                          return Positioned(
+                            left: r.left,
+                            top: r.top,
+                            width: math.max(1.0, r.width),
+                            height: math.max(1.0, r.height),
+                            child: IgnorePointer(
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  color: _proAccent.withAlpha(36),
+                                  border: Border.all(
+                                    color: _proAccentLight,
+                                    width: 1.2,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+
                     if (showBrushRingOverlay)
                       Positioned.fill(
                         child: IgnorePointer(
@@ -20649,6 +20948,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                           ? _buildRightColorTab(th)
                                           : _rightPanelTab == 6
                                               ? ImageStudioStockPanel(
+                                                  scrollController:
+                                                      _rightPropsScrollCtrl,
                                                   onAddToCanvas: (localPath) =>
                                                       _importImageFileAsLayer(
                                                     localPath,
@@ -21229,6 +21530,7 @@ class _PsDocumentPainter extends CustomPainter {
   final double vignette;
   final bool showBeforeOriginal;
   final String? selectedLayerId;
+  final Set<String> selectedLayerIds;
   final String? inlineEditingTextLayerId;
   final Rect? selectionRect;
   final bool marqueeIsEllipse;
@@ -21280,6 +21582,7 @@ class _PsDocumentPainter extends CustomPainter {
     required this.vignette,
     required this.showBeforeOriginal,
     required this.selectedLayerId,
+    this.selectedLayerIds = const {},
     this.inlineEditingTextLayerId,
     required this.selectionRect,
     required this.marqueeIsEllipse,
@@ -22676,6 +22979,45 @@ class _PsDocumentPainter extends CustomPainter {
       canvas.drawLine(gradPreviewStart!, gradPreviewEnd!, gp);
       canvas.drawCircle(gradPreviewStart!, 8, Paint()..color = gradPreviewC1);
       canvas.drawCircle(gradPreviewEnd!, 8, Paint()..color = gradPreviewC2);
+    }
+
+    // 6B. Multi-Selected Secondary Layer Highlight Outlines (from Canvas Rubber-Band Drag or Shift+Click!)
+    if (selectedLayerIds.length > 1) {
+      final invZ = (1.0 / math.max(0.10, viewZoom));
+      final multiStroke = Paint()
+        ..color = const Color(0xFF60A5FA).withAlpha(220)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = (1.4 * invZ).clamp(1.0, 5.0);
+      final multiFill = Paint()
+        ..color = const Color(0xFF3B82F6).withAlpha(18)
+        ..style = PaintingStyle.fill;
+      for (final l in layers) {
+        if (!selectedLayerIds.contains(l.id) ||
+            l.id == selectedLayerId ||
+            !l.visible ||
+            l.type == 'paint' ||
+            l.type == 'gradient' ||
+            l.type == 'group' ||
+            l.type == 'adjustment') {
+          continue;
+        }
+        canvas.save();
+        canvas.translate(l.x, l.y);
+        if (l.rotationDeg.abs() > 0.01) {
+          canvas.rotate(l.rotationDeg * math.pi / 180.0);
+        }
+        final effSz = l.type == 'text'
+            ? measureTextVisualSize(l)
+            : Size((l.width * l.scale).abs(), (l.height * l.scale).abs());
+        final box = Rect.fromCenter(
+          center: Offset.zero,
+          width: math.max(24.0, effSz.width),
+          height: math.max(24.0, effSz.height),
+        );
+        canvas.drawRect(box, multiFill);
+        canvas.drawRect(box, multiStroke);
+        canvas.restore();
+      }
     }
 
     // 7. Selected Layer Interactive Free-Transform Bounding Box (Hidden while live Inline Text Editor is open!)

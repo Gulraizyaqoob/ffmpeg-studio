@@ -531,45 +531,109 @@ class PsSvgIconRenderer {
 }
 
 // =============================================================================
-// 4. FREE STOCK MEDIA SEARCH SERVICE (Openverse + Wikimedia + Iconify + Pexels + Pixabay)
+// 4. FREE STOCK MEDIA SEARCH SERVICE
+//    - Photos: Unsplash + Bing HD + Openverse (photograph) + Wikimedia + Pexels/Pixabay
+//      Full pagination up to 220+ relevant results!
+//    - Free PNG: Real Transparent Cutout PNGs (PNGEgg/PNGWing/PNGMart/PNGAll via Bing
+//      Transparent filter + Openverse Raster PNGs + Wikimedia Raster PNGs + Pixabay)
+//      STRICTLY NO ICONS! (Icons stay only in the Icons 200k tab)
+//    - Icons (200k+): Iconify Vector-to-PNG (paginated crisp tintable icons)
 // =============================================================================
 class StockMediaService {
   static const String httpUserAgent =
       'FFmpegStudioPro/2.0 (https://github.com/ffmpeg-studio; desktop-image-studio)';
 
+  static const String browserUserAgent =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
+
   static const Map<String, String> imageHeaders = {
-    'User-Agent': httpUserAgent,
-    'Accept': 'image/*,*/*;q=0.8',
+    'User-Agent': browserUserAgent,
+    'Accept': 'image/avif,image/webp,image/apng,image/png,image/*,*/*;q=0.8',
   };
+
+  /// Blocked watermarked stock-agency domains so results stay clean & usable
+  static const List<String> _watermarkedDomains = [
+    'shutterstock.com',
+    'istockphoto.com',
+    'gettyimages.com',
+    'alamy.com',
+    'dreamstime.com',
+    '123rf.com',
+    'depositphotos.com',
+    'bigstockphoto.com',
+    'canstockphoto.com',
+    'stock.adobe.com',
+    'vecteezy.com',
+    'vectorstock.com',
+    'freepik.com/premium',
+  ];
+
+  /// Blocked flat-icon domains when searching REAL Transparent Cutout PNGs
+  static const List<String> _iconOnlyDomains = [
+    'flaticon.com',
+    'icons8.com',
+    'iconfinder.com',
+    'fontawesome.com',
+    'iconify.design',
+    'svgrepo.com',
+    'thenounproject.com',
+    'iconscout.com',
+    'uxwing.com',
+    'iconduck.com',
+    'iconsdb.com',
+    'iconarchive.com',
+  ];
+
+  static bool _isBlockedUrl(String url, {required bool pngOnly}) {
+    final low = url.toLowerCase();
+    for (final d in _watermarkedDomains) {
+      if (low.contains(d)) return true;
+    }
+    if (pngOnly) {
+      for (final d in _iconOnlyDomains) {
+        if (low.contains(d)) return true;
+      }
+      if (low.contains('/icon') || low.contains('favicon')) return true;
+    }
+    return false;
+  }
 
   static Future<List<StockMediaItem>> search({
     required String query,
     required String category, // 'photos' | 'png' | 'icons'
     String sourceFilter = 'all',
+    int page = 1,
   }) async {
     StockMediaKeys.ensureLoaded();
     final q = query.trim();
     if (q.isEmpty) return const [];
 
     if (category == 'icons') {
-      return _searchIconify(q);
+      return _searchIconify(q, page: page);
     }
 
     var results = await _searchPhotoOrPngPass(
       q,
       wantPng: category == 'png',
       sourceFilter: sourceFilter,
+      page: page,
     );
 
-    // If multi-word phrase returned nothing, retry once with the first keyword so user always gets visuals!
-    if (results.isEmpty && q.contains(' ')) {
+    if (page == 1 && results.length < 6 && q.contains(' ')) {
       final firstWord = q.split(RegExp(r'\s+')).first.trim();
       if (firstWord.length >= 2) {
-        results = await _searchPhotoOrPngPass(
+        final extra = await _searchPhotoOrPngPass(
           firstWord,
           wantPng: category == 'png',
           sourceFilter: sourceFilter,
+          page: 1,
         );
+        final seen = results.map((e) => e.downloadUrl).toSet();
+        results = [
+          ...results,
+          for (final it in extra)
+            if (seen.add(it.downloadUrl)) it,
+        ];
       }
     }
     return results;
@@ -579,38 +643,50 @@ class StockMediaService {
     String q, {
     required bool wantPng,
     required String sourceFilter,
+    required int page,
   }) async {
     final futures = <Future<List<StockMediaItem>>>[];
 
-    if ((sourceFilter == 'all' || sourceFilter == 'pexels') &&
-        !wantPng &&
-        StockMediaKeys.pexelsKey.isNotEmpty) {
-      futures.add(_searchPexels(q, StockMediaKeys.pexelsKey));
-    }
-    if ((sourceFilter == 'all' || sourceFilter == 'pixabay') &&
-        StockMediaKeys.pixabayKey.isNotEmpty) {
-      futures.add(_searchPixabay(q, StockMediaKeys.pixabayKey, pngOnly: wantPng));
-    }
-    if (!wantPng && (sourceFilter == 'all' || sourceFilter == 'unsplash')) {
-      futures.add(_searchUnsplashPublic(q));
-    }
-    if (sourceFilter == 'all' || sourceFilter == 'openverse') {
-      futures.add(_searchOpenverse(q, pngOnly: wantPng));
-    }
-    if (!wantPng && (sourceFilter == 'all' || sourceFilter == 'flickr')) {
-      futures.add(_searchFlickrPublic(q));
-    }
-    if (sourceFilter == 'all' || sourceFilter == 'wikimedia') {
-      futures.add(_searchWikimedia(q, pngOnly: wantPng));
-    }
-    if (wantPng && (sourceFilter == 'all' || sourceFilter == 'graphics')) {
-      futures.add(_searchIconifyColorPngs(q));
+    if (wantPng) {
+      if ((sourceFilter == 'all' || sourceFilter == 'pixabay') &&
+          StockMediaKeys.pixabayKey.isNotEmpty) {
+        futures.add(_searchPixabay(q, StockMediaKeys.pixabayKey, pngOnly: true, page: page));
+      }
+      if (sourceFilter == 'all' || sourceFilter == 'cutouts') {
+        futures.add(_searchBingImages(q, pngOnly: true, page: page));
+      }
+      if (sourceFilter == 'all' || sourceFilter == 'openverse') {
+        futures.add(_searchOpenverse(q, pngOnly: true, page: page));
+      }
+      if (sourceFilter == 'all' || sourceFilter == 'wikimedia') {
+        futures.add(_searchWikimedia(q, pngOnly: true, page: page));
+      }
+    } else {
+      if ((sourceFilter == 'all' || sourceFilter == 'pexels') &&
+          StockMediaKeys.pexelsKey.isNotEmpty) {
+        futures.add(_searchPexels(q, StockMediaKeys.pexelsKey, page: page));
+      }
+      if ((sourceFilter == 'all' || sourceFilter == 'pixabay') &&
+          StockMediaKeys.pixabayKey.isNotEmpty) {
+        futures.add(_searchPixabay(q, StockMediaKeys.pixabayKey, pngOnly: false, page: page));
+      }
+      if (sourceFilter == 'all' || sourceFilter == 'unsplash') {
+        futures.add(_searchUnsplashPublic(q, page: page));
+      }
+      if (sourceFilter == 'all' || sourceFilter == 'webhd') {
+        futures.add(_searchBingImages(q, pngOnly: false, page: page));
+      }
+      if (sourceFilter == 'all' || sourceFilter == 'openverse') {
+        futures.add(_searchOpenverse(q, pngOnly: false, page: page));
+      }
+      if (sourceFilter == 'all' || sourceFilter == 'wikimedia') {
+        futures.add(_searchWikimedia(q, pngOnly: false, page: page));
+      }
     }
 
     final batches = await Future.wait(futures);
     final merged = <StockMediaItem>[];
     final seen = <String>{};
-    // Interleave results across sources so Unsplash/Openverse/Flickr/Wikimedia/Graphics mix nicely
     final maxLen = batches.fold<int>(0, (m, b) => b.length > m ? b.length : m);
     for (int idx = 0; idx < maxLen; idx++) {
       for (final b in batches) {
@@ -625,14 +701,133 @@ class StockMediaService {
     return merged;
   }
 
-  static Future<List<StockMediaItem>> _searchUnsplashPublic(String query) async {
+  static Future<List<StockMediaItem>> _searchBingImages(
+    String query, {
+    required bool pngOnly,
+    int page = 1,
+  }) async {
     final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 10)
-      ..userAgent =
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+      ..connectionTimeout = const Duration(seconds: 12)
+      ..userAgent = browserUserAgent;
+    try {
+      final first = ((page - 1) * 35) + 1;
+      final qText = pngOnly ? '$query transparent png cutout' : query;
+      final qft = pngOnly
+          ? '+filterui:photo-transparent'
+          : '+filterui:imagesize-large+filterui:photo-photo';
+      final uri = Uri.parse(
+        'https://www.bing.com/images/async?q=${Uri.encodeQueryComponent(qText)}'
+        '&first=$first&count=35&relp=35&qft=${Uri.encodeQueryComponent(qft)}'
+        '&mmasync=1&adlt=moderate',
+      );
+      final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.acceptHeader, 'text/html,application/xhtml+xml,*/*');
+      req.headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.9');
+      final resp = await req.close();
+      if (resp.statusCode != 200) {
+        await resp.drain<void>();
+        return const [];
+      }
+      final html = await resp.transform(utf8.decoder).join();
+
+      final attrRe = RegExp(r'\bm="(\{[^"]+\})"');
+      final out = <StockMediaItem>[];
+      final seen = <String>{};
+
+      for (final match in attrRe.allMatches(html)) {
+        final rawEsc = match.group(1);
+        if (rawEsc == null || rawEsc.isEmpty) continue;
+        final jsonStr = rawEsc
+            .replaceAll('&quot;', '"')
+            .replaceAll('&amp;', '&')
+            .replaceAll('&#39;', "'")
+            .replaceAll('&lt;', '<')
+            .replaceAll('&gt;', '>');
+        try {
+          final map = jsonDecode(jsonStr);
+          if (map is! Map) continue;
+          final murl = (map['murl'] ?? '').toString().trim();
+          final turl = (map['turl'] ?? '').toString().trim();
+          final title = (map['t'] ?? query).toString().trim();
+          if (murl.isEmpty || !murl.startsWith('http')) continue;
+          if (_isBlockedUrl(murl, pngOnly: pngOnly)) continue;
+          if (!seen.add(murl)) continue;
+
+          final lowUrl = murl.toLowerCase();
+          if (lowUrl.contains('.svg') || lowUrl.contains('.gif')) continue;
+          if (pngOnly) {
+            final looksPng = lowUrl.contains('.png') ||
+                lowUrl.contains('pngegg') ||
+                lowUrl.contains('pngwing') ||
+                lowUrl.contains('pngmart') ||
+                lowUrl.contains('pngall') ||
+                lowUrl.contains('purepng') ||
+                lowUrl.contains('stickpng') ||
+                lowUrl.contains('freepng') ||
+                lowUrl.contains('pngimg') ||
+                lowUrl.contains('nicepng') ||
+                lowUrl.contains('cleanpng') ||
+                lowUrl.contains('kindpng') ||
+                lowUrl.contains('pngplay') ||
+                lowUrl.contains('pngarts');
+            if (!looksPng) continue;
+          }
+
+          final thumb = turl.startsWith('http') ? turl : murl;
+          String sourceLabel = pngOnly ? 'PNG Cutout' : 'HD Stock';
+          if (lowUrl.contains('pngegg')) {
+            sourceLabel = 'PNGEgg';
+          } else if (lowUrl.contains('pngwing')) {
+            sourceLabel = 'PNGWing';
+          } else if (lowUrl.contains('pngmart')) {
+            sourceLabel = 'PNGMart';
+          } else if (lowUrl.contains('pngall')) {
+            sourceLabel = 'PNGAll';
+          } else if (lowUrl.contains('pngimg')) {
+            sourceLabel = 'PNGImg';
+          } else if (lowUrl.contains('purepng')) {
+            sourceLabel = 'PurePNG';
+          } else if (lowUrl.contains('stickpng')) {
+            sourceLabel = 'StickPNG';
+          } else if (lowUrl.contains('unsplash')) {
+            sourceLabel = 'Unsplash';
+          } else if (lowUrl.contains('pexels')) {
+            sourceLabel = 'Pexels';
+          } else if (lowUrl.contains('pixabay')) {
+            sourceLabel = 'Pixabay';
+          }
+
+          out.add(StockMediaItem(
+            id: 'bg_${page}_${murl.hashCode.abs()}',
+            title: title.isEmpty ? query : title,
+            source: sourceLabel,
+            thumbUrl: thumb,
+            downloadUrl: murl,
+            isTransparentPng: pngOnly,
+          ));
+        } catch (_) {}
+      }
+      return out;
+    } catch (_) {
+      return const [];
+    } finally {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+    }
+  }
+
+  static Future<List<StockMediaItem>> _searchUnsplashPublic(
+    String query, {
+    int page = 1,
+  }) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 11)
+      ..userAgent = browserUserAgent;
     try {
       final uri = Uri.parse(
-        'https://unsplash.com/napi/search/photos?query=${Uri.encodeQueryComponent(query)}&per_page=20&page=1',
+        'https://unsplash.com/napi/search/photos?query=${Uri.encodeQueryComponent(query)}'
+        '&per_page=30&page=$page',
       );
       final req = await client.getUrl(uri);
       req.headers.set(HttpHeaders.acceptHeader, 'application/json');
@@ -648,7 +843,6 @@ class StockMediaService {
       final out = <StockMediaItem>[];
       for (final item in results) {
         if (item is! Map) continue;
-        // Skip paid Unsplash+ watermarked items if flagged
         if (item['premium'] == true || item['plus'] == true) continue;
         final urls = item['urls'];
         if (urls is! Map) continue;
@@ -678,68 +872,17 @@ class StockMediaService {
     }
   }
 
-  static Future<List<StockMediaItem>> _searchFlickrPublic(String query) async {
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 12)
-      ..userAgent = httpUserAgent;
-    try {
-      final tags = query
-          .split(RegExp(r'[\s,]+'))
-          .map((w) => w.trim())
-          .where((w) => w.isNotEmpty)
-          .join(',');
-      final uri = Uri.parse(
-        'https://www.flickr.com/services/feeds/photos_public.gne'
-        '?format=json&nojsoncallback=1&tagmode=any&tags=${Uri.encodeQueryComponent(tags)}',
-      );
-      final req = await client.getUrl(uri);
-      req.headers.set(HttpHeaders.acceptHeader, 'application/json');
-      final resp = await req.close();
-      if (resp.statusCode != 200) {
-        await resp.drain<void>();
-        return const [];
-      }
-      final body = await resp.transform(utf8.decoder).join();
-      final j = jsonDecode(body);
-      final items = j['items'];
-      if (items is! List) return const [];
-      final out = <StockMediaItem>[];
-      for (final it in items) {
-        if (it is! Map) continue;
-        final media = it['media'];
-        if (media is! Map) continue;
-        final thumb = (media['m'] ?? '').toString().trim();
-        if (thumb.isEmpty) continue;
-        // Flickr public feed provides `_m.jpg` (240px); `_b.jpg` upgrades to crisp 1024px HD (falls back to thumb if missing)!
-        final full = thumb.endsWith('_m.jpg')
-            ? '${thumb.substring(0, thumb.length - 6)}_b.jpg'
-            : thumb;
-        final title = (it['title'] ?? query).toString().trim();
-        out.add(StockMediaItem(
-          id: 'fl_${thumb.hashCode.abs()}',
-          title: title.isEmpty ? query : title,
-          source: 'Flickr',
-          thumbUrl: thumb,
-          downloadUrl: full,
-        ));
-      }
-      return out;
-    } catch (_) {
-      return const [];
-    } finally {
-      try {
-        client.close(force: true);
-      } catch (_) {}
-    }
-  }
-
   static Future<List<StockMediaItem>> _searchPexels(
-      String query, String apiKey) async {
+    String query,
+    String apiKey, {
+    int page = 1,
+  }) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 12);
     try {
       final uri = Uri.parse(
-        'https://api.pexels.com/v1/search?query=${Uri.encodeQueryComponent(query)}&per_page=20',
+        'https://api.pexels.com/v1/search?query=${Uri.encodeQueryComponent(query)}'
+        '&per_page=30&page=$page',
       );
       final req = await client.getUrl(uri);
       req.headers.set('Authorization', apiKey);
@@ -787,15 +930,16 @@ class StockMediaService {
     String query,
     String apiKey, {
     required bool pngOnly,
+    int page = 1,
   }) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 12);
     try {
-      final imgType = pngOnly ? 'illustration' : 'photo';
+      final imgType = pngOnly ? 'all' : 'photo';
       final uri = Uri.parse(
         'https://pixabay.com/api/?key=${Uri.encodeQueryComponent(apiKey)}'
         '&q=${Uri.encodeQueryComponent(query)}'
-        '&image_type=$imgType&per_page=20&safesearch=true'
+        '&image_type=$imgType&per_page=30&page=$page&safesearch=true'
         '${pngOnly ? "&colors=transparent" : ""}',
       );
       final req = await client.getUrl(uri);
@@ -839,16 +983,17 @@ class StockMediaService {
   static Future<List<StockMediaItem>> _searchOpenverse(
     String query, {
     required bool pngOnly,
+    int page = 1,
   }) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 14)
       ..userAgent = httpUserAgent;
     try {
-      // NOTE: Openverse anonymous API strictly allows max page_size=20 (page_size > 20 returns HTTP 401!)
-      final extParam = pngOnly ? '&extension=png' : '';
+      if (page > 10) return const [];
+      final extra = pngOnly ? '&extension=png' : '&category=photograph';
       final uri = Uri.parse(
         'https://api.openverse.org/v1/images/?q=${Uri.encodeQueryComponent(query)}'
-        '&page_size=20&format=json$extParam',
+        '&page_size=20&page=$page&format=json$extra',
       );
       final req = await client.getUrl(uri);
       req.headers.set(HttpHeaders.acceptHeader, 'application/json');
@@ -868,19 +1013,28 @@ class StockMediaService {
         final thumb = (it['thumbnail'] ?? full).toString().trim();
         if (full.isEmpty || thumb.isEmpty) continue;
         final lowUrl = full.toLowerCase();
-        if (lowUrl.endsWith('.svg') || lowUrl.endsWith('.tif') || lowUrl.endsWith('.tiff')) {
+        if (lowUrl.endsWith('.svg') ||
+            lowUrl.endsWith('.tif') ||
+            lowUrl.endsWith('.tiff') ||
+            _isBlockedUrl(full, pngOnly: pngOnly)) {
+          continue;
+        }
+        final iw = (it['width'] is num) ? (it['width'] as num).toInt() : 0;
+        final ih = (it['height'] is num) ? (it['height'] as num).toInt() : 0;
+        if ((iw > 0 && iw < 280) || (ih > 0 && ih < 280)) continue;
+        final title = (it['title'] ?? query).toString().trim();
+        final lowTitle = title.toLowerCase();
+        if (pngOnly && (lowTitle.contains('icon') || lowTitle.contains('map of') || lowTitle.contains('chart'))) {
           continue;
         }
         out.add(StockMediaItem(
           id: 'ov_${it['id'] ?? full.hashCode}',
-          title: (it['title'] ?? query).toString().trim().isEmpty
-              ? query
-              : (it['title'] ?? '').toString().trim(),
+          title: title.isEmpty ? query : title,
           source: 'Openverse',
           thumbUrl: thumb,
           downloadUrl: full,
-          width: (it['width'] is num) ? (it['width'] as num).toInt() : 0,
-          height: (it['height'] is num) ? (it['height'] as num).toInt() : 0,
+          width: iw,
+          height: ih,
           isTransparentPng: pngOnly || lowUrl.endsWith('.png'),
         ));
       }
@@ -897,107 +1051,22 @@ class StockMediaService {
   static Future<List<StockMediaItem>> _searchWikimedia(
     String query, {
     required bool pngOnly,
+    int page = 1,
   }) async {
-    Future<List<StockMediaItem>> runQuery(String searchStr) async {
-      final client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 14)
-        ..userAgent = httpUserAgent;
-      try {
-        final uri = Uri.parse(
-          'https://commons.wikimedia.org/w/api.php?action=query'
-          '&generator=search&gsrnamespace=6&gsrlimit=28'
-          '&gsrsearch=${Uri.encodeQueryComponent(searchStr)}'
-          '&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=800&format=json&origin=*',
-        );
-        final req = await client.getUrl(uri);
-        req.headers.set(HttpHeaders.acceptHeader, 'application/json');
-        final resp = await req.close();
-        if (resp.statusCode != 200) {
-          await resp.drain<void>();
-          return const [];
-        }
-        final body = await resp.transform(utf8.decoder).join();
-        final j = jsonDecode(body);
-        final pages = j['query']?['pages'];
-        if (pages is! Map) return const [];
-        final out = <StockMediaItem>[];
-        for (final v in pages.values) {
-          if (v is! Map) continue;
-          final iiList = v['imageinfo'];
-          if (iiList is! List || iiList.isEmpty || iiList[0] is! Map) continue;
-          final info = iiList[0] as Map;
-          final mime = (info['mime'] ?? '').toString().toLowerCase();
-          final isPngOrSvg = mime == 'image/png' || mime == 'image/svg+xml';
-          if (pngOnly && !isPngOrSvg) continue;
-          if (!mime.startsWith('image/')) continue;
-          if (mime.contains('tiff') || mime.contains('djvu') || mime.contains('pdf')) {
-            continue;
-          }
-          // Wikimedia's `thumburl` is ALWAYS rendered as crisp PNG for SVGs & clean 800px for huge photos!
-          final thumb = (info['thumburl'] ?? info['url'] ?? '').toString();
-          final full = (mime == 'image/svg+xml')
-              ? thumb
-              : (info['thumburl'] ?? info['url'] ?? '').toString();
-          if (thumb.isEmpty || full.isEmpty) continue;
-          final rawTitle = (v['title'] ?? query).toString();
-          final cleanTitle = rawTitle
-              .replaceFirst(RegExp(r'^File:', caseSensitive: false), '')
-              .replaceAll(RegExp(r'\.[a-zA-Z0-9]+$'), '')
-              .replaceAll('_', ' ')
-              .trim();
-          out.add(StockMediaItem(
-            id: 'wm_${v['pageid'] ?? full.hashCode}',
-            title: cleanTitle.isEmpty ? query : cleanTitle,
-            source: 'Wikimedia',
-            thumbUrl: thumb,
-            downloadUrl: full,
-            width: (info['thumbwidth'] is num)
-                ? (info['thumbwidth'] as num).toInt()
-                : ((info['width'] is num) ? (info['width'] as num).toInt() : 0),
-            height: (info['thumbheight'] is num)
-                ? (info['thumbheight'] as num).toInt()
-                : ((info['height'] is num) ? (info['height'] as num).toInt() : 0),
-            isTransparentPng: isPngOrSvg,
-          ));
-        }
-        return out;
-      } catch (_) {
-        return const [];
-      } finally {
-        try {
-          client.close(force: true);
-        } catch (_) {}
-      }
-    }
-
-    if (pngOnly) {
-      final pngHits = await runQuery('$query png');
-      if (pngHits.length >= 4) return pngHits;
-      final svgHits = await runQuery('$query svg');
-      final combined = <StockMediaItem>[...pngHits];
-      final seen = pngHits.map((e) => e.downloadUrl).toSet();
-      for (final s in svgHits) {
-        if (seen.add(s.downloadUrl)) combined.add(s);
-      }
-      if (combined.isNotEmpty) return combined;
-      return runQuery(query);
-    }
-    return runQuery(query);
-  }
-
-  /// Full-Color Transparent PNG Graphics/Stickers/Logos via Iconify multicolor sets (zero API key, 100% reliable!)
-  static Future<List<StockMediaItem>> _searchIconifyColorPngs(String query) async {
     final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 12)
+      ..connectionTimeout = const Duration(seconds: 14)
       ..userAgent = httpUserAgent;
     try {
-      const colorSets =
-          'fluent-emoji,noto,twemoji,flat-color-icons,openmoji,logos,vscode-icons,fxemoji,streamline-emojis';
+      final offset = (page - 1) * 28;
+      final searchStr = pngOnly ? '$query transparent png' : query;
       final uri = Uri.parse(
-        'https://api.iconify.design/search?query=${Uri.encodeQueryComponent(query)}'
-        '&prefixes=$colorSets&limit=24',
+        'https://commons.wikimedia.org/w/api.php?action=query'
+        '&generator=search&gsrnamespace=6&gsrlimit=28&gsroffset=$offset'
+        '&gsrsearch=${Uri.encodeQueryComponent(searchStr)}'
+        '&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=800&format=json&origin=*',
       );
       final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.acceptHeader, 'application/json');
       final resp = await req.close();
       if (resp.statusCode != 200) {
         await resp.drain<void>();
@@ -1005,24 +1074,54 @@ class StockMediaService {
       }
       final body = await resp.transform(utf8.decoder).join();
       final j = jsonDecode(body);
-      final icons = j['icons'];
-      if (icons is! List) return const [];
+      final pages = j['query']?['pages'];
+      if (pages is! Map) return const [];
       final out = <StockMediaItem>[];
-      for (final raw in icons) {
-        final id = raw.toString().trim();
-        if (!id.contains(':')) continue;
-        final namePart = id.split(':').last.replaceAll('-', ' ');
+      for (final v in pages.values) {
+        if (v is! Map) continue;
+        final iiList = v['imageinfo'];
+        if (iiList is! List || iiList.isEmpty || iiList[0] is! Map) continue;
+        final info = iiList[0] as Map;
+        final mime = (info['mime'] ?? '').toString().toLowerCase();
+        if (pngOnly) {
+          if (mime != 'image/png') continue;
+        } else {
+          if (mime != 'image/jpeg' && mime != 'image/jpg' && mime != 'image/webp' && mime != 'image/png') {
+            continue;
+          }
+        }
+        final rawW = (info['width'] is num) ? (info['width'] as num).toInt() : 0;
+        final rawH = (info['height'] is num) ? (info['height'] as num).toInt() : 0;
+        if (rawW > 0 && rawW < 300) continue;
+        if (rawH > 0 && rawH < 240) continue;
+
+        final thumb = (info['thumburl'] ?? info['url'] ?? '').toString();
+        final full = (info['thumburl'] ?? info['url'] ?? '').toString();
+        if (thumb.isEmpty || full.isEmpty) continue;
+
+        final rawTitle = (v['title'] ?? query).toString();
+        final cleanTitle = rawTitle
+            .replaceFirst(RegExp(r'^File:', caseSensitive: false), '')
+            .replaceAll(RegExp(r'\.[a-zA-Z0-9]+$'), '')
+            .replaceAll('_', ' ')
+            .trim();
+        final lowT = cleanTitle.toLowerCase();
+        if (pngOnly && (lowT.contains('icon') || lowT.contains('flag') || lowT.contains('map') || lowT.contains('diagram'))) {
+          continue;
+        }
         out.add(StockMediaItem(
-          id: 'pngico_$id',
-          title: namePart,
-          source: 'PNG Graphic',
-          thumbUrl: '',
-          downloadUrl: id,
-          width: 512,
-          height: 512,
-          isTransparentPng: true,
-          isIconifyIcon: true,
-          iconifyId: id,
+          id: 'wm_${v['pageid'] ?? full.hashCode}',
+          title: cleanTitle.isEmpty ? query : cleanTitle,
+          source: 'Wikimedia',
+          thumbUrl: thumb,
+          downloadUrl: full,
+          width: (info['thumbwidth'] is num)
+              ? (info['thumbwidth'] as num).toInt()
+              : rawW,
+          height: (info['thumbheight'] is num)
+              ? (info['thumbheight'] as num).toInt()
+              : rawH,
+          isTransparentPng: mime == 'image/png',
         ));
       }
       return out;
@@ -1035,13 +1134,18 @@ class StockMediaService {
     }
   }
 
-  static Future<List<StockMediaItem>> _searchIconify(String query) async {
+  static Future<List<StockMediaItem>> _searchIconify(
+    String query, {
+    int page = 1,
+  }) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 12)
       ..userAgent = httpUserAgent;
     try {
+      final start = (page - 1) * 60;
       final uri = Uri.parse(
-        'https://api.iconify.design/search?query=${Uri.encodeQueryComponent(query)}&limit=48',
+        'https://api.iconify.design/search?query=${Uri.encodeQueryComponent(query)}'
+        '&limit=60&start=$start',
       );
       final req = await client.getUrl(uri);
       final resp = await req.close();
@@ -1081,7 +1185,73 @@ class StockMediaService {
     }
   }
 
-  /// Downloads any Stock Photo / Free PNG / Iconify Icon into a local PNG/JPG file!
+  static String? _detectImageExtFromBytes(List<int> b) {
+    if (b.length < 12) return null;
+    if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) {
+      return 'png';
+    }
+    if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) {
+      return 'jpg';
+    }
+    if (b[0] == 0x52 &&
+        b[1] == 0x49 &&
+        b[2] == 0x46 &&
+        b[3] == 0x46 &&
+        b[8] == 0x57 &&
+        b[9] == 0x45 &&
+        b[10] == 0x42 &&
+        b[11] == 0x50) {
+      return 'webp';
+    }
+    if (b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x38) {
+      return 'gif';
+    }
+    return null;
+  }
+
+  static Future<({List<int> bytes, String ext})?> _fetchValidImageBytes(
+    HttpClient client,
+    String urlStr,
+  ) async {
+    try {
+      Uri cur = Uri.parse(urlStr);
+      for (int hop = 0; hop < 6; hop++) {
+        final req = await client.getUrl(cur);
+        req.followRedirects = false;
+        req.headers.set(
+          HttpHeaders.acceptHeader,
+          'image/avif,image/webp,image/png,image/jpeg,image/*,*/*;q=0.8',
+        );
+        req.headers.set(
+          HttpHeaders.refererHeader,
+          '${cur.scheme}://${cur.host}/',
+        );
+        final resp = await req.close();
+        if (resp.isRedirect &&
+            resp.headers.value(HttpHeaders.locationHeader) != null) {
+          final loc = resp.headers.value(HttpHeaders.locationHeader)!;
+          await resp.drain<void>();
+          cur = cur.resolve(loc);
+          continue;
+        }
+        if (resp.statusCode != 200) {
+          await resp.drain<void>();
+          return null;
+        }
+        final bytes = <int>[];
+        await for (final chunk in resp) {
+          bytes.addAll(chunk);
+        }
+        final detExt = _detectImageExtFromBytes(bytes);
+        if (detExt == null) return null;
+        return (bytes: bytes, ext: detExt);
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   static Future<String> downloadToTempFile(
     StockMediaItem item, {
     Color? iconTintColor,
@@ -1116,56 +1286,23 @@ class StockMediaService {
     }
 
     final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 25)
-      ..userAgent = httpUserAgent;
+      ..connectionTimeout = const Duration(seconds: 20)
+      ..userAgent = browserUserAgent;
     try {
-      Uri cur = Uri.parse(item.downloadUrl);
-      HttpClientResponse? okResp;
-      for (int hop = 0; hop < 6; hop++) {
-        final req = await client.getUrl(cur);
-        req.followRedirects = false;
-        final resp = await req.close();
-        if (resp.isRedirect &&
-            resp.headers.value(HttpHeaders.locationHeader) != null) {
-          final loc = resp.headers.value(HttpHeaders.locationHeader)!;
-          await resp.drain<void>();
-          cur = cur.resolve(loc);
-          continue;
-        }
-        if (resp.statusCode == 200) {
-          okResp = resp;
-          break;
-        }
-        await resp.drain<void>();
-        // Fallback to thumbUrl if full URL failed
-        if (cur.toString() != item.thumbUrl && item.thumbUrl.isNotEmpty) {
-          cur = Uri.parse(item.thumbUrl);
-          continue;
-        }
-        throw Exception('HTTP ${resp.statusCode} downloading image.');
+      var fetched = await _fetchValidImageBytes(client, item.downloadUrl);
+      if (fetched == null &&
+          item.thumbUrl.isNotEmpty &&
+          item.thumbUrl != item.downloadUrl) {
+        fetched = await _fetchValidImageBytes(client, item.thumbUrl);
       }
-      if (okResp == null) {
-        throw Exception('Failed to download stock image.');
-      }
-
-      final bytes = <int>[];
-      await for (final chunk in okResp) {
-        bytes.addAll(chunk);
-      }
-      final ct = (okResp.headers.contentType?.mimeType ?? '').toLowerCase();
-      String ext = item.isTransparentPng ? 'png' : 'jpg';
-      if (ct.contains('png')) {
-        ext = 'png';
-      } else if (ct.contains('webp')) {
-        ext = 'webp';
-      } else if (ct.contains('jpeg') || ct.contains('jpg')) {
-        ext = 'jpg';
+      if (fetched == null) {
+        throw Exception('Host blocked download — try another image.');
       }
       final outPath = p.join(
         dir.path,
-        '${shortName}_${DateTime.now().microsecondsSinceEpoch}.$ext',
+        '${shortName}_${DateTime.now().microsecondsSinceEpoch}.${fetched.ext}',
       );
-      await File(outPath).writeAsBytes(bytes, flush: true);
+      await File(outPath).writeAsBytes(fetched.bytes, flush: true);
       return outPath;
     } finally {
       try {
@@ -1175,17 +1312,52 @@ class StockMediaService {
   }
 }
 
+/// Subtle Checkerboard Painter for Free PNG Cutout Tiles (just like PNGEgg / PNGTree!)
+class _StockPngCheckerPainter extends CustomPainter {
+  const _StockPngCheckerPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.drawRect(
+      Offset.zero & size,
+      Paint()..color = const Color(0xFF1D2028),
+    );
+    const double step = 8.0;
+    final light = Paint()..color = const Color(0xFF282C37);
+    for (double y = 0; y < size.height; y += step) {
+      final row = y ~/ step;
+      for (double x = (row.isEven ? 0 : step); x < size.width; x += step * 2) {
+        canvas.drawRect(
+          Rect.fromLTWH(
+            x,
+            y,
+            math.min(step, size.width - x),
+            math.min(step, size.height - y),
+          ),
+          light,
+        );
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _StockPngCheckerPainter old) => false;
+}
+
 // =============================================================================
-// 5. EMBEDDED STOCK IMAGES, FREE PNGs & FREE ICONS BROWSER PANEL
+// 5. EMBEDDED STOCK IMAGES, REAL TRANSPARENT PNGs & FREE ICONS BROWSER PANEL
+//    Supports Infinite Scroll & Load More up to 220+ Results!
 // =============================================================================
 class ImageStudioStockPanel extends StatefulWidget {
   final Future<void> Function(String localPath) onAddToCanvas;
   final void Function(String message) onStatus;
+  final ScrollController? scrollController;
 
   const ImageStudioStockPanel({
     super.key,
     required this.onAddToCanvas,
     required this.onStatus,
+    this.scrollController,
   });
 
   @override
@@ -1204,18 +1376,22 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
   static const Color _muted = Color(0xFF9CA3AF);
   static const Color _dim = Color(0xFF6B7280);
 
+  static const int _maxResultsCap = 220;
+
   final TextEditingController _searchCtrl = TextEditingController();
   final FocusNode _searchFocus = FocusNode(debugLabel: 'StockSearchInput');
 
-  /// 'photos' | 'png' | 'icons'
   String _category = 'photos';
   String _sourceFilter = 'all';
   bool _loading = false;
+  bool _loadingMore = false;
+  bool _hasMore = true;
+  int _currentPage = 1;
+  int _searchGeneration = 0;
   String? _downloadingItemId;
   String? _errorMsg;
   List<StockMediaItem> _results = const [];
 
-  /// Selected tint color for Iconify icons (null = Keep Original Multicolor)
   Color? _iconColor = Colors.white;
   final Map<String, Uint8List> _iconThumbCache = {};
 
@@ -1231,14 +1407,14 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
       'Dark Luxury',
     ],
     'png': [
-      'Arrow',
-      'Star',
-      'Crown',
-      'Fire',
-      'Ribbon',
+      'Fire Flame',
       'Smoke',
-      'Badge',
+      'Gold Crown',
       'Tree',
+      'Red Ribbon',
+      'Lightning',
+      'Car',
+      'Flower',
     ],
     'icons': [
       'arrow',
@@ -1256,6 +1432,7 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
   void initState() {
     super.initState();
     StockMediaKeys.ensureLoaded();
+    widget.scrollController?.addListener(_onParentScroll);
     _searchCtrl.text = 'studio background';
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _runSearch();
@@ -1263,10 +1440,30 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
   }
 
   @override
+  void didUpdateWidget(covariant ImageStudioStockPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.scrollController != widget.scrollController) {
+      oldWidget.scrollController?.removeListener(_onParentScroll);
+      widget.scrollController?.addListener(_onParentScroll);
+    }
+  }
+
+  @override
   void dispose() {
+    widget.scrollController?.removeListener(_onParentScroll);
     _searchCtrl.dispose();
     _searchFocus.dispose();
     super.dispose();
+  }
+
+  void _onParentScroll() {
+    final sc = widget.scrollController;
+    if (sc == null || !sc.hasClients) return;
+    if (_loading || _loadingMore || !_hasMore || _results.isEmpty) return;
+    if (_results.length >= _maxResultsCap) return;
+    if (sc.position.pixels >= sc.position.maxScrollExtent - 340) {
+      _loadMore();
+    }
   }
 
   Future<void> _runSearch([String? overrideQuery]) async {
@@ -1276,8 +1473,12 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
     }
     if (q.isEmpty) return;
 
+    final gen = ++_searchGeneration;
     setState(() {
       _loading = true;
+      _loadingMore = false;
+      _currentPage = 1;
+      _hasMore = true;
       _errorMsg = null;
     });
 
@@ -1286,20 +1487,22 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
         query: q,
         category: _category,
         sourceFilter: _sourceFilter,
+        page: 1,
       );
-      if (!mounted) return;
+      if (!mounted || gen != _searchGeneration) return;
       setState(() {
         _results = list;
         _loading = false;
+        _hasMore = list.isNotEmpty && list.length < _maxResultsCap;
         if (list.isEmpty) {
           _errorMsg = 'No results found for "$q". Try another keyword.';
         }
       });
-      if (list.any((e) => e.isIconifyIcon)) {
+      if (_category == 'icons' && list.isNotEmpty) {
         _prewarmIconThumbnails(list);
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || gen != _searchGeneration) return;
       setState(() {
         _loading = false;
         _errorMsg = 'Search error: $e';
@@ -1307,10 +1510,55 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
     }
   }
 
+  Future<void> _loadMore() async {
+    if (_loading || _loadingMore || !_hasMore) return;
+    if (_results.length >= _maxResultsCap) {
+      setState(() => _hasMore = false);
+      return;
+    }
+    final q = _searchCtrl.text.trim();
+    if (q.isEmpty) return;
+
+    final gen = _searchGeneration;
+    final nextPage = _currentPage + 1;
+    setState(() => _loadingMore = true);
+
+    try {
+      final more = await StockMediaService.search(
+        query: q,
+        category: _category,
+        sourceFilter: _sourceFilter,
+        page: nextPage,
+      );
+      if (!mounted || gen != _searchGeneration) return;
+      final seen = _results.map((e) => e.downloadUrl).toSet();
+      final fresh = <StockMediaItem>[
+        for (final it in more)
+          if (seen.add(it.downloadUrl)) it,
+      ];
+      setState(() {
+        _currentPage = nextPage;
+        _results = [..._results, ...fresh];
+        _loadingMore = false;
+        _hasMore = fresh.isNotEmpty &&
+            _results.length < _maxResultsCap &&
+            nextPage < 9;
+      });
+      if (_category == 'icons' && fresh.isNotEmpty) {
+        _prewarmIconThumbnails(fresh);
+      }
+    } catch (_) {
+      if (!mounted || gen != _searchGeneration) return;
+      setState(() {
+        _loadingMore = false;
+        _hasMore = false;
+      });
+    }
+  }
+
   Future<void> _prewarmIconThumbnails(List<StockMediaItem> items) async {
-    final effTint = _category == 'icons' ? _iconColor : null;
-    final colorKey = effTint?.value.toString() ?? 'orig';
-    for (final it in items.where((e) => e.isIconifyIcon).take(36)) {
+    final colorKey = _iconColor?.value.toString() ?? 'orig';
+    for (final it in items.where((e) => e.isIconifyIcon).take(60)) {
       if (!mounted) break;
       final k = '${it.iconifyId}_$colorKey';
       if (_iconThumbCache.containsKey(k)) continue;
@@ -1318,7 +1566,7 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
       final bytes = await PsSvgIconRenderer.renderIconToPngBytes(
         iconId: it.iconifyId!,
         sizePx: 112,
-        tintColor: effTint,
+        tintColor: _iconColor,
       );
       if (bytes != null && mounted) {
         setState(() => _iconThumbCache[k] = bytes);
@@ -1411,7 +1659,7 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               const Text(
-                'Unsplash, Flickr, Openverse, Wikimedia Commons & 200,000+ Iconify Graphics/Icons already work FREE with NO key.\nAdd optional free keys below to also include Pexels & Pixabay results directly:',
+                'Unsplash, HD Stock, Real Transparent PNG Cutouts (PNGEgg/PNGWing/PNGMart), Openverse, Wikimedia & 200,000+ Icons already work FREE with NO key.\nAdd optional free keys below to also include Pexels & Pixabay:',
                 style: TextStyle(fontSize: 10.2, color: _muted),
               ),
               const SizedBox(height: 10),
@@ -1474,7 +1722,6 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // 1. Header + Optional Pexels/Pixabay Keys Button
         Row(
           children: [
             const Icon(Icons.photo_library_outlined,
@@ -1482,7 +1729,7 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
             const SizedBox(width: 6),
             const Expanded(
               child: Text(
-                'FREE STOCK & ICONS',
+                'FREE STOCK & PNG CUTOUTS',
                 style: TextStyle(
                   fontSize: 10,
                   fontWeight: FontWeight.w700,
@@ -1527,7 +1774,6 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
         ),
         const SizedBox(height: 7),
 
-        // 2. Category Selector: Photos | Free PNG | Icons (200k+)
         Container(
           height: 28,
           padding: const EdgeInsets.all(2),
@@ -1552,9 +1798,12 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
                         _sourceFilter = 'all';
                       });
                       final defQ = (_quickTags[cat.$1]?.first ?? 'nature');
-                      if (_searchCtrl.text.trim().isEmpty ||
-                          _searchCtrl.text.trim().toLowerCase() ==
-                              'studio background') {
+                      final curQ = _searchCtrl.text.trim().toLowerCase();
+                      final isDefaultPrev = curQ.isEmpty ||
+                          curQ == 'studio background' ||
+                          curQ == 'fire flame' ||
+                          curQ == 'arrow';
+                      if (isDefaultPrev) {
                         _runSearch(defQ);
                       } else {
                         _runSearch();
@@ -1597,7 +1846,6 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
         ),
         const SizedBox(height: 7),
 
-        // 3. Search Bar
         Row(
           children: [
             Expanded(
@@ -1610,8 +1858,8 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
                   hintText: _category == 'icons'
                       ? 'Search 200k+ free icons (arrow, fire, logo)...'
                       : (_category == 'png'
-                          ? 'Search transparent PNG cutouts...'
-                          : 'Search free stock photos (jungle, studio)...'),
+                          ? 'Search PNGEgg/PNGWing style transparent cutouts...'
+                          : 'Search 200+ free HD stock photos...'),
                   prefixIcon: const Icon(Icons.search_rounded,
                       size: 15, color: _muted),
                 ),
@@ -1636,7 +1884,6 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
         ),
         const SizedBox(height: 6),
 
-        // 4. Icon Tint Color Strip (Only in Icons mode!)
         if (_category == 'icons') ...[
           Row(
             children: [
@@ -1692,7 +1939,6 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
           const SizedBox(height: 6),
         ],
 
-        // 5. Quick Suggestion Tags
         Wrap(
           spacing: 4,
           runSpacing: 4,
@@ -1717,7 +1963,6 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
         ),
         const SizedBox(height: 8),
 
-        // 6. Status / Loading / Results Grid
         if (_loading)
           const Padding(
             padding: EdgeInsets.symmetric(vertical: 28),
@@ -1732,7 +1977,7 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
                   ),
                 ),
                 SizedBox(height: 8),
-                Text('Searching free stock libraries...',
+                Text('Searching free HD stock & PNG cutouts...',
                     style: TextStyle(fontSize: 10, color: _muted)),
               ],
             ),
@@ -1751,10 +1996,28 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
         else if (_results.isNotEmpty) ...[
           Row(
             children: [
-              Text(
-                '${_results.length} free results • Click to Add to Canvas or Save',
-                style: const TextStyle(fontSize: 9.2, color: _dim),
+              Expanded(
+                child: Text(
+                  '${_results.length} results${_hasMore ? " (scroll for 200+)" : ""} • Click to Add',
+                  style: const TextStyle(fontSize: 9.2, color: _dim),
+                ),
               ),
+              if (_hasMore && !_loadingMore)
+                InkWell(
+                  onTap: _loadMore,
+                  borderRadius: BorderRadius.circular(4),
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                    child: Text(
+                      '+ More',
+                      style: TextStyle(
+                        fontSize: 9.2,
+                        fontWeight: FontWeight.w700,
+                        color: _accentLight,
+                      ),
+                    ),
+                  ),
+                ),
             ],
           ),
           const SizedBox(height: 6),
@@ -1787,19 +2050,22 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    // Preview Image / Icon Tile (Click = instant + Canvas!)
                     Expanded(
                       child: InkWell(
                         onTap: isBusyItem ? null : () => _handleAddToCanvas(item),
                         child: Stack(
                           fit: StackFit.expand,
                           children: [
-                            // Subtle checker bg for transparent PNGs & Icons
-                            Container(
-                              color: (item.isTransparentPng || item.isIconifyIcon)
-                                  ? const Color(0xFF1A1D24)
-                                  : _bgHeader,
-                            ),
+                            if (item.isTransparentPng && !item.isIconifyIcon)
+                              const CustomPaint(
+                                painter: _StockPngCheckerPainter(),
+                              )
+                            else
+                              Container(
+                                color: item.isIconifyIcon
+                                    ? const Color(0xFF1A1D24)
+                                    : _bgHeader,
+                              ),
                             if (item.isIconifyIcon)
                               Center(
                                 child: iconBytes != null
@@ -1820,32 +2086,36 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
                                       ),
                               )
                             else
-                              Image.network(
-                                item.thumbUrl,
-                                headers: StockMediaService.imageHeaders,
-                                fit: item.isTransparentPng
-                                    ? BoxFit.contain
-                                    : BoxFit.cover,
-                                loadingBuilder: (_, child, prog) {
-                                  if (prog == null) return child;
-                                  return const Center(
-                                    child: SizedBox(
-                                      width: 14,
-                                      height: 14,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 1.5,
-                                        color: _dim,
+                              Padding(
+                                padding: item.isTransparentPng
+                                    ? const EdgeInsets.all(4)
+                                    : EdgeInsets.zero,
+                                child: Image.network(
+                                  item.thumbUrl,
+                                  headers: StockMediaService.imageHeaders,
+                                  fit: item.isTransparentPng
+                                      ? BoxFit.contain
+                                      : BoxFit.cover,
+                                  loadingBuilder: (_, child, prog) {
+                                    if (prog == null) return child;
+                                    return const Center(
+                                      child: SizedBox(
+                                        width: 14,
+                                        height: 14,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 1.5,
+                                          color: _dim,
+                                        ),
                                       ),
-                                    ),
-                                  );
-                                },
-                                errorBuilder: (_, __, ___) => const Center(
-                                  child: Icon(Icons.broken_image_outlined,
-                                      size: 18, color: _dim),
+                                    );
+                                  },
+                                  errorBuilder: (_, __, ___) => const Center(
+                                    child: Icon(Icons.broken_image_outlined,
+                                        size: 18, color: _dim),
+                                  ),
                                 ),
                               ),
 
-                            // Source Badge (top-left)
                             Positioned(
                               left: 3,
                               top: 3,
@@ -1853,7 +2123,7 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
                                 padding: const EdgeInsets.symmetric(
                                     horizontal: 4, vertical: 1.5),
                                 decoration: BoxDecoration(
-                                  color: Colors.black.withAlpha(170),
+                                  color: Colors.black.withAlpha(175),
                                   borderRadius: BorderRadius.circular(3),
                                 ),
                                 child: Text(
@@ -1886,7 +2156,6 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
                       ),
                     ),
 
-                    // Bottom Action Strip: + Canvas & Save to PC
                     Container(
                       height: 24,
                       padding: const EdgeInsets.symmetric(horizontal: 4),
@@ -1944,6 +2213,43 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
               );
             },
           ),
+
+          const SizedBox(height: 8),
+          if (_loadingMore)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 10),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.8,
+                      color: _accentLight,
+                    ),
+                  ),
+                  SizedBox(width: 8),
+                  Text('Loading more results...',
+                      style: TextStyle(fontSize: 9.8, color: _muted)),
+                ],
+              ),
+            )
+          else if (_hasMore)
+            OutlinedButton.icon(
+              onPressed: _loadMore,
+              style: OutlinedButton.styleFrom(
+                side: const BorderSide(color: _border),
+                foregroundColor: _text,
+                padding: const EdgeInsets.symmetric(vertical: 7),
+              ),
+              icon: const Icon(Icons.expand_more_rounded,
+                  size: 15, color: _accentLight),
+              label: Text(
+                'Load More (${_results.length} loaded)',
+                style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600),
+              ),
+            ),
         ],
       ],
     );
