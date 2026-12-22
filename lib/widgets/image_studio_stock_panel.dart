@@ -534,6 +534,14 @@ class PsSvgIconRenderer {
 // 4. FREE STOCK MEDIA SEARCH SERVICE (Openverse + Wikimedia + Iconify + Pexels + Pixabay)
 // =============================================================================
 class StockMediaService {
+  static const String httpUserAgent =
+      'FFmpegStudioPro/2.0 (https://github.com/ffmpeg-studio; desktop-image-studio)';
+
+  static const Map<String, String> imageHeaders = {
+    'User-Agent': httpUserAgent,
+    'Accept': 'image/*,*/*;q=0.8',
+  };
+
   static Future<List<StockMediaItem>> search({
     required String query,
     required String category, // 'photos' | 'png' | 'icons'
@@ -547,8 +555,32 @@ class StockMediaService {
       return _searchIconify(q);
     }
 
+    var results = await _searchPhotoOrPngPass(
+      q,
+      wantPng: category == 'png',
+      sourceFilter: sourceFilter,
+    );
+
+    // If multi-word phrase returned nothing, retry once with the first keyword so user always gets visuals!
+    if (results.isEmpty && q.contains(' ')) {
+      final firstWord = q.split(RegExp(r'\s+')).first.trim();
+      if (firstWord.length >= 2) {
+        results = await _searchPhotoOrPngPass(
+          firstWord,
+          wantPng: category == 'png',
+          sourceFilter: sourceFilter,
+        );
+      }
+    }
+    return results;
+  }
+
+  static Future<List<StockMediaItem>> _searchPhotoOrPngPass(
+    String q, {
+    required bool wantPng,
+    required String sourceFilter,
+  }) async {
     final futures = <Future<List<StockMediaItem>>>[];
-    final wantPng = category == 'png';
 
     if ((sourceFilter == 'all' || sourceFilter == 'pexels') &&
         !wantPng &&
@@ -559,17 +591,26 @@ class StockMediaService {
         StockMediaKeys.pixabayKey.isNotEmpty) {
       futures.add(_searchPixabay(q, StockMediaKeys.pixabayKey, pngOnly: wantPng));
     }
+    if (!wantPng && (sourceFilter == 'all' || sourceFilter == 'unsplash')) {
+      futures.add(_searchUnsplashPublic(q));
+    }
     if (sourceFilter == 'all' || sourceFilter == 'openverse') {
       futures.add(_searchOpenverse(q, pngOnly: wantPng));
     }
+    if (!wantPng && (sourceFilter == 'all' || sourceFilter == 'flickr')) {
+      futures.add(_searchFlickrPublic(q));
+    }
     if (sourceFilter == 'all' || sourceFilter == 'wikimedia') {
       futures.add(_searchWikimedia(q, pngOnly: wantPng));
+    }
+    if (wantPng && (sourceFilter == 'all' || sourceFilter == 'graphics')) {
+      futures.add(_searchIconifyColorPngs(q));
     }
 
     final batches = await Future.wait(futures);
     final merged = <StockMediaItem>[];
     final seen = <String>{};
-    // Interleave results across sources so Pexels/Openverse/Wikimedia mix nicely
+    // Interleave results across sources so Unsplash/Openverse/Flickr/Wikimedia/Graphics mix nicely
     final maxLen = batches.fold<int>(0, (m, b) => b.length > m ? b.length : m);
     for (int idx = 0; idx < maxLen; idx++) {
       for (final b in batches) {
@@ -582,6 +623,114 @@ class StockMediaService {
       }
     }
     return merged;
+  }
+
+  static Future<List<StockMediaItem>> _searchUnsplashPublic(String query) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10)
+      ..userAgent =
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+    try {
+      final uri = Uri.parse(
+        'https://unsplash.com/napi/search/photos?query=${Uri.encodeQueryComponent(query)}&per_page=20&page=1',
+      );
+      final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      final resp = await req.close();
+      if (resp.statusCode != 200) {
+        await resp.drain<void>();
+        return const [];
+      }
+      final body = await resp.transform(utf8.decoder).join();
+      final j = jsonDecode(body);
+      final results = j['results'];
+      if (results is! List) return const [];
+      final out = <StockMediaItem>[];
+      for (final item in results) {
+        if (item is! Map) continue;
+        // Skip paid Unsplash+ watermarked items if flagged
+        if (item['premium'] == true || item['plus'] == true) continue;
+        final urls = item['urls'];
+        if (urls is! Map) continue;
+        final thumb = (urls['small'] ?? urls['thumb'] ?? '').toString().trim();
+        final full = (urls['regular'] ?? urls['full'] ?? thumb).toString().trim();
+        if (thumb.isEmpty || full.isEmpty) continue;
+        final title = (item['alt_description'] ?? item['description'] ?? query)
+            .toString()
+            .trim();
+        out.add(StockMediaItem(
+          id: 'un_${item['id'] ?? full.hashCode}',
+          title: title.isEmpty ? query : title,
+          source: 'Unsplash',
+          thumbUrl: thumb,
+          downloadUrl: full,
+          width: (item['width'] is num) ? (item['width'] as num).toInt() : 0,
+          height: (item['height'] is num) ? (item['height'] as num).toInt() : 0,
+        ));
+      }
+      return out;
+    } catch (_) {
+      return const [];
+    } finally {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+    }
+  }
+
+  static Future<List<StockMediaItem>> _searchFlickrPublic(String query) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 12)
+      ..userAgent = httpUserAgent;
+    try {
+      final tags = query
+          .split(RegExp(r'[\s,]+'))
+          .map((w) => w.trim())
+          .where((w) => w.isNotEmpty)
+          .join(',');
+      final uri = Uri.parse(
+        'https://www.flickr.com/services/feeds/photos_public.gne'
+        '?format=json&nojsoncallback=1&tagmode=any&tags=${Uri.encodeQueryComponent(tags)}',
+      );
+      final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      final resp = await req.close();
+      if (resp.statusCode != 200) {
+        await resp.drain<void>();
+        return const [];
+      }
+      final body = await resp.transform(utf8.decoder).join();
+      final j = jsonDecode(body);
+      final items = j['items'];
+      if (items is! List) return const [];
+      final out = <StockMediaItem>[];
+      for (final it in items) {
+        if (it is! Map) continue;
+        final media = it['media'];
+        if (media is! Map) continue;
+        final thumb = (media['m'] ?? '').toString().trim();
+        if (thumb.isEmpty) continue;
+        // Flickr public feed provides `_m.jpg` (240px); `_b.jpg` upgrades to crisp 1024px HD (falls back to thumb if missing)!
+        final full = thumb.endsWith('_m.jpg')
+            ? '${thumb.substring(0, thumb.length - 6)}_b.jpg'
+            : thumb;
+        final title = (it['title'] ?? query).toString().trim();
+        out.add(StockMediaItem(
+          id: 'fl_${thumb.hashCode.abs()}',
+          title: title.isEmpty ? query : title,
+          source: 'Flickr',
+          thumbUrl: thumb,
+          downloadUrl: full,
+        ));
+      }
+      return out;
+    } catch (_) {
+      return const [];
+    } finally {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+    }
   }
 
   static Future<List<StockMediaItem>> _searchPexels(
@@ -693,12 +842,13 @@ class StockMediaService {
   }) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 14)
-      ..userAgent = 'FFmpegStudioPro/2.0 (Image Studio Stock Search)';
+      ..userAgent = httpUserAgent;
     try {
+      // NOTE: Openverse anonymous API strictly allows max page_size=20 (page_size > 20 returns HTTP 401!)
       final extParam = pngOnly ? '&extension=png' : '';
       final uri = Uri.parse(
         'https://api.openverse.org/v1/images/?q=${Uri.encodeQueryComponent(query)}'
-        '&page_size=24&mature=false$extParam',
+        '&page_size=20&format=json$extParam',
       );
       final req = await client.getUrl(uri);
       req.headers.set(HttpHeaders.acceptHeader, 'application/json');
@@ -748,18 +898,104 @@ class StockMediaService {
     String query, {
     required bool pngOnly,
   }) async {
+    Future<List<StockMediaItem>> runQuery(String searchStr) async {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 14)
+        ..userAgent = httpUserAgent;
+      try {
+        final uri = Uri.parse(
+          'https://commons.wikimedia.org/w/api.php?action=query'
+          '&generator=search&gsrnamespace=6&gsrlimit=28'
+          '&gsrsearch=${Uri.encodeQueryComponent(searchStr)}'
+          '&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=800&format=json&origin=*',
+        );
+        final req = await client.getUrl(uri);
+        req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+        final resp = await req.close();
+        if (resp.statusCode != 200) {
+          await resp.drain<void>();
+          return const [];
+        }
+        final body = await resp.transform(utf8.decoder).join();
+        final j = jsonDecode(body);
+        final pages = j['query']?['pages'];
+        if (pages is! Map) return const [];
+        final out = <StockMediaItem>[];
+        for (final v in pages.values) {
+          if (v is! Map) continue;
+          final iiList = v['imageinfo'];
+          if (iiList is! List || iiList.isEmpty || iiList[0] is! Map) continue;
+          final info = iiList[0] as Map;
+          final mime = (info['mime'] ?? '').toString().toLowerCase();
+          final isPngOrSvg = mime == 'image/png' || mime == 'image/svg+xml';
+          if (pngOnly && !isPngOrSvg) continue;
+          if (!mime.startsWith('image/')) continue;
+          if (mime.contains('tiff') || mime.contains('djvu') || mime.contains('pdf')) {
+            continue;
+          }
+          // Wikimedia's `thumburl` is ALWAYS rendered as crisp PNG for SVGs & clean 800px for huge photos!
+          final thumb = (info['thumburl'] ?? info['url'] ?? '').toString();
+          final full = (mime == 'image/svg+xml')
+              ? thumb
+              : (info['thumburl'] ?? info['url'] ?? '').toString();
+          if (thumb.isEmpty || full.isEmpty) continue;
+          final rawTitle = (v['title'] ?? query).toString();
+          final cleanTitle = rawTitle
+              .replaceFirst(RegExp(r'^File:', caseSensitive: false), '')
+              .replaceAll(RegExp(r'\.[a-zA-Z0-9]+$'), '')
+              .replaceAll('_', ' ')
+              .trim();
+          out.add(StockMediaItem(
+            id: 'wm_${v['pageid'] ?? full.hashCode}',
+            title: cleanTitle.isEmpty ? query : cleanTitle,
+            source: 'Wikimedia',
+            thumbUrl: thumb,
+            downloadUrl: full,
+            width: (info['thumbwidth'] is num)
+                ? (info['thumbwidth'] as num).toInt()
+                : ((info['width'] is num) ? (info['width'] as num).toInt() : 0),
+            height: (info['thumbheight'] is num)
+                ? (info['thumbheight'] as num).toInt()
+                : ((info['height'] is num) ? (info['height'] as num).toInt() : 0),
+            isTransparentPng: isPngOrSvg,
+          ));
+        }
+        return out;
+      } catch (_) {
+        return const [];
+      } finally {
+        try {
+          client.close(force: true);
+        } catch (_) {}
+      }
+    }
+
+    if (pngOnly) {
+      final pngHits = await runQuery('$query png');
+      if (pngHits.length >= 4) return pngHits;
+      final svgHits = await runQuery('$query svg');
+      final combined = <StockMediaItem>[...pngHits];
+      final seen = pngHits.map((e) => e.downloadUrl).toSet();
+      for (final s in svgHits) {
+        if (seen.add(s.downloadUrl)) combined.add(s);
+      }
+      if (combined.isNotEmpty) return combined;
+      return runQuery(query);
+    }
+    return runQuery(query);
+  }
+
+  /// Full-Color Transparent PNG Graphics/Stickers/Logos via Iconify multicolor sets (zero API key, 100% reliable!)
+  static Future<List<StockMediaItem>> _searchIconifyColorPngs(String query) async {
     final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 14)
-      ..userAgent = 'FFmpegStudioPro/2.0 (Image Studio Stock Search)';
+      ..connectionTimeout = const Duration(seconds: 12)
+      ..userAgent = httpUserAgent;
     try {
-      final searchStr = pngOnly
-          ? '$query filetype:bitmap|drawing'
-          : '$query filetype:bitmap';
+      const colorSets =
+          'fluent-emoji,noto,twemoji,flat-color-icons,openmoji,logos,vscode-icons,fxemoji,streamline-emojis';
       final uri = Uri.parse(
-        'https://commons.wikimedia.org/w/api.php?action=query'
-        '&generator=search&gsrnamespace=6&gsrlimit=24'
-        '&gsrsearch=${Uri.encodeQueryComponent(searchStr)}'
-        '&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=1024&format=json',
+        'https://api.iconify.design/search?query=${Uri.encodeQueryComponent(query)}'
+        '&prefixes=$colorSets&limit=24',
       );
       final req = await client.getUrl(uri);
       final resp = await req.close();
@@ -769,46 +1005,24 @@ class StockMediaService {
       }
       final body = await resp.transform(utf8.decoder).join();
       final j = jsonDecode(body);
-      final pages = j['query']?['pages'];
-      if (pages is! Map) return const [];
+      final icons = j['icons'];
+      if (icons is! List) return const [];
       final out = <StockMediaItem>[];
-      for (final v in pages.values) {
-        if (v is! Map) continue;
-        final iiList = v['imageinfo'];
-        if (iiList is! List || iiList.isEmpty || iiList[0] is! Map) continue;
-        final info = iiList[0] as Map;
-        final mime = (info['mime'] ?? '').toString().toLowerCase();
-        final isPngOrSvg = mime == 'image/png' || mime == 'image/svg+xml';
-        if (pngOnly && !isPngOrSvg) continue;
-        if (!mime.startsWith('image/')) continue;
-        if (mime.contains('tiff') || mime.contains('djvu') || mime.contains('pdf')) {
-          continue;
-        }
-        // Wikimedia's `thumburl` is ALWAYS rendered as crisp PNG for SVGs & scaled cleanly for huge photos!
-        final thumb = (info['thumburl'] ?? info['url'] ?? '').toString();
-        final full = (mime == 'image/svg+xml')
-            ? thumb // Guaranteed transparent PNG at 1024px!
-            : (info['thumburl'] ?? info['url'] ?? '').toString();
-        if (thumb.isEmpty || full.isEmpty) continue;
-        final rawTitle = (v['title'] ?? query).toString();
-        final cleanTitle = rawTitle
-            .replaceFirst(RegExp(r'^File:', caseSensitive: false), '')
-            .replaceAll(RegExp(r'\.[a-zA-Z0-9]+$'), '')
-            .replaceAll('_', ' ')
-            .trim();
+      for (final raw in icons) {
+        final id = raw.toString().trim();
+        if (!id.contains(':')) continue;
+        final namePart = id.split(':').last.replaceAll('-', ' ');
         out.add(StockMediaItem(
-          id: 'wm_${v['pageid'] ?? full.hashCode}',
-          title: cleanTitle.isEmpty ? query : cleanTitle,
-          source: 'Wikimedia',
-          thumbUrl: thumb,
-          downloadUrl: full,
-          width: (info['thumbwidth'] is num)
-              ? (info['thumbwidth'] as num).toInt()
-              : ((info['width'] is num) ? (info['width'] as num).toInt() : 0),
-          height: (info['thumbheight'] is num)
-              ? (info['thumbheight'] as num).toInt()
-              : ((info['height'] is num) ? (info['height'] as num).toInt() : 0),
-          isTransparentPng: isPngOrSvg,
+          id: 'pngico_$id',
+          title: namePart,
+          source: 'PNG Graphic',
+          thumbUrl: '',
+          downloadUrl: id,
+          width: 512,
+          height: 512,
+          isTransparentPng: true,
+          isIconifyIcon: true,
+          iconifyId: id,
         ));
       }
       return out;
@@ -824,7 +1038,7 @@ class StockMediaService {
   static Future<List<StockMediaItem>> _searchIconify(String query) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 12)
-      ..userAgent = 'FFmpegStudioPro/2.0';
+      ..userAgent = httpUserAgent;
     try {
       final uri = Uri.parse(
         'https://api.iconify.design/search?query=${Uri.encodeQueryComponent(query)}&limit=48',
@@ -903,7 +1117,7 @@ class StockMediaService {
 
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 25)
-      ..userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) FFmpegStudioPro/2.0';
+      ..userAgent = httpUserAgent;
     try {
       Uri cur = Uri.parse(item.downloadUrl);
       HttpClientResponse? okResp;
@@ -1081,7 +1295,7 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
           _errorMsg = 'No results found for "$q". Try another keyword.';
         }
       });
-      if (_category == 'icons') {
+      if (list.any((e) => e.isIconifyIcon)) {
         _prewarmIconThumbnails(list);
       }
     } catch (e) {
@@ -1094,16 +1308,17 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
   }
 
   Future<void> _prewarmIconThumbnails(List<StockMediaItem> items) async {
-    final colorKey = _iconColor?.value.toString() ?? 'orig';
-    for (final it in items.take(36)) {
+    final effTint = _category == 'icons' ? _iconColor : null;
+    final colorKey = effTint?.value.toString() ?? 'orig';
+    for (final it in items.where((e) => e.isIconifyIcon).take(36)) {
       if (!mounted) break;
       final k = '${it.iconifyId}_$colorKey';
       if (_iconThumbCache.containsKey(k)) continue;
       if (it.iconifyId == null) continue;
       final bytes = await PsSvgIconRenderer.renderIconToPngBytes(
         iconId: it.iconifyId!,
-        sizePx: 96,
-        tintColor: _iconColor,
+        sizePx: 112,
+        tintColor: effTint,
       );
       if (bytes != null && mounted) {
         setState(() => _iconThumbCache[k] = bytes);
@@ -1118,7 +1333,7 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
     try {
       final localPath = await StockMediaService.downloadToTempFile(
         item,
-        iconTintColor: _iconColor,
+        iconTintColor: _category == 'icons' ? _iconColor : null,
       );
       if (!mounted) return;
       await widget.onAddToCanvas(localPath);
@@ -1137,7 +1352,7 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
     try {
       final localPath = await StockMediaService.downloadToTempFile(
         item,
-        iconTintColor: _iconColor,
+        iconTintColor: _category == 'icons' ? _iconColor : null,
       );
       if (!mounted) return;
       final ext = p.extension(localPath).replaceFirst('.', '').toLowerCase();
@@ -1196,7 +1411,7 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               const Text(
-                'Openverse, Wikimedia Commons & 200,000+ Iconify Icons already work FREE with NO key.\nAdd optional free keys below to also include Pexels & Pixabay results directly:',
+                'Unsplash, Flickr, Openverse, Wikimedia Commons & 200,000+ Iconify Graphics/Icons already work FREE with NO key.\nAdd optional free keys below to also include Pexels & Pixabay results directly:',
                 style: TextStyle(fontSize: 10.2, color: _muted),
               ),
               const SizedBox(height: 10),
@@ -1556,7 +1771,8 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
             itemBuilder: (_, idx) {
               final item = _results[idx];
               final isBusyItem = _downloadingItemId == item.id;
-              final colorKey = _iconColor?.value.toString() ?? 'orig';
+              final effTint = _category == 'icons' ? _iconColor : null;
+              final colorKey = effTint?.value.toString() ?? 'orig';
               final iconBytes = item.isIconifyIcon
                   ? _iconThumbCache['${item.iconifyId}_$colorKey']
                   : null;
@@ -1606,9 +1822,23 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
                             else
                               Image.network(
                                 item.thumbUrl,
+                                headers: StockMediaService.imageHeaders,
                                 fit: item.isTransparentPng
                                     ? BoxFit.contain
                                     : BoxFit.cover,
+                                loadingBuilder: (_, child, prog) {
+                                  if (prog == null) return child;
+                                  return const Center(
+                                    child: SizedBox(
+                                      width: 14,
+                                      height: 14,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 1.5,
+                                        color: _dim,
+                                      ),
+                                    ),
+                                  );
+                                },
                                 errorBuilder: (_, __, ___) => const Center(
                                   child: Icon(Icons.broken_image_outlined,
                                       size: 18, color: _dim),
