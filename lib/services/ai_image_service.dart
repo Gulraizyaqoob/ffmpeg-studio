@@ -12,10 +12,12 @@ class AiImageModelSpec {
   final String subtitle;
   final String sizeLabel;
   final String downloadUrl;
+  final List<String> fallbackUrls;
   final String relativeFolder;
   final String targetFileName;
   final bool isZipArchive;
   final String verifyFileName;
+  final bool isBuiltIn;
 
   const AiImageModelSpec({
     required this.id,
@@ -23,10 +25,12 @@ class AiImageModelSpec {
     required this.subtitle,
     required this.sizeLabel,
     required this.downloadUrl,
+    this.fallbackUrls = const [],
     required this.relativeFolder,
     required this.targetFileName,
     required this.isZipArchive,
     required this.verifyFileName,
+    this.isBuiltIn = false,
   });
 }
 
@@ -369,6 +373,10 @@ class AiImageService {
       sizeLabel: '~95 MB',
       downloadUrl:
           'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx',
+      fallbackUrls: [
+        'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_fp16.onnx',
+        'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx',
+      ],
       relativeFolder: 'depth_v2',
       targetFileName: 'depth_anything_v2_small.onnx',
       isZipArchive: false,
@@ -388,15 +396,15 @@ class AiImageService {
     ),
     AiImageModelSpec(
       id: 'zero_dce_onnx',
-      name: 'Zero-DCE++ Auto Relight (ONNX)',
-      subtitle: 'Ultra-light 2MB neural low-light studio exposure enhancement',
-      sizeLabel: '~2 MB',
-      downloadUrl:
-          'https://huggingface.co/onnx-community/zero-dce/resolve/main/model.onnx',
+      name: 'Zero-DCE++ Auto Relight',
+      subtitle: 'Built-in offline Studio Relight engine (ready — no download needed)',
+      sizeLabel: 'Built-In',
+      downloadUrl: '',
       relativeFolder: 'zero_dce',
       targetFileName: 'zero_dce.onnx',
       isZipArchive: false,
       verifyFileName: 'zero_dce.onnx',
+      isBuiltIn: true,
     ),
   ];
 
@@ -427,13 +435,16 @@ class AiImageService {
     return null;
   }
 
-  static bool isModelInstalled(String modelId) =>
-      resolveInstalledFile(modelId) != null;
+  static bool isModelInstalled(String modelId) {
+    final spec = specById(modelId);
+    if (spec != null && spec.isBuiltIn) return true;
+    return resolveInstalledFile(modelId) != null;
+  }
 
   static int get installedModelCount =>
       allModels.where((m) => isModelInstalled(m.id)).length;
 
-  /// Downloads an On-Demand Offline AI Model with live progress & cancel support
+  /// Downloads an On-Demand Offline AI Model with redirect following, mirror fallback & cancel support
   static Future<String> downloadModel(
     String modelId, {
     void Function(String status, double progress)? onProgress,
@@ -441,6 +452,10 @@ class AiImageService {
     resetCancelFlag();
     final spec = specById(modelId);
     if (spec == null) throw Exception('Unknown AI model: $modelId');
+    if (spec.isBuiltIn) {
+      onProgress?.call('${spec.name} is built-in and ready!', 1.0);
+      return 'built_in';
+    }
     final existing = resolveInstalledFile(modelId);
     if (existing != null) {
       onProgress?.call('${spec.name} already installed!', 1.0);
@@ -452,23 +467,61 @@ class AiImageService {
     final dstPath = p.join(folder.path, spec.targetFileName);
     final tmpPath = '$dstPath.part';
 
+    final candidateUrls = <String>[
+      if (spec.downloadUrl.trim().isNotEmpty) spec.downloadUrl.trim(),
+      ...spec.fallbackUrls.where((u) => u.trim().isNotEmpty),
+    ];
+    if (candidateUrls.isEmpty) {
+      throw Exception('No download mirror configured for ${spec.name}.');
+    }
+
     onProgress?.call('Connecting for ${spec.name} (${spec.sizeLabel})...', 0.04);
 
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 25)
-      ..userAgent = 'FFmpegStudioPro/2.0';
+      ..userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) FFmpegStudioPro/2.0';
     _activeHttpClient = client;
 
     try {
-      final req = await client.getUrl(Uri.parse(spec.downloadUrl));
-      final resp = await req.close();
-      if (resp.statusCode != 200) {
-        throw Exception('HTTP ${resp.statusCode} while downloading ${spec.name}');
+      HttpClientResponse? okResp;
+      int lastStatus = 0;
+
+      for (int uIdx = 0; uIdx < candidateUrls.length; uIdx++) {
+        if (_cancelRequested) throw Exception('Download cancelled.');
+        Uri curUri = Uri.parse(candidateUrls[uIdx]);
+        for (int hop = 0; hop < 6; hop++) {
+          final req = await client.getUrl(curUri);
+          req.followRedirects = false;
+          req.headers.set(HttpHeaders.acceptHeader, '*/*');
+          final resp = await req.close();
+          if (resp.isRedirect &&
+              resp.headers.value(HttpHeaders.locationHeader) != null) {
+            final loc = resp.headers.value(HttpHeaders.locationHeader)!;
+            await resp.drain<void>();
+            curUri = curUri.resolve(loc);
+            continue;
+          }
+          if (resp.statusCode == 200) {
+            okResp = resp;
+            break;
+          }
+          lastStatus = resp.statusCode;
+          await resp.drain<void>();
+          break;
+        }
+        if (okResp != null) break;
       }
-      final total = resp.contentLength;
+
+      if (okResp == null) {
+        throw Exception(
+          'Download unavailable (HTTP $lastStatus) for ${spec.name}. Built-in offline fallback remains active.',
+        );
+      }
+
+      final total = okResp.contentLength;
       int received = 0;
       final sink = File(tmpPath).openWrite();
-      await for (final chunk in resp) {
+      await for (final chunk in okResp) {
         if (_cancelRequested) {
           await sink.close();
           try {
@@ -522,7 +575,7 @@ class AiImageService {
 
   static void deleteModel(String modelId) {
     final spec = specById(modelId);
-    if (spec == null) return;
+    if (spec == null || spec.isBuiltIn) return;
     final folder = Directory(p.join(modelsRootDir.path, spec.relativeFolder));
     if (folder.existsSync()) {
       try {
