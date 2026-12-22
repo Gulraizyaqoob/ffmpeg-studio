@@ -134,6 +134,123 @@ class ProjectRecoveryService {
     } catch (_) {}
     return results;
   }
+
+  // ===========================================================================
+  // IMAGE STUDIO (.fspimg) 60-SECOND AUTO-SAVE & CRASH RECOVERY (5 SNAPSHOTS)
+  // ===========================================================================
+  static String get imageAutosavePath =>
+      p.join(_appDataRoot, 'autosave_image.fspimg');
+
+  static String get _imageAutosaveHistoryDirPath {
+    final dir = p.join(_appDataRoot, 'image_autosaves');
+    Directory(dir).createSync(recursive: true);
+    return dir;
+  }
+
+  /// Atomically writes autosave_image.fspimg (safe against power-cut mid-write)
+  /// AND stores up to [maxVersions] rolling timestamped .fspimg snapshots.
+  static Future<void> saveImageAutosaveSnapshot(
+    Future<void> Function(String targetPath) writer, {
+    int maxVersions = 5,
+  }) async {
+    final tmpPath = '$imageAutosavePath.tmp';
+    await writer(tmpPath);
+    final tmpFile = File(tmpPath);
+    if (tmpFile.existsSync() && tmpFile.lengthSync() > 20) {
+      final destFile = File(imageAutosavePath);
+      if (destFile.existsSync()) {
+        try {
+          destFile.deleteSync();
+        } catch (_) {}
+      }
+      tmpFile.renameSync(imageAutosavePath);
+    }
+    try {
+      final histDir = Directory(_imageAutosaveHistoryDirPath);
+      final stamp = DateTime.now().millisecondsSinceEpoch;
+      final versionPath = p.join(histDir.path, 'autosave_img_$stamp.fspimg');
+      if (File(imageAutosavePath).existsSync()) {
+        await File(imageAutosavePath).copy(versionPath);
+      }
+
+      final existing = histDir
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.toLowerCase().endsWith('.fspimg'))
+          .toList()
+        ..sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
+      if (existing.length > maxVersions) {
+        for (int i = maxVersions; i < existing.length; i++) {
+          try {
+            existing[i].deleteSync();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// Returns all available Image Studio Auto-Save history versions (newest first).
+  static List<AutosaveVersionEntry> listImageAutosaveVersions() {
+    final results = <AutosaveVersionEntry>[];
+    try {
+      final histDir = Directory(_imageAutosaveHistoryDirPath);
+      if (histDir.existsSync()) {
+        for (final ent in histDir.listSync().whereType<File>()) {
+          if (!ent.path.toLowerCase().endsWith('.fspimg')) continue;
+          final len = ent.lengthSync();
+          if (len > 20) {
+            results.add(AutosaveVersionEntry(
+              path: ent.path,
+              savedAt: ent.lastModifiedSync(),
+              sizeBytes: len,
+            ));
+          }
+        }
+      }
+      final mainFile = File(imageAutosavePath);
+      if (mainFile.existsSync() && mainFile.lengthSync() > 20) {
+        final mainMod = mainFile.lastModifiedSync();
+        final alreadyNear = results
+            .any((e) => (e.savedAt.difference(mainMod).inSeconds).abs() <= 2);
+        if (!alreadyNear) {
+          results.add(AutosaveVersionEntry(
+            path: mainFile.path,
+            savedAt: mainMod,
+            sizeBytes: mainFile.lengthSync(),
+          ));
+        }
+      }
+      results.sort((a, b) => b.savedAt.compareTo(a.savedAt));
+    } catch (_) {}
+    return results;
+  }
+
+  static bool hasImageAutosave() {
+    try {
+      final f = File(imageAutosavePath);
+      return f.existsSync() && f.lengthSync() > 20;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static DateTime? imageAutosaveLastModified() {
+    try {
+      final f = File(imageAutosavePath);
+      if (!f.existsSync()) return null;
+      return f.lastModifiedSync();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static void clearImageAutosave() {
+    try {
+      final f = File(imageAutosavePath);
+      if (f.existsSync()) f.deleteSync();
+    } catch (_) {}
+  }
+
   static String get _recentFilePath =>
       p.join(_appDataRoot, 'recent_projects.json');
   static String get _proxyMapFilePath => p.join(_appDataRoot, 'proxy_map.json');
