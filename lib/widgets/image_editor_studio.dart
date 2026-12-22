@@ -17,6 +17,7 @@ import '../services/ai_tools_service.dart';
 import '../services/ffmpeg_service.dart';
 import 'color_picker_dialog.dart';
 import 'image_studio_pro_tools.dart';
+import 'image_studio_stock_panel.dart';
 
 /// Active Photoshop-style tool inside ImageEditorStudio
 enum PsTool {
@@ -465,6 +466,7 @@ class PsLayer {
 
   // Non-Destructive Layer Mask (Photoshop Style!)
   bool hasMask;
+  bool maskLinked;   // true = Layer & Mask move together; false = Move independently!
   bool maskInverted; // false = White (Reveal All), true = Black (Hide All)
   List<PsStroke> maskStrokes;
   double maskFeather; // Global mask softness
@@ -631,6 +633,7 @@ class PsLayer {
     this.decodedImage,
     List<PsStroke>? paintStrokes,
     this.hasMask = false,
+    this.maskLinked = true,
     this.maskInverted = false,
     List<PsStroke>? maskStrokes,
     this.maskFeather = 0.0,
@@ -757,6 +760,7 @@ class PsLayer {
         decodedImage: decodedImage,
         paintStrokes: paintStrokes.map((s) => s.copy()).toList(),
         hasMask: hasMask,
+        maskLinked: maskLinked,
         maskInverted: maskInverted,
         maskStrokes: maskStrokes.map((s) => s.copy()).toList(),
         maskFeather: maskFeather,
@@ -1622,8 +1626,13 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   /// 'edit' (Gemini Edit Canvas/Selection) | 'generate' (Gemini New Image Layer) | 'fx' (Instant Offline Sliders/FX)
   String _ctxAiMode = 'edit';
   bool _splitCompareActive = false;
-  double _splitCompareFrac = 0.50;
+  final ValueNotifier<double> _splitCompareFracNotifier = ValueNotifier<double>(0.50);
+  bool _isDraggingSplitDivider = false;
   ui.Image? _beforeCompareImage;
+  bool _toolbarTwoColumns = true;
+  double _dragLastDocX = 0.0;
+  double _dragLastDocY = 0.0;
+  bool _draggingMaskOnly = false;
   double _depthBokehSigma = 18.0;
   AiThumbnailSuggestion? _lastThumbSuggestion;
   String? _downloadingModelId;
@@ -1714,7 +1723,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   final List<double> _hGuides = [];
   final List<double> _vGuides = [];
   ({bool isHorizontal, int index})? _draggingGuide;
-  static const double _rulerThickness = 22.0;
+  static const double _rulerThickness = 13.0;
 
   // Interactive Gradient Drag State
   Offset? _gradDragStart;
@@ -1761,6 +1770,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   String? _renamingLayerId;
   final TextEditingController _layerRenameCtrl = TextEditingController();
   final FocusNode _layerRenameFocusNode = FocusNode(debugLabel: 'LayerRenameInput');
+  final TextEditingController _fontSizeCtrl = TextEditingController(text: '86');
+  final FocusNode _fontSizeFocusNode = FocusNode(debugLabel: 'FontSizeInput');
 
   // Magic Wand (W), Clone Stamp (S), Spot Healing (J), Smart Magenta Snap & Perspective State
   int _wandTolerance = 32;
@@ -1902,6 +1913,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _inlineCanvasTextFocusNode.dispose();
     _layerRenameCtrl.dispose();
     _layerRenameFocusNode.dispose();
+    _fontSizeCtrl.dispose();
+    _fontSizeFocusNode.dispose();
     _customWFocusNode.dispose();
     _customHFocusNode.dispose();
     _wmStampFocusNode.dispose();
@@ -1918,6 +1931,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _styleSearchFocusNode.dispose();
     _cursorPosNotifier.dispose();
     _canvasTickNotifier.dispose();
+    _splitCompareFracNotifier.dispose();
     _rightPropsScrollCtrl.dispose();
     super.dispose();
   }
@@ -2655,6 +2669,47 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               ],
             ),
           ),
+        if (!isGroup && layer.hasMask)
+          PopupMenuItem<String>(
+            value: 'toggle_mask_link',
+            height: 32,
+            child: Row(
+              children: [
+                Icon(
+                  layer.maskLinked ? Icons.link_off_rounded : Icons.link_rounded,
+                  size: 14,
+                  color: _proAccentLight,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    layer.maskLinked
+                        ? 'Unlink Mask from Layer'
+                        : 'Link Mask to Layer',
+                    style: const TextStyle(fontSize: 11, color: _proText),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        if (!isGroup && layer.hasMask)
+          const PopupMenuItem<String>(
+            value: 'del_mask_only',
+            height: 32,
+            child: Row(
+              children: [
+                Icon(Icons.layers_clear_outlined,
+                    size: 14, color: _proDanger),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Delete Layer Mask Only',
+                    style: TextStyle(fontSize: 11, color: _proDanger),
+                  ),
+                ),
+              ],
+            ),
+          ),
         if (!isGroup)
           PopupMenuItem<String>(
             value: 'dup',
@@ -2794,6 +2849,17 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         break;
       case 'mask':
         _addOrToggleLayerMask();
+        break;
+      case 'toggle_mask_link':
+        setState(() {
+          layer.maskLinked = !layer.maskLinked;
+          _statusText = layer.maskLinked
+              ? 'Linked Mask to "${layer.name}"'
+              : 'Unlinked Mask from "${layer.name}" — move layer or mask independently!';
+        });
+        break;
+      case 'del_mask_only':
+        _deleteLayerMaskOnly(layer);
         break;
       case 'dup':
         _duplicateSelectedLayer();
@@ -3040,6 +3106,63 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     });
     _studioFocusNode.requestFocus();
     _scheduleCanvasTick();
+  }
+
+  /// Deselects active layer(s) and hides Free-Transform bounding box (just like Photoshop!)
+  void _deselectActiveLayer() {
+    if (_selectedLayerId == null &&
+        _selectedLayerIds.isEmpty &&
+        !_editingMask &&
+        !_perspectiveEditMode &&
+        _inlineEditingTextLayerId == null) {
+      return;
+    }
+    setState(() {
+      _selectedLayerId = null;
+      _selectedLayerIds.clear();
+      _layerSelectionAnchorId = null;
+      _editingMask = false;
+      _perspectiveEditMode = false;
+      _hoverTransformHandle = null;
+      _activeTransformHandle = null;
+      _inlineEditingTextLayerId = null;
+    });
+    _scheduleCanvasTick();
+  }
+
+  /// Deletes ONLY the Layer Mask on [target] without deleting the Layer itself!
+  void _deleteLayerMaskOnly([PsLayer? target]) {
+    final l = target ?? _selectedLayer;
+    if (l == null || !l.hasMask) {
+      _setStatus('Selected layer has no mask to delete.');
+      return;
+    }
+    _pushUndo('Delete Layer Mask');
+    setState(() {
+      l.hasMask = false;
+      l.maskInverted = false;
+      l.maskLinked = true;
+      l.maskStrokes.clear();
+      l.invalidateMaskCache();
+      _editingMask = false;
+      _statusText = 'Deleted Layer Mask only — "${l.name}" layer kept intact (Ctrl+Z Undo)';
+    });
+    _studioFocusNode.requestFocus();
+    _scheduleCanvasTick();
+  }
+
+  /// Shifts all stroke points of a layer's mask by (dx, dy) in document coordinates
+  void _shiftLayerMaskStrokes(PsLayer layer, double dx, double dy) {
+    if (!layer.hasMask || (dx.abs() < 0.001 && dy.abs() < 0.001)) return;
+    for (final st in layer.maskStrokes) {
+      for (int i = 0; i < st.points.length; i++) {
+        st.points[i] = Offset(st.points[i].dx + dx, st.points[i].dy + dy);
+      }
+      st._cachedDabs.clear();
+      st._sampledPointCount = 0;
+      st._dabCarry = 0.0;
+    }
+    layer.invalidateMaskCache();
   }
 
   /// Deletes 1 selected layer, a Shift-selected range, OR all selected layers in one Undo step!
@@ -3892,7 +4015,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       width: (_docWidth * 0.65).clamp(240.0, _docWidth.toDouble()),
       height: 160.0,
       text: txt,
-      fontSize: _defaultFontSize.clamp(24.0, 260.0),
+      fontSize: _defaultFontSize.clamp(8.0, 4000.0),
       fontFamily: _defaultFontFamily,
       fontDisplayName: _defaultFontDisplayName,
       fontPath: _defaultFontPath,
@@ -6727,6 +6850,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   }
 
   void _onCanvasPanStart(DragStartDetails d) {
+    if (_isDraggingSplitDivider) return;
     if (_activeTool != PsTool.text) {
       _studioFocusNode.requestFocus();
     }
@@ -6949,16 +7073,39 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
 
     if (_activeTool == PsTool.move) {
-      final hit = _hitTestLayer(docPt) ?? _selectedLayer;
+      // If user explicitly selected an UNLINKED Mask thumbnail and drags -> move ONLY the mask!
+      final curSel = _selectedLayer;
+      if (_editingMask &&
+          curSel != null &&
+          !curSel.locked &&
+          curSel.hasMask &&
+          !curSel.maskLinked) {
+        _pushUndo('Move Layer Mask');
+        _draggingMaskOnly = true;
+        _dragStartDoc = docPt;
+        _dragLastDocX = docPt.dx;
+        _dragLastDocY = docPt.dy;
+        return;
+      }
+
+      _draggingMaskOnly = false;
+      final hit = _hitTestLayer(docPt);
       if (hit != null && !hit.locked && hit.type != 'group') {
         _pushUndo('Move ${hit.name}');
+        final keepMaskFocus = _editingMask && hit.id == curSel?.id && hit.hasMask;
         setState(() {
           _setSingleLayerSelection(hit.id);
+          _editingMask = keepMaskFocus;
           if (hit.type == 'text') _textEditCtrl.text = hit.text;
         });
         _dragStartDoc = docPt;
         _dragLayerOrigX = hit.x;
         _dragLayerOrigY = hit.y;
+        _dragLastDocX = hit.x;
+        _dragLastDocY = hit.y;
+      } else {
+        // Clicked empty canvas space or outside canvas -> Deselect layer immediately!
+        _deselectActiveLayer();
       }
       return;
     }
@@ -7015,7 +7162,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   }
 
   void _onCanvasPanUpdate(DragUpdateDetails d) {
-    if (_isDirectBrushing) return;
+    if (_isDirectBrushing || _isDraggingSplitDivider) return;
     _hoverCanvasPos = d.localPosition;
     _cursorPosNotifier.value = d.localPosition;
     final docPt = _screenToDoc(d.localPosition);
@@ -7111,7 +7258,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           final ratio = (curDist / _tfStartDist).clamp(0.08, 8.0);
           setState(() {
             if (sel.type == 'text') {
-              final nextFs = (_tfOrigFontSize * ratio).clamp(12.0, 520.0);
+              final nextFs = (_tfOrigFontSize * ratio).clamp(8.0, 4000.0);
               final effRatio = nextFs / math.max(1.0, _tfOrigFontSize);
               sel.fontSize = nextFs;
               final sc = sel.scale.abs().clamp(0.05, 10.0);
@@ -7169,7 +7316,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           final ratio = (newH / math.max(12.0, _tfOrigH)).clamp(0.10, 8.0);
           setState(() {
             if (sel.type == 'text') {
-              sel.fontSize = (_tfOrigFontSize * ratio).clamp(12.0, 520.0);
+              sel.fontSize = (_tfOrigFontSize * ratio).clamp(8.0, 4000.0);
               _statusText = 'Text Size "${sel.name}": ${sel.fontSize.round()}pt';
             } else {
               sel.height = (newH / math.max(0.05, sel.scale)).clamp(20.0, 6000.0);
@@ -7190,16 +7337,33 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     if (_activeTool == PsTool.move && _dragStartDoc != null) {
       final sel = _selectedLayer;
       if (sel != null && !sel.locked && sel.type != 'group') {
+        if (_draggingMaskOnly && sel.hasMask) {
+          final stepDx = docPt.dx - _dragLastDocX;
+          final stepDy = docPt.dy - _dragLastDocY;
+          _dragLastDocX = docPt.dx;
+          _dragLastDocY = docPt.dy;
+          _shiftLayerMaskStrokes(sel, stepDx, stepDy);
+          _scheduleCanvasTick();
+          return;
+        }
         final delta = docPt - _dragStartDoc!;
         final snapped = _snapLayerPositionToGuides(
           sel,
           _dragLayerOrigX + delta.dx,
           _dragLayerOrigY + delta.dy,
         );
+        final moveDx = snapped.dx - _dragLastDocX;
+        final moveDy = snapped.dy - _dragLastDocY;
+        _dragLastDocX = snapped.dx;
+        _dragLastDocY = snapped.dy;
         setState(() {
           sel.x = snapped.dx;
           sel.y = snapped.dy;
+          if (sel.hasMask && sel.maskLinked) {
+            _shiftLayerMaskStrokes(sel, moveDx, moveDy);
+          }
         });
+        _scheduleCanvasTick();
       }
       return;
     }
@@ -7238,7 +7402,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   }
 
   void _onCanvasPanEnd(DragEndDetails d) {
-    if (_isDirectBrushing) return;
+    if (_isDirectBrushing || _isDraggingSplitDivider) return;
     if (_isHandDragging) setState(() => _isHandDragging = false);
     if (_smartSnapX.isNotEmpty || _smartSnapY.isNotEmpty) {
       _smartSnapX.clear();
@@ -7253,6 +7417,13 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     if (_activeTransformHandle != null) {
       setState(() => _activeTransformHandle = null);
     }
+    if (_dragStartDoc != null) {
+      final sel = _selectedLayer;
+      if (sel != null && sel.hasMask && sel.cachedMaskImage == null) {
+        _bakeLayerMaskCache(sel);
+      }
+    }
+    _draggingMaskOnly = false;
     _handDragStartScreen = null;
     _dragStartDoc = null;
 
@@ -7789,6 +7960,17 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
 
     if (_activeTool == PsTool.text || _activeTool == PsTool.verticalText) {
+      final outsideDoc = docPt.dx < 0 ||
+          docPt.dx > _docWidth ||
+          docPt.dy < 0 ||
+          docPt.dy > _docHeight;
+      if (outsideDoc) {
+        if (_inlineEditingTextLayerId != null) {
+          _commitInlineCanvasTextEditor();
+        }
+        _deselectActiveLayer();
+        return;
+      }
       final hit = _hitTestLayer(docPt);
       if (hit != null && hit.type == 'text') {
         _openInlineCanvasTextEditor(hit, selectAll: false);
@@ -7796,6 +7978,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       }
       if (_inlineEditingTextLayerId != null) {
         _commitInlineCanvasTextEditor();
+        _deselectActiveLayer();
         return;
       }
       _addTextLayerAt(
@@ -7902,6 +8085,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           _setSingleLayerSelection(hit.id);
           if (hit.type == 'text') _textEditCtrl.text = hit.text;
         });
+      } else {
+        _deselectActiveLayer();
       }
     }
   }
@@ -7913,6 +8098,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     if (_textEditFocusNode.hasFocus ||
         _inlineCanvasTextFocusNode.hasFocus ||
         _layerRenameFocusNode.hasFocus ||
+        _fontSizeFocusNode.hasFocus ||
         _renamingLayerId != null ||
         _customWFocusNode.hasFocus ||
         _customHFocusNode.hasFocus ||
@@ -8121,6 +8307,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             }
             if (_penNodes.length < 3) _penPathClosed = false;
           });
+          return true;
+        }
+        if (_editingMask && _selectedLayer != null && _selectedLayer!.hasMask) {
+          _deleteLayerMaskOnly(_selectedLayer);
           return true;
         }
         if (_selectedLayerIds.isNotEmpty || _selectedLayerId != null) {
@@ -8354,9 +8544,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   // ===========================================================================
   // AI IMAGE STUDIO HANDLERS (OFFLINE + CLOUD GENERATIVE + SPLIT COMPARE)
   // ===========================================================================
-  Future<void> _captureBeforeCompareSnapshot() async {
+  Future<void> _captureBeforeCompareSnapshot({bool uneditedOriginal = false}) async {
     try {
-      final pngBytes = await _renderDocumentToPngBytes();
+      final prevBefore = _showBeforeOriginal;
+      if (uneditedOriginal) _showBeforeOriginal = true;
+      final pngBytes = await _renderDocumentToPngBytes(
+        includeGlobalColorGrade: !uneditedOriginal,
+      );
+      if (uneditedOriginal) _showBeforeOriginal = prevBefore;
       final codec = await ui.instantiateImageCodec(pngBytes);
       final frame = await codec.getNextFrame();
       if (mounted) {
@@ -8491,9 +8686,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           _selectionRect = null;
           _penNodes.clear();
           _penPathClosed = false;
-          _splitCompareActive = true;
-          _splitCompareFrac = 0.50;
-          _statusText = 'AI Magic Eraser Done (${res.engineLabel}) — Drag Split Bar to compare!';
+          _statusText = 'AI Magic Eraser Done (${res.engineLabel}) (Click 'Split' in top bar anytime to compare Before/After)';
         });
         _recordActionStep('ai_magic_erase', 'AI Magic Eraser');
       }
@@ -8641,8 +8834,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           _setSingleLayerSelection(txtLayer.id);
           _textEditCtrl.text = txtLayer.text;
           _activeTool = PsTool.move;
-          _splitCompareActive = true;
-          _splitCompareFrac = 0.45;
           _statusText =
               'Text Behind Subject + DSLR Bokeh Ready! Drag or edit the text — it stays behind the subject!';
         });
@@ -8683,8 +8874,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         setState(() {
           imgLayer.imagePath = res.outputPath;
           imgLayer.decodedImage = upImg;
-          _splitCompareActive = true;
-          _splitCompareFrac = 0.50;
           _statusText =
               '${res.usedNeuralModel ? "Real-ESRGAN" : "Pro Lanczos"} ${scale}x Upscale Done (${upImg.width}×${upImg.height})!';
         });
@@ -8724,9 +8913,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         setState(() {
           imgLayer.imagePath = outPath;
           imgLayer.decodedImage = newImg;
-          _splitCompareActive = true;
-          _splitCompareFrac = 0.50;
-          _statusText = 'AI Studio Relight Applied! Drag Split Bar to compare Before vs After.';
+          _statusText = 'AI Studio Relight Applied! Click 'Split' in top bar anytime to compare Before/After.';
         });
         _recordActionStep('ai_relight', 'AI Low-Light Studio Relight');
       }
@@ -8823,8 +9010,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           _selectionRect = null;
           _penNodes.clear();
           _penPathClosed = false;
-          _splitCompareActive = true;
-          _splitCompareFrac = 0.50;
           _statusText = 'AI Generative Fill Complete (Added on new non-destructive layer)!';
         });
       }
@@ -8932,8 +9117,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           if (topSubj != null) {
             topSubj.contactShadowEnabled = true;
           }
-          _splitCompareActive = true;
-          _splitCompareFrac = 0.45;
           _statusText =
               'AI Studio Background Added (${res.usedCloudAi ? "Cloud AI" : "Studio Lighting Engine"})!';
         });
@@ -9166,13 +9349,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           _penNodes.clear();
           _penPathClosed = false;
           _aiCmdCtrl.clear();
-          if (!doGenerateNew) {
-            _splitCompareActive = true;
-            _splitCompareFrac = 0.50;
-          }
           _statusText = doGenerateNew
               ? 'Gemini AI Image Generated (Added as new layer)!'
-              : 'Gemini AI Edit Complete — Drag Split Bar to compare Before vs After!';
+              : 'Gemini AI Edit Complete (Click 'Split' in top bar anytime to compare Before/After)';
         });
         _scheduleCanvasTick();
       }
@@ -9247,8 +9426,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       }
       if (mounted) {
         setState(() {
-          _splitCompareActive = true;
-          _splitCompareFrac = 0.50;
           _statusText = 'AI Command Applied: ${plan.summary}';
         });
       }
@@ -10526,6 +10703,25 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             ),
           ),
           const SizedBox(width: 4),
+          // Free Stock Photos / Free PNGs / Icons Quick Button
+          barChip(
+            active: _showPropsPanel && _rightPanelTab == 6,
+            onTap: () => setState(() {
+              _rightPanelTab = 6;
+              _showPropsPanel = true;
+            }),
+            tip: 'Search Free Stock Photos, Transparent PNGs & 200k+ Icons',
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.image_search_rounded,
+                    size: 13.5, color: _proAccentLight),
+                SizedBox(width: 4),
+                Text('Stock', style: TextStyle(fontSize: 10.2, color: _proText)),
+              ],
+            ),
+          ),
+          const SizedBox(width: 4),
           // Save / Load Editable .fspimg Project Menu
           PopupMenuButton<String>(
             tooltip: 'Save or Open Editable Layered Project (.fspimg)',
@@ -10766,15 +10962,23 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           const SizedBox(width: 4),
           barChip(
             onTap: () async {
-              if (!_splitCompareActive && _beforeCompareImage == null) {
-                await _captureBeforeCompareSnapshot();
+              if (_splitCompareActive) {
+                setState(() {
+                  _splitCompareActive = false;
+                  _isDraggingSplitDivider = false;
+                });
+                return;
+              }
+              if (_beforeCompareImage == null) {
+                await _captureBeforeCompareSnapshot(uneditedOriginal: true);
               }
               if (mounted) {
-                setState(() => _splitCompareActive = !_splitCompareActive);
+                _splitCompareFracNotifier.value = 0.50;
+                setState(() => _splitCompareActive = true);
               }
             },
             active: _splitCompareActive,
-            tip: 'Before / After Split Compare',
+            tip: 'Before / After Split Compare (Manual Toggle)',
             child: const Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -10909,353 +11113,462 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       (tool: PsTool.eyedropper, icon: Icons.colorize_rounded, tip: 'Eyedropper Color Picker', key: _sc('tool_eyedropper')),
     ];
 
-    return Container(
-      width: 54,
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      decoration: BoxDecoration(
-        color: _proBgHeader,
-        border: const Border(right: BorderSide(color: _proBorder)),
-      ),
-      child: Column(
-        children: [
-          Expanded(
-            child: SingleChildScrollView(
-              child: Column(
-                children: [
-                  for (final t in tools)
-                    () {
-                      final isPenGroup = t.tool == PsTool.pen;
-                      final isTextGroup = t.tool == PsTool.text;
-                      final hasFlyout = isPenGroup || isTextGroup;
-                      final isActive = isPenGroup
-                          ? (_activeTool == PsTool.pen ||
-                              _activeTool == PsTool.curvature)
-                          : (isTextGroup
-                              ? (_activeTool == PsTool.text ||
-                                  _activeTool == PsTool.verticalText)
-                              : _activeTool == t.tool);
-                      final effIcon = isPenGroup &&
-                              _lastPenSubTool == PsTool.curvature
-                          ? Icons.gesture_rounded
-                          : (isTextGroup &&
-                                  _lastTextSubTool == PsTool.verticalText
-                              ? Icons.text_rotate_vertical_rounded
-                              : t.icon);
-                      final effTip = isPenGroup
-                          ? 'Pen Tool (${_sc('tool_pen')}) & Curvature Tool (${_sc('tool_curvature')}) — Hover / Click for both tools'
-                          : (isTextGroup
-                              ? 'Horizontal Type Tool (${_sc('tool_text')}) & Vertical Type Tool (${_sc('tool_vertical_text')}) — Hover / Click for both'
-                              : '${t.tip} (${t.key})');
+    Widget buildToolButton(({PsTool tool, IconData icon, String tip, String key}) t) {
+      final isPenGroup = t.tool == PsTool.pen;
+      final isTextGroup = t.tool == PsTool.text;
+      final hasFlyout = isPenGroup || isTextGroup;
+      final isActive = isPenGroup
+          ? (_activeTool == PsTool.pen || _activeTool == PsTool.curvature)
+          : (isTextGroup
+              ? (_activeTool == PsTool.text ||
+                  _activeTool == PsTool.verticalText)
+              : _activeTool == t.tool);
+      final effIcon = isPenGroup && _lastPenSubTool == PsTool.curvature
+          ? Icons.gesture_rounded
+          : (isTextGroup && _lastTextSubTool == PsTool.verticalText
+              ? Icons.text_rotate_vertical_rounded
+              : t.icon);
+      final effTip = isPenGroup
+          ? 'Pen Tool (${_sc('tool_pen')}) & Curvature Tool (${_sc('tool_curvature')}) — Hover / Click for both tools'
+          : (isTextGroup
+              ? 'Horizontal Type Tool (${_sc('tool_text')}) & Vertical Type Tool (${_sc('tool_vertical_text')}) — Hover / Click for both'
+              : '${t.tip} (${t.key})');
 
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 4),
-                        child: MouseRegion(
-                          onEnter: (_) {
-                            if (isPenGroup) {
-                              if (!_showPenFlyout || _showTextFlyout) {
-                                setState(() {
-                                  _showPenFlyout = true;
-                                  _showTextFlyout = false;
-                                });
-                              }
-                            } else if (isTextGroup) {
-                              if (!_showTextFlyout || _showPenFlyout) {
-                                setState(() {
-                                  _showTextFlyout = true;
-                                  _showPenFlyout = false;
-                                });
-                              }
-                            } else if (_showPenFlyout || _showTextFlyout) {
-                              setState(() {
-                                _showPenFlyout = false;
-                                _showTextFlyout = false;
-                              });
-                            }
-                          },
-                          child: Tooltip(
-                            message: effTip,
-                            child: GestureDetector(
-                              onSecondaryTap: isPenGroup
-                                  ? () => setState(() {
-                                        _showPenFlyout = !_showPenFlyout;
-                                        _showTextFlyout = false;
-                                      })
-                                  : (isTextGroup
-                                      ? () => setState(() {
-                                            _showTextFlyout = !_showTextFlyout;
-                                            _showPenFlyout = false;
-                                          })
-                                      : null),
-                              child: InkWell(
-                                onTap: () {
-                                  _studioFocusNode.requestFocus();
-                                  if (isPenGroup) {
-                                    _selectTool(_lastPenSubTool, hideFlyout: false);
-                                    setState(() {
-                                      _showPenFlyout = !_showPenFlyout;
-                                      _showTextFlyout = false;
-                                    });
-                                  } else if (isTextGroup) {
-                                    _selectTool(_lastTextSubTool, hideFlyout: false);
-                                    setState(() {
-                                      _showTextFlyout = !_showTextFlyout;
-                                      _showPenFlyout = false;
-                                    });
-                                  } else {
-                                    _selectTool(t.tool);
-                                  }
-                                },
-                                borderRadius: BorderRadius.circular(7),
-                                child: Container(
-                                  width: 38,
-                                  height: 34,
-                                  decoration: BoxDecoration(
-                                    color: isActive
-                                        ? _proAccent.withAlpha(48)
-                                        : Colors.transparent,
-                                    borderRadius: BorderRadius.circular(5),
-                                    border: Border.all(
-                                      color: isActive
-                                          ? _proAccent
-                                          : Colors.transparent,
-                                      width: 1.0,
-                                    ),
-                                  ),
-                                  child: Stack(
-                                    children: [
-                                      Center(
-                                        child: Icon(
-                                          effIcon,
-                                          size: 17.5,
-                                          color: isActive
-                                              ? Colors.white
-                                              : _proTextMuted,
-                                        ),
-                                      ),
-                                      if (hasFlyout)
-                                        const Positioned(
-                                          right: 2.5,
-                                          bottom: 2.5,
-                                          child: Icon(
-                                            Icons.signal_cellular_4_bar_rounded,
-                                            size: 6.5,
-                                            color: Color(0xFF67E8F9),
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
+      final btnW = _toolbarTwoColumns ? 32.0 : 34.0;
+      final btnH = _toolbarTwoColumns ? 30.0 : 30.0;
+
+      return MouseRegion(
+        onEnter: (_) {
+          if (isPenGroup) {
+            if (!_showPenFlyout || _showTextFlyout) {
+              setState(() {
+                _showPenFlyout = true;
+                _showTextFlyout = false;
+              });
+            }
+          } else if (isTextGroup) {
+            if (!_showTextFlyout || _showPenFlyout) {
+              setState(() {
+                _showTextFlyout = true;
+                _showPenFlyout = false;
+              });
+            }
+          } else if (_showPenFlyout || _showTextFlyout) {
+            setState(() {
+              _showPenFlyout = false;
+              _showTextFlyout = false;
+            });
+          }
+        },
+        child: Tooltip(
+          message: effTip,
+          child: GestureDetector(
+            onSecondaryTap: isPenGroup
+                ? () => setState(() {
+                      _showPenFlyout = !_showPenFlyout;
+                      _showTextFlyout = false;
+                    })
+                : (isTextGroup
+                    ? () => setState(() {
+                          _showTextFlyout = !_showTextFlyout;
+                          _showPenFlyout = false;
+                        })
+                    : null),
+            child: InkWell(
+              onTap: () {
+                _studioFocusNode.requestFocus();
+                if (isPenGroup) {
+                  _selectTool(_lastPenSubTool, hideFlyout: false);
+                  setState(() {
+                    _showPenFlyout = !_showPenFlyout;
+                    _showTextFlyout = false;
+                  });
+                } else if (isTextGroup) {
+                  _selectTool(_lastTextSubTool, hideFlyout: false);
+                  setState(() {
+                    _showTextFlyout = !_showTextFlyout;
+                    _showPenFlyout = false;
+                  });
+                } else {
+                  _selectTool(t.tool);
+                }
+              },
+              borderRadius: BorderRadius.circular(5),
+              child: Container(
+                width: btnW,
+                height: btnH,
+                decoration: BoxDecoration(
+                  color: isActive ? _proAccent.withAlpha(48) : Colors.transparent,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(
+                    color: isActive ? _proAccent : Colors.transparent,
+                    width: 1.0,
+                  ),
+                ),
+                child: Stack(
+                  children: [
+                    Center(
+                      child: Icon(
+                        effIcon,
+                        size: 16.5,
+                        color: isActive ? Colors.white : _proTextMuted,
+                      ),
+                    ),
+                    if (hasFlyout)
+                      const Positioned(
+                        right: 2.0,
+                        bottom: 2.0,
+                        child: Icon(
+                          Icons.signal_cellular_4_bar_rounded,
+                          size: 6.0,
+                          color: _proAccentLight,
                         ),
-                      );
-                    }(),
-                ],
+                      ),
+                  ],
+                ),
               ),
             ),
           ),
-          const Divider(height: 10),
+        ),
+      );
+    }
 
-          // Photoshop-style Foreground & Background Swatches
-          // In Mask Mode: Top-Left = BLACK (Hide/Erase), Bottom-Right = WHITE (Reveal/Restore) — Clicking selects that exact mode!
-          SizedBox(
-            width: 40,
-            height: 38,
-            child: Stack(
-              children: [
-                // Background / Reveal Swatch (Bottom-Right)
-                Positioned(
-                  right: 2,
-                  bottom: 2,
-                  child: Tooltip(
-                    message: _editingMask
-                        ? 'Mask WHITE = Reveal / Restore (Click to select Reveal)'
-                        : 'Background Color (${ColorUtils.toHex(_secondaryColor)}) — Click to pick color',
-                    child: InkWell(
-                      onTap: () {
-                        if (_editingMask) {
-                          setState(() {
-                            _maskBrushReveal = true;
-                            _activeTool = PsTool.brush;
-                            _statusText = 'Mask Brush: WHITE (Reveal / Restore)';
-                          });
-                        } else {
-                          _showPsColorPickerDialog(
-                            title: 'Background Color',
-                            initialColor: _secondaryColor,
-                            onPicked: (c) => setState(() {
-                              _secondaryColor = c;
-                              _statusText =
-                                  'Background Color: ${ColorUtils.toHex(c)}';
-                            }),
-                          );
-                        }
-                      },
-                      borderRadius: BorderRadius.circular(4),
-                      child: Container(
-                        width: 23,
-                        height: 23,
-                        decoration: BoxDecoration(
-                          color: _editingMask ? Colors.white : _secondaryColor,
-                          borderRadius: BorderRadius.circular(4),
-                          border: Border.all(
-                            color: (_editingMask && _maskBrushReveal)
-                                ? const Color(0xFF4ADE80)
-                                : Colors.white70,
-                            width: (_editingMask && _maskBrushReveal) ? 2.4 : 1.4,
-                          ),
-                        ),
+    // Authentic Photoshop Swatch Colors:
+    // In Mask Mode, Top-Left (Foreground) is ALWAYS the ACTIVE brush color (Black=Hide OR White=Reveal)
+    // and pressing X / Swap physically moves the active color to the TOP-LEFT Foreground position!
+    final Color fgDisplayColor = _editingMask
+        ? (_maskBrushReveal ? Colors.white : Colors.black)
+        : _activeColor;
+    final Color bgDisplayColor = _editingMask
+        ? (_maskBrushReveal ? Colors.black : Colors.white)
+        : _secondaryColor;
+
+    final double barWidth = _toolbarTwoColumns ? 76.0 : 46.0;
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          width: barWidth,
+          padding: const EdgeInsets.only(top: 3, bottom: 6),
+          decoration: const BoxDecoration(
+            color: _proBgHeader,
+          ),
+          child: Column(
+            children: [
+              // Photoshop Top Double-Chevron Toggle (Switch 1-Column <-> 2-Column Stacked!)
+              Tooltip(
+                message: _toolbarTwoColumns
+                    ? 'Switch to 1-Column Toolbar (or drag edge)'
+                    : 'Expand to 2-Column Stacked Toolbar (show all tools at once!)',
+                child: InkWell(
+                  onTap: () =>
+                      setState(() => _toolbarTwoColumns = !_toolbarTwoColumns),
+                  borderRadius: BorderRadius.circular(3),
+                  child: Container(
+                    height: 16,
+                    margin:
+                        const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: _proBgCard,
+                      borderRadius: BorderRadius.circular(3),
+                      border: Border.all(color: _proBorderSubtle),
+                    ),
+                    child: Center(
+                      child: Icon(
+                        _toolbarTwoColumns
+                            ? Icons.keyboard_double_arrow_left_rounded
+                            : Icons.keyboard_double_arrow_right_rounded,
+                        size: 12,
+                        color: _proTextMuted,
                       ),
                     ),
                   ),
                 ),
+              ),
+              const SizedBox(height: 3),
 
-                // Foreground / Hide Swatch (Top-Left)
-                Positioned(
-                  left: 2,
-                  top: 2,
-                  child: Tooltip(
-                    message: _editingMask
-                        ? 'Mask BLACK = Hide / Erase (Click to select Hide)'
-                        : 'Foreground Color (${ColorUtils.toHex(_activeColor)}) — Click to pick color',
+              // Tools Grid (2-Column Stacked = ALL tools visible with zero scroll! 1-Column = narrow strip)
+              Expanded(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(horizontal: 3),
+                  child: _toolbarTwoColumns
+                      ? Wrap(
+                          spacing: 3,
+                          runSpacing: 3,
+                          alignment: WrapAlignment.center,
+                          children: [
+                            for (final t in tools) buildToolButton(t),
+                          ],
+                        )
+                      : Column(
+                          children: [
+                            for (final t in tools)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 3),
+                                child: buildToolButton(t),
+                              ),
+                          ],
+                        ),
+                ),
+              ),
+              const Divider(height: 8),
+
+              // Authentic Photoshop Overlapping Foreground (Top-Left) & Background (Bottom-Right) Swatches
+              // Pressing X / Swap moves the selected color physically to Top-Left Foreground!
+              SizedBox(
+                width: 40,
+                height: 38,
+                child: Stack(
+                  children: [
+                    // Background Swatch (Bottom-Right, Behind)
+                    Positioned(
+                      right: 2,
+                      bottom: 2,
+                      child: Tooltip(
+                        message: _editingMask
+                            ? (_maskBrushReveal
+                                ? 'Mask BLACK (Hide) — Click or press X to bring to Foreground'
+                                : 'Mask WHITE (Reveal) — Click or press X to bring to Foreground')
+                            : 'Background Color (${ColorUtils.toHex(_secondaryColor)}) — Click to pick color',
+                        child: InkWell(
+                          onTap: () {
+                            if (_editingMask) {
+                              setState(() {
+                                _maskBrushReveal = !_maskBrushReveal;
+                                _activeTool = PsTool.brush;
+                                _statusText = _maskBrushReveal
+                                    ? 'Mask Foreground: WHITE (Reveal / Restore)'
+                                    : 'Mask Foreground: BLACK (Hide / Erase)';
+                              });
+                            } else {
+                              _showPsColorPickerDialog(
+                                title: 'Background Color',
+                                initialColor: _secondaryColor,
+                                onPicked: (c) => setState(() {
+                                  _secondaryColor = c;
+                                  _statusText =
+                                      'Background Color: ${ColorUtils.toHex(c)}';
+                                }),
+                              );
+                            }
+                          },
+                          borderRadius: BorderRadius.circular(4),
+                          child: Container(
+                            width: 22,
+                            height: 22,
+                            decoration: BoxDecoration(
+                              color: bgDisplayColor,
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(
+                                color: Colors.white54,
+                                width: 1.3,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+
+                    // Foreground Swatch (Top-Left, On Top — ALWAYS the active color!)
+                    Positioned(
+                      left: 2,
+                      top: 2,
+                      child: Tooltip(
+                        message: _editingMask
+                            ? (_maskBrushReveal
+                                ? 'Active Mask Brush: WHITE (Reveal) — Press X to swap to Black'
+                                : 'Active Mask Brush: BLACK (Hide / Erase) — Press X to swap to White')
+                            : 'Foreground Color (${ColorUtils.toHex(_activeColor)}) — Click to pick color',
+                        child: InkWell(
+                          onTap: () {
+                            if (_editingMask) {
+                              setState(() {
+                                _activeTool = PsTool.brush;
+                                _statusText = _maskBrushReveal
+                                    ? 'Mask Foreground: WHITE (Reveal / Restore)'
+                                    : 'Mask Foreground: BLACK (Hide / Erase)';
+                              });
+                            } else {
+                              _showPsColorPickerDialog(
+                                title: 'Foreground Color',
+                                initialColor: _activeColor,
+                                onPicked: (c) {
+                                  setState(() {
+                                    _activeColor = c;
+                                    final sel = _selectedLayer;
+                                    if (sel != null && !sel.locked) {
+                                      if (sel.type == 'text') {
+                                        sel.textColor = c;
+                                        sel.textHasGradient = false;
+                                      } else if (sel.type == 'shape') {
+                                        sel.fillColor = c;
+                                      }
+                                    }
+                                    _statusText =
+                                        'Foreground Color: ${ColorUtils.toHex(c)}';
+                                  });
+                                  _scheduleCanvasTick();
+                                },
+                              );
+                            }
+                          },
+                          borderRadius: BorderRadius.circular(4),
+                          child: Container(
+                            width: 23,
+                            height: 23,
+                            decoration: BoxDecoration(
+                              color: fgDisplayColor,
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(
+                                color: _editingMask
+                                    ? _proAccentLight
+                                    : Colors.white,
+                                width: 1.9,
+                              ),
+                              boxShadow: const [
+                                BoxShadow(color: Colors.black87, blurRadius: 4),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 4),
+
+              // Dedicated Photoshop Default (D) & Swap (X) Mini Controls
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Tooltip(
+                    message: 'Default Black & White (${_sc('color_default_bw')})',
                     child: InkWell(
-                      onTap: () {
+                      onTap: () => setState(() {
                         if (_editingMask) {
-                          setState(() {
-                            _maskBrushReveal = false;
-                            _activeTool = PsTool.brush;
-                            _statusText = 'Mask Brush: BLACK (Hide / Erase)';
-                          });
+                          _maskBrushReveal = false;
                         } else {
-                          _showPsColorPickerDialog(
-                            title: 'Foreground Color',
-                            initialColor: _activeColor,
-                            onPicked: (c) => setState(() {
-                              _activeColor = c;
-                              _statusText =
-                                  'Foreground Color: ${ColorUtils.toHex(c)}';
-                            }),
-                          );
+                          _activeColor = const Color(0xFF000000);
+                          _secondaryColor = const Color(0xFFFFFFFF);
                         }
-                      },
+                        _statusText = 'Reset to Default Black & White (D)';
+                      }),
                       borderRadius: BorderRadius.circular(4),
                       child: Container(
-                        width: 23,
-                        height: 23,
+                        width: 19,
+                        height: 17,
+                        alignment: Alignment.center,
                         decoration: BoxDecoration(
-                          color: _editingMask ? Colors.black : _activeColor,
-                          borderRadius: BorderRadius.circular(4),
-                          border: Border.all(
-                            color: (_editingMask && !_maskBrushReveal)
-                                ? const Color(0xFFF59E0B)
-                                : Colors.white,
-                            width: (_editingMask && !_maskBrushReveal) ? 2.4 : 1.7,
-                          ),
-                          boxShadow: const [
-                            BoxShadow(color: Colors.black54, blurRadius: 3),
+                          color: _proBgControl,
+                          borderRadius: BorderRadius.circular(3),
+                          border: Border.all(color: _proBorder),
+                        ),
+                        child: const Stack(
+                          children: [
+                            Positioned(
+                              right: 2.5,
+                              bottom: 2,
+                              child: SizedBox(
+                                width: 7.5,
+                                height: 7.5,
+                                child: ColoredBox(color: Colors.white),
+                              ),
+                            ),
+                            Positioned(
+                              left: 2.5,
+                              top: 2,
+                              child: SizedBox(
+                                width: 7.5,
+                                height: 7.5,
+                                child: ColoredBox(color: Colors.black),
+                              ),
+                            ),
                           ],
                         ),
                       ),
                     ),
                   ),
+                  const SizedBox(width: 4),
+                  Tooltip(
+                    message: 'Swap Foreground & Background (${_sc('color_swap')})',
+                    child: InkWell(
+                      onTap: () => setState(() {
+                        if (_editingMask) {
+                          _maskBrushReveal = !_maskBrushReveal;
+                          _statusText = _maskBrushReveal
+                              ? 'Mask Foreground: WHITE (Reveal)'
+                              : 'Mask Foreground: BLACK (Hide)';
+                        } else {
+                          final tmp = _activeColor;
+                          _activeColor = _secondaryColor;
+                          _secondaryColor = tmp;
+                          _statusText = 'Swapped Foreground & Background Colors (X)';
+                        }
+                      }),
+                      borderRadius: BorderRadius.circular(3),
+                      child: Container(
+                        width: 19,
+                        height: 17,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: _proBgControl,
+                          borderRadius: BorderRadius.circular(3),
+                          border: Border.all(color: _proBorder),
+                        ),
+                        child: const Icon(
+                          Icons.swap_horiz_rounded,
+                          size: 12.5,
+                          color: _proText,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (_editingMask) ...[
+                const SizedBox(height: 3),
+                Text(
+                  _maskBrushReveal ? 'REVEAL' : 'HIDE',
+                  style: TextStyle(
+                    fontSize: 7.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.4,
+                    color: _maskBrushReveal
+                        ? const Color(0xFF4ADE80)
+                        : const Color(0xFFFBBF24),
+                  ),
                 ),
               ],
-            ),
-          ),
-          const SizedBox(height: 4),
-
-          // Dedicated Photoshop Swap (X) & Default Black/White (D) Mini Controls
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Tooltip(
-                message: 'Default Black & White (D)',
-                child: InkWell(
-                  onTap: () => setState(() {
-                    if (_editingMask) {
-                      _maskBrushReveal = false;
-                    } else {
-                      _activeColor = const Color(0xFF000000);
-                      _secondaryColor = const Color(0xFFFFFFFF);
-                    }
-                    _statusText = 'Reset to Default Black & White (D)';
-                  }),
-                  borderRadius: BorderRadius.circular(4),
-                  child: Container(
-                    width: 20,
-                    height: 18,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: th.bgInput,
-                      borderRadius: BorderRadius.circular(4),
-                      border: Border.all(color: th.border),
-                    ),
-                    child: const Stack(
-                      children: [
-                        Positioned(
-                          right: 3,
-                          bottom: 2,
-                          child: SizedBox(
-                            width: 8,
-                            height: 8,
-                            child: ColoredBox(color: Colors.white),
-                          ),
-                        ),
-                        Positioned(
-                          left: 3,
-                          top: 2,
-                          child: SizedBox(
-                            width: 8,
-                            height: 8,
-                            child: ColoredBox(color: Colors.black),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 4),
-              Tooltip(
-                message: 'Swap Foreground & Background Colors (X)',
-                child: InkWell(
-                  onTap: () => setState(() {
-                    if (_editingMask) {
-                      _maskBrushReveal = !_maskBrushReveal;
-                      _statusText = _maskBrushReveal
-                          ? 'Mask Brush: WHITE (Reveal)'
-                          : 'Mask Brush: BLACK (Hide / Erase)';
-                    } else {
-                      final tmp = _activeColor;
-                      _activeColor = _secondaryColor;
-                      _secondaryColor = tmp;
-                      _statusText = 'Swapped Foreground & Background (X)';
-                    }
-                  }),
-                  borderRadius: BorderRadius.circular(4),
-                  child: Container(
-                    width: 20,
-                    height: 18,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: th.bgInput,
-                      borderRadius: BorderRadius.circular(4),
-                      border: Border.all(color: th.border),
-                    ),
-                    child: const Icon(
-                      Icons.swap_horiz_rounded,
-                      size: 13,
-                      color: Color(0xFF67E8F9),
-                    ),
-                  ),
-                ),
-              ),
             ],
           ),
-          const SizedBox(height: 6),
-        ],
-      ),
+        ),
+        // Draggable Right Edge Handle: drag right to expand to 2 columns, drag left to collapse to 1 column!
+        MouseRegion(
+          cursor: SystemMouseCursors.resizeColumn,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onDoubleTap: () =>
+                setState(() => _toolbarTwoColumns = !_toolbarTwoColumns),
+            onHorizontalDragUpdate: (d) {
+              if (d.delta.dx > 2.5 && !_toolbarTwoColumns) {
+                setState(() => _toolbarTwoColumns = true);
+              } else if (d.delta.dx < -2.5 && _toolbarTwoColumns) {
+                setState(() => _toolbarTwoColumns = false);
+              }
+            },
+            child: Container(
+              width: 4,
+              decoration: const BoxDecoration(
+                color: _proBgHeader,
+                border: Border(right: BorderSide(color: _proBorder)),
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -11315,22 +11628,50 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             }
           },
           onPointerDown: (ev) {
+            if (_splitCompareActive &&
+                _beforeCompareImage != null &&
+                (ev.buttons & kPrimaryMouseButton) != 0 &&
+                _viewportSize.width > 40) {
+              final divX = (_splitCompareFracNotifier.value * _viewportSize.width)
+                  .clamp(20.0, _viewportSize.width - 20.0);
+              if ((ev.localPosition.dx - divX).abs() <= 28.0) {
+                _isDraggingSplitDivider = true;
+                _splitCompareFracNotifier.value =
+                    (ev.localPosition.dx / _viewportSize.width)
+                        .clamp(0.02, 0.98);
+                return;
+              }
+            }
             if ((ev.buttons & kPrimaryMouseButton) != 0 &&
                 (_activeTool == PsTool.brush || _activeTool == PsTool.eraser)) {
               _startDirectBrushStroke(ev.localPosition);
             }
           },
           onPointerMove: (ev) {
+            if (_isDraggingSplitDivider && _viewportSize.width > 40) {
+              _splitCompareFracNotifier.value =
+                  (ev.localPosition.dx / _viewportSize.width)
+                      .clamp(0.02, 0.98);
+              return;
+            }
             if (_isDirectBrushing) {
               _moveDirectBrushStroke(ev.localPosition);
             }
           },
           onPointerUp: (_) {
+            if (_isDraggingSplitDivider) {
+              _isDraggingSplitDivider = false;
+              return;
+            }
             if (_isDirectBrushing) {
               _endDirectBrushStroke();
             }
           },
           onPointerCancel: (_) {
+            if (_isDraggingSplitDivider) {
+              _isDraggingSplitDivider = false;
+              return;
+            }
             if (_isDirectBrushing) {
               _endDirectBrushStroke();
             }
@@ -11916,149 +12257,186 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                         ),
                       ),
 
-                    // DRAGGABLE BEFORE / AFTER SPLIT SLIDER OVERLAY ON CANVAS
+                    // BUTTER-SMOOTH 240Hz ZERO-REBUILD BEFORE / AFTER SPLIT SLIDER OVERLAY
                     if (_splitCompareActive && _beforeCompareImage != null)
                       Positioned.fill(
                         child: LayoutBuilder(
                           builder: (_, box) {
-                            final divX = (_splitCompareFrac * box.maxWidth)
-                                .clamp(24.0, box.maxWidth - 24.0);
-                            return Stack(
-                              children: [
-                                // Left Clipped BEFORE Snapshot aligned with live viewport zoom/pan!
-                                Positioned.fill(
-                                  child: IgnorePointer(
-                                    child: ClipRect(
-                                      clipper: _LeftSplitClipper(divX),
-                                      child: Transform.translate(
-                                        offset: Offset(
-                                          (_viewportSize.width / 2) + _panOffset.dx,
-                                          (_viewportSize.height / 2) + _panOffset.dy,
-                                        ),
-                                        child: Transform.scale(
-                                          scale: _zoom,
-                                          alignment: Alignment.topLeft,
-                                          child: Transform.translate(
-                                            offset: Offset(
-                                                -_docWidth / 2.0, -_docHeight / 2.0),
-                                            child: RawImage(
-                                              image: _beforeCompareImage,
-                                              width: _docWidth.toDouble(),
-                                              height: _docHeight.toDouble(),
-                                              fit: BoxFit.fill,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
+                            final beforeLayerWidget = RepaintBoundary(
+                              child: Transform.translate(
+                                offset: Offset(
+                                  (_viewportSize.width / 2) + _panOffset.dx,
+                                  (_viewportSize.height / 2) + _panOffset.dy,
+                                ),
+                                child: Transform.scale(
+                                  scale: _zoom,
+                                  alignment: Alignment.topLeft,
+                                  child: Transform.translate(
+                                    offset: Offset(
+                                        -_docWidth / 2.0, -_docHeight / 2.0),
+                                    child: RawImage(
+                                      image: _beforeCompareImage,
+                                      width: _docWidth.toDouble(),
+                                      height: _docHeight.toDouble(),
+                                      fit: BoxFit.fill,
                                     ),
                                   ),
                                 ),
-                                // Vertical Cyan Split Line & Draggable Handle
-                                Positioned(
-                                  left: divX - 18,
-                                  top: 0,
-                                  bottom: 0,
-                                  width: 36,
-                                  child: MouseRegion(
-                                    cursor: SystemMouseCursors.resizeColumn,
-                                    child: GestureDetector(
-                                      behavior: HitTestBehavior.opaque,
-                                      onHorizontalDragUpdate: (d) {
-                                        setState(() {
-                                          _splitCompareFrac =
-                                              ((divX + d.delta.dx) / box.maxWidth)
-                                                  .clamp(0.05, 0.95);
-                                        });
-                                      },
-                                      child: Stack(
-                                        alignment: Alignment.center,
+                              ),
+                            );
+
+                            return ValueListenableBuilder<double>(
+                              valueListenable: _splitCompareFracNotifier,
+                              child: beforeLayerWidget,
+                              builder: (_, frac, cachedBefore) {
+                                final divX = (frac * box.maxWidth)
+                                    .clamp(20.0, box.maxWidth - 20.0);
+                                return Stack(
+                                  children: [
+                                    // Left Clipped BEFORE Snapshot (GPU-cached child!)
+                                    Positioned.fill(
+                                      child: IgnorePointer(
+                                        child: ClipRect(
+                                          clipper: _LeftSplitClipper(divX),
+                                          child: cachedBefore!,
+                                        ),
+                                      ),
+                                    ),
+                                    // Wide Grab-Zone Vertical Split Line & Handle (driven by zero-lag top Listener!)
+                                    Positioned(
+                                      left: divX - 24,
+                                      top: 0,
+                                      bottom: 0,
+                                      width: 48,
+                                      child: MouseRegion(
+                                        cursor: SystemMouseCursors.resizeColumn,
+                                        child: Stack(
+                                          alignment: Alignment.center,
+                                          children: [
+                                            Container(
+                                              width: 2.0,
+                                              color: _proAccentLight,
+                                            ),
+                                            Container(
+                                              width: 28,
+                                              height: 28,
+                                              decoration: BoxDecoration(
+                                                color: _proBgHeader,
+                                                shape: BoxShape.circle,
+                                                border: Border.all(
+                                                    color: _proAccentLight,
+                                                    width: 2.0),
+                                                boxShadow: const [
+                                                  BoxShadow(
+                                                      color: Colors.black87,
+                                                      blurRadius: 6),
+                                                ],
+                                              ),
+                                              child: const Icon(
+                                                Icons.compare_arrows_rounded,
+                                                size: 15,
+                                                color: Colors.white,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                    // BEFORE Badge + 1-Click Refresh Snapshot Button
+                                    Positioned(
+                                      left: 12,
+                                      top: 10,
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
                                         children: [
                                           Container(
-                                            width: 2.2,
-                                            color: const Color(0xFF22D3EE),
-                                          ),
-                                          Container(
-                                            width: 28,
-                                            height: 28,
+                                            padding: const EdgeInsets.symmetric(
+                                                horizontal: 7, vertical: 3),
                                             decoration: BoxDecoration(
-                                              color: const Color(0xFF0F172A),
-                                              shape: BoxShape.circle,
-                                              border: Border.all(
-                                                  color: const Color(0xFF22D3EE),
-                                                  width: 2),
-                                              boxShadow: const [
-                                                BoxShadow(
-                                                    color: Colors.black87,
-                                                    blurRadius: 6),
-                                              ],
+                                              color: Colors.black.withAlpha(185),
+                                              borderRadius: BorderRadius.circular(5),
                                             ),
-                                            child: const Icon(
-                                              Icons.compare_arrows_rounded,
-                                              size: 16,
-                                              color: Color(0xFF67E8F9),
+                                            child: const Text('BEFORE',
+                                                style: TextStyle(
+                                                    fontSize: 9.5,
+                                                    fontWeight: FontWeight.bold,
+                                                    color: Color(0xFFFDE68A))),
+                                          ),
+                                          const SizedBox(width: 5),
+                                          Tooltip(
+                                            message: 'Snapshot current canvas as Before reference',
+                                            child: InkWell(
+                                              onTap: () =>
+                                                  _captureBeforeCompareSnapshot(),
+                                              borderRadius:
+                                                  BorderRadius.circular(4),
+                                              child: Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                        horizontal: 6,
+                                                        vertical: 3),
+                                                decoration: BoxDecoration(
+                                                  color: Colors.black
+                                                      .withAlpha(185),
+                                                  borderRadius:
+                                                      BorderRadius.circular(4),
+                                                  border: Border.all(
+                                                      color: _proBorder),
+                                                ),
+                                                child: const Text('Set Before',
+                                                    style: TextStyle(
+                                                        fontSize: 8.8,
+                                                        color: _proTextMuted)),
+                                              ),
                                             ),
                                           ),
                                         ],
                                       ),
                                     ),
-                                  ),
-                                ),
-                                Positioned(
-                                  left: 12,
-                                  top: 12,
-                                  child: IgnorePointer(
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(
-                                          horizontal: 7, vertical: 3),
-                                      decoration: BoxDecoration(
-                                        color: Colors.black.withAlpha(185),
-                                        borderRadius: BorderRadius.circular(5),
-                                      ),
-                                      child: const Text('BEFORE',
-                                          style: TextStyle(
-                                              fontSize: 9.5,
-                                              fontWeight: FontWeight.bold,
-                                              color: Color(0xFFFDE68A))),
-                                    ),
-                                  ),
-                                ),
-                                Positioned(
-                                  right: 12,
-                                  top: 12,
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(
-                                            horizontal: 7, vertical: 3),
-                                        decoration: BoxDecoration(
-                                          color: Colors.black.withAlpha(185),
-                                          borderRadius: BorderRadius.circular(5),
-                                        ),
-                                        child: const Text('AFTER',
-                                            style: TextStyle(
-                                                fontSize: 9.5,
-                                                fontWeight: FontWeight.bold,
-                                                color: Color(0xFF4ADE80))),
-                                      ),
-                                      const SizedBox(width: 5),
-                                      InkWell(
-                                        onTap: () => setState(
-                                            () => _splitCompareActive = false),
-                                        child: Container(
-                                          padding: const EdgeInsets.all(3),
-                                          decoration: BoxDecoration(
-                                            color: Colors.black.withAlpha(200),
-                                            shape: BoxShape.circle,
+                                    // AFTER Badge + Close Split Button
+                                    Positioned(
+                                      right: 12,
+                                      top: 10,
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(
+                                                horizontal: 7, vertical: 3),
+                                            decoration: BoxDecoration(
+                                              color: Colors.black.withAlpha(185),
+                                              borderRadius: BorderRadius.circular(5),
+                                            ),
+                                            child: const Text('AFTER',
+                                                style: TextStyle(
+                                                    fontSize: 9.5,
+                                                    fontWeight: FontWeight.bold,
+                                                    color: Color(0xFF4ADE80))),
                                           ),
-                                          child: const Icon(Icons.close_rounded,
-                                              size: 13, color: Colors.white),
-                                        ),
+                                          const SizedBox(width: 5),
+                                          InkWell(
+                                            onTap: () => setState(() {
+                                              _splitCompareActive = false;
+                                              _isDraggingSplitDivider = false;
+                                            }),
+                                            child: Container(
+                                              padding: const EdgeInsets.all(3),
+                                              decoration: BoxDecoration(
+                                                color: Colors.black.withAlpha(200),
+                                                shape: BoxShape.circle,
+                                              ),
+                                              child: const Icon(
+                                                  Icons.close_rounded,
+                                                  size: 13,
+                                                  color: Colors.white),
+                                            ),
+                                          ),
+                                        ],
                                       ),
-                                    ],
-                                  ),
-                                ),
-                              ],
+                                    ),
+                                  ],
+                                );
+                              },
                             );
                           },
                         ),
@@ -12201,7 +12579,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                     ),
                     child: Icon(
                       Icons.straighten_rounded,
-                      size: 12,
+                      size: 8.5,
                       color: _showGuides
                           ? const Color(0xFF22D3EE)
                           : Colors.white38,
@@ -12420,12 +12798,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
         // BOTTOM GUIDE-PULL RULER STRIP (Drag UP from Bottom to pull a Horizontal Guide!)
         SizedBox(
-          height: 16,
+          height: 9,
           child: Row(
             children: [
               Container(
                 width: _rulerThickness,
-                height: 16,
+                height: 9,
                 decoration: BoxDecoration(
                   color: const Color(0xFF1E2433),
                   border: Border(
@@ -12434,7 +12812,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   ),
                 ),
                 child: const Icon(Icons.keyboard_arrow_up_rounded,
-                    size: 11, color: Colors.white38),
+                    size: 8, color: Colors.white38),
               ),
               Expanded(
                 child: Tooltip(
@@ -13624,17 +14002,149 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   ),
                   const SizedBox(height: 6),
 
-                  // Size (pt/px), Line Spacing (Leading), Character Spacing (Tracking), Word Spacing, Box Width
-                  _miniSlider(
-                    'Size (pt)',
-                    curFontSize,
-                    12,
-                    320,
-                    (v) => setState(() {
-                      _defaultFontSize = v;
-                      if (txtL != null) txtL.fontSize = v;
-                    }),
-                    suffix: 'px',
+                  // Unlimited Text Size (8px .. 4000px! Slider up to 1800px + Direct Typing up to 4000px!)
+                  Builder(
+                    builder: (_) {
+                      final fsTxt = curFontSize.round().toString();
+                      if (!_fontSizeFocusNode.hasFocus &&
+                          _fontSizeCtrl.text != fsTxt) {
+                        _fontSizeCtrl.text = fsTxt;
+                      }
+                      void applyFontSize(double nextSize) {
+                        final clamped = nextSize.clamp(8.0, 4000.0);
+                        setState(() {
+                          _defaultFontSize = clamped;
+                          if (txtL != null) {
+                            txtL.fontSize = clamped;
+                            if (txtL.width < clamped * 1.4) {
+                              txtL.width = (clamped * 1.6)
+                                  .clamp(txtL.width, math.max(_docWidth * 2.5, 4500.0));
+                            }
+                            txtL.cachedTextMeasureKey = null;
+                          }
+                        });
+                        _scheduleCanvasTick();
+                      }
+
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              const SizedBox(
+                                width: 62,
+                                child: Text(
+                                  'Size (pt)',
+                                  style: TextStyle(
+                                      fontSize: 9.8, color: _proTextMuted),
+                                ),
+                              ),
+                              Expanded(
+                                child: SliderTheme(
+                                  data: SliderTheme.of(context).copyWith(
+                                    trackHeight: 2.2,
+                                    activeTrackColor: _proAccent,
+                                    inactiveTrackColor: const Color(0xFF3A3E48),
+                                    thumbColor: Colors.white,
+                                    thumbShape: const RoundSliderThumbShape(
+                                        enabledThumbRadius: 4.8),
+                                    overlayShape: const RoundSliderOverlayShape(
+                                        overlayRadius: 9),
+                                  ),
+                                  child: Slider(
+                                    value: curFontSize.clamp(8.0, 1800.0),
+                                    min: 8.0,
+                                    max: 1800.0,
+                                    onChanged: (v) {
+                                      _fontSizeCtrl.text = '${v.round()}';
+                                      applyFontSize(v);
+                                    },
+                                  ),
+                                ),
+                              ),
+                              SizedBox(
+                                width: 58,
+                                height: 24,
+                                child: TextField(
+                                  controller: _fontSizeCtrl,
+                                  focusNode: _fontSizeFocusNode,
+                                  keyboardType: TextInputType.number,
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    fontSize: 10.2,
+                                    fontFamily: 'Consolas',
+                                    color: _proText,
+                                  ),
+                                  decoration: const InputDecoration(
+                                    isDense: true,
+                                    suffixText: 'px',
+                                    suffixStyle: TextStyle(
+                                        fontSize: 8.5, color: _proTextDim),
+                                    contentPadding: EdgeInsets.symmetric(
+                                        horizontal: 4, vertical: 4),
+                                  ),
+                                  onChanged: (val) {
+                                    final parsed = double.tryParse(val.trim());
+                                    if (parsed != null && parsed >= 8) {
+                                      applyFontSize(parsed);
+                                    }
+                                  },
+                                  onSubmitted: (val) {
+                                    final parsed = double.tryParse(val.trim());
+                                    if (parsed != null) applyFontSize(parsed);
+                                    _studioFocusNode.requestFocus();
+                                  },
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 3),
+                          Row(
+                            children: [
+                              for (final pSz in const [48, 120, 300, 700, 1400, 2200])
+                                Expanded(
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 1.5),
+                                    child: InkWell(
+                                      onTap: () {
+                                        _fontSizeCtrl.text = '$pSz';
+                                        applyFontSize(pSz.toDouble());
+                                      },
+                                      borderRadius: BorderRadius.circular(3),
+                                      child: Container(
+                                        height: 19,
+                                        alignment: Alignment.center,
+                                        decoration: BoxDecoration(
+                                          color: (curFontSize - pSz).abs() < 12
+                                              ? _proAccent
+                                              : _proBgControl,
+                                          borderRadius:
+                                              BorderRadius.circular(3),
+                                          border: Border.all(
+                                              color: _proBorderSubtle),
+                                        ),
+                                        child: Text(
+                                          '$pSz',
+                                          style: TextStyle(
+                                            fontSize: 8.4,
+                                            fontFamily: 'Consolas',
+                                            color:
+                                                (curFontSize - pSz).abs() < 12
+                                                    ? Colors.white
+                                                    : _proTextMuted,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                        ],
+                      );
+                    },
                   ),
                   _miniSlider(
                     'Line Space',
@@ -13672,10 +14182,16 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   if (txtL != null)
                     _miniSlider(
                       'Wrap Width',
-                      txtL.width.clamp(120.0, _docWidth.toDouble()),
+                      txtL.width.clamp(120.0, math.max(_docWidth * 2.5, 4500.0)),
                       120.0,
-                      _docWidth.toDouble(),
-                      (v) => setState(() => txtL.width = v),
+                      math.max(_docWidth * 2.5, 4500.0),
+                      (v) {
+                        setState(() {
+                          txtL.width = v;
+                          txtL.cachedTextMeasureKey = null;
+                        });
+                        _scheduleCanvasTick();
+                      },
                       suffix: 'px',
                     ),
 
@@ -16133,14 +16649,50 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                 ),
                               ),
 
-                              // Photoshop Mask Thumbnail
+                              // Photoshop Mask Link/Unlink Chain + Mask Thumbnail (Click Mask -> Press Delete to delete MASK ONLY!)
                               if (l.hasMask && !isGroup) ...[
-                                const SizedBox(width: 4),
+                                const SizedBox(width: 2),
                                 Tooltip(
-                                  message: 'Click to Paint Layer Mask (B)',
+                                  message: l.maskLinked
+                                      ? 'Mask Linked to Layer (Click to Unlink)'
+                                      : 'Mask Unlinked (Click to Re-Link)',
+                                  child: InkWell(
+                                    onTap: () {
+                                      setState(() {
+                                        l.maskLinked = !l.maskLinked;
+                                        _statusText = l.maskLinked
+                                            ? 'Linked Mask to "${l.name}"'
+                                            : 'Unlinked Mask from "${l.name}" — move layer/mask independently!';
+                                      });
+                                    },
+                                    borderRadius: BorderRadius.circular(3),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 1.5, vertical: 2),
+                                      child: Icon(
+                                        l.maskLinked
+                                            ? Icons.link_rounded
+                                            : Icons.link_off_rounded,
+                                        size: _layerRowSizeMode == 0
+                                            ? 10.5
+                                            : 12.0,
+                                        color: l.maskLinked
+                                            ? _proAccentLight
+                                            : _proTextDim,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 2),
+                                Tooltip(
+                                  message:
+                                      'Click to Select Mask (Paint with B • Press Backspace/Trash to delete Mask ONLY!)',
                                   child: GestureDetector(
                                     onTap: () => _handleLayerRowClick(l,
                                         fromMaskThumb: true),
+                                    onSecondaryTapUp: (d) =>
+                                        _showLayerContextMenu(
+                                            l, d.globalPosition),
                                     child: Container(
                                       width:
                                           (thumbSize * 0.88).clamp(13.0, 24.0),
@@ -16153,16 +16705,18 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                         borderRadius: BorderRadius.circular(3),
                                         border: Border.all(
                                           color: (isPrimarySel && _editingMask)
-                                              ? _proAccent
+                                              ? _proAccentLight
                                               : Colors.white54,
                                           width: (isPrimarySel && _editingMask)
-                                              ? 1.8
+                                              ? 2.0
                                               : 0.9,
                                         ),
                                       ),
                                       child: Icon(
                                         Icons.masks_rounded,
-                                        size: 11.5,
+                                        size: _layerRowSizeMode == 0
+                                            ? 9.5
+                                            : 11.5,
                                         color: l.maskInverted
                                             ? Colors.white70
                                             : Colors.black87,
@@ -16784,11 +17338,23 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       : _duplicateSelectedLayer,
                 ),
                 _layerIconBtn(
-                  Icons.delete_outline_rounded,
-                  selCount > 1
-                      ? 'Delete $selCount Selected Layers (Backspace)'
-                      : 'Delete Selected Layer (Backspace)',
-                  selCount == 0 ? null : _deleteSelectedLayers,
+                  (_editingMask && sel != null && sel.hasMask)
+                      ? Icons.layers_clear_outlined
+                      : Icons.delete_outline_rounded,
+                  (_editingMask && sel != null && sel.hasMask)
+                      ? 'Delete Layer Mask ONLY (Keeps "${sel.name}" intact • Backspace)'
+                      : (selCount > 1
+                          ? 'Delete $selCount Selected Layers (Backspace)'
+                          : 'Delete Selected Layer (Backspace)'),
+                  selCount == 0
+                      ? null
+                      : () {
+                          if (_editingMask && sel != null && sel.hasMask) {
+                            _deleteLayerMaskOnly(sel);
+                          } else {
+                            _deleteSelectedLayers();
+                          }
+                        },
                   color: _proDanger,
                 ),
               ],
@@ -17792,24 +18358,205 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           suffix: '%',
         ),
 
-        // Text Color + Stroke Color
+        // Text Color + Outline Color (Explicit Visible Labels + Direct Spectrum Picker + Instant Repaint!)
         Row(
           children: [
             Expanded(
-              child: StudioColorSwatchButton(
-                label: 'Text Color',
-                color: txtL.textColor,
-                onColorPicked: (c) => setState(() => txtL.textColor = c),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'TEXT COLOR',
+                    style: TextStyle(
+                      fontSize: 8.6,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.5,
+                      color: _proAccentLight,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  InkWell(
+                    onTap: () => _showPsColorPickerDialog(
+                      title: 'Text Color',
+                      initialColor: txtL.textColor,
+                      onPicked: (c) {
+                        _pushUndo('Text Color');
+                        setState(() {
+                          txtL.textColor = c;
+                          txtL.textHasGradient = false;
+                          _activeColor = c;
+                          _statusText = 'Text Color: ${ColorUtils.toHex(c)}';
+                        });
+                        _scheduleCanvasTick();
+                      },
+                    ),
+                    borderRadius: BorderRadius.circular(5),
+                    child: Container(
+                      height: 30,
+                      padding: const EdgeInsets.symmetric(horizontal: 7),
+                      decoration: BoxDecoration(
+                        color: _proBgHeader,
+                        borderRadius: BorderRadius.circular(5),
+                        border: Border.all(color: _proAccent.withAlpha(130)),
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 17,
+                            height: 17,
+                            decoration: BoxDecoration(
+                              color: txtL.textColor,
+                              borderRadius: BorderRadius.circular(3),
+                              border: Border.all(color: Colors.white54),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              ColorUtils.toHex(txtL.textColor).toUpperCase(),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 9.8,
+                                fontFamily: 'Consolas',
+                                color: _proText,
+                              ),
+                            ),
+                          ),
+                          const Icon(Icons.colorize_rounded,
+                              size: 13, color: _proAccentLight),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
-            const SizedBox(width: 5),
+            const SizedBox(width: 6),
             Expanded(
-              child: StudioColorSwatchButton(
-                label: 'Stroke',
-                color: txtL.strokeColor,
-                onColorPicked: (c) => setState(() => txtL.strokeColor = c),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    txtL.strokeWidth > 0.2
+                        ? 'OUTLINE COLOR'
+                        : 'OUTLINE (0px)',
+                    style: const TextStyle(
+                      fontSize: 8.6,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.5,
+                      color: _proTextMuted,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  InkWell(
+                    onTap: () => _showPsColorPickerDialog(
+                      title: 'Outline / Stroke Color',
+                      initialColor: txtL.strokeColor,
+                      onPicked: (c) {
+                        _pushUndo('Outline Color');
+                        setState(() {
+                          txtL.strokeColor = c;
+                          if (txtL.strokeWidth < 0.5) {
+                            txtL.strokeWidth = 3.0;
+                          }
+                          _statusText =
+                              'Outline Color: ${ColorUtils.toHex(c)} (${txtL.strokeWidth.round()}px)';
+                        });
+                        _scheduleCanvasTick();
+                      },
+                    ),
+                    borderRadius: BorderRadius.circular(5),
+                    child: Container(
+                      height: 30,
+                      padding: const EdgeInsets.symmetric(horizontal: 7),
+                      decoration: BoxDecoration(
+                        color: _proBgHeader,
+                        borderRadius: BorderRadius.circular(5),
+                        border: Border.all(color: _proBorder),
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 17,
+                            height: 17,
+                            decoration: BoxDecoration(
+                              color: txtL.strokeColor,
+                              borderRadius: BorderRadius.circular(3),
+                              border: Border.all(color: Colors.white54),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              ColorUtils.toHex(txtL.strokeColor).toUpperCase(),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 9.8,
+                                fontFamily: 'Consolas',
+                                color: _proText,
+                              ),
+                            ),
+                          ),
+                          const Icon(Icons.border_color_rounded,
+                              size: 12.5, color: _proTextMuted),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
+          ],
+        ),
+        const SizedBox(height: 5),
+        // 1-Click Quick Text Color Swatches
+        Row(
+          children: [
+            for (final sw in const [
+              Color(0xFFFFFFFF),
+              Color(0xFF000000),
+              Color(0xFF981919),
+              Color(0xFFEF4444),
+              Color(0xFFFACC15),
+              Color(0xFF22C55E),
+              Color(0xFF06B6D4),
+              Color(0xFF3B82F6),
+              Color(0xFFA855F7),
+              Color(0xFFF97316),
+            ])
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 1.5),
+                  child: InkWell(
+                    onTap: () {
+                      _pushUndo('Text Color');
+                      setState(() {
+                        txtL.textColor = sw;
+                        txtL.textHasGradient = false;
+                        _activeColor = sw;
+                        _statusText = 'Text Color: ${ColorUtils.toHex(sw)}';
+                      });
+                      _scheduleCanvasTick();
+                    },
+                    borderRadius: BorderRadius.circular(3),
+                    child: Container(
+                      height: 17,
+                      decoration: BoxDecoration(
+                        color: sw,
+                        borderRadius: BorderRadius.circular(3),
+                        border: Border.all(
+                          color: txtL.textColor.value == sw.value
+                              ? _proAccentLight
+                              : Colors.white30,
+                          width: txtL.textColor.value == sw.value ? 1.8 : 0.8,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
           ],
         ),
         const SizedBox(height: 4),
@@ -18704,7 +19451,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                         tabBtn(0, 'Props'),
                         tabBtn(1, 'Styles'),
                         tabBtn(2, 'AI'),
-                        tabBtn(3, 'Cutout'),
+                        tabBtn(6, 'Stock'),
+                        tabBtn(3, 'Cut'),
                         tabBtn(4, 'Color'),
                         tabBtn(5, 'Batch'),
                         Tooltip(
@@ -18740,7 +19488,16 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                       ? _buildRightCutoutTab(th)
                                       : _rightPanelTab == 4
                                           ? _buildRightColorTab(th)
-                                          : _buildRightBatchAndExportTab(th),
+                                          : _rightPanelTab == 6
+                                              ? ImageStudioStockPanel(
+                                                  onAddToCanvas: (localPath) =>
+                                                      _importImageFileAsLayer(
+                                                    localPath,
+                                                    matchCanvasIfEmpty: false,
+                                                  ),
+                                                  onStatus: _setStatus,
+                                                )
+                                              : _buildRightBatchAndExportTab(th),
                     ),
                   ),
                 ],
@@ -18793,6 +19550,19 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       _showPropsPanel = false;
                     } else {
                       _rightPanelTab = 2;
+                      _showPropsPanel = true;
+                    }
+                  }),
+                ),
+                dockIconBtn(
+                  icon: Icons.photo_library_outlined,
+                  tip: 'Free Stock Photos, PNGs & Icons',
+                  active: _showPropsPanel && _rightPanelTab == 6,
+                  onTap: () => setState(() {
+                    if (_showPropsPanel && _rightPanelTab == 6) {
+                      _showPropsPanel = false;
+                    } else {
+                      _rightPanelTab = 6;
                       _showPropsPanel = true;
                     }
                   }),
@@ -18900,7 +19670,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   // Photoshop Flyout Sub-Menu for Pen Tool (P) + Curvature Tool (Shift+P)
                   if (_showPenFlyout)
                     Positioned(
-                      left: 56,
+                      left: _toolbarTwoColumns ? 82 : 52,
                       top: 152,
                       child: MouseRegion(
                         onExit: (_) => setState(() => _showPenFlyout = false),
@@ -19024,7 +19794,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   // Photoshop Flyout Sub-Menu for Horizontal Type Tool (T) + Vertical Type Tool (Shift+T)
                   if (_showTextFlyout)
                     Positioned(
-                      left: 56,
+                      left: _toolbarTwoColumns ? 82 : 52,
                       top: 266,
                       child: MouseRegion(
                         onExit: (_) => setState(() => _showTextFlyout = false),
@@ -19641,7 +20411,7 @@ class _PsDocumentPainter extends CustomPainter {
         minWidth: (!l.isVertical && l.textAlign == TextAlign.justify)
             ? l.width
             : 0,
-        maxWidth: math.max(40.0, l.width),
+        maxWidth: math.max(effSize * 1.45, math.max(40.0, l.width)),
       );
     return finish(Size(
       math.max(40.0, (tp.width + padX) * sc),
@@ -19839,7 +20609,7 @@ class _PsDocumentPainter extends CustomPainter {
       textDirection: l.isRtl ? TextDirection.rtl : TextDirection.ltr,
     )..layout(
         minWidth: (!l.isVertical && effAlign == TextAlign.justify) ? l.width : 0,
-        maxWidth: math.max(40.0, l.width),
+        maxWidth: math.max(effSize * 1.45, math.max(40.0, l.width)),
       );
 
     final off = Offset(-measureTp.width / 2, -measureTp.height / 2);
@@ -19876,7 +20646,7 @@ class _PsDocumentPainter extends CustomPainter {
           textDirection: l.isRtl ? TextDirection.rtl : TextDirection.ltr,
         )..layout(
             minWidth: (!l.isVertical && effAlign == TextAlign.justify) ? l.width : 0,
-            maxWidth: math.max(40.0, l.width),
+            maxWidth: math.max(effSize * 1.45, math.max(40.0, l.width)),
           );
         glowTp.paint(canvas, off);
       }
@@ -19899,7 +20669,7 @@ class _PsDocumentPainter extends CustomPainter {
         textDirection: l.isRtl ? TextDirection.rtl : TextDirection.ltr,
       )..layout(
           minWidth: (!l.isVertical && effAlign == TextAlign.justify) ? l.width : 0,
-          maxWidth: math.max(40.0, l.width),
+          maxWidth: math.max(effSize * 1.45, math.max(40.0, l.width)),
         );
       strokeTp.paint(canvas, off);
     }
@@ -19928,7 +20698,7 @@ class _PsDocumentPainter extends CustomPainter {
         textDirection: l.isRtl ? TextDirection.rtl : TextDirection.ltr,
       )..layout(
           minWidth: (!l.isVertical && effAlign == TextAlign.justify) ? l.width : 0,
-          maxWidth: math.max(40.0, l.width),
+          maxWidth: math.max(effSize * 1.45, math.max(40.0, l.width)),
         );
       gradTp.paint(canvas, off);
     } else {
@@ -21189,13 +21959,14 @@ class _PsRulerPainter extends CustomPainter {
         if (compactBottom) {
           canvas.drawLine(
             Offset(pos, 0),
-            Offset(pos, isMajor ? 8 : (isHalf ? 5 : 3)),
+            Offset(pos, isMajor ? 5.5 : (isHalf ? 3.5 : 2.0)),
             pTick,
           );
         } else {
+          final h = size.height;
           canvas.drawLine(
-            Offset(pos, isMajor ? 4 : (isHalf ? 11 : 15)),
-            Offset(pos, size.height),
+            Offset(pos, isMajor ? 1.5 : (isHalf ? h - 5.0 : h - 3.0)),
+            Offset(pos, h),
             pTick,
           );
           if (isMajor) {
@@ -21203,20 +21974,21 @@ class _PsRulerPainter extends CustomPainter {
               text: TextSpan(
                 text: '${d.round()}',
                 style: const TextStyle(
-                  fontSize: 8.5,
+                  fontSize: 6.8,
                   fontFamily: 'Consolas',
-                  color: Colors.white70,
+                  color: Colors.white60,
                 ),
               ),
               textDirection: TextDirection.ltr,
             )..layout();
-            tp.paint(canvas, Offset(pos + 3, 2));
+            tp.paint(canvas, Offset(pos + 2, 0.5));
           }
         }
       } else {
+        final w = size.width;
         canvas.drawLine(
-          Offset(isMajor ? 4 : (isHalf ? 11 : 15), pos),
-          Offset(size.width, pos),
+          Offset(isMajor ? 1.5 : (isHalf ? w - 5.0 : w - 3.0), pos),
+          Offset(w, pos),
           pTick,
         );
         if (isMajor) {
@@ -21224,15 +21996,15 @@ class _PsRulerPainter extends CustomPainter {
             text: TextSpan(
               text: '${d.round()}',
               style: const TextStyle(
-                fontSize: 8.0,
+                fontSize: 6.5,
                 fontFamily: 'Consolas',
-                color: Colors.white70,
+                color: Colors.white60,
               ),
             ),
             textDirection: TextDirection.ltr,
           )..layout();
           canvas.save();
-          canvas.translate(2, pos + tp.width + 3);
+          canvas.translate(1.0, pos + tp.width + 2);
           canvas.rotate(-math.pi / 2);
           tp.paint(canvas, Offset.zero);
           canvas.restore();
