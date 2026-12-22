@@ -877,6 +877,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   // AI Image Studio, Contextual Bar, Natural-Language Command Bar & Split Compare State
   bool _showAiCommandBar = true;
+  bool _showContextualBar = true;
   bool _splitCompareActive = false;
   double _splitCompareFrac = 0.50;
   ui.Image? _beforeCompareImage;
@@ -1665,9 +1666,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   /// - Ctrl / Cmd + Click: toggles individual layer in/out of multi-selection
   /// - Normal Click: selects single layer & updates anchor
   void _handleLayerRowClick(PsLayer layer, {bool fromMaskThumb = false}) {
-    final isShift = HardwareKeyboard.instance.isShiftPressed;
+    final pressed = HardwareKeyboard.instance.logicalKeysPressed;
+    final isShift = HardwareKeyboard.instance.isShiftPressed ||
+        pressed.contains(LogicalKeyboardKey.shiftLeft) ||
+        pressed.contains(LogicalKeyboardKey.shiftRight);
     final isCtrl = HardwareKeyboard.instance.isControlPressed ||
-        HardwareKeyboard.instance.isMetaPressed;
+        HardwareKeyboard.instance.isMetaPressed ||
+        pressed.contains(LogicalKeyboardKey.controlLeft) ||
+        pressed.contains(LogicalKeyboardKey.controlRight);
     final isGroup = layer.type == 'group';
 
     setState(() {
@@ -1683,7 +1689,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           for (int k = lo; k <= hi; k++) {
             _selectedLayerIds.add(rows[k].layer.id);
           }
-          _setSingleLayerSelection(layer.id);
+          // Keep full range in _selectedLayerIds and preserve original anchor!
+          _selectedLayerId = layer.id;
+          _layerSelectionAnchorId ??= anchorId;
           _editingMask = false;
           _statusText =
               'Selected ${_selectedLayerIds.length} layers (Press Backspace / Delete to remove)';
@@ -1702,7 +1710,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           }
         } else {
           _selectedLayerIds.add(layer.id);
-          _setSingleLayerSelection(layer.id);
+          // Do NOT clear _selectedLayerIds — keep multi-selection intact!
+          _selectedLayerId = layer.id;
           _layerSelectionAnchorId = layer.id;
         }
         _editingMask = false;
@@ -6912,7 +6921,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         child: Container(
           height: 28,
           padding: const EdgeInsets.symmetric(horizontal: 8),
-          alignment: Alignment.center,
           decoration: BoxDecoration(
             color: danger
                 ? _proDanger.withAlpha(38)
@@ -6924,7 +6932,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   : (active ? _proAccent : _proBorder),
             ),
           ),
-          child: child,
+          child: Center(widthFactor: 1.0, child: child),
         ),
       );
       return tip == null ? w : Tooltip(message: tip, child: w);
@@ -8427,14 +8435,45 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                         ),
                       ),
 
-                    // PHOTOSHOP-STYLE CONTEXTUAL FLOATING AI TASKBAR
+                    // SIMPLE MINIMAL CONTEXTUAL TASKBAR (Collapsible in 1 click)
                     if (_layers.isNotEmpty)
                       Positioned(
                         left: 12,
                         right: 12,
-                        bottom: 38,
+                        bottom: 36,
                         child: Center(
-                          child: _buildContextualFloatingAiBar(th),
+                          child: _showContextualBar
+                              ? SingleChildScrollView(
+                                  scrollDirection: Axis.horizontal,
+                                  child: _buildContextualFloatingAiBar(th),
+                                )
+                              : InkWell(
+                                  onTap: () =>
+                                      setState(() => _showContextualBar = true),
+                                  borderRadius: BorderRadius.circular(5),
+                                  child: Container(
+                                    height: 24,
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 8),
+                                    decoration: BoxDecoration(
+                                      color: _proBgHeader.withAlpha(220),
+                                      borderRadius: BorderRadius.circular(5),
+                                      border: Border.all(color: _proBorder),
+                                    ),
+                                    child: const Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(Icons.tune_rounded,
+                                            size: 12, color: _proTextMuted),
+                                        SizedBox(width: 4),
+                                        Text('Quick Actions',
+                                            style: TextStyle(
+                                                fontSize: 9.5,
+                                                color: _proTextMuted)),
+                                      ],
+                                    ),
+                                  ),
+                                ),
                         ),
                       ),
 
@@ -11645,15 +11684,17 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       child: Container(
                         height: 20,
                         padding: const EdgeInsets.symmetric(horizontal: 6),
-                        alignment: Alignment.center,
                         decoration: BoxDecoration(
                           color: _proBgControl,
                           borderRadius: BorderRadius.circular(4),
                           border: Border.all(color: _proBorder),
                         ),
-                        child: const Text(
-                          'All',
-                          style: TextStyle(fontSize: 9, color: _proTextMuted),
+                        child: const Center(
+                          widthFactor: 1.0,
+                          child: Text(
+                            'All',
+                            style: TextStyle(fontSize: 9, color: _proTextMuted),
+                          ),
                         ),
                       ),
                     ),
@@ -11863,9 +11904,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                         );
                       }
 
-                      return InkWell(
+                      return GestureDetector(
+                        behavior: HitTestBehavior.opaque,
                         onTap: () => _handleLayerRowClick(l),
-                        borderRadius: BorderRadius.circular(5),
                         child: Container(
                           margin: EdgeInsets.only(
                             bottom: 3,
@@ -12265,6 +12306,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     );
   }
 
+  /// Simple, Minimal Photoshop-Style Contextual Task Bar (2–3 key actions + ⋯ More + × Hide)
   Widget _buildContextualFloatingAiBar(StudioThemePalette th) {
     final hasSelection = (_selectionRect != null &&
             _selectionRect!.width.abs() > 4 &&
@@ -12273,33 +12315,30 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     final sel = _selectedLayer;
     final isText = sel != null && sel.type == 'text';
 
-    Widget actionPill(String label, IconData icon, VoidCallback? onTap,
+    Widget btn(String label, IconData icon, VoidCallback? onTap,
         {bool primary = false}) {
       return InkWell(
         onTap: _isBusy ? null : onTap,
-        borderRadius: BorderRadius.circular(5),
+        borderRadius: BorderRadius.circular(4),
         child: Container(
-          height: 26,
-          padding: const EdgeInsets.symmetric(horizontal: 9),
-          alignment: Alignment.center,
+          height: 24,
+          padding: const EdgeInsets.symmetric(horizontal: 8),
           decoration: BoxDecoration(
-            color: primary ? _proAccent : _proBgControl,
-            borderRadius: BorderRadius.circular(5),
-            border: Border.all(
-              color: primary ? _proAccent : _proBorder,
-            ),
+            color: primary ? _proAccent : Colors.transparent,
+            borderRadius: BorderRadius.circular(4),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Icon(icon,
-                  size: 13, color: primary ? Colors.white : _proTextMuted),
+                  size: 12.5, color: primary ? Colors.white : _proTextMuted),
               const SizedBox(width: 5),
               Text(
                 label,
                 style: TextStyle(
-                  fontSize: 10,
-                  fontWeight: FontWeight.w600,
+                  fontSize: 10.2,
+                  fontWeight: primary ? FontWeight.w600 : FontWeight.w500,
                   color: primary ? Colors.white : _proText,
                 ),
               ),
@@ -12309,61 +12348,145 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       );
     }
 
+    Widget vSep() => Container(
+          width: 1,
+          height: 14,
+          margin: const EdgeInsets.symmetric(horizontal: 3),
+          color: _proBorder,
+        );
+
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+      height: 32,
+      padding: const EdgeInsets.symmetric(horizontal: 5),
       decoration: BoxDecoration(
         color: _proBgHeader.withAlpha(242),
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(6),
         border: Border.all(color: _proBorder),
         boxShadow: const [
           BoxShadow(
-              color: Colors.black54, blurRadius: 12, offset: Offset(0, 4)),
+              color: Colors.black45, blurRadius: 10, offset: Offset(0, 3)),
         ],
       ),
-      child: Wrap(
-        spacing: 5,
-        runSpacing: 4,
-        crossAxisAlignment: WrapCrossAlignment.center,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
         children: [
           if (hasSelection) ...[
-            actionPill('Generative Fill', Icons.auto_awesome_rounded,
+            btn('Gen Fill', Icons.auto_awesome_outlined,
                 _handleAiGenerativeFill,
                 primary: true),
-            actionPill('Magic Erase', Icons.auto_fix_normal_rounded,
-                _handleAiMagicEraser),
-            actionPill('Mask Selection', Icons.masks_outlined,
+            vSep(),
+            btn('Erase', Icons.auto_fix_normal_outlined, _handleAiMagicEraser),
+            btn('Mask', Icons.masks_outlined,
                 () => _applyPathOrSelectionAsMask(keepInside: true)),
           ] else if (isText) ...[
-            actionPill('AI Titles', Icons.auto_awesome_rounded,
-                _handleAiThumbnailAssistant,
-                primary: true),
-            actionPill('Behind Subject', Icons.flip_to_back_rounded,
+            btn(
+              'Edit Text',
+              Icons.edit_outlined,
+              () => _openInlineCanvasTextEditor(sel, selectAll: true),
+              primary: true,
+            ),
+            vSep(),
+            btn('Behind Subject', Icons.flip_to_back_rounded,
                 _handleAiTextBehindSubject),
-            actionPill(
-              'Auto Contrast',
-              Icons.contrast_rounded,
-              () => setState(() {
-                sel.textColor = const Color(0xFFFACC15);
-                sel.strokeColor = Colors.black;
-                sel.strokeWidth = 6.0;
-                sel.dropShadowEnabled = true;
-              }),
+            PopupMenuButton<String>(
+              tooltip: 'More Text Actions',
+              color: _proBgPanel,
+              onSelected: (v) {
+                if (v == 'titles') _handleAiThumbnailAssistant();
+                if (v == 'contrast') {
+                  setState(() {
+                    sel.textColor = const Color(0xFFFACC15);
+                    sel.strokeColor = Colors.black;
+                    sel.strokeWidth = 6.0;
+                    sel.dropShadowEnabled = true;
+                  });
+                }
+              },
+              itemBuilder: (_) => const [
+                PopupMenuItem(
+                  value: 'titles',
+                  height: 30,
+                  child: Text('AI Viral Titles',
+                      style: TextStyle(fontSize: 11, color: _proText)),
+                ),
+                PopupMenuItem(
+                  value: 'contrast',
+                  height: 30,
+                  child: Text('Auto High Contrast',
+                      style: TextStyle(fontSize: 11, color: _proText)),
+                ),
+              ],
+              child: const SizedBox(
+                width: 24,
+                height: 24,
+                child: Icon(Icons.more_horiz_rounded,
+                    size: 15, color: _proTextMuted),
+              ),
             ),
           ] else ...[
-            actionPill('Remove BG', Icons.auto_fix_high_rounded,
+            btn('Remove BG', Icons.auto_fix_high_rounded,
                 _handleRemoveBackgroundOnSelected,
                 primary: true),
-            actionPill('Smart Select', Icons.ads_click_rounded,
+            vSep(),
+            btn('Select Subject', Icons.ads_click_rounded,
                 _handleAiSmartSelect),
-            actionPill('Upscale 2x', Icons.hd_outlined,
-                () => _handleAiUpscale(2)),
-            actionPill('Text Behind', Icons.flip_to_back_rounded,
-                _handleAiTextBehindSubject),
-            actionPill('Relight', Icons.wb_sunny_outlined,
-                _handleAiLowLightRelight),
-            actionPill('Studio BG', Icons.wallpaper_outlined,
-                _handleAiStudioBackground),
+            PopupMenuButton<String>(
+              tooltip: 'More AI Tools',
+              color: _proBgPanel,
+              onSelected: (v) {
+                if (v == 'upscale2') _handleAiUpscale(2);
+                if (v == 'behind') _handleAiTextBehindSubject();
+                if (v == 'relight') _handleAiLowLightRelight();
+                if (v == 'studiobg') _handleAiStudioBackground();
+              },
+              itemBuilder: (_) => const [
+                PopupMenuItem(
+                  value: 'upscale2',
+                  height: 30,
+                  child: Text('Upscale 2x (HD)',
+                      style: TextStyle(fontSize: 11, color: _proText)),
+                ),
+                PopupMenuItem(
+                  value: 'relight',
+                  height: 30,
+                  child: Text('Auto Studio Relight',
+                      style: TextStyle(fontSize: 11, color: _proText)),
+                ),
+                PopupMenuItem(
+                  value: 'behind',
+                  height: 30,
+                  child: Text('Text Behind Subject',
+                      style: TextStyle(fontSize: 11, color: _proText)),
+                ),
+                PopupMenuItem(
+                  value: 'studiobg',
+                  height: 30,
+                  child: Text('Generate Studio BG',
+                      style: TextStyle(fontSize: 11, color: _proText)),
+                ),
+              ],
+              child: const SizedBox(
+                width: 24,
+                height: 24,
+                child: Icon(Icons.more_horiz_rounded,
+                    size: 15, color: _proTextMuted),
+              ),
+            ),
           ],
+          vSep(),
+          Tooltip(
+            message: 'Hide Contextual Bar',
+            child: InkWell(
+              onTap: () => setState(() => _showContextualBar = false),
+              borderRadius: BorderRadius.circular(4),
+              child: const SizedBox(
+                width: 22,
+                height: 22,
+                child: Icon(Icons.close_rounded,
+                    size: 13.5, color: _proTextDim),
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -12414,15 +12537,17 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                 child: Container(
                   height: 24,
                   padding: const EdgeInsets.symmetric(horizontal: 8),
-                  alignment: Alignment.center,
                   decoration: BoxDecoration(
                     color: _proBgControl,
                     borderRadius: BorderRadius.circular(4),
                     border: Border.all(color: _proBorder),
                   ),
-                  child: Text(
-                    chip.$1,
-                    style: const TextStyle(fontSize: 9.5, color: _proTextMuted),
+                  child: Center(
+                    widthFactor: 1.0,
+                    child: Text(
+                      chip.$1,
+                      style: const TextStyle(fontSize: 9.5, color: _proTextMuted),
+                    ),
                   ),
                 ),
               ),
@@ -12902,7 +13027,25 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                               ),
                             ),
                             const SizedBox(width: 5),
-                            if (installed)
+                            if (m.isBuiltIn)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: _proBgControl,
+                                  borderRadius: BorderRadius.circular(4),
+                                  border: Border.all(color: _proBorder),
+                                ),
+                                child: const Text(
+                                  'Ready',
+                                  style: TextStyle(
+                                    fontSize: 8.8,
+                                    fontWeight: FontWeight.w600,
+                                    color: Color(0xFF4ADE80),
+                                  ),
+                                ),
+                              )
+                            else if (installed)
                               InkWell(
                                 onTap: () {
                                   AiImageService.deleteModel(m.id);
