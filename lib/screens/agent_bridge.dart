@@ -149,6 +149,7 @@ extension AgentBridge on _HomeScreenState {
   void _openAgent() {
     showDialog(
       context: context,
+      barrierColor: Colors.transparent,
       builder: (_) => AgentPanel(tools: _agentTools(), readState: _agentState),
     );
   }

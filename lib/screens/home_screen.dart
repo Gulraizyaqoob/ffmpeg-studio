@@ -17527,11 +17527,6 @@ class _HomeScreenState extends State<HomeScreen>
       child: Builder(builder: (context) {
         final th = StudioTheme.current;
         return Scaffold(
-          floatingActionButton: FloatingActionButton.extended(
-            onPressed: _openAgent,
-            icon: const Icon(Icons.smart_toy),
-            label: const Text('Agent'),
-          ),
         backgroundColor: th.bgBase,
         appBar: _isFullScreen
             ? null
@@ -17923,6 +17918,11 @@ class _HomeScreenState extends State<HomeScreen>
 
                       const SizedBox(width: 8),
 
+                      IconButton(
+                        tooltip: 'AI Editing Agent',
+                        icon: const Icon(Icons.smart_toy, size: 18),
+                        onPressed: _openAgent,
+                      ),
                       // 3-Theme Live Switcher (Obsidian Pro / Premiere Graphite / Midnight Neon)
                       PopupMenuButton<String>(
                         tooltip: 'Switch Studio Theme (${th.name})',
