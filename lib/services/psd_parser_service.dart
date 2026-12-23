@@ -767,7 +767,13 @@ class PsdParserService {
       // ZIP (2 = no prediction, 3 = horizontal difference prediction)
       if (pos >= end) return null;
       final compressed = Uint8List.sublistView(bytes, pos, end);
-      final inflated = Uint8List.fromList(ZLibDecoder().decodeBytes(compressed));
+      List<int> decodedZip;
+      try {
+        decodedZip = ZLibDecoder().convert(compressed);
+      } catch (_) {
+        decodedZip = ZLibDecoder(raw: true).convert(compressed);
+      }
+      final inflated = Uint8List.fromList(decodedZip);
       if (inflated.length < expectedLen) {
         rawPlane = Uint8List(expectedLen);
         rawPlane.setRange(0, inflated.length, inflated);
