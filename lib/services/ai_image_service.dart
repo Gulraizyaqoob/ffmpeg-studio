@@ -462,6 +462,7 @@ class AiImageService {
   static int _cancelGeneration = 0;
   static final Set<Process> _activeProcesses = <Process>{};
   static final Set<HttpClient> _activeHttpClients = <HttpClient>{};
+  static final Set<Completer<void>> _activeCancelCompleters = <Completer<void>>{};
   static String? lastGeminiImageError;
   static String? lastCloudFallbackError;
   static String? _discoveredModelsKey;
@@ -498,9 +499,48 @@ class AiImageService {
     _cancelRequested = false;
   }
 
+  static Future<void> _delayCancelable(Duration duration, int cancelToken) async {
+    if (_isCancelledFor(cancelToken)) return;
+    final comp = Completer<void>();
+    _activeCancelCompleters.add(comp);
+    try {
+      await Future.any<void>([
+        Future<void>.delayed(duration),
+        comp.future,
+      ]);
+    } finally {
+      _activeCancelCompleters.remove(comp);
+    }
+  }
+
+  static void _cancelAiHordeJobBestEffort(String jobId) {
+    if (jobId.isEmpty) return;
+    Future<void>(() async {
+      final c = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+      try {
+        final req = await c
+            .deleteUrl(Uri.parse('https://stablehorde.net/api/v2/generate/status/$jobId'))
+            .timeout(const Duration(seconds: 6));
+        req.headers.set('Client-Agent', 'FFmpegStudioPro:2.0:desktop');
+        final resp = await req.close().timeout(const Duration(seconds: 6));
+        await resp.drain<void>();
+      } catch (_) {
+      } finally {
+        try {
+          c.close(force: true);
+        } catch (_) {}
+      }
+    });
+  }
+
   static void cancelActiveTask() {
     _cancelRequested = true;
     _cancelGeneration++;
+    final comps = List<Completer<void>>.from(_activeCancelCompleters);
+    _activeCancelCompleters.clear();
+    for (final c in comps) {
+      if (!c.isCompleted) c.complete();
+    }
     final clients = List<HttpClient>.from(_activeHttpClients);
     _activeHttpClients.clear();
     for (final c in clients) {
@@ -1409,9 +1449,10 @@ class AiImageService {
       }
 
       bool isDone = false;
+      try {
       for (int attempt = 0; attempt < 60; attempt++) {
         if (_isCancelledFor(cancelToken)) throw Exception('AI Horde generation cancelled.');
-        await Future<void>.delayed(const Duration(seconds: 3));
+        await _delayCancelable(const Duration(seconds: 3), cancelToken);
         if (_isCancelledFor(cancelToken)) throw Exception('AI Horde generation cancelled.');
 
         final chkReq = await client
@@ -1440,7 +1481,13 @@ class AiImageService {
           );
         }
       }
+      } finally {
+        if (!isDone && _isCancelledFor(cancelToken)) {
+          _cancelAiHordeJobBestEffort(jobId);
+        }
+      }
       if (!isDone) {
+        _cancelAiHordeJobBestEffort(jobId);
         throw Exception('AI Horde timed out waiting for a free worker.');
       }
 
