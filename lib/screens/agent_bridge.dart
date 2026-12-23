@@ -1,0 +1,155 @@
+// ignore_for_file: invalid_use_of_protected_member
+part of 'home_screen.dart';
+
+extension AgentBridge on _HomeScreenState {
+  String _agentState() {
+    final b = StringBuffer('Playhead: $_currentSec\nClips:\n');
+    for (final c in _clips) {
+      b.writeln('${c.name}: start ${c.startSec}, length ${c.durationSec}');
+    }
+    b.writeln('Captions:');
+    for (final c in _captions.take(600)) {
+      b.writeln('[${c.startSec}-${c.endSec}] ${c.text}');
+    }
+    return b.toString();
+  }
+
+  List<AgentTool> _agentTools() {
+    double n(dynamic v) => (v as num).toDouble();
+    Future<String> done(Future<void> Function() job) async {
+      if (_isAnyBusy) throw Exception('Editor is busy');
+      await job();
+      return _statusMessage;
+    }
+
+    return [
+      AgentTool('split', 'cut at time. args {sec}', (a) => done(() async {
+            await _seekToSeconds(n(a['sec']));
+            setState(() => _selectedLayerId = null);
+            await _runBladeSplit();
+          })),
+      AgentTool('delete_ranges', 'ripple delete. args {ranges:[[start,end]]}',
+          (a) => done(() async => _applyTextBasedRippleCuts([
+                for (final r in a['ranges'] as List)
+                  (start: n(r[0]), end: n(r[1]))
+              ]))),
+      AgentTool('add_captions', 'auto captions for the active video. no args',
+          (a) => done(_handleGenerateCaptionsToTrack)),
+      AgentTool('remove_silence', 'no args', (a) => done(_handleAutoRemoveSilence)),
+      AgentTool('enhance_color', 'no args', (a) => done(_handleAutoColorEnhance)),
+      AgentTool('make_reel', 'short sequence. args {title,start,end}',
+          (a) => done(() => _createViralShortSequence(
+              title: '${a['title']}', startSec: n(a['start']), endSec: n(a['end'])))),
+      AgentTool('export', 'open export. no args', (a) => done(_exportTimeline)),
+      AgentTool('download_video', 'download a video URL and add it to timeline. args {url}',
+          (a) => done(() async {
+                final path = await AiToolsService.downloadVideoUrl('${a['url']}',
+                    onProgress: (msg, _) => _setStatus(msg));
+                await _addMediaToTimeline(path);
+              })),
+      AgentTool('reels_format', '9:16 crop for reels. no args',
+          (a) => done(() async => _applyReelsShortsTemplate())),
+      AgentTool('caption_style', 'args {preset: hormozi|capcut_neon|urdu_nastaleeq}',
+          (a) => done(() => _applyViralCaptionPreset('${a['preset']}'))),
+      AgentTool('export_reel', 'export current sequence as 9:16 1080p. no args',
+          (a) => done(() async {
+                setState(() => _exportQueue.add(_ExportQueueJob(
+                      id: 'q_${DateTime.now().microsecondsSinceEpoch}',
+                      label: 'Agent Reel 9:16',
+                      ratioMode: '9:16',
+                      fitMode: 'crop',
+                      targetHeight: 1080,
+                      exportInOutOnly: false,
+                      estimatedMb: _estimateExportSizeMb(_playableTimelineEndSec, 1080),
+                    )));
+                await _runExportQueue();
+              })),
+      AgentTool('quran_captions',
+          'verified Arabic ayat with Urdu translation as captions at playhead. args {surah, from, to, secondsEach}',
+          (a) => done(() async {
+                final surah = n(a['surah']).toInt();
+                final from = n(a['from']).toInt();
+                final to = n(a['to'] ?? from).toInt();
+                final len = n(a['secondsEach'] ?? 6);
+                final client = HttpClient();
+                final added = <CaptionItem>[];
+                try {
+                  for (var i = from; i <= to; i++) {
+                    final req = await client.getUrl(Uri.parse(
+                        'https://api.alquran.cloud/v1/ayah/$surah:$i/editions/quran-uthmani,ur.jalandhry'));
+                    final res = await req.close().timeout(const Duration(seconds: 30));
+                    final body = await res.transform(utf8.decoder).join();
+                    if (res.statusCode != 200) throw Exception('Ayah $surah:$i not found');
+                    final d = jsonDecode(body)['data'] as List;
+                    final start = _currentSec + (i - from) * len;
+                    added.add(CaptionItem(
+                        id: 'quran_${surah}_${i}_${DateTime.now().microsecondsSinceEpoch}',
+                        startSec: start,
+                        endSec: start + len,
+                        text: '${d[0]['text']}\n${d[1]['text']}'));
+                  }
+                } finally {
+                  client.close();
+                }
+                _pushHistory();
+                setState(() => _captions
+                  ..addAll(added)
+                  ..sort((x, y) => x.startSec.compareTo(y.startSec)));
+                _setStatus('${added.length} ayat added (surah $surah). Please verify text.');
+              })),
+      AgentTool('quran_video',
+          'HyperFrames 9:16 video of one ayah (Arabic + Urdu) plus qari recitation audio. args {surah, ayah, seconds}',
+          (a) => done(() async {
+                final ref = '${n(a['surah']).toInt()}:${n(a['ayah']).toInt()}';
+                final len = n(a['seconds'] ?? 10);
+                final client = HttpClient();
+                late List d;
+                final audio = File('${Directory.systemTemp.path}/ayah_${ref.replaceAll(':', '_')}.mp3');
+                try {
+                  final req = await client.getUrl(Uri.parse(
+                      'https://api.alquran.cloud/v1/ayah/$ref/editions/quran-uthmani,ur.jalandhry,ar.alafasy'));
+                  final res = await req.close();
+                  if (res.statusCode != 200) throw Exception('Ayah $ref not found');
+                  d = jsonDecode(await res.transform(utf8.decoder).join())['data'] as List;
+                  final sound = await (await client.getUrl(Uri.parse('${d[2]['audio']}'))).close();
+                  await sound.pipe(audio.openWrite());
+                } finally {
+                  client.close();
+                }
+                final video = await HyperFramesService.renderHtmlToVideo(
+                  htmlContent: HyperFramesService.buildOfflineTemplateHtml(
+                      prompt: '${d[0]['text']}\n${d[1]['text']}',
+                      presetKind: 'title',
+                      durationSec: len,
+                      width: 1080,
+                      height: 1920,
+                      fps: 30,
+                      greenScreenBg: false),
+                  durationSec: len,
+                  width: 1080,
+                  height: 1920,
+                  fps: 30,
+                  namePrefix: 'quran',
+                  onProgress: (msg, _) => _setStatus(msg),
+                );
+                await _addHyperFramesGraphicToTimeline(video, isGreenScreen: false);
+                await _addMediaToTimeline(audio.path);
+              })),
+      AgentTool('voiceover', 'TTS narration, never for Quran ayat. args {text, lang: ur|en|ar}',
+          (a) => done(() async {
+                const voices = {'ur': 'ur-PK-AsadNeural', 'en': 'en-US-GuyNeural', 'ar': 'ar-SA-HamedNeural'};
+                final path = await AiToolsService.generateEdgeVoiceover(
+                    text: '${a['text']}', voiceId: voices[a['lang']] ?? voices['ur']!);
+                await _addMediaToTimeline(path);
+              })),
+      AgentTool('undo', 'undo last edit. no args', (a) => done(() async => _undo())),
+    ];
+  }
+
+  void _openAgent() {
+    showDialog(
+      context: context,
+      builder: (_) => AgentPanel(tools: _agentTools(), readState: _agentState),
+    );
+  }
+}

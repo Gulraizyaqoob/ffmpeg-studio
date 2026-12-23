@@ -29,6 +29,10 @@ import '../widgets/sfx_studio_card.dart';
 import '../widgets/offline_ai_studio_card.dart';
 import '../widgets/image_editor_studio.dart';
 import '../widgets/shortcut_handler.dart';
+import '../services/agent_service.dart';
+import '../widgets/agent_panel.dart';
+
+part 'agent_bridge.dart';
 
 part 'resources_bin_panel.dart';
 part 'captions_editor_panel.dart';
@@ -17523,6 +17527,11 @@ class _HomeScreenState extends State<HomeScreen>
       child: Builder(builder: (context) {
         final th = StudioTheme.current;
         return Scaffold(
+          floatingActionButton: FloatingActionButton.extended(
+            onPressed: _openAgent,
+            icon: const Icon(Icons.smart_toy),
+            label: const Text('Agent'),
+          ),
         backgroundColor: th.bgBase,
         appBar: _isFullScreen
             ? null
