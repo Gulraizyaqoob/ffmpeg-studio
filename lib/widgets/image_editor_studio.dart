@@ -18,6 +18,7 @@ import '../services/ai_image_service.dart';
 import '../services/ai_tools_service.dart';
 import '../services/ffmpeg_service.dart';
 import '../services/project_recovery_service.dart';
+import '../services/psd_parser_service.dart';
 import 'color_picker_dialog.dart';
 import 'image_studio_pro_tools.dart';
 import 'image_studio_stock_panel.dart';
@@ -2331,7 +2332,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           }
         }
       }
-      for (final sub in const ['studio_stock_downloads', 'studio_ai_img']) {
+      for (final sub in const ['studio_stock_downloads', 'studio_ai_img', 'studio_psd_imports']) {
         final d = Directory(p.join(sysTmp.path, sub));
         if (!d.existsSync()) continue;
         for (final ent in d.listSync(followLinks: false)) {
@@ -2928,7 +2929,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     );
     if (res == null) return;
     for (final pth in res.paths.whereType<String>()) {
-      await _importImageFileAsLayer(pth, matchCanvasIfEmpty: _layers.isEmpty);
+      final ext = p.extension(pth).toLowerCase();
+      if (ext == '.psd' || ext == '.psb') {
+        await _openPsdFileFromPath(pth);
+      } else {
+        await _importImageFileAsLayer(pth, matchCanvasIfEmpty: _layers.isEmpty);
+      }
     }
   }
 
@@ -6877,6 +6883,311 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     final pth = res?.files.single.path;
     if (pth == null || !File(pth).existsSync()) return;
     await _loadEditableProjectFromPath(pth, isRecovery: false);
+  }
+
+  /// Picks and opens a real Adobe Photoshop (.psd / .psb) template as editable layers!
+  Future<void> _pickAndOpenPsdFile() async {
+    if (_isBusy) return;
+    if (_hasUnsavedChanges && _hasEditableCanvasContent) {
+      final decision = await _showUnsavedCloseDialog(
+        title: 'Unsaved Changes Before Opening PSD',
+        message:
+            'Your current canvas (${_layers.length} layer(s)) has unsaved edits. Save before opening a Photoshop (.psd) file?',
+        primaryCloseLabel: 'Discard & Open',
+        showExport: false,
+      );
+      if (decision == 'cancel' || decision == null) return;
+      if (decision == 'save') {
+        final ok = await _saveEditableProject();
+        if (!ok) return;
+      }
+    }
+    final res = await FilePicker.platform.pickFiles(
+      dialogTitle: 'Open Adobe Photoshop File (.psd / .psb)',
+      type: FileType.custom,
+      allowedExtensions: ['psd', 'psb'],
+    );
+    final pth = res?.files.single.path;
+    if (pth == null || !File(pth).existsSync()) return;
+    await _openPsdFileFromPath(pth);
+  }
+
+  Future<ui.Image> _decodePremulRgbaToUiImage(
+      Uint8List straightRgba, int w, int h) async {
+    final premul = PsdParserService.premultiplyRgba(straightRgba);
+    final buf = await ui.ImmutableBuffer.fromUint8List(premul);
+    final desc = ui.ImageDescriptor.raw(
+      buf,
+      width: w,
+      height: h,
+      pixelFormat: ui.PixelFormat.rgba8888,
+    );
+    final codec = await desc.instantiateCodec();
+    final frame = await codec.getNextFrame();
+    codec.dispose();
+    desc.dispose();
+    buf.dispose();
+    return frame.image;
+  }
+
+  /// Parses & loads an Adobe Photoshop (.psd / .psb) file into editable PsLayers (Images, Groups, Masks, Editable Text & fx!)
+  Future<void> _openPsdFileFromPath(String pth) async {
+    if (_isBusy || !File(pth).existsSync()) return;
+    setState(() {
+      _isBusy = true;
+      _busyProgress = 0.14;
+      _statusText = 'Parsing Photoshop file "${p.basename(pth)}"...';
+    });
+
+    try {
+      final doc = await PsdParserService.parseFile(pth);
+      if (!mounted) return;
+
+      double docScale = 1.0;
+      int canvasW = doc.width;
+      int canvasH = doc.height;
+      if (canvasW > 4096 || canvasH > 4096) {
+        docScale = 4096.0 / math.max(canvasW, canvasH);
+        canvasW = (canvasW * docScale).round().clamp(64, 4096);
+        canvasH = (canvasH * docScale).round().clamp(64, 4096);
+      }
+
+      final sessionDir = Directory(p.join(
+        Directory.systemTemp.path,
+        'studio_psd_imports',
+        'psd_${DateTime.now().microsecondsSinceEpoch}',
+      ));
+      if (!sessionDir.existsSync()) sessionDir.createSync(recursive: true);
+
+      final allFonts = _getAvailableSystemAndAppFonts();
+      final builtLayers = <PsLayer>[];
+      int textLayerCount = 0;
+
+      for (int i = 0; i < doc.layers.length; i++) {
+        final pl = doc.layers[i];
+        if (mounted && (i % 4 == 0 || i == doc.layers.length - 1)) {
+          setState(() {
+            _busyProgress =
+                (0.24 + (i / math.max(1, doc.layers.length)) * 0.72)
+                    .clamp(0.24, 0.96);
+            _statusText =
+                'Loading PSD layer ${i + 1}/${doc.layers.length}: ${pl.name}...';
+          });
+        }
+
+        if (pl.kind == 'group') {
+          builtLayers.add(PsLayer(
+            id: pl.id,
+            name: pl.name,
+            type: 'group',
+            visible: pl.visible,
+            locked: pl.locked,
+            opacity: pl.opacity,
+            blendModeId: pl.blendModeId,
+            groupExpanded: pl.groupExpanded,
+            x: canvasW / 2.0,
+            y: canvasH / 2.0,
+            width: canvasW.toDouble(),
+            height: canvasH.toDouble(),
+          ));
+          continue;
+        }
+
+        if (pl.kind == 'solid_color' && pl.solidColorValue != null) {
+          builtLayers.add(PsLayer(
+            id: pl.id,
+            name: pl.name,
+            type: 'adjustment',
+            adjKind: 'solid_color',
+            adjColor: Color(pl.solidColorValue!),
+            visible: pl.visible,
+            locked: pl.locked,
+            opacity: pl.opacity,
+            blendModeId: pl.blendModeId,
+            clippedToBelow: pl.clippedToBelow,
+            groupId: pl.groupId,
+            x: canvasW / 2.0,
+            y: canvasH / 2.0,
+            width: canvasW.toDouble(),
+            height: canvasH.toDouble(),
+          ));
+          continue;
+        }
+
+        if (pl.kind == 'text' && pl.textData != null) {
+          final td = pl.textData!;
+          textLayerCount++;
+
+          String fam = _defaultFontFamily;
+          String dispName = td.fontName;
+          String? fontPath;
+          final rawKey = td.fontName
+              .toLowerCase()
+              .replaceAll(RegExp(r'[\-_]'), ' ')
+              .replaceAll(RegExp(r'\s+'), ' ')
+              .trim();
+          final baseKey = rawKey.split(' ').first;
+          ({String name, String path, bool isUrdu})? matchedFont;
+          for (final f in allFonts) {
+            final fl = f.name.toLowerCase();
+            if (fl == rawKey || fl.contains(rawKey)) {
+              matchedFont = f;
+              break;
+            }
+          }
+          if (matchedFont == null && baseKey.length >= 3) {
+            for (final f in allFonts) {
+              if (f.name.toLowerCase().contains(baseKey)) {
+                matchedFont = f;
+                break;
+              }
+            }
+          }
+          if (matchedFont != null) {
+            final loadedFam = await _loadFontFamilyFromFile(matchedFont.path);
+            if (loadedFam != null) {
+              fam = loadedFam;
+              dispName = matchedFont.name;
+              fontPath = matchedFont.path;
+            }
+          }
+
+          final isRtl = RegExp(r'[\u0600-\u06FF]').hasMatch(td.text);
+          final align = td.alignIndex == 1
+              ? TextAlign.right
+              : (td.alignIndex == 2 ? TextAlign.center : TextAlign.left);
+          final fx = pl.fx;
+          final boxW = (math.max(pl.width, 80) * docScale * 1.15)
+              .clamp(80.0, canvasW * 1.5);
+          final boxH = (math.max(pl.height, 40) * docScale)
+              .clamp(40.0, canvasH * 1.5);
+
+          builtLayers.add(PsLayer(
+            id: pl.id,
+            name: pl.name,
+            type: 'text',
+            visible: pl.visible,
+            locked: pl.locked,
+            opacity: pl.opacity,
+            blendModeId: pl.blendModeId,
+            clippedToBelow: pl.clippedToBelow,
+            groupId: pl.groupId,
+            x: (pl.left + pl.width / 2.0) * docScale,
+            y: (pl.top + pl.height / 2.0) * docScale,
+            width: boxW,
+            height: boxH,
+            text: td.text,
+            fontSize: (td.fontSize * docScale).clamp(8.0, 900.0),
+            fontFamily: fam,
+            fontDisplayName: dispName,
+            fontPath: fontPath,
+            fontWeightVal: td.isBold ? 700 : 400,
+            isBold: td.isBold,
+            isItalic: td.isItalic,
+            letterSpacing: (td.letterSpacing * docScale).clamp(-100.0, 150.0),
+            lineHeight: td.lineHeight.clamp(0.5, 3.5),
+            isRtl: isRtl,
+            textAlign: align,
+            textColor: Color(td.colorValue),
+            strokeColor: Color(fx.strokeColor),
+            strokeWidth: fx.strokeEnabled ? (fx.strokeWidth * docScale) : 0.0,
+            textGlowEnabled: fx.outerGlowEnabled,
+            textGlowColor: Color(fx.outerGlowColor),
+            textGlowBlur: fx.outerGlowBlur * docScale,
+            textGlowOpacity: fx.outerGlowOpacity,
+            dropShadowEnabled: fx.dropShadowEnabled,
+            dropShadowColor: Color(fx.dropShadowColor),
+            dropShadowBlur: fx.dropShadowBlur * docScale,
+            dropShadowOffsetX: fx.dropShadowOffsetX * docScale,
+            dropShadowOffsetY: fx.dropShadowOffsetY * docScale,
+            dropShadowOpacity: fx.dropShadowOpacity,
+            fxColorOverlayEnabled: fx.colorOverlayEnabled,
+            fxColorOverlayColor: Color(fx.colorOverlayColor),
+            fxColorOverlayOpacity: fx.colorOverlayOpacity,
+          ));
+          continue;
+        }
+
+        if (pl.rgbaPixels != null && pl.width > 0 && pl.height > 0) {
+          final uiImg = await _decodePremulRgbaToUiImage(
+            pl.rgbaPixels!,
+            pl.width,
+            pl.height,
+          );
+          String? savedPngPath;
+          try {
+            final bd = await uiImg.toByteData(format: ui.ImageByteFormat.png);
+            if (bd != null) {
+              savedPngPath = p.join(sessionDir.path, 'layer_$i.png');
+              await File(savedPngPath)
+                  .writeAsBytes(bd.buffer.asUint8List(), flush: true);
+            }
+          } catch (_) {}
+
+          final fx = pl.fx;
+          builtLayers.add(PsLayer(
+            id: pl.id,
+            name: pl.name,
+            type: 'image',
+            visible: pl.visible,
+            locked: pl.locked,
+            opacity: pl.opacity,
+            blendModeId: pl.blendModeId,
+            clippedToBelow: pl.clippedToBelow,
+            groupId: pl.groupId,
+            x: (pl.left + pl.width / 2.0) * docScale,
+            y: (pl.top + pl.height / 2.0) * docScale,
+            width: pl.width * docScale,
+            height: pl.height * docScale,
+            imagePath: savedPngPath,
+            originalImagePath: savedPngPath,
+            decodedImage: uiImg,
+            dropShadowEnabled: fx.dropShadowEnabled,
+            dropShadowColor: Color(fx.dropShadowColor),
+            dropShadowBlur: fx.dropShadowBlur * docScale,
+            dropShadowOffsetX: fx.dropShadowOffsetX * docScale,
+            dropShadowOffsetY: fx.dropShadowOffsetY * docScale,
+            dropShadowOpacity: fx.dropShadowOpacity,
+            fxStrokeEnabled: fx.strokeEnabled,
+            fxStrokeColor: Color(fx.strokeColor),
+            fxStrokeWidth: fx.strokeWidth * docScale,
+            fxColorOverlayEnabled: fx.colorOverlayEnabled,
+            fxColorOverlayColor: Color(fx.colorOverlayColor),
+            fxColorOverlayOpacity: fx.colorOverlayOpacity,
+          ));
+        }
+      }
+
+      if (!mounted) return;
+      _pushUndo('Open PSD: ${p.basename(pth)}');
+      setState(() {
+        _docWidth = canvasW;
+        _docHeight = canvasH;
+        _docPresetId = 'custom';
+        _customWCtrl.text = '$canvasW';
+        _customHCtrl.text = '$canvasH';
+        _canvasBgMode = 'transparent';
+        _showCheckerboard = true;
+        _layers
+          ..clear()
+          ..addAll(builtLayers);
+        _sanitizeClippingMasks();
+        _setSingleLayerSelection(_layers.isNotEmpty ? _layers.last.id : null);
+        _clearAllSelectionStates();
+        _currentProjectPath = null;
+        _hasUnsavedChanges = true;
+        _autoFitPending = true;
+        final warnSuffix =
+            doc.warnings.isNotEmpty ? ' • Note: ${doc.warnings.first}' : '';
+        _statusText =
+            'Opened PSD "${p.basename(pth)}" (${canvasW}×$canvasH • ${_layers.length} layers, $textLayerCount editable text)$warnSuffix';
+      });
+      _scheduleCanvasTick();
+    } catch (e) {
+      _setStatus('PSD Open Error: $e');
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
   }
 
   /// Loads any `.fspimg` file (manual project OR crash auto-save recovery snapshot)!
@@ -14043,8 +14354,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                     _openBrandKitDialog, iconColor: const Color(0xFFFACC15)),
                 toolPill(Icons.devices_other_rounded, 'Mockups', 'Smart Perspective Mockups',
                     _openSmartMockupsDialog, iconColor: const Color(0xFF34D399)),
-                toolPill(Icons.dashboard_customize_rounded, 'Templates', '150 Pro Editable Templates',
-                    _openPreMadeTemplatesDialog, active: true),
+                toolPill(Icons.layers_rounded, 'Open PSD', 'Open Photoshop Template (.psd / .psb) with Editable Layers',
+                    _pickAndOpenPsdFile, active: true),
               ],
             ),
           ),
@@ -15777,351 +16088,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _scheduleCanvasTick();
   }
 
-  /// Opens the 150 Pre-Made Editable Templates Library (6 Categories × 25 Templates Each!)
-  Future<void> _openPreMadeTemplatesDialog() async {
-    final picked = await showDialog<_PsTemplateSpec?>(
-      context: context,
-      builder: (ctx) => const _PsTemplatesBrowserDialog(),
-    );
-    if (picked == null || !mounted) return;
-    _applyPreMadeTemplate(picked);
-  }
-
-  /// Loads any of the 150 Real-Life Pro Templates with Category-Specific Asymmetric Layouts & Editable Layers!
-  void _applyPreMadeTemplate(_PsTemplateSpec tpl) {
-    _pushUndo('Template: ${tpl.title}');
-    final w = tpl.width.toDouble();
-    final h = tpl.height.toDouble();
-    final minDim = math.min(w, h);
-    final now = DateTime.now().microsecondsSinceEpoch;
-    final newLayers = <PsLayer>[
-      PsLayer(
-        id: 'tpl_bg_$now',
-        name: 'Background Gradient',
-        type: 'gradient',
-        x: w * 0.5,
-        y: h * 0.5,
-        width: w,
-        height: h,
-        gradColor1: tpl.bg1,
-        gradColor2: tpl.bg2,
-        gradColors: [tpl.bg1, Color.lerp(tpl.bg1, tpl.bg2, 0.55)!, tpl.bg2],
-        gradStops: [0.0, 0.52, 1.0],
-        gradStyle: tpl.gradStyle,
-        gradIsRadial: tpl.gradStyle == 'radial',
-        gradStartFrac: const Offset(0.0, 0.0),
-        gradEndFrac: const Offset(1.0, 1.0),
-      ),
-    ];
-
-    if (tpl.category == 'business_card') {
-      newLayers.addAll([
-        PsLayer(
-          id: 'tpl_stripe_$now',
-          name: 'Left Brand Stripe',
-          type: 'shape',
-          x: w * 0.04,
-          y: h * 0.5,
-          width: w * 0.08,
-          height: h,
-          shapeKind: 'rect',
-          fillColor: tpl.accent,
-          hasFill: true,
-          strokeWidth: 0,
-        ),
-        PsLayer(
-          id: 'tpl_geo_$now',
-          name: 'Corner Geometric Accent',
-          type: 'shape',
-          x: w * 0.92,
-          y: h * 0.16,
-          width: minDim * 0.42,
-          height: minDim * 0.42,
-          opacity: 0.20,
-          rotationDeg: 45,
-          shapeKind: 'rounded',
-          fillColor: tpl.accent,
-          hasFill: true,
-          strokeWidth: 0,
-        ),
-        PsLayer(
-          id: 'tpl_badge_$now',
-          name: 'Job Title / Role',
-          type: 'text',
-          x: w * 0.48,
-          y: h * 0.26,
-          width: w * 0.72,
-          height: 54,
-          text: tpl.badgeText,
-          fontSize: 28,
-          fontWeightVal: 800,
-          letterSpacing: 3.0,
-          textAlign: TextAlign.left,
-          textColor: tpl.accent,
-        ),
-        PsLayer(
-          id: 'tpl_head_$now',
-          name: 'Full Name / Company',
-          type: 'text',
-          x: w * 0.48,
-          y: h * 0.45,
-          width: w * 0.72,
-          height: 86,
-          text: tpl.headline,
-          fontSize: 64,
-          fontWeightVal: 900,
-          textAlign: TextAlign.left,
-          textColor: Colors.white,
-        ),
-        PsLayer(
-          id: 'tpl_div_$now',
-          name: 'Divider Line',
-          type: 'shape',
-          x: w * 0.30,
-          y: h * 0.62,
-          width: w * 0.36,
-          height: 5,
-          shapeKind: 'rect',
-          fillColor: tpl.accent,
-          hasFill: true,
-          strokeWidth: 0,
-        ),
-        PsLayer(
-          id: 'tpl_sub_$now',
-          name: 'Contact Details',
-          type: 'text',
-          x: w * 0.48,
-          y: h * 0.77,
-          width: w * 0.72,
-          height: 60,
-          text: tpl.subtitle,
-          fontSize: 24,
-          fontWeightVal: 500,
-          textAlign: TextAlign.left,
-          textColor: const Color(0xFFD1D5DB),
-        ),
-      ]);
-    } else if (tpl.category == 'youtube') {
-      newLayers.addAll([
-        PsLayer(
-          id: 'tpl_glow_$now',
-          name: 'Subject Backlight Glow',
-          type: 'shape',
-          x: w * 0.75,
-          y: h * 0.52,
-          width: h * 0.78,
-          height: h * 0.78,
-          opacity: 0.32,
-          shapeKind: 'circle',
-          fillColor: tpl.accent,
-          hasFill: true,
-          strokeWidth: 0,
-        ),
-        PsLayer(
-          id: 'tpl_frame_$now',
-          name: 'Subject Photo Frame (Clip Photo Here)',
-          type: 'shape',
-          x: w * 0.76,
-          y: h * 0.52,
-          width: w * 0.36,
-          height: h * 0.80,
-          shapeKind: 'rounded',
-          cornerRadius: 34,
-          fillColor: const Color(0xFF1F2937),
-          hasFill: true,
-          strokeColor: tpl.accent,
-          strokeWidth: 8,
-        ),
-        PsLayer(
-          id: 'tpl_badge_$now',
-          name: 'Top Hook Pill',
-          type: 'text',
-          x: w * 0.28,
-          y: h * 0.20,
-          width: w * 0.46,
-          height: 76,
-          text: tpl.badgeText,
-          fontSize: 40,
-          fontWeightVal: 900,
-          textCase: 'upper',
-          textColor: Colors.black,
-          textHasBg: true,
-          textBgColor: tpl.accent,
-          textBgOpacity: 1.0,
-          textBgRadius: 12,
-        ),
-        PsLayer(
-          id: 'tpl_head_$now',
-          name: 'Main Viral Headline',
-          type: 'text',
-          x: w * 0.30,
-          y: h * 0.50,
-          width: w * 0.52,
-          height: h * 0.42,
-          text: tpl.headline,
-          fontSize: 124,
-          fontWeightVal: 900,
-          lineHeight: 1.02,
-          textAlign: TextAlign.left,
-          textColor: Colors.white,
-          strokeColor: Colors.black,
-          strokeWidth: 8,
-          dropShadowEnabled: true,
-          dropShadowBlur: 24,
-          dropShadowOffsetY: 12,
-          dropShadowOpacity: 0.85,
-        ),
-        PsLayer(
-          id: 'tpl_sub_$now',
-          name: 'Bottom Subtitle Strip',
-          type: 'text',
-          x: w * 0.30,
-          y: h * 0.82,
-          width: w * 0.50,
-          height: 64,
-          text: tpl.subtitle,
-          fontSize: 38,
-          fontWeightVal: 700,
-          textAlign: TextAlign.left,
-          textColor: tpl.accent,
-        ),
-      ]);
-    } else {
-      newLayers.addAll([
-        PsLayer(
-          id: 'tpl_hero_$now',
-          name: 'Hero Photo Frame (Place Photo Here)',
-          type: 'shape',
-          x: w * 0.50,
-          y: h * 0.32,
-          width: w * 0.82,
-          height: h * 0.36,
-          shapeKind: 'rounded',
-          cornerRadius: 28,
-          fillColor: const Color(0xFF1F2937),
-          hasFill: true,
-          strokeColor: tpl.accent,
-          strokeWidth: 5,
-        ),
-        PsLayer(
-          id: 'tpl_badge_$now',
-          name: 'Offer / Tag Pill',
-          type: 'text',
-          x: w * 0.50,
-          y: h * 0.11,
-          width: w * 0.66,
-          height: minDim * 0.10,
-          text: tpl.badgeText,
-          fontSize: (minDim * 0.036).clamp(18.0, 52.0),
-          fontWeightVal: 900,
-          textCase: 'upper',
-          letterSpacing: 2.0,
-          textColor: Colors.black,
-          textHasBg: true,
-          textBgColor: tpl.accent,
-          textBgOpacity: 1.0,
-          textBgRadius: 12,
-        ),
-        PsLayer(
-          id: 'tpl_head_$now',
-          name: 'Main Headline',
-          type: 'text',
-          x: w * 0.50,
-          y: h * 0.64,
-          width: w * 0.86,
-          height: h * 0.22,
-          text: tpl.headline,
-          fontSize: (minDim * 0.092).clamp(32.0, 120.0),
-          fontWeightVal: 900,
-          lineHeight: 1.06,
-          textColor: Colors.white,
-          strokeColor: Colors.black,
-          strokeWidth: 4,
-          dropShadowEnabled: true,
-          dropShadowBlur: 18,
-          dropShadowOffsetY: 8,
-          dropShadowOpacity: 0.78,
-        ),
-        PsLayer(
-          id: 'tpl_cta_bar_$now',
-          name: 'Footer CTA Bar',
-          type: 'shape',
-          x: w * 0.50,
-          y: h * 0.86,
-          width: w * 0.82,
-          height: minDim * 0.10,
-          opacity: 0.90,
-          shapeKind: 'rounded',
-          cornerRadius: 16,
-          fillColor: tpl.accent,
-          hasFill: true,
-          strokeWidth: 0,
-        ),
-        PsLayer(
-          id: 'tpl_sub_$now',
-          name: 'Footer Details / CTA',
-          type: 'text',
-          x: w * 0.50,
-          y: h * 0.86,
-          width: w * 0.78,
-          height: minDim * 0.09,
-          text: tpl.subtitle,
-          fontSize: (minDim * 0.032).clamp(16.0, 42.0),
-          fontWeightVal: 800,
-          textColor: Colors.black,
-        ),
-      ]);
-    }
-
-    final isUrduTpl = tpl.title.toLowerCase().contains('urdu') ||
-        RegExp(r'[\u0600-\u06FF]').hasMatch('${tpl.headline} ${tpl.subtitle} ${tpl.badgeText}');
-    if (isUrduTpl) {
-      for (final l in newLayers) {
-        if (l.type == 'text') {
-          l.isRtl = true;
-          l.lineHeight = math.max(l.lineHeight, 1.50);
-          l.letterSpacing = 0.0;
-        }
-      }
-    }
-    setState(() {
-      _docWidth = tpl.width;
-      _docHeight = tpl.height;
-      _docPresetId = 'custom';
-      _customWCtrl.text = '${tpl.width}';
-      _customHCtrl.text = '${tpl.height}';
-      _canvasBgMode = 'transparent';
-      _layers
-        ..clear()
-        ..addAll(newLayers);
-      _setSingleLayerSelection(newLayers.last.id);
-      _autoFitPending = true;
-      _statusText =
-          'Loaded Pro Template "${tpl.title}" (${tpl.width}×${tpl.height}) — Drop photos into Frame & edit any text!';
-    });
-    if (isUrduTpl) {
-      final allFonts = _getAvailableSystemAndAppFonts();
-      final urduHit = allFonts.where((f) => f.isUrdu).firstOrNull;
-      if (urduHit != null) {
-        _loadFontFamilyFromFile(urduHit.path).then((fam) {
-          if (fam != null && mounted) {
-            setState(() {
-              for (final l in _layers) {
-                if (l.type == 'text') {
-                  l.fontFamily = fam;
-                  l.fontDisplayName = urduHit.name;
-                  l.fontPath = urduHit.path;
-                }
-              }
-            });
-            _scheduleCanvasTick();
-          }
-        });
-      }
-    }
-    _scheduleCanvasTick();
-  }
-
   Widget _buildTopBar(StudioThemePalette th) {
     Widget barChip({
       required Widget child,
@@ -16205,6 +16171,21 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             ),
           ),
           const SizedBox(width: 4),
+          // Open Photoshop .PSD / .PSB File
+          barChip(
+            onTap: _isBusy ? null : _pickAndOpenPsdFile,
+            tip: 'Open Adobe Photoshop Template (.psd / .psb) with Editable Layers',
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.layers_rounded,
+                    size: 13.5, color: _proAccentLight),
+                SizedBox(width: 4),
+                Text('PSD', style: TextStyle(fontSize: 10.2, fontWeight: FontWeight.w600, color: _proText)),
+              ],
+            ),
+          ),
+          const SizedBox(width: 4),
           // Free Stock Photos / Free PNGs / Icons Quick Button
           barChip(
             active: _showPropsPanel && _rightPanelTab == 6,
@@ -16234,6 +16215,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               if (v == 'save') _saveEditableProject();
               if (v == 'save_as') _saveEditableProject(forceSaveAs: true);
               if (v == 'load') _loadEditableProject();
+              if (v == 'open_psd') _pickAndOpenPsdFile();
               if (v == 'autosave_now') _runBackgroundImageAutosave(manualTrigger: true);
               if (v == 'recover_versions') _showImageAutosaveVersionsDialog();
             },
@@ -16273,6 +16255,19 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                         size: 14, color: _proTextMuted),
                     SizedBox(width: 7),
                     Text('Open Project (.fspimg)...',
+                        style: TextStyle(fontSize: 11, color: _proText)),
+                  ],
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'open_psd',
+                height: 30,
+                child: Row(
+                  children: [
+                    Icon(Icons.layers_rounded,
+                        size: 14, color: _proAccentLight),
+                    SizedBox(width: 7),
+                    Text('Open Photoshop (.psd / .psb)...',
                         style: TextStyle(fontSize: 11, color: _proText)),
                   ],
                 ),
@@ -31102,558 +31097,6 @@ class _PsRedCrossPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _PsRedCrossPainter old) => false;
-}
-
-
-/// Specification for one Pre-Made Editable Template
-class _PsTemplateSpec {
-  final String id;
-  final String category;
-  final String title;
-  final int width;
-  final int height;
-  final Color bg1;
-  final Color bg2;
-  final Color accent;
-  final String gradStyle;
-  final int layoutVariant; // 0, 1, 2
-  final String badgeText;
-  final String headline;
-  final String subtitle;
-
-  const _PsTemplateSpec({
-    required this.id,
-    required this.category,
-    required this.title,
-    required this.width,
-    required this.height,
-    required this.bg1,
-    required this.bg2,
-    required this.accent,
-    required this.gradStyle,
-    required this.layoutVariant,
-    required this.badgeText,
-    required this.headline,
-    required this.subtitle,
-  });
-}
-
-/// Complete 150 Pre-Made Editable Templates Library (6 Categories × 25 Templates Each!)
-class _PsTemplateLibrary {
-  static const List<({String id, String label, int w, int h, IconData icon})>
-      categories = [
-    (id: 'youtube', label: 'YouTube Thumbnails', w: 1920, h: 1080, icon: Icons.play_circle_outline_rounded),
-    (id: 'social', label: 'Social Media Posts', w: 1080, h: 1080, icon: Icons.grid_view_rounded),
-    (id: 'reels', label: 'Reels / Stories', w: 1080, h: 1920, icon: Icons.smartphone_rounded),
-    (id: 'business_card', label: 'Business Cards', w: 1050, h: 600, icon: Icons.badge_outlined),
-    (id: 'flyer', label: 'Flyers / Pamphlets', w: 1240, h: 1754, icon: Icons.description_outlined),
-    (id: 'banner', label: 'Banners / Covers', w: 1640, h: 624, icon: Icons.panorama_wide_angle_rounded),
-  ];
-
-  static const List<({Color b1, Color b2, Color acc, String gStyle})> _palettes = [
-    (b1: Color(0xFF0F172A), b2: Color(0xFF1E3A8A), acc: Color(0xFFFACC15), gStyle: 'linear'),
-    (b1: Color(0xFF18181B), b2: Color(0xFF7F1D1D), acc: Color(0xFFEF4444), gStyle: 'radial'),
-    (b1: Color(0xFF064E3B), b2: Color(0xFF022C22), acc: Color(0xFF34D399), gStyle: 'linear'),
-    (b1: Color(0xFF3B0764), b2: Color(0xFF0F172A), acc: Color(0xFF22D3EE), gStyle: 'diamond'),
-    (b1: Color(0xFF1C1917), b2: Color(0xFF78350F), acc: Color(0xFFF59E0B), gStyle: 'linear'),
-    (b1: Color(0xFF0C4A6E), b2: Color(0xFF1E1B4B), acc: Color(0xFF38BDF8), gStyle: 'radial'),
-    (b1: Color(0xFF4C0519), b2: Color(0xFF18181B), acc: Color(0xFFFB7185), gStyle: 'linear'),
-    (b1: Color(0xFF111827), b2: Color(0xFF374151), acc: Color(0xFFE5E7EB), gStyle: 'reflected'),
-    (b1: Color(0xFF14532D), b2: Color(0xFF0F172A), acc: Color(0xFFA3E635), gStyle: 'linear'),
-    (b1: Color(0xFF312E81), b2: Color(0xFF701A75), acc: Color(0xFFF472B6), gStyle: 'angle'),
-  ];
-
-  static final List<_PsTemplateSpec> allTemplates = _buildAll150();
-
-  static List<_PsTemplateSpec> _buildAll150() {
-    final out = <_PsTemplateSpec>[];
-
-    const ytThemes = [
-      ('Viral Shock', 'WATCH NOW', 'UNBELIEVABLE RESULT!', 'Full Step-by-Step Guide 2026'),
-      ('Tech Review', 'HONEST REVIEW', 'IS IT WORTH IT?', 'Real Speed & Camera Test'),
-      ('Gaming Pro', 'PRO GAMEPLAY', 'INSANE VICTORY!', 'Top Highlights & Best Settings'),
-      ('Tutorial Master', 'FREE COURSE', 'LEARN IN 10 MINS', 'Beginner to Pro Complete Tutorial'),
-      ('Money & Business', 'TOP SECRETS', 'GROW FAST IN 2026', 'Proven Strategy That Works'),
-      ('Podcast Talk', 'EPISODE #42', 'THE REAL TRUTH', 'Exclusive Studio Interview'),
-      ('Vlog Travel', 'NEW VLOG', 'EXPLORING PARADISE', 'Hidden Gems & Local Food'),
-      ('Cooking Special', 'CHEF RECIPE', 'CRISPY & DELICIOUS', 'Ready in 15 Minutes at Home'),
-      ('Fitness Boost', 'WORKOUT', '30 DAY TRANSFORM', 'No Equipment Home Routine'),
-      ('Breaking News', 'LIVE UPDATE', 'MAJOR ANNOUNCEMENT', 'Everything You Need to Know'),
-      ('Before & After', 'TRANSFORMATION', 'SHOCKING UPGRADE', 'See the Final Comparison'),
-      ('Top 10 List', 'TOP 10 PICKS', 'BEST TOOLS 2026', 'Ranked From Worst to Best'),
-      ('AI Future', 'AI REVOLUTION', 'NEW AI BREAKTHROUGH', 'How It Changes Everything'),
-      ('Car Review', 'TEST DRIVE', 'ULTIMATE SUPERCAR', '0-100 Speed & Interior Tour'),
-      ('Editing Hacks', 'PRO TIPS', 'EDIT 5X FASTER', 'Secret Shortcuts Revealed'),
-      ('Motivation', 'MINDSET', 'NEVER GIVE UP', 'Daily Habits of Winners'),
-      ('Documentary', 'TRUE STORY', 'UNTOLD MYSTERY', 'Full Deep-Dive Investigation'),
-      ('Unboxing', 'FIRST LOOK', 'FLAGSHIP UNBOXING', 'What Is Inside the Box?'),
-      ('Comparison', 'VS BATTLE', 'WHICH ONE WINS?', 'Side-by-Side Pro Test'),
-      ('Photography', 'CAMERA TIPS', 'SHOOT LIKE A PRO', 'Lighting & Composition Secrets'),
-      ('Crypto & Finance', 'MARKET ALERT', 'SMART INVESTING', 'Avoid These 5 Mistakes'),
-      ('Music Cover', 'OFFICIAL AUDIO', 'ACOUSTIC SESSION', 'Live Studio Performance'),
-      ('Comedy Skit', 'MUST WATCH', 'FUNNIEST MOMENTS', 'Try Not to Laugh Challenge'),
-      ('Urdu Special', 'خاص ویڈیو', 'کمال کی ٹرک سیکھیں', 'مکمل اردو گائیڈ 2026'),
-      ('Channel Trailer', 'SUBSCRIBE', 'WELCOME TO STUDIO', 'New Videos Every Week'),
-    ];
-
-    const socialThemes = [
-      ('Flash Sale', 'LIMITED OFFER', 'UP TO 50% OFF', 'Shop Online • Free Delivery Today'),
-      ('New Arrival', 'JUST DROPPED', 'NEW COLLECTION', 'Explore Fresh Styles Now'),
-      ('Quote Card', 'DAILY INSPIRATION', 'CREATE YOUR FUTURE', 'Follow @YourBrand for More'),
-      ('Product Launch', 'COMING SOON', 'MEET THE FUTURE', 'Pre-Order Starts This Friday'),
-      ('Food Promo', 'HOT & FRESH', 'SPECIAL COMBO DEAL', 'Order Now • Call 0300-1234567'),
-      ('Fashion Look', 'TRENDING NOW', 'SUMMER EDITION', 'Premium Fabric • Limited Stock'),
-      ('Tech Promo', 'SMART GADGETS', 'UPGRADE YOUR GEAR', '1 Year Official Warranty'),
-      ('Hiring Post', 'WE ARE HIRING', 'JOIN OUR TEAM', 'Send CV to hr@yourcompany.com'),
-      ('Giveaway', 'FREE GIVEAWAY', 'WIN BIG PRIZES', 'Like, Share & Tag 3 Friends'),
-      ('Event Invite', 'SAVE THE DATE', 'LIVE WORKSHOP', 'Saturday 7 PM • Register Free'),
-      ('Eid Mubarak', 'FESTIVE GREETINGS', 'EID MUBARAK', 'Wishing You Peace & Happiness'),
-      ('Ramadan Kareem', 'BLESSED MONTH', 'RAMADAN KAREEM', 'Special Deals All Month Long'),
-      ('Real Estate', 'FOR SALE', 'LUXURY MODERN HOME', 'Prime Location • Book a Visit'),
-      ('Gym Offer', 'FITNESS CLUB', 'GET FIT TODAY', 'First Week Free Trial Pass'),
-      ('Salon Beauty', 'BEAUTY STUDIO', 'GLOW & SHINE', 'Book Your Appointment Now'),
-      ('Coffee Break', 'FRESH BREW', 'MORNING COFFEE', 'Buy 1 Get 1 Free Till 12 PM'),
-      ('Tips Carousel', 'PRO TIP #1', 'DESIGN BETTER', 'Swipe Left to Learn More →'),
-      ('Client Review', '5-STAR REVIEW', 'LOVED BY CLIENTS', '"Best quality & fast service!"'),
-      ('Weekend Deal', 'WEEKEND ONLY', 'MEGA DISCOUNT', 'Use Code: STUDIO25 at Checkout'),
-      ('Brand Story', 'OUR MISSION', 'CRAFTED WITH CARE', 'Quality You Can Trust Always'),
-      ('Webinar Live', 'FREE WEBINAR', 'MASTER YOUR SKILLS', 'Reserve Your Seat Today'),
-      ('App Launch', 'DOWNLOAD NOW', 'NEW MOBILE APP', 'Available on Android & iOS'),
-      ('Thank You', '10K FOLLOWERS', 'THANK YOU ALL!', 'Grateful for Your Support'),
-      ('Education', 'ADMISSIONS OPEN', 'START YOUR CAREER', 'Enroll Now • Scholarships Available'),
-      ('Minimal Promo', 'EXCLUSIVE', 'PREMIUM QUALITY', 'www.yourwebsite.com'),
-    ];
-
-    const reelsThemes = [
-      ('Reel Cover', 'NEW REEL', 'WATCH TILL END', 'Tap to Play • Save for Later'),
-      ('Story Sale', '24H ONLY', 'FLASH SALE 40%', 'Swipe Up / Link in Bio'),
-      ('Daily Tip', 'QUICK TIP', '3 EASY HACKS', 'Save This Post for Later!'),
-      ('Motivation', 'MINDSET', 'STAY FOCUSED', 'Your Consistency Pays Off'),
-      ('Product Demo', 'IN ACTION', 'BEST SELLER', 'Order via DM Now'),
-      ('Behind Scenes', 'BTS STUDIO', 'HOW WE MAKE IT', 'From Idea to Final Result'),
-      ('Food Reel', 'TASTY BITES', 'STREET FOOD SPECIAL', 'Location in Caption!'),
-      ('Travel Story', 'ADVENTURE', 'NEXT DESTINATION', 'Follow the Journey'),
-      ('Before After', 'GLOW UP', 'MAGIC EDIT', 'Watch the Transformation'),
-      ('Q&A Story', 'ASK ME', 'Q&A SESSION', 'Drop Your Questions Below'),
-      ('Countdown', 'LAUNCHING SOON', '24 HOURS LEFT', 'Turn On Notifications!'),
-      ('Mini Vlog', 'DAY IN LIFE', 'STUDIO ROUTINE', 'Morning to Night Vlog'),
-      ('Tutorial Clip', '1 MIN GUIDE', 'PRO TRICK', 'Try This Today!'),
-      ('Podcast Clip', 'HIGHLIGHT', 'MUST HEAR THIS', 'Full Episode on YouTube'),
-      ('Fitness Reel', 'DAILY BURN', '5 MIN WORKOUT', 'No Gym Needed'),
-      ('Fashion Reel', 'OUTFIT IDEA', 'STYLE GUIDE', 'Shop the Look in Bio'),
-      ('Tech Short', 'APP PICK', 'TOP FREE APP', 'Comment LINK to Get It'),
-      ('Quote Story', 'REMINDER', 'KEEP GOING', 'Small Steps Every Day'),
-      ('New Video', 'OUT NOW', 'NEW YOUTUBE VIDEO', 'Tap Link to Watch Full'),
-      ('Poll Story', 'VOTE NOW', 'WHICH STYLE?', 'Option A vs Option B'),
-      ('Testimonial', 'RESULTS', 'HAPPY CUSTOMER', 'DM Us to Get Started'),
-      ('Event Story', 'TONIGHT LIVE', 'DON\'T MISS IT', '8:00 PM PKT Live Stream'),
-      ('Music Reel', 'NEW TRACK', 'LISTEN NOW', 'Available Everywhere'),
-      ('Urdu Reel', 'نئی ویڈیو', 'آج کی خاص بات', 'مکمل ویڈیو دیکھیں'),
-      ('Promo Story', 'SPECIAL OFFER', 'BOOK TODAY', 'Limited Slots Remaining'),
-    ];
-
-    const cardThemes = [
-      ('Executive Dark', 'CREATIVE DIRECTOR', 'GULRAIZ YAQOOB', '+92 300 1234567 • studio@email.com'),
-      ('Minimal Pro', 'GRAPHIC DESIGNER', 'YOUR FULL NAME', 'www.yourportfolio.com • City'),
-      ('Gold Luxury', 'FOUNDER & CEO', 'BRAND EXECUTIVE', 'Luxury Services • +92 321 0000000'),
-      ('Tech Startup', 'SOFTWARE ENGINEER', 'DEV STUDIO PRO', 'hello@devstudio.io • GitHub'),
-      ('Photography', 'PHOTOGRAPHER', 'LENS CRAFT STUDIO', 'Weddings • Commercial • Portraits'),
-      ('Real Estate', 'PROPERTY ADVISOR', 'PRIME REALTY', 'Buy • Sell • Rent • Call Today'),
-      ('Medical Clinic', 'SPECIALIST DOCTOR', 'DR. FULL NAME', 'Clinic Hours: 5 PM – 10 PM'),
-      ('Law Firm', 'ADVOCATE HIGH COURT', 'LEGAL ASSOCIATES', 'Corporate & Civil Consultation'),
-      ('Restaurant', 'HEAD CHEF & OWNER', 'ROYAL KITCHEN', 'Dine-In • Takeaway • Delivery'),
-      ('Auto Workshop', 'CHIEF ENGINEER', 'POWER GENERATORS', 'Sales • Repair • Maintenance'),
-      ('Fashion Boutique', 'FASHION DESIGNER', 'ELEGANCE COUTURE', 'Custom Stitching & Bridal Wear'),
-      ('Digital Agency', 'MARKETING LEAD', 'GROWTH MEDIA', 'SEO • Ads • Social Management'),
-      ('Architecture', 'LEAD ARCHITECT', 'MODERN SPACES', 'Interior & Exterior Design'),
-      ('Salon & Spa', 'BEAUTY EXPERT', 'GLAMOUR STUDIO', 'By Appointment Only'),
-      ('Fitness Coach', 'PERSONAL TRAINER', 'IRON FITNESS', 'Online & In-Person Coaching'),
-      ('Education Tutor', 'SENIOR LECTURER', 'BRIGHT ACADEMY', 'O/A Levels & Entry Test Prep'),
-      ('Event Planner', 'EVENT MANAGER', 'DREAM EVENTS', 'Weddings • Corporate • Decor'),
-      ('Travel Agency', 'TOUR CONSULTANT', 'SKYLINE TRAVELS', 'Flights • Visas • Tour Packages'),
-      ('Printing Press', 'PRINTING SERVICES', 'APEX GRAPHICS', 'Flex • Cards • Packaging'),
-      ('IT Support', 'SYSTEM ADMIN', 'NETSOLUTIONS', '24/7 Hardware & Network Care'),
-      ('Jewellery Shop', 'FINE JEWELLERY', 'CROWN JEWELLERS', '24K Gold & Diamond Collection'),
-      ('Bakery & Cafe', 'ARTISAN BAKERY', 'SWEET DELIGHTS', 'Custom Cakes & Fresh Pastries'),
-      ('Construction', 'CIVIL CONTRACTOR', 'SOLID BUILDERS', 'Residential & Commercial Projects'),
-      ('Music Producer', 'AUDIO ENGINEER', 'WAVE STUDIOS', 'Mixing • Mastering • Recording'),
-      ('Freelancer', 'VIDEO EDITOR', 'PRO CREATOR', 'YouTube • Reels • Color Grading'),
-    ];
-
-    const flyerThemes = [
-      ('Grand Opening', 'GRAND OPENING', 'WE ARE NOW OPEN!', 'Special 30% Inaugural Discount • Visit Us Today'),
-      ('Mega Sale Flyer', 'SEASONAL SALE', 'FLAT 50% OFF', 'Limited Time Offer • All Major Brands Included'),
-      ('Restaurant Menu', 'SPECIAL MENU', 'TASTE THE BEST', 'BBQ • Karahi • Fast Food • Free Home Delivery'),
-      ('Business Promo', 'PRO SERVICES', 'GROW YOUR BUSINESS', 'Trusted Solutions • Call Now for Free Quote'),
-      ('Academy Admission', 'ADMISSIONS OPEN', 'BUILD YOUR FUTURE', 'Experienced Faculty • Morning & Evening Classes'),
-      ('Real Estate Flyer', 'NEW PROJECT', 'LUXURY PLOTS', 'Easy Monthly Installments • Prime Main Road'),
-      ('Gym Membership', 'JOIN TODAY', 'TRANSFORM YOURSELF', 'Modern Equipment • Personal Trainers Included'),
-      ('Medical Camp', 'HEALTH CARE', 'FREE MEDICAL CAMP', 'Qualified Specialists • Free Checkup & Advice'),
-      ('Event Poster', 'LIVE CONCERT', 'MUSIC NIGHT 2026', 'Tickets Available Now • Gates Open 7 PM'),
-      ('Workshop Flyer', 'LEARN & EARN', 'FREELANCING COURSE', 'Graphic Design • Video Editing • AI Tools'),
-      ('Travel Package', 'UMRAH & TOURS', 'SPECIAL PACKAGES', '5-Star Hotels • Direct Flights • Visa Included'),
-      ('Salon Deals', 'PARTY & BRIDAL', 'BEAUTY PACKAGES', 'Book Early & Get Free Facial Session'),
-      ('Car Detailing', 'AUTO SPA', 'CERAMIC COATING', 'Interior Deep Clean & Showroom Polish'),
-      ('Solar Energy', 'GO SOLAR', 'SAVE 90% BILL', 'Tier-1 Panels • 10 Year Warranty • Free Survey'),
-      ('Tech Repair', 'FAST SERVICE', 'LAPTOP & MOBILE', 'Screen Replacement • Software • Upgrades'),
-      ('Charity Drive', 'HELP OTHERS', 'DONATE TODAY', 'Together We Can Make a Real Difference'),
-      ('Kids Summer Camp', 'FUN & LEARNING', 'SUMMER CAMP 2026', 'Art • Robotics • Sports • Ages 6 to 14'),
-      ('Property Rental', 'TO LET', 'COMMERCIAL OFFICE', 'Spacious Hall • Parking • 24/7 Backup'),
-      ('Bakery Special', 'FRESH DAILY', 'CUSTOM CAKES', 'Birthdays • Weddings • Order 24h Ahead'),
-      ('Cleaning Service', 'HOME & OFFICE', 'DEEP CLEANING', 'Trained Staff • Eco-Friendly Products'),
-      ('Fashion Exhibition', '3-DAY EXPO', 'FASHION FESTIVAL', 'Designer Wear • Jewellery • Food Court'),
-      ('IT Institute', 'SHORT COURSES', 'LEARN FLUTTER & AI', '100% Practical Projects • Certificate'),
-      ('Generator Service', '24/7 SUPPORT', 'GENERATOR EXPERTS', 'Overhauling • Spare Parts • ATS Panels'),
-      ('Urdu Pamphlet', 'خصوصی پیشکش', 'شاندار ڈسکاؤنٹ آفر', 'آج ہی رابطہ کریں • معیار ہماری پہچان'),
-      ('Corporate Seminar', 'ANNUAL SUMMIT', 'LEADERS CONFERENCE', 'Keynote Speakers • Networking • Register'),
-    ];
-
-    const bannerThemes = [
-      ('YouTube Channel', 'SUBSCRIBE NOW', 'CREATIVE STUDIO PRO', 'Tutorials • Reviews • Weekly Uploads'),
-      ('Facebook Cover', 'OFFICIAL PAGE', 'WELCOME TO OUR BRAND', 'Quality Products • Fast Nationwide Delivery'),
-      ('LinkedIn Header', 'SENIOR CREATOR', 'DESIGN & DEVELOPMENT', 'Helping Brands Stand Out Visually'),
-      ('Shop Hero Banner', 'MEGA SALE', 'NEW SEASON COLLECTION', 'Shop Now & Save Up to 40% Online'),
-      ('Gaming Banner', 'LIVE STREAMER', 'PRO GAMING ARENA', 'Daily Streams at 9 PM • Join Discord'),
-      ('Tech Store', 'LATEST TECH', 'SMART ACCESSORIES', 'Genuine Products • Cash on Delivery'),
-      ('Food Banner', 'FRESH & HOT', 'ORDER ONLINE NOW', 'Burgers • Pizza • Desi BBQ Specials'),
-      ('Agency Cover', 'DIGITAL STUDIO', 'WE BUILD BRANDS', 'Web • Video • Social Media Marketing'),
-      ('Real Estate Cover', 'TRUSTED DEALERS', 'FIND YOUR DREAM HOME', 'Plots • Houses • Commercial Shops'),
-      ('Education Header', 'ONLINE ACADEMY', 'LEARN MODERN SKILLS', 'Enroll Anytime • Learn at Your Pace'),
-      ('Music Channel', 'OFFICIAL CHANNEL', 'SOUNDS & BEATS', 'Original Tracks • Remixes • Studio Live'),
-      ('Fitness Cover', 'NO EXCUSES', 'STRENGTH & HEALTH', 'Workout Plans • Nutrition • Coaching'),
-      ('Fashion Store', 'LUXURY WEAR', 'ELEGANT STYLE 2026', 'Free Shipping on Orders Above Rs. 3000'),
-      ('Podcast Header', 'WEEKLY PODCAST', 'REAL CONVERSATIONS', 'Listen on YouTube, Spotify & Apple'),
-      ('Photography Cover', 'VISUAL STORIES', 'PRO PHOTOGRAPHY', 'Book Your Wedding or Commercial Shoot'),
-      ('Travel Banner', 'EXPLORE WORLD', 'NORTHERN AREAS TOURS', 'Family & Group Trips Every Weekend'),
-      ('Auto Banner', 'POWER & CARE', 'AUTO & GENERATORS', 'Complete Sales & Maintenance Solutions'),
-      ('Event Banner', 'COMING SOON', 'GRAND EXPO 2026', 'Book Your Stall Today • Limited Space'),
-      ('App Showcase', 'AVAILABLE NOW', 'ALL-IN-ONE STUDIO', 'Fast • Offline • Professional Tools'),
-      ('Minimal Dark', 'PORTFOLIO', 'VISUAL DESIGNER', 'Available for Freelance Projects'),
-      ('Corporate Banner', 'EXCELLENCE', 'INNOVATIVE SOLUTIONS', 'Partnering for Long-Term Success'),
-      ('Sale Strip', 'FLASH OFFER', '48 HOURS MEGA DEAL', 'Don\'t Miss Out • Shop Today'),
-      ('Community Hub', 'JOIN US', 'CREATORS COMMUNITY', 'Share Work • Learn • Grow Together'),
-      ('Urdu Banner', 'خوش آمدید', 'پروفیشنل ڈیزائن اسٹوڈیو', 'ہر قسم کے گرافک اور ویڈیو ورک کے لیے'),
-      ('Brand Launch', 'NEW IDENTITY', 'ELEVATE YOUR BRAND', 'Modern • Clean • Memorable Design'),
-    ];
-
-    void addGroup(
-      String catId,
-      int w,
-      int h,
-      List<(String, String, String, String)> items,
-    ) {
-      for (int i = 0; i < items.length; i++) {
-        final pal = _palettes[(i + catId.length) % _palettes.length];
-        out.add(_PsTemplateSpec(
-          id: '${catId}_${i + 1}',
-          category: catId,
-          title: items[i].$1,
-          width: w,
-          height: h,
-          bg1: pal.b1,
-          bg2: pal.b2,
-          accent: pal.acc,
-          gradStyle: pal.gStyle,
-          layoutVariant: i % 3,
-          badgeText: items[i].$2,
-          headline: items[i].$3,
-          subtitle: items[i].$4,
-        ));
-      }
-    }
-
-    addGroup('youtube', 1920, 1080, ytThemes);
-    addGroup('social', 1080, 1080, socialThemes);
-    addGroup('reels', 1080, 1920, reelsThemes);
-    addGroup('business_card', 1050, 600, cardThemes);
-    addGroup('flyer', 1240, 1754, flyerThemes);
-    addGroup('banner', 1640, 624, bannerThemes);
-    return out;
-  }
-}
-
-/// Interactive Searchable 150 Pre-Made Templates Browser Dialog
-class _PsTemplatesBrowserDialog extends StatefulWidget {
-  const _PsTemplatesBrowserDialog();
-
-  @override
-  State<_PsTemplatesBrowserDialog> createState() =>
-      _PsTemplatesBrowserDialogState();
-}
-
-class _PsTemplatesBrowserDialogState extends State<_PsTemplatesBrowserDialog> {
-  String _selectedCat = 'youtube';
-  String _searchQuery = '';
-  final TextEditingController _searchCtrl = TextEditingController();
-
-  @override
-  void dispose() {
-    _searchCtrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final q = _searchQuery.trim().toLowerCase();
-    final filtered = _PsTemplateLibrary.allTemplates.where((t) {
-      if (q.isEmpty && t.category != _selectedCat) return false;
-      if (q.isNotEmpty) {
-        return t.title.toLowerCase().contains(q) ||
-            t.headline.toLowerCase().contains(q) ||
-            t.badgeText.toLowerCase().contains(q) ||
-            t.category.toLowerCase().contains(q);
-      }
-      return true;
-    }).toList();
-
-    final curCatInfo = _PsTemplateLibrary.categories
-        .firstWhere((c) => c.id == _selectedCat);
-
-    return AlertDialog(
-      backgroundColor: const Color(0xFF1E1F23),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(10),
-        side: const BorderSide(color: Color(0xFF32353D)),
-      ),
-      titlePadding: const EdgeInsets.fromLTRB(16, 12, 10, 6),
-      contentPadding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
-      title: Row(
-        children: [
-          const Icon(Icons.dashboard_customize_rounded,
-              size: 18, color: Color(0xFF60A5FA)),
-          const SizedBox(width: 8),
-          const Expanded(
-            child: Text(
-              'Pre-Made Editable Templates (150 Designs • Auto Canvas Size)',
-              style: TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w700,
-                  color: Color(0xFFE5E7EB)),
-            ),
-          ),
-          SizedBox(
-            width: 210,
-            height: 28,
-            child: TextField(
-              controller: _searchCtrl,
-              style: const TextStyle(fontSize: 11, color: Colors.white),
-              decoration: InputDecoration(
-                isDense: true,
-                hintText: 'Search 150 templates...',
-                hintStyle:
-                    const TextStyle(fontSize: 10.5, color: Color(0xFF9CA3AF)),
-                prefixIcon: const Icon(Icons.search_rounded,
-                    size: 14, color: Color(0xFF9CA3AF)),
-                filled: true,
-                fillColor: const Color(0xFF141518),
-                contentPadding: const EdgeInsets.symmetric(vertical: 4),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(5),
-                  borderSide: const BorderSide(color: Color(0xFF32353D)),
-                ),
-              ),
-              onChanged: (v) => setState(() => _searchQuery = v),
-            ),
-          ),
-          const SizedBox(width: 6),
-          IconButton(
-            visualDensity: VisualDensity.compact,
-            onPressed: () => Navigator.pop(context, null),
-            icon: const Icon(Icons.close_rounded,
-                size: 18, color: Color(0xFF9CA3AF)),
-          ),
-        ],
-      ),
-      content: SizedBox(
-        width: 820,
-        height: 510,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // Category Tabs (25 templates each!)
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  for (final cat in _PsTemplateLibrary.categories)
-                    Padding(
-                      padding: const EdgeInsets.only(right: 6),
-                      child: InkWell(
-                        onTap: () => setState(() {
-                          _selectedCat = cat.id;
-                          _searchQuery = '';
-                          _searchCtrl.clear();
-                        }),
-                        borderRadius: BorderRadius.circular(5),
-                        child: Container(
-                          height: 30,
-                          padding: const EdgeInsets.symmetric(horizontal: 10),
-                          decoration: BoxDecoration(
-                            color: _selectedCat == cat.id
-                                ? const Color(0xFF3B82F6)
-                                : const Color(0xFF2D3036),
-                            borderRadius: BorderRadius.circular(5),
-                            border: Border.all(
-                              color: _selectedCat == cat.id
-                                  ? const Color(0xFF60A5FA)
-                                  : const Color(0xFF32353D),
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(cat.icon,
-                                  size: 13.5,
-                                  color: _selectedCat == cat.id
-                                      ? Colors.white
-                                      : const Color(0xFF9CA3AF)),
-                              const SizedBox(width: 5),
-                              Text(
-                                '${cat.label} (25)',
-                                style: TextStyle(
-                                  fontSize: 10.2,
-                                  fontWeight: _selectedCat == cat.id
-                                      ? FontWeight.w700
-                                      : FontWeight.w500,
-                                  color: _selectedCat == cat.id
-                                      ? Colors.white
-                                      : const Color(0xFFE5E7EB),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              q.isEmpty
-                  ? '${curCatInfo.label} — Auto Canvas Size: ${curCatInfo.w}×${curCatInfo.h}px • Click any template to load editable layers'
-                  : 'Search results: ${filtered.length} template(s)',
-              style: const TextStyle(fontSize: 10.2, color: Color(0xFF9CA3AF)),
-            ),
-            const SizedBox(height: 8),
-            Expanded(
-              child: GridView.builder(
-                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 4,
-                  crossAxisSpacing: 8,
-                  mainAxisSpacing: 8,
-                  childAspectRatio: 1.28,
-                ),
-                itemCount: filtered.length,
-                itemBuilder: (_, idx) {
-                  final t = filtered[idx];
-                  return InkWell(
-                    onTap: () => Navigator.pop(context, t),
-                    borderRadius: BorderRadius.circular(7),
-                    child: Container(
-                      clipBehavior: Clip.antiAlias,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(7),
-                        border: Border.all(color: const Color(0xFF32353D)),
-                        gradient: LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                          colors: [t.bg1, t.bg2],
-                        ),
-                      ),
-                      child: Stack(
-                        children: [
-                          Positioned(
-                            right: -14,
-                            bottom: -14,
-                            child: Container(
-                              width: 58,
-                              height: 58,
-                              decoration: BoxDecoration(
-                                shape: t.layoutVariant == 0
-                                    ? BoxShape.circle
-                                    : BoxShape.rectangle,
-                                borderRadius: t.layoutVariant == 0
-                                    ? null
-                                    : BorderRadius.circular(10),
-                                color: t.accent.withAlpha(55),
-                              ),
-                            ),
-                          ),
-                          Padding(
-                            padding: const EdgeInsets.all(8),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 5, vertical: 1.5),
-                                  decoration: BoxDecoration(
-                                    color: t.accent,
-                                    borderRadius: BorderRadius.circular(3),
-                                  ),
-                                  child: Text(
-                                    t.badgeText,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontSize: 7.5,
-                                      fontWeight: FontWeight.w800,
-                                      color: Colors.black,
-                                    ),
-                                  ),
-                                ),
-                                const Spacer(),
-                                Text(
-                                  t.headline,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w900,
-                                    color: Colors.white,
-                                    height: 1.1,
-                                  ),
-                                ),
-                                const SizedBox(height: 3),
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        t.title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          fontSize: 8.8,
-                                          color: Colors.white70,
-                                        ),
-                                      ),
-                                    ),
-                                    Text(
-                                      '${t.width}×${t.height}',
-                                      style: const TextStyle(
-                                        fontSize: 7.8,
-                                        fontFamily: 'Consolas',
-                                        color: Colors.white54,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
 }
 
 
