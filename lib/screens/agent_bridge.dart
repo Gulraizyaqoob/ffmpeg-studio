@@ -98,9 +98,16 @@ extension AgentBridge on _HomeScreenState {
                 _setStatus('${added.length} ayat added (surah $surah). Please verify text.');
               })),
       AgentTool('quran_video',
-          'HyperFrames 9:16 video of one ayah (Arabic + Urdu) plus qari recitation audio. args {surah, ayah}. Length follows the recitation',
+          'ONE continuous HyperFrames 9:16 video (Arabic + Urdu + recitation) for one or many ayat. Call once for a whole range. args {surah, from, to}',
           (a) => done(() async {
-                final ref = '${n(a['surah']).toInt()}:${n(a['ayah']).toInt()}';
+                final surah = n(a['surah']).toInt();
+                final from = n(a['from']).toInt();
+                final to = n(a['to'] ?? from).toInt();
+                if (to < from) throw Exception('Wrong ayah range');
+                final parts = <String>[];
+                for (var i = from; i <= to; i++) {
+                final ref = '$surah:$i';
+                _setStatus('Ayah $ref (${i - from + 1}/${to - from + 1})');
                 final client = HttpClient();
                 late List d;
                 final audio = File('${Directory.systemTemp.path}/ayah_${ref.replaceAll(':', '_')}.mp3');
@@ -132,11 +139,26 @@ extension AgentBridge on _HomeScreenState {
                 final video = silent.replaceFirst(RegExp(r'\.\w+$'), '_tilawat.mp4');
                 final mux = await Process.run(FFmpegService.ffmpegPath, [
                   '-y', '-i', silent, '-i', audio.path, '-map', '0:v', '-map', '1:a',
-                  '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-af', 'apad', '-shortest', video
+                  '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-af', 'apad', '-shortest', video
                 ]);
                 if (mux.exitCode != 0) throw Exception('Could not add recitation to video');
+                parts.add(video);
+                }
+                var result = parts.first;
+                if (parts.length > 1) {
+                  final list = File('${Directory.systemTemp.path}/quran_list.txt');
+                  await list.writeAsString(parts
+                      .map((v) => "file '${v.replaceAll('\\', '/').replaceAll("'", r"'\''")}'")
+                      .join('\n'));
+                  result = parts.first.replaceFirst(RegExp(r'\.mp4$'), '_full.mp4');
+                  final join = await Process.run(FFmpegService.ffmpegPath, [
+                    '-y', '-f', 'concat', '-safe', '0', '-i', list.path,
+                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', result
+                  ]);
+                  if (join.exitCode != 0) throw Exception('Could not join ayat');
+                }
                 _applyReelsShortsTemplate();
-                await _addHyperFramesGraphicToTimeline(video, isGreenScreen: false);
+                await _addHyperFramesGraphicToTimeline(result, isGreenScreen: false);
               })),
       AgentTool('voiceover', 'TTS narration, never for Quran ayat. args {text, lang: ur|en|ar}',
           (a) => done(() async {
