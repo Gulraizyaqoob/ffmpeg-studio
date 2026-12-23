@@ -338,7 +338,7 @@ class PsStroke {
   final bool isReveal;      // Mask: true = White (Reveal), false = Black (Hide)
   final bool isFilledShape; // Filled polygon / ellipse (from Pen or Selection)
   final bool isEllipse;     // If isFilledShape && isEllipse -> oval in bounds(p0, p1)
-  final Path? customPath;   // Optional compound Boolean selection path (Union/Subtract/Intersect)
+  Path? customPath;         // Optional compound Boolean selection path (Union/Subtract/Intersect)
 
   // Transient O(1) incremental dab cache (eliminates per-frame polyline resampling!)
   final List<Offset> _cachedDabs = [];
@@ -490,6 +490,10 @@ class PsLayer {
   bool maskLinked;   // true = Layer & Mask move together; false = Move independently!
   bool maskInverted; // false = White (Reveal All), true = Black (Hide All)
   List<PsStroke> maskStrokes;
+  String? baseMaskPath;       // AI Cutout alpha mask PNG (White=Subject, Black=Hidden BG!)
+  ui.Image? baseMaskImage;    // Decoded white-on-alpha mask image for instant non-destructive masking
+  double baseMaskOffsetX;     // Offset when mask is moved while unlinked
+  double baseMaskOffsetY;
   double maskFeather; // Global mask softness
   double edgeSmooth;  // Edge smoothing / refinement
   double spillClean;  // Color spill suppression (green/cyan halo cleanup)
@@ -669,6 +673,10 @@ class PsLayer {
     this.maskLinked = true,
     this.maskInverted = false,
     List<PsStroke>? maskStrokes,
+    this.baseMaskPath,
+    this.baseMaskImage,
+    this.baseMaskOffsetX = 0.0,
+    this.baseMaskOffsetY = 0.0,
     this.maskFeather = 0.0,
     this.edgeSmooth = 0.0,
     this.spillClean = 0.0,
@@ -811,6 +819,10 @@ class PsLayer {
         maskLinked: maskLinked,
         maskInverted: maskInverted,
         maskStrokes: maskStrokes.map((s) => s.copy()).toList(),
+        baseMaskPath: baseMaskPath,
+        baseMaskImage: baseMaskImage,
+        baseMaskOffsetX: baseMaskOffsetX,
+        baseMaskOffsetY: baseMaskOffsetY,
         maskFeather: maskFeather,
         edgeSmooth: edgeSmooth,
         spillClean: spillClean,
@@ -1894,6 +1906,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   bool _isHandDragging = false;
   bool _shiftHeld = false;
   bool _altHeld = false;
+  bool _spaceHeld = false;
   String? _altHoverClipLayerId;
   bool _isDirectBrushing = false;
   bool _activeStrokeTargetsMask = false;
@@ -2002,6 +2015,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   Path? _selectionPath;
   Rect? _selectionRect;
   Offset? _marqueeAnchor;
+  Offset? _marqueeLastDocPt;
+  bool _draggingExistingSelection = false;
+  Offset? _selDragLastDocPt;
+  bool _trashHoverActive = false;
+  // User-Customizable Left Toolbar Order (Drag & Drop any tool, persisted across restarts!)
+  List<PsTool> _toolbarOrder = [];
+  PsTool? _draggingToolbarTool;
+  PsTool? _hoverToolbarDropTool;
 
   // Pen & Curvature Tool Path State (in Document Coordinates)
   final List<PsPenNode> _penNodes = [];
@@ -2260,6 +2281,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   bool _onGlobalHardwareKey(KeyEvent event) {
     final nowAlt = HardwareKeyboard.instance.isAltPressed;
     final nowShift = HardwareKeyboard.instance.isShiftPressed;
+    final nowSpace = HardwareKeyboard.instance.logicalKeysPressed
+        .contains(LogicalKeyboardKey.space);
+    if (nowSpace != _spaceHeld) {
+      _spaceHeld = nowSpace;
+    }
     if (mounted && (nowAlt != _altHeld || nowShift != _shiftHeld)) {
       setState(() {
         _altHeld = nowAlt;
@@ -2278,6 +2304,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       onExitRequested: _handleWindowCloseRequest,
     );
     _shortcuts = _PsShortcutStore.load();
+    _toolbarOrder = _PsToolbarOrderStore.load();
     _recordedActions = PsActionStorage.loadActions();
     // Prewarm brush sprite tip for instant first-frame GPU/Skia drawAtlas!
     _PsBrushSpriteCache.prewarm(_brushHardness);
@@ -2654,9 +2681,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       final rec = ui.PictureRecorder();
       final docRect = Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble());
       final c = Canvas(rec, docRect);
-      if (!inverted) {
-        c.drawRect(docRect, Paint()..color = const Color(0xFFFFFFFF));
-      }
+      _PsDocumentPainter.drawBaseMaskLayerStatic(c, layer, docRect);
       final snapshotStrokes = List<PsStroke>.from(layer.maskStrokes);
       for (final st in snapshotStrokes) {
         _PsDocumentPainter.drawStrokeStatic(c, st, isMaskMode: true);
@@ -3772,29 +3797,125 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _pushUndo('Delete Layer Mask');
     setState(() {
       l.hasMask = false;
+      l.maskDisabled = false;
       l.maskInverted = false;
       l.maskLinked = true;
+      l.baseMaskPath = null;
+      l.baseMaskImage = null;
+      l.baseMaskOffsetX = 0.0;
+      l.baseMaskOffsetY = 0.0;
       l.maskStrokes.clear();
       l.invalidateMaskCache();
       _editingMask = false;
-      _statusText = 'Deleted Layer Mask only — "${l.name}" layer kept intact (Ctrl+Z Undo)';
+      _statusText = 'Deleted Layer Mask only — "${l.name}" restored intact (Ctrl+Z Undo)';
     });
     _studioFocusNode.requestFocus();
     _scheduleCanvasTick();
   }
 
-  /// Shifts all stroke points of a layer's mask by (dx, dy) in document coordinates
-  void _shiftLayerMaskStrokes(PsLayer layer, double dx, double dy) {
+  /// Deletes a Layer (or its Mask only if payload starts with `mask:`) when dragged onto the Recycle Bin!
+  void _deleteDraggedLayerOrMask(String draggedPayload) {
+    if (draggedPayload.startsWith('mask:')) {
+      final lid = draggedPayload.substring(5);
+      final target = _layers.where((l) => l.id == lid).firstOrNull;
+      if (target != null && target.hasMask) {
+        _deleteLayerMaskOnly(target);
+      }
+      return;
+    }
+    if (_selectedLayerIds.contains(draggedPayload) && _selectedLayerIds.length > 1) {
+      _deleteSelectedLayers();
+      return;
+    }
+    final target = _layers.where((l) => l.id == draggedPayload).firstOrNull;
+    if (target == null) return;
+    setState(() => _setSingleLayerSelection(target.id));
+    _deleteSelectedLayers();
+  }
+
+  /// Photoshop Shift-Constraint Helper: snaps [rawPt] relative to [anchor] to exact 0° / 45° / 90° / 135° / 180° increments!
+  Offset _snapPointTo45Deg(Offset anchor, Offset rawPt) {
+    final delta = rawPt - anchor;
+    final dist = delta.distance;
+    if (dist < 0.5) return rawPt;
+    final angle = math.atan2(delta.dy, delta.dx);
+    const step = math.pi / 4.0; // 45 degrees
+    final snappedAngle = (angle / step).round() * step;
+    return Offset(
+      anchor.dx + math.cos(snappedAngle) * dist,
+      anchor.dy + math.sin(snappedAngle) * dist,
+    );
+  }
+
+  /// Shifts all stroke points & paths of a layer's mask by (dx, dy) in document coordinates
+  void _shiftLayerMaskStrokes(PsLayer layer, double dx, double dy,
+      {bool shiftBaseMaskOffset = false}) {
     if (!layer.hasMask || (dx.abs() < 0.001 && dy.abs() < 0.001)) return;
     for (final st in layer.maskStrokes) {
       for (int i = 0; i < st.points.length; i++) {
         st.points[i] = Offset(st.points[i].dx + dx, st.points[i].dy + dy);
       }
+      if (st.customPath != null) {
+        st.customPath = st.customPath!.shift(Offset(dx, dy));
+      }
       st._cachedDabs.clear();
       st._sampledPointCount = 0;
       st._dabCarry = 0.0;
     }
+    if (shiftBaseMaskOffset && layer.baseMaskImage != null) {
+      layer.baseMaskOffsetX += dx;
+      layer.baseMaskOffsetY += dy;
+    }
     layer.invalidateMaskCache();
+  }
+
+  /// Shifts all strokes & compound filled paths of a Paint / Selection Fill layer by (dx, dy)
+  void _shiftLayerPaintStrokes(PsLayer layer, double dx, double dy) {
+    if (layer.type != 'paint' || (dx.abs() < 0.001 && dy.abs() < 0.001)) return;
+    for (final st in layer.paintStrokes) {
+      for (int i = 0; i < st.points.length; i++) {
+        st.points[i] = Offset(st.points[i].dx + dx, st.points[i].dy + dy);
+      }
+      if (st.customPath != null) {
+        st.customPath = st.customPath!.shift(Offset(dx, dy));
+      }
+      st._cachedDabs.clear();
+      st._sampledPointCount = 0;
+      st._dabCarry = 0.0;
+    }
+  }
+
+  /// Recomputes tight document bounding box for a Paint / Selection Fill layer so Move & Transform hug it!
+  void _recomputePaintLayerTightBounds(PsLayer layer) {
+    if (layer.type != 'paint' || layer.paintStrokes.isEmpty) return;
+    double minX = double.infinity, minY = double.infinity;
+    double maxX = -double.infinity, maxY = -double.infinity;
+    for (final st in layer.paintStrokes) {
+      if (st.isEraser) continue;
+      if (st.customPath != null) {
+        final b = st.customPath!.getBounds();
+        if (!b.isEmpty) {
+          minX = math.min(minX, b.left);
+          minY = math.min(minY, b.top);
+          maxX = math.max(maxX, b.right);
+          maxY = math.max(maxY, b.bottom);
+        }
+      } else if (st.points.isNotEmpty) {
+        final pad = st.isFilledShape ? 0.0 : (st.size * 0.5);
+        for (final pt in st.points) {
+          minX = math.min(minX, pt.dx - pad);
+          minY = math.min(minY, pt.dy - pad);
+          maxX = math.max(maxX, pt.dx + pad);
+          maxY = math.max(maxY, pt.dy + pad);
+        }
+      }
+    }
+    if (minX.isFinite && maxX > minX && maxY > minY) {
+      layer.x = (minX + maxX) * 0.5;
+      layer.y = (minY + maxY) * 0.5;
+      layer.width = math.max(24.0, maxX - minX);
+      layer.height = math.max(24.0, maxY - minY);
+    }
   }
 
   /// Deletes 1 selected layer, a Shift-selected range, OR all selected layers in one Undo step!
@@ -4841,8 +4962,18 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _statusText = '1-Click AI Background Removal: ${layer.name}...';
     });
     try {
+      final sourcePath = (layer.originalImagePath != null &&
+              File(layer.originalImagePath!).existsSync())
+          ? layer.originalImagePath!
+          : layer.imagePath!;
+      final origImg = (layer.originalImagePath != null &&
+              layer.originalImagePath != layer.imagePath &&
+              File(layer.originalImagePath!).existsSync())
+          ? await _decodeFileToUiImage(layer.originalImagePath!)
+          : layer.decodedImage;
+
       final outPath = await AiToolsService.removeImageBackground(
-        layer.imagePath!,
+        sourcePath,
         onProgress: (msg, prog) {
           if (mounted) {
             setState(() {
@@ -4852,19 +4983,64 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           }
         },
       );
-      final newImg = await _decodeFileToUiImage(outPath);
-      if (newImg != null && mounted) {
-        _pushUndo('Remove Background');
+      final cutoutImg = await _decodeFileToUiImage(outPath);
+      if (cutoutImg != null && mounted) {
+        // Extract true Photoshop B&W Alpha Mask (White = Revealed Subject, Black = Hidden Background!)
+        final mw = cutoutImg.width;
+        final mh = cutoutImg.height;
+        final maskRec = ui.PictureRecorder();
+        final mRect = Rect.fromLTWH(0, 0, mw.toDouble(), mh.toDouble());
+        Canvas(maskRec, mRect).drawImage(
+          cutoutImg,
+          Offset.zero,
+          Paint()
+            ..colorFilter = const ColorFilter.mode(
+              Colors.white,
+              BlendMode.srcIn,
+            ),
+        );
+        final maskPic = maskRec.endRecording();
+        final baseMaskUiImg = await maskPic.toImage(mw, mh);
+        maskPic.dispose();
+
+        String? savedMaskPath;
+        try {
+          final mbd = await baseMaskUiImg.toByteData(format: ui.ImageByteFormat.png);
+          if (mbd != null) {
+            savedMaskPath = p.join(
+              Directory.systemTemp.path,
+              'ps_bgmask_${DateTime.now().microsecondsSinceEpoch}.png',
+            );
+            await File(savedMaskPath)
+                .writeAsBytes(mbd.buffer.asUint8List(), flush: true);
+          }
+        } catch (_) {}
+
+        _pushUndo('Remove Background (Mask)');
         setState(() {
-          layer.imagePath = outPath;
-          layer.decodedImage = newImg;
-          layer.hasMask = true; // Auto-attach editable Photoshop Layer Mask for instant brush touch-up!
+          if (origImg != null) {
+            layer.imagePath = sourcePath;
+            layer.decodedImage = origImg;
+          } else {
+            layer.imagePath = outPath;
+            layer.decodedImage = cutoutImg;
+          }
+          layer.hasMask = true;
+          layer.maskDisabled = false;
+          layer.maskInverted = false;
+          layer.maskStrokes.clear();
+          layer.baseMaskImage = baseMaskUiImg;
+          layer.baseMaskPath = savedMaskPath;
+          layer.baseMaskOffsetX = 0.0;
+          layer.baseMaskOffsetY = 0.0;
           layer.invalidateMaskCache();
           _showCheckerboard = true;
           _statusText =
-              'Background Removed! Use Brush (B) in Mask Mode (Black=Hide, White=Reveal) to refine edges!';
+              'Background Removed as B&W Layer Mask! White=Subject, Black=Hidden BG — Paint White to restore or Black to hide!';
         });
+        _bakeLayerMaskCache(layer);
         _recordActionStep('remove_bg', '1-Click Remove Background');
+        _scheduleCanvasTick();
       }
     } catch (e) {
       _setStatus('Remove BG Error: $e');
@@ -5597,7 +5773,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           !other.visible ||
           other.type == 'group' ||
           other.type == 'adjustment' ||
-          other.type == 'paint' ||
+          (other.type == 'paint' && other.paintStrokes.isEmpty) ||
           other.type == 'gradient') {
         continue;
       }
@@ -7640,7 +7816,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             !l.locked &&
             l.type != 'group' &&
             l.type != 'adjustment' &&
-            l.type != 'paint' &&
+            (l.type != 'paint' || l.paintStrokes.isNotEmpty) &&
             l.type != 'gradient')
         .toList();
     if (targets.isEmpty) {
@@ -7665,6 +7841,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return;
     }
 
+    final prevPosMap = {for (final t in targets) t.id: Offset(t.x, t.y)};
     _pushUndo('Align: $mode (${alignToCanvas ? "Canvas" : "Layers"})');
     setState(() {
       if (alignToCanvas) {
@@ -7778,6 +7955,15 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                 break;
             }
           }
+        }
+      }
+      for (final t in targets) {
+        final oldP = prevPosMap[t.id];
+        if (oldP != null) {
+          final dx = t.x - oldP.dx;
+          final dy = t.y - oldP.dy;
+          if (t.type == 'paint') _shiftLayerPaintStrokes(t, dx, dy);
+          if (t.hasMask && t.maskLinked) _shiftLayerMaskStrokes(t, dx, dy);
         }
       }
       final refLabel = alignToCanvas ? 'Canvas' : 'Selected Layers';
@@ -8917,7 +9103,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   String? _hitTestTransformHandle(PsLayer l, Offset docPt) {
     if (!l.visible ||
         l.locked ||
-        l.type == 'paint' ||
+        (l.type == 'paint' && l.paintStrokes.isEmpty) ||
         l.type == 'gradient' ||
         l.type == 'group' ||
         l.type == 'adjustment') {
@@ -9039,6 +9225,25 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     if (ids.isEmpty && _selectedLayerId != null) {
       ids.add(_selectedLayerId!);
     }
+    if ((_activeTool == PsTool.marquee || _activeTool == PsTool.lasso) &&
+        _hasActiveSelection) {
+      setState(() {
+        if (_selectionPath != null) {
+          _selectionPath = _selectionPath!.shift(Offset(dx, dy));
+        }
+        if (_selectionRect != null) {
+          _selectionRect = _selectionRect!.shift(Offset(dx, dy));
+        }
+        for (int i = 0; i < _lassoPoints.length; i++) {
+          _lassoPoints[i] = _lassoPoints[i] + Offset(dx, dy);
+        }
+        _statusText =
+            'Nudged Selection (${dx.round()}px, ${dy.round()}px • Shift+Arrow = 10px)';
+      });
+      _scheduleCanvasTick();
+      return true;
+    }
+
     if (ids.isEmpty) return false;
 
     final curSel = _selectedLayer;
@@ -9049,7 +9254,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         !curSel.maskLinked) {
       _pushDebouncedArrowUndo('Nudge Mask');
       setState(() {
-        _shiftLayerMaskStrokes(curSel, dx, dy);
+        _shiftLayerMaskStrokes(curSel, dx, dy, shiftBaseMaskOffset: true);
         _statusText =
             'Nudged Mask of "${curSel.name}" (${dx.round() >= 0 ? "+${dx.round()}" : "${dx.round()}"}, ${dy.round() >= 0 ? "+${dy.round()}" : "${dy.round()}"} px)';
       });
@@ -9063,7 +9268,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             !l.locked &&
             l.type != 'group' &&
             l.type != 'adjustment' &&
-            l.type != 'paint' &&
+            (l.type != 'paint' || l.paintStrokes.isNotEmpty) &&
             l.type != 'gradient')
         .toList();
     if (targets.isEmpty) return false;
@@ -9077,6 +9282,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       for (final l in targets) {
         l.x += dx;
         l.y += dy;
+        if (l.type == 'paint') {
+          _shiftLayerPaintStrokes(l, dx, dy);
+        }
         if (l.hasMask && l.maskLinked) {
           _shiftLayerMaskStrokes(l, dx, dy);
         }
@@ -9098,7 +9306,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     for (int i = _layers.length - 1; i >= 0; i--) {
       final l = _layers[i];
       if (!l.visible || l.locked) continue;
-      if (l.type == 'paint' || l.type == 'gradient' || l.type == 'group' || l.type == 'adjustment') continue;
+      if ((l.type == 'paint' && l.paintStrokes.isEmpty) || l.type == 'gradient' || l.type == 'group' || l.type == 'adjustment') continue;
       final sz = _getEffectiveLayerBoxSize(l);
       final local = _docToLayerLocal(l, docPt);
       final halfW = sz.width * 0.5 + (10.0 / _zoom).clamp(4.0, 22.0);
@@ -9326,6 +9534,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               ));
             }
           }
+          _recomputePaintLayerTightBounds(target);
         }
       }
     }
@@ -9400,6 +9609,19 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
 
     if (_activeTool == PsTool.lasso) {
+      final isShift = HardwareKeyboard.instance.isShiftPressed;
+      final isAlt = HardwareKeyboard.instance.isAltPressed;
+      if (_selectionBoolMode == 'new' && !isShift && !isAlt) {
+        final insideExisting = (_selectionPath != null && _selectionPath!.contains(docPt)) ||
+            (_selectionPath == null &&
+                _selectionRect != null &&
+                _selectionRect!.contains(docPt));
+        if (insideExisting) {
+          _draggingExistingSelection = true;
+          _selDragLastDocPt = docPt;
+          return;
+        }
+      }
       if (_lassoMode == 'polygonal') {
         return; // Polygonal Lasso uses click-to-place corners in _onCanvasTapUp!
       }
@@ -9624,30 +9846,36 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         }
       }
 
-      // CLASSIC PEN TOOL: click & drag pulls out symmetric Bezier handles
+      // CLASSIC PEN TOOL: click & drag pulls out symmetric Bezier handles (Shift = 45°/90°/180° Straight Snap!)
       if (_activeTool == PsTool.pen && !_penPathClosed) {
-        final node = PsPenNode(pos: docPt, isSmooth: false);
+        final effPt = (HardwareKeyboard.instance.isShiftPressed && _penNodes.isNotEmpty)
+            ? _snapPointTo45Deg(_penNodes.last.pos, docPt)
+            : docPt;
+        final node = PsPenNode(pos: effPt, isSmooth: false);
         setState(() {
           _penNodes.add(node);
           _penSelectedNodeIdx = _penNodes.length - 1;
           _penDraggingNodeIdx = _penNodes.length - 1;
           _penDraggingNewHandle = true;
           _statusText =
-              'Pen Tool (${_penNodes.length} pts): Drag for Bezier curve • Click starting green anchor to close!';
+              'Pen Tool (${_penNodes.length} pts): Hold Shift for 45°/90° straight lines • Drag for curve!';
         });
         return;
       }
 
-      // CURVATURE TOOL on open canvas: add smooth anchor & drag live
+      // CURVATURE TOOL on open canvas: add smooth anchor & drag live (Shift = 45°/90°/180° Snap!)
       if (_activeTool == PsTool.curvature && !_penPathClosed) {
-        final node = PsPenNode(pos: docPt, isSmooth: true);
+        final effPt = (HardwareKeyboard.instance.isShiftPressed && _penNodes.isNotEmpty)
+            ? _snapPointTo45Deg(_penNodes.last.pos, docPt)
+            : docPt;
+        final node = PsPenNode(pos: effPt, isSmooth: true);
         setState(() {
           _penNodes.add(node);
           _penSelectedNodeIdx = _penNodes.length - 1;
           _penDraggingNodeIdx = _penNodes.length - 1;
           _penDraggingNewHandle = false;
           _statusText =
-              'Curvature Tool (${_penNodes.length} pts): Click starting green anchor to close shape!';
+              'Curvature Tool (${_penNodes.length} pts): Hold Shift for straight alignment • Click start point to close!';
         });
         return;
       }
@@ -9769,7 +9997,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               !l.locked &&
               l.type != 'group' &&
               l.type != 'adjustment' &&
-              l.type != 'paint' &&
+              (l.type != 'paint' || l.paintStrokes.isNotEmpty) &&
               l.type != 'gradient') {
             _multiDragOrigPositions[l.id] = Offset(l.x, l.y);
           }
@@ -9801,11 +10029,25 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
 
     if (_activeTool == PsTool.marquee) {
+      final isShift = HardwareKeyboard.instance.isShiftPressed;
+      final isAlt = HardwareKeyboard.instance.isAltPressed;
+      if (_selectionBoolMode == 'new' && !isShift && !isAlt) {
+        final insideExisting = (_selectionPath != null && _selectionPath!.contains(docPt)) ||
+            (_selectionPath == null &&
+                _selectionRect != null &&
+                _selectionRect!.width.abs() > 4 &&
+                _selectionRect!.height.abs() > 4 &&
+                _selectionRect!.contains(docPt));
+        if (insideExisting) {
+          _draggingExistingSelection = true;
+          _selDragLastDocPt = docPt;
+          return;
+        }
+      }
       setState(() {
         _marqueeAnchor = docPt;
+        _marqueeLastDocPt = docPt;
         _selectionRect = Rect.fromPoints(docPt, docPt);
-        final isShift = HardwareKeyboard.instance.isShiftPressed;
-        final isAlt = HardwareKeyboard.instance.isAltPressed;
         if (_selectionBoolMode == 'new' && !isShift && !isAlt) {
           _selectionPath = null;
           _selectionInverted = false;
@@ -9947,15 +10189,20 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           }
         } else {
           final node = _penNodes[idx];
+          final isShift = HardwareKeyboard.instance.isShiftPressed;
           if (_penDraggingNewHandle) {
-            final delta = docPt - node.pos;
+            final targetPt = isShift ? _snapPointTo45Deg(node.pos, docPt) : docPt;
+            final delta = targetPt - node.pos;
             if (delta.distance > 4.0) {
               node.handleOut = delta;
               node.handleIn = -delta;
               node.isSmooth = true;
             }
           } else {
-            node.pos = docPt;
+            final targetPt = (isShift && idx > 0)
+                ? _snapPointTo45Deg(_penNodes[idx - 1].pos, docPt)
+                : docPt;
+            node.pos = targetPt;
           }
           _directDragLastDocPt = docPt;
         }
@@ -9986,11 +10233,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
 
     if (_activeTool == PsTool.measure && _measureStartDoc != null) {
-      final delta = docPt - _measureStartDoc!;
+      final effEnd = HardwareKeyboard.instance.isShiftPressed
+          ? _snapPointTo45Deg(_measureStartDoc!, docPt)
+          : docPt;
+      final delta = effEnd - _measureStartDoc!;
       final dist = delta.distance;
       final ang = math.atan2(delta.dy, delta.dx) * 180.0 / math.pi;
       setState(() {
-        _measureEndDoc = docPt;
+        _measureEndDoc = effEnd;
         _statusText =
             'Measure: ${dist.toStringAsFixed(1)} px  |  ΔX: ${delta.dx.round()}  ΔY: ${delta.dy.round()}  |  Angle: ${ang.toStringAsFixed(1)}°';
       });
@@ -10125,7 +10375,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           if (!l.visible || l.locked) continue;
           if (l.type == 'group' ||
               l.type == 'adjustment' ||
-              l.type == 'paint' ||
+              (l.type == 'paint' && l.paintStrokes.isEmpty) ||
               l.type == 'gradient') {
             continue;
           }
@@ -10162,7 +10412,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           final stepDy = docPt.dy - _dragLastDocY;
           _dragLastDocX = docPt.dx;
           _dragLastDocY = docPt.dy;
-          _shiftLayerMaskStrokes(sel, stepDx, stepDy);
+          _shiftLayerMaskStrokes(sel, stepDx, stepDy, shiftBaseMaskOffset: true);
           _scheduleCanvasTick();
           return;
         }
@@ -10182,6 +10432,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               if (_multiDragOrigPositions.containsKey(l.id)) {
                 l.x += moveDx;
                 l.y += moveDy;
+                if (l.type == 'paint') {
+                  _shiftLayerPaintStrokes(l, moveDx, moveDy);
+                }
                 if (l.hasMask && l.maskLinked) {
                   _shiftLayerMaskStrokes(l, moveDx, moveDy);
                 }
@@ -10190,6 +10443,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           } else {
             sel.x = snapped.dx;
             sel.y = snapped.dy;
+            if (sel.type == 'paint') {
+              _shiftLayerPaintStrokes(sel, moveDx, moveDy);
+            }
             if (sel.hasMask && sel.maskLinked) {
               _shiftLayerMaskStrokes(sel, moveDx, moveDy);
             }
@@ -10200,30 +10456,119 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return;
     }
 
-    if (_activeTool == PsTool.marquee && _marqueeAnchor != null) {
+    if (_draggingExistingSelection && _selDragLastDocPt != null) {
+      final delta = docPt - _selDragLastDocPt!;
+      _selDragLastDocPt = docPt;
       setState(() {
-        _selectionRect = Rect.fromPoints(_marqueeAnchor!, docPt);
+        if (_selectionPath != null) {
+          _selectionPath = _selectionPath!.shift(delta);
+        }
+        if (_selectionRect != null) {
+          _selectionRect = _selectionRect!.shift(delta);
+        }
+        for (int i = 0; i < _lassoPoints.length; i++) {
+          _lassoPoints[i] = _lassoPoints[i] + delta;
+        }
+        final b = _selectionPath?.getBounds() ?? _selectionRect;
+        if (b != null) {
+          _statusText =
+              'Moving Selection → X:${b.left.round()}, Y:${b.top.round()} (${b.width.round()}×${b.height.round()}px)';
+        }
+      });
+      _scheduleCanvasTick();
+      return;
+    }
+
+    if (_activeTool == PsTool.marquee && _marqueeAnchor != null) {
+      final spaceNow = _spaceHeld ||
+          HardwareKeyboard.instance.logicalKeysPressed
+              .contains(LogicalKeyboardKey.space);
+      setState(() {
+        if (spaceNow && _marqueeLastDocPt != null && _selectionRect != null) {
+          // PHOTOSHOP SPACEBAR-HOLD: Move live Marquee selection anywhere before releasing mouse!
+          final delta = docPt - _marqueeLastDocPt!;
+          _marqueeAnchor = _marqueeAnchor! + delta;
+          _selectionRect = _selectionRect!.shift(delta);
+          _statusText =
+              'Repositioning Marquee (Spacebar held) → X:${_selectionRect!.left.round()}, Y:${_selectionRect!.top.round()}';
+        } else {
+          Offset endPt = docPt;
+          if (HardwareKeyboard.instance.isShiftPressed) {
+            final dx = docPt.dx - _marqueeAnchor!.dx;
+            final dy = docPt.dy - _marqueeAnchor!.dy;
+            final side = math.max(dx.abs(), dy.abs());
+            endPt = Offset(
+              _marqueeAnchor!.dx + (dx >= 0 ? side : -side),
+              _marqueeAnchor!.dy + (dy >= 0 ? side : -side),
+            );
+          }
+          _selectionRect = Rect.fromPoints(_marqueeAnchor!, endPt);
+        }
+        _marqueeLastDocPt = docPt;
       });
       _scheduleCanvasTick();
       return;
     }
 
     if (_activeTool == PsTool.gradient && _gradDragStart != null) {
-      setState(() => _gradDragEnd = docPt);
+      final effEnd = HardwareKeyboard.instance.isShiftPressed
+          ? _snapPointTo45Deg(_gradDragStart!, docPt)
+          : docPt;
+      setState(() => _gradDragEnd = effEnd);
       return;
     }
 
     if (_isDraggingShapeCreate &&
         _creatingShapeLayer != null &&
         _shapeDragOrigin != null) {
-      final r = Rect.fromPoints(_shapeDragOrigin!, docPt);
-      setState(() {
-        _creatingShapeLayer!
-          ..x = r.center.dx
-          ..y = r.center.dy
-          ..width = math.max(12.0, r.width)
-          ..height = math.max(12.0, r.height);
-      });
+      final isShift = HardwareKeyboard.instance.isShiftPressed;
+      final kind = _creatingShapeLayer!.shapeKind;
+      if (kind == 'line' || kind == 'arrow') {
+        // Draw directional Line / Arrow; Hold Shift to snap cleanly to 0° / 45° / 90° / 135° / 180°!
+        final endPt = isShift
+            ? _snapPointTo45Deg(_shapeDragOrigin!, docPt)
+            : docPt;
+        final delta = endPt - _shapeDragOrigin!;
+        final dist = math.max(12.0, delta.distance);
+        final angDeg = math.atan2(delta.dy, delta.dx) * 180.0 / math.pi;
+        setState(() {
+          _creatingShapeLayer!
+            ..x = (_shapeDragOrigin!.dx + endPt.dx) * 0.5
+            ..y = (_shapeDragOrigin!.dy + endPt.dy) * 0.5
+            ..width = dist
+            ..height = math.max(24.0, _creatingShapeLayer!.strokeWidth * 3.5)
+            ..rotationDeg = angDeg;
+          _statusText = isShift
+              ? '${kind.toUpperCase()} (Shift Snapped): ${dist.round()}px • ${angDeg.round()}°'
+              : '${kind.toUpperCase()}: ${dist.round()}px • ${angDeg.round()}° (Hold Shift for 45°/90° snap)';
+        });
+      } else {
+        // Hold Shift = Perfect 1:1 Equal Proportions (Square / Circle / Symmetrical Shape)!
+        Offset endPt = docPt;
+        if (isShift) {
+          final dx = docPt.dx - _shapeDragOrigin!.dx;
+          final dy = docPt.dy - _shapeDragOrigin!.dy;
+          final side = math.max(dx.abs(), dy.abs());
+          endPt = Offset(
+            _shapeDragOrigin!.dx + (dx >= 0 ? side : -side),
+            _shapeDragOrigin!.dy + (dy >= 0 ? side : -side),
+          );
+        }
+        final r = Rect.fromPoints(_shapeDragOrigin!, endPt);
+        setState(() {
+          _creatingShapeLayer!
+            ..x = r.center.dx
+            ..y = r.center.dy
+            ..width = math.max(12.0, r.width)
+            ..height = math.max(12.0, r.height)
+            ..rotationDeg = 0.0;
+          if (isShift) {
+            _statusText =
+                'Shape 1:1 Ratio (Shift): ${r.width.round()}×${r.height.round()}px';
+          }
+        });
+      }
+      _scheduleCanvasTick();
       return;
     }
 
@@ -10251,9 +10596,16 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _commitExtraPixelBrushStroke();
       return;
     }
+    if (_draggingExistingSelection) {
+      _draggingExistingSelection = false;
+      _selDragLastDocPt = null;
+      _scheduleCanvasTick();
+      return;
+    }
     if (_activeTool == PsTool.marquee && _marqueeAnchor != null) {
       final r = _selectionRect;
       _marqueeAnchor = null;
+      _marqueeLastDocPt = null;
       if (r != null && r.width.abs() > 3.0 && r.height.abs() > 3.0) {
         final newPath = Path();
         if (_marqueeIsEllipse) {
@@ -10881,11 +11233,15 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         final poly = Path()..addPolygon(List<Offset>.from(_lassoPoints), true);
         _commitSelectionShapeToPath(poly);
       } else {
+        final effPt = (HardwareKeyboard.instance.isShiftPressed &&
+                _lassoPoints.isNotEmpty)
+            ? _snapPointTo45Deg(_lassoPoints.last, docPt)
+            : docPt;
         setState(() {
-          _lassoPoints.add(docPt);
+          _lassoPoints.add(effPt);
           _lassoClosed = false;
           _statusText =
-              'Polygonal Lasso (${_lassoPoints.length} pts) — Click starting point to close selection!';
+              'Polygonal Lasso (${_lassoPoints.length} pts) — Hold Shift for 45°/90° straight edges • Click start to close!';
         });
         _scheduleCanvasTick();
       }
@@ -11024,14 +11380,20 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         return;
       }
 
-      // 5. Add new anchor point (Straight for Pen, Smooth Curve for Curvature)
+      // 5. Add new anchor point (Hold Shift for exact 0°/45°/90°/135°/180° straight line like Photoshop!)
       final isCurve = _activeTool == PsTool.curvature;
+      final isShift = HardwareKeyboard.instance.isShiftPressed;
+      final effPt = (isShift && _penNodes.isNotEmpty)
+          ? _snapPointTo45Deg(_penNodes.last.pos, docPt)
+          : docPt;
       setState(() {
-        _penNodes.add(PsPenNode(pos: docPt, isSmooth: isCurve));
+        _penNodes.add(PsPenNode(pos: effPt, isSmooth: isCurve));
         _penSelectedNodeIdx = _penNodes.length - 1;
-        _statusText = isCurve
-            ? 'Curvature Tool (${_penNodes.length} pts) — click starting green point to close shape!'
-            : 'Pen Tool (${_penNodes.length} pts) — click starting green point to close shape!';
+        _statusText = isShift
+            ? '${isCurve ? "Curvature" : "Pen"} Tool (Shift 45°/90° Locked • ${_penNodes.length} pts) — click start to close!'
+            : (isCurve
+                ? 'Curvature Tool (${_penNodes.length} pts) — Hold Shift for straight alignment • click start to close!'
+                : 'Pen Tool (${_penNodes.length} pts) — Hold Shift for 45°/90° straight lines • click start to close!');
       });
       return;
     }
@@ -11261,6 +11623,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           isEllipse: isOval,
           customPath: compoundFillPath,
         ));
+        _recomputePaintLayerTightBounds(sel);
         _statusText =
             'Filled "${sel.name}"${hasSelection ? " selection" : ""} with $roleLabel Color $hexLabel ($shortcutHint)';
       });
@@ -11294,6 +11657,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         ),
       ],
     );
+    _recomputePaintLayerTightBounds(fillLayer);
 
     setState(() {
       if (sel != null) {
@@ -11314,21 +11678,192 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _scheduleCanvasTick();
   }
 
-  void _duplicateSelectedLayer() {
-    final sel = _selectedLayer;
-    if (sel == null || sel.type == 'group') return;
+  /// Photoshop Ctrl+J (Layer Via Copy):
+  /// - If a Marquee / Lasso / Pen / Magic Wand selection is active -> extracts ONLY the selected region
+  ///   from the active layer onto a brand-new layer directly above it (ready to move, mask, or style)!
+  /// - If no selection is active -> duplicates the entire active layer directly above it!
+  Future<void> _duplicateSelectedLayer() async {
+    final sel = _selectedLayer ?? _targetImageLayer;
+    if (sel == null || sel.type == 'group' || _isBusy) return;
+
+    final double w = _docWidth.toDouble();
+    final double h = _docHeight.toDouble();
+    Path? selClipPath;
+    if (_selectionPath != null) {
+      selClipPath = _selectionInverted
+          ? Path.combine(
+              PathOperation.difference,
+              Path()..addRect(Rect.fromLTWH(0, 0, w, h)),
+              _selectionPath!,
+            )
+          : Path.from(_selectionPath!);
+    } else if (_selectionRect != null &&
+        _selectionRect!.width.abs() > 2.0 &&
+        _selectionRect!.height.abs() > 2.0) {
+      final p0 = Path();
+      if (_marqueeIsEllipse) {
+        p0.addOval(_selectionRect!);
+      } else {
+        p0.addRect(_selectionRect!);
+      }
+      selClipPath = _selectionInverted
+          ? Path.combine(
+              PathOperation.difference,
+              Path()..addRect(Rect.fromLTWH(0, 0, w, h)),
+              p0,
+            )
+          : p0;
+    } else if (_lassoPoints.length >= 3) {
+      final p0 = Path()..addPolygon(List<Offset>.from(_lassoPoints), true);
+      selClipPath = _selectionInverted
+          ? Path.combine(
+              PathOperation.difference,
+              Path()..addRect(Rect.fromLTWH(0, 0, w, h)),
+              p0,
+            )
+          : p0;
+    } else if (_penNodes.length >= 3) {
+      final pts = PsPenPathHelper.sampleSmoothPoints(_penNodes, closed: true);
+      if (pts.length >= 3) {
+        final p0 = Path()..addPolygon(pts, true);
+        selClipPath = _selectionInverted
+            ? Path.combine(
+                PathOperation.difference,
+                Path()..addRect(Rect.fromLTWH(0, 0, w, h)),
+                p0,
+              )
+            : p0;
+      }
+    }
+
+    final bool hasWandSel = _wandResult != null && selClipPath == null;
+    if (selClipPath != null || hasWandSel) {
+      try {
+        final docRect = Rect.fromLTWH(0, 0, w, h);
+        Rect rawBounds = hasWandSel
+            ? _wandResult!.docBounds
+            : selClipPath!.getBounds();
+        final clampedBounds = rawBounds.intersect(docRect);
+        if (clampedBounds.width < 2.0 || clampedBounds.height < 2.0) {
+          _setStatus('Selection is outside the canvas bounds.');
+          return;
+        }
+
+        final int cLeft = clampedBounds.left.floor().clamp(0, _docWidth - 1);
+        final int cTop = clampedBounds.top.floor().clamp(0, _docHeight - 1);
+        final int cW = clampedBounds.width.ceil().clamp(2, _docWidth - cLeft);
+        final int cH = clampedBounds.height.ceil().clamp(2, _docHeight - cTop);
+
+        final layerPng = await _renderDocumentToPngBytes(
+          overrideLayers: [sel],
+          overrideBgMode: 'transparent',
+          includeGlobalColorGrade: false,
+        );
+        final codec = await ui.instantiateImageCodec(layerPng);
+        final frame = await codec.getNextFrame();
+        final fullLayerImg = frame.image;
+        codec.dispose();
+
+        final rec = ui.PictureRecorder();
+        final cropCanvas = Canvas(
+          rec,
+          Rect.fromLTWH(0, 0, cW.toDouble(), cH.toDouble()),
+        );
+        cropCanvas.save();
+        cropCanvas.translate(-cLeft.toDouble(), -cTop.toDouble());
+        if (selClipPath != null) {
+          cropCanvas.clipPath(selClipPath);
+          cropCanvas.drawImage(fullLayerImg, Offset.zero, Paint());
+        } else if (hasWandSel) {
+          cropCanvas.saveLayer(docRect, Paint());
+          cropCanvas.drawImage(fullLayerImg, Offset.zero, Paint());
+          cropCanvas.saveLayer(docRect, Paint()..blendMode = BlendMode.dstIn);
+          cropCanvas.drawImageRect(
+            _wandResult!.maskImage,
+            Rect.fromLTWH(
+              0,
+              0,
+              _wandResult!.maskImage.width.toDouble(),
+              _wandResult!.maskImage.height.toDouble(),
+            ),
+            docRect,
+            Paint()..filterQuality = FilterQuality.medium,
+          );
+          cropCanvas.restore();
+          cropCanvas.restore();
+        }
+        cropCanvas.restore();
+
+        final pic = rec.endRecording();
+        final croppedImg = await pic.toImage(cW, cH);
+        pic.dispose();
+        fullLayerImg.dispose();
+
+        final bd = await croppedImg.toByteData(format: ui.ImageByteFormat.png);
+        if (bd == null || !mounted) {
+          croppedImg.dispose();
+          return;
+        }
+        final outPath = p.join(
+          Directory.systemTemp.path,
+          'ps_layer_via_copy_${DateTime.now().microsecondsSinceEpoch}.png',
+        );
+        await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+
+        _pushUndo('Layer via Copy (Selection)');
+        final newLayer = PsLayer(
+          id: 'lvc_${DateTime.now().microsecondsSinceEpoch}',
+          name: '${sel.name} (Selection)',
+          type: 'image',
+          groupId: sel.groupId,
+          x: cLeft + cW * 0.5,
+          y: cTop + cH * 0.5,
+          width: cW.toDouble(),
+          height: cH.toDouble(),
+          imagePath: outPath,
+          originalImagePath: outPath,
+          decodedImage: croppedImg,
+        );
+
+        final selIdx = _layers.indexOf(sel);
+        setState(() {
+          if (selIdx != -1) {
+            _layers.insert((selIdx + 1).clamp(0, _layers.length), newLayer);
+          } else {
+            _layers.add(newLayer);
+          }
+          _sanitizeClippingMasks();
+          _setSingleLayerSelection(newLayer.id);
+          _editingMask = false;
+          _clearAllSelectionStates();
+          _statusText =
+              'Layer via Copy (Ctrl+J): Duplicated selected region (${cW}×${cH}px) onto new layer above!';
+        });
+        _scheduleCanvasTick();
+        return;
+      } catch (e) {
+        _setStatus('Layer via Copy Error: $e');
+        return;
+      }
+    }
+
     _pushUndo('Duplicate Layer');
     final copyLayer = sel.copy(
       newId: 'dup_${DateTime.now().microsecondsSinceEpoch}',
       newName: '${sel.name} Copy',
-      dx: 24.0,
-      dy: 24.0,
+      dx: 0.0,
+      dy: 0.0,
     );
+    final selIdx = _layers.indexOf(sel);
     setState(() {
-      _layers.add(copyLayer);
+      if (selIdx != -1) {
+        _layers.insert((selIdx + 1).clamp(0, _layers.length), copyLayer);
+      } else {
+        _layers.add(copyLayer);
+      }
       _sanitizeClippingMasks();
       _setSingleLayerSelection(copyLayer.id);
-      _statusText = 'Duplicated "${sel.name}"';
+      _statusText = 'Duplicated "${sel.name}" onto new layer above (Ctrl+J)';
     });
     _scheduleCanvasTick();
   }
@@ -12633,6 +13168,13 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
 
     final activeProvider = AiImageService.freeGenSettings.selectedProvider;
+    if (doGenerateNew &&
+        activeProvider == 'local_sd_cpp' &&
+        !AiImageService.isModelInstalled('local_sd_cpp')) {
+      _setStatus('SD-Turbo Offline is not downloaded yet — click Download below to install it on your PC.');
+      await _showOfflineModelsManagerDialog();
+      if (!AiImageService.isModelInstalled('local_sd_cpp')) return;
+    }
     final providerTitle = FreeImageGenSettings.labelFor(activeProvider);
 
     await _captureBeforeCompareSnapshot();
@@ -12842,6 +13384,234 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         });
       }
     }
+  }
+
+  /// Popup Manager to Download / Remove ANY Local Offline AI Model directly from Contextual Bar!
+  Future<void> _showOfflineModelsManagerDialog() async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: _proBgPanel,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: const BorderSide(color: _proBorder),
+          ),
+          title: const Row(
+            children: [
+              Icon(Icons.download_for_offline_rounded,
+                  size: 18, color: Color(0xFF34D399)),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Download Local Offline AI Models',
+                  style: TextStyle(fontSize: 13.5, color: _proText),
+                ),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: 450,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    'Download models once to your PC for 100% offline, private, unlimited AI image generation & editing:',
+                    style: TextStyle(
+                        fontSize: 10.2, color: _proTextMuted, height: 1.35),
+                  ),
+                  const SizedBox(height: 10),
+                  for (final m in AiImageService.allModels)
+                    () {
+                      final installed = AiImageService.isModelInstalled(m.id);
+                      final isDl = _downloadingModelId == m.id;
+                      return Container(
+                        margin: const EdgeInsets.only(bottom: 6),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: _proBgCard,
+                          borderRadius: BorderRadius.circular(7),
+                          border: Border.all(
+                            color: installed
+                                ? const Color(0xFF10B981).withAlpha(140)
+                                : _proBorder,
+                          ),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        '${m.name} (${m.sizeLabel})',
+                                        style: const TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700,
+                                          color: _proText,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        m.subtitle,
+                                        style: const TextStyle(
+                                          fontSize: 9.5,
+                                          color: _proTextMuted,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                if (m.isBuiltIn)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 8, vertical: 3),
+                                    decoration: BoxDecoration(
+                                      color: _proBgControl,
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                    child: const Text(
+                                      'Built-in',
+                                      style: TextStyle(
+                                        fontSize: 9.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: Color(0xFF4ADE80),
+                                      ),
+                                    ),
+                                  )
+                                else if (installed)
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(Icons.check_circle_rounded,
+                                          size: 15, color: Color(0xFF4ADE80)),
+                                      const SizedBox(width: 4),
+                                      TextButton(
+                                        onPressed: () {
+                                          AiImageService.deleteModel(m.id);
+                                          setState(() => _statusText =
+                                              'Removed ${m.name} from disk.');
+                                          setDlg(() {});
+                                        },
+                                        style: TextButton.styleFrom(
+                                          foregroundColor: _proDanger,
+                                          minimumSize: const Size(0, 24),
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 6),
+                                        ),
+                                        child: const Text('Remove',
+                                            style: TextStyle(fontSize: 9.8)),
+                                      ),
+                                    ],
+                                  )
+                                else if (isDl)
+                                  ElevatedButton.icon(
+                                    onPressed: () {
+                                      AiImageService.cancelActiveTask();
+                                      setDlg(() {});
+                                    },
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: _proDanger,
+                                      foregroundColor: Colors.white,
+                                      minimumSize: const Size(0, 26),
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 8),
+                                    ),
+                                    icon: const Icon(Icons.stop_rounded,
+                                        size: 13),
+                                    label: Text(
+                                      'Cancel ${(_modelDownloadProgress * 100).round()}%',
+                                      style: const TextStyle(fontSize: 9.8),
+                                    ),
+                                  )
+                                else
+                                  ElevatedButton.icon(
+                                    onPressed: _downloadingModelId != null
+                                        ? null
+                                        : () async {
+                                            setState(() {
+                                              _downloadingModelId = m.id;
+                                              _modelDownloadProgress = 0.04;
+                                            });
+                                            setDlg(() {});
+                                            try {
+                                              await AiImageService.downloadModel(
+                                                m.id,
+                                                onProgress: (msg, prog) {
+                                                  if (mounted) {
+                                                    setState(() {
+                                                      _statusText = msg;
+                                                      _modelDownloadProgress =
+                                                          prog;
+                                                    });
+                                                    try {
+                                                      setDlg(() {});
+                                                    } catch (_) {}
+                                                  }
+                                                },
+                                              );
+                                            } catch (e) {
+                                              _setStatus('Download Error: $e');
+                                            } finally {
+                                              if (mounted) {
+                                                setState(() {
+                                                  _downloadingModelId = null;
+                                                  _modelDownloadProgress = 0.0;
+                                                });
+                                                try {
+                                                  setDlg(() {});
+                                                } catch (_) {}
+                                              }
+                                            }
+                                          },
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: _proAccent,
+                                      foregroundColor: Colors.white,
+                                      minimumSize: const Size(0, 26),
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 10),
+                                    ),
+                                    icon: const Icon(Icons.download_rounded,
+                                        size: 13),
+                                    label: const Text('Download',
+                                        style: TextStyle(fontSize: 10)),
+                                  ),
+                              ],
+                            ),
+                            if (isDl) ...[
+                              const SizedBox(height: 6),
+                              LinearProgressIndicator(
+                                value: _modelDownloadProgress,
+                                minHeight: 3,
+                                color: const Color(0xFF34D399),
+                                backgroundColor: _proBgControl,
+                              ),
+                            ],
+                          ],
+                        ),
+                      );
+                    }(),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Close', style: TextStyle(color: _proTextMuted)),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _showGeminiKeyDialog() async {
@@ -14251,7 +15021,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                     _openPatternFillDialog, iconColor: const Color(0xFF2DD4BF)),
                 toolPill(Icons.verified_outlined, 'Seal', 'Circular Seal / Stamp Maker',
                     _openCircularSealMakerDialog, iconColor: const Color(0xFFF472B6)),
-                toolPill(Icons.emoji_emotions_outlined, 'Icons', '36 Offline Vector Icons',
+                toolPill(Icons.emoji_emotions_outlined, 'Icons', '186 Offline Vector Icons & Stickers',
                     _openIconStickerLibraryDialog, iconColor: const Color(0xFF38BDF8)),
               ],
             ),
@@ -14350,10 +15120,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                     _openPdfStudioDialog, iconColor: const Color(0xFFF87171), danger: true),
                 toolPill(Icons.qr_code_2_rounded, 'QR', 'Generate QR Code Layer',
                     _openQrCodeGeneratorDialog),
-                toolPill(Icons.palette_outlined, 'Brand', 'Brand Kit Saver',
+                toolPill(Icons.palette_outlined, 'Brand', 'Brand Kit (Colors, Fonts & Logo)',
                     _openBrandKitDialog, iconColor: const Color(0xFFFACC15)),
-                toolPill(Icons.devices_other_rounded, 'Mockups', 'Smart Perspective Mockups',
-                    _openSmartMockupsDialog, iconColor: const Color(0xFF34D399)),
                 toolPill(Icons.layers_rounded, 'Open PSD', 'Open Photoshop Template (.psd / .psb) with Editable Layers',
                     _pickAndOpenPsdFile, active: true),
               ],
@@ -14702,93 +15470,145 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     } catch (_) {}
   }
 
-  /// 5. Pattern & Texture Fill Layer Generator (Dots, Stripes, Grid, Diagonal, Paper Texture)
+  /// 5. 52-Pattern & Texture Fill Layer Generator (Dropdown + Transparent Base + Tile Scale!)
   Future<void> _openPatternFillDialog() async {
     String kind = 'dots';
     Color fg = const Color(0xFFFFFFFF);
     Color bg = const Color(0xFF0F172A);
-    double scale = 42.0;
+    bool transparentBase = false;
+    double scale = 44.0;
 
-    final res = await showDialog<({String kind, Color fg, Color bg, double sc})?>(
+    final res = await showDialog<
+        ({String kind, String label, Color fg, Color bg, bool transp, double sc})?>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDlg) => AlertDialog(
-          backgroundColor: _proBgPanel,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-            side: const BorderSide(color: _proBorder),
-          ),
-          title: const Row(
-            children: [
-              Icon(Icons.texture_rounded, size: 18, color: Color(0xFF2DD4BF)),
-              SizedBox(width: 8),
-              Text('Pattern & Texture Fill Layer',
-                  style: TextStyle(fontSize: 13.5, color: _proText)),
-            ],
-          ),
-          content: SizedBox(
-            width: 370,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+        builder: (ctx, setDlg) {
+          final curItem = _PsProStudioFxEngine.patternCatalog.firstWhere(
+              (e) => e.id == kind,
+              orElse: () => _PsProStudioFxEngine.patternCatalog.first);
+          return AlertDialog(
+            backgroundColor: _proBgPanel,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+              side: const BorderSide(color: _proBorder),
+            ),
+            title: const Row(
               children: [
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: [
-                    for (final pt in const [
-                      ('dots', 'Polka Dots'),
-                      ('stripes', 'Stripes'),
-                      ('grid', 'Blueprint Grid'),
-                      ('diagonal', 'Diagonal'),
-                      ('paper', 'Paper Texture'),
-                    ])
-                      ChoiceChip(
-                        label: Text(pt.$2, style: const TextStyle(fontSize: 10)),
-                        selected: kind == pt.$1,
-                        selectedColor: _proAccent,
-                        onSelected: (_) => setDlg(() => kind = pt.$1),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: StudioColorSwatchButton(
-                        label: 'Pattern',
-                        color: fg,
-                        onColorPicked: (c) => setDlg(() => fg = c),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: StudioColorSwatchButton(
-                        label: 'Base',
-                        color: bg,
-                        onColorPicked: (c) => setDlg(() => bg = c),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                _miniSlider('Tile Size', scale, 14, 140,
-                    (v) => setDlg(() => scale = v),
-                    suffix: 'px', recordUndo: false),
+                Icon(Icons.texture_rounded, size: 18, color: Color(0xFF2DD4BF)),
+                SizedBox(width: 8),
+                Text('52 Patterns & Textures Library',
+                    style: TextStyle(fontSize: 13.5, color: _proText)),
               ],
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, null),
-              child: const Text('Cancel', style: TextStyle(color: _proTextMuted)),
+            content: SizedBox(
+              width: 420,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  DropdownButtonFormField<String>(
+                    value: kind,
+                    isExpanded: true,
+                    menuMaxHeight: 340,
+                    dropdownColor: _proBgCard,
+                    style: const TextStyle(fontSize: 11.2, color: _proText),
+                    decoration: const InputDecoration(
+                      labelText: 'Select Pattern / Texture (52 Styles)',
+                      isDense: true,
+                    ),
+                    items: [
+                      for (final pt in _PsProStudioFxEngine.patternCatalog)
+                        DropdownMenuItem<String>(
+                          value: pt.id,
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(pt.label,
+                                    style: const TextStyle(
+                                        fontSize: 11, color: _proText)),
+                              ),
+                              Text(
+                                pt.cat,
+                                style: const TextStyle(
+                                    fontSize: 9, color: _proTextDim),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) setDlg(() => kind = v);
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: StudioColorSwatchButton(
+                          label: 'Pattern Ink',
+                          color: fg,
+                          onColorPicked: (c) => setDlg(() => fg = c),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Opacity(
+                          opacity: transparentBase ? 0.45 : 1.0,
+                          child: IgnorePointer(
+                            ignoring: transparentBase,
+                            child: StudioColorSwatchButton(
+                              label: 'Base Fill',
+                              color: bg,
+                              onColorPicked: (c) => setDlg(() => bg = c),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  CheckboxListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    activeColor: _proAccent,
+                    value: transparentBase,
+                    onChanged: (v) => setDlg(() => transparentBase = v == true),
+                    title: const Text(
+                      'Transparent Base (Overlay pattern directly onto photo/design)',
+                      style: TextStyle(fontSize: 10.2, color: _proTextMuted),
+                    ),
+                  ),
+                  _miniSlider('Tile / Repeat Size', scale, 14, 160,
+                      (v) => setDlg(() => scale = v),
+                      suffix: 'px', recordUndo: false),
+                ],
+              ),
             ),
-            ElevatedButton(
-              onPressed: () => Navigator.pop(ctx, (kind: kind, fg: fg, bg: bg, sc: scale)),
-              child: const Text('Add Pattern Layer'),
-            ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, null),
+                child: const Text('Cancel',
+                    style: TextStyle(color: _proTextMuted)),
+              ),
+              ElevatedButton.icon(
+                onPressed: () => Navigator.pop(
+                  ctx,
+                  (
+                    kind: kind,
+                    label: curItem.label,
+                    fg: fg,
+                    bg: transparentBase ? const Color(0x00000000) : bg,
+                    transp: transparentBase,
+                    sc: scale,
+                  ),
+                ),
+                icon: const Icon(Icons.add_rounded, size: 14),
+                label: const Text('Add Pattern Layer'),
+              ),
+            ],
+          );
+        },
       ),
     );
     if (res == null || !mounted) return;
@@ -14809,12 +15629,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     );
     await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
 
-    _pushUndo('Add Pattern Fill');
+    _pushUndo('Add Pattern: ${res.label}');
     final layer = PsLayer(
       id: 'pat_${DateTime.now().microsecondsSinceEpoch}',
-      name: 'Pattern (${res.kind})',
+      name: 'Pattern: ${res.label}',
       type: 'image',
-      opacity: 0.45,
+      opacity: res.transp ? 0.85 : 0.65,
       x: _docWidth * 0.5,
       y: _docHeight * 0.5,
       width: _docWidth.toDouble(),
@@ -14826,16 +15646,42 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     setState(() {
       _layers.add(layer);
       _setSingleLayerSelection(layer.id);
-      _statusText = 'Added Pattern Fill Layer (${res.kind}) — adjust Opacity or Blend Mode!';
+      _statusText =
+          'Added Pattern "${res.label}" — adjust Opacity or Blend Mode in Layers Panel!';
     });
     _scheduleCanvasTick();
   }
 
-  /// 6. Photo Collage / Grid Maker (Canva Style: 2-Split, 3-Grid, 4-Grid 2×2, 6-Grid 3×2!)
+  /// 6. Photo Collage / Grid Maker (22 Pro Layouts: 2-Photo to 9-Photo Grids, Hero, Bento & Magazine!)
   Future<void> _openPhotoCollageDialog() async {
+    const layouts = <({String id, String label, int count})>[
+      (id: 'split2_v', label: '2-Photo • Vertical Split (1×2)', count: 2),
+      (id: 'split2_h', label: '2-Photo • Horizontal Split (2×1)', count: 2),
+      (id: 'split2_70_30', label: '2-Photo • Wide Left + Slim Right (70/30)', count: 2),
+      (id: 'split2_30_70', label: '2-Photo • Slim Left + Wide Right (30/70)', count: 2),
+      (id: 'cols3', label: '3-Photo • 3 Vertical Columns (1×3)', count: 3),
+      (id: 'rows3', label: '3-Photo • 3 Horizontal Strips (3×1)', count: 3),
+      (id: 'grid3_left', label: '3-Photo • 1 Big Left + 2 Stacked Right', count: 3),
+      (id: 'grid3_right', label: '3-Photo • 2 Stacked Left + 1 Big Right', count: 3),
+      (id: 'grid3_top', label: '3-Photo • 1 Big Top Banner + 2 Bottom', count: 3),
+      (id: 'grid3_bottom', label: '3-Photo • 2 Top + 1 Big Bottom Banner', count: 3),
+      (id: 'grid4', label: '4-Photo • Classic 2×2 Grid', count: 4),
+      (id: 'cols4', label: '4-Photo • 4 Vertical Columns (1×4)', count: 4),
+      (id: 'grid4_hero_left', label: '4-Photo • 1 Hero Left + 3 Right', count: 4),
+      (id: 'grid4_hero_top', label: '4-Photo • 1 Hero Top + 3 Bottom', count: 4),
+      (id: 'grid5_bento', label: '5-Photo • Bento Showcase (1 Big + 4)', count: 5),
+      (id: 'grid5_top2_bot3', label: '5-Photo • 2 Top + 3 Bottom', count: 5),
+      (id: 'grid5_center', label: '5-Photo • Center Focus + 4 Sides', count: 5),
+      (id: 'grid6_3x2', label: '6-Photo • Classic 3×2 Grid', count: 6),
+      (id: 'grid6_2x3', label: '6-Photo • Portrait 2×3 Grid', count: 6),
+      (id: 'grid6_mag', label: '6-Photo • Magazine Feature (1 Big + 5)', count: 6),
+      (id: 'grid8_4x2', label: '8-Photo • Gallery 4×2 Grid', count: 8),
+      (id: 'grid9_3x3', label: '9-Photo • Instagram 3×3 Grid', count: 9),
+    ];
+
     String layout = 'grid4';
-    double gap = 18.0;
-    double radius = 18.0;
+    double gap = 16.0;
+    double radius = 16.0;
 
     final res = await showDialog<({String layout, double gap, double rad})?>(
       context: context,
@@ -14850,33 +15696,38 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             children: [
               Icon(Icons.grid_view_rounded, size: 18, color: Color(0xFFA78BFA)),
               SizedBox(width: 8),
-              Text('Photo Collage / Grid Maker',
+              Text('Photo Collage / Grid Maker (22 Layouts)',
                   style: TextStyle(fontSize: 13.5, color: _proText)),
             ],
           ),
           content: SizedBox(
-            width: 390,
+            width: 440,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: [
-                    for (final lo in const [
-                      ('split2', '2-Split (Side by Side)'),
-                      ('grid3', '3-Photo (1 Big + 2)'),
-                      ('grid4', '4-Grid (2×2)'),
-                      ('grid6', '6-Grid (3×2)'),
-                    ])
-                      ChoiceChip(
-                        label: Text(lo.$2, style: const TextStyle(fontSize: 10)),
-                        selected: layout == lo.$1,
-                        selectedColor: _proAccent,
-                        onSelected: (_) => setDlg(() => layout = lo.$1),
+                DropdownButtonFormField<String>(
+                  value: layout,
+                  isExpanded: true,
+                  menuMaxHeight: 340,
+                  dropdownColor: _proBgCard,
+                  style: const TextStyle(fontSize: 11.2, color: _proText),
+                  decoration: const InputDecoration(
+                    labelText: 'Select Collage Layout (2 to 9 Photos)',
+                    isDense: true,
+                  ),
+                  items: [
+                    for (final lo in layouts)
+                      DropdownMenuItem<String>(
+                        value: lo.id,
+                        child: Text(lo.label,
+                            style: const TextStyle(
+                                fontSize: 10.8, color: _proText)),
                       ),
                   ],
+                  onChanged: (v) {
+                    if (v != null) setDlg(() => layout = v);
+                  },
                 ),
                 const SizedBox(height: 10),
                 _miniSlider('Gap / Spacing', gap, 0, 60,
@@ -14891,10 +15742,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx, null),
-              child: const Text('Cancel', style: TextStyle(color: _proTextMuted)),
+              child: const Text('Cancel',
+                  style: TextStyle(color: _proTextMuted)),
             ),
             ElevatedButton.icon(
-              onPressed: () => Navigator.pop(ctx, (layout: layout, gap: gap, rad: radius)),
+              onPressed: () => Navigator.pop(
+                  ctx, (layout: layout, gap: gap, rad: radius)),
               icon: const Icon(Icons.photo_library_outlined, size: 14),
               label: const Text('Pick Photos & Build Collage'),
             ),
@@ -14916,32 +15769,149 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     final h = _docHeight.toDouble();
     final g = res.gap;
     final cells = <Rect>[];
-    if (res.layout == 'split2') {
-      final cw = (w - g * 3) * 0.5;
-      cells.add(Rect.fromLTWH(g, g, cw, h - g * 2));
-      cells.add(Rect.fromLTWH(g * 2 + cw, g, cw, h - g * 2));
-    } else if (res.layout == 'grid3') {
-      final cw = (w - g * 3) * 0.5;
-      final ch = (h - g * 3) * 0.5;
-      cells.add(Rect.fromLTWH(g, g, cw, h - g * 2));
-      cells.add(Rect.fromLTWH(g * 2 + cw, g, cw, ch));
-      cells.add(Rect.fromLTWH(g * 2 + cw, g * 2 + ch, cw, ch));
-    } else if (res.layout == 'grid6') {
-      final cw = (w - g * 4) / 3.0;
-      final ch = (h - g * 3) / 2.0;
-      for (int r = 0; r < 2; r++) {
+
+    void addGrid(int cols, int rows) {
+      final cw = (w - g * (cols + 1)) / cols;
+      final ch = (h - g * (rows + 1)) / rows;
+      for (int r = 0; r < rows; r++) {
+        for (int c = 0; c < cols; c++) {
+          cells.add(Rect.fromLTWH(g + c * (cw + g), g + r * (ch + g), cw, ch));
+        }
+      }
+    }
+
+    switch (res.layout) {
+      case 'split2_v':
+        addGrid(2, 1);
+        break;
+      case 'split2_h':
+        addGrid(1, 2);
+        break;
+      case 'split2_70_30':
+        final w1 = (w - g * 3) * 0.68;
+        final w2 = (w - g * 3) * 0.32;
+        cells.add(Rect.fromLTWH(g, g, w1, h - g * 2));
+        cells.add(Rect.fromLTWH(g * 2 + w1, g, w2, h - g * 2));
+        break;
+      case 'split2_30_70':
+        final w1 = (w - g * 3) * 0.32;
+        final w2 = (w - g * 3) * 0.68;
+        cells.add(Rect.fromLTWH(g, g, w1, h - g * 2));
+        cells.add(Rect.fromLTWH(g * 2 + w1, g, w2, h - g * 2));
+        break;
+      case 'cols3':
+        addGrid(3, 1);
+        break;
+      case 'rows3':
+        addGrid(1, 3);
+        break;
+      case 'grid3_left':
+        final cw = (w - g * 3) * 0.5;
+        final ch = (h - g * 3) * 0.5;
+        cells.add(Rect.fromLTWH(g, g, cw, h - g * 2));
+        cells.add(Rect.fromLTWH(g * 2 + cw, g, cw, ch));
+        cells.add(Rect.fromLTWH(g * 2 + cw, g * 2 + ch, cw, ch));
+        break;
+      case 'grid3_right':
+        final cw = (w - g * 3) * 0.5;
+        final ch = (h - g * 3) * 0.5;
+        cells.add(Rect.fromLTWH(g, g, cw, ch));
+        cells.add(Rect.fromLTWH(g, g * 2 + ch, cw, ch));
+        cells.add(Rect.fromLTWH(g * 2 + cw, g, cw, h - g * 2));
+        break;
+      case 'grid3_top':
+        final cw = (w - g * 3) * 0.5;
+        final ch = (h - g * 3) * 0.5;
+        cells.add(Rect.fromLTWH(g, g, w - g * 2, ch));
+        cells.add(Rect.fromLTWH(g, g * 2 + ch, cw, ch));
+        cells.add(Rect.fromLTWH(g * 2 + cw, g * 2 + ch, cw, ch));
+        break;
+      case 'grid3_bottom':
+        final cw = (w - g * 3) * 0.5;
+        final ch = (h - g * 3) * 0.5;
+        cells.add(Rect.fromLTWH(g, g, cw, ch));
+        cells.add(Rect.fromLTWH(g * 2 + cw, g, cw, ch));
+        cells.add(Rect.fromLTWH(g, g * 2 + ch, w - g * 2, ch));
+        break;
+      case 'cols4':
+        addGrid(4, 1);
+        break;
+      case 'grid4_hero_left':
+        final wBig = (w - g * 3) * 0.62;
+        final wSm = (w - g * 3) * 0.38;
+        final ch = (h - g * 4) / 3.0;
+        cells.add(Rect.fromLTWH(g, g, wBig, h - g * 2));
+        for (int r = 0; r < 3; r++) {
+          cells.add(Rect.fromLTWH(g * 2 + wBig, g + r * (ch + g), wSm, ch));
+        }
+        break;
+      case 'grid4_hero_top':
+        final hBig = (h - g * 3) * 0.60;
+        final hSm = (h - g * 3) * 0.40;
+        final cw = (w - g * 4) / 3.0;
+        cells.add(Rect.fromLTWH(g, g, w - g * 2, hBig));
         for (int c = 0; c < 3; c++) {
-          cells.add(Rect.fromLTWH(g + c * (cw + g), g + r * (ch + g), cw, ch));
+          cells.add(Rect.fromLTWH(g + c * (cw + g), g * 2 + hBig, cw, hSm));
         }
-      }
-    } else {
-      final cw = (w - g * 3) * 0.5;
-      final ch = (h - g * 3) * 0.5;
-      for (int r = 0; r < 2; r++) {
-        for (int c = 0; c < 2; c++) {
-          cells.add(Rect.fromLTWH(g + c * (cw + g), g + r * (ch + g), cw, ch));
+        break;
+      case 'grid5_bento':
+        final wLeft = (w - g * 3) * 0.48;
+        final wRight = (w - g * 3) * 0.52;
+        final cw = (wRight - g) * 0.5;
+        final ch = (h - g * 3) * 0.5;
+        cells.add(Rect.fromLTWH(g, g, wLeft, h - g * 2));
+        for (int r = 0; r < 2; r++) {
+          for (int c = 0; c < 2; c++) {
+            cells.add(Rect.fromLTWH(
+                g * 2 + wLeft + c * (cw + g), g + r * (ch + g), cw, ch));
+          }
         }
-      }
+        break;
+      case 'grid5_top2_bot3':
+        final ch = (h - g * 3) * 0.5;
+        final cw2 = (w - g * 3) * 0.5;
+        final cw3 = (w - g * 4) / 3.0;
+        cells.add(Rect.fromLTWH(g, g, cw2, ch));
+        cells.add(Rect.fromLTWH(g * 2 + cw2, g, cw2, ch));
+        for (int c = 0; c < 3; c++) {
+          cells.add(Rect.fromLTWH(g + c * (cw3 + g), g * 2 + ch, cw3, ch));
+        }
+        break;
+      case 'grid5_center':
+        final wSide = (w - g * 4) * 0.27;
+        final wMid = (w - g * 4) * 0.46;
+        final ch = (h - g * 3) * 0.5;
+        cells.add(Rect.fromLTWH(g, g, wSide, ch));
+        cells.add(Rect.fromLTWH(g, g * 2 + ch, wSide, ch));
+        cells.add(Rect.fromLTWH(g * 2 + wSide, g, wMid, h - g * 2));
+        cells.add(Rect.fromLTWH(g * 3 + wSide + wMid, g, wSide, ch));
+        cells.add(Rect.fromLTWH(g * 3 + wSide + wMid, g * 2 + ch, wSide, ch));
+        break;
+      case 'grid6_3x2':
+        addGrid(3, 2);
+        break;
+      case 'grid6_2x3':
+        addGrid(2, 3);
+        break;
+      case 'grid6_mag':
+        final cw = (w - g * 4) / 3.0;
+        final ch = (h - g * 4) / 3.0;
+        cells.add(Rect.fromLTWH(g, g, cw * 2 + g, ch * 2 + g));
+        cells.add(Rect.fromLTWH(g * 3 + cw * 2, g, cw, ch));
+        cells.add(Rect.fromLTWH(g * 3 + cw * 2, g * 2 + ch, cw, ch));
+        for (int c = 0; c < 3; c++) {
+          cells.add(Rect.fromLTWH(g + c * (cw + g), g * 3 + ch * 2, cw, ch));
+        }
+        break;
+      case 'grid8_4x2':
+        addGrid(4, 2);
+        break;
+      case 'grid9_3x3':
+        addGrid(3, 3);
+        break;
+      default:
+        addGrid(2, 2);
+        break;
     }
 
     _pushUndo('Build Photo Collage');
@@ -15001,15 +15971,25 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _scheduleCanvasTick();
   }
 
-  /// 1. Circular Seal / Stamp & Text-on-Path Maker Dialog
+  /// 1. Pro Seal / Rubber Stamp & Text-on-Path Maker (6 Authentic Styles!)
   Future<void> _openCircularSealMakerDialog() async {
+    const sealStyles = <({String id, String label})>[
+      (id: 'classic_ring', label: 'Classic Official Double Ring'),
+      (id: 'wax_scallop', label: 'Scalloped Wax / Starburst Badge'),
+      (id: 'vintage_distressed', label: 'Vintage Distressed Rubber Stamp'),
+      (id: 'rect_office', label: 'Rectangular Approved Office Stamp'),
+      (id: 'royal_ribbon', label: 'Royal Award Seal with Dual Ribbons'),
+      (id: 'shield_crest', label: 'Heraldic Emblem Shield Crest'),
+    ];
     final topCtrl = TextEditingController(text: 'OFFICIAL STUDIO SEAL');
     final botCtrl = TextEditingController(text: 'EST. 2026 • PAKISTAN');
-    final midCtrl = TextEditingController(text: 'PRO');
+    final midCtrl = TextEditingController(text: 'APPROVED');
+    String styleId = 'classic_ring';
     Color sealColor = const Color(0xFFDC2626);
-    double sealSize = 520.0;
+    double sealSize = 540.0;
 
-    final res = await showDialog<({String top, String bot, String mid, Color col, double sz})?>(
+    final res = await showDialog<
+        ({String style, String top, String bot, String mid, Color col, double sz})?>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDlg) => AlertDialog(
@@ -15022,32 +16002,59 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             children: [
               Icon(Icons.verified_outlined, size: 18, color: Color(0xFFF472B6)),
               SizedBox(width: 8),
-              Text('Circular Seal / Stamp & Text-on-Path',
+              Text('Pro Seal & Stamp Maker (6 Styles)',
                   style: TextStyle(fontSize: 13.5, color: _proText)),
             ],
           ),
           content: SizedBox(
-            width: 370,
+            width: 410,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                DropdownButtonFormField<String>(
+                  value: styleId,
+                  isExpanded: true,
+                  dropdownColor: _proBgCard,
+                  style: const TextStyle(fontSize: 11, color: _proText),
+                  decoration: const InputDecoration(
+                    labelText: 'Seal / Stamp Style',
+                    isDense: true,
+                  ),
+                  items: [
+                    for (final st in sealStyles)
+                      DropdownMenuItem<String>(
+                        value: st.id,
+                        child: Text(st.label,
+                            style: const TextStyle(
+                                fontSize: 10.8, color: _proText)),
+                      ),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setDlg(() => styleId = v);
+                  },
+                ),
+                const SizedBox(height: 8),
                 TextField(
                   controller: topCtrl,
                   style: const TextStyle(fontSize: 11.5, color: Colors.white),
-                  decoration: const InputDecoration(labelText: 'Top Curved Text', isDense: true),
+                  decoration: const InputDecoration(
+                      labelText: 'Top Curved / Header Text', isDense: true),
                 ),
                 const SizedBox(height: 8),
                 TextField(
                   controller: botCtrl,
                   style: const TextStyle(fontSize: 11.5, color: Colors.white),
-                  decoration: const InputDecoration(labelText: 'Bottom Curved Text', isDense: true),
+                  decoration: const InputDecoration(
+                      labelText: 'Bottom Curved / Footer Text', isDense: true),
                 ),
                 const SizedBox(height: 8),
                 TextField(
                   controller: midCtrl,
                   style: const TextStyle(fontSize: 11.5, color: Colors.white),
-                  decoration: const InputDecoration(labelText: 'Center Emblem Text', isDense: true),
+                  decoration: const InputDecoration(
+                      labelText: 'Center Emblem / Main Stamp Text',
+                      isDense: true),
                 ),
                 const SizedBox(height: 10),
                 StudioColorSwatchButton(
@@ -15065,12 +16072,20 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx, null),
-              child: const Text('Cancel', style: TextStyle(color: _proTextMuted)),
+              child: const Text('Cancel',
+                  style: TextStyle(color: _proTextMuted)),
             ),
             ElevatedButton.icon(
               onPressed: () => Navigator.pop(
                 ctx,
-                (top: topCtrl.text.trim(), bot: botCtrl.text.trim(), mid: midCtrl.text.trim(), col: sealColor, sz: sealSize),
+                (
+                  style: styleId,
+                  top: topCtrl.text.trim(),
+                  bot: botCtrl.text.trim(),
+                  mid: midCtrl.text.trim(),
+                  col: sealColor,
+                  sz: sealSize,
+                ),
               ),
               icon: const Icon(Icons.add_rounded, size: 15),
               label: const Text('Create Seal Layer'),
@@ -15085,6 +16100,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     if (res == null || !mounted) return;
 
     final img = await _PsCircularSealRenderer.renderSeal(
+      style: res.style,
       topText: res.top,
       bottomText: res.bot,
       centerText: res.mid,
@@ -15095,11 +16111,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     if (bd == null || !mounted) return;
     final outPath = p.join(
       Directory.systemTemp.path,
-      'ps_seal_${DateTime.now().microsecondsSinceEpoch}.png',
+      'ps_seal_${res.style}_${DateTime.now().microsecondsSinceEpoch}.png',
     );
     await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
 
-    _pushUndo('Add Circular Seal');
+    _pushUndo('Add Seal (${res.style})');
     final layer = PsLayer(
       id: 'seal_${DateTime.now().microsecondsSinceEpoch}',
       name: 'Seal: ${res.mid.isEmpty ? "Stamp" : res.mid}',
@@ -15116,152 +16132,408 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _layers.add(layer);
       _setSingleLayerSelection(layer.id);
       _activeTool = PsTool.move;
-      _statusText = 'Added Circular Seal / Stamp Layer!';
+      _statusText = 'Added Stamp / Seal Layer (${res.style})!';
     });
     _scheduleCanvasTick();
   }
 
-  /// 2. Offline Built-in Vector Icon & Sticker Library (36+ Business, Social & Badge Icons!)
+  /// 2. Offline Built-in Vector Icon & Sticker Library (186 Categorized Searchable Icons!)
   Future<void> _openIconStickerLibraryDialog() async {
-    const iconsList = <({String name, IconData icon})>[
-      (name: 'Phone', icon: Icons.phone_rounded),
-      (name: 'WhatsApp / Chat', icon: Icons.chat_rounded),
-      (name: 'Location Pin', icon: Icons.location_on_rounded),
-      (name: 'Email', icon: Icons.email_rounded),
-      (name: 'Website', icon: Icons.language_rounded),
-      (name: 'Verified', icon: Icons.verified_rounded),
-      (name: 'Star', icon: Icons.star_rounded),
-      (name: 'Heart', icon: Icons.favorite_rounded),
-      (name: 'Fire / Hot', icon: Icons.local_fire_department_rounded),
-      (name: 'Crown / VIP', icon: Icons.workspace_premium_rounded),
-      (name: 'Trophy', icon: Icons.emoji_events_rounded),
-      (name: 'Sale Tag', icon: Icons.local_offer_rounded),
-      (name: 'Shopping Bag', icon: Icons.shopping_bag_rounded),
-      (name: 'Cart', icon: Icons.shopping_cart_rounded),
-      (name: 'Delivery', icon: Icons.local_shipping_rounded),
-      (name: 'Clock / 24-7', icon: Icons.schedule_rounded),
-      (name: 'Calendar', icon: Icons.calendar_month_rounded),
-      (name: 'Camera', icon: Icons.photo_camera_rounded),
-      (name: 'Video / Play', icon: Icons.play_circle_filled_rounded),
-      (name: 'Mic / Podcast', icon: Icons.mic_rounded),
-      (name: 'Music', icon: Icons.music_note_rounded),
-      (name: 'Bolt / Power', icon: Icons.bolt_rounded),
-      (name: 'Sparkles', icon: Icons.auto_awesome_rounded),
-      (name: 'Thumb Up', icon: Icons.thumb_up_rounded),
-      (name: 'Check Circle', icon: Icons.check_circle_rounded),
-      (name: 'Arrow Right', icon: Icons.arrow_circle_right_rounded),
-      (name: 'Home', icon: Icons.home_rounded),
-      (name: 'Store', icon: Icons.storefront_rounded),
-      (name: 'Food / Cafe', icon: Icons.restaurant_rounded),
-      (name: 'Coffee', icon: Icons.coffee_rounded),
-      (name: 'Fitness', icon: Icons.fitness_center_rounded),
-      (name: 'Graduation', icon: Icons.school_rounded),
-      (name: 'Medical', icon: Icons.medical_services_rounded),
-      (name: 'Tools / Repair', icon: Icons.build_rounded),
-      (name: 'Shield', icon: Icons.shield_rounded),
-      (name: 'Gift', icon: Icons.card_giftcard_rounded),
+    const categories = <String>[
+      'All',
+      'Business',
+      'Social',
+      'Commerce',
+      'Media',
+      'Arrows',
+      'Food',
+      'Tech',
+      'Health',
+      'Badges',
+    ];
+    const iconsList = <({String name, String cat, IconData icon})>[
+      // Business & Contact (22)
+      (name: 'Phone', cat: 'Business', icon: Icons.phone_rounded),
+      (name: 'Phone In Talk', cat: 'Business', icon: Icons.phone_in_talk_rounded),
+      (name: 'Smartphone', cat: 'Business', icon: Icons.smartphone_rounded),
+      (name: 'Email', cat: 'Business', icon: Icons.email_rounded),
+      (name: 'Drafts', cat: 'Business', icon: Icons.mark_email_read_rounded),
+      (name: 'Location Pin', cat: 'Business', icon: Icons.location_on_rounded),
+      (name: 'Map', cat: 'Business', icon: Icons.map_rounded),
+      (name: 'Website', cat: 'Business', icon: Icons.language_rounded),
+      (name: 'Public Globe', cat: 'Business', icon: Icons.public_rounded),
+      (name: 'Briefcase', cat: 'Business', icon: Icons.work_rounded),
+      (name: 'Office Building', cat: 'Business', icon: Icons.business_rounded),
+      (name: 'Handshake', cat: 'Business', icon: Icons.handshake_rounded),
+      (name: 'Group Team', cat: 'Business', icon: Icons.groups_rounded),
+      (name: 'Person', cat: 'Business', icon: Icons.person_rounded),
+      (name: 'Badge ID', cat: 'Business', icon: Icons.badge_rounded),
+      (name: 'Clock / 24-7', cat: 'Business', icon: Icons.schedule_rounded),
+      (name: 'Calendar', cat: 'Business', icon: Icons.calendar_month_rounded),
+      (name: 'Event', cat: 'Business', icon: Icons.event_available_rounded),
+      (name: 'Analytics', cat: 'Business', icon: Icons.analytics_rounded),
+      (name: 'Trending Up', cat: 'Business', icon: Icons.trending_up_rounded),
+      (name: 'Pie Chart', cat: 'Business', icon: Icons.pie_chart_rounded),
+      (name: 'Support Agent', cat: 'Business', icon: Icons.support_agent_rounded),
+      // Social & Communication (18)
+      (name: 'Chat', cat: 'Social', icon: Icons.chat_rounded),
+      (name: 'Forum', cat: 'Social', icon: Icons.forum_rounded),
+      (name: 'Send / DM', cat: 'Social', icon: Icons.send_rounded),
+      (name: 'Share', cat: 'Social', icon: Icons.share_rounded),
+      (name: 'Thumb Up', cat: 'Social', icon: Icons.thumb_up_rounded),
+      (name: 'Thumb Down', cat: 'Social', icon: Icons.thumb_down_rounded),
+      (name: 'Heart', cat: 'Social', icon: Icons.favorite_rounded),
+      (name: 'Bell Notify', cat: 'Social', icon: Icons.notifications_active_rounded),
+      (name: 'Bookmark', cat: 'Social', icon: Icons.bookmark_rounded),
+      (name: 'Campaign Megaphone', cat: 'Social', icon: Icons.campaign_rounded),
+      (name: 'Tag / Mention', cat: 'Social', icon: Icons.alternate_email_rounded),
+      (name: 'Hashtag', cat: 'Social', icon: Icons.tag_rounded),
+      (name: 'Link', cat: 'Social', icon: Icons.link_rounded),
+      (name: 'Comment', cat: 'Social', icon: Icons.comment_rounded),
+      (name: 'Poll', cat: 'Social', icon: Icons.poll_rounded),
+      (name: 'Follow Add', cat: 'Social', icon: Icons.person_add_rounded),
+      (name: 'Smile', cat: 'Social', icon: Icons.sentiment_very_satisfied_rounded),
+      (name: 'Mood Cool', cat: 'Social', icon: Icons.mood_rounded),
+      // Commerce & Shopping (22)
+      (name: 'Sale Tag', cat: 'Commerce', icon: Icons.local_offer_rounded),
+      (name: 'Percent Off', cat: 'Commerce', icon: Icons.percent_rounded),
+      (name: 'Sell', cat: 'Commerce', icon: Icons.sell_rounded),
+      (name: 'Shopping Bag', cat: 'Commerce', icon: Icons.shopping_bag_rounded),
+      (name: 'Cart', cat: 'Commerce', icon: Icons.shopping_cart_rounded),
+      (name: 'Basket', cat: 'Commerce', icon: Icons.shopping_basket_rounded),
+      (name: 'Storefront', cat: 'Commerce', icon: Icons.storefront_rounded),
+      (name: 'Delivery Truck', cat: 'Commerce', icon: Icons.local_shipping_rounded),
+      (name: 'Fast Delivery', cat: 'Commerce', icon: Icons.rocket_launch_rounded),
+      (name: 'Credit Card', cat: 'Commerce', icon: Icons.credit_card_rounded),
+      (name: 'Wallet', cat: 'Commerce', icon: Icons.account_balance_wallet_rounded),
+      (name: 'Cash / Money', cat: 'Commerce', icon: Icons.payments_rounded),
+      (name: 'Dollar', cat: 'Commerce', icon: Icons.attach_money_rounded),
+      (name: 'Bank', cat: 'Commerce', icon: Icons.account_balance_rounded),
+      (name: 'Receipt', cat: 'Commerce', icon: Icons.receipt_long_rounded),
+      (name: 'Gift Box', cat: 'Commerce', icon: Icons.card_giftcard_rounded),
+      (name: 'Redeem', cat: 'Commerce', icon: Icons.redeem_rounded),
+      (name: 'Box Package', cat: 'Commerce', icon: Icons.inventory_2_rounded),
+      (name: 'QR Code', cat: 'Commerce', icon: Icons.qr_code_2_rounded),
+      (name: 'Diamond Luxury', cat: 'Commerce', icon: Icons.diamond_rounded),
+      (name: 'Fashion', cat: 'Commerce', icon: Icons.checkroom_rounded),
+      (name: 'Watch', cat: 'Commerce', icon: Icons.watch_rounded),
+      // Media & Creative (20)
+      (name: 'Camera', cat: 'Media', icon: Icons.photo_camera_rounded),
+      (name: 'Gallery', cat: 'Media', icon: Icons.photo_library_rounded),
+      (name: 'Video Cam', cat: 'Media', icon: Icons.videocam_rounded),
+      (name: 'Play Circle', cat: 'Media', icon: Icons.play_circle_filled_rounded),
+      (name: 'Movie Reel', cat: 'Media', icon: Icons.movie_rounded),
+      (name: 'Clapperboard', cat: 'Media', icon: Icons.theaters_rounded),
+      (name: 'Mic / Podcast', cat: 'Media', icon: Icons.mic_rounded),
+      (name: 'Headphones', cat: 'Media', icon: Icons.headphones_rounded),
+      (name: 'Music Note', cat: 'Media', icon: Icons.music_note_rounded),
+      (name: 'Volume', cat: 'Media', icon: Icons.volume_up_rounded),
+      (name: 'Brush', cat: 'Media', icon: Icons.brush_rounded),
+      (name: 'Palette', cat: 'Media', icon: Icons.palette_rounded),
+      (name: 'Edit Pen', cat: 'Media', icon: Icons.edit_rounded),
+      (name: 'Scissors', cat: 'Media', icon: Icons.content_cut_rounded),
+      (name: 'Layers', cat: 'Media', icon: Icons.layers_rounded),
+      (name: 'Sparkles AI', cat: 'Media', icon: Icons.auto_awesome_rounded),
+      (name: 'Magic Wand', cat: 'Media', icon: Icons.auto_fix_high_rounded),
+      (name: 'Live TV', cat: 'Media', icon: Icons.live_tv_rounded),
+      (name: 'Gamepad', cat: 'Media', icon: Icons.sports_esports_rounded),
+      (name: 'Eye View', cat: 'Media', icon: Icons.visibility_rounded),
+      // Arrows & UI (18)
+      (name: 'Arrow Right', cat: 'Arrows', icon: Icons.arrow_circle_right_rounded),
+      (name: 'Arrow Left', cat: 'Arrows', icon: Icons.arrow_circle_left_rounded),
+      (name: 'Arrow Up', cat: 'Arrows', icon: Icons.arrow_circle_up_rounded),
+      (name: 'Arrow Down', cat: 'Arrows', icon: Icons.arrow_circle_down_rounded),
+      (name: 'Forward Bold', cat: 'Arrows', icon: Icons.arrow_forward_rounded),
+      (name: 'North East', cat: 'Arrows', icon: Icons.north_east_rounded),
+      (name: 'Double Arrow', cat: 'Arrows', icon: Icons.double_arrow_rounded),
+      (name: 'Redo / Curve', cat: 'Arrows', icon: Icons.redo_rounded),
+      (name: 'Refresh', cat: 'Arrows', icon: Icons.refresh_rounded),
+      (name: 'Download', cat: 'Arrows', icon: Icons.download_rounded),
+      (name: 'Upload', cat: 'Arrows', icon: Icons.upload_rounded),
+      (name: 'Check Circle', cat: 'Arrows', icon: Icons.check_circle_rounded),
+      (name: 'Check Bold', cat: 'Arrows', icon: Icons.check_rounded),
+      (name: 'Cancel / X', cat: 'Arrows', icon: Icons.cancel_rounded),
+      (name: 'Info', cat: 'Arrows', icon: Icons.info_rounded),
+      (name: 'Warning', cat: 'Arrows', icon: Icons.warning_rounded),
+      (name: 'Help', cat: 'Arrows', icon: Icons.help_rounded),
+      (name: 'Search', cat: 'Arrows', icon: Icons.search_rounded),
+      // Food, Home & Travel (22)
+      (name: 'Restaurant', cat: 'Food', icon: Icons.restaurant_rounded),
+      (name: 'Fast Food', cat: 'Food', icon: Icons.fastfood_rounded),
+      (name: 'Pizza', cat: 'Food', icon: Icons.local_pizza_rounded),
+      (name: 'Burger', cat: 'Food', icon: Icons.lunch_dining_rounded),
+      (name: 'Coffee', cat: 'Food', icon: Icons.coffee_rounded),
+      (name: 'Cafe Cup', cat: 'Food', icon: Icons.local_cafe_rounded),
+      (name: 'Cake', cat: 'Food', icon: Icons.cake_rounded),
+      (name: 'Ice Cream', cat: 'Food', icon: Icons.icecream_rounded),
+      (name: 'Drink Bar', cat: 'Food', icon: Icons.local_bar_rounded),
+      (name: 'Kitchen', cat: 'Food', icon: Icons.soup_kitchen_rounded),
+      (name: 'Home', cat: 'Food', icon: Icons.home_rounded),
+      (name: 'Apartment', cat: 'Food', icon: Icons.apartment_rounded),
+      (name: 'Hotel', cat: 'Food', icon: Icons.hotel_rounded),
+      (name: 'Car', cat: 'Food', icon: Icons.directions_car_rounded),
+      (name: 'Bike', cat: 'Food', icon: Icons.two_wheeler_rounded),
+      (name: 'Flight', cat: 'Food', icon: Icons.flight_rounded),
+      (name: 'Train', cat: 'Food', icon: Icons.train_rounded),
+      (name: 'Boat', cat: 'Food', icon: Icons.directions_boat_rounded),
+      (name: 'Beach', cat: 'Food', icon: Icons.beach_access_rounded),
+      (name: 'Mountain', cat: 'Food', icon: Icons.terrain_rounded),
+      (name: 'Compass', cat: 'Food', icon: Icons.explore_rounded),
+      (name: 'Luggage', cat: 'Food', icon: Icons.luggage_rounded),
+      // Tech & Tools (20)
+      (name: 'Laptop', cat: 'Tech', icon: Icons.laptop_mac_rounded),
+      (name: 'Desktop PC', cat: 'Tech', icon: Icons.desktop_windows_rounded),
+      (name: 'Tablet', cat: 'Tech', icon: Icons.tablet_mac_rounded),
+      (name: 'CPU Chip', cat: 'Tech', icon: Icons.memory_rounded),
+      (name: 'Code', cat: 'Tech', icon: Icons.code_rounded),
+      (name: 'Terminal', cat: 'Tech', icon: Icons.terminal_rounded),
+      (name: 'Cloud', cat: 'Tech', icon: Icons.cloud_rounded),
+      (name: 'WiFi', cat: 'Tech', icon: Icons.wifi_rounded),
+      (name: 'Bluetooth', cat: 'Tech', icon: Icons.bluetooth_rounded),
+      (name: 'Battery', cat: 'Tech', icon: Icons.battery_charging_full_rounded),
+      (name: 'Bolt / Power', cat: 'Tech', icon: Icons.bolt_rounded),
+      (name: 'Settings Gear', cat: 'Tech', icon: Icons.settings_rounded),
+      (name: 'Wrench / Repair', cat: 'Tech', icon: Icons.build_rounded),
+      (name: 'Construction', cat: 'Tech', icon: Icons.construction_rounded),
+      (name: 'Lock Security', cat: 'Tech', icon: Icons.lock_rounded),
+      (name: 'Key', cat: 'Tech', icon: Icons.vpn_key_rounded),
+      (name: 'Fingerprint', cat: 'Tech', icon: Icons.fingerprint_rounded),
+      (name: 'Print', cat: 'Tech', icon: Icons.print_rounded),
+      (name: 'Lightbulb Idea', cat: 'Tech', icon: Icons.lightbulb_rounded),
+      (name: 'Satellite', cat: 'Tech', icon: Icons.satellite_alt_rounded),
+      // Education, Health & Nature (22)
+      (name: 'Graduation', cat: 'Health', icon: Icons.school_rounded),
+      (name: 'Book', cat: 'Health', icon: Icons.menu_book_rounded),
+      (name: 'Science Lab', cat: 'Health', icon: Icons.science_rounded),
+      (name: 'Biotech', cat: 'Health', icon: Icons.biotech_rounded),
+      (name: 'Medical Kit', cat: 'Health', icon: Icons.medical_services_rounded),
+      (name: 'Hospital', cat: 'Health', icon: Icons.local_hospital_rounded),
+      (name: 'Heart Pulse', cat: 'Health', icon: Icons.monitor_heart_rounded),
+      (name: 'Medication', cat: 'Health', icon: Icons.medication_rounded),
+      (name: 'Fitness Gym', cat: 'Health', icon: Icons.fitness_center_rounded),
+      (name: 'Run Sport', cat: 'Health', icon: Icons.directions_run_rounded),
+      (name: 'Yoga / Spa', cat: 'Health', icon: Icons.self_improvement_rounded),
+      (name: 'Flower Spa', cat: 'Health', icon: Icons.spa_rounded),
+      (name: 'Leaf Eco', cat: 'Health', icon: Icons.eco_rounded),
+      (name: 'Tree Park', cat: 'Health', icon: Icons.park_rounded),
+      (name: 'Water Drop', cat: 'Health', icon: Icons.water_drop_rounded),
+      (name: 'Sun', cat: 'Health', icon: Icons.wb_sunny_rounded),
+      (name: 'Crescent Moon', cat: 'Health', icon: Icons.dark_mode_rounded),
+      (name: 'Mosque', cat: 'Health', icon: Icons.mosque_rounded),
+      (name: 'Recycle', cat: 'Health', icon: Icons.recycling_rounded),
+      (name: 'Paw Pet', cat: 'Health', icon: Icons.pets_rounded),
+      (name: 'Child Care', cat: 'Health', icon: Icons.child_care_rounded),
+      (name: 'Volunteer', cat: 'Health', icon: Icons.volunteer_activism_rounded),
+      // Badges, Awards & Fun (22)
+      (name: 'Verified', cat: 'Badges', icon: Icons.verified_rounded),
+      (name: 'Verified User', cat: 'Badges', icon: Icons.verified_user_rounded),
+      (name: 'Shield', cat: 'Badges', icon: Icons.shield_rounded),
+      (name: 'Security', cat: 'Badges', icon: Icons.security_rounded),
+      (name: 'Star', cat: 'Badges', icon: Icons.star_rounded),
+      (name: 'Stars Cluster', cat: 'Badges', icon: Icons.stars_rounded),
+      (name: 'Crown / VIP', cat: 'Badges', icon: Icons.workspace_premium_rounded),
+      (name: 'Military Medal', cat: 'Badges', icon: Icons.military_tech_rounded),
+      (name: 'Trophy', cat: 'Badges', icon: Icons.emoji_events_rounded),
+      (name: 'Fire / Hot', cat: 'Badges', icon: Icons.local_fire_department_rounded),
+      (name: 'New Release', cat: 'Badges', icon: Icons.new_releases_rounded),
+      (name: 'Celebration', cat: 'Badges', icon: Icons.celebration_rounded),
+      (name: 'Flag', cat: 'Badges', icon: Icons.flag_rounded),
+      (name: 'Push Pin', cat: 'Badges', icon: Icons.push_pin_rounded),
+      (name: 'Bookmark Added', cat: 'Badges', icon: Icons.bookmark_added_rounded),
+      (name: 'Grade Star', cat: 'Badges', icon: Icons.grade_rounded),
+      (name: 'Timer Flash', cat: 'Badges', icon: Icons.timer_rounded),
+      (name: 'Speed', cat: 'Badges', icon: Icons.speed_rounded),
+      (name: 'Target GPS', cat: 'Badges', icon: Icons.my_location_rounded),
+      (name: 'Soccer', cat: 'Badges', icon: Icons.sports_soccer_rounded),
+      (name: 'Cricket', cat: 'Badges', icon: Icons.sports_cricket_rounded),
+      (name: 'Thumb Pro', cat: 'Badges', icon: Icons.thumb_up_alt_rounded),
     ];
 
     Color iconColor = _activeColor == Colors.black ? const Color(0xFFFACC15) : _activeColor;
     double iconSize = 220.0;
+    String selCat = 'All';
+    String searchQ = '';
+    final searchCtrl = TextEditingController();
 
     final picked = await showDialog<({String name, IconData icon, Color col, double sz})?>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDlg) => AlertDialog(
-          backgroundColor: _proBgPanel,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-            side: const BorderSide(color: _proBorder),
-          ),
-          title: const Row(
-            children: [
-              Icon(Icons.emoji_emotions_outlined, size: 18, color: Color(0xFF38BDF8)),
-              SizedBox(width: 8),
-              Text('Built-in Vector Icons & Stickers (36 Offline)',
-                  style: TextStyle(fontSize: 13.5, color: _proText)),
-            ],
-          ),
-          content: SizedBox(
-            width: 480,
-            height: 390,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+        builder: (ctx, setDlg) {
+          final q = searchQ.trim().toLowerCase();
+          final filtered = iconsList.where((it) {
+            if (selCat != 'All' && it.cat != selCat) return false;
+            if (q.isNotEmpty) {
+              return it.name.toLowerCase().contains(q) ||
+                  it.cat.toLowerCase().contains(q);
+            }
+            return true;
+          }).toList();
+
+          return AlertDialog(
+            backgroundColor: _proBgPanel,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+              side: const BorderSide(color: _proBorder),
+            ),
+            title: Row(
               children: [
-                Row(
-                  children: [
-                    SizedBox(
-                      width: 150,
-                      child: StudioColorSwatchButton(
-                        label: 'Icon Color',
-                        color: iconColor,
-                        onColorPicked: (c) => setDlg(() => iconColor = c),
+                const Icon(Icons.emoji_emotions_outlined,
+                    size: 18, color: Color(0xFF38BDF8)),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Vector Icons & Stickers (${iconsList.length} Offline)',
+                    style: const TextStyle(fontSize: 13.2, color: _proText),
+                  ),
+                ),
+                SizedBox(
+                  width: 170,
+                  height: 28,
+                  child: TextField(
+                    controller: searchCtrl,
+                    style: const TextStyle(fontSize: 10.5, color: Colors.white),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      hintText: 'Search icons...',
+                      hintStyle:
+                          const TextStyle(fontSize: 9.8, color: _proTextDim),
+                      prefixIcon: const Icon(Icons.search_rounded,
+                          size: 14, color: _proTextMuted),
+                      filled: true,
+                      fillColor: _proBgCanvas,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(5),
+                        borderSide: const BorderSide(color: _proBorder),
                       ),
                     ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: _miniSlider('Size', iconSize, 64, 600,
-                          (v) => setDlg(() => iconSize = v),
-                          suffix: 'px', recordUndo: false),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Expanded(
-                  child: GridView.builder(
-                    gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 6,
-                      crossAxisSpacing: 6,
-                      mainAxisSpacing: 6,
-                    ),
-                    itemCount: iconsList.length,
-                    itemBuilder: (_, i) {
-                      final item = iconsList[i];
-                      return Tooltip(
-                        message: item.name,
-                        child: InkWell(
-                          onTap: () => Navigator.pop(
-                            ctx,
-                            (name: item.name, icon: item.icon, col: iconColor, sz: iconSize),
-                          ),
-                          borderRadius: BorderRadius.circular(6),
-                          child: Container(
-                            decoration: BoxDecoration(
-                              color: _proBgCard,
-                              borderRadius: BorderRadius.circular(6),
-                              border: Border.all(color: _proBorderSubtle),
-                            ),
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Icon(item.icon, size: 24, color: iconColor),
-                                const SizedBox(height: 3),
-                                Text(
-                                  item.name,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(fontSize: 7.8, color: _proTextMuted),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      );
-                    },
+                    onChanged: (v) => setDlg(() => searchQ = v),
                   ),
                 ),
               ],
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, null),
-              child: const Text('Close', style: TextStyle(color: _proTextMuted)),
+            content: SizedBox(
+              width: 580,
+              height: 450,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      SizedBox(
+                        width: 150,
+                        child: StudioColorSwatchButton(
+                          label: 'Icon Color',
+                          color: iconColor,
+                          onColorPicked: (c) => setDlg(() => iconColor = c),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: _miniSlider('Size', iconSize, 64, 600,
+                            (v) => setDlg(() => iconSize = v),
+                            suffix: 'px', recordUndo: false),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        for (final cat in categories)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 4),
+                            child: ChoiceChip(
+                              label: Text(cat,
+                                  style: const TextStyle(fontSize: 9.4)),
+                              selected: selCat == cat,
+                              selectedColor: _proAccent,
+                              visualDensity: VisualDensity.compact,
+                              onSelected: (_) => setDlg(() => selCat = cat),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Expanded(
+                    child: filtered.isEmpty
+                        ? const Center(
+                            child: Text('No matching icons.',
+                                style: TextStyle(
+                                    fontSize: 11, color: _proTextMuted)),
+                          )
+                        : GridView.builder(
+                            gridDelegate:
+                                const SliverGridDelegateWithFixedCrossAxisCount(
+                              crossAxisCount: 7,
+                              crossAxisSpacing: 6,
+                              mainAxisSpacing: 6,
+                            ),
+                            itemCount: filtered.length,
+                            itemBuilder: (_, i) {
+                              final item = filtered[i];
+                              return Tooltip(
+                                message: '${item.name} (${item.cat})',
+                                child: InkWell(
+                                  onTap: () => Navigator.pop(
+                                    ctx,
+                                    (
+                                      name: item.name,
+                                      icon: item.icon,
+                                      col: iconColor,
+                                      sz: iconSize,
+                                    ),
+                                  ),
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Container(
+                                    decoration: BoxDecoration(
+                                      color: _proBgCard,
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: Border.all(color: _proBorderSubtle),
+                                    ),
+                                    child: Column(
+                                      mainAxisAlignment: MainAxisAlignment.center,
+                                      children: [
+                                        Icon(item.icon,
+                                            size: 22, color: iconColor),
+                                        const SizedBox(height: 3),
+                                        Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 2),
+                                          child: Text(
+                                            item.name,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                                fontSize: 7.4,
+                                                color: _proTextMuted),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
             ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, null),
+                child: const Text('Close',
+                    style: TextStyle(color: _proTextMuted)),
+              ),
+            ],
+          );
+        },
       ),
     );
+    searchCtrl.dispose();
     if (picked == null || !mounted) return;
 
     final px = picked.sz.round().clamp(64, 1024);
@@ -15735,145 +17007,465 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _scheduleCanvasTick();
   }
 
-  /// Opens the Persistent Brand Kit Saver & 1-Click Apply Dialog!
+  /// Quick searchable font picker for Brand Kit slots
+  Future<({String name, String path})?> _pickFontForBrandKit(String roleLabel) async {
+    final allFonts = _getAvailableSystemAndAppFonts();
+    final searchCtrl = TextEditingController();
+    String query = '';
+    bool onlyUrdu = roleLabel.toLowerCase().contains('urdu');
+    final chosen = await showDialog<({String name, String path})?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) {
+          final q = query.trim().toLowerCase();
+          final filtered = allFonts.where((f) {
+            if (onlyUrdu && !f.isUrdu) return false;
+            if (q.isEmpty) return true;
+            return f.name.toLowerCase().contains(q) ||
+                p.basename(f.path).toLowerCase().contains(q);
+          }).toList();
+          return AlertDialog(
+            backgroundColor: _proBgPanel,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+              side: const BorderSide(color: _proBorder),
+            ),
+            title: Row(
+              children: [
+                const Icon(Icons.font_download_rounded,
+                    size: 17, color: Color(0xFF38BDF8)),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text('Pick $roleLabel Font',
+                      style: const TextStyle(fontSize: 13, color: _proText)),
+                ),
+                TextButton.icon(
+                  onPressed: () async {
+                    final r = await FilePicker.platform.pickFiles(
+                      dialogTitle: 'Choose Custom Font (.ttf / .otf)',
+                      type: FileType.custom,
+                      allowedExtensions: ['ttf', 'otf'],
+                    );
+                    final pth = r?.files.single.path;
+                    if (pth != null && File(pth).existsSync() && ctx.mounted) {
+                      Navigator.pop(ctx, (
+                        name: p.basenameWithoutExtension(pth).replaceAll('_', ' '),
+                        path: pth,
+                      ));
+                    }
+                  },
+                  icon: const Icon(Icons.folder_open_rounded, size: 13),
+                  label: const Text('+ .TTF/.OTF', style: TextStyle(fontSize: 10)),
+                ),
+              ],
+            ),
+            content: SizedBox(
+              width: 420,
+              height: 360,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: searchCtrl,
+                          autofocus: true,
+                          style: const TextStyle(fontSize: 11, color: Colors.white),
+                          decoration: const InputDecoration(
+                            isDense: true,
+                            hintText: 'Search system & app fonts...',
+                            prefixIcon: Icon(Icons.search_rounded, size: 15),
+                          ),
+                          onChanged: (v) => setDlg(() => query = v),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      ChoiceChip(
+                        label: const Text('Urdu', style: TextStyle(fontSize: 9.8)),
+                        selected: onlyUrdu,
+                        selectedColor: _proAccent,
+                        onSelected: (v) => setDlg(() => onlyUrdu = v),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: ListView.builder(
+                      itemCount: filtered.length,
+                      itemBuilder: (_, i) {
+                        final f = filtered[i];
+                        return InkWell(
+                          onTap: () => Navigator.pop(ctx, (name: f.name, path: f.path)),
+                          borderRadius: BorderRadius.circular(5),
+                          child: Container(
+                            margin: const EdgeInsets.only(bottom: 3),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 6),
+                            decoration: BoxDecoration(
+                              color: _proBgCard,
+                              borderRadius: BorderRadius.circular(5),
+                              border: Border.all(color: _proBorderSubtle),
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Text(f.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                          fontSize: 11, color: _proText)),
+                                ),
+                                if (f.isUrdu)
+                                  const Text('URDU',
+                                      style: TextStyle(
+                                          fontSize: 8.5,
+                                          fontWeight: FontWeight.bold,
+                                          color: Color(0xFF4ADE80))),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, null),
+                child: const Text('Cancel', style: TextStyle(color: _proTextMuted)),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    searchCtrl.dispose();
+    return chosen;
+  }
+
+  /// Opens the Persistent Brand Kit Saver & 1-Click Apply Dialog (Colors + Logo + 4 Brand Fonts!)
   Future<void> _openBrandKitDialog() async {
     final nameCtrl = TextEditingController(text: _brandKit.brandName);
     Color primary = _brandKit.primaryColor;
     Color secondary = _brandKit.secondaryColor;
     Color accent = _brandKit.accentColor;
     String? logoPath = _brandKit.logoPath;
+    String headFontName = _brandKit.headlineFontName;
+    String? headFontPath = _brandKit.headlineFontPath;
+    String subFontName = _brandKit.subheadingFontName;
+    String? subFontPath = _brandKit.subheadingFontPath;
+    String bodyFontName = _brandKit.bodyFontName;
+    String? bodyFontPath = _brandKit.bodyFontPath;
+    String accentFontName = _brandKit.accentFontName;
+    String? accentFontPath = _brandKit.accentFontPath;
+
+    _PsBrandKitData buildKit() => _PsBrandKitData(
+          brandName:
+              nameCtrl.text.trim().isEmpty ? 'My Brand' : nameCtrl.text.trim(),
+          primaryColor: primary,
+          secondaryColor: secondary,
+          accentColor: accent,
+          logoPath: logoPath,
+          headlineFontName: headFontName,
+          headlineFontPath: headFontPath,
+          subheadingFontName: subFontName,
+          subheadingFontPath: subFontPath,
+          bodyFontName: bodyFontName,
+          bodyFontPath: bodyFontPath,
+          accentFontName: accentFontName,
+          accentFontPath: accentFontPath,
+        );
 
     final action = await showDialog<String?>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDlg) => AlertDialog(
-          backgroundColor: _proBgPanel,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-            side: const BorderSide(color: _proBorder),
-          ),
-          title: const Row(
-            children: [
-              Icon(Icons.palette_outlined, size: 18, color: Color(0xFFFACC15)),
-              SizedBox(width: 8),
-              Text('Brand Kit Saver (Colors & Logo)',
-                  style: TextStyle(fontSize: 13.5, color: _proText)),
-            ],
-          ),
-          content: SizedBox(
-            width: 390,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                TextField(
-                  controller: nameCtrl,
-                  style: const TextStyle(fontSize: 11.5, color: Colors.white),
-                  decoration: const InputDecoration(
-                    labelText: 'Brand / Business Name',
-                    isDense: true,
+        builder: (ctx, setDlg) {
+          Widget fontSlot({
+            required String role,
+            required String currentName,
+            required String? currentPath,
+            required VoidCallback onPick,
+            required String applyActionKey,
+          }) {
+            final hasFile =
+                currentPath != null && File(currentPath).existsSync();
+            return Container(
+              margin: const EdgeInsets.only(bottom: 5),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              decoration: BoxDecoration(
+                color: _proBgCard,
+                borderRadius: BorderRadius.circular(5),
+                border: Border.all(color: _proBorderSubtle),
+              ),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 82,
+                    child: Text(
+                      role,
+                      style: const TextStyle(
+                        fontSize: 9.8,
+                        fontWeight: FontWeight.w600,
+                        color: _proTextMuted,
+                      ),
+                    ),
                   ),
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: StudioColorSwatchButton(
-                        label: 'Primary',
-                        color: primary,
-                        onColorPicked: (c) => setDlg(() => primary = c),
+                  Expanded(
+                    child: Text(
+                      currentName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                        color: hasFile ? _proText : _proTextDim,
                       ),
                     ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: StudioColorSwatchButton(
-                        label: 'Secondary',
-                        color: secondary,
-                        onColorPicked: (c) => setDlg(() => secondary = c),
-                      ),
+                  ),
+                  const SizedBox(width: 4),
+                  OutlinedButton(
+                    onPressed: onPick,
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(0, 22),
+                      padding: const EdgeInsets.symmetric(horizontal: 7),
+                      side: const BorderSide(color: _proBorder),
                     ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: StudioColorSwatchButton(
-                        label: 'Accent',
-                        color: accent,
-                        onColorPicked: (c) => setDlg(() => accent = c),
-                      ),
+                    child: const Text('Pick',
+                        style: TextStyle(fontSize: 9.2, color: _proText)),
+                  ),
+                  const SizedBox(width: 4),
+                  ElevatedButton(
+                    onPressed: hasFile
+                        ? () {
+                            _brandKit = buildKit();
+                            _PsBrandKitStore.save(_brandKit);
+                            Navigator.pop(ctx, applyActionKey);
+                          }
+                        : null,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: _proAccent,
+                      foregroundColor: Colors.white,
+                      minimumSize: const Size(0, 22),
+                      padding: const EdgeInsets.symmetric(horizontal: 7),
                     ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        logoPath != null && File(logoPath!).existsSync()
-                            ? 'Logo: ${p.basename(logoPath!)}'
-                            : 'No Brand Logo saved yet',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 10.5, color: _proTextMuted),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    OutlinedButton.icon(
-                      onPressed: () async {
-                        final r = await FilePicker.platform.pickFiles(
-                          dialogTitle: 'Select Brand Logo (PNG)',
-                          type: FileType.image,
-                        );
-                        if (r?.files.single.path != null) {
-                          setDlg(() => logoPath = r!.files.single.path);
-                        }
-                      },
-                      icon: const Icon(Icons.upload_file_rounded, size: 13),
-                      label: const Text('Pick Logo', style: TextStyle(fontSize: 10)),
-                    ),
-                  ],
-                ),
+                    child: const Text('Use', style: TextStyle(fontSize: 9.2)),
+                  ),
+                ],
+              ),
+            );
+          }
+
+          return AlertDialog(
+            backgroundColor: _proBgPanel,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+              side: const BorderSide(color: _proBorder),
+            ),
+            title: const Row(
+              children: [
+                Icon(Icons.palette_outlined, size: 18, color: Color(0xFFFACC15)),
+                SizedBox(width: 8),
+                Text('Brand Kit (Colors, Fonts & Logo)',
+                    style: TextStyle(fontSize: 13.5, color: _proText)),
               ],
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, null),
-              child: const Text('Close', style: TextStyle(color: _proTextMuted)),
+            content: SizedBox(
+              width: 450,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    TextField(
+                      controller: nameCtrl,
+                      style:
+                          const TextStyle(fontSize: 11.5, color: Colors.white),
+                      decoration: const InputDecoration(
+                        labelText: 'Brand / Business Name',
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    const Text(
+                      'BRAND COLORS',
+                      style: TextStyle(
+                          fontSize: 9.2,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.6,
+                          color: _proTextDim),
+                    ),
+                    const SizedBox(height: 5),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: StudioColorSwatchButton(
+                            label: 'Primary',
+                            color: primary,
+                            onColorPicked: (c) => setDlg(() => primary = c),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: StudioColorSwatchButton(
+                            label: 'Secondary',
+                            color: secondary,
+                            onColorPicked: (c) => setDlg(() => secondary = c),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: StudioColorSwatchButton(
+                            label: 'Accent',
+                            color: accent,
+                            onColorPicked: (c) => setDlg(() => accent = c),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    const Text(
+                      'BRAND FONTS (HEADLINE • SUBHEADING • PARAGRAPH • URDU/ACCENT)',
+                      style: TextStyle(
+                          fontSize: 9.2,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.5,
+                          color: _proTextDim),
+                    ),
+                    const SizedBox(height: 5),
+                    fontSlot(
+                      role: 'Headline',
+                      currentName: headFontName,
+                      currentPath: headFontPath,
+                      applyActionKey: 'use_font_headline',
+                      onPick: () async {
+                        final picked = await _pickFontForBrandKit('Headline');
+                        if (picked != null) {
+                          setDlg(() {
+                            headFontName = picked.name;
+                            headFontPath = picked.path;
+                          });
+                        }
+                      },
+                    ),
+                    fontSlot(
+                      role: 'Subheading',
+                      currentName: subFontName,
+                      currentPath: subFontPath,
+                      applyActionKey: 'use_font_subheading',
+                      onPick: () async {
+                        final picked = await _pickFontForBrandKit('Subheading');
+                        if (picked != null) {
+                          setDlg(() {
+                            subFontName = picked.name;
+                            subFontPath = picked.path;
+                          });
+                        }
+                      },
+                    ),
+                    fontSlot(
+                      role: 'Body / Para',
+                      currentName: bodyFontName,
+                      currentPath: bodyFontPath,
+                      applyActionKey: 'use_font_body',
+                      onPick: () async {
+                        final picked = await _pickFontForBrandKit('Body / Paragraph');
+                        if (picked != null) {
+                          setDlg(() {
+                            bodyFontName = picked.name;
+                            bodyFontPath = picked.path;
+                          });
+                        }
+                      },
+                    ),
+                    fontSlot(
+                      role: 'Urdu / Accent',
+                      currentName: accentFontName,
+                      currentPath: accentFontPath,
+                      applyActionKey: 'use_font_accent',
+                      onPick: () async {
+                        final picked = await _pickFontForBrandKit('Urdu / Accent');
+                        if (picked != null) {
+                          setDlg(() {
+                            accentFontName = picked.name;
+                            accentFontPath = picked.path;
+                          });
+                        }
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    const Text(
+                      'BRAND LOGO',
+                      style: TextStyle(
+                          fontSize: 9.2,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.6,
+                          color: _proTextDim),
+                    ),
+                    const SizedBox(height: 5),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            logoPath != null && File(logoPath!).existsSync()
+                                ? 'Logo: ${p.basename(logoPath!)}'
+                                : 'No Brand Logo saved yet',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                fontSize: 10.5, color: _proTextMuted),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        OutlinedButton.icon(
+                          onPressed: () async {
+                            final r = await FilePicker.platform.pickFiles(
+                              dialogTitle: 'Select Brand Logo (PNG)',
+                              type: FileType.image,
+                            );
+                            if (r?.files.single.path != null) {
+                              setDlg(() => logoPath = r!.files.single.path);
+                            }
+                          },
+                          icon: const Icon(Icons.upload_file_rounded, size: 13),
+                          label: const Text('Pick Logo',
+                              style: TextStyle(fontSize: 10)),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
             ),
-            OutlinedButton(
-              onPressed: () {
-                _brandKit = _PsBrandKitData(
-                  brandName: nameCtrl.text.trim().isEmpty
-                      ? 'My Brand'
-                      : nameCtrl.text.trim(),
-                  primaryColor: primary,
-                  secondaryColor: secondary,
-                  accentColor: accent,
-                  logoPath: logoPath,
-                );
-                _PsBrandKitStore.save(_brandKit);
-                Navigator.pop(ctx, 'stamp_logo');
-              },
-              child: const Text('Stamp Logo', style: TextStyle(fontSize: 10.5)),
-            ),
-            ElevatedButton(
-              onPressed: () {
-                _brandKit = _PsBrandKitData(
-                  brandName: nameCtrl.text.trim().isEmpty
-                      ? 'My Brand'
-                      : nameCtrl.text.trim(),
-                  primaryColor: primary,
-                  secondaryColor: secondary,
-                  accentColor: accent,
-                  logoPath: logoPath,
-                );
-                _PsBrandKitStore.save(_brandKit);
-                Navigator.pop(ctx, 'apply_colors');
-              },
-              child: const Text('Save & Apply to Canvas',
-                  style: TextStyle(fontSize: 10.5)),
-            ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, null),
+                child: const Text('Close',
+                    style: TextStyle(color: _proTextMuted)),
+              ),
+              OutlinedButton(
+                onPressed: () {
+                  _brandKit = buildKit();
+                  _PsBrandKitStore.save(_brandKit);
+                  Navigator.pop(ctx, 'stamp_logo');
+                },
+                child:
+                    const Text('Stamp Logo', style: TextStyle(fontSize: 10.5)),
+              ),
+              ElevatedButton(
+                onPressed: () {
+                  _brandKit = buildKit();
+                  _PsBrandKitStore.save(_brandKit);
+                  Navigator.pop(ctx, 'apply_colors');
+                },
+                child: const Text('Save & Apply Brand',
+                    style: TextStyle(fontSize: 10.5)),
+              ),
+            ],
+          );
+        },
       ),
     );
     nameCtrl.dispose();
@@ -15915,177 +17507,55 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       } else {
         _setStatus('Pick a Brand Logo PNG first inside Brand Kit.');
       }
+    } else if (action.startsWith('use_font_')) {
+      final ({String name, String? path, double size, String sample}) spec =
+          switch (action) {
+        'use_font_headline' => (
+            name: _brandKit.headlineFontName,
+            path: _brandKit.headlineFontPath,
+            size: 108.0,
+            sample: _brandKit.brandName.toUpperCase(),
+          ),
+        'use_font_subheading' => (
+            name: _brandKit.subheadingFontName,
+            path: _brandKit.subheadingFontPath,
+            size: 64.0,
+            sample: 'SUBHEADING TEXT',
+          ),
+        'use_font_body' => (
+            name: _brandKit.bodyFontName,
+            path: _brandKit.bodyFontPath,
+            size: 38.0,
+            sample: 'Brand paragraph body copy text here.',
+          ),
+        _ => (
+            name: _brandKit.accentFontName,
+            path: _brandKit.accentFontPath,
+            size: 74.0,
+            sample: _brandKit.brandName,
+          ),
+      };
+      if (spec.path != null && File(spec.path!).existsSync()) {
+        PsLayer? selTxt =
+            _selectedLayer?.type == 'text' ? _selectedLayer : null;
+        if (selTxt == null) {
+          _addTextLayerAt(
+            Offset(_docWidth * 0.5, _docHeight * 0.5),
+            initialText: spec.sample,
+            openInlineOnCanvas: false,
+          );
+          selTxt = _selectedLayer;
+          if (selTxt != null) {
+            setState(() => selTxt!.fontSize = spec.size);
+          }
+        }
+        await _applyFontToActiveText(
+          displayName: spec.name,
+          fontPath: spec.path!,
+          targetLayer: selTxt,
+        );
+      }
     }
-  }
-
-  /// Opens the 3D Mockup & Smart Perspective Placer (T-Shirt, Mug, Smartphone, Billboard)!
-  Future<void> _openSmartMockupsDialog() async {
-    const mockups = <({String id, String title, String subtitle, IconData icon, Color c1, Color c2})>[
-      (id: 'tshirt', title: 'Studio T-Shirt', subtitle: 'Apparel chest print mockup', icon: Icons.checkroom_rounded, c1: Color(0xFF1F2937), c2: Color(0xFF0F172A)),
-      (id: 'mug', title: 'Ceramic Coffee Mug', subtitle: 'Curved studio mug wrap', icon: Icons.coffee_rounded, c1: Color(0xFF292524), c2: Color(0xFF0C0A09)),
-      (id: 'phone', title: 'Smartphone Screen', subtitle: 'Modern sleek device frame', icon: Icons.smartphone_rounded, c1: Color(0xFF0F172A), c2: Color(0xFF1E1B4B)),
-      (id: 'billboard', title: 'Street Billboard', subtitle: '3D angled outdoor hoarding', icon: Icons.panorama_wide_angle_rounded, c1: Color(0xFF1E293B), c2: Color(0xFF020617)),
-    ];
-
-    final chosen = await showDialog<String?>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: _proBgPanel,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
-          side: const BorderSide(color: _proBorder),
-        ),
-        title: const Row(
-          children: [
-            Icon(Icons.devices_other_rounded, size: 18, color: Color(0xFF34D399)),
-            SizedBox(width: 8),
-            Text('Smart Perspective Mockups (1-Click)',
-                style: TextStyle(fontSize: 13.5, color: _proText)),
-          ],
-        ),
-        content: SizedBox(
-          width: 480,
-          child: GridView.count(
-            shrinkWrap: true,
-            crossAxisCount: 2,
-            crossAxisSpacing: 8,
-            mainAxisSpacing: 8,
-            childAspectRatio: 1.85,
-            children: [
-              for (final m in mockups)
-                InkWell(
-                  onTap: () => Navigator.pop(ctx, m.id),
-                  borderRadius: BorderRadius.circular(7),
-                  child: Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(7),
-                      border: Border.all(color: _proBorder),
-                      gradient: LinearGradient(colors: [m.c1, m.c2]),
-                    ),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 36,
-                          height: 36,
-                          decoration: BoxDecoration(
-                            color: _proAccent.withAlpha(45),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Icon(m.icon, size: 20, color: _proAccentLight),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(m.title,
-                                  style: const TextStyle(
-                                      fontSize: 11.2,
-                                      fontWeight: FontWeight.w700,
-                                      color: Colors.white)),
-                              Text(m.subtitle,
-                                  style: const TextStyle(
-                                      fontSize: 9.2, color: _proTextMuted)),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, null),
-            child: const Text('Cancel', style: TextStyle(color: _proTextMuted)),
-          ),
-        ],
-      ),
-    );
-    if (chosen == null || !mounted) return;
-    await _applySmartMockup(chosen);
-  }
-
-  Future<void> _applySmartMockup(String mockupId) async {
-    _pushUndo('Smart Mockup: $mockupId');
-    final w = 1600;
-    final h = 1200;
-    final mockupImg = await _PsMockupRenderer.renderMockupBackdrop(mockupId, w, h);
-    final bd = await mockupImg.toByteData(format: ui.ImageByteFormat.png);
-    if (bd == null || !mounted) return;
-    final outPath = p.join(
-      Directory.systemTemp.path,
-      'ps_mockup_${mockupId}_${DateTime.now().microsecondsSinceEpoch}.png',
-    );
-    await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
-
-    final bgLayer = PsLayer(
-      id: 'mck_${DateTime.now().microsecondsSinceEpoch}',
-      name: 'Mockup Base (${mockupId.toUpperCase()})',
-      type: 'image',
-      x: w * 0.5,
-      y: h * 0.5,
-      width: w.toDouble(),
-      height: h.toDouble(),
-      imagePath: outPath,
-      originalImagePath: outPath,
-      decodedImage: mockupImg,
-    );
-
-    final sel = _selectedLayer;
-    final shiftDx = (w - _docWidth) * 0.5;
-    final shiftDy = (h - _docHeight) * 0.5;
-    setState(() {
-      for (final other in _layers) {
-        if (sel == null || other.id != sel.id) {
-          other.x += shiftDx;
-          other.y += shiftDy;
-        }
-      }
-      _docWidth = w;
-      _docHeight = h;
-      _customWCtrl.text = '$w';
-      _customHCtrl.text = '$h';
-      _layers.insert(0, bgLayer);
-      _autoFitPending = true;
-
-      if (sel != null && sel.id != bgLayer.id && sel.type != 'group') {
-        if (mockupId == 'tshirt') {
-          sel.x = w * 0.50;
-          sel.y = h * 0.48;
-          sel.scale = (340.0 / math.max(1.0, sel.width)).clamp(0.1, 3.0);
-          sel.blendModeId = 'multiply';
-        } else if (mockupId == 'mug') {
-          sel.x = w * 0.46;
-          sel.y = h * 0.54;
-          sel.scale = (290.0 / math.max(1.0, sel.width)).clamp(0.1, 3.0);
-          sel.blendModeId = 'multiply';
-        } else if (mockupId == 'phone') {
-          sel.x = w * 0.50;
-          sel.y = h * 0.50;
-          sel.scale = (360.0 / math.max(1.0, sel.width)).clamp(0.1, 3.0);
-        } else if (mockupId == 'billboard') {
-          sel.x = w * 0.50;
-          sel.y = h * 0.36;
-          sel.scale = (760.0 / math.max(1.0, sel.width)).clamp(0.1, 3.0);
-          final hw = (sel.width * sel.scale) * 0.5;
-          final hh = (sel.height * sel.scale) * 0.5;
-          sel.perspectiveCorners = [
-            Offset(-hw * 0.96, -hh * 0.92),
-            Offset(hw * 0.98, -hh * 1.04),
-            Offset(hw * 0.98, hh * 0.96),
-            Offset(-hw * 0.96, hh * 0.88),
-          ];
-        }
-      }
-      _statusText =
-          'Applied ${mockupId.toUpperCase()} Smart Mockup — Drag or use Perspective (Ctrl+T) to fine-tune!';
-    });
-    _scheduleCanvasTick();
   }
 
   Widget _buildTopBar(StudioThemePalette th) {
@@ -16684,8 +18154,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     );
   }
 
-  Widget _buildLeftPhotoshopToolbar(StudioThemePalette th) {
-    final tools = <({PsTool tool, IconData icon, String tip, String key})>[
+  /// Returns metadata catalog for all 26 primary Left Toolbar slots
+  Map<PsTool, ({PsTool tool, IconData icon, String tip, String key})>
+      _leftToolbarCatalog() {
+    final entries = <({PsTool tool, IconData icon, String tip, String key})>[
       (tool: PsTool.move, icon: Icons.open_with_rounded, tip: 'Move / Transform', key: _sc('tool_move')),
       (tool: PsTool.marquee, icon: Icons.select_all_rounded, tip: 'Marquee Selection', key: _sc('tool_marquee')),
       (tool: PsTool.lasso, icon: Icons.draw_outlined, tip: 'Lasso Freehand Selection', key: _sc('tool_lasso')),
@@ -16712,6 +18184,308 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       (tool: PsTool.shape, icon: Icons.category_rounded, tip: 'Shapes & Custom Shapes (38+)', key: _sc('tool_shape')),
       (tool: PsTool.hand, icon: Icons.pan_tool_rounded, tip: 'Hand / Pan Tool', key: _sc('tool_hand')),
       (tool: PsTool.zoom, icon: Icons.search_rounded, tip: 'Zoom Tool (Click=In, Shift+Click=Out)', key: _sc('tool_zoom')),
+    ];
+    return {for (final e in entries) e.tool: e};
+  }
+
+  /// Moves [dragged] tool to the exact slot of [target] in the Left Toolbar & saves persistently!
+  void _reorderToolbarTool(PsTool dragged, PsTool target) {
+    if (dragged == target) return;
+    final list = _toolbarOrder.isEmpty
+        ? List<PsTool>.from(_PsToolbarOrderStore.defaultOrder)
+        : List<PsTool>.from(_toolbarOrder);
+    final oldIdx = list.indexOf(dragged);
+    final newIdx = list.indexOf(target);
+    if (oldIdx == -1 || newIdx == -1) return;
+    setState(() {
+      final item = list.removeAt(oldIdx);
+      list.insert(newIdx, item);
+      _toolbarOrder = list;
+      _draggingToolbarTool = null;
+      _hoverToolbarDropTool = null;
+      _statusText = 'Moved tool in Toolbar (Saved automatically!)';
+    });
+    _PsToolbarOrderStore.save(_toolbarOrder);
+  }
+
+  /// Dedicated Photoshop-Style "Edit Toolbar..." Dialog (Move Up/Down, Swap Left↔Right, Drag Reorder, Flyouts→Right Col, Reset!)
+  Future<void> _openEditToolbarDialog() async {
+    final catalog = _leftToolbarCatalog();
+    List<PsTool> working = _toolbarOrder.isEmpty
+        ? List<PsTool>.from(_PsToolbarOrderStore.defaultOrder)
+        : List<PsTool>.from(_toolbarOrder);
+
+    final saved = await showDialog<List<PsTool>?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) {
+          void moveBy(int index, int delta) {
+            final next = (index + delta).clamp(0, working.length - 1);
+            if (next == index) return;
+            setDlg(() {
+              final item = working.removeAt(index);
+              working.insert(next, item);
+            });
+          }
+
+          void swapLeftRight(int index) {
+            final pairIdx = index.isEven ? index + 1 : index - 1;
+            if (pairIdx < 0 || pairIdx >= working.length) return;
+            setDlg(() {
+              final tmp = working[index];
+              working[index] = working[pairIdx];
+              working[pairIdx] = tmp;
+            });
+          }
+
+          return AlertDialog(
+            backgroundColor: _proBgPanel,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+              side: const BorderSide(color: _proBorder),
+            ),
+            title: Row(
+              children: [
+                const Icon(Icons.tune_rounded, size: 18, color: _proAccentLight),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    'Edit Toolbar — Customize Tool Positions',
+                    style: TextStyle(fontSize: 13.5, color: _proText),
+                  ),
+                ),
+                Tooltip(
+                  message: 'Move all dropdown/flyout tools to Right Column so menus open cleanly',
+                  child: OutlinedButton.icon(
+                    onPressed: () => setDlg(() {
+                      working =
+                          _PsToolbarOrderStore.arrangeFlyoutsInRightColumn(working);
+                    }),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(0, 26),
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      side: const BorderSide(color: _proBorder),
+                    ),
+                    icon: const Icon(Icons.align_horizontal_right_rounded,
+                        size: 13, color: _proAccentLight),
+                    label: const Text('Flyouts → Right',
+                        style: TextStyle(fontSize: 9.8, color: _proText)),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                TextButton(
+                  onPressed: () => setDlg(() {
+                    working = List<PsTool>.from(_PsToolbarOrderStore.defaultOrder);
+                  }),
+                  child: const Text('Reset Default',
+                      style: TextStyle(fontSize: 10.2, color: _proTextMuted)),
+                ),
+              ],
+            ),
+            content: SizedBox(
+              width: 520,
+              height: 450,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    'Drag any tool row (or use ▲ ▼ ⇄ buttons) to place your favorite tools at the top, left, or right column. Tip: You can also drag icons directly on the Left Toolbar!',
+                    style: TextStyle(fontSize: 10.0, color: _proTextMuted, height: 1.3),
+                  ),
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: ReorderableListView.builder(
+                      buildDefaultDragHandles: false,
+                      itemCount: working.length,
+                      onReorder: (oldIndex, newIndex) {
+                        setDlg(() {
+                          if (newIndex > oldIndex) newIndex -= 1;
+                          final item = working.removeAt(oldIndex);
+                          working.insert(newIndex, item);
+                        });
+                      },
+                      itemBuilder: (_, idx) {
+                        final tool = working[idx];
+                        final meta = catalog[tool];
+                        final isFlyout = _PsToolbarOrderStore.flyoutTools.contains(tool);
+                        final colLabel = idx.isEven ? 'LEFT' : 'RIGHT';
+                        return Container(
+                          key: ValueKey('edit_tb_${tool.name}'),
+                          margin: const EdgeInsets.only(bottom: 4),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 5),
+                          decoration: BoxDecoration(
+                            color: _proBgCard,
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(
+                              color: isFlyout
+                                  ? _proAccent.withAlpha(110)
+                                  : _proBorderSubtle,
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              ReorderableDragStartListener(
+                                index: idx,
+                                child: const Padding(
+                                  padding: EdgeInsets.only(right: 6),
+                                  child: Icon(Icons.drag_indicator_rounded,
+                                      size: 16, color: _proTextDim),
+                                ),
+                              ),
+                              Icon(meta?.icon ?? Icons.build_rounded,
+                                  size: 16, color: _proText),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Row(
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        meta?.tip ?? tool.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600,
+                                          color: _proText,
+                                        ),
+                                      ),
+                                    ),
+                                    if (isFlyout) ...[
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 4, vertical: 1),
+                                        decoration: BoxDecoration(
+                                          color: _proAccent.withAlpha(42),
+                                          borderRadius:
+                                              BorderRadius.circular(3),
+                                        ),
+                                        child: const Text(
+                                          'DROPDOWN ▾',
+                                          style: TextStyle(
+                                            fontSize: 7.8,
+                                            fontWeight: FontWeight.w700,
+                                            color: _proAccentLight,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                              Container(
+                                width: 38,
+                                alignment: Alignment.center,
+                                padding: const EdgeInsets.symmetric(vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: _proBgControl,
+                                  borderRadius: BorderRadius.circular(3),
+                                ),
+                                child: Text(
+                                  colLabel,
+                                  style: TextStyle(
+                                    fontSize: 8.2,
+                                    fontWeight: FontWeight.w700,
+                                    color: idx.isOdd
+                                        ? const Color(0xFF34D399)
+                                        : _proTextMuted,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Tooltip(
+                                message: 'Swap Left ↔ Right Column',
+                                child: InkWell(
+                                  onTap: () => swapLeftRight(idx),
+                                  borderRadius: BorderRadius.circular(4),
+                                  child: const Padding(
+                                    padding: EdgeInsets.all(3),
+                                    child: Icon(Icons.swap_horiz_rounded,
+                                        size: 15, color: _proAccentLight),
+                                  ),
+                                ),
+                              ),
+                              Tooltip(
+                                message: 'Move Up',
+                                child: InkWell(
+                                  onTap: idx == 0 ? null : () => moveBy(idx, -2),
+                                  borderRadius: BorderRadius.circular(4),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(3),
+                                    child: Icon(Icons.keyboard_arrow_up_rounded,
+                                        size: 16,
+                                        color: idx == 0
+                                            ? _proTextDim.withAlpha(80)
+                                            : _proText),
+                                  ),
+                                ),
+                              ),
+                              Tooltip(
+                                message: 'Move Down',
+                                child: InkWell(
+                                  onTap: idx >= working.length - 1
+                                      ? null
+                                      : () => moveBy(idx, 2),
+                                  borderRadius: BorderRadius.circular(4),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(3),
+                                    child: Icon(
+                                        Icons.keyboard_arrow_down_rounded,
+                                        size: 16,
+                                        color: idx >= working.length - 1
+                                            ? _proTextDim.withAlpha(80)
+                                            : _proText),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, null),
+                child: const Text('Cancel',
+                    style: TextStyle(color: _proTextMuted)),
+              ),
+              ElevatedButton.icon(
+                onPressed: () => Navigator.pop(ctx, working),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: _proAccent,
+                  foregroundColor: Colors.white,
+                ),
+                icon: const Icon(Icons.check_rounded, size: 14),
+                label: const Text('Save Toolbar Layout'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (saved != null && mounted) {
+      setState(() {
+        _toolbarOrder = saved;
+        _statusText = 'Custom Toolbar order saved!';
+      });
+      _PsToolbarOrderStore.save(_toolbarOrder);
+    }
+  }
+
+  Widget _buildLeftPhotoshopToolbar(StudioThemePalette th) {
+    final catalog = _leftToolbarCatalog();
+    final orderedIds = _toolbarOrder.isEmpty
+        ? _PsToolbarOrderStore.defaultOrder
+        : _toolbarOrder;
+    final tools = <({PsTool tool, IconData icon, String tip, String key})>[
+      for (final id in orderedIds)
+        if (catalog.containsKey(id)) catalog[id]!,
     ];
 
     Widget buildToolButton(({PsTool tool, IconData icon, String tip, String key}) t) {
@@ -16741,22 +18515,26 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       ? Icons.text_rotate_vertical_rounded
                       : t.icon)));
       final effTip = isMarqueeGroup
-          ? 'Marquee Tool (${_sc('tool_marquee')}) — Hover / Click for Rectangle & Circle (${_sc('marquee_toggle_shape')})'
+          ? 'Marquee Tool (${_sc('tool_marquee')}) — Hover / Click for Rectangle & Circle (${_sc('marquee_toggle_shape')}) • Drag to move'
           : (isPenGroup
-              ? 'Pen Tool (${_sc('tool_pen')}) & Curvature Tool (${_sc('tool_curvature')}) — Hover / Click for both tools'
+              ? 'Pen Tool (${_sc('tool_pen')}) & Curvature Tool (${_sc('tool_curvature')}) — Hover / Click for both • Drag to move'
               : (isPathSelGroup
-                  ? 'Path Selection (${_sc('tool_path_select')}) & Direct Selection (${_sc('tool_direct_select')}) — Hover / Click for both'
+                  ? 'Path Selection (${_sc('tool_path_select')}) & Direct Selection (${_sc('tool_direct_select')}) — Hover / Click for both • Drag to move'
                   : (isTextGroup
-                      ? 'Horizontal Type Tool (${_sc('tool_text')}) & Vertical Type Tool (${_sc('tool_vertical_text')}) — Hover / Click for both'
+                      ? 'Horizontal Type Tool (${_sc('tool_text')}) & Vertical Type Tool (${_sc('tool_vertical_text')}) — Hover / Click for both • Drag to move'
                       : (isShapeGroup
-                          ? 'Shape Tool (${_sc('tool_shape')}) — Hover / Click for Rect, Circle, Arrows, Trees, Animals & Custom Shapes!'
-                          : '${t.tip} (${t.key})'))));
+                          ? 'Shape Tool (${_sc('tool_shape')}) — Hover / Click for Rect, Circle, Arrows & Custom Shapes • Drag to move'
+                          : '${t.tip} (${t.key}) • Drag to reorder'))));
 
       final btnW = _toolbarTwoColumns ? 32.0 : 34.0;
       final btnH = _toolbarTwoColumns ? 28.0 : 28.0;
+      final isDropHover = _hoverToolbarDropTool == t.tool &&
+          _draggingToolbarTool != null &&
+          _draggingToolbarTool != t.tool;
 
-      return MouseRegion(
+      final buttonCore = MouseRegion(
         onEnter: (ev) {
+          if (_draggingToolbarTool != null) return;
           final stackBox = _workspaceStackKey.currentContext?.findRenderObject() as RenderBox?;
           if (stackBox != null) {
             final localY = stackBox.globalToLocal(ev.position).dy;
@@ -16923,11 +18701,15 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                 width: btnW,
                 height: btnH,
                 decoration: BoxDecoration(
-                  color: isActive ? _proAccent.withAlpha(48) : Colors.transparent,
+                  color: isDropHover
+                      ? _proAccent.withAlpha(110)
+                      : (isActive ? _proAccent.withAlpha(48) : Colors.transparent),
                   borderRadius: BorderRadius.circular(5),
                   border: Border.all(
-                    color: isActive ? _proAccent : Colors.transparent,
-                    width: 1.0,
+                    color: isDropHover
+                        ? Colors.white
+                        : (isActive ? _proAccent : Colors.transparent),
+                    width: isDropHover ? 1.4 : 1.0,
                   ),
                 ),
                 child: Stack(
@@ -16956,11 +18738,61 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           ),
         ),
       );
+
+      // Direct Drag-and-Drop Reorder right inside the Left Toolbar!
+      return DragTarget<PsTool>(
+        onWillAcceptWithDetails: (det) {
+          if (det.data == t.tool) return false;
+          if (_hoverToolbarDropTool != t.tool) {
+            setState(() => _hoverToolbarDropTool = t.tool);
+          }
+          return true;
+        },
+        onLeave: (_) {
+          if (_hoverToolbarDropTool == t.tool) {
+            setState(() => _hoverToolbarDropTool = null);
+          }
+        },
+        onAcceptWithDetails: (det) => _reorderToolbarTool(det.data, t.tool),
+        builder: (_, __, ___) => Draggable<PsTool>(
+          data: t.tool,
+          onDragStarted: () => setState(() {
+            _draggingToolbarTool = t.tool;
+            _showMarqueeFlyout = false;
+            _showPenFlyout = false;
+            _showPathSelFlyout = false;
+            _showTextFlyout = false;
+            _showShapeFlyout = false;
+          }),
+          onDraggableCanceled: (_, __) => setState(() {
+            _draggingToolbarTool = null;
+            _hoverToolbarDropTool = null;
+          }),
+          onDragEnd: (_) => setState(() {
+            _draggingToolbarTool = null;
+            _hoverToolbarDropTool = null;
+          }),
+          feedback: Material(
+            color: Colors.transparent,
+            elevation: 8,
+            child: Container(
+              width: btnW + 4,
+              height: btnH + 4,
+              decoration: BoxDecoration(
+                color: _proAccent,
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: Colors.white, width: 1.2),
+              ),
+              child: Icon(effIcon, size: 17, color: Colors.white),
+            ),
+          ),
+          childWhenDragging: Opacity(opacity: 0.30, child: buttonCore),
+          child: buttonCore,
+        ),
+      );
     }
 
     // Authentic Photoshop Swatch Colors:
-    // In Mask Mode, Top-Left (Foreground) is ALWAYS the ACTIVE brush color (Black=Hide OR White=Reveal)
-    // and pressing X / Swap physically moves the active color to the TOP-LEFT Foreground position!
     final Color fgDisplayColor = _editingMask
         ? (_maskBrushReveal ? Colors.white : Colors.black)
         : _activeColor;
@@ -17014,7 +18846,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               ),
               const SizedBox(height: 3),
 
-              // Tools Grid (2-Column Stacked = ALL tools visible with zero scroll! 1-Column = narrow strip)
+              // Tools Grid (Draggable & Customizable!)
               Expanded(
                 child: SingleChildScrollView(
                   padding: const EdgeInsets.symmetric(horizontal: 3),
@@ -17036,6 +18868,27 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                               ),
                           ],
                         ),
+                ),
+              ),
+              // Photoshop-Style "..." Edit Toolbar Button!
+              Tooltip(
+                message: 'Edit Toolbar — Customize Tool Positions (Up/Down/Left/Right)',
+                child: InkWell(
+                  onTap: _openEditToolbarDialog,
+                  borderRadius: BorderRadius.circular(4),
+                  child: Container(
+                    height: 20,
+                    margin: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: _proBgCard,
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: _proBorderSubtle),
+                    ),
+                    child: const Center(
+                      child: Icon(Icons.more_horiz_rounded,
+                          size: 14, color: _proTextMuted),
+                    ),
+                  ),
                 ),
               ),
               const Divider(height: 8),
@@ -17299,51 +19152,19 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   Widget _buildCenterCanvas(StudioThemePalette th) {
     final activeHandleForCursor = _activeTransformHandle ?? _hoverTransformHandle;
-    // Use 0ms Native Windows Hardware Cursors for ALL tools (eliminates software-cursor lag!)
+    final bool useNativeCursor = activeHandleForCursor != null ||
+        _inlineEditingTextLayerId != null ||
+        _activeTool == PsTool.hand;
     final MouseCursor cursor = activeHandleForCursor != null
         ? _cursorForTransformHandle(activeHandleForCursor)
-        : switch (_activeTool) {
-            PsTool.hand => _isHandDragging
-                ? SystemMouseCursors.grabbing
-                : SystemMouseCursors.grab,
-            PsTool.move ||
-            PsTool.pathSelect ||
-            PsTool.directSelect =>
-              SystemMouseCursors.basic,
-            PsTool.text || PsTool.verticalText => SystemMouseCursors.text,
-            PsTool.zoom => _shiftHeld
-                ? SystemMouseCursors.zoomOut
-                : SystemMouseCursors.zoomIn,
-            PsTool.brush ||
-            PsTool.eraser ||
-            PsTool.marquee ||
-            PsTool.magicWand ||
-            PsTool.lasso ||
-            PsTool.cloneStamp ||
-            PsTool.spotHealing ||
-            PsTool.paintBucket ||
-            PsTool.blurBrush ||
-            PsTool.dodge ||
-            PsTool.burn ||
-            PsTool.sponge ||
-            PsTool.smudge ||
-            PsTool.liquify ||
-            PsTool.frame ||
-            PsTool.measure ||
-            PsTool.pen ||
-            PsTool.curvature ||
-            PsTool.shape ||
-            PsTool.gradient ||
-            PsTool.crop ||
-            PsTool.eyedropper =>
-              SystemMouseCursors.precise,
-          };
-    final bool showBrushRingOverlay = (_activeTool == PsTool.brush ||
-            _activeTool == PsTool.eraser ||
-            _activeTool == PsTool.cloneStamp ||
-            _activeTool == PsTool.spotHealing ||
-            _isExtraPixelBrushTool) &&
-        activeHandleForCursor == null;
+        : (_inlineEditingTextLayerId != null
+            ? SystemMouseCursors.text
+            : (_activeTool == PsTool.hand
+                ? (_isHandDragging
+                    ? SystemMouseCursors.grabbing
+                    : SystemMouseCursors.grab)
+                : SystemMouseCursors.none));
+    final bool showCustomToolCursor = !useNativeCursor;
 
     final viewportWidget = LayoutBuilder(
       builder: (context, constraints) {
@@ -17459,11 +19280,13 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               final isPenOrCurve =
                   _activeTool == PsTool.pen || _activeTool == PsTool.curvature;
               if (isPenOrCurve && _penNodes.isNotEmpty && !_penPathClosed) {
-                final docPt = _screenToDoc(ev.localPosition);
+                final rawDocPt = _screenToDoc(ev.localPosition);
                 final nearFirst = _penNodes.length >= 3 &&
-                    (_penNodes.first.pos - docPt).distance <=
+                    (_penNodes.first.pos - rawDocPt).distance <=
                         (22.0 / _zoom).clamp(10.0, 44.0);
-                _penHoverDocPt = docPt;
+                _penHoverDocPt = (!nearFirst && HardwareKeyboard.instance.isShiftPressed)
+                    ? _snapPointTo45Deg(_penNodes.last.pos, rawDocPt)
+                    : rawDocPt;
                 if (nearFirst != _penHoverClosesPath) {
                   setState(() => _penHoverClosesPath = nearFirst);
                 } else {
@@ -17921,7 +19744,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                         },
                       ),
 
-                    if (showBrushRingOverlay)
+                    if (showCustomToolCursor)
                       Positioned.fill(
                         child: IgnorePointer(
                           child: RepaintBoundary(
@@ -18495,7 +20318,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                         left: 12,
                         right: 12,
                         bottom: 36,
-                        child: Center(
+                        child: MouseRegion(
+                          cursor: SystemMouseCursors.basic,
+                          onEnter: (_) => _cursorPosNotifier.value = null,
+                          child: Center(
                           child: _showContextualBar
                               ? SingleChildScrollView(
                                   scrollDirection: Axis.horizontal,
@@ -18528,6 +20354,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                     ),
                                   ),
                                 ),
+                          ),
                         ),
                       ),
 
@@ -23878,58 +25705,111 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             ),
           ),
 
-          // Blend Mode + Opacity Strip (Clean Photoshop Sub-Header)
-          if (sel != null)
-            Container(
-              padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
-              decoration: const BoxDecoration(
-                color: _proBgPanel,
-                border: Border(bottom: BorderSide(color: _proBorderSubtle)),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+          // Ultra-Compact Single-Row Blend Mode + Opacity Strip (Always Visible — Zero Layout Jump!)
+          Container(
+            height: 30,
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            decoration: const BoxDecoration(
+              color: _proBgPanel,
+              border: Border(bottom: BorderSide(color: _proBorderSubtle)),
+            ),
+            child: Opacity(
+              opacity: sel == null ? 0.45 : 1.0,
+              child: Row(
                 children: [
+                  const Text(
+                    'Opac',
+                    style: TextStyle(fontSize: 9.2, color: _proTextMuted),
+                  ),
+                  Expanded(
+                    child: SliderTheme(
+                      data: SliderTheme.of(context).copyWith(
+                        trackHeight: 2.2,
+                        thumbShape: const RoundSliderThumbShape(
+                            enabledThumbRadius: 4.5),
+                        overlayShape: const RoundSliderOverlayShape(
+                            overlayRadius: 9),
+                        activeTrackColor: _proAccent,
+                        inactiveTrackColor: _proBgControl,
+                        thumbColor: Colors.white,
+                      ),
+                      child: Slider(
+                        value: (sel?.opacity ?? 1.0).clamp(0.0, 1.0),
+                        min: 0.0,
+                        max: 1.0,
+                        onChanged: sel == null
+                            ? null
+                            : (v) {
+                                setState(() => sel.opacity = v);
+                                _scheduleCanvasTick();
+                              },
+                      ),
+                    ),
+                  ),
                   Container(
-                    height: 26,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    width: 34,
+                    height: 20,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: _proBgControl,
+                      borderRadius: BorderRadius.circular(3),
+                      border: Border.all(color: _proBorder),
+                    ),
+                    child: Text(
+                      sel == null ? '--' : '${(sel.opacity * 100).round()}%',
+                      style: const TextStyle(
+                        fontSize: 9.0,
+                        fontFamily: 'Consolas',
+                        color: _proText,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Container(
+                    width: 84,
+                    height: 22,
+                    padding: const EdgeInsets.symmetric(horizontal: 5),
                     decoration: BoxDecoration(
                       color: _proBgControl,
                       borderRadius: BorderRadius.circular(4),
                       border: Border.all(color: _proBorder),
                     ),
-                    child: DropdownButton<String>(
-                      value: sel.blendModeId,
-                      isDense: true,
-                      isExpanded: true,
-                      underline: const SizedBox.shrink(),
-                      dropdownColor: _proBgCard,
-                      style: const TextStyle(fontSize: 10.5, color: _proText),
-                      items: [
-                        for (final e in PsLayer.blendModes.entries)
-                          DropdownMenuItem(
-                            value: e.key,
-                            child: Text(e.value.label),
-                          ),
-                      ],
-                      onChanged: (v) {
-                        if (v == null) return;
-                        _pushUndo('Blend Mode');
-                        setState(() => sel.blendModeId = v);
-                      },
+                    child: DropdownButtonHideUnderline(
+                      child: DropdownButton<String>(
+                        value: sel?.blendModeId ?? 'normal',
+                        isDense: true,
+                        isExpanded: true,
+                        icon: const Icon(Icons.arrow_drop_down_rounded,
+                            size: 14, color: _proTextMuted),
+                        dropdownColor: _proBgCard,
+                        style: const TextStyle(fontSize: 9.4, color: _proText),
+                        items: [
+                          for (final e in PsLayer.blendModes.entries)
+                            DropdownMenuItem(
+                              value: e.key,
+                              child: Text(
+                                e.value.label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 9.6),
+                              ),
+                            ),
+                        ],
+                        onChanged: sel == null
+                            ? null
+                            : (v) {
+                                if (v == null) return;
+                                _pushUndo('Blend Mode');
+                                setState(() => sel.blendModeId = v);
+                                _scheduleCanvasTick();
+                              },
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 4),
-                  _miniSlider(
-                    'Opacity',
-                    sel.opacity,
-                    0.0,
-                    1.0,
-                    (v) => setState(() => sel.opacity = v),
-                    suffix: '%',
                   ),
                 ],
               ),
             ),
+          ),
 
           // Full-Height Layer List (Drag-Select Box, Eye-Swipe Hide/Show, Shift+Click Range, Ctrl+Click!)
           Expanded(
@@ -24327,10 +26207,48 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                   ),
                                 ),
                                 const SizedBox(width: 2),
-                                Tooltip(
+                                Draggable<String>(
+                                  data: 'mask:${l.id}',
+                                  dragAnchorStrategy: pointerDragAnchorStrategy,
+                                  feedback: Transform.translate(
+                                    offset: const Offset(10, -14),
+                                    child: Material(
+                                      color: Colors.transparent,
+                                      elevation: 8,
+                                      child: Container(
+                                        height: 26,
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 8),
+                                        decoration: BoxDecoration(
+                                          color: _proBgHeader.withAlpha(245),
+                                          borderRadius: BorderRadius.circular(5),
+                                          border: Border.all(
+                                              color: _proDanger, width: 1.2),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            const Icon(Icons.masks_outlined,
+                                                size: 13, color: Colors.white),
+                                            const SizedBox(width: 5),
+                                            Text(
+                                              'Mask (${l.name}) → Drop on Trash',
+                                              style: const TextStyle(
+                                                fontSize: 9.8,
+                                                fontWeight: FontWeight.w600,
+                                                color: _proText,
+                                                decoration: TextDecoration.none,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  child: Tooltip(
                                   message: l.maskDisabled
-                                      ? 'Mask Temporarily Disabled (Shift+Click to Re-Enable)'
-                                      : 'Click to Paint Mask • Shift+Click to Disable/Hide Mask (Red X) • Backspace deletes Mask ONLY',
+                                      ? 'Mask Temporarily Disabled (Shift+Click to Re-Enable) • Drag to Trash to Delete Mask'
+                                      : 'Click to Paint Mask • Shift+Click to Disable (Red X) • Drag to Trash to Delete Mask ONLY',
                                   child: GestureDetector(
                                     onTap: () => _handleLayerRowClick(l,
                                         fromMaskThumb: true),
@@ -24383,6 +26301,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                       ),
                                     ),
                                   ),
+                                ),
                                 ),
                               ],
 
@@ -24583,6 +26502,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       return Builder(
                         builder: (rowCtx) => DragTarget<String>(
                           onWillAcceptWithDetails: (details) =>
+                              !details.data.startsWith('mask:') &&
                               details.data != l.id,
                           onMove: (details) {
                             final box =
@@ -24640,7 +26560,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                               if (showDropAbove) dropLine(),
                               Draggable<String>(
                                 data: l.id,
-                                axis: Axis.vertical,
                                 maxSimultaneousDrags: (_renamingLayerId == l.id ||
                                         _eyeSwipeTargetVisible != null ||
                                         _layersRubberBandStart != null)
@@ -25037,25 +26956,84 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       ? null
                       : _duplicateSelectedLayer,
                 ),
-                _layerIconBtn(
-                  (_editingMask && sel != null && sel.hasMask)
-                      ? Icons.layers_clear_outlined
-                      : Icons.delete_outline_rounded,
-                  (_editingMask && sel != null && sel.hasMask)
-                      ? 'Delete Layer Mask ONLY (Keeps "${sel.name}" intact • Backspace)'
-                      : (selCount > 1
-                          ? 'Delete $selCount Selected Layers (Backspace)'
-                          : 'Delete Selected Layer (Backspace)'),
-                  selCount == 0
-                      ? null
-                      : () {
-                          if (_editingMask && sel != null && sel.hasMask) {
-                            _deleteLayerMaskOnly(sel);
-                          } else {
-                            _deleteSelectedLayers();
-                          }
-                        },
-                  color: _proDanger,
+                DragTarget<String>(
+                  onWillAcceptWithDetails: (_) {
+                    if (!_trashHoverActive) {
+                      setState(() => _trashHoverActive = true);
+                    }
+                    return true;
+                  },
+                  onLeave: (_) {
+                    if (_trashHoverActive) {
+                      setState(() => _trashHoverActive = false);
+                    }
+                  },
+                  onAcceptWithDetails: (details) {
+                    setState(() {
+                      _trashHoverActive = false;
+                      _draggingLayerId = null;
+                      _dragHoverLayerId = null;
+                      _dragHoverPlacement = null;
+                    });
+                    _deleteDraggedLayerOrMask(details.data);
+                  },
+                  builder: (_, candidateData, __) {
+                    final isHot = _trashHoverActive || candidateData.isNotEmpty;
+                    return Tooltip(
+                      message: isHot
+                          ? 'Drop here to Delete!'
+                          : ((_editingMask && sel != null && sel.hasMask)
+                              ? 'Delete Layer Mask ONLY • Or Drag any Layer / Mask here!'
+                              : (selCount > 1
+                                  ? 'Delete $selCount Selected Layers • Or Drag any Layer / Mask here!'
+                                  : 'Delete Selected Layer • Or Drag any Layer / Mask here!')),
+                      child: InkWell(
+                        onTap: selCount == 0
+                            ? null
+                            : () {
+                                if (_editingMask && sel != null && sel.hasMask) {
+                                  _deleteLayerMaskOnly(sel);
+                                } else {
+                                  _deleteSelectedLayers();
+                                }
+                              },
+                        borderRadius: BorderRadius.circular(5),
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 110),
+                          width: isHot ? 32 : 26,
+                          height: 24,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: isHot
+                                ? _proDanger
+                                : (_draggingLayerId != null
+                                    ? _proDanger.withAlpha(48)
+                                    : Colors.transparent),
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(
+                              color: isHot
+                                  ? Colors.white
+                                  : (_draggingLayerId != null
+                                      ? _proDanger
+                                      : Colors.transparent),
+                              width: isHot ? 1.4 : 1.0,
+                            ),
+                          ),
+                          child: Icon(
+                            (_editingMask && sel != null && sel.hasMask && !isHot)
+                                ? Icons.layers_clear_outlined
+                                : Icons.delete_outline_rounded,
+                            size: isHot ? 16.5 : 14.5,
+                            color: isHot
+                                ? Colors.white
+                                : (selCount == 0
+                                    ? _proTextDim.withAlpha(110)
+                                    : _proDanger),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
                 ),
               ],
             ),
@@ -25305,6 +27283,87 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   ),
                 ),
               ),
+              const SizedBox(width: 4),
+              // Direct 1-Click Local Model Downloader right in Contextual Bar!
+              if (genProv == 'local_sd_cpp' &&
+                  !AiImageService.isModelInstalled('local_sd_cpp'))
+                Tooltip(
+                  message: _downloadingModelId == 'local_sd_cpp'
+                      ? 'Downloading SD-Turbo Offline Model... Click to cancel'
+                      : 'Download SD-Turbo Offline Model (~2.1 GB) to your PC',
+                  child: InkWell(
+                    onTap: _downloadingModelId == 'local_sd_cpp'
+                        ? AiImageService.cancelActiveTask
+                        : () => _downloadOfflineAiModel('local_sd_cpp'),
+                    borderRadius: BorderRadius.circular(4),
+                    child: Container(
+                      height: 24,
+                      padding: const EdgeInsets.symmetric(horizontal: 7),
+                      decoration: BoxDecoration(
+                        color: _downloadingModelId == 'local_sd_cpp'
+                            ? _proDanger.withAlpha(220)
+                            : const Color(0xFF059669),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _downloadingModelId == 'local_sd_cpp'
+                                ? Icons.stop_rounded
+                                : Icons.download_rounded,
+                            size: 12.5,
+                            color: Colors.white,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            _downloadingModelId == 'local_sd_cpp'
+                                ? '${(_modelDownloadProgress * 100).round()}%'
+                                : 'Download Model',
+                            style: const TextStyle(
+                              fontSize: 9.4,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                )
+              else
+                Tooltip(
+                  message: 'Download / Manage Local Offline AI Models (SD-Turbo, Upscaler, Cutout)',
+                  child: InkWell(
+                    onTap: _showOfflineModelsManagerDialog,
+                    borderRadius: BorderRadius.circular(4),
+                    child: Container(
+                      height: 24,
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      decoration: BoxDecoration(
+                        color: _proBgControl,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: _proBorder),
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.download_for_offline_outlined,
+                              size: 12.5, color: Color(0xFF34D399)),
+                          SizedBox(width: 3),
+                          Text(
+                            'Models',
+                            style: TextStyle(
+                              fontSize: 9.2,
+                              fontWeight: FontWeight.w600,
+                              color: _proText,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               const SizedBox(width: 5),
             ],
             if (_isBusy)
@@ -29028,7 +31087,20 @@ class _PsDocumentPainter extends CustomPainter {
 
   void _drawRawLayerPixels(Canvas canvas, PsLayer l, Rect docRect) {
     if (l.type == 'paint') {
+      final hasXform = (l.scale - 1.0).abs() > 0.001 ||
+          l.rotationDeg.abs() > 0.01 ||
+          l.flipH ||
+          l.flipV;
       canvas.saveLayer(docRect, Paint());
+      if (hasXform) {
+        canvas.save();
+        canvas.translate(l.x, l.y);
+        if (l.rotationDeg.abs() > 0.01) {
+          canvas.rotate(l.rotationDeg * math.pi / 180.0);
+        }
+        canvas.scale(l.flipH ? -l.scale : l.scale, l.flipV ? -l.scale : l.scale);
+        canvas.translate(-l.x, -l.y);
+      }
       for (final st in l.paintStrokes) {
         _drawStroke(canvas, st, isMaskMode: false);
       }
@@ -29038,6 +31110,7 @@ class _PsDocumentPainter extends CustomPainter {
           getActiveStrokeLayerId() == l.id) {
         _drawStroke(canvas, actSt, isMaskMode: false);
       }
+      if (hasXform) canvas.restore();
       canvas.restore();
       return;
     }
@@ -29232,8 +31305,55 @@ class _PsDocumentPainter extends CustomPainter {
     canvas.restore();
   }
 
+  /// Renders the base layer mask (solid white OR AI B&W cutout silhouette!) before user brush strokes
+  static void drawBaseMaskLayerStatic(Canvas canvas, PsLayer l, Rect docRect) {
+    if (l.baseMaskImage != null) {
+      void drawTransformedMaskImg(Canvas tc, Paint p) {
+        tc.save();
+        tc.translate(l.x + l.baseMaskOffsetX, l.y + l.baseMaskOffsetY);
+        if (l.rotationDeg.abs() > 0.01) {
+          tc.rotate(l.rotationDeg * math.pi / 180.0);
+        }
+        tc.scale(l.flipH ? -l.scale : l.scale, l.flipV ? -l.scale : l.scale);
+        final src = Rect.fromLTWH(
+          0,
+          0,
+          l.baseMaskImage!.width.toDouble(),
+          l.baseMaskImage!.height.toDouble(),
+        );
+        final dst = Rect.fromCenter(
+          center: Offset.zero,
+          width: l.width,
+          height: l.height,
+        );
+        tc.drawImageRect(l.baseMaskImage!, src, dst, p);
+        tc.restore();
+      }
+
+      if (l.maskInverted) {
+        canvas.drawRect(docRect, Paint()..color = const Color(0xFFFFFFFF));
+        drawTransformedMaskImg(
+          canvas,
+          Paint()
+            ..blendMode = BlendMode.dstOut
+            ..filterQuality = FilterQuality.medium,
+        );
+      } else {
+        drawTransformedMaskImg(
+          canvas,
+          Paint()..filterQuality = FilterQuality.medium,
+        );
+      }
+      return;
+    }
+    if (!l.maskInverted) {
+      canvas.drawRect(docRect, Paint()..color = const Color(0xFFFFFFFF));
+    }
+  }
+
   void _drawMaskAlphaChannel(Canvas canvas, PsLayer l, Rect docRect) {
     final canUseBaked = showCheckerboard && // Offscreen export always renders lossless vectors!
+        l.baseMaskImage == null && // Keep baseMask live-synced with layer transform/move!
         l.cachedMaskImage != null &&
         l.cachedMaskStrokeCount == l.maskStrokes.length &&
         l.cachedMaskInverted == l.maskInverted &&
@@ -29244,9 +31364,7 @@ class _PsDocumentPainter extends CustomPainter {
       // O(1) SINGLE BITMAP BLIT for all previous strokes!
       canvas.drawImage(l.cachedMaskImage!, Offset.zero, Paint());
     } else {
-      if (!l.maskInverted) {
-        canvas.drawRect(docRect, Paint()..color = const Color(0xFFFFFFFF));
-      }
+      drawBaseMaskLayerStatic(canvas, l, docRect);
       for (final st in l.maskStrokes) {
         if (st.isFilledShape && l.maskFeather > st.feather) {
           _drawStroke(
@@ -29876,7 +31994,7 @@ class _PsDocumentPainter extends CustomPainter {
         if (!selectedLayerIds.contains(l.id) ||
             l.id == selectedLayerId ||
             !l.visible ||
-            l.type == 'paint' ||
+            (l.type == 'paint' && l.paintStrokes.isEmpty) ||
             l.type == 'gradient' ||
             l.type == 'group' ||
             l.type == 'adjustment') {
@@ -29906,7 +32024,7 @@ class _PsDocumentPainter extends CustomPainter {
       for (final l in layers) {
         if (l.id == selectedLayerId &&
             l.visible &&
-            l.type != 'paint' &&
+            (l.type != 'paint' || l.paintStrokes.isNotEmpty) &&
             l.type != 'gradient' &&
             l.type != 'group' &&
             l.type != 'adjustment') {
@@ -30529,6 +32647,36 @@ class _PsToolCursorPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final c = cursorNotifier.value;
     if (c == null) return;
+
+    final pBlk = Paint()
+      ..color = Colors.black.withAlpha(220)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.6
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    final pWht = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.3
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    final pFillWht = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.fill;
+    final pFillBlk = Paint()
+      ..color = const Color(0xFF111827)
+      ..style = PaintingStyle.fill;
+
+    void drawCrosshair(Offset pt, {double arm = 7.0, double gap = 2.0}) {
+      for (final p in [pBlk, pWht]) {
+        canvas.drawLine(Offset(pt.dx - arm, pt.dy), Offset(pt.dx - gap, pt.dy), p);
+        canvas.drawLine(Offset(pt.dx + gap, pt.dy), Offset(pt.dx + arm, pt.dy), p);
+        canvas.drawLine(Offset(pt.dx, pt.dy - arm), Offset(pt.dx, pt.dy - gap), p);
+        canvas.drawLine(Offset(pt.dx, pt.dy + gap), Offset(pt.dx, pt.dy + arm), p);
+      }
+    }
+
+    // 1. BRUSH-RING FAMILY (Circle + Softness Ring + Precision Center Cross)
     final isRingTool = tool == PsTool.brush ||
         tool == PsTool.eraser ||
         tool == PsTool.cloneStamp ||
@@ -30539,46 +32687,356 @@ class _PsToolCursorPainter extends CustomPainter {
         tool == PsTool.sponge ||
         tool == PsTool.smudge ||
         tool == PsTool.liquify;
-    if (!isRingTool) return;
-
-    // Ultra-fast 2-call GPU brush radius ring (OS hardware crosshair stays 0ms instant in center!)
-    canvas.drawCircle(
-      c,
-      brushRadiusPx,
-      Paint()
-        ..color = Colors.black.withAlpha(190)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.2,
-    );
-    canvas.drawCircle(
-      c,
-      brushRadiusPx,
-      Paint()
-        ..color = tool == PsTool.eraser
-            ? const Color(0xFFFCA5A5)
-            : tool == PsTool.spotHealing
-                ? const Color(0xFFFDA4AF)
-                : tool == PsTool.cloneStamp
-                    ? const Color(0xFF67E8F9)
-            : (editingMask
-                ? (maskBrushReveal
-                    ? const Color(0xFF4ADE80)
-                    : const Color(0xFFFBBF24))
-                : Colors.white)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.15,
-    );
-    if (tool == PsTool.brush && brushHardness < 0.96 && brushRadiusPx > 10.0) {
-      final coreR =
-          (brushRadiusPx * brushHardness).clamp(2.5, brushRadiusPx - 2.0);
+    if (isRingTool) {
+      final Color ringCol = tool == PsTool.eraser
+          ? const Color(0xFFFCA5A5)
+          : tool == PsTool.spotHealing
+              ? const Color(0xFFFDA4AF)
+              : tool == PsTool.cloneStamp
+                  ? const Color(0xFF67E8F9)
+                  : tool == PsTool.liquify
+                      ? const Color(0xFFC084FC)
+                      : (editingMask
+                          ? (maskBrushReveal
+                              ? const Color(0xFF4ADE80)
+                              : const Color(0xFFFBBF24))
+                          : Colors.white);
       canvas.drawCircle(
         c,
-        coreR,
+        brushRadiusPx,
         Paint()
-          ..color = Colors.white.withAlpha(95)
+          ..color = Colors.black.withAlpha(200)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.4,
+      );
+      canvas.drawCircle(
+        c,
+        brushRadiusPx,
+        Paint()
+          ..color = ringCol
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.25,
+      );
+      if (tool == PsTool.brush && brushHardness < 0.96 && brushRadiusPx > 10.0) {
+        final coreR =
+            (brushRadiusPx * brushHardness).clamp(2.5, brushRadiusPx - 2.0);
+        canvas.drawCircle(
+          c,
+          coreR,
+          Paint()
+            ..color = Colors.white.withAlpha(110)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 0.9,
+        );
+      }
+      drawCrosshair(c, arm: 4.5, gap: 1.5);
+      return;
+    }
+
+    // 2. PEN TOOL & CURVATURE PEN TOOL (Classic Photoshop Fountain Pen Nib!)
+    if (tool == PsTool.pen || tool == PsTool.curvature) {
+      final nib = Path()
+        ..moveTo(c.dx, c.dy)
+        ..lineTo(c.dx + 4.5, c.dy + 13.0)
+        ..lineTo(c.dx + 11.5, c.dy + 16.5)
+        ..lineTo(c.dx + 15.5, c.dy + 12.5)
+        ..lineTo(c.dx + 12.0, c.dy + 5.5)
+        ..close();
+      canvas.drawPath(nib, pFillWht);
+      canvas.drawPath(nib, pBlk..strokeWidth = 1.6);
+      canvas.drawLine(
+        Offset(c.dx + 1.5, c.dy + 1.5),
+        Offset(c.dx + 7.2, c.dy + 7.2),
+        Paint()
+          ..color = Colors.black
+          ..strokeWidth = 1.2,
+      );
+      canvas.drawCircle(Offset(c.dx + 8.0, c.dy + 8.0), 1.6, pFillBlk);
+      if (penCloseHover) {
+        canvas.drawCircle(
+          Offset(c.dx + 17.5, c.dy + 19.0),
+          3.6,
+          Paint()
+            ..color = const Color(0xFF4ADE80)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.8,
+        );
+      } else if (tool == PsTool.curvature) {
+        final arc = Path()
+          ..moveTo(c.dx + 14.0, c.dy + 20.0)
+          ..quadraticBezierTo(c.dx + 18.0, c.dy + 14.5, c.dx + 22.0, c.dy + 20.0);
+        canvas.drawPath(arc, pBlk..strokeWidth = 2.4);
+        canvas.drawPath(
+            arc,
+            Paint()
+              ..color = const Color(0xFF38BDF8)
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.3);
+      }
+      return;
+    }
+
+    // 3. MARQUEE TOOL (Crosshair + Rect or Circle Badge!)
+    if (tool == PsTool.marquee) {
+      drawCrosshair(c, arm: 8.5, gap: 2.2);
+      final badge = Rect.fromLTWH(c.dx + 8.0, c.dy + 8.0, 12.0, 9.5);
+      if (marqueeIsEllipse) {
+        canvas.drawOval(badge, pBlk..strokeWidth = 2.4);
+        canvas.drawOval(
+            badge,
+            Paint()
+              ..color = const Color(0xFF60A5FA)
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.3);
+      } else {
+        canvas.drawRect(badge, pBlk..strokeWidth = 2.4);
+        canvas.drawRect(
+            badge,
+            Paint()
+              ..color = const Color(0xFF60A5FA)
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.3);
+      }
+      return;
+    }
+
+    // 4. SHAPE / FRAME TOOL
+    if (tool == PsTool.shape || tool == PsTool.frame) {
+      drawCrosshair(c, arm: 8.0, gap: 2.0);
+      final r = Rect.fromLTWH(c.dx + 8.0, c.dy + 8.0, 11.5, 11.5);
+      if (tool == PsTool.frame) {
+        canvas.drawRect(r, pBlk..strokeWidth = 2.2);
+        canvas.drawRect(r, pWht);
+        canvas.drawLine(r.topLeft, r.bottomRight, pWht);
+        canvas.drawLine(r.topRight, r.bottomLeft, pWht);
+      } else if (shapeKind == 'circle') {
+        canvas.drawOval(r, pBlk..strokeWidth = 2.4);
+        canvas.drawOval(r, pWht);
+      } else if (shapeKind == 'star' || shapeKind.contains('star')) {
+        final star = Path();
+        for (int i = 0; i < 10; i++) {
+          final rad = (i.isEven ? 6.0 : 2.6);
+          final ang = -math.pi / 2 + i * math.pi / 5;
+          final pt = Offset(r.center.dx + rad * math.cos(ang),
+              r.center.dy + rad * math.sin(ang));
+          if (i == 0) {
+            star.moveTo(pt.dx, pt.dy);
+          } else {
+            star.lineTo(pt.dx, pt.dy);
+          }
+        }
+        star.close();
+        canvas.drawPath(star, pBlk..strokeWidth = 2.2);
+        canvas.drawPath(star, pWht);
+      } else if (shapeKind == 'arrow' || shapeKind == 'line') {
+        canvas.drawLine(r.bottomLeft, r.topRight, pBlk..strokeWidth = 2.4);
+        canvas.drawLine(r.bottomLeft, r.topRight, pWht);
+      } else {
+        final rr = RRect.fromRectAndRadius(
+            r, Radius.circular(shapeKind == 'rounded' ? 3.2 : 0.0));
+        canvas.drawRRect(rr, pBlk..strokeWidth = 2.4);
+        canvas.drawRRect(rr, pWht);
+      }
+      return;
+    }
+
+    // 5. LASSO TOOL
+    if (tool == PsTool.lasso) {
+      final loop = Rect.fromLTWH(c.dx + 1.0, c.dy - 12.0, 15.0, 10.0);
+      canvas.drawOval(loop, pBlk..strokeWidth = 2.6);
+      canvas.drawOval(loop, pWht);
+      final tail = Path()
+        ..moveTo(c.dx + 4.5, c.dy - 2.5)
+        ..quadraticBezierTo(c.dx + 1.5, c.dy + 2.0, c.dx, c.dy + 5.5);
+      canvas.drawPath(tail, pBlk..strokeWidth = 2.6);
+      canvas.drawPath(tail, pWht);
+      canvas.drawCircle(c, 2.0, pFillWht);
+      return;
+    }
+
+    // 6. MAGIC WAND TOOL
+    if (tool == PsTool.magicWand) {
+      canvas.drawLine(c, Offset(c.dx + 15, c.dy + 15), pBlk..strokeWidth = 3.4);
+      canvas.drawLine(c, Offset(c.dx + 15, c.dy + 15), pWht..strokeWidth = 1.8);
+      canvas.drawLine(
+          c,
+          Offset(c.dx + 4.5, c.dy + 4.5),
+          Paint()
+            ..color = const Color(0xFF38BDF8)
+            ..strokeWidth = 2.2);
+      for (final a in [-math.pi * 0.75, -math.pi * 0.25, math.pi * 0.75, 0.0, -math.pi * 0.5]) {
+        final p1 = Offset(c.dx + 3.5 * math.cos(a), c.dy + 3.5 * math.sin(a));
+        final p2 = Offset(c.dx + 7.5 * math.cos(a), c.dy + 7.5 * math.sin(a));
+        canvas.drawLine(p1, p2, pBlk..strokeWidth = 2.0);
+        canvas.drawLine(p1, p2,
+            Paint()
+              ..color = const Color(0xFFFACC15)
+              ..strokeWidth = 1.1);
+      }
+      return;
+    }
+
+    // 7. EYEDROPPER TOOL
+    if (tool == PsTool.eyedropper) {
+      final drop = Path()
+        ..moveTo(c.dx, c.dy)
+        ..lineTo(c.dx + 3.5, c.dy - 6.5)
+        ..lineTo(c.dx + 12.0, c.dy - 15.0)
+        ..lineTo(c.dx + 15.5, c.dy - 11.5)
+        ..lineTo(c.dx + 7.0, c.dy - 3.0)
+        ..close();
+      canvas.drawPath(drop, pFillWht);
+      canvas.drawPath(drop, pBlk..strokeWidth = 1.6);
+      canvas.drawCircle(Offset(c.dx + 14.5, c.dy - 14.5), 3.6, pFillBlk);
+      canvas.drawCircle(
+          Offset(c.dx + 14.5, c.dy - 14.5), 3.6, pWht..strokeWidth = 1.1);
+      canvas.drawCircle(
+          Offset(c.dx + 13.0, c.dy + 6.0), 4.2, Paint()..color = activeColor);
+      canvas.drawCircle(Offset(c.dx + 13.0, c.dy + 6.0), 4.2, pWht);
+      return;
+    }
+
+    // 8. PAINT BUCKET TOOL
+    if (tool == PsTool.paintBucket) {
+      final drip = Path()
+        ..moveTo(c.dx, c.dy)
+        ..quadraticBezierTo(c.dx - 3.0, c.dy + 5.5, c.dx, c.dy + 7.0)
+        ..quadraticBezierTo(c.dx + 3.0, c.dy + 5.5, c.dx, c.dy)
+        ..close();
+      canvas.drawPath(drip, Paint()..color = activeColor);
+      canvas.drawPath(drip, pBlk..strokeWidth = 1.3);
+      final bkt = Path()
+        ..moveTo(c.dx + 2.0, c.dy - 1.0)
+        ..lineTo(c.dx + 10.5, c.dy - 9.5)
+        ..lineTo(c.dx + 17.5, c.dy - 2.5)
+        ..lineTo(c.dx + 9.0, c.dy + 6.0)
+        ..close();
+      canvas.drawPath(bkt, pFillWht);
+      canvas.drawPath(bkt, pBlk..strokeWidth = 1.6);
+      return;
+    }
+
+    // 9. CROP TOOL
+    if (tool == PsTool.crop) {
+      final p1 = Path()
+        ..moveTo(c.dx - 6, c.dy - 2)
+        ..lineTo(c.dx + 6, c.dy - 2)
+        ..lineTo(c.dx + 6, c.dy + 9);
+      final p2 = Path()
+        ..moveTo(c.dx - 2, c.dy - 7)
+        ..lineTo(c.dx - 2, c.dy + 5)
+        ..lineTo(c.dx + 9, c.dy + 5);
+      for (final p in [pBlk, pWht]) {
+        canvas.drawPath(p1, p);
+        canvas.drawPath(p2, p);
+      }
+      return;
+    }
+
+    // 10. GRADIENT TOOL
+    if (tool == PsTool.gradient) {
+      drawCrosshair(c, arm: 8.0, gap: 2.0);
+      final gr = Rect.fromLTWH(c.dx + 8, c.dy + 9, 13, 6.5);
+      canvas.drawRect(
+        gr,
+        Paint()
+          ..shader = ui.Gradient.linear(
+              gr.centerLeft, gr.centerRight, [activeColor, secondaryColor]),
+      );
+      canvas.drawRect(gr, pBlk..strokeWidth = 1.5);
+      canvas.drawRect(gr, pWht..strokeWidth = 0.8);
+      return;
+    }
+
+    // 11. ZOOM TOOL
+    if (tool == PsTool.zoom) {
+      final center = Offset(c.dx - 1, c.dy - 1);
+      canvas.drawLine(
+        Offset(center.dx + 5.5, center.dy + 5.5),
+        Offset(center.dx + 12.5, center.dy + 12.5),
+        pBlk..strokeWidth = 3.6,
+      );
+      canvas.drawLine(
+        Offset(center.dx + 5.5, center.dy + 5.5),
+        Offset(center.dx + 12.5, center.dy + 12.5),
+        pWht..strokeWidth = 1.8,
+      );
+      canvas.drawCircle(
+          center, 7.2, Paint()..color = const Color(0xAA0F172A));
+      canvas.drawCircle(center, 7.2, pBlk..strokeWidth = 2.4);
+      canvas.drawCircle(center, 7.2, pWht..strokeWidth = 1.3);
+      canvas.drawLine(Offset(center.dx - 3.5, center.dy),
+          Offset(center.dx + 3.5, center.dy), pWht..strokeWidth = 1.6);
+      if (!zoomOutMode) {
+        canvas.drawLine(Offset(center.dx, center.dy - 3.5),
+            Offset(center.dx, center.dy + 3.5), pWht..strokeWidth = 1.6);
+      }
+      return;
+    }
+
+    // 12. TYPE TOOL & VERTICAL TYPE TOOL
+    if (tool == PsTool.text || tool == PsTool.verticalText) {
+      final box = Rect.fromCenter(center: c, width: 14, height: 18);
+      canvas.drawRect(
+        box,
+        Paint()
+          ..color = Colors.white54
           ..style = PaintingStyle.stroke
           ..strokeWidth = 0.9,
       );
+      for (final p in [pBlk, pWht]) {
+        canvas.drawLine(Offset(c.dx, c.dy - 7.5), Offset(c.dx, c.dy + 7.5), p);
+        canvas.drawLine(
+            Offset(c.dx - 3.5, c.dy - 7.5), Offset(c.dx + 3.5, c.dy - 7.5), p);
+        canvas.drawLine(
+            Offset(c.dx - 3.5, c.dy + 7.5), Offset(c.dx + 3.5, c.dy + 7.5), p);
+      }
+      if (tool == PsTool.verticalText) {
+        canvas.drawLine(Offset(c.dx + 11, c.dy - 5), Offset(c.dx + 11, c.dy + 5),
+            pWht..strokeWidth = 1.3);
+        canvas.drawLine(Offset(c.dx + 9, c.dy + 3), Offset(c.dx + 11, c.dy + 5.5),
+            pWht..strokeWidth = 1.3);
+        canvas.drawLine(Offset(c.dx + 13, c.dy + 3), Offset(c.dx + 11, c.dy + 5.5),
+            pWht..strokeWidth = 1.3);
+      }
+      return;
+    }
+
+    // 13. MEASURE TOOL
+    if (tool == PsTool.measure) {
+      drawCrosshair(c, arm: 8.0, gap: 2.0);
+      final r = Rect.fromLTWH(c.dx + 7, c.dy + 9, 14, 5.5);
+      canvas.drawRect(r, pFillWht);
+      canvas.drawRect(r, pBlk..strokeWidth = 1.3);
+      for (double tx = r.left + 3; tx < r.right - 1; tx += 3.0) {
+        canvas.drawLine(Offset(tx, r.top), Offset(tx, r.top + 3.0), pFillBlk);
+      }
+      return;
+    }
+
+    // 14. MOVE TOOL (V), PATH SELECT (A) & DIRECT SELECT (Shift+A)
+    final arrow = Path()
+      ..moveTo(c.dx, c.dy)
+      ..lineTo(c.dx, c.dy + 15.5)
+      ..lineTo(c.dx + 4.2, c.dy + 11.8)
+      ..lineTo(c.dx + 9.8, c.dy + 11.8)
+      ..close();
+    final isHollowWhite = tool == PsTool.directSelect;
+    canvas.drawPath(arrow, isHollowWhite ? pFillWht : pFillBlk);
+    canvas.drawPath(
+      arrow,
+      Paint()
+        ..color = isHollowWhite ? Colors.black : Colors.white
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.35
+        ..strokeJoin = StrokeJoin.round,
+    );
+    if (tool == PsTool.move) {
+      final mc = Offset(c.dx + 14.5, c.dy + 14.5);
+      for (final p in [pBlk..strokeWidth = 2.2, pWht..strokeWidth = 1.1]) {
+        canvas.drawLine(Offset(mc.dx - 4.5, mc.dy), Offset(mc.dx + 4.5, mc.dy), p);
+        canvas.drawLine(Offset(mc.dx, mc.dy - 4.5), Offset(mc.dx, mc.dy + 4.5), p);
+      }
     }
   }
 
@@ -31016,16 +33474,19 @@ class _PsMaskThumbPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
-    canvas.drawRect(
-      rect,
-      Paint()..color = layer.maskInverted ? Colors.black : Colors.white,
-    );
-    if (layer.maskStrokes.isEmpty) return;
-
     final sx = size.width / math.max(1.0, docWidth.toDouble());
     final sy = size.height / math.max(1.0, docHeight.toDouble());
+
+    // Black background = Hidden/Masked-out pixels; White = Revealed Subject (exact Photoshop mask thumbnail!)
+    canvas.drawRect(rect, Paint()..color = Colors.black);
     canvas.save();
     canvas.scale(sx, sy);
+    final docRect = Rect.fromLTWH(0, 0, docWidth.toDouble(), docHeight.toDouble());
+    _PsDocumentPainter.drawBaseMaskLayerStatic(canvas, layer, docRect);
+    if (layer.maskStrokes.isEmpty) {
+      canvas.restore();
+      return;
+    }
     for (final st in layer.maskStrokes) {
       if (st.points.isEmpty) continue;
       final col = st.isReveal ? Colors.white : Colors.black;
@@ -31069,6 +33530,7 @@ class _PsMaskThumbPainter extends CustomPainter {
   bool shouldRepaint(covariant _PsMaskThumbPainter old) =>
       old.layer.id != layer.id ||
       old.layer.maskInverted != layer.maskInverted ||
+      old.layer.baseMaskImage != layer.baseMaskImage ||
       old.layer.maskStrokes.length != layer.maskStrokes.length ||
       old.docWidth != docWidth ||
       old.docHeight != docHeight;
@@ -31344,13 +33806,21 @@ class _PsCurvesPainter extends CustomPainter {
   }
 }
 
-/// Persistent Brand Kit Storage
+/// Persistent Brand Kit Storage (Colors + Logo + 4 Brand Typography Fonts!)
 class _PsBrandKitData {
   final String brandName;
   final Color primaryColor;
   final Color secondaryColor;
   final Color accentColor;
   final String? logoPath;
+  final String headlineFontName;
+  final String? headlineFontPath;
+  final String subheadingFontName;
+  final String? subheadingFontPath;
+  final String bodyFontName;
+  final String? bodyFontPath;
+  final String accentFontName;
+  final String? accentFontPath;
 
   const _PsBrandKitData({
     this.brandName = 'My Brand',
@@ -31358,6 +33828,14 @@ class _PsBrandKitData {
     this.secondaryColor = const Color(0xFF1E3A8A),
     this.accentColor = const Color(0xFFFACC15),
     this.logoPath,
+    this.headlineFontName = 'Segoe UI',
+    this.headlineFontPath,
+    this.subheadingFontName = 'Segoe UI',
+    this.subheadingFontPath,
+    this.bodyFontName = 'Segoe UI',
+    this.bodyFontPath,
+    this.accentFontName = 'Segoe UI',
+    this.accentFontPath,
   });
 }
 
@@ -31383,6 +33861,14 @@ class _PsBrandKitStore {
           secondaryColor: Color((m['secondaryColor'] as num?)?.toInt() ?? 0xFF1E3A8A),
           accentColor: Color((m['accentColor'] as num?)?.toInt() ?? 0xFFFACC15),
           logoPath: m['logoPath']?.toString(),
+          headlineFontName: (m['headlineFontName'] ?? 'Segoe UI').toString(),
+          headlineFontPath: m['headlineFontPath']?.toString(),
+          subheadingFontName: (m['subheadingFontName'] ?? 'Segoe UI').toString(),
+          subheadingFontPath: m['subheadingFontPath']?.toString(),
+          bodyFontName: (m['bodyFontName'] ?? 'Segoe UI').toString(),
+          bodyFontPath: m['bodyFontPath']?.toString(),
+          accentFontName: (m['accentFontName'] ?? 'Segoe UI').toString(),
+          accentFontPath: m['accentFontPath']?.toString(),
         );
       }
     } catch (_) {}
@@ -31398,7 +33884,122 @@ class _PsBrandKitStore {
           'secondaryColor': kit.secondaryColor.value,
           'accentColor': kit.accentColor.value,
           'logoPath': kit.logoPath,
+          'headlineFontName': kit.headlineFontName,
+          'headlineFontPath': kit.headlineFontPath,
+          'subheadingFontName': kit.subheadingFontName,
+          'subheadingFontPath': kit.subheadingFontPath,
+          'bodyFontName': kit.bodyFontName,
+          'bodyFontPath': kit.bodyFontPath,
+          'accentFontName': kit.accentFontName,
+          'accentFontPath': kit.accentFontPath,
         }),
+        flush: true,
+      );
+    } catch (_) {}
+  }
+}
+
+/// Persistent User-Customizable Left Toolbar Order Storage!
+/// Default order places ALL 5 flyout/dropdown tools (Marquee, Pen, Path Select, Text, Shape)
+/// in the RIGHT COLUMN (odd indices 1, 3, 5, 7, 9) so moving your cursor right into any
+/// dropdown menu NEVER crosses another dropdown tool!
+class _PsToolbarOrderStore {
+  static const Set<PsTool> flyoutTools = {
+    PsTool.marquee,
+    PsTool.pen,
+    PsTool.pathSelect,
+    PsTool.text,
+    PsTool.shape,
+  };
+
+  static const List<PsTool> defaultOrder = [
+    // Row 0: Left = Move (no flyout), Right = Marquee (flyout!)
+    PsTool.move,
+    PsTool.marquee,
+    // Row 1: Left = Lasso, Right = Pen & Curvature (flyout!)
+    PsTool.lasso,
+    PsTool.pen,
+    // Row 2: Left = Magic Wand, Right = Path & Direct Select (flyout!)
+    PsTool.magicWand,
+    PsTool.pathSelect,
+    // Row 3: Left = Brush, Right = Horizontal & Vertical Type (flyout!)
+    PsTool.brush,
+    PsTool.text,
+    // Row 4: Left = Eraser, Right = Shapes & Custom Shapes (flyout!)
+    PsTool.eraser,
+    PsTool.shape,
+    // Remaining single-click tools (balanced pairs)
+    PsTool.crop,
+    PsTool.frame,
+    PsTool.eyedropper,
+    PsTool.measure,
+    PsTool.spotHealing,
+    PsTool.cloneStamp,
+    PsTool.gradient,
+    PsTool.paintBucket,
+    PsTool.blurBrush,
+    PsTool.smudge,
+    PsTool.liquify,
+    PsTool.dodge,
+    PsTool.burn,
+    PsTool.sponge,
+    PsTool.hand,
+    PsTool.zoom,
+  ];
+
+  static File get _file {
+    final appData = Platform.environment['LOCALAPPDATA'] ??
+        Platform.environment['USERPROFILE'] ??
+        Directory.systemTemp.path;
+    final dir = Directory(p.join(appData, 'FFmpegStudioPro'));
+    if (!dir.existsSync()) dir.createSync(recursive: true);
+    return File(p.join(dir.path, 'image_studio_toolbar_order.json'));
+  }
+
+  /// Re-arranges any order so all flyout tools sit cleanly in the Right Column (odd indices)
+  static List<PsTool> arrangeFlyoutsInRightColumn(List<PsTool> current) {
+    final nonFlyout = current.where((t) => !flyoutTools.contains(t)).toList();
+    final flyouts = current.where((t) => flyoutTools.contains(t)).toList();
+    final out = <PsTool>[];
+    int nf = 0, fl = 0;
+    while (nf < nonFlyout.length || fl < flyouts.length) {
+      if (nf < nonFlyout.length) {
+        out.add(nonFlyout[nf++]); // Left column (even index)
+      }
+      if (fl < flyouts.length) {
+        out.add(flyouts[fl++]);   // Right column (odd index)
+      } else if (nf < nonFlyout.length) {
+        out.add(nonFlyout[nf++]); // Right column (odd index)
+      }
+    }
+    return out;
+  }
+
+  static List<PsTool> load() {
+    try {
+      final f = _file;
+      if (!f.existsSync()) return List<PsTool>.from(defaultOrder);
+      final raw = jsonDecode(f.readAsStringSync());
+      if (raw is List) {
+        final byName = {for (final t in defaultOrder) t.name: t};
+        final loaded = <PsTool>[];
+        for (final item in raw) {
+          final hit = byName[item.toString()];
+          if (hit != null && !loaded.contains(hit)) loaded.add(hit);
+        }
+        for (final t in defaultOrder) {
+          if (!loaded.contains(t)) loaded.add(t);
+        }
+        return loaded;
+      }
+    } catch (_) {}
+    return List<PsTool>.from(defaultOrder);
+  }
+
+  static void save(List<PsTool> order) {
+    try {
+      _file.writeAsStringSync(
+        const JsonEncoder.withIndent('  ').convert(order.map((e) => e.name).toList()),
         flush: true,
       );
     } catch (_) {}
@@ -31761,126 +34362,10 @@ class _PsQrMatrixGenerator {
   }
 }
 
-/// Procedural Studio Mockup Backdrop Renderer (T-Shirt, Mug, Smartphone, Street Billboard)
-class _PsMockupRenderer {
-  static Future<ui.Image> renderMockupBackdrop(String kind, int w, int h) async {
-    final rec = ui.PictureRecorder();
-    final rect = Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble());
-    final c = Canvas(rec, rect);
-
-    c.drawRect(
-      rect,
-      Paint()
-        ..shader = ui.Gradient.radial(
-          Offset(w * 0.5, h * 0.42),
-          w * 0.65,
-          const [Color(0xFF2D3340), Color(0xFF12151C)],
-        ),
-    );
-
-    if (kind == 'tshirt') {
-      final path = Path()
-        ..moveTo(w * 0.34, h * 0.14)
-        ..quadraticBezierTo(w * 0.50, h * 0.22, w * 0.66, h * 0.14)
-        ..lineTo(w * 0.86, h * 0.28)
-        ..lineTo(w * 0.78, h * 0.48)
-        ..lineTo(w * 0.70, h * 0.43)
-        ..lineTo(w * 0.70, h * 0.88)
-        ..lineTo(w * 0.30, h * 0.88)
-        ..lineTo(w * 0.30, h * 0.43)
-        ..lineTo(w * 0.22, h * 0.48)
-        ..lineTo(w * 0.14, h * 0.28)
-        ..close();
-      c.drawShadow(path, Colors.black, 28, false);
-      c.drawPath(
-        path,
-        Paint()
-          ..shader = ui.Gradient.linear(
-            Offset(w * 0.25, h * 0.14),
-            Offset(w * 0.75, h * 0.88),
-            const [Color(0xFFF8FAFC), Color(0xFFE2E8F0)],
-          ),
-      );
-    } else if (kind == 'mug') {
-      c.drawArc(
-        Rect.fromCenter(
-            center: Offset(w * 0.68, h * 0.54), width: 220, height: 240),
-        -math.pi * 0.5,
-        math.pi,
-        false,
-        Paint()
-          ..color = const Color(0xFFE2E8F0)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 34,
-      );
-      final body = RRect.fromRectAndRadius(
-        Rect.fromCenter(
-            center: Offset(w * 0.46, h * 0.54), width: 460, height: 520),
-        const Radius.circular(34),
-      );
-      c.drawRRect(
-        body,
-        Paint()
-          ..shader = ui.Gradient.linear(
-            Offset(w * 0.28, 0),
-            Offset(w * 0.64, 0),
-            const [Color(0xFFCBD5E1), Color(0xFFFFFFFF), Color(0xFFCBD5E1)],
-            const [0.0, 0.42, 1.0],
-          ),
-      );
-    } else if (kind == 'phone') {
-      final frame = RRect.fromRectAndRadius(
-        Rect.fromCenter(
-            center: Offset(w * 0.5, h * 0.5), width: 430, height: 860),
-        const Radius.circular(56),
-      );
-      c.drawRRect(frame, Paint()..color = const Color(0xFF09090B));
-      c.drawRRect(
-        frame,
-        Paint()
-          ..color = const Color(0xFF52525B)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 6,
-      );
-      final screen = RRect.fromRectAndRadius(
-        Rect.fromCenter(
-            center: Offset(w * 0.5, h * 0.5), width: 392, height: 820),
-        const Radius.circular(42),
-      );
-      c.drawRRect(screen, Paint()..color = const Color(0xFF1E293B));
-    } else {
-      c.drawRect(
-        Rect.fromLTWH(w * 0.46, h * 0.58, w * 0.08, h * 0.42),
-        Paint()..color = const Color(0xFF334155),
-      );
-      final board = Path()
-        ..moveTo(w * 0.16, h * 0.16)
-        ..lineTo(w * 0.84, h * 0.10)
-        ..lineTo(w * 0.84, h * 0.62)
-        ..lineTo(w * 0.16, h * 0.56)
-        ..close();
-      c.drawShadow(board, Colors.black, 30, false);
-      c.drawPath(board, Paint()..color = const Color(0xFF0F172A));
-      c.drawPath(
-        board,
-        Paint()
-          ..color = const Color(0xFF64748B)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 10,
-      );
-    }
-
-    final pic = rec.endRecording();
-    final img = await pic.toImage(w, h);
-    pic.dispose();
-    return img;
-  }
-}
-
-
-/// Circular Seal / Stamp & Curved Text-on-Path Renderer
+/// Pro Seal & Rubber Stamp Renderer (6 Styles: Classic Ring, Wax Scallop, Vintage Distressed, Office Rect, Royal Ribbon, Shield Crest!)
 class _PsCircularSealRenderer {
   static Future<ui.Image> renderSeal({
+    String style = 'classic_ring',
     required String topText,
     required String bottomText,
     required String centerText,
@@ -31891,55 +34376,32 @@ class _PsCircularSealRenderer {
     final sz = sizePx.toDouble();
     final c = Canvas(rec, Rect.fromLTWH(0, 0, sz, sz));
     final center = Offset(sz * 0.5, sz * 0.5);
-    final outerR = sz * 0.45;
-    final innerR = sz * 0.31;
+    final outerR = sz * 0.44;
+    final innerR = sz * 0.30;
 
-    // Outer & Inner Double Rings
-    c.drawCircle(
-      center,
-      outerR,
-      Paint()
-        ..color = color
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = sz * 0.022,
-    );
-    c.drawCircle(
-      center,
-      outerR - sz * 0.032,
-      Paint()
-        ..color = color
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = sz * 0.008,
-    );
-    c.drawCircle(
-      center,
-      innerR,
-      Paint()
-        ..color = color
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = sz * 0.014,
-    );
-
-    void drawArcText(String txt, double radius, double startCenterAngle, bool flipBottom) {
+    void drawArcText(String txt, double radius, double startCenterAngle,
+        bool flipBottom, {Color? col, double fontRatio = 0.068}) {
       if (txt.isEmpty) return;
       final chars = txt.split('');
-      final double step = (math.pi * 0.82) / math.max(chars.length, 6);
+      final double step = (math.pi * 0.80) / math.max(chars.length, 6);
       final double totalSpan = step * (chars.length - 1);
       final double startAngle = flipBottom
           ? startCenterAngle + totalSpan * 0.5
           : startCenterAngle - totalSpan * 0.5;
       for (int i = 0; i < chars.length; i++) {
-        final ang = flipBottom ? (startAngle - i * step) : (startAngle + i * step);
+        final ang =
+            flipBottom ? (startAngle - i * step) : (startAngle + i * step);
         c.save();
-        c.translate(center.dx + radius * math.cos(ang), center.dy + radius * math.sin(ang));
+        c.translate(center.dx + radius * math.cos(ang),
+            center.dy + radius * math.sin(ang));
         c.rotate(ang + (flipBottom ? -math.pi * 0.5 : math.pi * 0.5));
         final tp = TextPainter(
           text: TextSpan(
             text: chars[i],
             style: TextStyle(
-              fontSize: sz * 0.072,
+              fontSize: sz * fontRatio,
               fontWeight: FontWeight.w900,
-              color: color,
+              color: col ?? color,
             ),
           ),
           textDirection: TextDirection.ltr,
@@ -31949,24 +34411,236 @@ class _PsCircularSealRenderer {
       }
     }
 
-    final textR = (outerR + innerR) * 0.49;
-    drawArcText(topText.toUpperCase(), textR, -math.pi * 0.5, false);
-    drawArcText(bottomText.toUpperCase(), textR, math.pi * 0.5, true);
-
-    if (centerText.isNotEmpty) {
+    void drawCenterLabel(String txt,
+        {Offset? pos, Color? col, double ratio = 0.13, double maxW = 0}) {
+      if (txt.isEmpty) return;
+      final p = pos ?? center;
       final tp = TextPainter(
         text: TextSpan(
-          text: centerText,
+          text: txt,
           style: TextStyle(
-            fontSize: sz * 0.14,
+            fontSize: sz * ratio,
             fontWeight: FontWeight.w900,
-            color: color,
+            letterSpacing: 1.4,
+            color: col ?? color,
           ),
         ),
         textAlign: TextAlign.center,
         textDirection: TextDirection.ltr,
-      )..layout(maxWidth: innerR * 1.75);
-      tp.paint(c, Offset(center.dx - tp.width * 0.5, center.dy - tp.height * 0.5));
+      )..layout(maxWidth: maxW > 0 ? maxW : innerR * 1.8);
+      tp.paint(c, Offset(p.dx - tp.width * 0.5, p.dy - tp.height * 0.5));
+    }
+
+    void drawMiniStar(Offset pt, double r, Color col) {
+      final path = Path();
+      for (int i = 0; i < 10; i++) {
+        final rad = i.isEven ? r : r * 0.42;
+        final a = -math.pi * 0.5 + i * math.pi / 5.0;
+        final p = Offset(pt.dx + rad * math.cos(a), pt.dy + rad * math.sin(a));
+        if (i == 0) {
+          path.moveTo(p.dx, p.dy);
+        } else {
+          path.lineTo(p.dx, p.dy);
+        }
+      }
+      path.close();
+      c.drawPath(path, Paint()..color = col);
+    }
+
+    if (style == 'rect_office') {
+      c.save();
+      c.translate(center.dx, center.dy);
+      c.rotate(-0.14);
+      final rw = sz * 0.84;
+      final rh = sz * 0.46;
+      final outer = RRect.fromRectAndRadius(
+          Rect.fromCenter(center: Offset.zero, width: rw, height: rh),
+          Radius.circular(sz * 0.03));
+      final inner = RRect.fromRectAndRadius(
+          Rect.fromCenter(
+              center: Offset.zero, width: rw - sz * 0.045, height: rh - sz * 0.045),
+          Radius.circular(sz * 0.018));
+      c.drawRRect(
+          outer,
+          Paint()
+            ..color = color
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = sz * 0.024);
+      c.drawRRect(
+          inner,
+          Paint()
+            ..color = color
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = sz * 0.008);
+      if (topText.isNotEmpty) {
+        drawCenterLabel(topText.toUpperCase(),
+            pos: Offset(0, -rh * 0.28), ratio: 0.052, maxW: rw * 0.86);
+      }
+      drawCenterLabel(centerText.toUpperCase(),
+          pos: Offset.zero, ratio: 0.135, maxW: rw * 0.88);
+      if (bottomText.isNotEmpty) {
+        drawCenterLabel(bottomText.toUpperCase(),
+            pos: Offset(0, rh * 0.29), ratio: 0.048, maxW: rw * 0.86);
+      }
+      c.restore();
+    } else if (style == 'wax_scallop') {
+      final teeth = 36;
+      final burst = Path();
+      for (int i = 0; i < teeth * 2; i++) {
+        final rad = i.isEven ? sz * 0.46 : sz * 0.415;
+        final a = i * math.pi / teeth;
+        final pt = Offset(center.dx + rad * math.cos(a), center.dy + rad * math.sin(a));
+        if (i == 0) {
+          burst.moveTo(pt.dx, pt.dy);
+        } else {
+          burst.lineTo(pt.dx, pt.dy);
+        }
+      }
+      burst.close();
+      c.drawPath(burst, Paint()..color = color);
+      c.drawCircle(
+        center,
+        sz * 0.37,
+        Paint()
+          ..color = Colors.white.withAlpha(220)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = sz * 0.012,
+      );
+      c.drawCircle(
+        center,
+        sz * 0.25,
+        Paint()
+          ..color = Colors.white.withAlpha(190)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = sz * 0.008,
+      );
+      drawArcText(topText.toUpperCase(), sz * 0.31, -math.pi * 0.5, false,
+          col: Colors.white, fontRatio: 0.056);
+      drawArcText(bottomText.toUpperCase(), sz * 0.31, math.pi * 0.5, true,
+          col: Colors.white, fontRatio: 0.056);
+      drawCenterLabel(centerText.toUpperCase(),
+          col: Colors.white, ratio: 0.12, maxW: sz * 0.44);
+    } else if (style == 'royal_ribbon') {
+      final ribCenter = Offset(center.dx, sz * 0.40);
+      final leftRib = Path()
+        ..moveTo(ribCenter.dx - sz * 0.16, ribCenter.dy + sz * 0.20)
+        ..lineTo(ribCenter.dx - sz * 0.26, sz * 0.94)
+        ..lineTo(ribCenter.dx - sz * 0.13, sz * 0.84)
+        ..lineTo(ribCenter.dx - sz * 0.02, sz * 0.94)
+        ..lineTo(ribCenter.dx + sz * 0.02, ribCenter.dy + sz * 0.20)
+        ..close();
+      final rightRib = Path()
+        ..moveTo(ribCenter.dx - sz * 0.02, ribCenter.dy + sz * 0.20)
+        ..lineTo(ribCenter.dx + sz * 0.02, sz * 0.94)
+        ..lineTo(ribCenter.dx + sz * 0.13, sz * 0.84)
+        ..lineTo(ribCenter.dx + sz * 0.26, sz * 0.94)
+        ..lineTo(ribCenter.dx + sz * 0.16, ribCenter.dy + sz * 0.20)
+        ..close();
+      c.drawPath(leftRib, Paint()..color = color.withAlpha(220));
+      c.drawPath(rightRib, Paint()..color = color.withAlpha(235));
+      c.drawCircle(ribCenter, sz * 0.34, Paint()..color = color);
+      c.drawCircle(
+          ribCenter,
+          sz * 0.30,
+          Paint()
+            ..color = Colors.white
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = sz * 0.012);
+      c.drawCircle(
+          ribCenter,
+          sz * 0.20,
+          Paint()
+            ..color = Colors.white.withAlpha(200)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = sz * 0.008);
+      drawCenterLabel(topText.toUpperCase(),
+          pos: Offset(ribCenter.dx, ribCenter.dy - sz * 0.11),
+          col: Colors.white,
+          ratio: 0.044,
+          maxW: sz * 0.42);
+      drawCenterLabel(centerText.toUpperCase(),
+          pos: ribCenter, col: Colors.white, ratio: 0.105, maxW: sz * 0.38);
+      drawCenterLabel(bottomText.toUpperCase(),
+          pos: Offset(ribCenter.dx, ribCenter.dy + sz * 0.11),
+          col: Colors.white,
+          ratio: 0.042,
+          maxW: sz * 0.42);
+    } else if (style == 'shield_crest') {
+      final sh = Path()
+        ..moveTo(sz * 0.14, sz * 0.14)
+        ..lineTo(sz * 0.86, sz * 0.14)
+        ..lineTo(sz * 0.84, sz * 0.56)
+        ..quadraticBezierTo(sz * 0.80, sz * 0.80, sz * 0.50, sz * 0.92)
+        ..quadraticBezierTo(sz * 0.20, sz * 0.80, sz * 0.16, sz * 0.56)
+        ..close();
+      c.drawPath(sh, Paint()..color = color.withAlpha(26));
+      c.drawPath(
+        sh,
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = sz * 0.026
+          ..strokeJoin = StrokeJoin.round,
+      );
+      c.drawLine(
+        Offset(sz * 0.22, sz * 0.34),
+        Offset(sz * 0.78, sz * 0.34),
+        Paint()
+          ..color = color
+          ..strokeWidth = sz * 0.010,
+      );
+      drawMiniStar(Offset(sz * 0.50, sz * 0.24), sz * 0.045, color);
+      drawCenterLabel(topText.toUpperCase(),
+          pos: Offset(sz * 0.50, sz * 0.42), ratio: 0.048, maxW: sz * 0.58);
+      drawCenterLabel(centerText.toUpperCase(),
+          pos: Offset(sz * 0.50, sz * 0.56), ratio: 0.115, maxW: sz * 0.56);
+      drawCenterLabel(bottomText.toUpperCase(),
+          pos: Offset(sz * 0.50, sz * 0.72), ratio: 0.045, maxW: sz * 0.46);
+    } else {
+      final isVintage = style == 'vintage_distressed';
+      c.saveLayer(Rect.fromLTWH(0, 0, sz, sz), Paint());
+      c.drawCircle(
+        center,
+        outerR,
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = sz * (isVintage ? 0.030 : 0.022),
+      );
+      c.drawCircle(
+        center,
+        outerR - sz * 0.034,
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = sz * 0.008,
+      );
+      c.drawCircle(
+        center,
+        innerR,
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = sz * 0.014,
+      );
+      final textR = (outerR + innerR) * 0.49;
+      drawArcText(topText.toUpperCase(), textR, -math.pi * 0.5, false);
+      drawArcText(bottomText.toUpperCase(), textR, math.pi * 0.5, true);
+      drawMiniStar(Offset(center.dx - textR, center.dy), sz * 0.024, color);
+      drawMiniStar(Offset(center.dx + textR, center.dy), sz * 0.024, color);
+      drawCenterLabel(centerText.toUpperCase(), ratio: 0.125);
+      if (isVintage) {
+        final rng = math.Random(77);
+        final clearP = Paint()..blendMode = BlendMode.clear;
+        for (int i = 0; i < 620; i++) {
+          c.drawCircle(
+            Offset(rng.nextDouble() * sz, rng.nextDouble() * sz),
+            1.0 + rng.nextDouble() * (sz * 0.009),
+            clearP,
+          );
+        }
+      }
+      c.restore();
     }
 
     final pic = rec.endRecording();
@@ -32410,7 +35084,62 @@ class _PsProStudioFxEngine {
     return _decodeRgba(dst, w, h);
   }
 
-  /// Procedural Pattern & Texture Layer Renderer (Dots, Stripes, Grid, Diagonal, Paper Texture)
+  static const List<({String id, String label, String cat})> patternCatalog = [
+    (id: 'dots', label: '01. Polka Dots', cat: 'Dots'),
+    (id: 'dots_offset', label: '02. Staggered Polka Dots', cat: 'Dots'),
+    (id: 'dots_micro', label: '03. Micro Pin Dots', cat: 'Dots'),
+    (id: 'halftone', label: '04. Halftone Gradient', cat: 'Dots'),
+    (id: 'rings', label: '05. Circle Rings', cat: 'Dots'),
+    (id: 'concentric', label: '06. Concentric Ripples', cat: 'Dots'),
+    (id: 'scales', label: '07. Mermaid Scales', cat: 'Dots'),
+    (id: 'seigaiha', label: '08. Japanese Seigaiha Waves', cat: 'Dots'),
+    (id: 'stripes', label: '09. Vertical Stripes', cat: 'Lines'),
+    (id: 'stripes_h', label: '10. Horizontal Stripes', cat: 'Lines'),
+    (id: 'pinstripes', label: '11. Classic Pinstripes', cat: 'Lines'),
+    (id: 'double_stripe', label: '12. Double Track Stripes', cat: 'Lines'),
+    (id: 'diagonal', label: '13. Diagonal Stripes 45°', cat: 'Lines'),
+    (id: 'diagonal_rev', label: '14. Reverse Diagonal -45°', cat: 'Lines'),
+    (id: 'diagonal_bold', label: '15. Hazard / Barber Stripes', cat: 'Lines'),
+    (id: 'crosshatch', label: '16. Fine Crosshatch', cat: 'Lines'),
+    (id: 'diag_cross', label: '17. Diagonal Crosshatch', cat: 'Lines'),
+    (id: 'grid', label: '18. Blueprint Grid', cat: 'Grid'),
+    (id: 'dot_grid', label: '19. Dotted Notebook Grid', cat: 'Grid'),
+    (id: 'checker', label: '20. Checkerboard', cat: 'Grid'),
+    (id: 'mini_checker', label: '21. Pixel Mini Checker', cat: 'Grid'),
+    (id: 'plaid', label: '22. Scottish Plaid Tartan', cat: 'Grid'),
+    (id: 'gingham', label: '23. Soft Gingham Weave', cat: 'Grid'),
+    (id: 'diamond_grid', label: '24. Diamond Lattice', cat: 'Geometric'),
+    (id: 'argyle', label: '25. Classic Argyle', cat: 'Geometric'),
+    (id: 'chevron', label: '26. Chevron Zigzag', cat: 'Geometric'),
+    (id: 'zigzag_v', label: '27. Vertical Zigzag', cat: 'Geometric'),
+    (id: 'herringbone', label: '28. Herringbone Parquet', cat: 'Geometric'),
+    (id: 'basket', label: '29. Basket Weave', cat: 'Geometric'),
+    (id: 'houndstooth', label: '30. Houndstooth Checks', cat: 'Geometric'),
+    (id: 'brick', label: '31. Classic Brick Wall', cat: 'Geometric'),
+    (id: 'subway', label: '32. Subway Tiles', cat: 'Geometric'),
+    (id: 'honeycomb', label: '33. Honeycomb Hexagons', cat: 'Geometric'),
+    (id: 'triangles', label: '34. Triangle Mosaic', cat: 'Geometric'),
+    (id: 'isometric', label: '35. 3D Isometric Cubes', cat: 'Geometric'),
+    (id: 'plus', label: '36. Swiss Plus Crosses', cat: 'Geometric'),
+    (id: 'x_marks', label: '37. X-Cross Pattern', cat: 'Geometric'),
+    (id: 'stars', label: '38. Starfield Pattern', cat: 'Ornament'),
+    (id: 'sparkles', label: '39. 4-Point Sparkles', cat: 'Ornament'),
+    (id: 'islamic_star', label: '40. Islamic 8-Point Star', cat: 'Ornament'),
+    (id: 'moroccan', label: '41. Moroccan Quatrefoil', cat: 'Ornament'),
+    (id: 'waves', label: '42. Smooth Sine Waves', cat: 'Organic'),
+    (id: 'topo', label: '43. Topographic Contours', cat: 'Organic'),
+    (id: 'circuit', label: '44. Tech Circuit Board', cat: 'Tech'),
+    (id: 'carbon', label: '45. Carbon Fiber Weave', cat: 'Tech'),
+    (id: 'linen', label: '46. Fine Linen Fabric', cat: 'Texture'),
+    (id: 'canvas_weave', label: '47. Painter Canvas Weave', cat: 'Texture'),
+    (id: 'paper', label: '48. Fine Paper Grain', cat: 'Texture'),
+    (id: 'stipple', label: '49. Film Stipple Noise', cat: 'Texture'),
+    (id: 'wood', label: '50. Wood Grain Lines', cat: 'Texture'),
+    (id: 'terrazzo', label: '51. Terrazzo Stone Chips', cat: 'Art'),
+    (id: 'confetti', label: '52. Festive Confetti', cat: 'Art'),
+  ];
+
+  /// 52-Pattern & Texture Layer Renderer
   static Future<ui.Image> renderPatternLayer({
     required int w,
     required int h,
@@ -32422,46 +35151,569 @@ class _PsProStudioFxEngine {
     final rec = ui.PictureRecorder();
     final rect = Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble());
     final c = Canvas(rec, rect);
-    c.drawRect(rect, Paint()..color = bg);
+    if (bg.alpha > 0) {
+      c.drawRect(rect, Paint()..color = bg);
+    }
     final st = step.clamp(12.0, 200.0);
-    final pFg = Paint()
+    final sw = (st * 0.10).clamp(1.2, 14.0);
+    final pFill = Paint()..color = fg;
+    final pStroke = Paint()
       ..color = fg
-      ..strokeWidth = (st * 0.14).clamp(1.5, 16.0);
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = sw;
+    final pSoft = Paint()
+      ..color = fg.withAlpha(110)
+      ..style = PaintingStyle.fill;
 
-    if (kind == 'dots') {
-      for (double y = st * 0.5; y < h; y += st) {
-        for (double x = st * 0.5; x < w; x += st) {
-          c.drawCircle(Offset(x, y), st * 0.22, pFg);
+    switch (kind) {
+      case 'dots':
+        for (double y = st * 0.5; y < h + st; y += st) {
+          for (double x = st * 0.5; x < w + st; x += st) {
+            c.drawCircle(Offset(x, y), st * 0.22, pFill);
+          }
         }
-      }
-    } else if (kind == 'stripes') {
-      for (double x = 0; x < w; x += st) {
-        c.drawRect(Rect.fromLTWH(x, 0, st * 0.42, h.toDouble()), pFg);
-      }
-    } else if (kind == 'grid') {
-      for (double x = 0; x < w; x += st) {
-        c.drawLine(Offset(x, 0), Offset(x, h.toDouble()), pFg);
-      }
-      for (double y = 0; y < h; y += st) {
-        c.drawLine(Offset(0, y), Offset(w.toDouble(), y), pFg);
-      }
-    } else if (kind == 'diagonal') {
-      for (double x = -h.toDouble(); x < w + h; x += st) {
-        c.drawLine(Offset(x, 0), Offset(x + h, h.toDouble()), pFg);
-      }
-    } else {
-      final rng = math.Random(99);
-      final pts = <Offset>[];
-      for (int i = 0; i < 6500; i++) {
-        pts.add(Offset(rng.nextDouble() * w, rng.nextDouble() * h));
-      }
-      c.drawPoints(
-        ui.PointMode.points,
-        pts,
-        Paint()
-          ..color = fg.withAlpha(85)
-          ..strokeWidth = 2.0,
-      );
+        break;
+      case 'dots_offset':
+        int row = 0;
+        for (double y = st * 0.5; y < h + st; y += st * 0.85) {
+          final ox = row.isOdd ? st * 0.5 : 0.0;
+          for (double x = ox; x < w + st; x += st) {
+            c.drawCircle(Offset(x, y), st * 0.20, pFill);
+          }
+          row++;
+        }
+        break;
+      case 'dots_micro':
+        final ms = (st * 0.45).clamp(8.0, 60.0);
+        for (double y = ms * 0.5; y < h + ms; y += ms) {
+          for (double x = ms * 0.5; x < w + ms; x += ms) {
+            c.drawCircle(Offset(x, y), (ms * 0.14).clamp(1.2, 6.0), pFill);
+          }
+        }
+        break;
+      case 'halftone':
+        for (double y = st * 0.5; y < h + st; y += st * 0.75) {
+          final frac = (y / math.max(1, h)).clamp(0.0, 1.0);
+          final rad = (st * 0.34 * frac).clamp(1.0, st * 0.36);
+          for (double x = st * 0.5; x < w + st; x += st * 0.75) {
+            c.drawCircle(Offset(x, y), rad, pFill);
+          }
+        }
+        break;
+      case 'rings':
+        for (double y = st * 0.5; y < h + st; y += st) {
+          for (double x = st * 0.5; x < w + st; x += st) {
+            c.drawCircle(Offset(x, y), st * 0.34, pStroke);
+          }
+        }
+        break;
+      case 'concentric':
+        for (double y = 0; y < h + st; y += st * 1.4) {
+          for (double x = 0; x < w + st; x += st * 1.4) {
+            for (final f in const [0.22, 0.44, 0.66]) {
+              c.drawCircle(Offset(x, y), st * f, pStroke..strokeWidth = sw * 0.75);
+            }
+          }
+        }
+        break;
+      case 'scales':
+      case 'seigaiha':
+        final isSeigaiha = kind == 'seigaiha';
+        int row = 0;
+        for (double y = 0; y < h + st; y += st * 0.5) {
+          final ox = row.isOdd ? st * 0.5 : 0.0;
+          for (double x = -st + ox; x < w + st; x += st) {
+            final cen = Offset(x, y);
+            c.drawCircle(cen, st * 0.5, Paint()..color = bg.alpha > 0 ? bg : Colors.transparent);
+            c.drawCircle(cen, st * 0.5, pStroke);
+            if (isSeigaiha) {
+              c.drawCircle(cen, st * 0.34, pStroke..strokeWidth = sw * 0.65);
+              c.drawCircle(cen, st * 0.18, pStroke..strokeWidth = sw * 0.55);
+            }
+          }
+          row++;
+        }
+        break;
+      case 'stripes':
+        for (double x = 0; x < w; x += st) {
+          c.drawRect(Rect.fromLTWH(x, 0, st * 0.44, h.toDouble()), pFill);
+        }
+        break;
+      case 'stripes_h':
+        for (double y = 0; y < h; y += st) {
+          c.drawRect(Rect.fromLTWH(0, y, w.toDouble(), st * 0.44), pFill);
+        }
+        break;
+      case 'pinstripes':
+        for (double x = 0; x < w; x += st * 0.55) {
+          c.drawLine(Offset(x, 0), Offset(x, h.toDouble()),
+              pStroke..strokeWidth = (sw * 0.45).clamp(1.0, 4.0));
+        }
+        break;
+      case 'double_stripe':
+        for (double x = 0; x < w; x += st) {
+          c.drawRect(Rect.fromLTWH(x, 0, st * 0.18, h.toDouble()), pFill);
+          c.drawRect(Rect.fromLTWH(x + st * 0.28, 0, st * 0.09, h.toDouble()), pFill);
+        }
+        break;
+      case 'diagonal':
+        for (double x = -h.toDouble(); x < w + h; x += st) {
+          c.drawLine(Offset(x, 0), Offset(x + h, h.toDouble()), pStroke);
+        }
+        break;
+      case 'diagonal_rev':
+        for (double x = -h.toDouble(); x < w + h; x += st) {
+          c.drawLine(Offset(x + h, 0), Offset(x, h.toDouble()), pStroke);
+        }
+        break;
+      case 'diagonal_bold':
+        final pWide = Paint()
+          ..color = fg
+          ..strokeWidth = st * 0.44;
+        for (double x = -h.toDouble(); x < w + h; x += st) {
+          c.drawLine(Offset(x, 0), Offset(x + h, h.toDouble()), pWide);
+        }
+        break;
+      case 'crosshatch':
+        final hs = st * 0.5;
+        final pFine = pStroke..strokeWidth = (sw * 0.5).clamp(1.0, 5.0);
+        for (double x = 0; x < w; x += hs) {
+          c.drawLine(Offset(x, 0), Offset(x, h.toDouble()), pFine);
+        }
+        for (double y = 0; y < h; y += hs) {
+          c.drawLine(Offset(0, y), Offset(w.toDouble(), y), pFine);
+        }
+        break;
+      case 'diag_cross':
+        for (double x = -h.toDouble(); x < w + h; x += st) {
+          c.drawLine(Offset(x, 0), Offset(x + h, h.toDouble()), pStroke);
+          c.drawLine(Offset(x + h, 0), Offset(x, h.toDouble()), pStroke);
+        }
+        break;
+      case 'grid':
+        for (double x = 0; x < w; x += st) {
+          c.drawLine(Offset(x, 0), Offset(x, h.toDouble()), pStroke);
+        }
+        for (double y = 0; y < h; y += st) {
+          c.drawLine(Offset(0, y), Offset(w.toDouble(), y), pStroke);
+        }
+        break;
+      case 'dot_grid':
+        for (double y = st * 0.5; y < h; y += st) {
+          for (double x = st * 0.5; x < w; x += st) {
+            c.drawCircle(Offset(x, y), (st * 0.08).clamp(1.5, 5.0), pFill);
+          }
+        }
+        break;
+      case 'checker':
+      case 'mini_checker':
+        final cs = kind == 'mini_checker' ? st * 0.45 : st;
+        int r = 0;
+        for (double y = 0; y < h; y += cs) {
+          int col = 0;
+          for (double x = 0; x < w; x += cs) {
+            if ((r + col).isEven) {
+              c.drawRect(Rect.fromLTWH(x, y, cs, cs), pFill);
+            }
+            col++;
+          }
+          r++;
+        }
+        break;
+      case 'plaid':
+      case 'gingham':
+        final p1 = Paint()..color = fg.withAlpha(kind == 'plaid' ? 120 : 90);
+        final p2 = Paint()..color = fg.withAlpha(kind == 'plaid' ? 185 : 110);
+        for (double x = 0; x < w; x += st) {
+          c.drawRect(Rect.fromLTWH(x, 0, st * 0.45, h.toDouble()), p1);
+          if (kind == 'plaid') {
+            c.drawRect(Rect.fromLTWH(x + st * 0.62, 0, st * 0.12, h.toDouble()), p2);
+          }
+        }
+        for (double y = 0; y < h; y += st) {
+          c.drawRect(Rect.fromLTWH(0, y, w.toDouble(), st * 0.45), p1);
+          if (kind == 'plaid') {
+            c.drawRect(Rect.fromLTWH(0, y + st * 0.62, w.toDouble(), st * 0.12), p2);
+          }
+        }
+        break;
+      case 'diamond_grid':
+      case 'argyle':
+        for (double y = 0; y < h + st; y += st) {
+          for (double x = 0; x < w + st; x += st) {
+            final d = Path()
+              ..moveTo(x, y - st * 0.5)
+              ..lineTo(x + st * 0.5, y)
+              ..lineTo(x, y + st * 0.5)
+              ..lineTo(x - st * 0.5, y)
+              ..close();
+            if (kind == 'argyle') {
+              c.drawPath(d, pSoft);
+              c.drawLine(Offset(x - st * 0.5, y - st * 0.5),
+                  Offset(x + st * 0.5, y + st * 0.5), pStroke..strokeWidth = sw * 0.5);
+            } else {
+              c.drawPath(d, pStroke);
+            }
+          }
+        }
+        break;
+      case 'chevron':
+        for (double y = 0; y < h + st; y += st * 0.75) {
+          final p = Path()..moveTo(0, y);
+          bool up = true;
+          for (double x = 0; x <= w + st; x += st * 0.5) {
+            p.lineTo(x, up ? y : y - st * 0.38);
+            up = !up;
+          }
+          c.drawPath(p, pStroke);
+        }
+        break;
+      case 'zigzag_v':
+        for (double x = 0; x < w + st; x += st * 0.75) {
+          final p = Path()..moveTo(x, 0);
+          bool left = true;
+          for (double y = 0; y <= h + st; y += st * 0.5) {
+            p.lineTo(left ? x : x + st * 0.38, y);
+            left = !left;
+          }
+          c.drawPath(p, pStroke);
+        }
+        break;
+      case 'herringbone':
+        for (double y = -st; y < h + st; y += st * 0.5) {
+          for (double x = -st; x < w + st; x += st) {
+            c.drawLine(Offset(x, y), Offset(x + st * 0.5, y + st * 0.5), pStroke);
+            c.drawLine(Offset(x + st * 0.5, y + st * 0.5), Offset(x + st, y), pStroke);
+            c.drawLine(Offset(x + st * 0.5, y), Offset(x + st * 0.5, y + st * 0.5), pStroke);
+          }
+        }
+        break;
+      case 'basket':
+        int row = 0;
+        for (double y = 0; y < h + st; y += st) {
+          int col = 0;
+          for (double x = 0; x < w + st; x += st) {
+            final horiz = (row + col).isEven;
+            for (int k = 0; k < 3; k++) {
+              if (horiz) {
+                c.drawRect(
+                    Rect.fromLTWH(x + 2, y + k * (st / 3) + 2, st - 4, st / 3 - 4),
+                    pFill);
+              } else {
+                c.drawRect(
+                    Rect.fromLTWH(x + k * (st / 3) + 2, y + 2, st / 3 - 4, st - 4),
+                    pFill);
+              }
+            }
+            col++;
+          }
+          row++;
+        }
+        break;
+      case 'houndstooth':
+        for (double y = 0; y < h + st; y += st) {
+          for (double x = 0; x < w + st; x += st) {
+            final p = Path()
+              ..moveTo(x, y)
+              ..lineTo(x + st * 0.5, y)
+              ..lineTo(x + st * 0.5, y + st * 0.25)
+              ..lineTo(x + st * 0.75, y)
+              ..lineTo(x + st, y)
+              ..lineTo(x + st * 0.5, y + st * 0.5)
+              ..lineTo(x + st * 0.5, y + st * 0.75)
+              ..lineTo(x + st * 0.25, y + st * 0.5)
+              ..lineTo(x, y + st * 0.5)
+              ..close();
+            c.drawPath(p, pFill);
+          }
+        }
+        break;
+      case 'brick':
+      case 'subway':
+        final bw = kind == 'subway' ? st * 1.6 : st * 1.3;
+        final bh = st * 0.58;
+        int row = 0;
+        for (double y = 0; y < h + bh; y += bh) {
+          final ox = row.isOdd ? bw * 0.5 : 0.0;
+          c.drawLine(Offset(0, y), Offset(w.toDouble(), y), pStroke);
+          for (double x = -bw + ox; x < w + bw; x += bw) {
+            c.drawLine(Offset(x, y), Offset(x, y + bh), pStroke);
+          }
+          row++;
+        }
+        break;
+      case 'honeycomb':
+        final r = st * 0.55;
+        final dx = r * 1.5;
+        final dy = r * math.sqrt(3);
+        int col = 0;
+        for (double x = 0; x < w + r * 2; x += dx) {
+          final oy = col.isOdd ? dy * 0.5 : 0.0;
+          for (double y = -dy + oy; y < h + dy; y += dy) {
+            final hex = Path();
+            for (int i = 0; i < 6; i++) {
+              final a = i * math.pi / 3.0;
+              final pt = Offset(x + r * math.cos(a), y + r * math.sin(a));
+              if (i == 0) {
+                hex.moveTo(pt.dx, pt.dy);
+              } else {
+                hex.lineTo(pt.dx, pt.dy);
+              }
+            }
+            hex.close();
+            c.drawPath(hex, pStroke);
+          }
+          col++;
+        }
+        break;
+      case 'triangles':
+        final th = st * 0.866;
+        int row = 0;
+        for (double y = 0; y < h + th; y += th) {
+          final ox = row.isOdd ? st * 0.5 : 0.0;
+          for (double x = -st + ox; x < w + st; x += st) {
+            final tri = Path()
+              ..moveTo(x, y + th)
+              ..lineTo(x + st * 0.5, y)
+              ..lineTo(x + st, y + th)
+              ..close();
+            c.drawPath(tri, pStroke);
+          }
+          row++;
+        }
+        break;
+      case 'isometric':
+        final r = st * 0.6;
+        final dx = r * math.sqrt(3);
+        final dy = r * 1.5;
+        int row = 0;
+        for (double y = -dy; y < h + dy * 2; y += dy) {
+          final ox = row.isOdd ? dx * 0.5 : 0.0;
+          for (double x = -dx + ox; x < w + dx; x += dx) {
+            final top = Path()
+              ..moveTo(x, y - r)
+              ..lineTo(x + dx * 0.5, y - r * 0.5)
+              ..lineTo(x, y)
+              ..lineTo(x - dx * 0.5, y - r * 0.5)
+              ..close();
+            final left = Path()
+              ..moveTo(x - dx * 0.5, y - r * 0.5)
+              ..lineTo(x, y)
+              ..lineTo(x, y + r)
+              ..lineTo(x - dx * 0.5, y + r * 0.5)
+              ..close();
+            c.drawPath(top, Paint()..color = fg.withAlpha(180));
+            c.drawPath(left, Paint()..color = fg.withAlpha(90));
+            c.drawPath(top, pStroke..strokeWidth = sw * 0.5);
+            c.drawPath(left, pStroke..strokeWidth = sw * 0.5);
+          }
+          row++;
+        }
+        break;
+      case 'plus':
+      case 'x_marks':
+        final arm = st * 0.22;
+        for (double y = st * 0.5; y < h + st; y += st) {
+          for (double x = st * 0.5; x < w + st; x += st) {
+            if (kind == 'plus') {
+              c.drawLine(Offset(x - arm, y), Offset(x + arm, y), pStroke);
+              c.drawLine(Offset(x, y - arm), Offset(x, y + arm), pStroke);
+            } else {
+              c.drawLine(Offset(x - arm, y - arm), Offset(x + arm, y + arm), pStroke);
+              c.drawLine(Offset(x + arm, y - arm), Offset(x - arm, y + arm), pStroke);
+            }
+          }
+        }
+        break;
+      case 'stars':
+      case 'sparkles':
+        final isSpk = kind == 'sparkles';
+        final ptsN = isSpk ? 4 : 5;
+        for (double y = st * 0.5; y < h + st; y += st) {
+          for (double x = st * 0.5; x < w + st; x += st) {
+            final sp = Path();
+            for (int i = 0; i < ptsN * 2; i++) {
+              final rad = i.isEven ? st * 0.28 : st * (isSpk ? 0.08 : 0.12);
+              final a = -math.pi * 0.5 + i * math.pi / ptsN;
+              final pt = Offset(x + rad * math.cos(a), y + rad * math.sin(a));
+              if (i == 0) {
+                sp.moveTo(pt.dx, pt.dy);
+              } else {
+                sp.lineTo(pt.dx, pt.dy);
+              }
+            }
+            sp.close();
+            c.drawPath(sp, pFill);
+          }
+        }
+        break;
+      case 'islamic_star':
+        for (double y = st * 0.5; y < h + st; y += st) {
+          for (double x = st * 0.5; x < w + st; x += st) {
+            final r = st * 0.38;
+            c.drawRect(Rect.fromCenter(center: Offset(x, y), width: r * 1.4, height: r * 1.4), pStroke);
+            c.save();
+            c.translate(x, y);
+            c.rotate(math.pi / 4.0);
+            c.drawRect(Rect.fromCenter(center: Offset.zero, width: r * 1.4, height: r * 1.4), pStroke);
+            c.restore();
+          }
+        }
+        break;
+      case 'moroccan':
+        for (double y = 0; y < h + st; y += st) {
+          for (double x = 0; x < w + st; x += st) {
+            c.drawCircle(Offset(x, y), st * 0.42, pStroke);
+            c.drawCircle(Offset(x + st * 0.5, y + st * 0.5), st * 0.24, pStroke);
+          }
+        }
+        break;
+      case 'waves':
+      case 'topo':
+        final amp = kind == 'topo' ? st * 0.36 : st * 0.24;
+        for (double y = 0; y < h + st; y += st * 0.65) {
+          final p = Path()..moveTo(0, y);
+          for (double x = 0; x <= w + 16; x += 12) {
+            final dy = math.sin(x / st * math.pi * 2) * amp +
+                (kind == 'topo' ? math.cos(x / (st * 1.7) + y * 0.02) * amp * 0.5 : 0.0);
+            p.lineTo(x, y + dy);
+          }
+          c.drawPath(p, pStroke);
+        }
+        break;
+      case 'circuit':
+        final rng = math.Random(42);
+        for (double y = st * 0.5; y < h; y += st) {
+          for (double x = st * 0.5; x < w; x += st) {
+            final dir = rng.nextInt(4);
+            final end = switch (dir) {
+              0 => Offset(x + st, y),
+              1 => Offset(x, y + st),
+              2 => Offset(x + st * 0.7, y + st * 0.7),
+              _ => Offset(x - st * 0.6, y + st * 0.6),
+            };
+            c.drawLine(Offset(x, y), end, pStroke..strokeWidth = sw * 0.65);
+            c.drawCircle(Offset(x, y), sw * 0.9, pFill);
+          }
+        }
+        break;
+      case 'carbon':
+        final cs = (st * 0.45).clamp(10.0, 48.0);
+        int row = 0;
+        for (double y = 0; y < h + cs; y += cs * 0.5) {
+          final ox = row.isOdd ? cs * 0.5 : 0.0;
+          for (double x = -cs + ox; x < w + cs; x += cs) {
+            final r = Rect.fromLTWH(x + 1, y + 1, cs * 0.45, cs * 0.42);
+            c.drawRect(
+              r,
+              Paint()
+                ..shader = ui.Gradient.linear(
+                  r.topLeft,
+                  r.bottomRight,
+                  [fg.withAlpha(220), fg.withAlpha(55)],
+                ),
+            );
+          }
+          row++;
+        }
+        break;
+      case 'linen':
+      case 'canvas_weave':
+        final rng = math.Random(19);
+        final stepF = (st * 0.22).clamp(4.0, 20.0);
+        for (double y = 0; y < h; y += stepF) {
+          c.drawLine(
+            Offset(0, y),
+            Offset(w.toDouble(), y),
+            Paint()
+              ..color = fg.withAlpha(35 + rng.nextInt(55))
+              ..strokeWidth = kind == 'canvas_weave' ? 1.8 : 1.0,
+          );
+        }
+        for (double x = 0; x < w; x += stepF) {
+          c.drawLine(
+            Offset(x, 0),
+            Offset(x, h.toDouble()),
+            Paint()
+              ..color = fg.withAlpha(30 + rng.nextInt(50))
+              ..strokeWidth = kind == 'canvas_weave' ? 1.8 : 1.0,
+          );
+        }
+        break;
+      case 'wood':
+        for (double y = 0; y < h + st; y += (st * 0.26).clamp(6.0, 28.0)) {
+          final p = Path()..moveTo(0, y);
+          for (double x = 0; x <= w + 24; x += 24) {
+            final wave = math.sin(x * 0.008 + y * 0.03) * (st * 0.18) +
+                math.sin(x * 0.022) * (st * 0.06);
+            p.lineTo(x, y + wave);
+          }
+          c.drawPath(p, pStroke..strokeWidth = (sw * 0.45).clamp(1.0, 4.0));
+        }
+        break;
+      case 'terrazzo':
+      case 'confetti':
+        final rng = math.Random(kind == 'confetti' ? 777 : 313);
+        final count = ((w * h) / (st * st * 2.2)).round().clamp(80, 1200);
+        final palette = kind == 'confetti'
+            ? [
+                fg,
+                const Color(0xFFFACC15),
+                const Color(0xFF38BDF8),
+                const Color(0xFFF472B6),
+                const Color(0xFF4ADE80),
+              ]
+            : [fg, fg.withAlpha(180), fg.withAlpha(115), fg.withAlpha(75)];
+        for (int i = 0; i < count; i++) {
+          final cx = rng.nextDouble() * w;
+          final cy = rng.nextDouble() * h;
+          final rad = st * (0.14 + rng.nextDouble() * 0.24);
+          final col = palette[i % palette.length];
+          if (kind == 'confetti') {
+            c.save();
+            c.translate(cx, cy);
+            c.rotate(rng.nextDouble() * math.pi);
+            c.drawRRect(
+              RRect.fromRectAndRadius(
+                Rect.fromCenter(center: Offset.zero, width: rad * 1.4, height: rad * 0.55),
+                const Radius.circular(2),
+              ),
+              Paint()..color = col,
+            );
+            c.restore();
+          } else {
+            final chip = Path();
+            final sides = 4 + rng.nextInt(3);
+            for (int k = 0; k < sides; k++) {
+              final a = (k / sides) * math.pi * 2 + rng.nextDouble() * 0.5;
+              final rr = rad * (0.55 + rng.nextDouble() * 0.55);
+              final pt = Offset(cx + rr * math.cos(a), cy + rr * math.sin(a));
+              if (k == 0) {
+                chip.moveTo(pt.dx, pt.dy);
+              } else {
+                chip.lineTo(pt.dx, pt.dy);
+              }
+            }
+            chip.close();
+            c.drawPath(chip, Paint()..color = col);
+          }
+        }
+        break;
+      default:
+        final rng = math.Random(kind == 'stipple' ? 123 : 99);
+        final pts = <Offset>[];
+        final cnt = kind == 'stipple' ? 14000 : 7500;
+        for (int i = 0; i < cnt; i++) {
+          pts.add(Offset(rng.nextDouble() * w, rng.nextDouble() * h));
+        }
+        c.drawPoints(
+          ui.PointMode.points,
+          pts,
+          Paint()
+            ..color = fg.withAlpha(kind == 'stipple' ? 130 : 85)
+            ..strokeWidth = kind == 'stipple' ? 1.8 : 2.0,
+        );
+        break;
     }
 
     final pic = rec.endRecording();
