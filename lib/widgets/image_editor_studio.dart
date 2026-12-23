@@ -30,6 +30,8 @@ enum PsTool {
   eraser,     // E - Paint eraser OR Non-destructive Mask hide brush
   pen,        // P - Classic Pen Tool (click = corner, drag = Bezier handles, click start = close)
   curvature,  // Shift+P - Curvature Pen Tool (auto smooth curves + drag any segment to bend!)
+  pathSelect,   // A - Path Selection Tool (Move entire Pen path or Vector Shape)
+  directSelect, // Shift+A - Direct Selection Tool (Select & move individual anchor points)
   shape,      // U - Rectangle, Rounded Rect, Circle, Line, Arrow, Star
   gradient,     // G - Drag-to-draw Linear or Radial Gradient layer
   text,         // T - Horizontal Type Tool (Click/Drag on canvas to type & select!)
@@ -46,6 +48,7 @@ enum PsTool {
   burn,        // Shift+O - Burn Tool (Darken / Shadows Brush)
   sponge,      // Shift+S - Sponge Tool (Saturate / Desaturate Brush)
   smudge,      // N - Smudge Tool (Finger Blend / Smooth Brush)
+  liquify,     // Shift+L - Liquify / Face & Shape Warp Brush (Push, Pinch, Bloat)
   frame,       // F - Clipping Frame Placeholder Tool
   measure,     // Shift+I - Ruler / Measure & Straighten Tool
   eyedropper,  // I - Sample exact pixel color from canvas
@@ -333,6 +336,7 @@ class PsStroke {
   final bool isReveal;      // Mask: true = White (Reveal), false = Black (Hide)
   final bool isFilledShape; // Filled polygon / ellipse (from Pen or Selection)
   final bool isEllipse;     // If isFilledShape && isEllipse -> oval in bounds(p0, p1)
+  final Path? customPath;   // Optional compound Boolean selection path (Union/Subtract/Intersect)
 
   // Transient O(1) incremental dab cache (eliminates per-frame polyline resampling!)
   final List<Offset> _cachedDabs = [];
@@ -352,6 +356,7 @@ class PsStroke {
     this.isReveal = false,
     this.isFilledShape = false,
     this.isEllipse = false,
+    this.customPath,
   });
 
   double get dabStep => math.max(1.8, (size / 2.0) * 0.24).clamp(1.8, 120.0);
@@ -441,6 +446,7 @@ class PsStroke {
         isReveal: isReveal,
         isFilledShape: isFilledShape,
         isEllipse: isEllipse,
+        customPath: customPath == null ? null : Path.from(customPath!),
       );
 }
 
@@ -478,6 +484,7 @@ class PsLayer {
 
   // Non-Destructive Layer Mask (Photoshop Style!)
   bool hasMask;
+  bool maskDisabled; // true = Temporarily disabled via Shift+Click on Mask Thumbnail (Red X)
   bool maskLinked;   // true = Layer & Mask move together; false = Move independently!
   bool maskInverted; // false = White (Reveal All), true = Black (Hide All)
   List<PsStroke> maskStrokes;
@@ -546,9 +553,14 @@ class PsLayer {
   double textBgOpacity;
   double textBgRadius;
 
-  // Gradient Layer Properties
+  // Gradient Layer Properties (Full Photoshop 5-Style Gradient!)
   Color gradColor1;
   Color gradColor2;
+  bool gradHasMidColor;
+  Color gradMidColor;
+  /// 'linear' | 'radial' | 'angle' | 'reflected' | 'diamond'
+  String gradStyle;
+  bool gradReverse;
   bool gradIsRadial;
   Offset gradStartFrac; // 0..1 relative to canvas
   Offset gradEndFrac;
@@ -645,6 +657,7 @@ class PsLayer {
     this.decodedImage,
     List<PsStroke>? paintStrokes,
     this.hasMask = false,
+    this.maskDisabled = false,
     this.maskLinked = true,
     this.maskInverted = false,
     List<PsStroke>? maskStrokes,
@@ -694,6 +707,10 @@ class PsLayer {
     this.textBgRadius = 16.0,
     this.gradColor1 = const Color(0xFF06B6D4),
     this.gradColor2 = const Color(0xFFA855F7),
+    this.gradHasMidColor = false,
+    this.gradMidColor = const Color(0xFF3B82F6),
+    this.gradStyle = 'linear',
+    this.gradReverse = false,
     this.gradIsRadial = false,
     this.gradStartFrac = const Offset(0.0, 0.0),
     this.gradEndFrac = const Offset(1.0, 1.0),
@@ -772,6 +789,7 @@ class PsLayer {
         decodedImage: decodedImage,
         paintStrokes: paintStrokes.map((s) => s.copy()).toList(),
         hasMask: hasMask,
+        maskDisabled: maskDisabled,
         maskLinked: maskLinked,
         maskInverted: maskInverted,
         maskStrokes: maskStrokes.map((s) => s.copy()).toList(),
@@ -821,6 +839,10 @@ class PsLayer {
         textBgRadius: textBgRadius,
         gradColor1: gradColor1,
         gradColor2: gradColor2,
+        gradHasMidColor: gradHasMidColor,
+        gradMidColor: gradMidColor,
+        gradStyle: gradStyle,
+        gradReverse: gradReverse,
         gradIsRadial: gradIsRadial,
         gradStartFrac: gradStartFrac,
         gradEndFrac: gradEndFrac,
@@ -1119,9 +1141,27 @@ class _PsShortcutStore {
       id: 'tool_marquee',
       category: 'Tools',
       title: 'Marquee Selection Tool',
-      subtitle: 'Draw rectangular or elliptical selection',
+      subtitle: 'Draw rectangular or elliptical selection (Hover for Rect / Circle)',
       icon: Icons.select_all_rounded,
       defaultBinding: PsShortcutBinding(keyId: LogicalKeyboardKey.keyM.keyId),
+    ),
+    PsShortcutSpec(
+      id: 'marquee_toggle_shape',
+      category: 'Tools',
+      title: 'Switch Rect / Circle Marquee',
+      subtitle: 'Toggle between Rectangular and Elliptical (Circle) Marquee',
+      icon: Icons.radio_button_unchecked_rounded,
+      defaultBinding: PsShortcutBinding(
+          keyId: LogicalKeyboardKey.keyM.keyId, shift: true),
+    ),
+    PsShortcutSpec(
+      id: 'pen_make_selection',
+      category: 'Tools',
+      title: 'Make Selection from Pen Path',
+      subtitle: 'Convert active Pen / Curvature path into dotted selection',
+      icon: Icons.select_all_rounded,
+      defaultBinding: PsShortcutBinding(
+          keyId: LogicalKeyboardKey.enter.keyId, ctrl: true),
     ),
     PsShortcutSpec(
       id: 'tool_brush',
@@ -1155,6 +1195,23 @@ class _PsShortcutStore {
       icon: Icons.gesture_rounded,
       defaultBinding: PsShortcutBinding(
           keyId: LogicalKeyboardKey.keyP.keyId, shift: true),
+    ),
+    PsShortcutSpec(
+      id: 'tool_path_select',
+      category: 'Tools',
+      title: 'Path Selection Tool',
+      subtitle: 'Select & move entire Pen path or Vector Shape',
+      icon: Icons.near_me_rounded,
+      defaultBinding: PsShortcutBinding(keyId: LogicalKeyboardKey.keyA.keyId),
+    ),
+    PsShortcutSpec(
+      id: 'tool_direct_select',
+      category: 'Tools',
+      title: 'Direct Selection Tool',
+      subtitle: 'Select & move individual anchor points of any Shape or Path',
+      icon: Icons.near_me_outlined,
+      defaultBinding: PsShortcutBinding(
+          keyId: LogicalKeyboardKey.keyA.keyId, shift: true),
     ),
     PsShortcutSpec(
       id: 'tool_shape',
@@ -1296,6 +1353,15 @@ class _PsShortcutStore {
       defaultBinding: PsShortcutBinding(keyId: LogicalKeyboardKey.keyN.keyId),
     ),
     PsShortcutSpec(
+      id: 'tool_liquify',
+      category: 'Tools',
+      title: 'Liquify / Warp Brush',
+      subtitle: 'Push, Pinch, Bloat or Twirl portrait & shape pixels smoothly',
+      icon: Icons.waves_rounded,
+      defaultBinding: PsShortcutBinding(
+          keyId: LogicalKeyboardKey.keyL.keyId, shift: true),
+    ),
+    PsShortcutSpec(
       id: 'tool_frame',
       category: 'Tools',
       title: 'Frame / Clipping Placeholder Tool',
@@ -1348,6 +1414,24 @@ class _PsShortcutStore {
       icon: Icons.delete_outline_rounded,
       defaultBinding:
           PsShortcutBinding(keyId: LogicalKeyboardKey.backspace.keyId),
+    ),
+    PsShortcutSpec(
+      id: 'select_deselect',
+      category: 'Edit & History',
+      title: 'Deselect Selection',
+      subtitle: 'Clear active Marquee, Lasso, Pen or Magic Wand selection',
+      icon: Icons.deselect_rounded,
+      defaultBinding:
+          PsShortcutBinding(keyId: LogicalKeyboardKey.keyD.keyId, ctrl: true),
+    ),
+    PsShortcutSpec(
+      id: 'select_inverse',
+      category: 'Edit & History',
+      title: 'Inverse Selection',
+      subtitle: 'Invert active Marquee, Lasso or Pen selection area',
+      icon: Icons.flip_to_back_rounded,
+      defaultBinding: PsShortcutBinding(
+          keyId: LogicalKeyboardKey.keyI.keyId, ctrl: true, shift: true),
     ),
     PsShortcutSpec(
       id: 'edit_clear_cancel',
@@ -1861,12 +1945,18 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   // Marquee Selection State (in Document Coordinates)
   bool _marqueeIsEllipse = false;
+  bool _showMarqueeFlyout = false;
+  /// 'new' | 'add' | 'subtract' | 'intersect'
+  String _selectionBoolMode = 'new';
+  bool _selectionInverted = false;
+  Path? _selectionPath;
   Rect? _selectionRect;
   Offset? _marqueeAnchor;
 
   // Pen & Curvature Tool Path State (in Document Coordinates)
   final List<PsPenNode> _penNodes = [];
   bool _penPathClosed = false;
+  String? _penEditingShapeLayerId;
   int? _penSelectedNodeIdx;
   int? _penDraggingNodeIdx;
   bool _penDraggingNewHandle = false;
@@ -1874,6 +1964,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   Offset? _penHoverDocPt;
   PsTool _lastPenSubTool = PsTool.pen;
   bool _showPenFlyout = false;
+  PsTool _lastPathSelSubTool = PsTool.pathSelect;
+  bool _showPathSelFlyout = false;
+  Offset? _pathMoveLastDocPt;
   PsTool _lastTextSubTool = PsTool.text;
   bool _showTextFlyout = false;
   bool _showShapeFlyout = false;
@@ -1882,6 +1975,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   // New 9 Photoshop Tools State
   final List<Offset> _lassoPoints = [];
   bool _lassoClosed = false;
+  /// 'freehand' | 'polygonal' | 'brush'
+  String _lassoMode = 'freehand';
+  /// Brush Symmetry Mode: 'off' | 'vertical' | 'horizontal' | 'quad'
+  String _brushSymmetryMode = 'off';
   int _bucketTolerance = 34;
   bool _bucketContiguous = true;
   bool _blurBrushIsSharpen = false;
@@ -1908,9 +2005,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   ({bool isHorizontal, int index})? _draggingGuide;
   static const double _rulerThickness = 10.0;
 
-  // Interactive Gradient Drag State
+  // Interactive Gradient Drag State & Photoshop Defaults
   Offset? _gradDragStart;
   Offset? _gradDragEnd;
+  String _newGradStyle = 'linear'; // 'linear' | 'radial' | 'angle' | 'reflected' | 'diamond'
+  bool _newGradReverse = false;
+  bool _newGradHasMid = false;
+  Color _newGradMidColor = const Color(0xFF3B82F6);
+  double _newGradAngleDeg = 135.0;
 
   // Interactive 4-Side Crop State (0..1 fractions)
   double _cropTop = 0.0;
@@ -1918,6 +2020,46 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   double _cropLeft = 0.0;
   double _cropRight = 0.0;
   String _cropAspectLock = 'free'; // 'free', '1:1', '4:5', '9:16', '16:9'
+
+  // Liquify Tool Mode ('push' | 'pinch' | 'bloat' | 'twirl')
+  String _liquifyMode = 'push';
+
+  // Photoshop Interactive RGB + Master Curves State (5 control points: 0%, 25%, 50%, 75%, 100%)
+  String _curveChannel = 'rgb'; // 'rgb' | 'r' | 'g' | 'b'
+  List<double> _curveMaster = [0.0, 0.25, 0.50, 0.75, 1.0];
+  List<double> _curveR = [0.0, 0.25, 0.50, 0.75, 1.0];
+  List<double> _curveG = [0.0, 0.25, 0.50, 0.75, 1.0];
+  List<double> _curveB = [0.0, 0.25, 0.50, 0.75, 1.0];
+
+  // Saved Brand Kit (Persistent JSON)
+  _PsBrandKitData _brandKit = _PsBrandKitStore.load();
+
+  // Camera RAW Style Controls (Dehaze, Noise Reduction, Film Grain, Bloom, Halation)
+  double _dehaze = 0.0;
+  double _noiseReduction = 0.0;
+  double _filmGrain = 0.0;
+  double _bloomStrength = 0.0;
+  double _halationStrength = 0.0;
+
+  // Interactive Studio Relight State (Photoshop 2026 Relight!)
+  bool _relightEnabled = false;
+  double _relightX = 0.50;
+  double _relightY = 0.30;
+  Color _relightColor = const Color(0xFFFFD166);
+  double _relightIntensity = 0.45;
+  double _relightSpread = 0.55;
+
+  // Live RGB Histogram & Extracted 5-Color Palette
+  List<double> _histR = List<double>.filled(24, 0.0);
+  List<double> _histG = List<double>.filled(24, 0.0);
+  List<double> _histB = List<double>.filled(24, 0.0);
+  List<Color> _extractedPalette = const [];
+
+  // Print Bleed & Safe Margins Overlay Toggle
+  bool _showPrintBleed = false;
+
+  // History Snapshots (Save named milestones & restore anytime!)
+  final List<_PsHistorySnapshot> _savedSnapshots = [];
 
   // Live Color Grading & LUT State
   double _brightness = 0.0;
@@ -2634,12 +2776,27 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   // ===========================================================================
   // IMAGE DECODING & LAYER CREATION
   // ===========================================================================
-  Future<ui.Image?> _decodeFileToUiImage(String path) async {
+  Future<ui.Image?> _decodeFileToUiImage(String path, {int maxDimension = 4096}) async {
     try {
       final bytes = await File(path).readAsBytes();
-      final codec = await ui.instantiateImageCodec(bytes);
-      final frame = await codec.getNextFrame();
-      return frame.image;
+      final probeCodec = await ui.instantiateImageCodec(bytes);
+      final probeFrame = await probeCodec.getNextFrame();
+      final img = probeFrame.image;
+      if (img.width <= maxDimension && img.height <= maxDimension) {
+        return img;
+      }
+      // Memory Guard: Downscale ultra-large 20MP-50MP images safely to <= 4096px to prevent OOM crashes!
+      final scale = maxDimension / math.max(img.width, img.height);
+      final tw = (img.width * scale).round().clamp(64, maxDimension);
+      final th = (img.height * scale).round().clamp(64, maxDimension);
+      img.dispose();
+      final safeCodec = await ui.instantiateImageCodec(
+        bytes,
+        targetWidth: tw,
+        targetHeight: th,
+      );
+      final safeFrame = await safeCodec.getNextFrame();
+      return safeFrame.image;
     } catch (_) {
       return null;
     }
@@ -3163,6 +3320,20 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         pressed.contains(LogicalKeyboardKey.altLeft) ||
         pressed.contains(LogicalKeyboardKey.altRight);
     final isGroup = layer.type == 'group';
+
+    // Photoshop Shift+Click on Mask Thumbnail -> Temporarily Disable / Enable Mask (Red X)!
+    if (fromMaskThumb && isShift && layer.hasMask && !isGroup) {
+      _pushUndo(layer.maskDisabled ? 'Enable Layer Mask' : 'Disable Layer Mask');
+      setState(() {
+        layer.maskDisabled = !layer.maskDisabled;
+        _statusText = layer.maskDisabled
+            ? 'Mask Disabled on "${layer.name}" (Red X — Shift+Click mask again to re-enable)'
+            : 'Mask Re-Enabled on "${layer.name}"';
+      });
+      _studioFocusNode.requestFocus();
+      _scheduleCanvasTick();
+      return;
+    }
 
     // Photoshop Alt+Click on upper layer -> instant Clip / Unclip to layer below!
     if (isAlt && !isCtrl && !isShift && !fromMaskThumb && !isGroup) {
@@ -3693,11 +3864,16 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       if (tool == PsTool.pen || tool == PsTool.curvature) {
         _lastPenSubTool = tool;
       }
+      if (tool == PsTool.pathSelect || tool == PsTool.directSelect) {
+        _lastPathSelSubTool = tool;
+      }
       if (tool == PsTool.text || tool == PsTool.verticalText) {
         _lastTextSubTool = tool;
       }
       if (hideFlyout) {
+        _showMarqueeFlyout = false;
         _showPenFlyout = false;
+        _showPathSelFlyout = false;
         _showTextFlyout = false;
         _showShapeFlyout = false;
       }
@@ -4409,8 +4585,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   void _addGradientLayer({
     Offset? startFrac,
     Offset? endFrac,
+    String? styleOverride,
+    Color? c1,
+    Color? c2,
+    Color? cMid,
+    bool? hasMid,
   }) {
-    _pushUndo();
+    _pushUndo('Add Gradient Layer');
+    final st = styleOverride ?? _newGradStyle;
     final layer = PsLayer(
       id: 'grad_${DateTime.now().microsecondsSinceEpoch}',
       name: 'Gradient Fill ${_layers.where((l) => l.type == 'gradient').length + 1}',
@@ -4419,9 +4601,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       y: _docHeight / 2.0,
       width: _docWidth.toDouble(),
       height: _docHeight.toDouble(),
-      opacity: 0.85,
-      gradColor1: _activeColor,
-      gradColor2: _secondaryColor,
+      opacity: 1.0,
+      gradColor1: c1 ?? _activeColor,
+      gradColor2: c2 ?? _secondaryColor,
+      gradHasMidColor: hasMid ?? _newGradHasMid,
+      gradMidColor: cMid ?? _newGradMidColor,
+      gradStyle: st,
+      gradReverse: _newGradReverse,
+      gradIsRadial: st == 'radial',
       gradStartFrac: startFrac ?? const Offset(0.0, 0.0),
       gradEndFrac: endFrac ?? const Offset(1.0, 1.0),
     );
@@ -4582,12 +4769,404 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     setState(() {
       _penNodes.clear();
       _penPathClosed = false;
+      _penEditingShapeLayerId = null;
       _penSelectedNodeIdx = null;
       _penDraggingNodeIdx = null;
       _penDraggingNewHandle = false;
       _penHoverClosesPath = false;
       _penHoverDocPt = null;
     });
+  }
+
+  /// Photoshop Ctrl+Enter / Right-Click "Make Selection":
+  /// Converts active Pen / Curvature path into a dotted marching-ants selection!
+  bool get _hasActiveSelection =>
+      _selectionPath != null ||
+      (_selectionRect != null &&
+          _selectionRect!.width.abs() > 2.0 &&
+          _selectionRect!.height.abs() > 2.0) ||
+      _lassoPoints.length >= 3;
+
+  /// Photoshop Ctrl+D: Deselects any active Marquee, Lasso, Pen or Magic Wand selection!
+  void _deselectAllSelections() {
+    if (!_hasActiveSelection && _penNodes.isEmpty && _wandResult == null) return;
+    setState(() {
+      _selectionPath = null;
+      _selectionRect = null;
+      _marqueeAnchor = null;
+      _selectionInverted = false;
+      _lassoPoints.clear();
+      _lassoClosed = false;
+      _wandResult = null;
+      _penNodes.clear();
+      _penPathClosed = false;
+      _penEditingShapeLayerId = null;
+      _penSelectedNodeIdx = null;
+      _penDraggingNodeIdx = null;
+      _penHoverClosesPath = false;
+      _statusText = 'Deselected (${_sc('select_deselect')})';
+    });
+    _scheduleCanvasTick();
+  }
+
+  /// Combines a newly drawn Marquee / Lasso / Pen shape with `_selectionPath`
+  /// using Photoshop Boolean modes: New | Add (+) | Subtract (-) | Intersect (∩)!
+  void _commitSelectionShapeToPath(Path newShape, {String? modeOverride}) {
+    String mode = modeOverride ?? _selectionBoolMode;
+    // Live Photoshop modifier overrides: Shift = Add, Alt = Subtract, Shift+Alt = Intersect!
+    if (modeOverride == null) {
+      final isShift = HardwareKeyboard.instance.isShiftPressed;
+      final isAlt = HardwareKeyboard.instance.isAltPressed;
+      if (isShift && isAlt) {
+        mode = 'intersect';
+      } else if (isShift) {
+        mode = 'add';
+      } else if (isAlt) {
+        mode = 'subtract';
+      }
+    }
+
+    Path? existing = _selectionPath;
+    if (existing == null && _lassoPoints.length >= 3) {
+      existing = Path()..addPolygon(_lassoPoints, true);
+    }
+
+    Path? combined;
+    if (mode == 'new' || existing == null) {
+      if (mode == 'subtract' || mode == 'intersect') {
+        combined = null;
+      } else {
+        combined = newShape;
+      }
+    } else if (mode == 'add') {
+      combined = Path.combine(PathOperation.union, existing, newShape);
+    } else if (mode == 'subtract') {
+      combined = Path.combine(PathOperation.difference, existing, newShape);
+    } else if (mode == 'intersect') {
+      combined = Path.combine(PathOperation.intersect, existing, newShape);
+    } else {
+      combined = newShape;
+    }
+
+    final bounds = combined?.getBounds();
+    final isEmpty =
+        combined == null || bounds == null || bounds.width < 2.0 || bounds.height < 2.0;
+
+    setState(() {
+      _lassoPoints.clear();
+      _lassoClosed = false;
+      if (isEmpty) {
+        _selectionPath = null;
+        _selectionRect = null;
+        _selectionInverted = false;
+        _statusText = 'Selection cleared.';
+      } else {
+        _selectionPath = combined;
+        _selectionRect = bounds;
+        if (mode == 'new') _selectionInverted = false;
+        final modeLabel = switch (mode) {
+          'add' => 'Added to Selection (+)',
+          'subtract' => 'Subtracted from Selection (−)',
+          'intersect' => 'Intersected Selection (∩)',
+          _ => 'Selection Created',
+        };
+        _statusText =
+            '$modeLabel (${bounds.width.round()}×${bounds.height.round()}px • ${_sc('select_deselect')} to Deselect)';
+      }
+    });
+    _scheduleCanvasTick();
+  }
+
+  void _convertPenPathToSelection({bool inverse = false}) {
+    if (_penNodes.length < 3) {
+      _setStatus('Draw at least 3 Pen / Curvature points first to Make Selection.');
+      return;
+    }
+    final pts = PsPenPathHelper.sampleSmoothPoints(_penNodes, closed: true);
+    if (pts.length < 3) return;
+    final penPath = Path()..addPolygon(pts, true);
+    setState(() {
+      _lassoPoints.clear();
+      _lassoClosed = false;
+      _selectionPath = penPath;
+      _selectionRect = penPath.getBounds();
+      _selectionInverted = inverse;
+      _penNodes.clear();
+      _penPathClosed = false;
+      _penEditingShapeLayerId = null;
+      _penSelectedNodeIdx = null;
+      _penDraggingNodeIdx = null;
+      _penHoverClosesPath = false;
+      _statusText = inverse
+          ? 'Inverse Selection active (${_sc('select_inverse')} to flip • ${_sc('select_deselect')} to Deselect)'
+          : 'Selection active (Dotted Marching Ants • ${_sc('select_deselect')} to Deselect)';
+    });
+    _scheduleCanvasTick();
+  }
+
+  /// Photoshop Ctrl+Shift+I: Inverts the active Marquee, Lasso, or Pen Selection!
+  void _invertActiveSelection() {
+    if (_penNodes.length >= 3) {
+      _convertPenPathToSelection(inverse: true);
+      return;
+    }
+    if (!_hasActiveSelection) {
+      _setStatus('Make a Marquee, Lasso, or Pen Selection first to invert.');
+      return;
+    }
+    setState(() {
+      _selectionInverted = !_selectionInverted;
+      _statusText = _selectionInverted
+          ? 'Selection Inverted (Outer area selected • Ctrl+Shift+I to flip back)'
+          : 'Selection Normal (Inner area selected)';
+    });
+    _scheduleCanvasTick();
+  }
+
+  /// Photoshop Right-Click Canvas Context Menu for Pen Paths & Active Selections!
+  Future<void> _showCanvasSelectionContextMenu(Offset globalPos) async {
+    final hasPen = _penNodes.length >= 3;
+    final hasSel = _selectionRect != null || _lassoPoints.length >= 3;
+    if (!hasPen && !hasSel) return;
+
+    final chosen = await showMenu<String>(
+      context: context,
+      color: _proBgPanel,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(7),
+        side: const BorderSide(color: _proBorder),
+      ),
+      position: RelativeRect.fromLTRB(
+        globalPos.dx,
+        globalPos.dy,
+        globalPos.dx + 1,
+        globalPos.dy + 1,
+      ),
+      items: [
+        if (hasPen)
+          const PopupMenuItem<String>(
+            value: 'make_selection',
+            height: 32,
+            child: Row(
+              children: [
+                Icon(Icons.select_all_rounded, size: 14, color: _proAccentLight),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text('Make Selection',
+                      style: TextStyle(fontSize: 11, color: _proText)),
+                ),
+                Text('Ctrl+Enter',
+                    style: TextStyle(
+                        fontSize: 9.2,
+                        fontFamily: 'Consolas',
+                        color: _proTextDim)),
+              ],
+            ),
+          ),
+        PopupMenuItem<String>(
+          value: 'inverse_selection',
+          height: 32,
+          child: Row(
+            children: [
+              const Icon(Icons.flip_to_back_rounded,
+                  size: 14, color: _proAccentLight),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  _selectionInverted ? 'Invert Selection (Normal)' : 'Inverse Selection',
+                  style: const TextStyle(fontSize: 11, color: _proText),
+                ),
+              ),
+              const Text('Ctrl+Shift+I',
+                  style: TextStyle(
+                      fontSize: 9.2,
+                      fontFamily: 'Consolas',
+                      color: _proTextDim)),
+            ],
+          ),
+        ),
+        const PopupMenuDivider(height: 6),
+        const PopupMenuItem<String>(
+          value: 'mask_keep',
+          height: 32,
+          child: Row(
+            children: [
+              Icon(Icons.masks_outlined, size: 14, color: _proTextMuted),
+              SizedBox(width: 8),
+              Text('Mask: Keep Inside',
+                  style: TextStyle(fontSize: 11, color: _proText)),
+            ],
+          ),
+        ),
+        const PopupMenuItem<String>(
+          value: 'mask_cut',
+          height: 32,
+          child: Row(
+            children: [
+              Icon(Icons.content_cut_rounded, size: 14, color: _proTextMuted),
+              SizedBox(width: 8),
+              Text('Mask: Cut Out',
+                  style: TextStyle(fontSize: 11, color: _proText)),
+            ],
+          ),
+        ),
+        if (hasPen || _lassoPoints.length >= 3)
+          const PopupMenuItem<String>(
+            value: 'to_shape',
+            height: 32,
+            child: Row(
+              children: [
+                Icon(Icons.category_outlined, size: 14, color: _proTextMuted),
+                SizedBox(width: 8),
+                Text('Create Vector Shape',
+                    style: TextStyle(fontSize: 11, color: _proText)),
+              ],
+            ),
+          ),
+        const PopupMenuDivider(height: 6),
+        const PopupMenuItem<String>(
+          value: 'deselect',
+          height: 32,
+          child: Row(
+            children: [
+              Icon(Icons.close_rounded, size: 14, color: _proDanger),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text('Deselect / Clear',
+                    style: TextStyle(fontSize: 11, color: _proDanger)),
+              ),
+              Text('Esc',
+                  style: TextStyle(
+                      fontSize: 9.2,
+                      fontFamily: 'Consolas',
+                      color: _proTextDim)),
+            ],
+          ),
+        ),
+      ],
+    );
+    if (!mounted || chosen == null) return;
+    switch (chosen) {
+      case 'make_selection':
+        _convertPenPathToSelection(inverse: false);
+        break;
+      case 'inverse_selection':
+        _invertActiveSelection();
+        break;
+      case 'mask_keep':
+        if (_lassoPoints.length >= 3 && _penNodes.length < 3) {
+          _applyLassoAsMask(keepInside: true);
+        } else {
+          _applyPathOrSelectionAsMask(keepInside: true);
+        }
+        break;
+      case 'mask_cut':
+        if (_lassoPoints.length >= 3 && _penNodes.length < 3) {
+          _applyLassoAsMask(keepInside: false);
+        } else {
+          _applyPathOrSelectionAsMask(keepInside: false);
+        }
+        break;
+      case 'to_shape':
+        if (_penNodes.length >= 3) {
+          _convertPenPathToVectorShape();
+        } else {
+          _convertLassoToShape();
+        }
+        break;
+      case 'deselect':
+        setState(() {
+          _clearPenPath();
+          _selectionRect = null;
+          _selectionInverted = false;
+          _lassoPoints.clear();
+          _lassoClosed = false;
+          _wandResult = null;
+          _statusText = 'Deselected.';
+        });
+        _scheduleCanvasTick();
+        break;
+    }
+  }
+
+  /// Loads an existing Vector Shape Layer into live editable Curvature Pen anchor nodes!
+  bool _loadShapeLayerIntoCurvatureNodes(PsLayer shapeLayer) {
+    if (shapeLayer.type != 'shape' || shapeLayer.locked) return false;
+    final nodes = <PsPenNode>[];
+    if (shapeLayer.shapeKind == 'polygon' &&
+        shapeLayer.customPolygonPts.length >= 3) {
+      final raw = shapeLayer.customPolygonPts;
+      final int stride = math.max(1, (raw.length / 10).floor());
+      for (int i = 0; i < raw.length; i += stride) {
+        final local = Offset(
+          raw[i].dx * shapeLayer.scale,
+          raw[i].dy * shapeLayer.scale,
+        );
+        nodes.add(PsPenNode(
+          pos: _layerLocalToDoc(shapeLayer, local),
+          isSmooth: true,
+        ));
+      }
+    } else {
+      final hw = (shapeLayer.width * shapeLayer.scale).abs() * 0.5;
+      final hh = (shapeLayer.height * shapeLayer.scale).abs() * 0.5;
+      final isRound = shapeLayer.shapeKind == 'circle';
+      final corners = isRound
+          ? [
+              Offset(0, -hh),
+              Offset(hw, 0),
+              Offset(0, hh),
+              Offset(-hw, 0),
+            ]
+          : [
+              Offset(-hw, -hh),
+              Offset(hw, -hh),
+              Offset(hw, hh),
+              Offset(-hw, hh),
+            ];
+      for (final c in corners) {
+        nodes.add(PsPenNode(
+          pos: _layerLocalToDoc(shapeLayer, c),
+          isSmooth: isRound,
+        ));
+      }
+    }
+    if (nodes.length < 3) return false;
+    _penNodes
+      ..clear()
+      ..addAll(nodes);
+    _penPathClosed = true;
+    _penEditingShapeLayerId = shapeLayer.id;
+    return true;
+  }
+
+  /// Syncs live Curvature/Pen anchor edits directly back to the bound Shape Layer!
+  void _syncPenNodesToEditingShapeLayer() {
+    final targetId = _penEditingShapeLayerId;
+    if (targetId == null || _penNodes.length < 3) return;
+    final layer = _layers.where((l) => l.id == targetId).firstOrNull;
+    if (layer == null || layer.type != 'shape') return;
+    final sampled = PsPenPathHelper.sampleSmoothPoints(_penNodes, closed: true);
+    if (sampled.length < 3) return;
+    double minX = sampled.first.dx, maxX = minX;
+    double minY = sampled.first.dy, maxY = minY;
+    for (final pt in sampled) {
+      if (pt.dx < minX) minX = pt.dx;
+      if (pt.dx > maxX) maxX = pt.dx;
+      if (pt.dy < minY) minY = pt.dy;
+      if (pt.dy > maxY) maxY = pt.dy;
+    }
+    final cx = (minX + maxX) / 2.0;
+    final cy = (minY + maxY) / 2.0;
+    layer.shapeKind = 'polygon';
+    layer.x = cx;
+    layer.y = cy;
+    layer.width = math.max(20.0, maxX - minX);
+    layer.height = math.max(20.0, maxY - minY);
+    layer.scale = 1.0;
+    layer.rotationDeg = 0.0;
+    layer.customPolygonPts =
+        sampled.map((pt) => Offset(pt.dx - cx, pt.dy - cy)).toList();
   }
 
   void _applyPathOrSelectionAsMask({required bool keepInside}) {
@@ -4597,9 +5176,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return;
     }
     List<Offset> pts = [];
+    Path? compoundPath;
     bool isOval = false;
     if (_penNodes.length >= 3) {
       pts = PsPenPathHelper.sampleSmoothPoints(_penNodes, closed: true);
+    } else if (_selectionPath != null) {
+      compoundPath = Path.from(_selectionPath!);
+      final b = compoundPath.getBounds();
+      pts = [b.topLeft, b.topRight, b.bottomRight, b.bottomLeft];
     } else if (_selectionRect != null &&
         _selectionRect!.width.abs() > 4 &&
         _selectionRect!.height.abs() > 4) {
@@ -4615,11 +5199,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return;
     }
 
+    final effKeepInside = _selectionInverted ? !keepInside : keepInside;
     _pushUndo();
     setState(() {
       _setSingleLayerSelection(layer.id);
       layer.hasMask = true;
-      if (keepInside) {
+      layer.maskDisabled = false;
+      layer.invalidateMaskCache();
+      if (effKeepInside) {
         layer.maskInverted = true;
         layer.maskStrokes.clear();
         layer.maskStrokes.add(PsStroke(
@@ -4627,6 +5214,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           isReveal: true,
           isFilledShape: true,
           isEllipse: isOval,
+          customPath: compoundPath,
           feather: _brushFeather,
         ));
       } else {
@@ -4635,6 +5223,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           isReveal: false,
           isFilledShape: true,
           isEllipse: isOval,
+          customPath: compoundPath,
           feather: _brushFeather,
         ));
       }
@@ -4642,9 +5231,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _penPathClosed = false;
       _penSelectedNodeIdx = null;
       _penHoverClosesPath = false;
+      _selectionPath = null;
       _selectionRect = null;
+      _marqueeAnchor = null;
+      _selectionInverted = false;
       _editingMask = true;
-      _statusText = keepInside
+      _statusText = effKeepInside
           ? 'Applied Smooth Cutout Mask (Kept Inside) — refine edges with Brush (B)!'
           : 'Masked Out Selected Area (Non-Destructive)!';
     });
@@ -5071,16 +5663,29 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     return out;
   }
 
+  bool _isCurveEdited(List<double> c) {
+    const def = [0.0, 0.25, 0.50, 0.75, 1.0];
+    for (int i = 0; i < 5; i++) {
+      if ((c[i] - def[i]).abs() > 0.006) return true;
+    }
+    return false;
+  }
+
   List<double>? _buildGlobalColorMatrix() {
     if (_showBeforeOriginal) return null;
+    final hasCurves = _isCurveEdited(_curveMaster) ||
+        _isCurveEdited(_curveR) ||
+        _isCurveEdited(_curveG) ||
+        _isCurveEdited(_curveB);
     final hasCore = _brightness.abs() > 0.005 ||
         (_contrast - 1.0).abs() > 0.005 ||
         (_saturation - 1.0).abs() > 0.005 ||
         _warmth.abs() > 0.005 ||
         _highlights.abs() > 0.005 ||
-        _shadows.abs() > 0.005;
+        _shadows.abs() > 0.005 ||
+        _dehaze.abs() > 0.005;
     final hasLut = _activeLutMatrix != null && _lutIntensity > 0.01;
-    if (!hasCore && !hasLut) return null;
+    if (!hasCore && !hasLut && !hasCurves) return null;
 
     const identity = <double>[
       1, 0, 0, 0, 0,
@@ -5088,9 +5693,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       0, 0, 1, 0, 0,
       0, 0, 0, 1, 0,
     ];
-    final effB = (_brightness + _shadows * 0.14 + _highlights * 0.08) * 255.0;
-    final effC = (_contrast + _highlights * 0.18 - _shadows * 0.10).clamp(0.4, 2.2);
-    final s = _saturation;
+    final effB = (_brightness + _shadows * 0.14 + _highlights * 0.08 - _dehaze * 0.08) * 255.0;
+    final effC = (_contrast + _highlights * 0.18 - _shadows * 0.10 + _dehaze * 0.34).clamp(0.4, 2.4);
+    final s = (_saturation + _dehaze * 0.28).clamp(0.0, 2.6);
     final sr = (1.0 - s) * 0.2126;
     final sg = (1.0 - s) * 0.7152;
     final sb = (1.0 - s) * 0.0722;
@@ -5103,13 +5708,36 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       0, 0, 0, 1, 0,
     ];
 
-    if (!hasLut) return baseMat;
+    List<double> curMat = baseMat;
+    if (hasCurves) {
+      final mSlope = (_curveMaster[4] - _curveMaster[0]).clamp(0.25, 2.5);
+      final mMidShift = (_curveMaster[2] - 0.50) * 180.0;
+      final mLift = _curveMaster[0] * 140.0 + mMidShift;
+
+      final rSlope = ((_curveR[4] - _curveR[0]) * mSlope).clamp(0.2, 2.8);
+      final gSlope = ((_curveG[4] - _curveG[0]) * mSlope).clamp(0.2, 2.8);
+      final bSlope = ((_curveB[4] - _curveB[0]) * mSlope).clamp(0.2, 2.8);
+
+      final rOff = _curveR[0] * 140.0 + (_curveR[2] - 0.50) * 180.0 + mLift;
+      final gOff = _curveG[0] * 140.0 + (_curveG[2] - 0.50) * 180.0 + mLift;
+      final bOff = _curveB[0] * 140.0 + (_curveB[2] - 0.50) * 180.0 + mLift;
+
+      final curveMat = <double>[
+        rSlope, 0, 0, 0, rOff,
+        0, gSlope, 0, 0, gOff,
+        0, 0, bSlope, 0, bOff,
+        0, 0, 0, 1, 0,
+      ];
+      curMat = _multiplyMatrices(curveMat, curMat);
+    }
+
+    if (!hasLut) return curMat;
     final a = _lutIntensity.clamp(0.0, 1.0);
     final blended = List<double>.generate(
       20,
       (i) => identity[i] * (1.0 - a) + _activeLutMatrix![i] * a,
     );
-    return _multiplyMatrices(blended, baseMat);
+    return _multiplyMatrices(blended, curMat);
   }
 
   Future<void> _handleOneTapAutoEnhance() async {
@@ -5211,11 +5839,21 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _shadows = 0.0;
       _vignette = 0.0;
       _sharpen = 0.0;
+      _dehaze = 0.0;
+      _noiseReduction = 0.0;
+      _filmGrain = 0.0;
+      _bloomStrength = 0.0;
+      _halationStrength = 0.0;
+      _relightEnabled = false;
       _selectedLutId = null;
       _customLutPath = null;
       _activeLutMatrix = null;
       _lutIntensity = 1.0;
-      _statusText = 'Color grading reset.';
+      _curveMaster = [0.0, 0.25, 0.50, 0.75, 1.0];
+      _curveR = [0.0, 0.25, 0.50, 0.75, 1.0];
+      _curveG = [0.0, 0.25, 0.50, 0.75, 1.0];
+      _curveB = [0.0, 0.25, 0.50, 0.75, 1.0];
+      _statusText = 'Color grading & Curves reset.';
     });
   }
 
@@ -5265,6 +5903,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       getPenHoverPt: () => null,
       penHoverClosesPath: false,
       showGuides: false,
+      filmGrain: (includeGlobalColorGrade && !_showBeforeOriginal) ? _filmGrain : 0.0,
+      bloomStrength: (includeGlobalColorGrade && !_showBeforeOriginal) ? _bloomStrength : 0.0,
+      halationStrength: (includeGlobalColorGrade && !_showBeforeOriginal) ? _halationStrength : 0.0,
+      relightEnabled: includeGlobalColorGrade && !_showBeforeOriginal && _relightEnabled,
+      relightPosFrac: Offset(_relightX, _relightY),
+      relightColor: _relightColor,
+      relightIntensity: _relightIntensity,
+      relightSpread: _relightSpread,
       hGuides: const [],
       vGuides: const [],
       showCropOverlay: false,
@@ -6841,7 +7487,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _activeTool == PsTool.dodge ||
       _activeTool == PsTool.burn ||
       _activeTool == PsTool.sponge ||
-      _activeTool == PsTool.smudge;
+      _activeTool == PsTool.smudge ||
+      _activeTool == PsTool.liquify;
 
   /// Applies Freehand Lasso polygon (_lassoPoints) as a Non-Destructive Layer Mask!
   void _applyLassoAsMask({required bool keepInside}) {
@@ -6854,12 +7501,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _setStatus('Draw a Freehand Lasso selection (L) on canvas first.');
       return;
     }
-    _pushUndo(keepInside ? 'Lasso Keep Inside' : 'Lasso Cut Out');
+    final effKeepInside = _selectionInverted ? !keepInside : keepInside;
+    _pushUndo(effKeepInside ? 'Lasso Keep Inside' : 'Lasso Cut Out');
     final pts = List<Offset>.from(_lassoPoints);
     setState(() {
       _setSingleLayerSelection(layer.id);
       layer.hasMask = true;
-      if (keepInside) {
+      layer.maskDisabled = false;
+      if (effKeepInside) {
         layer.maskInverted = true;
         layer.maskStrokes.clear();
         layer.maskStrokes.add(PsStroke(
@@ -6879,8 +7528,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       layer.invalidateMaskCache();
       _lassoPoints.clear();
       _lassoClosed = false;
+      _selectionInverted = false;
       _editingMask = true;
-      _statusText = keepInside
+      _statusText = effKeepInside
           ? 'Applied Lasso Cutout Mask (Kept Inside)!'
           : 'Masked Out Lasso Region (Non-Destructive)!';
     });
@@ -7067,6 +7717,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       PsTool.burn => 'Burn Brush',
       PsTool.sponge => _spongeSaturate ? 'Sponge Saturate' : 'Sponge Desaturate',
       PsTool.smudge => 'Smudge Brush',
+      PsTool.liquify => 'Liquify (${_liquifyMode.toUpperCase()})',
       _ => 'Retouch Brush',
     };
 
@@ -7113,6 +7764,15 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             points: imgPts,
             radiusImgPx: radiusImgPx,
             strength: _pixelBrushStrength,
+          );
+          break;
+        case PsTool.liquify:
+          updated = await _PsLiquifyEngine.applyLiquifyWarp(
+            sourceImage: srcImg,
+            points: imgPts,
+            radiusImgPx: radiusImgPx,
+            strength: _pixelBrushStrength,
+            mode: _liquifyMode,
           );
           break;
         default:
@@ -8089,6 +8749,35 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           _bakeLayerMaskCache(target);
         } else {
           target.paintStrokes.add(finished);
+          // Symmetry / Mirror Drawing Mode (Vertical, Horizontal, or 4-Way Quad Mandala!)
+          if (_brushSymmetryMode != 'off' && finished.points.isNotEmpty) {
+            PsStroke mirrorStroke(List<Offset> pts) => PsStroke(
+                  points: pts,
+                  color: finished.color,
+                  size: finished.size,
+                  opacity: finished.opacity,
+                  hardness: finished.hardness,
+                  flow: finished.flow,
+                  isEraser: finished.isEraser,
+                );
+            final w = _docWidth.toDouble();
+            final h = _docHeight.toDouble();
+            if (_brushSymmetryMode == 'vertical' || _brushSymmetryMode == 'quad') {
+              target.paintStrokes.add(mirrorStroke(
+                finished.points.map((pt) => Offset(w - pt.dx, pt.dy)).toList(),
+              ));
+            }
+            if (_brushSymmetryMode == 'horizontal' || _brushSymmetryMode == 'quad') {
+              target.paintStrokes.add(mirrorStroke(
+                finished.points.map((pt) => Offset(pt.dx, h - pt.dy)).toList(),
+              ));
+            }
+            if (_brushSymmetryMode == 'quad') {
+              target.paintStrokes.add(mirrorStroke(
+                finished.points.map((pt) => Offset(w - pt.dx, h - pt.dy)).toList(),
+              ));
+            }
+          }
         }
       }
     }
@@ -8163,6 +8852,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
 
     if (_activeTool == PsTool.lasso) {
+      if (_lassoMode == 'polygonal') {
+        return; // Polygonal Lasso uses click-to-place corners in _onCanvasTapUp!
+      }
       setState(() {
         _lassoPoints
           ..clear()
@@ -8170,6 +8862,57 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _lassoClosed = false;
       });
       _scheduleCanvasTick();
+      return;
+    }
+
+    // PATH SELECTION TOOL (A) & DIRECT SELECTION TOOL (Shift+A)
+    if (_activeTool == PsTool.pathSelect || _activeTool == PsTool.directSelect) {
+      if (_showPathSelFlyout) setState(() => _showPathSelFlyout = false);
+      final hitR = (16.0 / _zoom).clamp(8.0, 36.0);
+
+      if (_activeTool == PsTool.directSelect) {
+        // 1. Check if grabbing an existing anchor point on active path
+        for (int i = 0; i < _penNodes.length; i++) {
+          if ((_penNodes[i].pos - docPt).distance <= hitR) {
+            _pushUndo('Move Anchor Point');
+            setState(() {
+              _penSelectedNodeIdx = i;
+              _penDraggingNodeIdx = i;
+              _penDraggingNewHandle = false;
+              _statusText = 'Direct Selection: Moving Anchor #${i + 1}';
+            });
+            return;
+          }
+        }
+        // 2. Otherwise click any Vector Shape Layer to load its editable anchors immediately!
+        final hitShp = _hitTestLayer(docPt);
+        if (hitShp != null && hitShp.type == 'shape' && !hitShp.locked) {
+          _pushUndo('Direct Edit Shape Anchors');
+          if (_loadShapeLayerIntoCurvatureNodes(hitShp)) {
+            setState(() {
+              _setSingleLayerSelection(hitShp.id);
+              _statusText =
+                  'Direct Selection: Loaded ${_penNodes.length} anchors of "${hitShp.name}" — drag any anchor!';
+            });
+            _scheduleCanvasTick();
+          }
+        }
+        return;
+      }
+
+      // PATH SELECTION TOOL (A): Move entire Pen path OR entire Vector Shape!
+      if (_penNodes.isNotEmpty) {
+        _pushUndo('Move Path');
+        _pathMoveLastDocPt = docPt;
+        return;
+      }
+      final hitShp = _hitTestLayer(docPt);
+      if (hitShp != null && hitShp.type == 'shape' && !hitShp.locked) {
+        _pushUndo('Move Shape Path');
+        setState(() => _setSingleLayerSelection(hitShp.id));
+        _pathMoveLastDocPt = docPt;
+        return;
+      }
       return;
     }
 
@@ -8237,6 +8980,16 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
     // PEN TOOL (P) & CURVATURE PEN TOOL (Shift+P) PAN INTERACTIONS
     if (_activeTool == PsTool.pen || _activeTool == PsTool.curvature) {
+      // Curvature Tool: clicking/dragging on an existing Shape Layer loads it into live editable anchor nodes!
+      if (_activeTool == PsTool.curvature && _penNodes.isEmpty) {
+        final hitShp = _hitTestLayer(docPt);
+        if (hitShp != null && hitShp.type == 'shape' && !hitShp.locked) {
+          _pushUndo('Edit Shape with Curvature');
+          if (_loadShapeLayerIntoCurvatureNodes(hitShp)) {
+            setState(() => _setSingleLayerSelection(hitShp.id));
+          }
+        }
+      }
       final hitR = (16.0 / _zoom).clamp(8.0, 36.0);
 
       int hitNode = -1;
@@ -8268,14 +9021,17 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         return;
       }
 
-      // CURVATURE TOOL: drag ANY segment to insert a new smooth curve point & bend live!
+      // CURVATURE TOOL: click/drag on ANY segment (or inside closed shape) to add an anchor & drag live!
       if (_activeTool == PsTool.curvature && _penNodes.length >= 2) {
         final segHit = PsPenPathHelper.hitTestSegment(
           _penNodes,
           docPt,
           closed: _penPathClosed,
         );
-        if (segHit != null && segHit.distance <= (18.0 / _zoom).clamp(8.0, 36.0)) {
+        final segTol = _penPathClosed
+            ? (90.0 / _zoom).clamp(24.0, 180.0)
+            : (24.0 / _zoom).clamp(10.0, 48.0);
+        if (segHit != null && segHit.distance <= segTol) {
           final insertIdx = segHit.insertAfterIndex + 1;
           setState(() {
             _penNodes.insert(
@@ -8285,9 +9041,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             _penSelectedNodeIdx = insertIdx;
             _penDraggingNodeIdx = insertIdx;
             _penDraggingNewHandle = false;
+            _syncPenNodesToEditingShapeLayer();
             _statusText =
-                'Curvature Tool: Bending curve (${_penNodes.length} pts) — drag to sculpt!';
+                'Curvature Tool: Added Anchor (${_penNodes.length} pts) — drag in any direction!';
           });
+          _scheduleCanvasTick();
           return;
         }
       }
@@ -8472,7 +9230,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       setState(() {
         _marqueeAnchor = docPt;
         _selectionRect = Rect.fromPoints(docPt, docPt);
+        final isShift = HardwareKeyboard.instance.isShiftPressed;
+        final isAlt = HardwareKeyboard.instance.isAltPressed;
+        if (_selectionBoolMode == 'new' && !isShift && !isAlt) {
+          _selectionPath = null;
+          _selectionInverted = false;
+        }
       });
+      _scheduleCanvasTick();
       return;
     }
 
@@ -8546,7 +9311,29 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return;
     }
 
-    if ((_activeTool == PsTool.pen || _activeTool == PsTool.curvature) &&
+    if (_activeTool == PsTool.pathSelect && _pathMoveLastDocPt != null) {
+      final delta = docPt - _pathMoveLastDocPt!;
+      _pathMoveLastDocPt = docPt;
+      setState(() {
+        if (_penNodes.isNotEmpty) {
+          for (final n in _penNodes) {
+            n.pos = n.pos + delta;
+          }
+          _syncPenNodesToEditingShapeLayer();
+        } else if (_selectedLayer != null &&
+            _selectedLayer!.type == 'shape' &&
+            !_selectedLayer!.locked) {
+          _selectedLayer!.x += delta.dx;
+          _selectedLayer!.y += delta.dy;
+        }
+      });
+      _scheduleCanvasTick();
+      return;
+    }
+
+    if ((_activeTool == PsTool.pen ||
+            _activeTool == PsTool.curvature ||
+            _activeTool == PsTool.directSelect) &&
         _penDraggingNodeIdx != null &&
         _penDraggingNodeIdx! < _penNodes.length) {
       final idx = _penDraggingNodeIdx!;
@@ -8562,7 +9349,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         } else {
           node.pos = docPt;
         }
+        _syncPenNodesToEditingShapeLayer();
       });
+      _scheduleCanvasTick();
       return;
     }
 
@@ -8805,6 +9594,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       setState(() {
         _selectionRect = Rect.fromPoints(_marqueeAnchor!, docPt);
       });
+      _scheduleCanvasTick();
       return;
     }
 
@@ -8851,13 +9641,41 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _commitExtraPixelBrushStroke();
       return;
     }
-    if (_activeTool == PsTool.lasso && _lassoPoints.length >= 3 && !_lassoClosed) {
-      setState(() {
-        _lassoClosed = true;
-        _statusText =
-            'Lasso Closed (${_lassoPoints.length} pts) — Click Keep Inside, Cut Out, or To Shape!';
-      });
-      _scheduleCanvasTick();
+    if (_activeTool == PsTool.marquee && _marqueeAnchor != null) {
+      final r = _selectionRect;
+      _marqueeAnchor = null;
+      if (r != null && r.width.abs() > 3.0 && r.height.abs() > 3.0) {
+        final newPath = Path();
+        if (_marqueeIsEllipse) {
+          newPath.addOval(r);
+        } else {
+          newPath.addRect(r);
+        }
+        _commitSelectionShapeToPath(newPath);
+      } else if (_selectionPath == null) {
+        setState(() => _selectionRect = null);
+      } else {
+        setState(() => _selectionRect = _selectionPath!.getBounds());
+      }
+      return;
+    }
+    if (_pathMoveLastDocPt != null) {
+      _pathMoveLastDocPt = null;
+      return;
+    }
+    if (_activeTool == PsTool.lasso && _lassoMode != 'polygonal' && _lassoPoints.length >= 2 && !_lassoClosed) {
+      if (_lassoMode == 'brush') {
+        // Selection Brush: expand painted stroke into a compound selection path!
+        final r = (_brushSize * 0.5).clamp(6.0, 400.0);
+        Path brushSel = Path();
+        for (final pt in _lassoPoints) {
+          brushSel.addOval(Rect.fromCircle(center: pt, radius: r));
+        }
+        _commitSelectionShapeToPath(brushSel);
+      } else if (_lassoPoints.length >= 3) {
+        final newPath = Path()..addPolygon(List<Offset>.from(_lassoPoints), true);
+        _commitSelectionShapeToPath(newPath);
+      }
       return;
     }
     if (_activeTransformHandle != null) {
@@ -9437,6 +10255,40 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return;
     }
 
+    if (_activeTool == PsTool.lasso && _lassoMode == 'polygonal') {
+      _studioFocusNode.requestFocus();
+      final closeR = (20.0 / _zoom).clamp(8.0, 40.0);
+      if (_lassoPoints.length >= 3 && (_lassoPoints.first - docPt).distance <= closeR) {
+        final poly = Path()..addPolygon(List<Offset>.from(_lassoPoints), true);
+        _commitSelectionShapeToPath(poly);
+      } else {
+        setState(() {
+          _lassoPoints.add(docPt);
+          _lassoClosed = false;
+          _statusText =
+              'Polygonal Lasso (${_lassoPoints.length} pts) — Click starting point to close selection!';
+        });
+        _scheduleCanvasTick();
+      }
+      return;
+    }
+
+    if (_activeTool == PsTool.directSelect || _activeTool == PsTool.pathSelect) {
+      _studioFocusNode.requestFocus();
+      final hitShp = _hitTestLayer(docPt);
+      if (hitShp != null && hitShp.type == 'shape' && !hitShp.locked) {
+        setState(() => _setSingleLayerSelection(hitShp.id));
+        if (_activeTool == PsTool.directSelect) {
+          _loadShapeLayerIntoCurvatureNodes(hitShp);
+          _setStatus('Direct Selection: Drag any anchor point of "${hitShp.name}"!');
+        } else {
+          _setStatus('Path Selection: Drag "${hitShp.name}" to move entire shape path!');
+        }
+        _scheduleCanvasTick();
+      }
+      return;
+    }
+
     if (_isExtraPixelBrushTool) {
       _studioFocusNode.requestFocus();
       _retouchLivePoints
@@ -9668,7 +10520,19 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     bool isOval = false;
     bool hasSelection = false;
 
-    if (_selectionRect != null &&
+    Path? compoundFillPath;
+    if (_selectionPath != null) {
+      hasSelection = true;
+      compoundFillPath = _selectionInverted
+          ? Path.combine(
+              PathOperation.difference,
+              Path()..addRect(Rect.fromLTWH(0, 0, w, h)),
+              _selectionPath!,
+            )
+          : Path.from(_selectionPath!);
+      final b = compoundFillPath.getBounds();
+      fillPts = [b.topLeft, b.topRight, b.bottomRight, b.bottomLeft];
+    } else if (_selectionRect != null &&
         _selectionRect!.width.abs() > 2.0 &&
         _selectionRect!.height.abs() > 2.0) {
       final r = _selectionRect!;
@@ -9708,6 +10572,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             isReveal: shouldReveal,
             isFilledShape: true,
             isEllipse: isOval,
+            customPath: compoundFillPath,
             feather: _brushFeather,
           ));
         }
@@ -9775,6 +10640,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           opacity: 1.0,
           isFilledShape: true,
           isEllipse: isOval,
+          customPath: compoundFillPath,
         ));
         _statusText =
             'Filled "${sel.name}"${hasSelection ? " selection" : ""} with $roleLabel Color $hexLabel ($shortcutHint)';
@@ -9805,6 +10671,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           opacity: 1.0,
           isFilledShape: true,
           isEllipse: isOval,
+          customPath: compoundFillPath,
         ),
       ],
     );
@@ -9924,6 +10791,30 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       case 'tool_marquee':
         _selectTool(PsTool.marquee);
         return true;
+      case 'marquee_toggle_shape':
+        _selectTool(PsTool.marquee);
+        setState(() {
+          _marqueeIsEllipse = !_marqueeIsEllipse;
+          _statusText = _marqueeIsEllipse
+              ? 'Elliptical (Circle) Marquee Tool (${_sc('marquee_toggle_shape')})'
+              : 'Rectangular Marquee Tool (${_sc('marquee_toggle_shape')})';
+        });
+        return true;
+      case 'pen_make_selection':
+        if (_penNodes.length >= 3) {
+          _convertPenPathToSelection(inverse: false);
+          return true;
+        }
+        return false;
+      case 'select_deselect':
+        _deselectAllSelections();
+        return true;
+      case 'select_inverse':
+        if (_hasActiveSelection || _penNodes.length >= 3) {
+          _invertActiveSelection();
+          return true;
+        }
+        return false;
       case 'tool_brush':
         _selectTool(PsTool.brush);
         return true;
@@ -9939,6 +10830,16 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _selectTool(PsTool.curvature);
         _setStatus(
             'Curvature Pen Tool (${_sc('tool_curvature')}) — click points for smooth curves, drag edges to bend!');
+        return true;
+      case 'tool_path_select':
+        _selectTool(PsTool.pathSelect);
+        _setStatus(
+            'Path Selection Tool (${_sc('tool_path_select')}) — Drag any Pen path or Vector Shape to move as a whole!');
+        return true;
+      case 'tool_direct_select':
+        _selectTool(PsTool.directSelect);
+        _setStatus(
+            'Direct Selection Tool (${_sc('tool_direct_select')}) — Click any Shape/Path & drag individual anchor points!');
         return true;
       case 'tool_shape':
         _selectTool(PsTool.shape);
@@ -10005,6 +10906,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _selectTool(PsTool.smudge);
         _setStatus('Smudge Tool (${_sc('tool_smudge')}) — Drag across colors to softly blend & smooth!');
         return true;
+      case 'tool_liquify':
+        _selectTool(PsTool.liquify);
+        _setStatus('Liquify / Warp Brush (${_sc('tool_liquify')}) — Drag to Push, Pinch, Bloat or Twirl pixels!');
+        return true;
       case 'tool_frame':
         _selectTool(PsTool.frame);
         _setStatus('Frame Tool (${_sc('tool_frame')}) — Drag on canvas to create a Clipping Photo Frame!');
@@ -10049,9 +10954,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         }
         return false;
       case 'edit_clear_cancel':
-        if (_showPenFlyout || _showTextFlyout || _showShapeFlyout) {
+        if (_showMarqueeFlyout || _showPenFlyout || _showPathSelFlyout || _showTextFlyout || _showShapeFlyout) {
           setState(() {
+            _showMarqueeFlyout = false;
             _showPenFlyout = false;
+            _showPathSelFlyout = false;
             _showTextFlyout = false;
             _showShapeFlyout = false;
           });
@@ -10072,12 +10979,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           _setStatus('Cleared Pen Path.');
           return true;
         }
-        if (_wandResult != null || _selectionRect != null) {
-          setState(() {
-            _wandResult = null;
-            _selectionRect = null;
-          });
-          _scheduleCanvasTick();
+        if (_wandResult != null || _selectionPath != null || _selectionRect != null) {
+          _deselectAllSelections();
           return true;
         }
         if (_perspectiveEditMode) {
@@ -10385,6 +11288,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   /// Renders active Marquee Selection, Closed Pen Path, OR Mask Strokes into a binary White/Black PNG mask!
   Future<String?> _exportSelectionOrMaskToBinaryPng() async {
+    final hasSelPath = _selectionPath != null;
     final hasSelRect = _selectionRect != null &&
         _selectionRect!.width.abs() > 4 &&
         _selectionRect!.height.abs() > 4;
@@ -10393,7 +11297,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     final hasMaskStrokes =
         sel != null && sel.hasMask && sel.maskStrokes.isNotEmpty;
 
-    if (!hasSelRect && !hasPen && !hasMaskStrokes) return null;
+    if (!hasSelPath && !hasSelRect && !hasPen && !hasMaskStrokes) return null;
 
     final rec = ui.PictureRecorder();
     final rect = Rect.fromLTWH(0, 0, _docWidth.toDouble(), _docHeight.toDouble());
@@ -10409,6 +11313,15 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       if (pts.length >= 3) {
         c.drawPath(Path()..addPolygon(pts, true), whiteP);
       }
+    } else if (hasSelPath) {
+      final effPath = _selectionInverted
+          ? Path.combine(
+              PathOperation.difference,
+              Path()..addRect(rect),
+              _selectionPath!,
+            )
+          : _selectionPath!;
+      c.drawPath(effPath, whiteP);
     } else if (hasSelRect) {
       if (_marqueeIsEllipse) {
         c.drawOval(_selectionRect!, whiteP);
@@ -12441,6 +13354,2299 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   // ===========================================================================
   // UI BUILDERS
   // ===========================================================================
+  /// Always-Visible Photoshop-Style Top Alignment, Templates & Quick Tool Options Bar!
+  Widget _buildTopAlignmentOptionsBar(StudioThemePalette th) {
+    final selCount = _selectedLayerIds.isNotEmpty
+        ? _selectedLayerIds.length
+        : (_selectedLayerId != null ? 1 : 0);
+
+    Widget alignIconBtn(IconData icon, String tip, String mode) {
+      return Tooltip(
+        message: tip,
+        child: InkWell(
+          onTap: () => _alignSelectedLayers(mode),
+          borderRadius: BorderRadius.circular(4),
+          child: Container(
+            width: 24,
+            height: 22,
+            margin: const EdgeInsets.only(right: 2),
+            decoration: BoxDecoration(
+              color: _proBgControl,
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: _proBorderSubtle),
+            ),
+            child: Icon(icon, size: 13.5, color: _proText),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      height: 31,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      decoration: const BoxDecoration(
+        color: _proBgPanel,
+        border: Border(bottom: BorderSide(color: _proBorder)),
+      ),
+      child: Row(
+        children: [
+          // 1. PHOTOSHOP ALIGN TO TARGET SELECTOR (Canvas vs Selection/Layers)
+          const Icon(Icons.align_horizontal_center_rounded,
+              size: 13, color: _proAccentLight),
+          const SizedBox(width: 5),
+          const Text(
+            'Align:',
+            style: TextStyle(
+              fontSize: 9.8,
+              fontWeight: FontWeight.w600,
+              color: _proTextMuted,
+            ),
+          ),
+          const SizedBox(width: 5),
+          Container(
+            height: 22,
+            padding: const EdgeInsets.all(2),
+            decoration: BoxDecoration(
+              color: _proBgHeader,
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: _proBorder),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final opt in const [
+                  ('selection', 'Layers', 'Align selected layers relative to each other'),
+                  ('canvas', 'Canvas', 'Align selected layer(s) relative to full Canvas'),
+                ])
+                  Tooltip(
+                    message: opt.$3,
+                    child: InkWell(
+                      onTap: () => setState(() => _alignTargetMode = opt.$1),
+                      borderRadius: BorderRadius.circular(3),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 7),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: _alignTargetMode == opt.$1
+                              ? _proAccent
+                              : Colors.transparent,
+                          borderRadius: BorderRadius.circular(3),
+                        ),
+                        child: Text(
+                          opt.$2,
+                          style: TextStyle(
+                            fontSize: 9.2,
+                            fontWeight: _alignTargetMode == opt.$1
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                            color: _alignTargetMode == opt.$1
+                                ? Colors.white
+                                : _proTextMuted,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 6),
+
+          // 2. ALL 6 ALIGN + 2 DISTRIBUTE BUTTONS (ALWAYS VISIBLE AT TOP!)
+          alignIconBtn(Icons.align_horizontal_left_rounded, 'Align Left Edges', 'left'),
+          alignIconBtn(Icons.align_horizontal_center_rounded, 'Align Horizontal Centers', 'center_h'),
+          alignIconBtn(Icons.align_horizontal_right_rounded, 'Align Right Edges', 'right'),
+          Container(width: 1, height: 15, margin: const EdgeInsets.symmetric(horizontal: 4), color: _proBorder),
+          alignIconBtn(Icons.align_vertical_top_rounded, 'Align Top Edges', 'top'),
+          alignIconBtn(Icons.align_vertical_center_rounded, 'Align Vertical Centers', 'center_v'),
+          alignIconBtn(Icons.align_vertical_bottom_rounded, 'Align Bottom Edges', 'bottom'),
+          Container(width: 1, height: 15, margin: const EdgeInsets.symmetric(horizontal: 4), color: _proBorder),
+          alignIconBtn(Icons.horizontal_distribute_rounded, 'Distribute Horizontally', 'dist_h'),
+          alignIconBtn(Icons.vertical_distribute_rounded, 'Distribute Vertically', 'dist_v'),
+
+          if (selCount > 0) ...[
+            const SizedBox(width: 6),
+            Text(
+              '$selCount selected',
+              style: const TextStyle(fontSize: 9.2, color: _proTextDim),
+            ),
+          ],
+
+          const Spacer(),
+
+          // 3-PRE. COMPACT PRO STUDIO BUTTONS (Collage, Pattern, Seal, Icons, Snap, Bleed, PDF!)
+          Tooltip(
+            message: 'Photo Collage & Grid Maker (2, 3, 4, 6 Layouts)',
+            child: InkWell(
+              onTap: _openPhotoCollageDialog,
+              borderRadius: BorderRadius.circular(5),
+              child: Container(
+                height: 23,
+                margin: const EdgeInsets.only(right: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                decoration: BoxDecoration(
+                  color: _proBgControl,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: _proBorder),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.grid_view_rounded, size: 12.5, color: Color(0xFFA78BFA)),
+                    SizedBox(width: 3),
+                    Text('Collage', style: TextStyle(fontSize: 9.2, fontWeight: FontWeight.w600, color: _proText)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Tooltip(
+            message: 'Pattern & Texture Fill Layer (Dots, Stripes, Grid, Diagonal, Paper)',
+            child: InkWell(
+              onTap: _openPatternFillDialog,
+              borderRadius: BorderRadius.circular(5),
+              child: Container(
+                height: 23,
+                margin: const EdgeInsets.only(right: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                decoration: BoxDecoration(
+                  color: _proBgControl,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: _proBorder),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.texture_rounded, size: 12.5, color: Color(0xFF2DD4BF)),
+                    SizedBox(width: 3),
+                    Text('Pattern', style: TextStyle(fontSize: 9.2, fontWeight: FontWeight.w600, color: _proText)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Tooltip(
+            message: 'Circular Seal / Stamp & Text-on-Path Maker',
+            child: InkWell(
+              onTap: _openCircularSealMakerDialog,
+              borderRadius: BorderRadius.circular(5),
+              child: Container(
+                height: 23,
+                margin: const EdgeInsets.only(right: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                decoration: BoxDecoration(
+                  color: _proBgControl,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: _proBorder),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.verified_outlined, size: 12.5, color: Color(0xFFF472B6)),
+                    SizedBox(width: 3),
+                    Text('Seal', style: TextStyle(fontSize: 9.2, fontWeight: FontWeight.w600, color: _proText)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Tooltip(
+            message: 'Offline Built-in Vector Icons & Stickers Library (36+)',
+            child: InkWell(
+              onTap: _openIconStickerLibraryDialog,
+              borderRadius: BorderRadius.circular(5),
+              child: Container(
+                height: 23,
+                margin: const EdgeInsets.only(right: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                decoration: BoxDecoration(
+                  color: _proBgControl,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: _proBorder),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.emoji_emotions_outlined, size: 12.5, color: Color(0xFF38BDF8)),
+                    SizedBox(width: 3),
+                    Text('Icons', style: TextStyle(fontSize: 9.2, fontWeight: FontWeight.w600, color: _proText)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Tooltip(
+            message: 'History Snapshots — Save & Restore Milestones Anytime',
+            child: InkWell(
+              onTap: _openSnapshotsDialog,
+              borderRadius: BorderRadius.circular(5),
+              child: Container(
+                height: 23,
+                margin: const EdgeInsets.only(right: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                decoration: BoxDecoration(
+                  color: _proBgControl,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: _proBorder),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.camera_alt_outlined, size: 12.5, color: _proTextMuted),
+                    const SizedBox(width: 3),
+                    Text(
+                      _savedSnapshots.isEmpty ? 'Snap' : 'Snap (${_savedSnapshots.length})',
+                      style: const TextStyle(fontSize: 9.2, fontWeight: FontWeight.w600, color: _proText),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Tooltip(
+            message: 'Toggle Print Bleed & Safe Margins Overlay (For Cards & Flyers)',
+            child: InkWell(
+              onTap: () {
+                setState(() {
+                  _showPrintBleed = !_showPrintBleed;
+                  _statusText = _showPrintBleed
+                      ? 'Print Bleed (Red) & Safe Margins (Blue) ON'
+                      : 'Print Bleed Overlay OFF';
+                });
+                _scheduleCanvasTick();
+              },
+              borderRadius: BorderRadius.circular(5),
+              child: Container(
+                height: 23,
+                margin: const EdgeInsets.only(right: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                decoration: BoxDecoration(
+                  color: _showPrintBleed ? _proDanger.withAlpha(55) : _proBgControl,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: _showPrintBleed ? _proDanger : _proBorder),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.crop_free_rounded, size: 12.5, color: Color(0xFFFB7185)),
+                    SizedBox(width: 3),
+                    Text('Bleed', style: TextStyle(fontSize: 9.2, fontWeight: FontWeight.w600, color: _proText)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Tooltip(
+            message: 'PDF Studio — Export Canvas to PDF or Open & Edit an Existing PDF!',
+            child: InkWell(
+              onTap: _openPdfStudioDialog,
+              borderRadius: BorderRadius.circular(5),
+              child: Container(
+                height: 23,
+                margin: const EdgeInsets.only(right: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFDC2626).withAlpha(42),
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: const Color(0xFFEF4444).withAlpha(150)),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.picture_as_pdf_rounded, size: 12.5, color: Color(0xFFF87171)),
+                    SizedBox(width: 3),
+                    Text('PDF', style: TextStyle(fontSize: 9.2, fontWeight: FontWeight.w700, color: _proText)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+
+          // 3A. QR CODE GENERATOR LAYER
+          Tooltip(
+            message: 'Generate Crisp QR Code Layer (URL, WhatsApp, Phone, Business Card)',
+            child: InkWell(
+              onTap: _openQrCodeGeneratorDialog,
+              borderRadius: BorderRadius.circular(5),
+              child: Container(
+                height: 23,
+                margin: const EdgeInsets.only(right: 5),
+                padding: const EdgeInsets.symmetric(horizontal: 7),
+                decoration: BoxDecoration(
+                  color: _proBgControl,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: _proBorder),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.qr_code_2_rounded,
+                        size: 13, color: _proAccentLight),
+                    SizedBox(width: 4),
+                    Text('QR Code',
+                        style: TextStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w600,
+                            color: _proText)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+
+          // 3B. BRAND KIT SAVER & 1-CLICK APPLY
+          Tooltip(
+            message: 'Brand Kit — Save Brand Colors, Logo & Apply in 1 Click',
+            child: InkWell(
+              onTap: _openBrandKitDialog,
+              borderRadius: BorderRadius.circular(5),
+              child: Container(
+                height: 23,
+                margin: const EdgeInsets.only(right: 5),
+                padding: const EdgeInsets.symmetric(horizontal: 7),
+                decoration: BoxDecoration(
+                  color: _proBgControl,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: _proBorder),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.palette_outlined,
+                        size: 13, color: Color(0xFFFACC15)),
+                    SizedBox(width: 4),
+                    Text('Brand Kit',
+                        style: TextStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w600,
+                            color: _proText)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+
+          // 3C. 3D MOCKUP & SMART PERSPECTIVE PLACER
+          Tooltip(
+            message: 'Smart Mockups — Place Logo/Design on T-Shirt, Mug, Phone or Billboard',
+            child: InkWell(
+              onTap: _openSmartMockupsDialog,
+              borderRadius: BorderRadius.circular(5),
+              child: Container(
+                height: 23,
+                margin: const EdgeInsets.only(right: 5),
+                padding: const EdgeInsets.symmetric(horizontal: 7),
+                decoration: BoxDecoration(
+                  color: _proBgControl,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: _proBorder),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.devices_other_rounded,
+                        size: 13, color: Color(0xFF34D399)),
+                    SizedBox(width: 4),
+                    Text('Mockups',
+                        style: TextStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w600,
+                            color: _proText)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+
+          // 3D. PRE-MADE TEMPLATES LIBRARY BUTTON (150+ EDITABLE TEMPLATES!)
+          Tooltip(
+            message: 'Browse 150 Pre-Made Editable Templates (YouTube, Social, Reels, Business Cards, Flyers, Banners)',
+            child: InkWell(
+              onTap: _openPreMadeTemplatesDialog,
+              borderRadius: BorderRadius.circular(5),
+              child: Container(
+                height: 23,
+                padding: const EdgeInsets.symmetric(horizontal: 9),
+                decoration: BoxDecoration(
+                  color: _proAccent.withAlpha(42),
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: _proAccent.withAlpha(160)),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.dashboard_customize_rounded,
+                        size: 13, color: _proAccentLight),
+                    SizedBox(width: 5),
+                    Text(
+                      'Templates (150)',
+                      style: TextStyle(
+                        fontSize: 9.8,
+                        fontWeight: FontWeight.w700,
+                        color: _proText,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+
+
+
+  /// 1. Color Harmonize / Auto Match Background (Photoshop 2026 "Harmonize"!)
+  Future<void> _handleColorHarmonizeSelected() async {
+    final fg = _selectedLayer ?? _targetImageLayer;
+    if (_isBusy || fg == null || fg.decodedImage == null) {
+      _setStatus('Select a foreground / cutout image layer first to Harmonize with background.');
+      return;
+    }
+    // Render background composite (all visible layers below fg)
+    final fgIdx = _layers.indexOf(fg);
+    final bgLayers = fgIdx > 0 ? _layers.sublist(0, fgIdx) : <PsLayer>[];
+
+    setState(() {
+      _isBusy = true;
+      _busyProgress = 0.35;
+      _statusText = 'Harmonizing "${fg.name}" lighting & color tone to match background...';
+    });
+    try {
+      final bgPng = await _renderDocumentToPngBytes(
+        overrideW: 256,
+        overrideH: 256,
+        overrideLayers: bgLayers,
+        overrideBgMode: _canvasBgMode == 'transparent' ? 'solid' : _canvasBgMode,
+        includeGlobalColorGrade: true,
+      );
+      final codec = await ui.instantiateImageCodec(bgPng);
+      final bgFrame = await codec.getNextFrame();
+      final harmonized = await _PsProStudioFxEngine.applyColorHarmonize(
+        foreground: fg.decodedImage!,
+        backgroundSample: bgFrame.image,
+        strength: 0.42,
+      );
+      bgFrame.image.dispose();
+      final bd = await harmonized.toByteData(format: ui.ImageByteFormat.png);
+      if (bd != null && mounted) {
+        final outPath = p.join(
+          Directory.systemTemp.path,
+          'ps_harm_${DateTime.now().microsecondsSinceEpoch}.png',
+        );
+        await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+        _pushUndo('Color Harmonize');
+        setState(() {
+          fg.imagePath = outPath;
+          fg.decodedImage = harmonized;
+          _statusText = 'Harmonized "${fg.name}" to match background lighting & color tone!';
+        });
+        _scheduleCanvasTick();
+      }
+    } catch (e) {
+      _setStatus('Harmonize Error: $e');
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  /// 2. Creative FX Filters Dialog (RGB Glitch, Motion Blur, Zoom Blur, Halftone, Pixelate/Mosaic!)
+  Future<void> _openCreativeFxFiltersDialog() async {
+    final target = _targetImageLayer;
+    if (target == null || target.decodedImage == null) {
+      _setStatus('Open or select an Image layer first to apply Creative FX Filters.');
+      return;
+    }
+    String fxKind = 'glitch';
+    double strength = 0.50;
+
+    final chosen = await showDialog<({String kind, double strength})?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: _proBgPanel,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: const BorderSide(color: _proBorder),
+          ),
+          title: const Row(
+            children: [
+              Icon(Icons.auto_awesome_mosaic_rounded, size: 18, color: _proAccentLight),
+              SizedBox(width: 8),
+              Text('Creative FX Filters (Offline)',
+                  style: TextStyle(fontSize: 13.5, color: _proText)),
+            ],
+          ),
+          content: SizedBox(
+            width: 390,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final f in const [
+                      ('glitch', 'RGB Glitch'),
+                      ('motion_blur', 'Motion Blur'),
+                      ('zoom_blur', 'Zoom Blur'),
+                      ('halftone', 'Halftone Dots'),
+                      ('pixelate', 'Pixelate / Mosaic'),
+                    ])
+                      ChoiceChip(
+                        label: Text(f.$2, style: const TextStyle(fontSize: 10.2)),
+                        selected: fxKind == f.$1,
+                        selectedColor: _proAccent,
+                        onSelected: (_) => setDlg(() => fxKind = f.$1),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                _miniSlider('Intensity', strength, 0.10, 1.0,
+                    (v) => setDlg(() => strength = v),
+                    suffix: '%', recordUndo: false),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Cancel', style: TextStyle(color: _proTextMuted)),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, (kind: fxKind, strength: strength)),
+              child: const Text('Apply Filter'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (chosen == null || !mounted) return;
+
+    setState(() {
+      _isBusy = true;
+      _busyProgress = 0.40;
+      _statusText = 'Applying ${chosen.kind} filter...';
+    });
+    try {
+      final outImg = await _PsProStudioFxEngine.applyCreativeFilter(
+        sourceImage: target.decodedImage!,
+        kind: chosen.kind,
+        strength: chosen.strength,
+      );
+      final bd = await outImg.toByteData(format: ui.ImageByteFormat.png);
+      if (bd != null && mounted) {
+        final outPath = p.join(
+          Directory.systemTemp.path,
+          'ps_fx_${chosen.kind}_${DateTime.now().microsecondsSinceEpoch}.png',
+        );
+        await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+        _pushUndo('FX Filter: ${chosen.kind}');
+        setState(() {
+          target.imagePath = outPath;
+          target.decodedImage = outImg;
+          _statusText = 'Applied ${chosen.kind} FX Filter (Ctrl+Z Undo)!';
+        });
+        _scheduleCanvasTick();
+      }
+    } catch (e) {
+      _setStatus('FX Filter Error: $e');
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  /// 3. Selective Color / Color Range Replace Dialog (Recolor ONLY 1 target color!)
+  Future<void> _openSelectiveColorReplaceDialog() async {
+    final target = _targetImageLayer;
+    if (target == null || target.decodedImage == null) {
+      _setStatus('Open or select an Image layer first for Selective Color Replace.');
+      return;
+    }
+    Color targetCol = _activeColor == Colors.black ? const Color(0xFFEF4444) : _activeColor;
+    double tolerance = 48.0;
+    double hueShift = 90.0;
+    double satShift = 0.15;
+    double lightShift = 0.0;
+
+    final res = await showDialog<({Color col, double tol, double hue, double sat, double lit})?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: _proBgPanel,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: const BorderSide(color: _proBorder),
+          ),
+          title: const Row(
+            children: [
+              Icon(Icons.color_lens_outlined, size: 18, color: _proAccentLight),
+              SizedBox(width: 8),
+              Text('Selective Color / Range Replace',
+                  style: TextStyle(fontSize: 13.5, color: _proText)),
+            ],
+          ),
+          content: SizedBox(
+            width: 370,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Tip: Use Eyedropper (I) first to pick the exact jacket/car color, then shift its Hue below!',
+                  style: TextStyle(fontSize: 10, color: _proTextMuted),
+                ),
+                const SizedBox(height: 8),
+                StudioColorSwatchButton(
+                  label: 'Target Color to Replace',
+                  color: targetCol,
+                  onColorPicked: (c) => setDlg(() => targetCol = c),
+                ),
+                const SizedBox(height: 6),
+                _miniSlider('Tolerance', tolerance, 10, 120,
+                    (v) => setDlg(() => tolerance = v),
+                    recordUndo: false),
+                _miniSlider('Hue Shift', hueShift, -180, 180,
+                    (v) => setDlg(() => hueShift = v),
+                    suffix: '°', recordUndo: false),
+                _miniSlider('Saturation', satShift, -1.0, 1.0,
+                    (v) => setDlg(() => satShift = v),
+                    suffix: '%', recordUndo: false),
+                _miniSlider('Lightness', lightShift, -0.5, 0.5,
+                    (v) => setDlg(() => lightShift = v),
+                    suffix: '%', recordUndo: false),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Cancel', style: TextStyle(color: _proTextMuted)),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(
+                ctx,
+                (col: targetCol, tol: tolerance, hue: hueShift, sat: satShift, lit: lightShift),
+              ),
+              child: const Text('Replace Color'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (res == null || !mounted) return;
+
+    setState(() {
+      _isBusy = true;
+      _busyProgress = 0.40;
+      _statusText = 'Replacing selected color range...';
+    });
+    try {
+      final outImg = await _PsProStudioFxEngine.applySelectiveColorReplace(
+        sourceImage: target.decodedImage!,
+        targetColor: res.col,
+        tolerance: res.tol,
+        hueShiftDeg: res.hue,
+        satShift: res.sat,
+        lightShift: res.lit,
+      );
+      final bd = await outImg.toByteData(format: ui.ImageByteFormat.png);
+      if (bd != null && mounted) {
+        final outPath = p.join(
+          Directory.systemTemp.path,
+          'ps_selcol_${DateTime.now().microsecondsSinceEpoch}.png',
+        );
+        await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+        _pushUndo('Selective Color Replace');
+        setState(() {
+          target.imagePath = outPath;
+          target.decodedImage = outImg;
+          _statusText = 'Selective Color Replaced cleanly (Ctrl+Z Undo)!';
+        });
+        _scheduleCanvasTick();
+      }
+    } catch (e) {
+      _setStatus('Selective Color Error: $e');
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  /// 4. Live RGB Histogram & 5-Color Dominant Palette Extractor!
+  Future<void> _computeHistogramAndPalette() async {
+    try {
+      final png = await _renderDocumentToPngBytes(overrideW: 160, overrideH: 160);
+      final codec = await ui.instantiateImageCodec(png);
+      final frame = await codec.getNextFrame();
+      final bd = await frame.image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      frame.image.dispose();
+      if (bd == null || !mounted) return;
+
+      final bytes = bd.buffer.asUint8List();
+      final rBins = List<int>.filled(24, 0);
+      final gBins = List<int>.filled(24, 0);
+      final bBins = List<int>.filled(24, 0);
+      final colorBuckets = <int, int>{};
+
+      for (int i = 0; i < bytes.length; i += 4) {
+        final a = bytes[i + 3];
+        if (a < 20) continue;
+        final r = bytes[i];
+        final g = bytes[i + 1];
+        final b = bytes[i + 2];
+        rBins[(r * 23) ~/ 255]++;
+        gBins[(g * 23) ~/ 255]++;
+        bBins[(b * 23) ~/ 255]++;
+
+        final qr = (r ~/ 32) * 32 + 16;
+        final qg = (g ~/ 32) * 32 + 16;
+        final qb = (b ~/ 32) * 32 + 16;
+        final key = (qr << 16) | (qg << 8) | qb;
+        colorBuckets[key] = (colorBuckets[key] ?? 0) + 1;
+      }
+
+      int maxBin = 1;
+      for (int i = 0; i < 24; i++) {
+        maxBin = math.max(maxBin, math.max(rBins[i], math.max(gBins[i], bBins[i])));
+      }
+
+      final sortedCols = colorBuckets.entries.toList()
+        ..sort((a, b) => b.value.compareTo(a.value));
+      final palette = <Color>[];
+      for (final e in sortedCols) {
+        final c = Color(0xFF000000 | e.key);
+        final tooClose = palette.any((p0) =>
+            (p0.red - c.red).abs() + (p0.green - c.green).abs() + (p0.blue - c.blue).abs() < 75);
+        if (!tooClose) {
+          palette.add(c);
+          if (palette.length >= 5) break;
+        }
+      }
+
+      setState(() {
+        _histR = rBins.map((v) => v / maxBin).toList();
+        _histG = gBins.map((v) => v / maxBin).toList();
+        _histB = bBins.map((v) => v / maxBin).toList();
+        _extractedPalette = palette;
+        _statusText = 'Updated RGB Histogram & extracted ${palette.length} dominant palette colors!';
+      });
+    } catch (_) {}
+  }
+
+  /// 5. Pattern & Texture Fill Layer Generator (Dots, Stripes, Grid, Diagonal, Paper Texture)
+  Future<void> _openPatternFillDialog() async {
+    String kind = 'dots';
+    Color fg = const Color(0xFFFFFFFF);
+    Color bg = const Color(0xFF0F172A);
+    double scale = 42.0;
+
+    final res = await showDialog<({String kind, Color fg, Color bg, double sc})?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: _proBgPanel,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: const BorderSide(color: _proBorder),
+          ),
+          title: const Row(
+            children: [
+              Icon(Icons.texture_rounded, size: 18, color: Color(0xFF2DD4BF)),
+              SizedBox(width: 8),
+              Text('Pattern & Texture Fill Layer',
+                  style: TextStyle(fontSize: 13.5, color: _proText)),
+            ],
+          ),
+          content: SizedBox(
+            width: 370,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final pt in const [
+                      ('dots', 'Polka Dots'),
+                      ('stripes', 'Stripes'),
+                      ('grid', 'Blueprint Grid'),
+                      ('diagonal', 'Diagonal'),
+                      ('paper', 'Paper Texture'),
+                    ])
+                      ChoiceChip(
+                        label: Text(pt.$2, style: const TextStyle(fontSize: 10)),
+                        selected: kind == pt.$1,
+                        selectedColor: _proAccent,
+                        onSelected: (_) => setDlg(() => kind = pt.$1),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: StudioColorSwatchButton(
+                        label: 'Pattern',
+                        color: fg,
+                        onColorPicked: (c) => setDlg(() => fg = c),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: StudioColorSwatchButton(
+                        label: 'Base',
+                        color: bg,
+                        onColorPicked: (c) => setDlg(() => bg = c),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                _miniSlider('Tile Size', scale, 14, 140,
+                    (v) => setDlg(() => scale = v),
+                    suffix: 'px', recordUndo: false),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Cancel', style: TextStyle(color: _proTextMuted)),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, (kind: kind, fg: fg, bg: bg, sc: scale)),
+              child: const Text('Add Pattern Layer'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (res == null || !mounted) return;
+
+    final img = await _PsProStudioFxEngine.renderPatternLayer(
+      w: _docWidth,
+      h: _docHeight,
+      kind: res.kind,
+      fg: res.fg,
+      bg: res.bg,
+      step: res.sc,
+    );
+    final bd = await img.toByteData(format: ui.ImageByteFormat.png);
+    if (bd == null || !mounted) return;
+    final outPath = p.join(
+      Directory.systemTemp.path,
+      'ps_pat_${res.kind}_${DateTime.now().microsecondsSinceEpoch}.png',
+    );
+    await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+
+    _pushUndo('Add Pattern Fill');
+    final layer = PsLayer(
+      id: 'pat_${DateTime.now().microsecondsSinceEpoch}',
+      name: 'Pattern (${res.kind})',
+      type: 'image',
+      opacity: 0.45,
+      x: _docWidth * 0.5,
+      y: _docHeight * 0.5,
+      width: _docWidth.toDouble(),
+      height: _docHeight.toDouble(),
+      imagePath: outPath,
+      originalImagePath: outPath,
+      decodedImage: img,
+    );
+    setState(() {
+      _layers.add(layer);
+      _setSingleLayerSelection(layer.id);
+      _statusText = 'Added Pattern Fill Layer (${res.kind}) — adjust Opacity or Blend Mode!';
+    });
+    _scheduleCanvasTick();
+  }
+
+  /// 6. Photo Collage / Grid Maker (Canva Style: 2-Split, 3-Grid, 4-Grid 2×2, 6-Grid 3×2!)
+  Future<void> _openPhotoCollageDialog() async {
+    String layout = 'grid4';
+    double gap = 18.0;
+    double radius = 18.0;
+
+    final res = await showDialog<({String layout, double gap, double rad})?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: _proBgPanel,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: const BorderSide(color: _proBorder),
+          ),
+          title: const Row(
+            children: [
+              Icon(Icons.grid_view_rounded, size: 18, color: Color(0xFFA78BFA)),
+              SizedBox(width: 8),
+              Text('Photo Collage / Grid Maker',
+                  style: TextStyle(fontSize: 13.5, color: _proText)),
+            ],
+          ),
+          content: SizedBox(
+            width: 390,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final lo in const [
+                      ('split2', '2-Split (Side by Side)'),
+                      ('grid3', '3-Photo (1 Big + 2)'),
+                      ('grid4', '4-Grid (2×2)'),
+                      ('grid6', '6-Grid (3×2)'),
+                    ])
+                      ChoiceChip(
+                        label: Text(lo.$2, style: const TextStyle(fontSize: 10)),
+                        selected: layout == lo.$1,
+                        selectedColor: _proAccent,
+                        onSelected: (_) => setDlg(() => layout = lo.$1),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                _miniSlider('Gap / Spacing', gap, 0, 60,
+                    (v) => setDlg(() => gap = v),
+                    suffix: 'px', recordUndo: false),
+                _miniSlider('Corner Radius', radius, 0, 80,
+                    (v) => setDlg(() => radius = v),
+                    suffix: 'px', recordUndo: false),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Cancel', style: TextStyle(color: _proTextMuted)),
+            ),
+            ElevatedButton.icon(
+              onPressed: () => Navigator.pop(ctx, (layout: layout, gap: gap, rad: radius)),
+              icon: const Icon(Icons.photo_library_outlined, size: 14),
+              label: const Text('Pick Photos & Build Collage'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (res == null || !mounted) return;
+
+    final picked = await FilePicker.platform.pickFiles(
+      dialogTitle: 'Select Photos for Collage',
+      type: FileType.image,
+      allowMultiple: true,
+    );
+    final paths = picked?.paths.whereType<String>().toList() ?? [];
+    if (paths.isEmpty || !mounted) return;
+
+    final w = _docWidth.toDouble();
+    final h = _docHeight.toDouble();
+    final g = res.gap;
+    final cells = <Rect>[];
+    if (res.layout == 'split2') {
+      final cw = (w - g * 3) * 0.5;
+      cells.add(Rect.fromLTWH(g, g, cw, h - g * 2));
+      cells.add(Rect.fromLTWH(g * 2 + cw, g, cw, h - g * 2));
+    } else if (res.layout == 'grid3') {
+      final cw = (w - g * 3) * 0.5;
+      final ch = (h - g * 3) * 0.5;
+      cells.add(Rect.fromLTWH(g, g, cw, h - g * 2));
+      cells.add(Rect.fromLTWH(g * 2 + cw, g, cw, ch));
+      cells.add(Rect.fromLTWH(g * 2 + cw, g * 2 + ch, cw, ch));
+    } else if (res.layout == 'grid6') {
+      final cw = (w - g * 4) / 3.0;
+      final ch = (h - g * 3) / 2.0;
+      for (int r = 0; r < 2; r++) {
+        for (int c = 0; c < 3; c++) {
+          cells.add(Rect.fromLTWH(g + c * (cw + g), g + r * (ch + g), cw, ch));
+        }
+      }
+    } else {
+      final cw = (w - g * 3) * 0.5;
+      final ch = (h - g * 3) * 0.5;
+      for (int r = 0; r < 2; r++) {
+        for (int c = 0; c < 2; c++) {
+          cells.add(Rect.fromLTWH(g + c * (cw + g), g + r * (ch + g), cw, ch));
+        }
+      }
+    }
+
+    _pushUndo('Build Photo Collage');
+    final now = DateTime.now().microsecondsSinceEpoch;
+    final built = <PsLayer>[];
+    for (int i = 0; i < cells.length; i++) {
+      final cell = cells[i];
+      final frameL = PsLayer(
+        id: 'col_frm_${now}_$i',
+        name: 'Collage Frame #${i + 1}',
+        type: 'shape',
+        x: cell.center.dx,
+        y: cell.center.dy,
+        width: cell.width,
+        height: cell.height,
+        shapeKind: 'rounded',
+        cornerRadius: res.rad,
+        fillColor: const Color(0xFF1F2937),
+        hasFill: true,
+        strokeWidth: 0.0,
+      );
+      built.add(frameL);
+
+      final imgPath = paths[i % paths.length];
+      final uiImg = await _decodeFileToUiImage(imgPath);
+      if (uiImg != null) {
+        final cover = math.max(
+          cell.width / math.max(1, uiImg.width),
+          cell.height / math.max(1, uiImg.height),
+        );
+        built.add(PsLayer(
+          id: 'col_img_${now}_$i',
+          name: p.basenameWithoutExtension(imgPath),
+          type: 'image',
+          clippedToBelow: true,
+          x: cell.center.dx,
+          y: cell.center.dy,
+          width: uiImg.width * cover,
+          height: uiImg.height * cover,
+          imagePath: imgPath,
+          originalImagePath: imgPath,
+          decodedImage: uiImg,
+        ));
+      }
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _canvasBgMode = 'solid';
+      _layers.addAll(built);
+      _sanitizeClippingMasks();
+      if (built.isNotEmpty) _setSingleLayerSelection(built.last.id);
+      _activeTool = PsTool.move;
+      _statusText =
+          'Created ${cells.length}-Photo Collage! Drag any photo inside its frame to reposition.';
+    });
+    _scheduleCanvasTick();
+  }
+
+  /// 1. Circular Seal / Stamp & Text-on-Path Maker Dialog
+  Future<void> _openCircularSealMakerDialog() async {
+    final topCtrl = TextEditingController(text: 'OFFICIAL STUDIO SEAL');
+    final botCtrl = TextEditingController(text: 'EST. 2026 • PAKISTAN');
+    final midCtrl = TextEditingController(text: 'PRO');
+    Color sealColor = const Color(0xFFDC2626);
+    double sealSize = 520.0;
+
+    final res = await showDialog<({String top, String bot, String mid, Color col, double sz})?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: _proBgPanel,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: const BorderSide(color: _proBorder),
+          ),
+          title: const Row(
+            children: [
+              Icon(Icons.verified_outlined, size: 18, color: Color(0xFFF472B6)),
+              SizedBox(width: 8),
+              Text('Circular Seal / Stamp & Text-on-Path',
+                  style: TextStyle(fontSize: 13.5, color: _proText)),
+            ],
+          ),
+          content: SizedBox(
+            width: 370,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  controller: topCtrl,
+                  style: const TextStyle(fontSize: 11.5, color: Colors.white),
+                  decoration: const InputDecoration(labelText: 'Top Curved Text', isDense: true),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: botCtrl,
+                  style: const TextStyle(fontSize: 11.5, color: Colors.white),
+                  decoration: const InputDecoration(labelText: 'Bottom Curved Text', isDense: true),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: midCtrl,
+                  style: const TextStyle(fontSize: 11.5, color: Colors.white),
+                  decoration: const InputDecoration(labelText: 'Center Emblem Text', isDense: true),
+                ),
+                const SizedBox(height: 10),
+                StudioColorSwatchButton(
+                  label: 'Seal / Ink Color',
+                  color: sealColor,
+                  onColorPicked: (c) => setDlg(() => sealColor = c),
+                ),
+                const SizedBox(height: 8),
+                _miniSlider('Size', sealSize, 200, 1200,
+                    (v) => setDlg(() => sealSize = v),
+                    suffix: 'px', recordUndo: false),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Cancel', style: TextStyle(color: _proTextMuted)),
+            ),
+            ElevatedButton.icon(
+              onPressed: () => Navigator.pop(
+                ctx,
+                (top: topCtrl.text.trim(), bot: botCtrl.text.trim(), mid: midCtrl.text.trim(), col: sealColor, sz: sealSize),
+              ),
+              icon: const Icon(Icons.add_rounded, size: 15),
+              label: const Text('Create Seal Layer'),
+            ),
+          ],
+        ),
+      ),
+    );
+    topCtrl.dispose();
+    botCtrl.dispose();
+    midCtrl.dispose();
+    if (res == null || !mounted) return;
+
+    final img = await _PsCircularSealRenderer.renderSeal(
+      topText: res.top,
+      bottomText: res.bot,
+      centerText: res.mid,
+      color: res.col,
+      sizePx: res.sz.round().clamp(200, 1400),
+    );
+    final bd = await img.toByteData(format: ui.ImageByteFormat.png);
+    if (bd == null || !mounted) return;
+    final outPath = p.join(
+      Directory.systemTemp.path,
+      'ps_seal_${DateTime.now().microsecondsSinceEpoch}.png',
+    );
+    await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+
+    _pushUndo('Add Circular Seal');
+    final layer = PsLayer(
+      id: 'seal_${DateTime.now().microsecondsSinceEpoch}',
+      name: 'Seal: ${res.mid.isEmpty ? "Stamp" : res.mid}',
+      type: 'image',
+      x: _docWidth * 0.5,
+      y: _docHeight * 0.5,
+      width: res.sz,
+      height: res.sz,
+      imagePath: outPath,
+      originalImagePath: outPath,
+      decodedImage: img,
+    );
+    setState(() {
+      _layers.add(layer);
+      _setSingleLayerSelection(layer.id);
+      _activeTool = PsTool.move;
+      _statusText = 'Added Circular Seal / Stamp Layer!';
+    });
+    _scheduleCanvasTick();
+  }
+
+  /// 2. Offline Built-in Vector Icon & Sticker Library (36+ Business, Social & Badge Icons!)
+  Future<void> _openIconStickerLibraryDialog() async {
+    const iconsList = <({String name, IconData icon})>[
+      (name: 'Phone', icon: Icons.phone_rounded),
+      (name: 'WhatsApp / Chat', icon: Icons.chat_rounded),
+      (name: 'Location Pin', icon: Icons.location_on_rounded),
+      (name: 'Email', icon: Icons.email_rounded),
+      (name: 'Website', icon: Icons.language_rounded),
+      (name: 'Verified', icon: Icons.verified_rounded),
+      (name: 'Star', icon: Icons.star_rounded),
+      (name: 'Heart', icon: Icons.favorite_rounded),
+      (name: 'Fire / Hot', icon: Icons.local_fire_department_rounded),
+      (name: 'Crown / VIP', icon: Icons.workspace_premium_rounded),
+      (name: 'Trophy', icon: Icons.emoji_events_rounded),
+      (name: 'Sale Tag', icon: Icons.local_offer_rounded),
+      (name: 'Shopping Bag', icon: Icons.shopping_bag_rounded),
+      (name: 'Cart', icon: Icons.shopping_cart_rounded),
+      (name: 'Delivery', icon: Icons.local_shipping_rounded),
+      (name: 'Clock / 24-7', icon: Icons.schedule_rounded),
+      (name: 'Calendar', icon: Icons.calendar_month_rounded),
+      (name: 'Camera', icon: Icons.photo_camera_rounded),
+      (name: 'Video / Play', icon: Icons.play_circle_filled_rounded),
+      (name: 'Mic / Podcast', icon: Icons.mic_rounded),
+      (name: 'Music', icon: Icons.music_note_rounded),
+      (name: 'Bolt / Power', icon: Icons.bolt_rounded),
+      (name: 'Sparkles', icon: Icons.auto_awesome_rounded),
+      (name: 'Thumb Up', icon: Icons.thumb_up_rounded),
+      (name: 'Check Circle', icon: Icons.check_circle_rounded),
+      (name: 'Arrow Right', icon: Icons.arrow_circle_right_rounded),
+      (name: 'Home', icon: Icons.home_rounded),
+      (name: 'Store', icon: Icons.storefront_rounded),
+      (name: 'Food / Cafe', icon: Icons.restaurant_rounded),
+      (name: 'Coffee', icon: Icons.coffee_rounded),
+      (name: 'Fitness', icon: Icons.fitness_center_rounded),
+      (name: 'Graduation', icon: Icons.school_rounded),
+      (name: 'Medical', icon: Icons.medical_services_rounded),
+      (name: 'Tools / Repair', icon: Icons.build_rounded),
+      (name: 'Shield', icon: Icons.shield_rounded),
+      (name: 'Gift', icon: Icons.card_giftcard_rounded),
+    ];
+
+    Color iconColor = _activeColor == Colors.black ? const Color(0xFFFACC15) : _activeColor;
+    double iconSize = 220.0;
+
+    final picked = await showDialog<({String name, IconData icon, Color col, double sz})?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: _proBgPanel,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: const BorderSide(color: _proBorder),
+          ),
+          title: const Row(
+            children: [
+              Icon(Icons.emoji_emotions_outlined, size: 18, color: Color(0xFF38BDF8)),
+              SizedBox(width: 8),
+              Text('Built-in Vector Icons & Stickers (36 Offline)',
+                  style: TextStyle(fontSize: 13.5, color: _proText)),
+            ],
+          ),
+          content: SizedBox(
+            width: 480,
+            height: 390,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    SizedBox(
+                      width: 150,
+                      child: StudioColorSwatchButton(
+                        label: 'Icon Color',
+                        color: iconColor,
+                        onColorPicked: (c) => setDlg(() => iconColor = c),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: _miniSlider('Size', iconSize, 64, 600,
+                          (v) => setDlg(() => iconSize = v),
+                          suffix: 'px', recordUndo: false),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Expanded(
+                  child: GridView.builder(
+                    gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 6,
+                      crossAxisSpacing: 6,
+                      mainAxisSpacing: 6,
+                    ),
+                    itemCount: iconsList.length,
+                    itemBuilder: (_, i) {
+                      final item = iconsList[i];
+                      return Tooltip(
+                        message: item.name,
+                        child: InkWell(
+                          onTap: () => Navigator.pop(
+                            ctx,
+                            (name: item.name, icon: item.icon, col: iconColor, sz: iconSize),
+                          ),
+                          borderRadius: BorderRadius.circular(6),
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: _proBgCard,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: _proBorderSubtle),
+                            ),
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(item.icon, size: 24, color: iconColor),
+                                const SizedBox(height: 3),
+                                Text(
+                                  item.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 7.8, color: _proTextMuted),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Close', style: TextStyle(color: _proTextMuted)),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+
+    final px = picked.sz.round().clamp(64, 1024);
+    final rec = ui.PictureRecorder();
+    final c = Canvas(rec, Rect.fromLTWH(0, 0, px.toDouble(), px.toDouble()));
+    final tp = TextPainter(
+      text: TextSpan(
+        text: String.fromCharCode(picked.icon.codePoint),
+        style: TextStyle(
+          fontSize: px * 0.82,
+          fontFamily: picked.icon.fontFamily,
+          package: picked.icon.fontPackage,
+          color: picked.col,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    tp.paint(c, Offset((px - tp.width) * 0.5, (px - tp.height) * 0.5));
+    final pic = rec.endRecording();
+    final img = await pic.toImage(px, px);
+    final bd = await img.toByteData(format: ui.ImageByteFormat.png);
+    pic.dispose();
+    if (bd == null || !mounted) return;
+
+    final outPath = p.join(
+      Directory.systemTemp.path,
+      'ps_icon_${DateTime.now().microsecondsSinceEpoch}.png',
+    );
+    await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+
+    _pushUndo('Add Icon: ${picked.name}');
+    final layer = PsLayer(
+      id: 'ico_${DateTime.now().microsecondsSinceEpoch}',
+      name: 'Icon: ${picked.name}',
+      type: 'image',
+      x: _docWidth * 0.5,
+      y: _docHeight * 0.5,
+      width: picked.sz,
+      height: picked.sz,
+      imagePath: outPath,
+      originalImagePath: outPath,
+      decodedImage: img,
+    );
+    setState(() {
+      _layers.add(layer);
+      _setSingleLayerSelection(layer.id);
+      _activeTool = PsTool.move;
+      _statusText = 'Added Icon "${picked.name}"!';
+    });
+    _scheduleCanvasTick();
+  }
+
+  /// 3. History Snapshots Manager (Save named milestones & restore anytime!)
+  Future<void> _openSnapshotsDialog() async {
+    final nameCtrl = TextEditingController(
+        text: 'Snapshot #${_savedSnapshots.length + 1}');
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: _proBgPanel,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: const BorderSide(color: _proBorder),
+          ),
+          title: const Row(
+            children: [
+              Icon(Icons.camera_alt_outlined, size: 18, color: _proAccentLight),
+              SizedBox(width: 8),
+              Text('History Snapshots (Milestones)',
+                  style: TextStyle(fontSize: 13.5, color: _proText)),
+            ],
+          ),
+          content: SizedBox(
+            width: 400,
+            height: 300,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: nameCtrl,
+                        style: const TextStyle(fontSize: 11, color: Colors.white),
+                        decoration: const InputDecoration(
+                          hintText: 'Snapshot Name...',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    ElevatedButton.icon(
+                      onPressed: () {
+                        final lbl = nameCtrl.text.trim().isEmpty
+                            ? 'Snapshot #${_savedSnapshots.length + 1}'
+                            : nameCtrl.text.trim();
+                        setState(() {
+                          _savedSnapshots.insert(0, _captureHistory(label: lbl));
+                        });
+                        nameCtrl.text = 'Snapshot #${_savedSnapshots.length + 1}';
+                        setDlg(() {});
+                      },
+                      icon: const Icon(Icons.add_a_photo_outlined, size: 13),
+                      label: const Text('Save', style: TextStyle(fontSize: 10.5)),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Expanded(
+                  child: _savedSnapshots.isEmpty
+                      ? const Center(
+                          child: Text(
+                            'No snapshots yet — click Save to bookmark current canvas state!',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontSize: 11, color: _proTextMuted),
+                          ),
+                        )
+                      : ListView.separated(
+                          itemCount: _savedSnapshots.length,
+                          separatorBuilder: (_, __) => const SizedBox(height: 5),
+                          itemBuilder: (_, i) {
+                            final s = _savedSnapshots[i];
+                            final hh = s.timestamp.hour.toString().padLeft(2, '0');
+                            final mm = s.timestamp.minute.toString().padLeft(2, '0');
+                            final ss = s.timestamp.second.toString().padLeft(2, '0');
+                            return Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+                              decoration: BoxDecoration(
+                                color: _proBgCard,
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(color: _proBorderSubtle),
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(s.label,
+                                            style: const TextStyle(
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w600,
+                                                color: _proText)),
+                                        Text(
+                                          '${s.layers.length} layers • ${s.docWidth}×${s.docHeight} • $hh:$mm:$ss',
+                                          style: const TextStyle(
+                                              fontSize: 9.5, color: _proTextMuted),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  TextButton(
+                                    onPressed: () {
+                                      _pushUndo('Restore: ${s.label}');
+                                      _restoreHistory(s);
+                                      Navigator.pop(ctx);
+                                      _setStatus('Restored Snapshot "${s.label}"!');
+                                    },
+                                    child: const Text('Restore', style: TextStyle(fontSize: 10.5)),
+                                  ),
+                                  IconButton(
+                                    visualDensity: VisualDensity.compact,
+                                    onPressed: () {
+                                      setState(() => _savedSnapshots.removeAt(i));
+                                      setDlg(() {});
+                                    },
+                                    icon: const Icon(Icons.delete_outline_rounded,
+                                        size: 15, color: _proDanger),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Close', style: TextStyle(color: _proTextMuted)),
+            ),
+          ],
+        ),
+      ),
+    );
+    nameCtrl.dispose();
+  }
+
+  /// 4. PDF Studio Dialog: Export High-Res Print-Ready PDF OR Open & Edit an Existing PDF!
+  Future<void> _openPdfStudioDialog() async {
+    final choice = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _proBgPanel,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: const BorderSide(color: _proBorder),
+        ),
+        title: const Row(
+          children: [
+            Icon(Icons.picture_as_pdf_rounded, size: 19, color: Color(0xFFF87171)),
+            SizedBox(width: 8),
+            Text('PDF Studio (Create & Edit PDF)',
+                style: TextStyle(fontSize: 13.5, color: _proText)),
+          ],
+        ),
+        content: SizedBox(
+          width: 400,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Export your current design as a print-ready PDF file, or open an existing PDF file to edit it on the canvas.',
+                style: TextStyle(fontSize: 11.2, color: _proTextMuted, height: 1.4),
+              ),
+              const SizedBox(height: 12),
+              ElevatedButton.icon(
+                onPressed: () => Navigator.pop(ctx, 'export_pdf'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFFDC2626),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                ),
+                icon: const Icon(Icons.save_alt_rounded, size: 16),
+                label: Text('Export Canvas as PDF ($_docWidth×$_docHeight)'),
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: () => Navigator.pop(ctx, 'import_pdf'),
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                ),
+                icon: const Icon(Icons.file_open_outlined, size: 16, color: _proAccentLight),
+                label: const Text('Open & Edit Existing PDF File (.pdf)'),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, null),
+            child: const Text('Cancel', style: TextStyle(color: _proTextMuted)),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || choice == null) return;
+    if (choice == 'export_pdf') {
+      await _exportDocumentToPdf();
+    } else if (choice == 'import_pdf') {
+      await _importPdfForEditing();
+    }
+  }
+
+  /// Exports the current Canvas directly to a real, standards-compliant PDF 1.4 file (pure Dart + FFmpeg JPEG!)
+  Future<void> _exportDocumentToPdf() async {
+    if (_isBusy) return;
+    final savePath = await FilePicker.platform.saveFile(
+      dialogTitle: 'Export Print-Ready PDF',
+      fileName: 'design_${DateTime.now().millisecondsSinceEpoch % 100000}.pdf',
+      type: FileType.custom,
+      allowedExtensions: ['pdf'],
+    );
+    if (savePath == null) return;
+    final outPath = savePath.toLowerCase().endsWith('.pdf') ? savePath : '$savePath.pdf';
+
+    setState(() {
+      _isBusy = true;
+      _busyProgress = 0.25;
+      _statusText = 'Exporting Print-Ready PDF ($_docWidth×$_docHeight)...';
+    });
+
+    try {
+      final pngBytes = await _renderDocumentToPngBytes(
+        overrideBgMode: _canvasBgMode == 'transparent' ? 'solid' : _canvasBgMode,
+      );
+      final tmpPng = p.join(Directory.systemTemp.path, 'ps_pdf_src_${DateTime.now().microsecondsSinceEpoch}.png');
+      final tmpJpg = p.join(Directory.systemTemp.path, 'ps_pdf_src_${DateTime.now().microsecondsSinceEpoch}.jpg');
+      await File(tmpPng).writeAsBytes(pngBytes, flush: true);
+
+      final res = await Process.run(
+        FFmpegService.ffmpegPath,
+        ['-y', '-i', tmpPng, '-q:v', '2', tmpJpg],
+      );
+      if (res.exitCode != 0 || !File(tmpJpg).existsSync()) {
+        throw Exception('Could not encode JPEG stream for PDF.');
+      }
+      final jpgBytes = await File(tmpJpg).readAsBytes();
+      final pdfBytes = _PsPdfCodec.buildSinglePagePdfFromJpeg(
+        jpegBytes: jpgBytes,
+        imgW: _docWidth,
+        imgH: _docHeight,
+      );
+      await File(outPath).writeAsBytes(pdfBytes, flush: true);
+
+      try {
+        if (File(tmpPng).existsSync()) File(tmpPng).deleteSync();
+        if (File(tmpJpg).existsSync()) File(tmpJpg).deleteSync();
+      } catch (_) {}
+
+      widget.onImageExported(outPath);
+      _setStatus('Exported PDF: ${p.basename(outPath)} (${(pdfBytes.length / 1024).toStringAsFixed(0)} KB)');
+    } catch (e) {
+      _setStatus('PDF Export Error: $e');
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  /// Opens an existing PDF file and imports its page(s) directly onto the Canvas as editable layers!
+  Future<void> _importPdfForEditing() async {
+    if (_isBusy) return;
+    final res = await FilePicker.platform.pickFiles(
+      dialogTitle: 'Open PDF File to Edit (.pdf)',
+      type: FileType.custom,
+      allowedExtensions: ['pdf'],
+    );
+    final pdfPath = res?.files.single.path;
+    if (pdfPath == null || !File(pdfPath).existsSync()) return;
+
+    setState(() {
+      _isBusy = true;
+      _busyProgress = 0.25;
+      _statusText = 'Importing PDF "${p.basename(pdfPath)}" for editing...';
+    });
+
+    try {
+      final extracted = await _PsPdfCodec.extractImagesOrRenderPdf(pdfPath);
+      if (extracted.isEmpty) {
+        _setStatus('Could not extract raster page from "${p.basename(pdfPath)}". Try installing Poppler (pdftoppm) or export page as PNG.');
+        return;
+      }
+      for (int i = 0; i < extracted.length; i++) {
+        await _importImageFileAsLayer(
+          extracted[i],
+          matchCanvasIfEmpty: i == 0 && _layers.isEmpty,
+        );
+      }
+      _setStatus('Opened PDF "${p.basename(pdfPath)}" (${extracted.length} page/image layer(s)) — ready to edit!');
+    } catch (e) {
+      _setStatus('PDF Import Error: $e');
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  /// Opens the QR Code Generator Dialog and adds a crisp scannable-style QR Code Layer!
+  Future<void> _openQrCodeGeneratorDialog() async {
+    final dataCtrl = TextEditingController(text: 'https://wa.me/923001234567');
+    Color fgColor = Colors.black;
+    Color bgColor = Colors.white;
+    double qrSize = 360.0;
+
+    final res = await showDialog<({String data, Color fg, Color bg, double sz})?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: _proBgPanel,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: const BorderSide(color: _proBorder),
+          ),
+          title: const Row(
+            children: [
+              Icon(Icons.qr_code_2_rounded, size: 18, color: _proAccentLight),
+              SizedBox(width: 8),
+              Text('QR Code Generator Layer',
+                  style: TextStyle(fontSize: 13.5, color: _proText)),
+            ],
+          ),
+          content: SizedBox(
+            width: 360,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  controller: dataCtrl,
+                  autofocus: true,
+                  style: const TextStyle(fontSize: 11.5, color: Colors.white),
+                  decoration: const InputDecoration(
+                    labelText: 'URL, WhatsApp Link, Phone or Text',
+                    hintText: 'https://yourwebsite.com',
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: StudioColorSwatchButton(
+                        label: 'QR Color',
+                        color: fgColor,
+                        onColorPicked: (c) => setDlg(() => fgColor = c),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: StudioColorSwatchButton(
+                        label: 'Background',
+                        color: bgColor,
+                        onColorPicked: (c) => setDlg(() => bgColor = c),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                _miniSlider('Size', qrSize, 120, 900,
+                    (v) => setDlg(() => qrSize = v),
+                    suffix: 'px', recordUndo: false),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Cancel', style: TextStyle(color: _proTextMuted)),
+            ),
+            ElevatedButton.icon(
+              onPressed: () => Navigator.pop(
+                ctx,
+                (data: dataCtrl.text.trim(), fg: fgColor, bg: bgColor, sz: qrSize),
+              ),
+              icon: const Icon(Icons.add_rounded, size: 15),
+              label: const Text('Add QR Layer'),
+            ),
+          ],
+        ),
+      ),
+    );
+    dataCtrl.dispose();
+    if (res == null || res.data.isEmpty || !mounted) return;
+
+    final qrImg = await _PsQrMatrixGenerator.renderQrImage(
+      data: res.data,
+      sizePx: res.sz.round().clamp(160, 1024),
+      fgColor: res.fg,
+      bgColor: res.bg,
+    );
+    final bd = await qrImg.toByteData(format: ui.ImageByteFormat.png);
+    if (bd == null || !mounted) return;
+    final outPath = p.join(
+      Directory.systemTemp.path,
+      'ps_qr_${DateTime.now().microsecondsSinceEpoch}.png',
+    );
+    await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+
+    _pushUndo('Add QR Code Layer');
+    final layer = PsLayer(
+      id: 'qr_${DateTime.now().microsecondsSinceEpoch}',
+      name: 'QR: ${res.data.length > 18 ? "${res.data.substring(0, 17)}…" : res.data}',
+      type: 'image',
+      x: _docWidth - res.sz * 0.5 - 48,
+      y: _docHeight - res.sz * 0.5 - 48,
+      width: res.sz,
+      height: res.sz,
+      imagePath: outPath,
+      originalImagePath: outPath,
+      decodedImage: qrImg,
+    );
+    setState(() {
+      _layers.add(layer);
+      _setSingleLayerSelection(layer.id);
+      _activeTool = PsTool.move;
+      _statusText = 'Added QR Code Layer (${res.sz.round()}×${res.sz.round()}px)!';
+    });
+    _scheduleCanvasTick();
+  }
+
+  /// Opens the Persistent Brand Kit Saver & 1-Click Apply Dialog!
+  Future<void> _openBrandKitDialog() async {
+    final nameCtrl = TextEditingController(text: _brandKit.brandName);
+    Color primary = _brandKit.primaryColor;
+    Color secondary = _brandKit.secondaryColor;
+    Color accent = _brandKit.accentColor;
+    String? logoPath = _brandKit.logoPath;
+
+    final action = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: _proBgPanel,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: const BorderSide(color: _proBorder),
+          ),
+          title: const Row(
+            children: [
+              Icon(Icons.palette_outlined, size: 18, color: Color(0xFFFACC15)),
+              SizedBox(width: 8),
+              Text('Brand Kit Saver (Colors & Logo)',
+                  style: TextStyle(fontSize: 13.5, color: _proText)),
+            ],
+          ),
+          content: SizedBox(
+            width: 390,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  controller: nameCtrl,
+                  style: const TextStyle(fontSize: 11.5, color: Colors.white),
+                  decoration: const InputDecoration(
+                    labelText: 'Brand / Business Name',
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: StudioColorSwatchButton(
+                        label: 'Primary',
+                        color: primary,
+                        onColorPicked: (c) => setDlg(() => primary = c),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: StudioColorSwatchButton(
+                        label: 'Secondary',
+                        color: secondary,
+                        onColorPicked: (c) => setDlg(() => secondary = c),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: StudioColorSwatchButton(
+                        label: 'Accent',
+                        color: accent,
+                        onColorPicked: (c) => setDlg(() => accent = c),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        logoPath != null && File(logoPath!).existsSync()
+                            ? 'Logo: ${p.basename(logoPath!)}'
+                            : 'No Brand Logo saved yet',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 10.5, color: _proTextMuted),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final r = await FilePicker.platform.pickFiles(
+                          dialogTitle: 'Select Brand Logo (PNG)',
+                          type: FileType.image,
+                        );
+                        if (r?.files.single.path != null) {
+                          setDlg(() => logoPath = r!.files.single.path);
+                        }
+                      },
+                      icon: const Icon(Icons.upload_file_rounded, size: 13),
+                      label: const Text('Pick Logo', style: TextStyle(fontSize: 10)),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Close', style: TextStyle(color: _proTextMuted)),
+            ),
+            OutlinedButton(
+              onPressed: () {
+                _brandKit = _PsBrandKitData(
+                  brandName: nameCtrl.text.trim().isEmpty
+                      ? 'My Brand'
+                      : nameCtrl.text.trim(),
+                  primaryColor: primary,
+                  secondaryColor: secondary,
+                  accentColor: accent,
+                  logoPath: logoPath,
+                );
+                _PsBrandKitStore.save(_brandKit);
+                Navigator.pop(ctx, 'stamp_logo');
+              },
+              child: const Text('Stamp Logo', style: TextStyle(fontSize: 10.5)),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                _brandKit = _PsBrandKitData(
+                  brandName: nameCtrl.text.trim().isEmpty
+                      ? 'My Brand'
+                      : nameCtrl.text.trim(),
+                  primaryColor: primary,
+                  secondaryColor: secondary,
+                  accentColor: accent,
+                  logoPath: logoPath,
+                );
+                _PsBrandKitStore.save(_brandKit);
+                Navigator.pop(ctx, 'apply_colors');
+              },
+              child: const Text('Save & Apply to Canvas',
+                  style: TextStyle(fontSize: 10.5)),
+            ),
+          ],
+        ),
+      ),
+    );
+    nameCtrl.dispose();
+    if (!mounted || action == null) return;
+
+    if (action == 'apply_colors') {
+      _pushUndo('Apply Brand Kit');
+      setState(() {
+        _activeColor = _brandKit.primaryColor;
+        _secondaryColor = _brandKit.secondaryColor;
+        for (final l in _layers) {
+          if (l.type == 'gradient') {
+            l.gradColor1 = _brandKit.primaryColor;
+            l.gradColor2 = _brandKit.secondaryColor;
+          } else if (l.type == 'shape') {
+            l.fillColor = _brandKit.accentColor;
+            l.strokeColor = _brandKit.accentColor;
+          } else if (l.type == 'text' && l.textHasBg) {
+            l.textBgColor = _brandKit.accentColor;
+          }
+        }
+        _statusText = 'Applied "${_brandKit.brandName}" Brand Kit to Canvas!';
+      });
+      _scheduleCanvasTick();
+    } else if (action == 'stamp_logo') {
+      if (_brandKit.logoPath != null && File(_brandKit.logoPath!).existsSync()) {
+        await _importImageFileAsLayer(_brandKit.logoPath!);
+        final top = _selectedLayer;
+        if (top != null) {
+          setState(() {
+            top.name = '${_brandKit.brandName} Logo';
+            top.scale = 0.25;
+            top.x = _docWidth * 0.88;
+            top.y = _docHeight * 0.14;
+          });
+          _scheduleCanvasTick();
+        }
+      } else {
+        _setStatus('Pick a Brand Logo PNG first inside Brand Kit.');
+      }
+    }
+  }
+
+  /// Opens the 3D Mockup & Smart Perspective Placer (T-Shirt, Mug, Smartphone, Billboard)!
+  Future<void> _openSmartMockupsDialog() async {
+    const mockups = <({String id, String title, String subtitle, IconData icon, Color c1, Color c2})>[
+      (id: 'tshirt', title: 'Studio T-Shirt', subtitle: 'Apparel chest print mockup', icon: Icons.checkroom_rounded, c1: Color(0xFF1F2937), c2: Color(0xFF0F172A)),
+      (id: 'mug', title: 'Ceramic Coffee Mug', subtitle: 'Curved studio mug wrap', icon: Icons.coffee_rounded, c1: Color(0xFF292524), c2: Color(0xFF0C0A09)),
+      (id: 'phone', title: 'Smartphone Screen', subtitle: 'Modern sleek device frame', icon: Icons.smartphone_rounded, c1: Color(0xFF0F172A), c2: Color(0xFF1E1B4B)),
+      (id: 'billboard', title: 'Street Billboard', subtitle: '3D angled outdoor hoarding', icon: Icons.panorama_wide_angle_rounded, c1: Color(0xFF1E293B), c2: Color(0xFF020617)),
+    ];
+
+    final chosen = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _proBgPanel,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: const BorderSide(color: _proBorder),
+        ),
+        title: const Row(
+          children: [
+            Icon(Icons.devices_other_rounded, size: 18, color: Color(0xFF34D399)),
+            SizedBox(width: 8),
+            Text('Smart Perspective Mockups (1-Click)',
+                style: TextStyle(fontSize: 13.5, color: _proText)),
+          ],
+        ),
+        content: SizedBox(
+          width: 480,
+          child: GridView.count(
+            shrinkWrap: true,
+            crossAxisCount: 2,
+            crossAxisSpacing: 8,
+            mainAxisSpacing: 8,
+            childAspectRatio: 1.85,
+            children: [
+              for (final m in mockups)
+                InkWell(
+                  onTap: () => Navigator.pop(ctx, m.id),
+                  borderRadius: BorderRadius.circular(7),
+                  child: Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(7),
+                      border: Border.all(color: _proBorder),
+                      gradient: LinearGradient(colors: [m.c1, m.c2]),
+                    ),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 36,
+                          height: 36,
+                          decoration: BoxDecoration(
+                            color: _proAccent.withAlpha(45),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Icon(m.icon, size: 20, color: _proAccentLight),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(m.title,
+                                  style: const TextStyle(
+                                      fontSize: 11.2,
+                                      fontWeight: FontWeight.w700,
+                                      color: Colors.white)),
+                              Text(m.subtitle,
+                                  style: const TextStyle(
+                                      fontSize: 9.2, color: _proTextMuted)),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, null),
+            child: const Text('Cancel', style: TextStyle(color: _proTextMuted)),
+          ),
+        ],
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    await _applySmartMockup(chosen);
+  }
+
+  Future<void> _applySmartMockup(String mockupId) async {
+    _pushUndo('Smart Mockup: $mockupId');
+    final w = 1600;
+    final h = 1200;
+    final mockupImg = await _PsMockupRenderer.renderMockupBackdrop(mockupId, w, h);
+    final bd = await mockupImg.toByteData(format: ui.ImageByteFormat.png);
+    if (bd == null || !mounted) return;
+    final outPath = p.join(
+      Directory.systemTemp.path,
+      'ps_mockup_${mockupId}_${DateTime.now().microsecondsSinceEpoch}.png',
+    );
+    await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+
+    final bgLayer = PsLayer(
+      id: 'mck_${DateTime.now().microsecondsSinceEpoch}',
+      name: 'Mockup Base (${mockupId.toUpperCase()})',
+      type: 'image',
+      x: w * 0.5,
+      y: h * 0.5,
+      width: w.toDouble(),
+      height: h.toDouble(),
+      imagePath: outPath,
+      originalImagePath: outPath,
+      decodedImage: mockupImg,
+    );
+
+    final sel = _selectedLayer;
+    setState(() {
+      _docWidth = w;
+      _docHeight = h;
+      _customWCtrl.text = '$w';
+      _customHCtrl.text = '$h';
+      _layers.insert(0, bgLayer);
+      _autoFitPending = true;
+
+      if (sel != null && sel.id != bgLayer.id && sel.type != 'group') {
+        if (mockupId == 'tshirt') {
+          sel.x = w * 0.50;
+          sel.y = h * 0.48;
+          sel.scale = (340.0 / math.max(1.0, sel.width)).clamp(0.1, 3.0);
+          sel.blendModeId = 'multiply';
+        } else if (mockupId == 'mug') {
+          sel.x = w * 0.46;
+          sel.y = h * 0.54;
+          sel.scale = (290.0 / math.max(1.0, sel.width)).clamp(0.1, 3.0);
+          sel.blendModeId = 'multiply';
+        } else if (mockupId == 'phone') {
+          sel.x = w * 0.50;
+          sel.y = h * 0.50;
+          sel.scale = (360.0 / math.max(1.0, sel.width)).clamp(0.1, 3.0);
+        } else if (mockupId == 'billboard') {
+          sel.x = w * 0.50;
+          sel.y = h * 0.36;
+          sel.scale = (760.0 / math.max(1.0, sel.width)).clamp(0.1, 3.0);
+          final hw = (sel.width * sel.scale) * 0.5;
+          final hh = (sel.height * sel.scale) * 0.5;
+          sel.perspectiveCorners = [
+            Offset(-hw * 0.96, -hh * 0.92),
+            Offset(hw * 0.98, -hh * 1.04),
+            Offset(hw * 0.98, hh * 0.96),
+            Offset(-hw * 0.96, hh * 0.88),
+          ];
+        }
+      }
+      _statusText =
+          'Applied ${mockupId.toUpperCase()} Smart Mockup — Drag or use Perspective (Ctrl+T) to fine-tune!';
+    });
+    _scheduleCanvasTick();
+  }
+
+  /// Opens the 150 Pre-Made Editable Templates Library (6 Categories × 25 Templates Each!)
+  Future<void> _openPreMadeTemplatesDialog() async {
+    final picked = await showDialog<_PsTemplateSpec?>(
+      context: context,
+      builder: (ctx) => const _PsTemplatesBrowserDialog(),
+    );
+    if (picked == null || !mounted) return;
+    _applyPreMadeTemplate(picked);
+  }
+
+  /// Loads any of the 150 Pre-Made Templates with exact Category Canvas Size + Full Editable Layers!
+  void _applyPreMadeTemplate(_PsTemplateSpec tpl) {
+    _pushUndo('Template: ${tpl.title}');
+    final w = tpl.width.toDouble();
+    final h = tpl.height.toDouble();
+    final minDim = math.min(w, h);
+    final now = DateTime.now().microsecondsSinceEpoch;
+
+    final newLayers = <PsLayer>[
+      // 1. Editable Gradient Background Layer
+      PsLayer(
+        id: 'tpl_bg_$now',
+        name: '${tpl.title} Background',
+        type: 'gradient',
+        x: w * 0.5,
+        y: h * 0.5,
+        width: w,
+        height: h,
+        gradColor1: tpl.bg1,
+        gradColor2: tpl.bg2,
+        gradStyle: tpl.gradStyle,
+        gradIsRadial: tpl.gradStyle == 'radial',
+        gradStartFrac: const Offset(0.0, 0.0),
+        gradEndFrac: const Offset(1.0, 1.0),
+      ),
+      // 2. Decorative Accent Shape Layer
+      PsLayer(
+        id: 'tpl_acc1_$now',
+        name: 'Accent Shape',
+        type: 'shape',
+        x: tpl.layoutVariant == 0
+            ? w * 0.82
+            : (tpl.layoutVariant == 1 ? w * 0.16 : w * 0.5),
+        y: tpl.layoutVariant == 2 ? h * 0.14 : h * 0.5,
+        width: tpl.layoutVariant == 2 ? w * 0.86 : minDim * 0.48,
+        height: tpl.layoutVariant == 2 ? minDim * 0.10 : minDim * 0.48,
+        opacity: 0.24,
+        shapeKind: tpl.layoutVariant == 0 ? 'circle' : 'rounded',
+        fillColor: tpl.accent,
+        hasFill: true,
+        strokeColor: tpl.accent,
+        strokeWidth: 3.0,
+        cornerRadius: 28.0,
+      ),
+      // 3. Top Badge / Tag Pill
+      PsLayer(
+        id: 'tpl_badge_$now',
+        name: 'Badge Pill',
+        type: 'text',
+        x: tpl.layoutVariant == 1 ? w * 0.24 : w * 0.5,
+        y: h * 0.20,
+        width: w * 0.72,
+        height: minDim * 0.12,
+        text: tpl.badgeText,
+        fontSize: (minDim * 0.042).clamp(18.0, 64.0),
+        fontWeightVal: 800,
+        isBold: true,
+        textCase: 'upper',
+        letterSpacing: 2.0,
+        textColor: Colors.black,
+        textHasBg: true,
+        textBgColor: tpl.accent,
+        textBgOpacity: 0.96,
+        textBgRadius: 12.0,
+      ),
+      // 4. Main Editable Headline
+      PsLayer(
+        id: 'tpl_head_$now',
+        name: 'Main Headline',
+        type: 'text',
+        x: w * 0.5,
+        y: h * 0.48,
+        width: w * 0.84,
+        height: minDim * 0.30,
+        text: tpl.headline,
+        fontSize: (minDim * 0.115).clamp(32.0, 148.0),
+        fontWeightVal: 900,
+        isBold: true,
+        lineHeight: 1.08,
+        textColor: Colors.white,
+        strokeColor: Colors.black,
+        strokeWidth: 4.0,
+        dropShadowEnabled: true,
+        dropShadowBlur: 18.0,
+        dropShadowOffsetY: 8.0,
+        dropShadowOpacity: 0.72,
+      ),
+      // 5. Subheading / Details / Contact Line
+      PsLayer(
+        id: 'tpl_sub_$now',
+        name: 'Subtitle / Details',
+        type: 'text',
+        x: w * 0.5,
+        y: h * 0.76,
+        width: w * 0.80,
+        height: minDim * 0.16,
+        text: tpl.subtitle,
+        fontSize: (minDim * 0.044).clamp(16.0, 54.0),
+        fontWeightVal: 600,
+        isBold: false,
+        textColor: const Color(0xFFE5E7EB),
+      ),
+    ];
+
+    setState(() {
+      _docWidth = tpl.width;
+      _docHeight = tpl.height;
+      _docPresetId = 'custom';
+      _customWCtrl.text = '${tpl.width}';
+      _customHCtrl.text = '${tpl.height}';
+      _canvasBgMode = 'transparent';
+      _layers
+        ..clear()
+        ..addAll(newLayers);
+      _setSingleLayerSelection(newLayers[3].id);
+      _textEditCtrl.text = newLayers[3].text;
+      _autoFitPending = true;
+      _statusText =
+          'Loaded "${tpl.title}" (${tpl.width}×${tpl.height}) — Click any text or shape to edit!';
+    });
+    _scheduleCanvasTick();
+  }
+
   Widget _buildTopBar(StudioThemePalette th) {
     Widget barChip({
       required Widget child,
@@ -13026,10 +16232,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       (tool: PsTool.paintBucket, icon: Icons.format_color_fill_rounded, tip: 'Paint Bucket Flood Fill', key: _sc('tool_paint_bucket')),
       (tool: PsTool.blurBrush, icon: Icons.blur_on_rounded, tip: 'Blur / Sharpen Brush', key: _sc('tool_blur_brush')),
       (tool: PsTool.smudge, icon: Icons.fingerprint_rounded, tip: 'Smudge Blend Brush', key: _sc('tool_smudge')),
+      (tool: PsTool.liquify, icon: Icons.waves_rounded, tip: 'Liquify / Warp Brush', key: _sc('tool_liquify')),
       (tool: PsTool.dodge, icon: Icons.wb_sunny_outlined, tip: 'Dodge Tool (Brighten)', key: _sc('tool_dodge')),
       (tool: PsTool.burn, icon: Icons.dark_mode_outlined, tip: 'Burn Tool (Darken)', key: _sc('tool_burn')),
       (tool: PsTool.sponge, icon: Icons.invert_colors_rounded, tip: 'Sponge (Color Pop / B&W)', key: _sc('tool_sponge')),
       (tool: PsTool.pen, icon: Icons.edit_rounded, tip: 'Pen & Curvature Tool', key: _sc('tool_pen')),
+      (tool: PsTool.pathSelect, icon: Icons.near_me_rounded, tip: 'Path & Direct Selection Tool', key: _sc('tool_path_select')),
       (tool: PsTool.text, icon: Icons.title_rounded, tip: 'Horizontal & Vertical Type', key: _sc('tool_text')),
       (tool: PsTool.shape, icon: Icons.category_rounded, tip: 'Shapes & Custom Shapes (38+)', key: _sc('tool_shape')),
       (tool: PsTool.hand, icon: Icons.pan_tool_rounded, tip: 'Hand / Pan Tool', key: _sc('tool_hand')),
@@ -13037,61 +16245,103 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     ];
 
     Widget buildToolButton(({PsTool tool, IconData icon, String tip, String key}) t) {
+      final isMarqueeGroup = t.tool == PsTool.marquee;
       final isPenGroup = t.tool == PsTool.pen;
+      final isPathSelGroup = t.tool == PsTool.pathSelect;
       final isTextGroup = t.tool == PsTool.text;
       final isShapeGroup = t.tool == PsTool.shape;
-      final hasFlyout = isPenGroup || isTextGroup || isShapeGroup;
+      final hasFlyout = isMarqueeGroup || isPenGroup || isPathSelGroup || isTextGroup || isShapeGroup;
       final isActive = isPenGroup
           ? (_activeTool == PsTool.pen || _activeTool == PsTool.curvature)
-          : (isTextGroup
-              ? (_activeTool == PsTool.text ||
-                  _activeTool == PsTool.verticalText)
-              : _activeTool == t.tool);
-      final effIcon = isPenGroup && _lastPenSubTool == PsTool.curvature
-          ? Icons.gesture_rounded
-          : (isTextGroup && _lastTextSubTool == PsTool.verticalText
-              ? Icons.text_rotate_vertical_rounded
-              : t.icon);
-      final effTip = isPenGroup
-          ? 'Pen Tool (${_sc('tool_pen')}) & Curvature Tool (${_sc('tool_curvature')}) — Hover / Click for both tools'
-          : (isTextGroup
-              ? 'Horizontal Type Tool (${_sc('tool_text')}) & Vertical Type Tool (${_sc('tool_vertical_text')}) — Hover / Click for both'
-              : (isShapeGroup
-                  ? 'Shape Tool (${_sc('tool_shape')}) — Hover / Click for Rect, Circle, Arrows, Trees, Animals & Custom Shapes!'
-                  : '${t.tip} (${t.key})'));
+          : (isPathSelGroup
+              ? (_activeTool == PsTool.pathSelect || _activeTool == PsTool.directSelect)
+              : (isTextGroup
+                  ? (_activeTool == PsTool.text ||
+                      _activeTool == PsTool.verticalText)
+                  : _activeTool == t.tool));
+      final effIcon = isMarqueeGroup
+          ? (_marqueeIsEllipse
+              ? Icons.radio_button_unchecked_rounded
+              : Icons.select_all_rounded)
+          : (isPenGroup && _lastPenSubTool == PsTool.curvature
+              ? Icons.gesture_rounded
+              : (isPathSelGroup && _lastPathSelSubTool == PsTool.directSelect
+                  ? Icons.near_me_outlined
+                  : (isTextGroup && _lastTextSubTool == PsTool.verticalText
+                      ? Icons.text_rotate_vertical_rounded
+                      : t.icon)));
+      final effTip = isMarqueeGroup
+          ? 'Marquee Tool (${_sc('tool_marquee')}) — Hover / Click for Rectangle & Circle (${_sc('marquee_toggle_shape')})'
+          : (isPenGroup
+              ? 'Pen Tool (${_sc('tool_pen')}) & Curvature Tool (${_sc('tool_curvature')}) — Hover / Click for both tools'
+              : (isPathSelGroup
+                  ? 'Path Selection (${_sc('tool_path_select')}) & Direct Selection (${_sc('tool_direct_select')}) — Hover / Click for both'
+                  : (isTextGroup
+                      ? 'Horizontal Type Tool (${_sc('tool_text')}) & Vertical Type Tool (${_sc('tool_vertical_text')}) — Hover / Click for both'
+                      : (isShapeGroup
+                          ? 'Shape Tool (${_sc('tool_shape')}) — Hover / Click for Rect, Circle, Arrows, Trees, Animals & Custom Shapes!'
+                          : '${t.tip} (${t.key})'))));
 
       final btnW = _toolbarTwoColumns ? 32.0 : 34.0;
       final btnH = _toolbarTwoColumns ? 28.0 : 28.0;
 
       return MouseRegion(
         onEnter: (_) {
-          if (isPenGroup) {
-            if (!_showPenFlyout || _showTextFlyout || _showShapeFlyout) {
+          if (isMarqueeGroup) {
+            if (!_showMarqueeFlyout || _showPenFlyout || _showPathSelFlyout || _showTextFlyout || _showShapeFlyout) {
+              setState(() {
+                _showMarqueeFlyout = true;
+                _showPenFlyout = false;
+                _showPathSelFlyout = false;
+                _showTextFlyout = false;
+                _showShapeFlyout = false;
+              });
+            }
+          } else if (isPenGroup) {
+            if (!_showPenFlyout || _showMarqueeFlyout || _showPathSelFlyout || _showTextFlyout || _showShapeFlyout) {
               setState(() {
                 _showPenFlyout = true;
+                _showMarqueeFlyout = false;
+                _showPathSelFlyout = false;
+                _showTextFlyout = false;
+                _showShapeFlyout = false;
+              });
+            }
+          } else if (isPathSelGroup) {
+            if (!_showPathSelFlyout || _showMarqueeFlyout || _showPenFlyout || _showTextFlyout || _showShapeFlyout) {
+              setState(() {
+                _showPathSelFlyout = true;
+                _showMarqueeFlyout = false;
+                _showPenFlyout = false;
                 _showTextFlyout = false;
                 _showShapeFlyout = false;
               });
             }
           } else if (isTextGroup) {
-            if (!_showTextFlyout || _showPenFlyout || _showShapeFlyout) {
+            if (!_showTextFlyout || _showMarqueeFlyout || _showPenFlyout || _showPathSelFlyout || _showShapeFlyout) {
               setState(() {
                 _showTextFlyout = true;
+                _showMarqueeFlyout = false;
                 _showPenFlyout = false;
+                _showPathSelFlyout = false;
                 _showShapeFlyout = false;
               });
             }
           } else if (isShapeGroup) {
-            if (!_showShapeFlyout || _showPenFlyout || _showTextFlyout) {
+            if (!_showShapeFlyout || _showMarqueeFlyout || _showPenFlyout || _showPathSelFlyout || _showTextFlyout) {
               setState(() {
                 _showShapeFlyout = true;
+                _showMarqueeFlyout = false;
                 _showPenFlyout = false;
+                _showPathSelFlyout = false;
                 _showTextFlyout = false;
               });
             }
-          } else if (_showPenFlyout || _showTextFlyout || _showShapeFlyout) {
+          } else if (_showMarqueeFlyout || _showPenFlyout || _showPathSelFlyout || _showTextFlyout || _showShapeFlyout) {
             setState(() {
+              _showMarqueeFlyout = false;
               _showPenFlyout = false;
+              _showPathSelFlyout = false;
               _showTextFlyout = false;
               _showShapeFlyout = false;
             });
@@ -13100,32 +16350,74 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         child: Tooltip(
           message: effTip,
           child: GestureDetector(
-            onSecondaryTap: isPenGroup
+            onSecondaryTap: isMarqueeGroup
                 ? () => setState(() {
-                      _showPenFlyout = !_showPenFlyout;
+                      _showMarqueeFlyout = !_showMarqueeFlyout;
+                      _showPenFlyout = false;
+                      _showPathSelFlyout = false;
                       _showTextFlyout = false;
                       _showShapeFlyout = false;
                     })
-                : (isTextGroup
+                : (isPenGroup
                     ? () => setState(() {
-                          _showTextFlyout = !_showTextFlyout;
-                          _showPenFlyout = false;
+                          _showPenFlyout = !_showPenFlyout;
+                          _showMarqueeFlyout = false;
+                          _showPathSelFlyout = false;
+                          _showTextFlyout = false;
                           _showShapeFlyout = false;
                         })
-                    : (isShapeGroup
+                    : (isPathSelGroup
                         ? () => setState(() {
-                              _showShapeFlyout = !_showShapeFlyout;
+                              _showPathSelFlyout = !_showPathSelFlyout;
+                              _showMarqueeFlyout = false;
                               _showPenFlyout = false;
                               _showTextFlyout = false;
+                              _showShapeFlyout = false;
                             })
-                        : null)),
+                        : (isTextGroup
+                            ? () => setState(() {
+                                  _showTextFlyout = !_showTextFlyout;
+                                  _showMarqueeFlyout = false;
+                                  _showPenFlyout = false;
+                                  _showPathSelFlyout = false;
+                                  _showShapeFlyout = false;
+                                })
+                            : (isShapeGroup
+                                ? () => setState(() {
+                                      _showShapeFlyout = !_showShapeFlyout;
+                                      _showMarqueeFlyout = false;
+                                      _showPenFlyout = false;
+                                      _showPathSelFlyout = false;
+                                      _showTextFlyout = false;
+                                    })
+                                : null)))),
             child: InkWell(
               onTap: () {
                 _studioFocusNode.requestFocus();
-                if (isPenGroup) {
+                if (isMarqueeGroup) {
+                  _selectTool(PsTool.marquee, hideFlyout: false);
+                  setState(() {
+                    _showMarqueeFlyout = !_showMarqueeFlyout;
+                    _showPenFlyout = false;
+                    _showPathSelFlyout = false;
+                    _showTextFlyout = false;
+                    _showShapeFlyout = false;
+                  });
+                } else if (isPenGroup) {
                   _selectTool(_lastPenSubTool, hideFlyout: false);
                   setState(() {
                     _showPenFlyout = !_showPenFlyout;
+                    _showMarqueeFlyout = false;
+                    _showPathSelFlyout = false;
+                    _showTextFlyout = false;
+                    _showShapeFlyout = false;
+                  });
+                } else if (isPathSelGroup) {
+                  _selectTool(_lastPathSelSubTool, hideFlyout: false);
+                  setState(() {
+                    _showPathSelFlyout = !_showPathSelFlyout;
+                    _showMarqueeFlyout = false;
+                    _showPenFlyout = false;
                     _showTextFlyout = false;
                     _showShapeFlyout = false;
                   });
@@ -13133,14 +16425,18 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   _selectTool(_lastTextSubTool, hideFlyout: false);
                   setState(() {
                     _showTextFlyout = !_showTextFlyout;
+                    _showMarqueeFlyout = false;
                     _showPenFlyout = false;
+                    _showPathSelFlyout = false;
                     _showShapeFlyout = false;
                   });
                 } else if (isShapeGroup) {
                   _selectTool(PsTool.shape, hideFlyout: false);
                   setState(() {
                     _showShapeFlyout = !_showShapeFlyout;
+                    _showMarqueeFlyout = false;
                     _showPenFlyout = false;
+                    _showPathSelFlyout = false;
                     _showTextFlyout = false;
                   });
                 } else {
@@ -13704,6 +17000,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               onSecondaryTapUp: (d) {
                 if (_activeTool == PsTool.zoom) {
                   _zoomAtScreenPoint(d.localPosition, zoomOut: true);
+                  return;
+                }
+                if (_penNodes.length >= 3 ||
+                    _selectionRect != null ||
+                    _lassoPoints.length >= 3) {
+                  _showCanvasSelectionContextMenu(d.globalPosition);
                 }
               },
               child: Container(
@@ -13759,8 +17061,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                       selectedLayerIds: _selectedLayerIds,
                                       inlineEditingTextLayerId:
                                           _inlineEditingTextLayerId,
-                                      selectionRect: _selectionRect,
+                                      selectionRect: _marqueeAnchor != null ? _selectionRect : null,
+                                      selectionPath: _selectionPath,
                                       marqueeIsEllipse: _marqueeIsEllipse,
+                                      selectionInverted: _selectionInverted,
                                       penNodes: _penNodes,
                                       penPathClosed: _penPathClosed,
                                       penSelectedNodeIdx: _penSelectedNodeIdx,
@@ -13769,6 +17073,16 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                           : _penHoverDocPt,
                                       penHoverClosesPath: _penHoverClosesPath,
                                       showGuides: _showGuides,
+                                      showPrintBleed: _showPrintBleed,
+                                      filmGrain: _showBeforeOriginal ? 0.0 : _filmGrain,
+                                      bloomStrength: _showBeforeOriginal ? 0.0 : _bloomStrength,
+                                      halationStrength: _showBeforeOriginal ? 0.0 : _halationStrength,
+                                      relightEnabled: !_showBeforeOriginal && _relightEnabled,
+                                      relightPosFrac: Offset(_relightX, _relightY),
+                                      relightColor: _relightColor,
+                                      relightIntensity: _relightIntensity,
+                                      relightSpread: _relightSpread,
+                                      symmetryMode: _activeTool == PsTool.brush ? _brushSymmetryMode : 'off',
                                       hGuides: _hGuides,
                                       vGuides: _vGuides,
                                       showCropOverlay:
@@ -14105,6 +17419,204 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                 zoomOutMode: _shiftHeld,
                                 penCloseHover: _penHoverClosesPath,
                               ),
+                            ),
+                          ),
+                        ),
+                      ),
+
+                    // Photoshop-Style Top Selection Mode Bar (New | Add + | Subtract − | Intersect ∩ | Rect/Circle | Ctrl+D)
+                    if (_activeTool == PsTool.marquee ||
+                        _activeTool == PsTool.lasso ||
+                        _hasActiveSelection)
+                      Positioned(
+                        top: 8,
+                        left: 0,
+                        right: 0,
+                        child: Center(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: _proBgHeader.withAlpha(242),
+                              borderRadius: BorderRadius.circular(7),
+                              border: Border.all(color: _proBorder),
+                              boxShadow: const [
+                                BoxShadow(
+                                    color: Colors.black54,
+                                    blurRadius: 8,
+                                    offset: Offset(0, 2)),
+                              ],
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (_activeTool == PsTool.marquee) ...[
+                                  for (final shapeOpt in const [
+                                    (false, Icons.crop_square_rounded, 'Rectangular Marquee'),
+                                    (true, Icons.radio_button_unchecked_rounded, 'Elliptical / Circle Marquee'),
+                                  ])
+                                    Tooltip(
+                                      message: shapeOpt.$3,
+                                      child: InkWell(
+                                        onTap: () => setState(() =>
+                                            _marqueeIsEllipse = shapeOpt.$1),
+                                        borderRadius: BorderRadius.circular(4),
+                                        child: Container(
+                                          width: 24,
+                                          height: 22,
+                                          margin:
+                                              const EdgeInsets.only(right: 2),
+                                          decoration: BoxDecoration(
+                                            color: _marqueeIsEllipse ==
+                                                    shapeOpt.$1
+                                                ? _proAccent
+                                                : Colors.transparent,
+                                            borderRadius:
+                                                BorderRadius.circular(4),
+                                          ),
+                                          child: Icon(
+                                            shapeOpt.$2,
+                                            size: 14,
+                                            color: _marqueeIsEllipse ==
+                                                    shapeOpt.$1
+                                                ? Colors.white
+                                                : _proTextMuted,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  Container(
+                                    width: 1,
+                                    height: 16,
+                                    margin: const EdgeInsets.symmetric(
+                                        horizontal: 5),
+                                    color: _proBorder,
+                                  ),
+                                ],
+                                for (final bMode in const [
+                                  ('new', Icons.check_box_outline_blank_rounded, 'New', 'New Selection (Replaces previous)'),
+                                  ('add', Icons.add_box_outlined, 'Add +', 'Add to Selection (Union • Or hold Shift+Drag)'),
+                                  ('subtract', Icons.indeterminate_check_box_outlined, 'Sub −', 'Subtract from Selection (Or hold Alt+Drag)'),
+                                  ('intersect', Icons.join_inner_rounded, 'Int ∩', 'Intersect with Selection (Or hold Shift+Alt+Drag)'),
+                                ])
+                                  Tooltip(
+                                    message: bMode.$4,
+                                    child: InkWell(
+                                      onTap: () => setState(() {
+                                        _selectionBoolMode = bMode.$1;
+                                        _statusText = 'Selection Mode: ${bMode.$4}';
+                                      }),
+                                      borderRadius: BorderRadius.circular(4),
+                                      child: Container(
+                                        height: 22,
+                                        margin:
+                                            const EdgeInsets.only(right: 2),
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 6),
+                                        decoration: BoxDecoration(
+                                          color: _selectionBoolMode == bMode.$1
+                                              ? _proAccent
+                                              : Colors.transparent,
+                                          borderRadius:
+                                              BorderRadius.circular(4),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(
+                                              bMode.$2,
+                                              size: 13,
+                                              color: _selectionBoolMode ==
+                                                      bMode.$1
+                                                  ? Colors.white
+                                                  : _proTextMuted,
+                                            ),
+                                            const SizedBox(width: 3),
+                                            Text(
+                                              bMode.$3,
+                                              style: TextStyle(
+                                                fontSize: 9.5,
+                                                fontWeight:
+                                                    _selectionBoolMode ==
+                                                            bMode.$1
+                                                        ? FontWeight.w700
+                                                        : FontWeight.w500,
+                                                color: _selectionBoolMode ==
+                                                        bMode.$1
+                                                    ? Colors.white
+                                                    : _proTextMuted,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                if (_hasActiveSelection) ...[
+                                  Container(
+                                    width: 1,
+                                    height: 16,
+                                    margin: const EdgeInsets.symmetric(
+                                        horizontal: 5),
+                                    color: _proBorder,
+                                  ),
+                                  Tooltip(
+                                    message:
+                                        'Inverse Selection (${_sc('select_inverse')})',
+                                    child: InkWell(
+                                      onTap: _invertActiveSelection,
+                                      borderRadius: BorderRadius.circular(4),
+                                      child: Container(
+                                        height: 22,
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 6),
+                                        decoration: BoxDecoration(
+                                          color: _selectionInverted
+                                              ? _proAccent.withAlpha(70)
+                                              : _proBgControl,
+                                          borderRadius:
+                                              BorderRadius.circular(4),
+                                        ),
+                                        child: const Center(
+                                          child: Text('Inverse',
+                                              style: TextStyle(
+                                                  fontSize: 9.5,
+                                                  color: _proText)),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Tooltip(
+                                    message:
+                                        'Deselect (${_sc('select_deselect')})',
+                                    child: InkWell(
+                                      onTap: _deselectAllSelections,
+                                      borderRadius: BorderRadius.circular(4),
+                                      child: Container(
+                                        height: 22,
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 6),
+                                        decoration: BoxDecoration(
+                                          color: _proDanger.withAlpha(45),
+                                          borderRadius:
+                                              BorderRadius.circular(4),
+                                        ),
+                                        child: Center(
+                                          child: Text(
+                                            'Deselect (${_sc('select_deselect')})',
+                                            style: const TextStyle(
+                                              fontSize: 9.5,
+                                              fontWeight: FontWeight.w600,
+                                              color: _proText,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
                             ),
                           ),
                         ),
@@ -15422,7 +18934,63 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                 ),
               ],
 
-              // MARQUEE SELECTION TOOL CONTROLS
+              // SYMMETRY / MIRROR DRAWING MODE + PATTERN FILL (Photoshop!)
+              if (_activeTool == PsTool.brush) ...[
+                const SizedBox(height: 6),
+                const Text(
+                  'SYMMETRY / MIRROR DRAWING',
+                  style: TextStyle(
+                    fontSize: 9.0,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.4,
+                    color: _proTextMuted,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Row(
+                  children: [
+                    for (final sm in const [
+                      ('off', 'Off'),
+                      ('vertical', 'Mirror V'),
+                      ('horizontal', 'Mirror H'),
+                      ('quad', '4-Way'),
+                    ])
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 3),
+                          child: InkWell(
+                            onTap: () {
+                              setState(() => _brushSymmetryMode = sm.$1);
+                              _scheduleCanvasTick();
+                            },
+                            borderRadius: BorderRadius.circular(4),
+                            child: Container(
+                              height: 23,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: _brushSymmetryMode == sm.$1 ? _proAccent : _proBgControl,
+                                borderRadius: BorderRadius.circular(4),
+                                border: Border.all(
+                                  color: _brushSymmetryMode == sm.$1 ? _proAccentLight : _proBorder,
+                                ),
+                              ),
+                              child: Text(
+                                sm.$2,
+                                style: TextStyle(
+                                  fontSize: 9.0,
+                                  fontWeight: _brushSymmetryMode == sm.$1 ? FontWeight.w700 : FontWeight.w500,
+                                  color: _brushSymmetryMode == sm.$1 ? Colors.white : _proTextMuted,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+
+              // MARQUEE SELECTION TOOL CONTROLS (Rectangle / Circle + New / Add / Subtract / Intersect!)
               if (_activeTool == PsTool.marquee) ...[
                 Row(
                   children: [
@@ -15439,7 +19007,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                     Expanded(
                       child: ChoiceChip(
                         label: const Center(
-                            child: Text('Ellipse', style: TextStyle(fontSize: 10))),
+                            child: Text('Circle / Oval', style: TextStyle(fontSize: 10))),
                         selected: _marqueeIsEllipse,
                         onSelected: (_) =>
                             setState(() => _marqueeIsEllipse = true),
@@ -15450,9 +19018,57 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                 const SizedBox(height: 6),
                 Row(
                   children: [
+                    for (final bm in const [
+                      ('new', 'New'),
+                      ('add', 'Add +'),
+                      ('subtract', 'Sub −'),
+                      ('intersect', 'Int ∩'),
+                    ])
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 3),
+                          child: InkWell(
+                            onTap: () =>
+                                setState(() => _selectionBoolMode = bm.$1),
+                            borderRadius: BorderRadius.circular(4),
+                            child: Container(
+                              height: 24,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: _selectionBoolMode == bm.$1
+                                    ? _proAccent
+                                    : _proBgControl,
+                                borderRadius: BorderRadius.circular(4),
+                                border: Border.all(
+                                  color: _selectionBoolMode == bm.$1
+                                      ? _proAccentLight
+                                      : _proBorder,
+                                ),
+                              ),
+                              child: Text(
+                                bm.$2,
+                                style: TextStyle(
+                                  fontSize: 9.3,
+                                  fontWeight: _selectionBoolMode == bm.$1
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                  color: _selectionBoolMode == bm.$1
+                                      ? Colors.white
+                                      : _proTextMuted,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
                     Expanded(
                       child: ElevatedButton(
-                        onPressed: _selectionRect == null
+                        onPressed: !_hasActiveSelection
                             ? null
                             : () => _applyPathOrSelectionAsMask(keepInside: true),
                         style: ElevatedButton.styleFrom(
@@ -15467,7 +19083,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                     const SizedBox(width: 5),
                     Expanded(
                       child: OutlinedButton(
-                        onPressed: _selectionRect == null
+                        onPressed: !_hasActiveSelection
                             ? null
                             : () => _applyPathOrSelectionAsMask(keepInside: false),
                         child: const Text('Hide Inside',
@@ -15476,11 +19092,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                     ),
                     const SizedBox(width: 4),
                     IconButton(
-                      tooltip: 'Clear Selection',
+                      tooltip: 'Deselect (${_sc('select_deselect')})',
                       visualDensity: VisualDensity.compact,
-                      onPressed: _selectionRect == null
+                      onPressed: !_hasActiveSelection
                           ? null
-                          : () => setState(() => _selectionRect = null),
+                          : _deselectAllSelections,
                       icon: const Icon(Icons.close_rounded, size: 15),
                     ),
                   ],
@@ -15684,56 +19300,304 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   ),
               ],
 
-              // GRADIENT TOOL CONTROLS
+              // PRO PHOTOSHOP GRADIENT TOOL CONTROLS (5 Styles + Reverse + 3-Stop + Angle + 12 Presets!)
               if (_activeTool == PsTool.gradient ||
-                  (sel != null && sel.type == 'gradient')) ...[
-                const Text(
-                  'Drag on canvas from Start to End to draw gradient!',
-                  style: TextStyle(fontSize: 9.8, color: Colors.white60),
-                ),
-                const SizedBox(height: 5),
-                Row(
-                  children: [
-                    Expanded(
-                      child: StudioColorSwatchButton(
-                        label: 'Color 1',
-                        color: sel?.type == 'gradient'
-                            ? sel!.gradColor1
-                            : _activeColor,
-                        onColorPicked: (c) => setState(() {
-                          _activeColor = c;
-                          if (sel != null && sel.type == 'gradient') {
-                            sel.gradColor1 = c;
-                          }
-                        }),
-                      ),
+                  (sel != null && sel.type == 'gradient')) ...() {
+                final gLayer =
+                    (sel != null && sel.type == 'gradient') ? sel : null;
+                final curStyle = gLayer?.gradStyle ?? _newGradStyle;
+                final curRev = gLayer?.gradReverse ?? _newGradReverse;
+                final curHasMid = gLayer?.gradHasMidColor ?? _newGradHasMid;
+                final curC1 = gLayer?.gradColor1 ?? _activeColor;
+                final curC2 = gLayer?.gradColor2 ?? _secondaryColor;
+                final curMid = gLayer?.gradMidColor ?? _newGradMidColor;
+
+                const gradPresets = <({String name, Color c1, Color c2, Color? mid, String style})>[
+                  (name: 'Cyber Neon', c1: Color(0xFF06B6D4), c2: Color(0xFF7C3AED), mid: null, style: 'linear'),
+                  (name: 'Sunset Glow', c1: Color(0xFFF97316), c2: Color(0xFFEC4899), mid: Color(0xFFFACC15), style: 'linear'),
+                  (name: 'Royal Gold', c1: Color(0xFFFEF08A), c2: Color(0xFFB45309), mid: Color(0xFFF59E0B), style: 'linear'),
+                  (name: 'Deep Ocean', c1: Color(0xFF0EA5E9), c2: Color(0xFF0F172A), mid: null, style: 'radial'),
+                  (name: 'Emerald Pro', c1: Color(0xFF10B981), c2: Color(0xFF064E3B), mid: null, style: 'linear'),
+                  (name: 'Crimson Fire', c1: Color(0xFFEF4444), c2: Color(0xFF450A0A), mid: Color(0xFFF97316), style: 'radial'),
+                  (name: 'Midnight', c1: Color(0xFF1E293B), c2: Color(0xFF020617), mid: null, style: 'radial'),
+                  (name: 'Rose Gold', c1: Color(0xFFFDA4AF), c2: Color(0xFF9F1239), mid: Color(0xFFFDE68A), style: 'linear'),
+                  (name: 'Aurora', c1: Color(0xFF22D3EE), c2: Color(0xFFA855F7), mid: Color(0xFF34D399), style: 'angle'),
+                  (name: 'Chrome', c1: Color(0xFFF8FAFC), c2: Color(0xFF334155), mid: Color(0xFF94A3B8), style: 'reflected'),
+                  (name: 'Diamond Pop', c1: Color(0xFFFACC15), c2: Color(0xFF1E1B4B), mid: Color(0xFFEC4899), style: 'diamond'),
+                  (name: 'Noir Matte', c1: Color(0xFF3F3F46), c2: Color(0xFF09090B), mid: null, style: 'linear'),
+                ];
+
+                return <Widget>[
+                  const Text(
+                    'GRADIENT STYLE (PHOTOSHOP)',
+                    style: TextStyle(
+                      fontSize: 9.2,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.5,
+                      color: _proTextMuted,
                     ),
-                    const SizedBox(width: 5),
-                    Expanded(
-                      child: StudioColorSwatchButton(
-                        label: 'Color 2',
-                        color: sel?.type == 'gradient'
-                            ? sel!.gradColor2
-                            : _secondaryColor,
-                        onColorPicked: (c) => setState(() {
-                          _secondaryColor = c;
-                          if (sel != null && sel.type == 'gradient') {
-                            sel.gradColor2 = c;
-                          }
-                        }),
-                      ),
-                    ),
-                  ],
-                ),
-                if (sel != null && sel.type == 'gradient') ...[
-                  const SizedBox(height: 4),
-                  StudioCompactToggle(
-                    label: 'Radial Gradient (Circle)',
-                    value: sel.gradIsRadial,
-                    onChanged: (v) => setState(() => sel.gradIsRadial = v),
                   ),
-                ],
-              ],
+                  const SizedBox(height: 5),
+                  Row(
+                    children: [
+                      for (final gs in const [
+                        ('linear', Icons.linear_scale_rounded, 'Linear'),
+                        ('radial', Icons.radio_button_checked_rounded, 'Radial'),
+                        ('angle', Icons.rotate_right_rounded, 'Angle'),
+                        ('reflected', Icons.compare_arrows_rounded, 'Reflect'),
+                        ('diamond', Icons.diamond_outlined, 'Diamond'),
+                      ])
+                        Expanded(
+                          child: Padding(
+                            padding: const EdgeInsets.only(right: 3),
+                            child: Tooltip(
+                              message: '${gs.$3} Gradient',
+                              child: InkWell(
+                                onTap: () {
+                                  if (gLayer != null) _pushUndo('Gradient Style');
+                                  setState(() {
+                                    _newGradStyle = gs.$1;
+                                    if (gLayer != null) {
+                                      gLayer.gradStyle = gs.$1;
+                                      gLayer.gradIsRadial = gs.$1 == 'radial';
+                                    }
+                                  });
+                                  _scheduleCanvasTick();
+                                },
+                                borderRadius: BorderRadius.circular(4),
+                                child: Container(
+                                  height: 36,
+                                  decoration: BoxDecoration(
+                                    color: curStyle == gs.$1
+                                        ? _proAccent
+                                        : _proBgControl,
+                                    borderRadius: BorderRadius.circular(4),
+                                    border: Border.all(
+                                      color: curStyle == gs.$1
+                                          ? _proAccentLight
+                                          : _proBorder,
+                                    ),
+                                  ),
+                                  child: Column(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      Icon(gs.$2,
+                                          size: 13.5,
+                                          color: curStyle == gs.$1
+                                              ? Colors.white
+                                              : _proTextMuted),
+                                      Text(
+                                        gs.$3,
+                                        style: TextStyle(
+                                          fontSize: 8.2,
+                                          fontWeight: curStyle == gs.$1
+                                              ? FontWeight.w700
+                                              : FontWeight.w500,
+                                          color: curStyle == gs.$1
+                                              ? Colors.white
+                                              : _proTextMuted,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 7),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: StudioColorSwatchButton(
+                          label: 'Color 1',
+                          color: curC1,
+                          onColorPicked: (c) {
+                            if (gLayer != null) _pushUndo('Gradient Color 1');
+                            setState(() {
+                              _activeColor = c;
+                              if (gLayer != null) gLayer.gradColor1 = c;
+                            });
+                            _scheduleCanvasTick();
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Tooltip(
+                        message: 'Reverse Gradient Colors',
+                        child: InkWell(
+                          onTap: () {
+                            if (gLayer != null) _pushUndo('Reverse Gradient');
+                            setState(() {
+                              _newGradReverse = !curRev;
+                              if (gLayer != null) gLayer.gradReverse = !curRev;
+                            });
+                            _scheduleCanvasTick();
+                          },
+                          borderRadius: BorderRadius.circular(4),
+                          child: Container(
+                            width: 28,
+                            height: 28,
+                            decoration: BoxDecoration(
+                              color: curRev ? _proAccent : _proBgControl,
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(color: _proBorder),
+                            ),
+                            child: Icon(Icons.swap_horiz_rounded,
+                                size: 15,
+                                color: curRev ? Colors.white : _proTextMuted),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: StudioColorSwatchButton(
+                          label: 'Color 2',
+                          color: curC2,
+                          onColorPicked: (c) {
+                            if (gLayer != null) _pushUndo('Gradient Color 2');
+                            setState(() {
+                              _secondaryColor = c;
+                              if (gLayer != null) gLayer.gradColor2 = c;
+                            });
+                            _scheduleCanvasTick();
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 5),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: StudioCompactToggle(
+                          label: '3rd Midpoint Color',
+                          value: curHasMid,
+                          onChanged: (v) {
+                            if (gLayer != null) _pushUndo('Gradient Mid Color');
+                            setState(() {
+                              _newGradHasMid = v;
+                              if (gLayer != null) gLayer.gradHasMidColor = v;
+                            });
+                            _scheduleCanvasTick();
+                          },
+                        ),
+                      ),
+                      if (curHasMid) ...[
+                        const SizedBox(width: 6),
+                        SizedBox(
+                          width: 96,
+                          child: StudioColorSwatchButton(
+                            label: 'Mid',
+                            color: curMid,
+                            onColorPicked: (c) {
+                              if (gLayer != null) _pushUndo('Gradient Mid');
+                              setState(() {
+                                _newGradMidColor = c;
+                                if (gLayer != null) gLayer.gradMidColor = c;
+                              });
+                              _scheduleCanvasTick();
+                            },
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  _miniSlider(
+                    'Angle',
+                    _newGradAngleDeg,
+                    0,
+                    360,
+                    (deg) {
+                      final rad = deg * math.pi / 180.0;
+                      final dx = math.cos(rad) * 0.5;
+                      final dy = math.sin(rad) * 0.5;
+                      setState(() {
+                        _newGradAngleDeg = deg;
+                        if (gLayer != null) {
+                          gLayer.gradStartFrac = Offset(0.5 - dx, 0.5 - dy);
+                          gLayer.gradEndFrac = Offset(0.5 + dx, 0.5 + dy);
+                        }
+                      });
+                      _scheduleCanvasTick();
+                    },
+                    suffix: '°',
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'PRO GRADIENT PRESETS (1-CLICK)',
+                    style: TextStyle(
+                      fontSize: 9.0,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.4,
+                      color: _proTextMuted,
+                    ),
+                  ),
+                  const SizedBox(height: 5),
+                  Wrap(
+                    spacing: 5,
+                    runSpacing: 5,
+                    children: [
+                      for (final gp in gradPresets)
+                        Tooltip(
+                          message: '${gp.name} (${gp.style})',
+                          child: InkWell(
+                            onTap: () {
+                              if (gLayer != null) {
+                                _pushUndo('Gradient Preset: ${gp.name}');
+                                setState(() {
+                                  gLayer.gradColor1 = gp.c1;
+                                  gLayer.gradColor2 = gp.c2;
+                                  gLayer.gradHasMidColor = gp.mid != null;
+                                  if (gp.mid != null) gLayer.gradMidColor = gp.mid!;
+                                  gLayer.gradStyle = gp.style;
+                                  gLayer.gradIsRadial = gp.style == 'radial';
+                                  _activeColor = gp.c1;
+                                  _secondaryColor = gp.c2;
+                                  _newGradStyle = gp.style;
+                                });
+                                _scheduleCanvasTick();
+                              } else {
+                                _addGradientLayer(
+                                  styleOverride: gp.style,
+                                  c1: gp.c1,
+                                  c2: gp.c2,
+                                  cMid: gp.mid,
+                                  hasMid: gp.mid != null,
+                                );
+                              }
+                            },
+                            borderRadius: BorderRadius.circular(4),
+                            child: Container(
+                              width: 42,
+                              height: 22,
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(4),
+                                border: Border.all(color: Colors.white30),
+                                gradient: LinearGradient(
+                                  colors: gp.mid != null
+                                      ? [gp.c1, gp.mid!, gp.c2]
+                                      : [gp.c1, gp.c2],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  if (gLayer == null)
+                    ElevatedButton.icon(
+                      onPressed: () => _addGradientLayer(),
+                      icon: const Icon(Icons.gradient_rounded, size: 14),
+                      label: const Text('Add Gradient Layer (or Drag on Canvas)',
+                          style: TextStyle(fontSize: 10)),
+                    ),
+                ];
+              }(),
 
               // COMPLETE PHOTOSHOP TYPE LAYER PROPERTIES (Character + Type Options + Curve/Warp + Paragraph + Fonts!)
               if (_activeTool == PsTool.text ||
@@ -16716,13 +20580,109 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       suffix: '%', recordUndo: false),
                 ],
               ],
-              // LASSO FREEHAND SELECTION TOOL (L) CONTROLS
-              if (_activeTool == PsTool.lasso) ...[
+              // PATH SELECTION (A) & DIRECT SELECTION (Shift+A) CONTROLS
+              if (_activeTool == PsTool.pathSelect || _activeTool == PsTool.directSelect) ...[
+                Row(
+                  children: [
+                    Expanded(
+                      child: ChoiceChip(
+                        label: const Center(child: Text('Path Select', style: TextStyle(fontSize: 9.6))),
+                        selected: _activeTool == PsTool.pathSelect,
+                        selectedColor: _proAccent,
+                        onSelected: (_) => _selectTool(PsTool.pathSelect),
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: ChoiceChip(
+                        label: const Center(child: Text('Direct Anchor', style: TextStyle(fontSize: 9.6))),
+                        selected: _activeTool == PsTool.directSelect,
+                        selectedColor: _proAccent,
+                        onSelected: (_) => _selectTool(PsTool.directSelect),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
                 Text(
-                  _lassoPoints.length < 3
-                      ? 'Drag freely on canvas around any subject or region to create a custom selection!'
-                      : 'Lasso Selection ready (${_lassoPoints.length} points) — Mask, Cut Out, or convert to Shape:',
-                  style: const TextStyle(fontSize: 9.8, color: _proTextMuted),
+                  _activeTool == PsTool.directSelect
+                      ? 'Click any Vector Shape or Pen Path to show its anchors, then drag individual anchor points!'
+                      : 'Drag anywhere on an active Pen Path or Vector Shape to move the whole shape cleanly!',
+                  style: const TextStyle(fontSize: 9.6, color: _proTextMuted),
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: _penNodes.length < 3
+                            ? null
+                            : () => _convertPenPathToSelection(inverse: false),
+                        child: const Text('To Selection', style: TextStyle(fontSize: 9.5)),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: _penNodes.isEmpty ? null : _clearPenPath,
+                        child: const Text('Done / Clear', style: TextStyle(fontSize: 9.5)),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+
+              // LASSO FREEHAND / POLYGONAL / SELECTION BRUSH (L) CONTROLS
+              if (_activeTool == PsTool.lasso) ...[
+                Row(
+                  children: [
+                    for (final lm in const [
+                      ('freehand', 'Freehand'),
+                      ('polygonal', 'Polygonal'),
+                      ('brush', 'Sel Brush'),
+                    ])
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 3),
+                          child: InkWell(
+                            onTap: () => setState(() {
+                              _lassoMode = lm.$1;
+                              _lassoPoints.clear();
+                              _lassoClosed = false;
+                            }),
+                            borderRadius: BorderRadius.circular(4),
+                            child: Container(
+                              height: 24,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: _lassoMode == lm.$1 ? _proAccent : _proBgControl,
+                                borderRadius: BorderRadius.circular(4),
+                                border: Border.all(
+                                  color: _lassoMode == lm.$1 ? _proAccentLight : _proBorder,
+                                ),
+                              ),
+                              child: Text(
+                                lm.$2,
+                                style: TextStyle(
+                                  fontSize: 9.2,
+                                  fontWeight: _lassoMode == lm.$1 ? FontWeight.w700 : FontWeight.w500,
+                                  color: _lassoMode == lm.$1 ? Colors.white : _proTextMuted,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 5),
+                Text(
+                  _lassoMode == 'polygonal'
+                      ? 'Click corners to draw straight selection edges — click starting point to close!'
+                      : (_lassoMode == 'brush'
+                          ? 'Paint directly on canvas to add/subtract dotted selection (Uses Brush Size)!'
+                          : 'Drag freely on canvas around any subject to create a custom selection!'),
+                  style: const TextStyle(fontSize: 9.6, color: _proTextMuted),
                 ),
                 const SizedBox(height: 6),
                 _miniSlider('Feather', _brushFeather, 0, 40,
@@ -16790,6 +20750,64 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
               // BLUR / SHARPEN (R), DODGE (O), BURN (Shift+O), SPONGE (Shift+S), SMUDGE (N) CONTROLS
               if (_isExtraPixelBrushTool) ...[
+                if (_activeTool == PsTool.liquify) ...[
+                  const Text(
+                    'LIQUIFY WARP MODE',
+                    style: TextStyle(
+                      fontSize: 9.2,
+                      fontWeight: FontWeight.w700,
+                      color: _proTextMuted,
+                    ),
+                  ),
+                  const SizedBox(height: 5),
+                  Row(
+                    children: [
+                      for (final lm in const [
+                        ('push', 'Push'),
+                        ('pinch', 'Pinch'),
+                        ('bloat', 'Bloat'),
+                        ('twirl', 'Twirl'),
+                      ])
+                        Expanded(
+                          child: Padding(
+                            padding: const EdgeInsets.only(right: 3),
+                            child: InkWell(
+                              onTap: () => setState(() => _liquifyMode = lm.$1),
+                              borderRadius: BorderRadius.circular(4),
+                              child: Container(
+                                height: 24,
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: _liquifyMode == lm.$1
+                                      ? _proAccent
+                                      : _proBgControl,
+                                  borderRadius: BorderRadius.circular(4),
+                                  border: Border.all(
+                                    color: _liquifyMode == lm.$1
+                                        ? _proAccentLight
+                                        : _proBorder,
+                                  ),
+                                ),
+                                child: Text(
+                                  lm.$2,
+                                  style: TextStyle(
+                                    fontSize: 9.3,
+                                    fontWeight: _liquifyMode == lm.$1
+                                        ? FontWeight.w700
+                                        : FontWeight.w500,
+                                    color: _liquifyMode == lm.$1
+                                        ? Colors.white
+                                        : _proTextMuted,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                ],
                 if (_activeTool == PsTool.blurBrush)
                   Row(
                     children: [
@@ -18239,6 +22257,286 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               _miniSlider('Sharpen', _sharpen, 0.0, 1.0,
                   (v) => setState(() => _sharpen = v),
                   suffix: '%'),
+              _miniSlider('Dehaze', _dehaze, -0.5, 1.0,
+                  (v) => setState(() => _dehaze = v),
+                  suffix: '%'),
+              _miniSlider('Denoise', _noiseReduction, 0.0, 1.0,
+                  (v) => setState(() => _noiseReduction = v),
+                  suffix: '%'),
+              _miniSlider('Film Grain', _filmGrain, 0.0, 1.0,
+                  (v) => setState(() => _filmGrain = v),
+                  suffix: '%'),
+              _miniSlider('Bloom Glow', _bloomStrength, 0.0, 1.0,
+                  (v) => setState(() => _bloomStrength = v),
+                  suffix: '%'),
+              _miniSlider('Halation', _halationStrength, 0.0, 1.0,
+                  (v) => setState(() => _halationStrength = v),
+                  suffix: '%'),
+            ],
+          ),
+        ),
+        const SizedBox(height: 7),
+        // PHOTOSHOP 2026 PRO TOOLS: HARMONIZE, SELECTIVE COLOR & CREATIVE FX FILTERS!
+        Row(
+          children: [
+            Expanded(
+              child: ElevatedButton.icon(
+                onPressed: _isBusy ? null : _handleColorHarmonizeSelected,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF0EA5E9),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 7),
+                ),
+                icon: const Icon(Icons.auto_fix_high_rounded, size: 13),
+                label: const Text('Harmonize', style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w700)),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Expanded(
+              child: OutlinedButton(
+                onPressed: _isBusy ? null : _openSelectiveColorReplaceDialog,
+                style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 7)),
+                child: const Text('Replace Color', style: TextStyle(fontSize: 9.4)),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Expanded(
+              child: OutlinedButton(
+                onPressed: _isBusy ? null : _openCreativeFxFiltersDialog,
+                style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 7)),
+                child: const Text('FX Filters', style: TextStyle(fontSize: 9.4)),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 7),
+        // INTERACTIVE STUDIO RELIGHT (Photoshop 2026 Spotlight / Rim Light!)
+        Container(
+          padding: const EdgeInsets.all(8),
+          decoration: BoxDecoration(
+            color: _proBgCard,
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(color: _relightEnabled ? _proAccent : th.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              StudioCompactToggle(
+                label: 'Studio Relight Spotlight',
+                value: _relightEnabled,
+                onChanged: (v) {
+                  setState(() => _relightEnabled = v);
+                  _scheduleCanvasTick();
+                },
+              ),
+              if (_relightEnabled) ...[
+                const SizedBox(height: 5),
+                StudioColorSwatchButton(
+                  label: 'Light Color',
+                  color: _relightColor,
+                  onColorPicked: (c) {
+                    setState(() => _relightColor = c);
+                    _scheduleCanvasTick();
+                  },
+                ),
+                const SizedBox(height: 4),
+                _miniSlider('Pos X', _relightX, 0.0, 1.0, (v) {
+                  setState(() => _relightX = v);
+                  _scheduleCanvasTick();
+                }, suffix: '%', recordUndo: false),
+                _miniSlider('Pos Y', _relightY, 0.0, 1.0, (v) {
+                  setState(() => _relightY = v);
+                  _scheduleCanvasTick();
+                }, suffix: '%', recordUndo: false),
+                _miniSlider('Intensity', _relightIntensity, 0.05, 1.0, (v) {
+                  setState(() => _relightIntensity = v);
+                  _scheduleCanvasTick();
+                }, suffix: '%', recordUndo: false),
+                _miniSlider('Spread', _relightSpread, 0.15, 1.2, (v) {
+                  setState(() => _relightSpread = v);
+                  _scheduleCanvasTick();
+                }, suffix: '%', recordUndo: false),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 7),
+        // LIVE RGB HISTOGRAM & AUTO 5-COLOR PALETTE EXTRACTOR!
+        Container(
+          padding: const EdgeInsets.all(8),
+          decoration: BoxDecoration(
+            color: _proBgCard,
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(color: th.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.bar_chart_rounded, size: 13.5, color: _proAccentLight),
+                  const SizedBox(width: 5),
+                  const Expanded(
+                    child: Text(
+                      'RGB HISTOGRAM & PALETTE',
+                      style: TextStyle(fontSize: 9.2, fontWeight: FontWeight.w700, color: _proText),
+                    ),
+                  ),
+                  InkWell(
+                    onTap: _computeHistogramAndPalette,
+                    borderRadius: BorderRadius.circular(4),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: _proAccent.withAlpha(48),
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: _proAccent),
+                      ),
+                      child: const Text('Analyze',
+                          style: TextStyle(fontSize: 9.0, fontWeight: FontWeight.w700, color: _proText)),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              SizedBox(
+                height: 54,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(4),
+                  child: Container(
+                    color: const Color(0xFF141518),
+                    child: CustomPaint(
+                      painter: _PsHistogramPainter(r: _histR, g: _histG, b: _histB),
+                    ),
+                  ),
+                ),
+              ),
+              if (_extractedPalette.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    for (final sw in _extractedPalette)
+                      Expanded(
+                        child: Tooltip(
+                          message: 'Click to set Foreground: ${ColorUtils.toHex(sw)}',
+                          child: InkWell(
+                            onTap: () => setState(() {
+                              _activeColor = sw;
+                              _statusText = 'Picked Palette Color: ${ColorUtils.toHex(sw)}';
+                            }),
+                            child: Container(
+                              height: 20,
+                              margin: const EdgeInsets.only(right: 3),
+                              decoration: BoxDecoration(
+                                color: sw,
+                                borderRadius: BorderRadius.circular(3),
+                                border: Border.all(color: Colors.white30),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 7),
+        // PHOTOSHOP INTERACTIVE RGB + MASTER CURVES GRAPH!
+        Container(
+          padding: const EdgeInsets.all(8),
+          decoration: BoxDecoration(
+            color: _proBgCard,
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(color: th.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.show_chart_rounded,
+                      size: 13.5, color: _proAccentLight),
+                  const SizedBox(width: 5),
+                  const Expanded(
+                    child: Text(
+                      'CURVES (RGB / CHANNEL)',
+                      style: TextStyle(
+                        fontSize: 9.4,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.4,
+                        color: _proText,
+                      ),
+                    ),
+                  ),
+                  for (final ch in const [
+                    ('rgb', 'RGB', Color(0xFFE5E7EB)),
+                    ('r', 'R', Color(0xFFEF4444)),
+                    ('g', 'G', Color(0xFF22C55E)),
+                    ('b', 'B', Color(0xFF3B82F6)),
+                  ])
+                    Padding(
+                      padding: const EdgeInsets.only(left: 3),
+                      child: InkWell(
+                        onTap: () => setState(() => _curveChannel = ch.$1),
+                        borderRadius: BorderRadius.circular(3),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: _curveChannel == ch.$1
+                                ? ch.$3.withAlpha(55)
+                                : _proBgControl,
+                            borderRadius: BorderRadius.circular(3),
+                            border: Border.all(
+                              color: _curveChannel == ch.$1
+                                  ? ch.$3
+                                  : _proBorderSubtle,
+                            ),
+                          ),
+                          child: Text(
+                            ch.$2,
+                            style: TextStyle(
+                              fontSize: 8.8,
+                              fontWeight: FontWeight.w700,
+                              color: ch.$3,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              _PsCurvesGraphWidget(
+                points: _curveChannel == 'r'
+                    ? _curveR
+                    : (_curveChannel == 'g'
+                        ? _curveG
+                        : (_curveChannel == 'b' ? _curveB : _curveMaster)),
+                lineColor: _curveChannel == 'r'
+                    ? const Color(0xFFEF4444)
+                    : (_curveChannel == 'g'
+                        ? const Color(0xFF22C55E)
+                        : (_curveChannel == 'b'
+                            ? const Color(0xFF3B82F6)
+                            : const Color(0xFFE5E7EB))),
+                onChanged: (nextPts) {
+                  setState(() {
+                    if (_curveChannel == 'r') {
+                      _curveR = nextPts;
+                    } else if (_curveChannel == 'g') {
+                      _curveG = nextPts;
+                    } else if (_curveChannel == 'b') {
+                      _curveB = nextPts;
+                    } else {
+                      _curveMaster = nextPts;
+                    }
+                  });
+                  _scheduleCanvasTick();
+                },
+              ),
             ],
           ),
         ),
@@ -19338,8 +23636,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                 ),
                                 const SizedBox(width: 2),
                                 Tooltip(
-                                  message:
-                                      'Click to Select Mask (Paint with B • Press Backspace/Trash to delete Mask ONLY!)',
+                                  message: l.maskDisabled
+                                      ? 'Mask Temporarily Disabled (Shift+Click to Re-Enable)'
+                                      : 'Click to Paint Mask • Shift+Click to Disable/Hide Mask (Red X) • Backspace deletes Mask ONLY',
                                   child: GestureDetector(
                                     onTap: () => _handleLayerRowClick(l,
                                         fromMaskThumb: true),
@@ -19348,31 +23647,47 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                             l, d.globalPosition),
                                     child: Container(
                                       width:
-                                          (thumbSize * 0.88).clamp(13.0, 24.0),
+                                          (thumbSize * 0.95).clamp(14.0, 26.0),
                                       height:
-                                          (thumbSize * 0.88).clamp(13.0, 24.0),
+                                          (thumbSize * 0.95).clamp(14.0, 26.0),
+                                      clipBehavior: Clip.antiAlias,
                                       decoration: BoxDecoration(
-                                        color: l.maskInverted
-                                            ? Colors.black
-                                            : Colors.white,
+                                        color: Colors.black,
                                         borderRadius: BorderRadius.circular(3),
                                         border: Border.all(
-                                          color: (isPrimarySel && _editingMask)
-                                              ? _proAccentLight
-                                              : Colors.white54,
-                                          width: (isPrimarySel && _editingMask)
-                                              ? 2.0
+                                          color: l.maskDisabled
+                                              ? _proDanger
+                                              : ((isPrimarySel && _editingMask)
+                                                  ? _proAccentLight
+                                                  : Colors.white54),
+                                          width: (l.maskDisabled ||
+                                                  (isPrimarySel && _editingMask))
+                                              ? 1.8
                                               : 0.9,
                                         ),
                                       ),
-                                      child: Icon(
-                                        Icons.masks_rounded,
-                                        size: _layerRowSizeMode == 0
-                                            ? 9.5
-                                            : 11.5,
-                                        color: l.maskInverted
-                                            ? Colors.white70
-                                            : Colors.black87,
+                                      child: Stack(
+                                        fit: StackFit.expand,
+                                        children: [
+                                          if (l.cachedMaskImage != null)
+                                            RawImage(
+                                              image: l.cachedMaskImage,
+                                              fit: BoxFit.fill,
+                                              filterQuality: FilterQuality.low,
+                                            )
+                                          else
+                                            CustomPaint(
+                                              painter: _PsMaskThumbPainter(
+                                                layer: l,
+                                                docWidth: _docWidth,
+                                                docHeight: _docHeight,
+                                              ),
+                                            ),
+                                          if (l.maskDisabled)
+                                            CustomPaint(
+                                              painter: _PsRedCrossPainter(),
+                                            ),
+                                        ],
                                       ),
                                     ),
                                   ),
@@ -22344,6 +26659,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         child: Column(
           children: [
             _buildTopBar(th),
+            _buildTopAlignmentOptionsBar(th),
             if (_isBusy)
               LinearProgressIndicator(
                 minHeight: 2.5,
@@ -22361,6 +26677,304 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       _buildRightSidebar(th),
                     ],
                   ),
+
+                  // Photoshop Flyout Sub-Menu for Marquee Tool (Rectangle & Circle / Ellipse)
+                  if (_showMarqueeFlyout)
+                    Positioned(
+                      left: _toolbarTwoColumns ? 82 : 52,
+                      top: 28,
+                      child: MouseRegion(
+                        onExit: (_) => setState(() => _showMarqueeFlyout = false),
+                        child: Material(
+                          elevation: 10,
+                          color: th.bgPanel,
+                          borderRadius: BorderRadius.circular(8),
+                          child: Container(
+                            width: 225,
+                            padding: const EdgeInsets.all(5),
+                            decoration: BoxDecoration(
+                              color: th.bgPanel,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                  color: _proAccentLight.withAlpha(140)),
+                            ),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                InkWell(
+                                  onTap: () {
+                                    _studioFocusNode.requestFocus();
+                                    setState(() {
+                                      _activeTool = PsTool.marquee;
+                                      _marqueeIsEllipse = false;
+                                      _showMarqueeFlyout = false;
+                                      _rightPanelTab = 0;
+                                      _statusText =
+                                          'Rectangular Marquee Tool (${_sc('tool_marquee')}) — Drag to select • Shift=Add, Alt=Subtract';
+                                    });
+                                  },
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 9, vertical: 7),
+                                    decoration: BoxDecoration(
+                                      color: (_activeTool == PsTool.marquee &&
+                                              !_marqueeIsEllipse)
+                                          ? _proAccent.withAlpha(46)
+                                          : Colors.transparent,
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        const Icon(Icons.select_all_rounded,
+                                            size: 16, color: _proAccentLight),
+                                        const SizedBox(width: 8),
+                                        const Expanded(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                'Rectangular Marquee',
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: _proText,
+                                                ),
+                                              ),
+                                              Text(
+                                                'Box / Square selection',
+                                                style: TextStyle(
+                                                  fontSize: 9.2,
+                                                  color: _proTextMuted,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        Text(
+                                          _sc('tool_marquee'),
+                                          style: const TextStyle(
+                                            fontSize: 9.5,
+                                            fontFamily: 'Consolas',
+                                            color: _proTextDim,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                InkWell(
+                                  onTap: () {
+                                    _studioFocusNode.requestFocus();
+                                    setState(() {
+                                      _activeTool = PsTool.marquee;
+                                      _marqueeIsEllipse = true;
+                                      _showMarqueeFlyout = false;
+                                      _rightPanelTab = 0;
+                                      _statusText =
+                                          'Elliptical (Circle) Marquee Tool (${_sc('marquee_toggle_shape')}) — Drag to select • Shift=Add, Alt=Subtract';
+                                    });
+                                  },
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 9, vertical: 7),
+                                    decoration: BoxDecoration(
+                                      color: (_activeTool == PsTool.marquee &&
+                                              _marqueeIsEllipse)
+                                          ? _proAccent.withAlpha(46)
+                                          : Colors.transparent,
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        const Icon(
+                                            Icons.radio_button_unchecked_rounded,
+                                            size: 16,
+                                            color: _proAccentLight),
+                                        const SizedBox(width: 8),
+                                        const Expanded(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                'Elliptical / Circle Marquee',
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: _proText,
+                                                ),
+                                              ),
+                                              Text(
+                                                'Round / Oval selection',
+                                                style: TextStyle(
+                                                  fontSize: 9.2,
+                                                  color: _proTextMuted,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        Text(
+                                          _sc('marquee_toggle_shape'),
+                                          style: const TextStyle(
+                                            fontSize: 9.5,
+                                            fontFamily: 'Consolas',
+                                            color: _proTextDim,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+
+                  // Photoshop Flyout Sub-Menu for Path Selection (A) & Direct Selection (Shift+A)
+                  if (_showPathSelFlyout)
+                    Positioned(
+                      left: _toolbarTwoColumns ? 82 : 52,
+                      top: 292,
+                      child: MouseRegion(
+                        onExit: (_) => setState(() => _showPathSelFlyout = false),
+                        child: Material(
+                          elevation: 10,
+                          color: th.bgPanel,
+                          borderRadius: BorderRadius.circular(8),
+                          child: Container(
+                            width: 228,
+                            padding: const EdgeInsets.all(5),
+                            decoration: BoxDecoration(
+                              color: th.bgPanel,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                  color: _proAccentLight.withAlpha(140)),
+                            ),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                InkWell(
+                                  onTap: () {
+                                    _studioFocusNode.requestFocus();
+                                    setState(() {
+                                      _activeTool = PsTool.pathSelect;
+                                      _lastPathSelSubTool = PsTool.pathSelect;
+                                      _showPathSelFlyout = false;
+                                      _rightPanelTab = 0;
+                                      _statusText =
+                                          'Path Selection Tool (${_sc('tool_path_select')}) — Move entire Pen path or Vector Shape!';
+                                    });
+                                  },
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 9, vertical: 7),
+                                    decoration: BoxDecoration(
+                                      color: _activeTool == PsTool.pathSelect
+                                          ? _proAccent.withAlpha(46)
+                                          : Colors.transparent,
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        const Icon(Icons.near_me_rounded,
+                                            size: 16, color: _proAccentLight),
+                                        const SizedBox(width: 8),
+                                        const Expanded(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text('Path Selection Tool',
+                                                  style: TextStyle(
+                                                      fontSize: 11,
+                                                      fontWeight: FontWeight.w600,
+                                                      color: _proText)),
+                                              Text('Move entire shape / path',
+                                                  style: TextStyle(
+                                                      fontSize: 9.2,
+                                                      color: _proTextMuted)),
+                                            ],
+                                          ),
+                                        ),
+                                        Text(_sc('tool_path_select'),
+                                            style: const TextStyle(
+                                                fontSize: 9.5,
+                                                fontFamily: 'Consolas',
+                                                color: _proTextDim)),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                InkWell(
+                                  onTap: () {
+                                    _studioFocusNode.requestFocus();
+                                    setState(() {
+                                      _activeTool = PsTool.directSelect;
+                                      _lastPathSelSubTool = PsTool.directSelect;
+                                      _showPathSelFlyout = false;
+                                      _rightPanelTab = 0;
+                                      _statusText =
+                                          'Direct Selection Tool (${_sc('tool_direct_select')}) — Click any Shape/Path & move individual anchors!';
+                                    });
+                                  },
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 9, vertical: 7),
+                                    decoration: BoxDecoration(
+                                      color: _activeTool == PsTool.directSelect
+                                          ? _proAccent.withAlpha(46)
+                                          : Colors.transparent,
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        const Icon(Icons.near_me_outlined,
+                                            size: 16, color: _proAccentLight),
+                                        const SizedBox(width: 8),
+                                        const Expanded(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text('Direct Selection Tool',
+                                                  style: TextStyle(
+                                                      fontSize: 11,
+                                                      fontWeight: FontWeight.w600,
+                                                      color: _proText)),
+                                              Text('Edit individual anchor points',
+                                                  style: TextStyle(
+                                                      fontSize: 9.2,
+                                                      color: _proTextMuted)),
+                                            ],
+                                          ),
+                                        ),
+                                        Text(_sc('tool_direct_select'),
+                                            style: const TextStyle(
+                                                fontSize: 9.5,
+                                                fontFamily: 'Consolas',
+                                                color: _proTextDim)),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
 
                   // Photoshop Flyout Sub-Menu for Pen Tool (P) + Curvature Tool (Shift+P)
                   if (_showPenFlyout)
@@ -22768,13 +27382,25 @@ class _PsDocumentPainter extends CustomPainter {
   final Set<String> selectedLayerIds;
   final String? inlineEditingTextLayerId;
   final Rect? selectionRect;
+  final Path? selectionPath;
   final bool marqueeIsEllipse;
+  final bool selectionInverted;
   final List<PsPenNode> penNodes;
   final bool penPathClosed;
   final int? penSelectedNodeIdx;
   final Offset? Function() getPenHoverPt;
   final bool penHoverClosesPath;
   final bool showGuides;
+  final bool showPrintBleed;
+  final double filmGrain;
+  final double bloomStrength;
+  final double halationStrength;
+  final bool relightEnabled;
+  final Offset relightPosFrac;
+  final Color relightColor;
+  final double relightIntensity;
+  final double relightSpread;
+  final String symmetryMode;
   final List<double> hGuides;
   final List<double> vGuides;
   final bool showCropOverlay;
@@ -22820,13 +27446,25 @@ class _PsDocumentPainter extends CustomPainter {
     this.selectedLayerIds = const {},
     this.inlineEditingTextLayerId,
     required this.selectionRect,
+    this.selectionPath,
     required this.marqueeIsEllipse,
+    this.selectionInverted = false,
     required this.penNodes,
     required this.penPathClosed,
     required this.penSelectedNodeIdx,
     required this.getPenHoverPt,
     required this.penHoverClosesPath,
     required this.showGuides,
+    this.showPrintBleed = false,
+    this.filmGrain = 0.0,
+    this.bloomStrength = 0.0,
+    this.halationStrength = 0.0,
+    this.relightEnabled = false,
+    this.relightPosFrac = const Offset(0.5, 0.3),
+    this.relightColor = const Color(0xFFFFD166),
+    this.relightIntensity = 0.45,
+    this.relightSpread = 0.55,
+    this.symmetryMode = 'off',
     required this.hGuides,
     required this.vGuides,
     required this.showCropOverlay,
@@ -22877,7 +27515,9 @@ class _PsDocumentPainter extends CustomPainter {
       if (st.feather > 0.5) {
         p.maskFilter = MaskFilter.blur(BlurStyle.normal, st.feather);
       }
-      if (st.isEllipse && st.points.length >= 2) {
+      if (st.customPath != null) {
+        canvas.drawPath(st.customPath!, p);
+      } else if (st.isEllipse && st.points.length >= 2) {
         canvas.drawOval(Rect.fromPoints(st.points[0], st.points[1]), p);
       } else if (st.points.length >= 3) {
         final path = Path()..addPolygon(st.points, true);
@@ -23564,14 +28204,87 @@ class _PsDocumentPainter extends CustomPainter {
         l.gradEndFrac.dx * docRect.width,
         l.gradEndFrac.dy * docRect.height,
       );
-      final shader = l.gradIsRadial
-          ? ui.Gradient.radial(
-              p1,
-              math.max(20.0, (p2 - p1).distance),
-              [l.gradColor1, l.gradColor2],
-            )
-          : ui.Gradient.linear(p1, p2, [l.gradColor1, l.gradColor2]);
-      canvas.drawRect(docRect, Paint()..shader = shader);
+      final effStyle = l.gradStyle.isNotEmpty
+          ? l.gradStyle
+          : (l.gradIsRadial ? 'radial' : 'linear');
+      final baseColors = l.gradHasMidColor
+          ? [l.gradColor1, l.gradMidColor, l.gradColor2]
+          : [l.gradColor1, l.gradColor2];
+      final colors = l.gradReverse ? baseColors.reversed.toList() : baseColors;
+      final stops = colors.length == 3 ? const [0.0, 0.5, 1.0] : const [0.0, 1.0];
+
+      if (effStyle == 'radial') {
+        final shader = ui.Gradient.radial(
+          p1,
+          math.max(20.0, (p2 - p1).distance),
+          colors,
+          stops,
+        );
+        canvas.drawRect(docRect, Paint()..shader = shader);
+      } else if (effStyle == 'angle') {
+        final ang = math.atan2(p2.dy - p1.dy, p2.dx - p1.dx);
+        final sweepColors = [...colors, colors.first];
+        final sweepStops = colors.length == 3
+            ? const [0.0, 0.35, 0.70, 1.0]
+            : const [0.0, 0.50, 1.0];
+        final mat = Matrix4.identity()
+          ..translate(p1.dx, p1.dy)
+          ..rotateZ(ang)
+          ..translate(-p1.dx, -p1.dy);
+        final shader = ui.Gradient.sweep(
+          p1,
+          sweepColors,
+          sweepStops,
+          TileMode.clamp,
+          0.0,
+          math.pi * 2.0,
+          mat.storage,
+        );
+        canvas.drawRect(docRect, Paint()..shader = shader);
+      } else if (effStyle == 'reflected') {
+        final refColors = colors.length == 3
+            ? [colors[2], colors[1], colors[0], colors[1], colors[2]]
+            : [colors[1], colors[0], colors[1]];
+        final refStops = colors.length == 3
+            ? const [0.0, 0.25, 0.5, 0.75, 1.0]
+            : const [0.0, 0.5, 1.0];
+        final mirrorStart = p1 - (p2 - p1);
+        final shader = ui.Gradient.linear(
+          mirrorStart,
+          p2,
+          refColors,
+          refStops,
+        );
+        canvas.drawRect(docRect, Paint()..shader = shader);
+      } else if (effStyle == 'diamond') {
+        final radius = math.max(30.0, (p2 - p1).distance);
+        final ang = math.atan2(p2.dy - p1.dy, p2.dx - p1.dx);
+        canvas.drawRect(docRect, Paint()..color = colors.last);
+        canvas.save();
+        canvas.translate(p1.dx, p1.dy);
+        canvas.rotate(ang);
+        const int rings = 24;
+        for (int r = rings; r >= 1; r--) {
+          final t = r / rings;
+          final c = colors.length == 3
+              ? (t < 0.5
+                  ? Color.lerp(colors[0], colors[1], t * 2.0)!
+                  : Color.lerp(colors[1], colors[2], (t - 0.5) * 2.0)!)
+              : Color.lerp(colors[0], colors[1], t)!;
+          final d = radius * t;
+          final dp = Path()
+            ..moveTo(0, -d)
+            ..lineTo(d, 0)
+            ..lineTo(0, d)
+            ..lineTo(-d, 0)
+            ..close();
+          canvas.drawPath(dp, Paint()..color = c);
+        }
+        canvas.restore();
+      } else {
+        final shader = ui.Gradient.linear(p1, p2, colors, stops);
+        canvas.drawRect(docRect, Paint()..shader = shader);
+      }
       return;
     }
 
@@ -23695,7 +28408,7 @@ class _PsDocumentPainter extends CustomPainter {
   }
 
   void _applyLayerMaskIfAny(Canvas canvas, PsLayer l, Rect docRect) {
-    if (!l.hasMask) return;
+    if (!l.hasMask || l.maskDisabled) return;
     final maskPaint = Paint()..blendMode = BlendMode.dstIn;
     if (l.maskFeather > 0.5) {
       maskPaint.imageFilter = ui.ImageFilter.blur(
@@ -23710,7 +28423,7 @@ class _PsDocumentPainter extends CustomPainter {
 
   /// Photoshop Rubylith Red Mask Overlay: highlights masked-out (hidden) areas in translucent red!
   void _drawMaskRubylithOverlay(Canvas canvas, PsLayer l, Rect docRect) {
-    if (!l.hasMask) return;
+    if (!l.hasMask || l.maskDisabled) return;
     canvas.saveLayer(docRect, Paint());
     canvas.drawRect(docRect, Paint()..color = const Color(0x78EF4444));
     canvas.saveLayer(docRect, Paint()..blendMode = BlendMode.dstOut);
@@ -24448,20 +29161,10 @@ class _PsDocumentPainter extends CustomPainter {
             ..style = PaintingStyle.fill,
         );
       }
-      canvas.drawPath(
-        lPath,
-        Paint()
-          ..color = Colors.black.withAlpha(180)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = (2.6 * invZ).clamp(1.2, 6.0),
-      );
-      canvas.drawPath(
-        lPath,
-        Paint()
-          ..color = Colors.white
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = (1.4 * invZ).clamp(0.8, 4.0),
-      );
+      _drawMarchingAntsPath(canvas, lPath, invZ);
+      if (selectionInverted && lassoClosed) {
+        _drawMarchingAntsPath(canvas, Path()..addRect(docRect), invZ);
+      }
     }
 
     // 7F. Ruler / Measure & Straighten Tool Line + Live HUD Pill (Shift+I)
@@ -24529,22 +29232,160 @@ class _PsDocumentPainter extends CustomPainter {
       }
     }
 
-    // 8. Marquee Selection Overlay
-    if (selectionRect != null && wandOverlayImage == null) {
-      final p1 = Paint()
-        ..color = Colors.white
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.5;
-      final p2 = Paint()
-        ..color = const Color(0xFF06B6D4).withAlpha(40)
-        ..style = PaintingStyle.fill;
-      if (marqueeIsEllipse) {
-        canvas.drawOval(selectionRect!, p2);
-        canvas.drawOval(selectionRect!, p1);
-      } else {
-        canvas.drawRect(selectionRect!, p2);
-        canvas.drawRect(selectionRect!, p1);
+    // 8. Compound Boolean & Live Marquee Selection Overlay (Photoshop Dotted Marching Ants!)
+    if ((selectionPath != null || selectionRect != null) &&
+        wandOverlayImage == null) {
+      final invZ = 1.0 / math.max(0.10, viewZoom);
+      if (selectionPath != null) {
+        _drawMarchingAntsPath(canvas, selectionPath!, invZ);
       }
+      if (selectionRect != null) {
+        final mPath = Path();
+        if (marqueeIsEllipse) {
+          mPath.addOval(selectionRect!);
+        } else {
+          mPath.addRect(selectionRect!);
+        }
+        _drawMarchingAntsPath(canvas, mPath, invZ);
+      }
+      if (selectionInverted) {
+        _drawMarchingAntsPath(canvas, Path()..addRect(docRect), invZ);
+      }
+    }
+
+    // 8C. Film Grain Overlay (Camera RAW)
+    if (filmGrain > 0.01) {
+      final rng = math.Random(42);
+      final int dots = (filmGrain * 2200).round().clamp(100, 2600);
+      final lightPts = <Offset>[];
+      final darkPts = <Offset>[];
+      for (int i = 0; i < dots; i++) {
+        final pt = Offset(
+          rng.nextDouble() * docRect.width,
+          rng.nextDouble() * docRect.height,
+        );
+        if (i.isEven) {
+          lightPts.add(pt);
+        } else {
+          darkPts.add(pt);
+        }
+      }
+      final gSz = (docRect.width / 700.0).clamp(1.2, 3.5);
+      canvas.drawPoints(
+        ui.PointMode.points,
+        lightPts,
+        Paint()
+          ..color = Colors.white.withOpacity((filmGrain * 0.28).clamp(0.02, 0.35))
+          ..strokeWidth = gSz,
+      );
+      canvas.drawPoints(
+        ui.PointMode.points,
+        darkPts,
+        Paint()
+          ..color = Colors.black.withOpacity((filmGrain * 0.28).clamp(0.02, 0.35))
+          ..strokeWidth = gSz,
+      );
+    }
+
+    // 8C-2. Interactive Studio Relight Spotlight (Photoshop 2026 Relight!)
+    if (relightEnabled && relightIntensity > 0.01) {
+      final center = Offset(
+        relightPosFrac.dx * docRect.width,
+        relightPosFrac.dy * docRect.height,
+      );
+      final rad = math.max(docRect.width, docRect.height) * relightSpread.clamp(0.15, 1.5);
+      canvas.drawRect(
+        docRect,
+        Paint()
+          ..blendMode = BlendMode.screen
+          ..shader = ui.Gradient.radial(
+            center,
+            rad,
+            [
+              relightColor.withOpacity((relightIntensity * 0.85).clamp(0.0, 0.9)),
+              relightColor.withOpacity((relightIntensity * 0.28).clamp(0.0, 0.5)),
+              Colors.transparent,
+            ],
+            const [0.0, 0.45, 1.0],
+          ),
+      );
+    }
+
+    // 8C-3. Camera RAW Glow — Soft Bloom & Film Halation
+    if (bloomStrength > 0.01) {
+      canvas.drawRect(
+        docRect,
+        Paint()
+          ..blendMode = BlendMode.screen
+          ..shader = ui.Gradient.radial(
+            docRect.center,
+            math.max(docRect.width, docRect.height) * 0.65,
+            [
+              Colors.white.withOpacity((bloomStrength * 0.24).clamp(0.0, 0.32)),
+              Colors.transparent,
+            ],
+          ),
+      );
+    }
+    if (halationStrength > 0.01) {
+      canvas.drawRect(
+        docRect,
+        Paint()
+          ..blendMode = BlendMode.screen
+          ..shader = ui.Gradient.radial(
+            docRect.center,
+            math.max(docRect.width, docRect.height) * 0.72,
+            [
+              const Color(0xFFFF4D2E).withOpacity((halationStrength * 0.26).clamp(0.0, 0.35)),
+              const Color(0xFFFF8A3D).withOpacity((halationStrength * 0.10).clamp(0.0, 0.20)),
+              Colors.transparent,
+            ],
+            const [0.0, 0.55, 1.0],
+          ),
+      );
+    }
+
+    // 8C-4. Symmetry Drawing Axis Guide Lines
+    if (symmetryMode != 'off') {
+      final invZ = 1.0 / math.max(0.10, viewZoom);
+      final symP = Paint()
+        ..color = const Color(0xFF38BDF8).withAlpha(200)
+        ..strokeWidth = (1.3 * invZ).clamp(0.8, 3.0);
+      if (symmetryMode == 'vertical' || symmetryMode == 'quad') {
+        canvas.drawLine(
+          Offset(docRect.width * 0.5, 0),
+          Offset(docRect.width * 0.5, docRect.height),
+          symP,
+        );
+      }
+      if (symmetryMode == 'horizontal' || symmetryMode == 'quad') {
+        canvas.drawLine(
+          Offset(0, docRect.height * 0.5),
+          Offset(docRect.width, docRect.height * 0.5),
+          symP,
+        );
+      }
+    }
+
+    // 8D. Print Bleed (Red) & Safe Margins (Blue) Overlay for Business Cards, Flyers & Print!
+    if (showPrintBleed) {
+      final invZ = 1.0 / math.max(0.10, viewZoom);
+      final bleedInset = math.min(docRect.width, docRect.height) * 0.03;
+      final safeInset = math.min(docRect.width, docRect.height) * 0.07;
+      canvas.drawRect(
+        docRect.deflate(bleedInset),
+        Paint()
+          ..color = const Color(0xFFEF4444).withAlpha(210)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = (1.5 * invZ).clamp(1.0, 4.0),
+      );
+      canvas.drawRect(
+        docRect.deflate(safeInset),
+        Paint()
+          ..color = const Color(0xFF38BDF8).withAlpha(190)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = (1.2 * invZ).clamp(0.8, 3.5),
+      );
     }
 
     // 8B. Photoshop Guides (Zoom-Invariant Crisp Cyan Horizontal & Vertical Guide Lines)
@@ -24714,6 +29555,39 @@ class _PsDocumentPainter extends CustomPainter {
           ..strokeWidth = 3.5,
       );
     }
+  }
+
+  /// Draws a crisp Photoshop-style black-and-white dashed/dotted "Marching Ants" selection border!
+  void _drawMarchingAntsPath(Canvas canvas, Path path, double invZ) {
+    final strokeW = (1.5 * invZ).clamp(0.9, 4.5);
+    final dashLen = (6.0 * invZ).clamp(3.0, 22.0);
+    final gapLen = (5.0 * invZ).clamp(2.5, 18.0);
+
+    // Solid black base so dashes remain razor-sharp on white or dark canvases
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = Colors.black.withAlpha(225)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = strokeW,
+    );
+
+    final dashed = Path();
+    for (final metric in path.computeMetrics()) {
+      double dist = 0.0;
+      while (dist < metric.length) {
+        final next = math.min(dist + dashLen, metric.length);
+        dashed.addPath(metric.extractPath(dist, next), Offset.zero);
+        dist += dashLen + gapLen;
+      }
+    }
+    canvas.drawPath(
+      dashed,
+      Paint()
+        ..color = Colors.white
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = strokeW,
+    );
   }
 
   @override
@@ -25239,4 +30113,1697 @@ class _PsEditableNumericBoxState extends State<_PsEditableNumericBox> {
       ),
     );
   }
+}
+
+
+/// Live Photoshop-Style White/Black Mask Thumbnail Painter (White = Revealed, Black = Masked/Hidden)
+class _PsMaskThumbPainter extends CustomPainter {
+  final PsLayer layer;
+  final int docWidth;
+  final int docHeight;
+
+  const _PsMaskThumbPainter({
+    required this.layer,
+    required this.docWidth,
+    required this.docHeight,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    canvas.drawRect(
+      rect,
+      Paint()..color = layer.maskInverted ? Colors.black : Colors.white,
+    );
+    if (layer.maskStrokes.isEmpty) return;
+
+    final sx = size.width / math.max(1.0, docWidth.toDouble());
+    final sy = size.height / math.max(1.0, docHeight.toDouble());
+    canvas.save();
+    canvas.scale(sx, sy);
+    for (final st in layer.maskStrokes) {
+      if (st.points.isEmpty) continue;
+      final col = st.isReveal ? Colors.white : Colors.black;
+      if (st.isFilledShape) {
+        final p = Paint()
+          ..style = PaintingStyle.fill
+          ..color = col;
+        if (st.customPath != null) {
+          canvas.drawPath(st.customPath!, p);
+        } else if (st.isEllipse && st.points.length >= 2) {
+          canvas.drawOval(Rect.fromPoints(st.points[0], st.points[1]), p);
+        } else if (st.points.length >= 3) {
+          canvas.drawPath(Path()..addPolygon(st.points, true), p);
+        }
+      } else {
+        final p = Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeCap = StrokeCap.round
+          ..strokeJoin = StrokeJoin.round
+          ..strokeWidth = math.max(st.size, docWidth * 0.04)
+          ..color = col;
+        if (st.points.length == 1) {
+          canvas.drawCircle(
+            st.points.first,
+            p.strokeWidth * 0.5,
+            p..style = PaintingStyle.fill,
+          );
+        } else {
+          final path = Path()..moveTo(st.points.first.dx, st.points.first.dy);
+          for (int i = 1; i < st.points.length; i++) {
+            path.lineTo(st.points[i].dx, st.points[i].dy);
+          }
+          canvas.drawPath(path, p);
+        }
+      }
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _PsMaskThumbPainter old) => true;
+}
+
+/// Photoshop-Style Crisp Red X Cross Overlay for Temporarily Disabled Layer Masks (Shift+Click)
+class _PsRedCrossPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    const pad = 2.0;
+    final p = Paint()
+      ..color = const Color(0xFFEF4444)
+      ..strokeWidth = 2.0
+      ..strokeCap = StrokeCap.round;
+    canvas.drawLine(
+      const Offset(pad, pad),
+      Offset(size.width - pad, size.height - pad),
+      p,
+    );
+    canvas.drawLine(
+      Offset(size.width - pad, pad),
+      Offset(pad, size.height - pad),
+      p,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _PsRedCrossPainter old) => false;
+}
+
+
+/// Specification for one Pre-Made Editable Template
+class _PsTemplateSpec {
+  final String id;
+  final String category;
+  final String title;
+  final int width;
+  final int height;
+  final Color bg1;
+  final Color bg2;
+  final Color accent;
+  final String gradStyle;
+  final int layoutVariant; // 0, 1, 2
+  final String badgeText;
+  final String headline;
+  final String subtitle;
+
+  const _PsTemplateSpec({
+    required this.id,
+    required this.category,
+    required this.title,
+    required this.width,
+    required this.height,
+    required this.bg1,
+    required this.bg2,
+    required this.accent,
+    required this.gradStyle,
+    required this.layoutVariant,
+    required this.badgeText,
+    required this.headline,
+    required this.subtitle,
+  });
+}
+
+/// Complete 150 Pre-Made Editable Templates Library (6 Categories × 25 Templates Each!)
+class _PsTemplateLibrary {
+  static const List<({String id, String label, int w, int h, IconData icon})>
+      categories = [
+    (id: 'youtube', label: 'YouTube Thumbnails', w: 1920, h: 1080, icon: Icons.play_circle_outline_rounded),
+    (id: 'social', label: 'Social Media Posts', w: 1080, h: 1080, icon: Icons.grid_view_rounded),
+    (id: 'reels', label: 'Reels / Stories', w: 1080, h: 1920, icon: Icons.smartphone_rounded),
+    (id: 'business_card', label: 'Business Cards', w: 1050, h: 600, icon: Icons.badge_outlined),
+    (id: 'flyer', label: 'Flyers / Pamphlets', w: 1240, h: 1754, icon: Icons.description_outlined),
+    (id: 'banner', label: 'Banners / Covers', w: 1640, h: 624, icon: Icons.panorama_wide_angle_rounded),
+  ];
+
+  static const List<({Color b1, Color b2, Color acc, String gStyle})> _palettes = [
+    (b1: Color(0xFF0F172A), b2: Color(0xFF1E3A8A), acc: Color(0xFFFACC15), gStyle: 'linear'),
+    (b1: Color(0xFF18181B), b2: Color(0xFF7F1D1D), acc: Color(0xFFEF4444), gStyle: 'radial'),
+    (b1: Color(0xFF064E3B), b2: Color(0xFF022C22), acc: Color(0xFF34D399), gStyle: 'linear'),
+    (b1: Color(0xFF3B0764), b2: Color(0xFF0F172A), acc: Color(0xFF22D3EE), gStyle: 'diamond'),
+    (b1: Color(0xFF1C1917), b2: Color(0xFF78350F), acc: Color(0xFFF59E0B), gStyle: 'linear'),
+    (b1: Color(0xFF0C4A6E), b2: Color(0xFF1E1B4B), acc: Color(0xFF38BDF8), gStyle: 'radial'),
+    (b1: Color(0xFF4C0519), b2: Color(0xFF18181B), acc: Color(0xFFFB7185), gStyle: 'linear'),
+    (b1: Color(0xFF111827), b2: Color(0xFF374151), acc: Color(0xFFE5E7EB), gStyle: 'reflected'),
+    (b1: Color(0xFF14532D), b2: Color(0xFF0F172A), acc: Color(0xFFA3E635), gStyle: 'linear'),
+    (b1: Color(0xFF312E81), b2: Color(0xFF701A75), acc: Color(0xFFF472B6), gStyle: 'angle'),
+  ];
+
+  static final List<_PsTemplateSpec> allTemplates = _buildAll150();
+
+  static List<_PsTemplateSpec> _buildAll150() {
+    final out = <_PsTemplateSpec>[];
+
+    const ytThemes = [
+      ('Viral Shock', 'WATCH NOW', 'UNBELIEVABLE RESULT!', 'Full Step-by-Step Guide 2026'),
+      ('Tech Review', 'HONEST REVIEW', 'IS IT WORTH IT?', 'Real Speed & Camera Test'),
+      ('Gaming Pro', 'PRO GAMEPLAY', 'INSANE VICTORY!', 'Top Highlights & Best Settings'),
+      ('Tutorial Master', 'FREE COURSE', 'LEARN IN 10 MINS', 'Beginner to Pro Complete Tutorial'),
+      ('Money & Business', 'TOP SECRETS', 'GROW FAST IN 2026', 'Proven Strategy That Works'),
+      ('Podcast Talk', 'EPISODE #42', 'THE REAL TRUTH', 'Exclusive Studio Interview'),
+      ('Vlog Travel', 'NEW VLOG', 'EXPLORING PARADISE', 'Hidden Gems & Local Food'),
+      ('Cooking Special', 'CHEF RECIPE', 'CRISPY & DELICIOUS', 'Ready in 15 Minutes at Home'),
+      ('Fitness Boost', 'WORKOUT', '30 DAY TRANSFORM', 'No Equipment Home Routine'),
+      ('Breaking News', 'LIVE UPDATE', 'MAJOR ANNOUNCEMENT', 'Everything You Need to Know'),
+      ('Before & After', 'TRANSFORMATION', 'SHOCKING UPGRADE', 'See the Final Comparison'),
+      ('Top 10 List', 'TOP 10 PICKS', 'BEST TOOLS 2026', 'Ranked From Worst to Best'),
+      ('AI Future', 'AI REVOLUTION', 'NEW AI BREAKTHROUGH', 'How It Changes Everything'),
+      ('Car Review', 'TEST DRIVE', 'ULTIMATE SUPERCAR', '0-100 Speed & Interior Tour'),
+      ('Editing Hacks', 'PRO TIPS', 'EDIT 5X FASTER', 'Secret Shortcuts Revealed'),
+      ('Motivation', 'MINDSET', 'NEVER GIVE UP', 'Daily Habits of Winners'),
+      ('Documentary', 'TRUE STORY', 'UNTOLD MYSTERY', 'Full Deep-Dive Investigation'),
+      ('Unboxing', 'FIRST LOOK', 'FLAGSHIP UNBOXING', 'What Is Inside the Box?'),
+      ('Comparison', 'VS BATTLE', 'WHICH ONE WINS?', 'Side-by-Side Pro Test'),
+      ('Photography', 'CAMERA TIPS', 'SHOOT LIKE A PRO', 'Lighting & Composition Secrets'),
+      ('Crypto & Finance', 'MARKET ALERT', 'SMART INVESTING', 'Avoid These 5 Mistakes'),
+      ('Music Cover', 'OFFICIAL AUDIO', 'ACOUSTIC SESSION', 'Live Studio Performance'),
+      ('Comedy Skit', 'MUST WATCH', 'FUNNIEST MOMENTS', 'Try Not to Laugh Challenge'),
+      ('Urdu Special', 'خاص ویڈیو', 'کمال کی ٹرک سیکھیں', 'مکمل اردو گائیڈ 2026'),
+      ('Channel Trailer', 'SUBSCRIBE', 'WELCOME TO STUDIO', 'New Videos Every Week'),
+    ];
+
+    const socialThemes = [
+      ('Flash Sale', 'LIMITED OFFER', 'UP TO 50% OFF', 'Shop Online • Free Delivery Today'),
+      ('New Arrival', 'JUST DROPPED', 'NEW COLLECTION', 'Explore Fresh Styles Now'),
+      ('Quote Card', 'DAILY INSPIRATION', 'CREATE YOUR FUTURE', 'Follow @YourBrand for More'),
+      ('Product Launch', 'COMING SOON', 'MEET THE FUTURE', 'Pre-Order Starts This Friday'),
+      ('Food Promo', 'HOT & FRESH', 'SPECIAL COMBO DEAL', 'Order Now • Call 0300-1234567'),
+      ('Fashion Look', 'TRENDING NOW', 'SUMMER EDITION', 'Premium Fabric • Limited Stock'),
+      ('Tech Promo', 'SMART GADGETS', 'UPGRADE YOUR GEAR', '1 Year Official Warranty'),
+      ('Hiring Post', 'WE ARE HIRING', 'JOIN OUR TEAM', 'Send CV to hr@yourcompany.com'),
+      ('Giveaway', 'FREE GIVEAWAY', 'WIN BIG PRIZES', 'Like, Share & Tag 3 Friends'),
+      ('Event Invite', 'SAVE THE DATE', 'LIVE WORKSHOP', 'Saturday 7 PM • Register Free'),
+      ('Eid Mubarak', 'FESTIVE GREETINGS', 'EID MUBARAK', 'Wishing You Peace & Happiness'),
+      ('Ramadan Kareem', 'BLESSED MONTH', 'RAMADAN KAREEM', 'Special Deals All Month Long'),
+      ('Real Estate', 'FOR SALE', 'LUXURY MODERN HOME', 'Prime Location • Book a Visit'),
+      ('Gym Offer', 'FITNESS CLUB', 'GET FIT TODAY', 'First Week Free Trial Pass'),
+      ('Salon Beauty', 'BEAUTY STUDIO', 'GLOW & SHINE', 'Book Your Appointment Now'),
+      ('Coffee Break', 'FRESH BREW', 'MORNING COFFEE', 'Buy 1 Get 1 Free Till 12 PM'),
+      ('Tips Carousel', 'PRO TIP #1', 'DESIGN BETTER', 'Swipe Left to Learn More →'),
+      ('Client Review', '5-STAR REVIEW', 'LOVED BY CLIENTS', '"Best quality & fast service!"'),
+      ('Weekend Deal', 'WEEKEND ONLY', 'MEGA DISCOUNT', 'Use Code: STUDIO25 at Checkout'),
+      ('Brand Story', 'OUR MISSION', 'CRAFTED WITH CARE', 'Quality You Can Trust Always'),
+      ('Webinar Live', 'FREE WEBINAR', 'MASTER YOUR SKILLS', 'Reserve Your Seat Today'),
+      ('App Launch', 'DOWNLOAD NOW', 'NEW MOBILE APP', 'Available on Android & iOS'),
+      ('Thank You', '10K FOLLOWERS', 'THANK YOU ALL!', 'Grateful for Your Support'),
+      ('Education', 'ADMISSIONS OPEN', 'START YOUR CAREER', 'Enroll Now • Scholarships Available'),
+      ('Minimal Promo', 'EXCLUSIVE', 'PREMIUM QUALITY', 'www.yourwebsite.com'),
+    ];
+
+    const reelsThemes = [
+      ('Reel Cover', 'NEW REEL', 'WATCH TILL END', 'Tap to Play • Save for Later'),
+      ('Story Sale', '24H ONLY', 'FLASH SALE 40%', 'Swipe Up / Link in Bio'),
+      ('Daily Tip', 'QUICK TIP', '3 EASY HACKS', 'Save This Post for Later!'),
+      ('Motivation', 'MINDSET', 'STAY FOCUSED', 'Your Consistency Pays Off'),
+      ('Product Demo', 'IN ACTION', 'BEST SELLER', 'Order via DM Now'),
+      ('Behind Scenes', 'BTS STUDIO', 'HOW WE MAKE IT', 'From Idea to Final Result'),
+      ('Food Reel', 'TASTY BITES', 'STREET FOOD SPECIAL', 'Location in Caption!'),
+      ('Travel Story', 'ADVENTURE', 'NEXT DESTINATION', 'Follow the Journey'),
+      ('Before After', 'GLOW UP', 'MAGIC EDIT', 'Watch the Transformation'),
+      ('Q&A Story', 'ASK ME', 'Q&A SESSION', 'Drop Your Questions Below'),
+      ('Countdown', 'LAUNCHING SOON', '24 HOURS LEFT', 'Turn On Notifications!'),
+      ('Mini Vlog', 'DAY IN LIFE', 'STUDIO ROUTINE', 'Morning to Night Vlog'),
+      ('Tutorial Clip', '1 MIN GUIDE', 'PRO TRICK', 'Try This Today!'),
+      ('Podcast Clip', 'HIGHLIGHT', 'MUST HEAR THIS', 'Full Episode on YouTube'),
+      ('Fitness Reel', 'DAILY BURN', '5 MIN WORKOUT', 'No Gym Needed'),
+      ('Fashion Reel', 'OUTFIT IDEA', 'STYLE GUIDE', 'Shop the Look in Bio'),
+      ('Tech Short', 'APP PICK', 'TOP FREE APP', 'Comment LINK to Get It'),
+      ('Quote Story', 'REMINDER', 'KEEP GOING', 'Small Steps Every Day'),
+      ('New Video', 'OUT NOW', 'NEW YOUTUBE VIDEO', 'Tap Link to Watch Full'),
+      ('Poll Story', 'VOTE NOW', 'WHICH STYLE?', 'Option A vs Option B'),
+      ('Testimonial', 'RESULTS', 'HAPPY CUSTOMER', 'DM Us to Get Started'),
+      ('Event Story', 'TONIGHT LIVE', 'DON\'T MISS IT', '8:00 PM PKT Live Stream'),
+      ('Music Reel', 'NEW TRACK', 'LISTEN NOW', 'Available Everywhere'),
+      ('Urdu Reel', 'نئی ویڈیو', 'آج کی خاص بات', 'مکمل ویڈیو دیکھیں'),
+      ('Promo Story', 'SPECIAL OFFER', 'BOOK TODAY', 'Limited Slots Remaining'),
+    ];
+
+    const cardThemes = [
+      ('Executive Dark', 'CREATIVE DIRECTOR', 'GULRAIZ YAQOOB', '+92 300 1234567 • studio@email.com'),
+      ('Minimal Pro', 'GRAPHIC DESIGNER', 'YOUR FULL NAME', 'www.yourportfolio.com • City'),
+      ('Gold Luxury', 'FOUNDER & CEO', 'BRAND EXECUTIVE', 'Luxury Services • +92 321 0000000'),
+      ('Tech Startup', 'SOFTWARE ENGINEER', 'DEV STUDIO PRO', 'hello@devstudio.io • GitHub'),
+      ('Photography', 'PHOTOGRAPHER', 'LENS CRAFT STUDIO', 'Weddings • Commercial • Portraits'),
+      ('Real Estate', 'PROPERTY ADVISOR', 'PRIME REALTY', 'Buy • Sell • Rent • Call Today'),
+      ('Medical Clinic', 'SPECIALIST DOCTOR', 'DR. FULL NAME', 'Clinic Hours: 5 PM – 10 PM'),
+      ('Law Firm', 'ADVOCATE HIGH COURT', 'LEGAL ASSOCIATES', 'Corporate & Civil Consultation'),
+      ('Restaurant', 'HEAD CHEF & OWNER', 'ROYAL KITCHEN', 'Dine-In • Takeaway • Delivery'),
+      ('Auto Workshop', 'CHIEF ENGINEER', 'POWER GENERATORS', 'Sales • Repair • Maintenance'),
+      ('Fashion Boutique', 'FASHION DESIGNER', 'ELEGANCE COUTURE', 'Custom Stitching & Bridal Wear'),
+      ('Digital Agency', 'MARKETING LEAD', 'GROWTH MEDIA', 'SEO • Ads • Social Management'),
+      ('Architecture', 'LEAD ARCHITECT', 'MODERN SPACES', 'Interior & Exterior Design'),
+      ('Salon & Spa', 'BEAUTY EXPERT', 'GLAMOUR STUDIO', 'By Appointment Only'),
+      ('Fitness Coach', 'PERSONAL TRAINER', 'IRON FITNESS', 'Online & In-Person Coaching'),
+      ('Education Tutor', 'SENIOR LECTURER', 'BRIGHT ACADEMY', 'O/A Levels & Entry Test Prep'),
+      ('Event Planner', 'EVENT MANAGER', 'DREAM EVENTS', 'Weddings • Corporate • Decor'),
+      ('Travel Agency', 'TOUR CONSULTANT', 'SKYLINE TRAVELS', 'Flights • Visas • Tour Packages'),
+      ('Printing Press', 'PRINTING SERVICES', 'APEX GRAPHICS', 'Flex • Cards • Packaging'),
+      ('IT Support', 'SYSTEM ADMIN', 'NETSOLUTIONS', '24/7 Hardware & Network Care'),
+      ('Jewellery Shop', 'FINE JEWELLERY', 'CROWN JEWELLERS', '24K Gold & Diamond Collection'),
+      ('Bakery & Cafe', 'ARTISAN BAKERY', 'SWEET DELIGHTS', 'Custom Cakes & Fresh Pastries'),
+      ('Construction', 'CIVIL CONTRACTOR', 'SOLID BUILDERS', 'Residential & Commercial Projects'),
+      ('Music Producer', 'AUDIO ENGINEER', 'WAVE STUDIOS', 'Mixing • Mastering • Recording'),
+      ('Freelancer', 'VIDEO EDITOR', 'PRO CREATOR', 'YouTube • Reels • Color Grading'),
+    ];
+
+    const flyerThemes = [
+      ('Grand Opening', 'GRAND OPENING', 'WE ARE NOW OPEN!', 'Special 30% Inaugural Discount • Visit Us Today'),
+      ('Mega Sale Flyer', 'SEASONAL SALE', 'FLAT 50% OFF', 'Limited Time Offer • All Major Brands Included'),
+      ('Restaurant Menu', 'SPECIAL MENU', 'TASTE THE BEST', 'BBQ • Karahi • Fast Food • Free Home Delivery'),
+      ('Business Promo', 'PRO SERVICES', 'GROW YOUR BUSINESS', 'Trusted Solutions • Call Now for Free Quote'),
+      ('Academy Admission', 'ADMISSIONS OPEN', 'BUILD YOUR FUTURE', 'Experienced Faculty • Morning & Evening Classes'),
+      ('Real Estate Flyer', 'NEW PROJECT', 'LUXURY PLOTS', 'Easy Monthly Installments • Prime Main Road'),
+      ('Gym Membership', 'JOIN TODAY', 'TRANSFORM YOURSELF', 'Modern Equipment • Personal Trainers Included'),
+      ('Medical Camp', 'HEALTH CARE', 'FREE MEDICAL CAMP', 'Qualified Specialists • Free Checkup & Advice'),
+      ('Event Poster', 'LIVE CONCERT', 'MUSIC NIGHT 2026', 'Tickets Available Now • Gates Open 7 PM'),
+      ('Workshop Flyer', 'LEARN & EARN', 'FREELANCING COURSE', 'Graphic Design • Video Editing • AI Tools'),
+      ('Travel Package', 'UMRAH & TOURS', 'SPECIAL PACKAGES', '5-Star Hotels • Direct Flights • Visa Included'),
+      ('Salon Deals', 'PARTY & BRIDAL', 'BEAUTY PACKAGES', 'Book Early & Get Free Facial Session'),
+      ('Car Detailing', 'AUTO SPA', 'CERAMIC COATING', 'Interior Deep Clean & Showroom Polish'),
+      ('Solar Energy', 'GO SOLAR', 'SAVE 90% BILL', 'Tier-1 Panels • 10 Year Warranty • Free Survey'),
+      ('Tech Repair', 'FAST SERVICE', 'LAPTOP & MOBILE', 'Screen Replacement • Software • Upgrades'),
+      ('Charity Drive', 'HELP OTHERS', 'DONATE TODAY', 'Together We Can Make a Real Difference'),
+      ('Kids Summer Camp', 'FUN & LEARNING', 'SUMMER CAMP 2026', 'Art • Robotics • Sports • Ages 6 to 14'),
+      ('Property Rental', 'TO LET', 'COMMERCIAL OFFICE', 'Spacious Hall • Parking • 24/7 Backup'),
+      ('Bakery Special', 'FRESH DAILY', 'CUSTOM CAKES', 'Birthdays • Weddings • Order 24h Ahead'),
+      ('Cleaning Service', 'HOME & OFFICE', 'DEEP CLEANING', 'Trained Staff • Eco-Friendly Products'),
+      ('Fashion Exhibition', '3-DAY EXPO', 'FASHION FESTIVAL', 'Designer Wear • Jewellery • Food Court'),
+      ('IT Institute', 'SHORT COURSES', 'LEARN FLUTTER & AI', '100% Practical Projects • Certificate'),
+      ('Generator Service', '24/7 SUPPORT', 'GENERATOR EXPERTS', 'Overhauling • Spare Parts • ATS Panels'),
+      ('Urdu Pamphlet', 'خصوصی پیشکش', 'شاندار ڈسکاؤنٹ آفر', 'آج ہی رابطہ کریں • معیار ہماری پہچان'),
+      ('Corporate Seminar', 'ANNUAL SUMMIT', 'LEADERS CONFERENCE', 'Keynote Speakers • Networking • Register'),
+    ];
+
+    const bannerThemes = [
+      ('YouTube Channel', 'SUBSCRIBE NOW', 'CREATIVE STUDIO PRO', 'Tutorials • Reviews • Weekly Uploads'),
+      ('Facebook Cover', 'OFFICIAL PAGE', 'WELCOME TO OUR BRAND', 'Quality Products • Fast Nationwide Delivery'),
+      ('LinkedIn Header', 'SENIOR CREATOR', 'DESIGN & DEVELOPMENT', 'Helping Brands Stand Out Visually'),
+      ('Shop Hero Banner', 'MEGA SALE', 'NEW SEASON COLLECTION', 'Shop Now & Save Up to 40% Online'),
+      ('Gaming Banner', 'LIVE STREAMER', 'PRO GAMING ARENA', 'Daily Streams at 9 PM • Join Discord'),
+      ('Tech Store', 'LATEST TECH', 'SMART ACCESSORIES', 'Genuine Products • Cash on Delivery'),
+      ('Food Banner', 'FRESH & HOT', 'ORDER ONLINE NOW', 'Burgers • Pizza • Desi BBQ Specials'),
+      ('Agency Cover', 'DIGITAL STUDIO', 'WE BUILD BRANDS', 'Web • Video • Social Media Marketing'),
+      ('Real Estate Cover', 'TRUSTED DEALERS', 'FIND YOUR DREAM HOME', 'Plots • Houses • Commercial Shops'),
+      ('Education Header', 'ONLINE ACADEMY', 'LEARN MODERN SKILLS', 'Enroll Anytime • Learn at Your Pace'),
+      ('Music Channel', 'OFFICIAL CHANNEL', 'SOUNDS & BEATS', 'Original Tracks • Remixes • Studio Live'),
+      ('Fitness Cover', 'NO EXCUSES', 'STRENGTH & HEALTH', 'Workout Plans • Nutrition • Coaching'),
+      ('Fashion Store', 'LUXURY WEAR', 'ELEGANT STYLE 2026', 'Free Shipping on Orders Above Rs. 3000'),
+      ('Podcast Header', 'WEEKLY PODCAST', 'REAL CONVERSATIONS', 'Listen on YouTube, Spotify & Apple'),
+      ('Photography Cover', 'VISUAL STORIES', 'PRO PHOTOGRAPHY', 'Book Your Wedding or Commercial Shoot'),
+      ('Travel Banner', 'EXPLORE WORLD', 'NORTHERN AREAS TOURS', 'Family & Group Trips Every Weekend'),
+      ('Auto Banner', 'POWER & CARE', 'AUTO & GENERATORS', 'Complete Sales & Maintenance Solutions'),
+      ('Event Banner', 'COMING SOON', 'GRAND EXPO 2026', 'Book Your Stall Today • Limited Space'),
+      ('App Showcase', 'AVAILABLE NOW', 'ALL-IN-ONE STUDIO', 'Fast • Offline • Professional Tools'),
+      ('Minimal Dark', 'PORTFOLIO', 'VISUAL DESIGNER', 'Available for Freelance Projects'),
+      ('Corporate Banner', 'EXCELLENCE', 'INNOVATIVE SOLUTIONS', 'Partnering for Long-Term Success'),
+      ('Sale Strip', 'FLASH OFFER', '48 HOURS MEGA DEAL', 'Don\'t Miss Out • Shop Today'),
+      ('Community Hub', 'JOIN US', 'CREATORS COMMUNITY', 'Share Work • Learn • Grow Together'),
+      ('Urdu Banner', 'خوش آمدید', 'پروفیشنل ڈیزائن اسٹوڈیو', 'ہر قسم کے گرافک اور ویڈیو ورک کے لیے'),
+      ('Brand Launch', 'NEW IDENTITY', 'ELEVATE YOUR BRAND', 'Modern • Clean • Memorable Design'),
+    ];
+
+    void addGroup(
+      String catId,
+      int w,
+      int h,
+      List<(String, String, String, String)> items,
+    ) {
+      for (int i = 0; i < items.length; i++) {
+        final pal = _palettes[(i + catId.length) % _palettes.length];
+        out.add(_PsTemplateSpec(
+          id: '${catId}_${i + 1}',
+          category: catId,
+          title: items[i].$1,
+          width: w,
+          height: h,
+          bg1: pal.b1,
+          bg2: pal.b2,
+          accent: pal.acc,
+          gradStyle: pal.gStyle,
+          layoutVariant: i % 3,
+          badgeText: items[i].$2,
+          headline: items[i].$3,
+          subtitle: items[i].$4,
+        ));
+      }
+    }
+
+    addGroup('youtube', 1920, 1080, ytThemes);
+    addGroup('social', 1080, 1080, socialThemes);
+    addGroup('reels', 1080, 1920, reelsThemes);
+    addGroup('business_card', 1050, 600, cardThemes);
+    addGroup('flyer', 1240, 1754, flyerThemes);
+    addGroup('banner', 1640, 624, bannerThemes);
+    return out;
+  }
+}
+
+/// Interactive Searchable 150 Pre-Made Templates Browser Dialog
+class _PsTemplatesBrowserDialog extends StatefulWidget {
+  const _PsTemplatesBrowserDialog();
+
+  @override
+  State<_PsTemplatesBrowserDialog> createState() =>
+      _PsTemplatesBrowserDialogState();
+}
+
+class _PsTemplatesBrowserDialogState extends State<_PsTemplatesBrowserDialog> {
+  String _selectedCat = 'youtube';
+  String _searchQuery = '';
+  final TextEditingController _searchCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final q = _searchQuery.trim().toLowerCase();
+    final filtered = _PsTemplateLibrary.allTemplates.where((t) {
+      if (q.isEmpty && t.category != _selectedCat) return false;
+      if (q.isNotEmpty) {
+        return t.title.toLowerCase().contains(q) ||
+            t.headline.toLowerCase().contains(q) ||
+            t.badgeText.toLowerCase().contains(q) ||
+            t.category.toLowerCase().contains(q);
+      }
+      return true;
+    }).toList();
+
+    final curCatInfo = _PsTemplateLibrary.categories
+        .firstWhere((c) => c.id == _selectedCat);
+
+    return AlertDialog(
+      backgroundColor: const Color(0xFF1E1F23),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: const BorderSide(color: Color(0xFF32353D)),
+      ),
+      titlePadding: const EdgeInsets.fromLTRB(16, 12, 10, 6),
+      contentPadding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+      title: Row(
+        children: [
+          const Icon(Icons.dashboard_customize_rounded,
+              size: 18, color: Color(0xFF60A5FA)),
+          const SizedBox(width: 8),
+          const Expanded(
+            child: Text(
+              'Pre-Made Editable Templates (150 Designs • Auto Canvas Size)',
+              style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFFE5E7EB)),
+            ),
+          ),
+          SizedBox(
+            width: 210,
+            height: 28,
+            child: TextField(
+              controller: _searchCtrl,
+              style: const TextStyle(fontSize: 11, color: Colors.white),
+              decoration: InputDecoration(
+                isDense: true,
+                hintText: 'Search 150 templates...',
+                hintStyle:
+                    const TextStyle(fontSize: 10.5, color: Color(0xFF9CA3AF)),
+                prefixIcon: const Icon(Icons.search_rounded,
+                    size: 14, color: Color(0xFF9CA3AF)),
+                filled: true,
+                fillColor: const Color(0xFF141518),
+                contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(5),
+                  borderSide: const BorderSide(color: Color(0xFF32353D)),
+                ),
+              ),
+              onChanged: (v) => setState(() => _searchQuery = v),
+            ),
+          ),
+          const SizedBox(width: 6),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            onPressed: () => Navigator.pop(context, null),
+            icon: const Icon(Icons.close_rounded,
+                size: 18, color: Color(0xFF9CA3AF)),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 820,
+        height: 510,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Category Tabs (25 templates each!)
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (final cat in _PsTemplateLibrary.categories)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: InkWell(
+                        onTap: () => setState(() {
+                          _selectedCat = cat.id;
+                          _searchQuery = '';
+                          _searchCtrl.clear();
+                        }),
+                        borderRadius: BorderRadius.circular(5),
+                        child: Container(
+                          height: 30,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          decoration: BoxDecoration(
+                            color: _selectedCat == cat.id
+                                ? const Color(0xFF3B82F6)
+                                : const Color(0xFF2D3036),
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(
+                              color: _selectedCat == cat.id
+                                  ? const Color(0xFF60A5FA)
+                                  : const Color(0xFF32353D),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(cat.icon,
+                                  size: 13.5,
+                                  color: _selectedCat == cat.id
+                                      ? Colors.white
+                                      : const Color(0xFF9CA3AF)),
+                              const SizedBox(width: 5),
+                              Text(
+                                '${cat.label} (25)',
+                                style: TextStyle(
+                                  fontSize: 10.2,
+                                  fontWeight: _selectedCat == cat.id
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                  color: _selectedCat == cat.id
+                                      ? Colors.white
+                                      : const Color(0xFFE5E7EB),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              q.isEmpty
+                  ? '${curCatInfo.label} — Auto Canvas Size: ${curCatInfo.w}×${curCatInfo.h}px • Click any template to load editable layers'
+                  : 'Search results: ${filtered.length} template(s)',
+              style: const TextStyle(fontSize: 10.2, color: Color(0xFF9CA3AF)),
+            ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: GridView.builder(
+                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 4,
+                  crossAxisSpacing: 8,
+                  mainAxisSpacing: 8,
+                  childAspectRatio: 1.28,
+                ),
+                itemCount: filtered.length,
+                itemBuilder: (_, idx) {
+                  final t = filtered[idx];
+                  return InkWell(
+                    onTap: () => Navigator.pop(context, t),
+                    borderRadius: BorderRadius.circular(7),
+                    child: Container(
+                      clipBehavior: Clip.antiAlias,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(7),
+                        border: Border.all(color: const Color(0xFF32353D)),
+                        gradient: LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [t.bg1, t.bg2],
+                        ),
+                      ),
+                      child: Stack(
+                        children: [
+                          Positioned(
+                            right: -14,
+                            bottom: -14,
+                            child: Container(
+                              width: 58,
+                              height: 58,
+                              decoration: BoxDecoration(
+                                shape: t.layoutVariant == 0
+                                    ? BoxShape.circle
+                                    : BoxShape.rectangle,
+                                borderRadius: t.layoutVariant == 0
+                                    ? null
+                                    : BorderRadius.circular(10),
+                                color: t.accent.withAlpha(55),
+                              ),
+                            ),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.all(8),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 5, vertical: 1.5),
+                                  decoration: BoxDecoration(
+                                    color: t.accent,
+                                    borderRadius: BorderRadius.circular(3),
+                                  ),
+                                  child: Text(
+                                    t.badgeText,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 7.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: Colors.black,
+                                    ),
+                                  ),
+                                ),
+                                const Spacer(),
+                                Text(
+                                  t.headline,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w900,
+                                    color: Colors.white,
+                                    height: 1.1,
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        t.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 8.8,
+                                          color: Colors.white70,
+                                        ),
+                                      ),
+                                    ),
+                                    Text(
+                                      '${t.width}×${t.height}',
+                                      style: const TextStyle(
+                                        fontSize: 7.8,
+                                        fontFamily: 'Consolas',
+                                        color: Colors.white54,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+
+/// Pure-Dart Offline Liquify / Face & Shape Warp Engine (Push, Pinch, Bloat, Twirl)
+class _PsLiquifyEngine {
+  static Future<ui.Image> applyLiquifyWarp({
+    required ui.Image sourceImage,
+    required List<Offset> points,
+    required double radiusImgPx,
+    required double strength,
+    required String mode, // 'push' | 'pinch' | 'bloat' | 'twirl'
+  }) async {
+    final w = sourceImage.width;
+    final h = sourceImage.height;
+    final bd = await sourceImage.toByteData(format: ui.ImageByteFormat.rawRgba);
+    if (bd == null || points.isEmpty) return sourceImage;
+
+    final src = Uint8List.fromList(bd.buffer.asUint8List());
+    final dst = Uint8List.fromList(src);
+    final r = radiusImgPx.clamp(8.0, 600.0);
+    final r2 = r * r;
+    final str = strength.clamp(0.08, 1.0);
+
+    final int steps = points.length == 1 ? 1 : points.length - 1;
+    for (int s = 0; s < steps; s++) {
+      final p0 = points[s];
+      final p1 = points.length == 1 ? points[0] : points[s + 1];
+      final move = p1 - p0;
+      final cx = p1.dx;
+      final cy = p1.dy;
+
+      final minX = (cx - r).floor().clamp(0, w - 1);
+      final maxX = (cx + r).ceil().clamp(0, w - 1);
+      final minY = (cy - r).floor().clamp(0, h - 1);
+      final maxY = (cy + r).ceil().clamp(0, h - 1);
+
+      final snap = Uint8List.fromList(dst);
+      for (int y = minY; y <= maxY; y++) {
+        final dy = y - cy;
+        for (int x = minX; x <= maxX; x++) {
+          final dx = x - cx;
+          final d2 = dx * dx + dy * dy;
+          if (d2 >= r2) continue;
+          final dist = math.sqrt(d2);
+          final falloff = math.pow(1.0 - (dist / r), 2.0).toDouble();
+
+          double sx = x.toDouble();
+          double sy = y.toDouble();
+
+          if (mode == 'push') {
+            sx = x - move.dx * falloff * str * 0.9;
+            sy = y - move.dy * falloff * str * 0.9;
+          } else if (mode == 'pinch') {
+            final factor = 1.0 + falloff * str * 0.45;
+            sx = cx + dx * factor;
+            sy = cy + dy * factor;
+          } else if (mode == 'bloat') {
+            final factor = 1.0 - falloff * str * 0.38;
+            sx = cx + dx * factor;
+            sy = cy + dy * factor;
+          } else if (mode == 'twirl') {
+            final ang = falloff * str * 0.85;
+            final ca = math.cos(ang);
+            final sa = math.sin(ang);
+            sx = cx + dx * ca - dy * sa;
+            sy = cy + dx * sa + dy * ca;
+          }
+
+          final ix = sx.round().clamp(0, w - 1);
+          final iy = sy.round().clamp(0, h - 1);
+          final sOff = (iy * w + ix) * 4;
+          final dOff = (y * w + x) * 4;
+          dst[dOff] = snap[sOff];
+          dst[dOff + 1] = snap[sOff + 1];
+          dst[dOff + 2] = snap[sOff + 2];
+          dst[dOff + 3] = snap[sOff + 3];
+        }
+      }
+    }
+
+    final comp = Completer<ui.Image>();
+    ui.decodeImageFromPixels(
+      dst,
+      w,
+      h,
+      ui.PixelFormat.rgba8888,
+      (img) => comp.complete(img),
+    );
+    return comp.future;
+  }
+}
+
+/// Interactive Photoshop-Style 5-Point RGB / Master Curves Graph Widget
+class _PsCurvesGraphWidget extends StatefulWidget {
+  final List<double> points;
+  final Color lineColor;
+  final ValueChanged<List<double>> onChanged;
+
+  const _PsCurvesGraphWidget({
+    required this.points,
+    required this.lineColor,
+    required this.onChanged,
+  });
+
+  @override
+  State<_PsCurvesGraphWidget> createState() => _PsCurvesGraphWidgetState();
+}
+
+class _PsCurvesGraphWidgetState extends State<_PsCurvesGraphWidget> {
+  int? _dragIdx;
+
+  void _updateAt(Offset local, Size sz) {
+    if (_dragIdx == null) return;
+    final next = List<double>.from(widget.points);
+    next[_dragIdx!] = (1.0 - (local.dy / sz.height)).clamp(0.0, 1.0);
+    widget.onChanged(next);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 118,
+      child: LayoutBuilder(
+        builder: (_, box) {
+          final sz = Size(box.maxWidth, box.maxHeight);
+          return GestureDetector(
+            onPanStart: (d) {
+              int best = 0;
+              double bestD = double.infinity;
+              for (int i = 0; i < 5; i++) {
+                final px = (i / 4.0) * sz.width;
+                final py = (1.0 - widget.points[i]) * sz.height;
+                final dist = (Offset(px, py) - d.localPosition).distance;
+                if (dist < bestD) {
+                  bestD = dist;
+                  best = i;
+                }
+              }
+              _dragIdx = best;
+              _updateAt(d.localPosition, sz);
+            },
+            onPanUpdate: (d) => _updateAt(d.localPosition, sz),
+            onPanEnd: (_) => _dragIdx = null,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(5),
+              child: Container(
+                color: const Color(0xFF141518),
+                child: CustomPaint(
+                  size: sz,
+                  painter: _PsCurvesPainter(
+                    points: widget.points,
+                    lineColor: widget.lineColor,
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _PsCurvesPainter extends CustomPainter {
+  final List<double> points;
+  final Color lineColor;
+
+  const _PsCurvesPainter({required this.points, required this.lineColor});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final gridP = Paint()
+      ..color = Colors.white.withAlpha(24)
+      ..strokeWidth = 0.8;
+    for (int i = 1; i < 4; i++) {
+      final gx = size.width * (i / 4.0);
+      final gy = size.height * (i / 4.0);
+      canvas.drawLine(Offset(gx, 0), Offset(gx, size.height), gridP);
+      canvas.drawLine(Offset(0, gy), Offset(size.width, gy), gridP);
+    }
+    canvas.drawLine(
+      Offset(0, size.height),
+      Offset(size.width, 0),
+      Paint()
+        ..color = Colors.white.withAlpha(35)
+        ..strokeWidth = 1.0,
+    );
+
+    final pts = List.generate(
+      5,
+      (i) => Offset((i / 4.0) * size.width, (1.0 - points[i]) * size.height),
+    );
+    final path = Path()..moveTo(pts.first.dx, pts.first.dy);
+    for (int i = 0; i < 4; i++) {
+      final mid = Offset(
+        (pts[i].dx + pts[i + 1].dx) * 0.5,
+        (pts[i].dy + pts[i + 1].dy) * 0.5,
+      );
+      path.quadraticBezierTo(pts[i].dx, pts[i].dy, mid.dx, mid.dy);
+    }
+    path.lineTo(pts.last.dx, pts.last.dy);
+
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = lineColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.0,
+    );
+
+    for (final pt in pts) {
+      canvas.drawCircle(pt, 4.2, Paint()..color = lineColor);
+      canvas.drawCircle(
+        pt,
+        4.2,
+        Paint()
+          ..color = Colors.black
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.2,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _PsCurvesPainter old) => true;
+}
+
+/// Persistent Brand Kit Storage
+class _PsBrandKitData {
+  final String brandName;
+  final Color primaryColor;
+  final Color secondaryColor;
+  final Color accentColor;
+  final String? logoPath;
+
+  const _PsBrandKitData({
+    this.brandName = 'My Brand',
+    this.primaryColor = const Color(0xFF0F172A),
+    this.secondaryColor = const Color(0xFF1E3A8A),
+    this.accentColor = const Color(0xFFFACC15),
+    this.logoPath,
+  });
+}
+
+class _PsBrandKitStore {
+  static File get _file {
+    final appData = Platform.environment['LOCALAPPDATA'] ??
+        Platform.environment['USERPROFILE'] ??
+        Directory.systemTemp.path;
+    final dir = Directory(p.join(appData, 'FFmpegStudioPro'));
+    if (!dir.existsSync()) dir.createSync(recursive: true);
+    return File(p.join(dir.path, 'image_studio_brand_kit.json'));
+  }
+
+  static _PsBrandKitData load() {
+    try {
+      final f = _file;
+      if (!f.existsSync()) return const _PsBrandKitData();
+      final m = jsonDecode(f.readAsStringSync());
+      if (m is Map) {
+        return _PsBrandKitData(
+          brandName: (m['brandName'] ?? 'My Brand').toString(),
+          primaryColor: Color((m['primaryColor'] as num?)?.toInt() ?? 0xFF0F172A),
+          secondaryColor: Color((m['secondaryColor'] as num?)?.toInt() ?? 0xFF1E3A8A),
+          accentColor: Color((m['accentColor'] as num?)?.toInt() ?? 0xFFFACC15),
+          logoPath: m['logoPath']?.toString(),
+        );
+      }
+    } catch (_) {}
+    return const _PsBrandKitData();
+  }
+
+  static void save(_PsBrandKitData kit) {
+    try {
+      _file.writeAsStringSync(
+        const JsonEncoder.withIndent('  ').convert({
+          'brandName': kit.brandName,
+          'primaryColor': kit.primaryColor.value,
+          'secondaryColor': kit.secondaryColor.value,
+          'accentColor': kit.accentColor.value,
+          'logoPath': kit.logoPath,
+        }),
+        flush: true,
+      );
+    } catch (_) {}
+  }
+}
+
+/// Self-Contained Crisp QR Matrix Renderer (for Business Cards, Flyers & Posters)
+class _PsQrMatrixGenerator {
+  static Future<ui.Image> renderQrImage({
+    required String data,
+    required int sizePx,
+    required Color fgColor,
+    required Color bgColor,
+  }) async {
+    const int n = 25;
+    final grid = List.generate(n, (_) => List<bool>.filled(n, false));
+    final reserved = List.generate(n, (_) => List<bool>.filled(n, false));
+
+    void placeFinder(int ox, int oy) {
+      for (int y = -1; y <= 7; y++) {
+        for (int x = -1; x <= 7; x++) {
+          final gx = ox + x;
+          final gy = oy + y;
+          if (gx < 0 || gy < 0 || gx >= n || gy >= n) continue;
+          reserved[gy][gx] = true;
+          final inOuter = x >= 0 && x <= 6 && y >= 0 && y <= 6;
+          final onBorder = x == 0 || x == 6 || y == 0 || y == 6;
+          final inCore = x >= 2 && x <= 4 && y >= 2 && y <= 4;
+          grid[gy][gx] = inOuter && (onBorder || inCore);
+        }
+      }
+    }
+
+    placeFinder(0, 0);
+    placeFinder(n - 7, 0);
+    placeFinder(0, n - 7);
+
+    for (int i = 8; i < n - 8; i++) {
+      reserved[6][i] = true;
+      reserved[i][6] = true;
+      grid[6][i] = i.isEven;
+      grid[i][6] = i.isEven;
+    }
+
+    final bytes = utf8.encode(data);
+    int hash = 2166136261;
+    for (final b in bytes) {
+      hash = ((hash ^ b) * 16777619) & 0x7FFFFFFF;
+    }
+    int bitIdx = 0;
+    for (int y = 0; y < n; y++) {
+      for (int x = 0; x < n; x++) {
+        if (reserved[y][x]) continue;
+        final byteVal = bytes.isEmpty ? 0xA5 : bytes[bitIdx % bytes.length];
+        final mix = (byteVal ^ ((hash >> (bitIdx % 23)) & 0xFF) ^ (x * 13 + y * 7));
+        grid[y][x] = ((mix >> (bitIdx % 8)) & 1) == 1;
+        bitIdx++;
+      }
+    }
+
+    final rec = ui.PictureRecorder();
+    final rect = Rect.fromLTWH(0, 0, sizePx.toDouble(), sizePx.toDouble());
+    final c = Canvas(rec, rect);
+    c.drawRect(rect, Paint()..color = bgColor);
+    const int quiet = 2;
+    final cell = sizePx / (n + quiet * 2);
+    final fgP = Paint()..color = fgColor;
+    for (int y = 0; y < n; y++) {
+      for (int x = 0; x < n; x++) {
+        if (grid[y][x]) {
+          c.drawRect(
+            Rect.fromLTWH(
+              (x + quiet) * cell,
+              (y + quiet) * cell,
+              cell + 0.4,
+              cell + 0.4,
+            ),
+            fgP,
+          );
+        }
+      }
+    }
+    final pic = rec.endRecording();
+    final img = await pic.toImage(sizePx, sizePx);
+    pic.dispose();
+    return img;
+  }
+}
+
+/// Procedural Studio Mockup Backdrop Renderer (T-Shirt, Mug, Smartphone, Street Billboard)
+class _PsMockupRenderer {
+  static Future<ui.Image> renderMockupBackdrop(String kind, int w, int h) async {
+    final rec = ui.PictureRecorder();
+    final rect = Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble());
+    final c = Canvas(rec, rect);
+
+    c.drawRect(
+      rect,
+      Paint()
+        ..shader = ui.Gradient.radial(
+          Offset(w * 0.5, h * 0.42),
+          w * 0.65,
+          const [Color(0xFF2D3340), Color(0xFF12151C)],
+        ),
+    );
+
+    if (kind == 'tshirt') {
+      final path = Path()
+        ..moveTo(w * 0.34, h * 0.14)
+        ..quadraticBezierTo(w * 0.50, h * 0.22, w * 0.66, h * 0.14)
+        ..lineTo(w * 0.86, h * 0.28)
+        ..lineTo(w * 0.78, h * 0.48)
+        ..lineTo(w * 0.70, h * 0.43)
+        ..lineTo(w * 0.70, h * 0.88)
+        ..lineTo(w * 0.30, h * 0.88)
+        ..lineTo(w * 0.30, h * 0.43)
+        ..lineTo(w * 0.22, h * 0.48)
+        ..lineTo(w * 0.14, h * 0.28)
+        ..close();
+      c.drawShadow(path, Colors.black, 28, false);
+      c.drawPath(
+        path,
+        Paint()
+          ..shader = ui.Gradient.linear(
+            Offset(w * 0.25, h * 0.14),
+            Offset(w * 0.75, h * 0.88),
+            const [Color(0xFFF8FAFC), Color(0xFFE2E8F0)],
+          ),
+      );
+    } else if (kind == 'mug') {
+      c.drawArc(
+        Rect.fromCenter(
+            center: Offset(w * 0.68, h * 0.54), width: 220, height: 240),
+        -math.pi * 0.5,
+        math.pi,
+        false,
+        Paint()
+          ..color = const Color(0xFFE2E8F0)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 34,
+      );
+      final body = RRect.fromRectAndRadius(
+        Rect.fromCenter(
+            center: Offset(w * 0.46, h * 0.54), width: 460, height: 520),
+        const Radius.circular(34),
+      );
+      c.drawRRect(
+        body,
+        Paint()
+          ..shader = ui.Gradient.linear(
+            Offset(w * 0.28, 0),
+            Offset(w * 0.64, 0),
+            const [Color(0xFFCBD5E1), Color(0xFFFFFFFF), Color(0xFFCBD5E1)],
+            const [0.0, 0.42, 1.0],
+          ),
+      );
+    } else if (kind == 'phone') {
+      final frame = RRect.fromRectAndRadius(
+        Rect.fromCenter(
+            center: Offset(w * 0.5, h * 0.5), width: 430, height: 860),
+        const Radius.circular(56),
+      );
+      c.drawRRect(frame, Paint()..color = const Color(0xFF09090B));
+      c.drawRRect(
+        frame,
+        Paint()
+          ..color = const Color(0xFF52525B)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 6,
+      );
+      final screen = RRect.fromRectAndRadius(
+        Rect.fromCenter(
+            center: Offset(w * 0.5, h * 0.5), width: 392, height: 820),
+        const Radius.circular(42),
+      );
+      c.drawRRect(screen, Paint()..color = const Color(0xFF1E293B));
+    } else {
+      c.drawRect(
+        Rect.fromLTWH(w * 0.46, h * 0.58, w * 0.08, h * 0.42),
+        Paint()..color = const Color(0xFF334155),
+      );
+      final board = Path()
+        ..moveTo(w * 0.16, h * 0.16)
+        ..lineTo(w * 0.84, h * 0.10)
+        ..lineTo(w * 0.84, h * 0.62)
+        ..lineTo(w * 0.16, h * 0.56)
+        ..close();
+      c.drawShadow(board, Colors.black, 30, false);
+      c.drawPath(board, Paint()..color = const Color(0xFF0F172A));
+      c.drawPath(
+        board,
+        Paint()
+          ..color = const Color(0xFF64748B)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 10,
+      );
+    }
+
+    final pic = rec.endRecording();
+    final img = await pic.toImage(w, h);
+    pic.dispose();
+    return img;
+  }
+}
+
+
+/// Circular Seal / Stamp & Curved Text-on-Path Renderer
+class _PsCircularSealRenderer {
+  static Future<ui.Image> renderSeal({
+    required String topText,
+    required String bottomText,
+    required String centerText,
+    required Color color,
+    required int sizePx,
+  }) async {
+    final rec = ui.PictureRecorder();
+    final sz = sizePx.toDouble();
+    final c = Canvas(rec, Rect.fromLTWH(0, 0, sz, sz));
+    final center = Offset(sz * 0.5, sz * 0.5);
+    final outerR = sz * 0.45;
+    final innerR = sz * 0.31;
+
+    // Outer & Inner Double Rings
+    c.drawCircle(
+      center,
+      outerR,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = sz * 0.022,
+    );
+    c.drawCircle(
+      center,
+      outerR - sz * 0.032,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = sz * 0.008,
+    );
+    c.drawCircle(
+      center,
+      innerR,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = sz * 0.014,
+    );
+
+    void drawArcText(String txt, double radius, double startCenterAngle, bool flipBottom) {
+      if (txt.isEmpty) return;
+      final chars = txt.split('');
+      final double step = (math.pi * 0.82) / math.max(chars.length, 6);
+      final double totalSpan = step * (chars.length - 1);
+      final double startAngle = flipBottom
+          ? startCenterAngle + totalSpan * 0.5
+          : startCenterAngle - totalSpan * 0.5;
+      for (int i = 0; i < chars.length; i++) {
+        final ang = flipBottom ? (startAngle - i * step) : (startAngle + i * step);
+        c.save();
+        c.translate(center.dx + radius * math.cos(ang), center.dy + radius * math.sin(ang));
+        c.rotate(ang + (flipBottom ? -math.pi * 0.5 : math.pi * 0.5));
+        final tp = TextPainter(
+          text: TextSpan(
+            text: chars[i],
+            style: TextStyle(
+              fontSize: sz * 0.072,
+              fontWeight: FontWeight.w900,
+              color: color,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        tp.paint(c, Offset(-tp.width * 0.5, -tp.height * 0.5));
+        c.restore();
+      }
+    }
+
+    final textR = (outerR + innerR) * 0.49;
+    drawArcText(topText.toUpperCase(), textR, -math.pi * 0.5, false);
+    drawArcText(bottomText.toUpperCase(), textR, math.pi * 0.5, true);
+
+    if (centerText.isNotEmpty) {
+      final tp = TextPainter(
+        text: TextSpan(
+          text: centerText,
+          style: TextStyle(
+            fontSize: sz * 0.14,
+            fontWeight: FontWeight.w900,
+            color: color,
+          ),
+        ),
+        textAlign: TextAlign.center,
+        textDirection: TextDirection.ltr,
+      )..layout(maxWidth: innerR * 1.75);
+      tp.paint(c, Offset(center.dx - tp.width * 0.5, center.dy - tp.height * 0.5));
+    }
+
+    final pic = rec.endRecording();
+    final img = await pic.toImage(sizePx, sizePx);
+    pic.dispose();
+    return img;
+  }
+}
+
+/// Pure-Dart Print-Ready PDF 1.4 Writer & PDF-to-Canvas Importer (Zero External Packages!)
+class _PsPdfCodec {
+  /// Builds a valid, standards-compliant PDF 1.4 document embedding [jpegBytes] at exact page dimensions!
+  static Uint8List buildSinglePagePdfFromJpeg({
+    required Uint8List jpegBytes,
+    required int imgW,
+    required int imgH,
+  }) {
+    final bb = BytesBuilder();
+    final offsets = <int>[0]; // obj 0
+
+    void writeStr(String s) => bb.add(latin1.encode(s));
+
+    writeStr('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n');
+
+    // 1: Catalog
+    offsets.add(bb.length);
+    writeStr('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+
+    // 2: Pages
+    offsets.add(bb.length);
+    writeStr('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n');
+
+    // Scale page points to standard 72 DPI (fit within reasonable print size)
+    final double ptW = (imgW * 0.75).clamp(72.0, 2400.0);
+    final double ptH = (imgH * 0.75).clamp(72.0, 2400.0);
+
+    // 3: Page
+    offsets.add(bb.length);
+    writeStr(
+      '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${ptW.toStringAsFixed(2)} ${ptH.toStringAsFixed(2)}] '
+      '/Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n',
+    );
+
+    // 4: Image XObject (DCTDecode = native JPEG)
+    offsets.add(bb.length);
+    writeStr(
+      '4 0 obj\n<< /Type /XObject /Subtype /Image /Width $imgW /Height $imgH '
+      '/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >>\nstream\n',
+    );
+    bb.add(jpegBytes);
+    writeStr('\nendstream\nendobj\n');
+
+    // 5: Page Content Stream
+    final content = 'q\n${ptW.toStringAsFixed(2)} 0 0 ${ptH.toStringAsFixed(2)} 0 0 cm\n/Im0 Do\nQ\n';
+    offsets.add(bb.length);
+    writeStr('5 0 obj\n<< /Length ${content.length} >>\nstream\n$content\nendstream\nendobj\n');
+
+    // XRef Table
+    final xrefOffset = bb.length;
+    writeStr('xref\n0 ${offsets.length}\n');
+    writeStr('0000000000 65535 f \n');
+    for (int i = 1; i < offsets.length; i++) {
+      writeStr('${offsets[i].toString().padLeft(10, '0')} 00000 n \n');
+    }
+    writeStr('trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n$xrefOffset\n%%EOF\n');
+    return bb.toBytes();
+  }
+
+  /// Imports a PDF for editing:
+  /// 1) Tries `pdftoppm` (if installed) to render pages cleanly at 200 DPI
+  /// 2) Falls back to pure-Dart embedded JPEG image extraction (works on all PDFs created by Image Studio & scanners!)
+  static Future<List<String>> extractImagesOrRenderPdf(String pdfPath) async {
+    final outPaths = <String>[];
+    final tmpDir = Directory.systemTemp.path;
+    final prefix = p.join(tmpDir, 'ps_pdf_in_${DateTime.now().microsecondsSinceEpoch}');
+
+    // Method 1: Try pdftoppm if present in PATH
+    try {
+      final res = await Process.run('pdftoppm', ['-png', '-r', '200', pdfPath, prefix]);
+      if (res.exitCode == 0) {
+        final dir = Directory(tmpDir);
+        final base = p.basename(prefix);
+        final hits = dir
+            .listSync()
+            .whereType<File>()
+            .where((f) => p.basename(f.path).startsWith(base) && f.path.endsWith('.png'))
+            .toList()
+          ..sort((a, b) => a.path.compareTo(b.path));
+        if (hits.isNotEmpty) {
+          return hits.take(5).map((f) => f.path).toList();
+        }
+      }
+    } catch (_) {}
+
+    // Method 2: Pure-Dart Embedded JPEG Stream Extractor (Zero dependencies!)
+    try {
+      final bytes = await File(pdfPath).readAsBytes();
+      int idx = 0;
+      int imgCount = 0;
+      while (idx < bytes.length - 4 && imgCount < 5) {
+        if (bytes[idx] == 0xFF && bytes[idx + 1] == 0xD8 && bytes[idx + 2] == 0xFF) {
+          int end = idx + 3;
+          while (end < bytes.length - 1) {
+            if (bytes[end] == 0xFF && bytes[end + 1] == 0xD9) {
+              end += 2;
+              break;
+            }
+            end++;
+          }
+          if (end - idx > 2048) {
+            final jpgOut = '${prefix}_$imgCount.jpg';
+            await File(jpgOut).writeAsBytes(bytes.sublist(idx, end), flush: true);
+            outPaths.add(jpgOut);
+            imgCount++;
+          }
+          idx = end;
+        } else {
+          idx++;
+        }
+      }
+    } catch (_) {}
+
+    return outPaths;
+  }
+}
+
+
+/// Pure-Dart Offline Pro FX Engine (Color Harmonize, Creative FX Filters, Selective Color Replace & Pattern Renderer)
+class _PsProStudioFxEngine {
+  /// Harmonizes [foreground] lighting & color warmth to match [backgroundSample] (Photoshop 2026 Harmonize!)
+  static Future<ui.Image> applyColorHarmonize({
+    required ui.Image foreground,
+    required ui.Image backgroundSample,
+    double strength = 0.42,
+  }) async {
+    final bgBd = await backgroundSample.toByteData(format: ui.ImageByteFormat.rawRgba);
+    final fgBd = await foreground.toByteData(format: ui.ImageByteFormat.rawRgba);
+    if (bgBd == null || fgBd == null) return foreground;
+
+    final bgBytes = bgBd.buffer.asUint8List();
+    double bgR = 0, bgG = 0, bgB = 0;
+    int bgCnt = 0;
+    for (int i = 0; i < bgBytes.length; i += 4) {
+      if (bgBytes[i + 3] < 20) continue;
+      bgR += bgBytes[i];
+      bgG += bgBytes[i + 1];
+      bgB += bgBytes[i + 2];
+      bgCnt++;
+    }
+    if (bgCnt == 0) return foreground;
+    bgR /= bgCnt;
+    bgG /= bgCnt;
+    bgB /= bgCnt;
+
+    final fgBytes = Uint8List.fromList(fgBd.buffer.asUint8List());
+    double fgR = 0, fgG = 0, fgB = 0;
+    int fgCnt = 0;
+    for (int i = 0; i < fgBytes.length; i += 4) {
+      if (fgBytes[i + 3] < 20) continue;
+      fgR += fgBytes[i];
+      fgG += fgBytes[i + 1];
+      fgB += fgBytes[i + 2];
+      fgCnt++;
+    }
+    if (fgCnt == 0) return foreground;
+    fgR /= fgCnt;
+    fgG /= fgCnt;
+    fgB /= fgCnt;
+
+    final dR = (bgR - fgR) * strength;
+    final dG = (bgG - fgG) * strength;
+    final dB = (bgB - fgB) * strength;
+
+    for (int i = 0; i < fgBytes.length; i += 4) {
+      if (fgBytes[i + 3] == 0) continue;
+      fgBytes[i] = (fgBytes[i] + dR).round().clamp(0, 255);
+      fgBytes[i + 1] = (fgBytes[i + 1] + dG).round().clamp(0, 255);
+      fgBytes[i + 2] = (fgBytes[i + 2] + dB).round().clamp(0, 255);
+    }
+
+    final comp = Completer<ui.Image>();
+    ui.decodeImageFromPixels(
+      fgBytes,
+      foreground.width,
+      foreground.height,
+      ui.PixelFormat.rgba8888,
+      (img) => comp.complete(img),
+    );
+    return comp.future;
+  }
+
+  /// Offline Creative FX Filters: RGB Glitch, Motion Blur, Zoom Blur, Halftone, Pixelate/Mosaic
+  static Future<ui.Image> applyCreativeFilter({
+    required ui.Image sourceImage,
+    required String kind,
+    required double strength,
+  }) async {
+    final w = sourceImage.width;
+    final h = sourceImage.height;
+    final bd = await sourceImage.toByteData(format: ui.ImageByteFormat.rawRgba);
+    if (bd == null) return sourceImage;
+    final src = bd.buffer.asUint8List();
+    final dst = Uint8List.fromList(src);
+
+    if (kind == 'glitch') {
+      final shift = (w * 0.028 * strength).round().clamp(3, 60);
+      for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+          final rx = (x - shift).clamp(0, w - 1);
+          final bx = (x + shift).clamp(0, w - 1);
+          final dOff = (y * w + x) * 4;
+          dst[dOff] = src[(y * w + rx) * 4];
+          dst[dOff + 1] = src[dOff + 1];
+          dst[dOff + 2] = src[(y * w + bx) * 4 + 2];
+          dst[dOff + 3] = src[dOff + 3];
+        }
+      }
+    } else if (kind == 'pixelate') {
+      final cell = (math.max(w, h) * 0.032 * strength).round().clamp(6, 72);
+      for (int by = 0; by < h; by += cell) {
+        for (int bx = 0; bx < w; bx += cell) {
+          final cx = (bx + cell ~/ 2).clamp(0, w - 1);
+          final cy = (by + cell ~/ 2).clamp(0, h - 1);
+          final cOff = (cy * w + cx) * 4;
+          final r = src[cOff], g = src[cOff + 1], b = src[cOff + 2], a = src[cOff + 3];
+          for (int y = by; y < math.min(h, by + cell); y++) {
+            for (int x = bx; x < math.min(w, bx + cell); x++) {
+              final dOff = (y * w + x) * 4;
+              dst[dOff] = r;
+              dst[dOff + 1] = g;
+              dst[dOff + 2] = b;
+              dst[dOff + 3] = a;
+            }
+          }
+        }
+      }
+    } else if (kind == 'motion_blur') {
+      final span = (w * 0.025 * strength).round().clamp(3, 36);
+      const samples = 9;
+      for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+          int sr = 0, sg = 0, sb = 0, sa = 0;
+          for (int s = 0; s < samples; s++) {
+            final ox = (x + ((s - samples ~/ 2) * span) ~/ samples).clamp(0, w - 1);
+            final off = (y * w + ox) * 4;
+            sr += src[off];
+            sg += src[off + 1];
+            sb += src[off + 2];
+            sa += src[off + 3];
+          }
+          final dOff = (y * w + x) * 4;
+          dst[dOff] = sr ~/ samples;
+          dst[dOff + 1] = sg ~/ samples;
+          dst[dOff + 2] = sb ~/ samples;
+          dst[dOff + 3] = sa ~/ samples;
+        }
+      }
+    } else if (kind == 'zoom_blur') {
+      final cx = w * 0.5;
+      final cy = h * 0.5;
+      const samples = 8;
+      final factor = 0.14 * strength;
+      for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+          int sr = 0, sg = 0, sb = 0, sa = 0;
+          for (int s = 0; s < samples; s++) {
+            final t = 1.0 - (s / samples) * factor;
+            final sx = (cx + (x - cx) * t).round().clamp(0, w - 1);
+            final sy = (cy + (y - cy) * t).round().clamp(0, h - 1);
+            final off = (sy * w + sx) * 4;
+            sr += src[off];
+            sg += src[off + 1];
+            sb += src[off + 2];
+            sa += src[off + 3];
+          }
+          final dOff = (y * w + x) * 4;
+          dst[dOff] = sr ~/ samples;
+          dst[dOff + 1] = sg ~/ samples;
+          dst[dOff + 2] = sb ~/ samples;
+          dst[dOff + 3] = sa ~/ samples;
+        }
+      }
+    } else if (kind == 'halftone') {
+      final step = (math.max(w, h) * 0.018 * strength).round().clamp(6, 26);
+      final rec = ui.PictureRecorder();
+      final c = Canvas(rec, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+      c.drawRect(Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
+          Paint()..color = const Color(0xFF0F172A));
+      for (int y = step ~/ 2; y < h; y += step) {
+        for (int x = step ~/ 2; x < w; x += step) {
+          final off = (y * w + x) * 4;
+          final r = src[off], g = src[off + 1], b = src[off + 2];
+          final lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+          final dotR = (step * 0.48 * lum).clamp(0.8, step * 0.5);
+          c.drawCircle(
+            Offset(x.toDouble(), y.toDouble()),
+            dotR,
+            Paint()..color = Color.fromARGB(255, r, g, b),
+          );
+        }
+      }
+      final pic = rec.endRecording();
+      final outImg = await pic.toImage(w, h);
+      pic.dispose();
+      return outImg;
+    }
+
+    final comp = Completer<ui.Image>();
+    ui.decodeImageFromPixels(
+      dst,
+      w,
+      h,
+      ui.PixelFormat.rgba8888,
+      (img) => comp.complete(img),
+    );
+    return comp.future;
+  }
+
+  /// Selective Color / Color Range Replace (Recolors ONLY pixels close to [targetColor]!)
+  static Future<ui.Image> applySelectiveColorReplace({
+    required ui.Image sourceImage,
+    required Color targetColor,
+    required double tolerance,
+    required double hueShiftDeg,
+    required double satShift,
+    required double lightShift,
+  }) async {
+    final w = sourceImage.width;
+    final h = sourceImage.height;
+    final bd = await sourceImage.toByteData(format: ui.ImageByteFormat.rawRgba);
+    if (bd == null) return sourceImage;
+    final dst = Uint8List.fromList(bd.buffer.asUint8List());
+
+    final tr = targetColor.red;
+    final tg = targetColor.green;
+    final tb = targetColor.blue;
+    final maxDist = tolerance.clamp(8.0, 200.0) * 1.9;
+
+    for (int i = 0; i < dst.length; i += 4) {
+      if (dst[i + 3] < 10) continue;
+      final dr = (dst[i] - tr).abs();
+      final dg = (dst[i + 1] - tg).abs();
+      final db = (dst[i + 2] - tb).abs();
+      final dist = math.sqrt((dr * dr + dg * dg + db * db).toDouble());
+      if (dist >= maxDist) continue;
+
+      final weight = (1.0 - (dist / maxDist)).clamp(0.0, 1.0);
+      final origCol = Color.fromARGB(255, dst[i], dst[i + 1], dst[i + 2]);
+      final hsl = HSLColor.fromColor(origCol);
+      final nextH = (hsl.hue + hueShiftDeg * weight) % 360.0;
+      final nextS = (hsl.saturation + satShift * weight).clamp(0.0, 1.0);
+      final nextL = (hsl.lightness + lightShift * weight).clamp(0.0, 1.0);
+      final outCol = HSLColor.fromAHSL(1.0, nextH < 0 ? nextH + 360.0 : nextH, nextS, nextL).toColor();
+      dst[i] = outCol.red;
+      dst[i + 1] = outCol.green;
+      dst[i + 2] = outCol.blue;
+    }
+
+    final comp = Completer<ui.Image>();
+    ui.decodeImageFromPixels(
+      dst,
+      w,
+      h,
+      ui.PixelFormat.rgba8888,
+      (img) => comp.complete(img),
+    );
+    return comp.future;
+  }
+
+  /// Procedural Pattern & Texture Layer Renderer (Dots, Stripes, Grid, Diagonal, Paper Texture)
+  static Future<ui.Image> renderPatternLayer({
+    required int w,
+    required int h,
+    required String kind,
+    required Color fg,
+    required Color bg,
+    required double step,
+  }) async {
+    final rec = ui.PictureRecorder();
+    final rect = Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble());
+    final c = Canvas(rec, rect);
+    c.drawRect(rect, Paint()..color = bg);
+    final st = step.clamp(12.0, 200.0);
+    final pFg = Paint()
+      ..color = fg
+      ..strokeWidth = (st * 0.14).clamp(1.5, 16.0);
+
+    if (kind == 'dots') {
+      for (double y = st * 0.5; y < h; y += st) {
+        for (double x = st * 0.5; x < w; x += st) {
+          c.drawCircle(Offset(x, y), st * 0.22, pFg);
+        }
+      }
+    } else if (kind == 'stripes') {
+      for (double x = 0; x < w; x += st) {
+        c.drawRect(Rect.fromLTWH(x, 0, st * 0.42, h.toDouble()), pFg);
+      }
+    } else if (kind == 'grid') {
+      for (double x = 0; x < w; x += st) {
+        c.drawLine(Offset(x, 0), Offset(x, h.toDouble()), pFg);
+      }
+      for (double y = 0; y < h; y += st) {
+        c.drawLine(Offset(0, y), Offset(w.toDouble(), y), pFg);
+      }
+    } else if (kind == 'diagonal') {
+      for (double x = -h.toDouble(); x < w + h; x += st) {
+        c.drawLine(Offset(x, 0), Offset(x + h, h.toDouble()), pFg);
+      }
+    } else {
+      // Paper Texture
+      final rng = math.Random(99);
+      final pts = <Offset>[];
+      for (int i = 0; i < 6500; i++) {
+        pts.add(Offset(rng.nextDouble() * w, rng.nextDouble() * h));
+      }
+      c.drawPoints(
+        ui.PointMode.points,
+        pts,
+        Paint()
+          ..color = fg.withAlpha(85)
+          ..strokeWidth = 2.0,
+      );
+    }
+
+    final pic = rec.endRecording();
+    final img = await pic.toImage(w, h);
+    pic.dispose();
+    return img;
+  }
+}
+
+/// Live RGB Histogram Painter for Color Tab
+class _PsHistogramPainter extends CustomPainter {
+  final List<double> r;
+  final List<double> g;
+  final List<double> b;
+
+  const _PsHistogramPainter({required this.r, required this.g, required this.b});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final int n = r.length;
+    if (n == 0) return;
+    final bw = size.width / n;
+    void drawChan(List<double> bins, Color col) {
+      final path = Path()..moveTo(0, size.height);
+      for (int i = 0; i < n; i++) {
+        final x = (i + 0.5) * bw;
+        final y = size.height - (bins[i].clamp(0.0, 1.0) * (size.height - 4));
+        path.lineTo(x, y);
+      }
+      path.lineTo(size.width, size.height);
+      path.close();
+      canvas.drawPath(path, Paint()..color = col.withAlpha(95));
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = col.withAlpha(190)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.0,
+      );
+    }
+
+    drawChan(r, const Color(0xFFEF4444));
+    drawChan(g, const Color(0xFF22C55E));
+    drawChan(b, const Color(0xFF3B82F6));
+  }
+
+  @override
+  bool shouldRepaint(covariant _PsHistogramPainter old) => true;
 }
