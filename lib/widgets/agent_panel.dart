@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import '../services/agent_service.dart';
-import '../services/ai_tools_service.dart';
 import '../services/voice_command.dart';
 
 class AgentPanel extends StatefulWidget {
@@ -30,7 +29,7 @@ class _AgentPanelState extends State<AgentPanel> {
         _input.text = await _voice.stop();
       }
     } catch (e) {
-      _add('model', 'Voice error: ${e.runtimeType}');
+      _add('model', 'Voice error: $e');
     }
     if (mounted) setState(() => _busy = false);
   }
@@ -49,7 +48,6 @@ class _AgentPanelState extends State<AgentPanel> {
     _add('user', text);
     try {
       final plan = await AgentService.plan(
-        apiKey: AiToolsService.geminiApiKey.trim(),
         tools: widget.tools,
         projectState: widget.readState(),
         history: _history,
@@ -60,7 +58,7 @@ class _AgentPanelState extends State<AgentPanel> {
         for (final a in plan.actions) '• ${a.tool} ${a.args}',
       ].join('\n'));
     } catch (e) {
-      _add('model', 'Error: ${e.runtimeType}. Check Gemini key and internet.');
+      _add('model', 'Error: $e');
     }
     if (mounted) setState(() => _busy = false);
   }
@@ -86,10 +84,14 @@ class _AgentPanelState extends State<AgentPanel> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: const Text('AI Editing Agent'),
+      alignment: Alignment.topRight,
+      insetPadding: const EdgeInsets.only(top: 56, right: 12, bottom: 12, left: 12),
+      titlePadding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+      contentPadding: const EdgeInsets.all(12),
+      title: const Text('AI Editing Agent', style: TextStyle(fontSize: 15)),
       content: SizedBox(
-        width: 460,
-        height: 480,
+        width: 340,
+        height: 360,
         child: Column(children: [
           Expanded(
             child: ListView(reverse: true, children: [
