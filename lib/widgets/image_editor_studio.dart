@@ -2344,6 +2344,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   // Photoshop Interactive RGB + Master Curves State (5 control points: 0%, 25%, 50%, 75%, 100%)
   String _curveChannel = 'rgb'; // 'rgb' | 'r' | 'g' | 'b'
+  String _selectedCurvePresetId = 'default';
   List<double> _curveMaster = [0.0, 0.25, 0.50, 0.75, 1.0];
   List<double> _curveR = [0.0, 0.25, 0.50, 0.75, 1.0];
   List<double> _curveG = [0.0, 0.25, 0.50, 0.75, 1.0];
@@ -2417,6 +2418,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   String? _renamingLayerId;
   final TextEditingController _layerRenameCtrl = TextEditingController();
   final FocusNode _layerRenameFocusNode = FocusNode(debugLabel: 'LayerRenameInput');
+  /// Click-Editable Layer Opacity Input State (Click `100%` in Layers Panel -> type 0..100 + Enter!)
+  bool _editingLayerOpacity = false;
+  final TextEditingController _layerOpacityCtrl = TextEditingController(text: '100');
+  final FocusNode _layerOpacityFocusNode = FocusNode(debugLabel: 'LayerOpacityInput');
   final TextEditingController _fontSizeCtrl = TextEditingController(text: '86');
   final FocusNode _fontSizeFocusNode = FocusNode(debugLabel: 'FontSizeInput');
 
@@ -2460,12 +2465,22 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   double _tfOrigY = 0;
   double _tfOrigW = 0;
   double _tfOrigH = 0;
+  double _tfOrigLayerW = 0;
+  double _tfOrigLayerH = 0;
   double _tfOrigScale = 1.0;
   double _tfOrigFontSize = 86.0;
   double _tfOrigRotDeg = 0.0;
   double _tfStartAngleRad = 0.0;
   Offset _tfAnchorDoc = Offset.zero;
   double _tfStartDist = 1.0;
+
+  // Photoshop-Style Active Transform Commit Session (Done / Enter • Cancel / Esc)
+  bool _transformSessionActive = false;
+  String? _transformSessionLayerId;
+  PsLayer? _transformSessionBackup;
+  _PsHistorySnapshot? _transformSessionUndoSnap;
+  /// Set to true after pressing Enter / Done so handles hide cleanly while layer stays selected!
+  bool _transformHandlesDismissed = false;
 
   // Batch Enhancer State
   final List<String> _batchImagePaths = [];
@@ -2686,6 +2701,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _inlineCanvasTextFocusNode.dispose();
     _layerRenameCtrl.dispose();
     _layerRenameFocusNode.dispose();
+    _layerOpacityCtrl.dispose();
+    _layerOpacityFocusNode.dispose();
     _fontSizeCtrl.dispose();
     _fontSizeFocusNode.dispose();
     _customWFocusNode.dispose();
@@ -3283,13 +3300,108 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   bool _isLayerSelected(String id) =>
       _selectedLayerIds.contains(id) || _selectedLayerId == id;
 
+  void _finalizeTransformSessionFieldsSilent({required bool hideHandles}) {
+    if (_transformSessionActive) {
+      if (_transformSessionUndoSnap != null) {
+        _hasUnsavedChanges = true;
+        _undoStack.add(_transformSessionUndoSnap!);
+        if (_undoStack.length > _maxHistorySteps) _undoStack.removeAt(0);
+        _redoStack.clear();
+      }
+      _transformSessionActive = false;
+      _transformSessionLayerId = null;
+      _transformSessionBackup = null;
+      _transformSessionUndoSnap = null;
+      _activeTransformHandle = null;
+      _hoverTransformHandle = null;
+      _perspectiveEditMode = false;
+    }
+    _transformHandlesDismissed = hideHandles;
+  }
+
+  void _beginTransformSessionIfNeeded(PsLayer sel) {
+    if (_transformSessionActive && _transformSessionLayerId == sel.id) {
+      _transformHandlesDismissed = false;
+      return;
+    }
+    if (_transformSessionActive) {
+      _finalizeTransformSessionFieldsSilent(hideHandles: false);
+    }
+    _transformSessionActive = true;
+    _transformSessionLayerId = sel.id;
+    _transformSessionBackup = sel.copy();
+    _transformSessionUndoSnap = _captureHistory(label: 'Transform "${sel.name}"');
+    _transformHandlesDismissed = false;
+  }
+
+  void _commitTransformSession({bool hideHandles = true, bool updateStatus = true}) {
+    final targetId = _transformSessionLayerId ?? _selectedLayerId;
+    final targetLayer = targetId == null
+        ? null
+        : _layers.where((l) => l.id == targetId).firstOrNull;
+    final wasActive = _transformSessionActive;
+    setState(() {
+      _finalizeTransformSessionFieldsSilent(hideHandles: hideHandles);
+      if (updateStatus) {
+        if (wasActive && targetLayer != null) {
+          _statusText = hideHandles
+              ? 'Committed Transform on "${targetLayer.name}" (Handles hidden • Click layer or Ctrl+T to transform again)'
+              : 'Committed Transform on "${targetLayer.name}" (Ctrl+Z Undo)';
+        } else if (hideHandles && targetLayer != null) {
+          _statusText =
+              'Transform Handles hidden on "${targetLayer.name}" (Click layer or Ctrl+T to show again)';
+        }
+      }
+    });
+    _scheduleCanvasTick();
+  }
+
+  void _cancelTransformSession() {
+    if (!_transformSessionActive) return;
+    final backup = _transformSessionBackup;
+    final targetId = _transformSessionLayerId;
+    final targetLayer = targetId == null
+        ? null
+        : _layers.where((l) => l.id == targetId).firstOrNull;
+    setState(() {
+      if (backup != null && targetLayer != null) {
+        targetLayer.x = backup.x;
+        targetLayer.y = backup.y;
+        targetLayer.width = backup.width;
+        targetLayer.height = backup.height;
+        targetLayer.scale = backup.scale;
+        targetLayer.fontSize = backup.fontSize;
+        targetLayer.rotationDeg = backup.rotationDeg;
+        targetLayer.perspectiveCorners = backup.perspectiveCorners == null
+            ? null
+            : List<Offset>.from(backup.perspectiveCorners!);
+      }
+      _transformSessionActive = false;
+      _transformSessionLayerId = null;
+      _transformSessionBackup = null;
+      _transformSessionUndoSnap = null;
+      _activeTransformHandle = null;
+      _hoverTransformHandle = null;
+      _perspectiveEditMode = false;
+      _transformHandlesDismissed = false;
+      _statusText = targetLayer != null
+          ? 'Cancelled Transform — restored "${targetLayer.name}" to previous size!'
+          : 'Cancelled Transform.';
+    });
+    _scheduleCanvasTick();
+  }
+
   void _setSingleLayerSelection(String? id, {bool clearMaskMode = false}) {
+    if (_transformSessionActive && _transformSessionLayerId != id) {
+      _finalizeTransformSessionFieldsSilent(hideHandles: false);
+    }
     _selectedLayerId = id;
     _selectedLayerIds.clear();
     if (id != null) {
       _selectedLayerIds.add(id);
     }
     _layerSelectionAnchorId = id;
+    _transformHandlesDismissed = false;
     if (clearMaskMode) _editingMask = false;
   }
 
@@ -3376,6 +3488,43 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _layerRenameFocusNode.requestFocus();
     });
+  }
+
+  void _startEditingLayerOpacity(PsLayer layer) {
+    final pct = (layer.opacity * 100).round().clamp(0, 100).toString();
+    _layerOpacityCtrl.value = TextEditingValue(
+      text: pct,
+      selection: TextSelection(baseOffset: 0, extentOffset: pct.length),
+    );
+    setState(() => _editingLayerOpacity = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _layerOpacityFocusNode.requestFocus();
+    });
+  }
+
+  void _commitLayerOpacityInput(PsLayer? layer, {bool cancel = false}) {
+    if (!_editingLayerOpacity) return;
+    if (!cancel && layer != null) {
+      final raw = _layerOpacityCtrl.text.replaceAll('%', '').trim();
+      final parsed = double.tryParse(raw);
+      if (parsed != null) {
+        final nextOpac = (parsed.clamp(0.0, 100.0)) / 100.0;
+        if ((nextOpac - layer.opacity).abs() > 0.001) {
+          _pushUndo('Layer Opacity');
+          setState(() {
+            layer.opacity = nextOpac;
+            _editingLayerOpacity = false;
+            _statusText =
+                'Set "${layer.name}" Opacity to ${(nextOpac * 100).round()}%';
+          });
+          _scheduleCanvasTick();
+          _studioFocusNode.requestFocus();
+          return;
+        }
+      }
+    }
+    setState(() => _editingLayerOpacity = false);
+    _studioFocusNode.requestFocus();
   }
 
   /// Commits or cancels the active inline layer rename (with full Undo support!)
@@ -3568,6 +3717,22 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               ],
             ),
           ),
+        if (layer.type == 'shape')
+          const PopupMenuItem<String>(
+            value: 'place_in_frame',
+            height: 32,
+            child: Row(
+              children: [
+                Icon(Icons.add_photo_alternate_outlined,
+                    size: 14, color: _proAccentLight),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text('Place Photo Inside Frame...',
+                      style: TextStyle(fontSize: 11, color: _proText)),
+                ),
+              ],
+            ),
+          ),
         if (!isGroup && layer.type != 'adjustment')
           PopupMenuItem<String>(
             value: 'fx',
@@ -3753,6 +3918,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         break;
       case 'dup':
         _duplicateSelectedLayer();
+        break;
+      case 'place_in_frame':
+        _placePhotoIntoSelectedFrame(layer);
         break;
       case 'fx':
         _showLayerStylesFxDialog(layer);
@@ -4464,6 +4632,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   /// Selects a tool and immediately opens & scrolls its Properties panel to the top!
   void _selectTool(PsTool tool, {bool hideFlyout = true}) {
     setState(() {
+      if (_transformSessionActive &&
+          tool != PsTool.move &&
+          tool != PsTool.text &&
+          tool != PsTool.verticalText) {
+        _finalizeTransformSessionFieldsSilent(hideHandles: false);
+      }
       _activeTool = tool;
       if (tool == PsTool.pen || tool == PsTool.curvature) {
         _lastPenSubTool = tool;
@@ -6407,12 +6581,62 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     return false;
   }
 
+  bool get _hasActiveCurves =>
+      !_showBeforeOriginal &&
+      _PsCurvesEngine.hasAnyCurve(_curveMaster, _curveR, _curveG, _curveB);
+
+  void _applyCurvePreset(String presetId) {
+    final preset = _PsCurvesPresets.byId(presetId);
+    if (preset == null) return;
+    _pushUndo('Curves Preset: ${preset.name}');
+    setState(() {
+      _selectedCurvePresetId = preset.id;
+      _curveMaster = List<double>.from(preset.master);
+      _curveR = List<double>.from(preset.r);
+      _curveG = List<double>.from(preset.g);
+      _curveB = List<double>.from(preset.b);
+      _statusText = preset.id == 'default'
+          ? 'Reset Curves to Default (Linear)'
+          : 'Applied Curves Preset: ${preset.name}';
+    });
+    _scheduleCanvasTick();
+  }
+
+  void _resetCurves({bool activeChannelOnly = false}) {
+    _pushUndo(activeChannelOnly ? 'Reset Curve Channel' : 'Reset All Curves');
+    setState(() {
+      const def = [0.0, 0.25, 0.50, 0.75, 1.0];
+      if (activeChannelOnly) {
+        if (_curveChannel == 'r') {
+          _curveR = List<double>.from(def);
+        } else if (_curveChannel == 'g') {
+          _curveG = List<double>.from(def);
+        } else if (_curveChannel == 'b') {
+          _curveB = List<double>.from(def);
+        } else {
+          _curveMaster = List<double>.from(def);
+        }
+        if (!_PsCurvesEngine.hasAnyCurve(_curveMaster, _curveR, _curveG, _curveB)) {
+          _selectedCurvePresetId = 'default';
+        } else {
+          _selectedCurvePresetId = 'custom';
+        }
+      } else {
+        _curveMaster = List<double>.from(def);
+        _curveR = List<double>.from(def);
+        _curveG = List<double>.from(def);
+        _curveB = List<double>.from(def);
+        _selectedCurvePresetId = 'default';
+      }
+      _statusText = activeChannelOnly
+          ? 'Reset ${_curveChannel.toUpperCase()} curve channel.'
+          : 'Reset all RGB Curves to Linear.';
+    });
+    _scheduleCanvasTick();
+  }
+
   List<double>? _buildGlobalColorMatrix() {
     if (_showBeforeOriginal) return null;
-    final hasCurves = _isCurveEdited(_curveMaster) ||
-        _isCurveEdited(_curveR) ||
-        _isCurveEdited(_curveG) ||
-        _isCurveEdited(_curveB);
     final hasCore = _brightness.abs() > 0.005 ||
         (_contrast - 1.0).abs() > 0.005 ||
         (_saturation - 1.0).abs() > 0.005 ||
@@ -6421,7 +6645,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _shadows.abs() > 0.005 ||
         _dehaze.abs() > 0.005;
     final hasLut = _activeLutMatrix != null && _lutIntensity > 0.01;
-    if (!hasCore && !hasLut && !hasCurves) return null;
+    if (!hasCore && !hasLut) return null;
 
     const identity = <double>[
       1, 0, 0, 0, 0,
@@ -6444,36 +6668,13 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       0, 0, 0, 1, 0,
     ];
 
-    List<double> curMat = baseMat;
-    if (hasCurves) {
-      final mSlope = (_curveMaster[4] - _curveMaster[0]).clamp(0.25, 2.5);
-      final mMidShift = (_curveMaster[2] - 0.50) * 180.0;
-      final mLift = _curveMaster[0] * 140.0 + mMidShift;
-
-      final rSlope = ((_curveR[4] - _curveR[0]) * mSlope).clamp(0.2, 2.8);
-      final gSlope = ((_curveG[4] - _curveG[0]) * mSlope).clamp(0.2, 2.8);
-      final bSlope = ((_curveB[4] - _curveB[0]) * mSlope).clamp(0.2, 2.8);
-
-      final rOff = _curveR[0] * 140.0 + (_curveR[2] - 0.50) * 180.0 + mLift;
-      final gOff = _curveG[0] * 140.0 + (_curveG[2] - 0.50) * 180.0 + mLift;
-      final bOff = _curveB[0] * 140.0 + (_curveB[2] - 0.50) * 180.0 + mLift;
-
-      final curveMat = <double>[
-        rSlope, 0, 0, 0, rOff,
-        0, gSlope, 0, 0, gOff,
-        0, 0, bSlope, 0, bOff,
-        0, 0, 0, 1, 0,
-      ];
-      curMat = _multiplyMatrices(curveMat, curMat);
-    }
-
-    if (!hasLut) return curMat;
+    if (!hasLut) return baseMat;
     final a = _lutIntensity.clamp(0.0, 1.0);
     final blended = List<double>.generate(
       20,
       (i) => identity[i] * (1.0 - a) + _activeLutMatrix![i] * a,
     );
-    return _multiplyMatrices(blended, curMat);
+    return _multiplyMatrices(blended, baseMat);
   }
 
   Future<void> _handleOneTapAutoEnhance() async {
@@ -6589,6 +6790,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _curveR = [0.0, 0.25, 0.50, 0.75, 1.0];
       _curveG = [0.0, 0.25, 0.50, 0.75, 1.0];
       _curveB = [0.0, 0.25, 0.50, 0.75, 1.0];
+      _selectedCurvePresetId = 'default';
       _statusText = 'Color grading & Curves reset.';
     });
   }
@@ -6662,8 +6864,21 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     );
     painter.paint(canvas, Size(_docWidth.toDouble(), _docHeight.toDouble()));
     final picture = recorder.endRecording();
-    final uiImage = await picture.toImage(w, h);
+    ui.Image uiImage = await picture.toImage(w, h);
     picture.dispose();
+    if (includeGlobalColorGrade && _hasActiveCurves) {
+      final curved = await _PsCurvesEngine.applyExactCurvesLutToImage(
+        uiImage,
+        master: _curveMaster,
+        r: _curveR,
+        g: _curveG,
+        b: _curveB,
+      );
+      if (!identical(curved, uiImage)) {
+        uiImage.dispose();
+        uiImage = curved;
+      }
+    }
     return uiImage;
   }
 
@@ -6732,10 +6947,23 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     );
     painter.paint(canvas, Size(_docWidth.toDouble(), _docHeight.toDouble()));
     final picture = recorder.endRecording();
-    final uiImage = await picture.toImage(w, h);
+    ui.Image uiImage = await picture.toImage(w, h);
+    picture.dispose();
+    if (includeGlobalColorGrade && _hasActiveCurves) {
+      final curved = await _PsCurvesEngine.applyExactCurvesLutToImage(
+        uiImage,
+        master: _curveMaster,
+        r: _curveR,
+        g: _curveG,
+        b: _curveB,
+      );
+      if (!identical(curved, uiImage)) {
+        uiImage.dispose();
+        uiImage = curved;
+      }
+    }
     final byteData = await uiImage.toByteData(format: ui.ImageByteFormat.png);
     uiImage.dispose();
-    picture.dispose();
     return byteData!.buffer.asUint8List();
   }
 
@@ -6778,6 +7006,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     PsExportConfig? configOverride,
   }) async {
     if (_isBusy) return null;
+    if (_transformSessionActive) {
+      _commitTransformSession(hideHandles: false, updateStatus: false);
+    }
     if (_layers.isEmpty && _canvasBgMode == 'transparent') {
       _setStatus('Canvas is empty — import an image or add a layer first.');
       return null;
@@ -7094,10 +7325,23 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         );
         painter.paint(c, Size(tw.toDouble(), th.toDouble()));
         final pic = rec.endRecording();
-        final outImg = await pic.toImage(tw, th);
+        ui.Image outImg = await pic.toImage(tw, th);
+        pic.dispose();
+        if (_batchApplyColorGrade && _hasActiveCurves) {
+          final curved = await _PsCurvesEngine.applyExactCurvesLutToImage(
+            outImg,
+            master: _curveMaster,
+            r: _curveR,
+            g: _curveG,
+            b: _curveB,
+          );
+          if (!identical(curved, outImg)) {
+            outImg.dispose();
+            outImg = curved;
+          }
+        }
         final bd = await outImg.toByteData(format: ui.ImageByteFormat.png);
         outImg.dispose();
-        pic.dispose();
         img.dispose();
 
         final outName = '${p.basenameWithoutExtension(src)}_enhanced.$_exportFormat';
@@ -8447,7 +8691,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     setState(() {
       _setSingleLayerSelection(l.id);
       _activeTool = PsTool.move;
+      _showTransformControls = true;
+      _transformHandlesDismissed = false;
       _perspectiveEditMode = !_perspectiveEditMode;
+      if (_perspectiveEditMode) {
+        _beginTransformSessionIfNeeded(l);
+      }
       if (_perspectiveEditMode && l.perspectiveCorners == null) {
         final sz = _getEffectiveLayerBoxSize(l);
         final hw = sz.width * 0.5;
@@ -8969,6 +9218,134 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     } finally {
       if (mounted) setState(() => _isBusy = false);
     }
+  }
+
+  bool _isFrameLayer(PsLayer? l) =>
+      l != null &&
+      l.type == 'shape' &&
+      (l.id.startsWith('frm_') || l.name.startsWith('Frame ('));
+
+  /// Clips an ALREADY EXISTING image layer on the canvas (e.g. AI Gen / opened photo) directly inside [frameLayer]!
+  Future<void> _clipExistingImageIntoFrame(PsLayer frameLayer) async {
+    final candidates = _layers
+        .where((l) =>
+            l.type == 'image' &&
+            l.decodedImage != null &&
+            l.id != frameLayer.id)
+        .toList()
+        .reversed
+        .toList();
+    if (candidates.isEmpty) {
+      _setStatus(
+          'No existing image layer on canvas — click "Place Photo from PC" instead!');
+      return;
+    }
+
+    PsLayer? chosen = candidates.first;
+    if (candidates.length > 1) {
+      chosen = await showDialog<PsLayer?>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: _proBgPanel,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: const BorderSide(color: _proBorder),
+          ),
+          title: Text(
+            'Choose Image for "${frameLayer.name}"',
+            style: const TextStyle(fontSize: 13, color: _proText),
+          ),
+          content: SizedBox(
+            width: 300,
+            child: ListView.separated(
+              shrinkWrap: true,
+              itemCount: candidates.length,
+              separatorBuilder: (_, __) => const SizedBox(height: 4),
+              itemBuilder: (_, idx) {
+                final item = candidates[idx];
+                return InkWell(
+                  onTap: () => Navigator.pop(ctx, item),
+                  borderRadius: BorderRadius.circular(6),
+                  child: Container(
+                    padding: const EdgeInsets.all(6),
+                    decoration: BoxDecoration(
+                      color: _proBgCard,
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: _proBorderSubtle),
+                    ),
+                    child: Row(
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(4),
+                          child: RawImage(
+                            image: item.decodedImage,
+                            width: 34,
+                            height: 34,
+                            fit: BoxFit.cover,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            item.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                fontSize: 11, color: _proText),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Cancel',
+                  style: TextStyle(color: _proTextMuted)),
+            ),
+          ],
+        ),
+      );
+    }
+    if (chosen == null || !mounted) return;
+
+    final img = chosen.decodedImage!;
+    _pushUndo('Place Canvas Image in Frame');
+    final fW = (frameLayer.width * frameLayer.scale).abs();
+    final fH = (frameLayer.height * frameLayer.scale).abs();
+    final coverScale = math.max(
+      fW / math.max(1, img.width),
+      fH / math.max(1, img.height),
+    );
+    setState(() {
+      chosen!.visible = true;
+      chosen.clippedToBelow = true;
+      chosen.x = frameLayer.x;
+      chosen.y = frameLayer.y;
+      chosen.width = img.width * coverScale;
+      chosen.height = img.height * coverScale;
+      chosen.scale = 1.0;
+      chosen.rotationDeg = 0.0;
+      chosen.groupId = frameLayer.groupId;
+
+      _layers.remove(chosen);
+      final fIdx = _layers.indexOf(frameLayer);
+      if (fIdx != -1) {
+        _layers.insert(fIdx + 1, chosen);
+      } else {
+        _layers.add(chosen);
+      }
+      _sanitizeClippingMasks();
+      _setSingleLayerSelection(chosen.id);
+      _activeTool = PsTool.move;
+      _statusText =
+          'Placed "${chosen.name}" inside "${frameLayer.name}"! Drag or resize photo freely inside the frame.';
+    });
+    _scheduleCanvasTick();
   }
 
   /// Frame Tool (F): Imports any photo and auto-clips it cleanly inside the selected Frame Shape layer!
@@ -11095,6 +11472,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         canvasBgBlur: _canvasBgBlur,
         showCheckerboard: false,
         colorMatrix: _buildGlobalColorMatrix(),
+        curveMaster: _showBeforeOriginal ? null : _curveMaster,
+        curveR: _showBeforeOriginal ? null : _curveR,
+        curveG: _showBeforeOriginal ? null : _curveG,
+        curveB: _showBeforeOriginal ? null : _curveB,
         vignette: _vignette,
         showBeforeOriginal: _showBeforeOriginal,
         selectedLayerId: null,
@@ -11200,8 +11581,13 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   }
 
   /// Hit-tests Perspective 4 corners (when Perspective Mode is ON) OR the 8 resize handles + top rotation knob!
+  bool get _areTransformHandlesVisible =>
+      (_showTransformControls && !_transformHandlesDismissed) ||
+      _transformSessionActive ||
+      _perspectiveEditMode;
+
   String? _hitTestTransformHandle(PsLayer l, Offset docPt) {
-    if (!_showTransformControls && !_perspectiveEditMode) return null;
+    if (!_areTransformHandlesVisible) return null;
     if (!l.visible ||
         l.locked ||
         (l.type == 'paint' && l.paintStrokes.isEmpty) ||
@@ -12042,7 +12428,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       if (sel != null) {
         final handle = _hitTestTransformHandle(sel, docPt);
         if (handle != null) {
-          _pushUndo(handle == 'rot' ? 'Rotate Layer' : 'Resize Layer');
+          _beginTransformSessionIfNeeded(sel);
           final effSz = _getEffectiveLayerBoxSize(sel);
           final hw = math.max(12.0, effSz.width / 2.0);
           final hh = math.max(12.0, effSz.height / 2.0);
@@ -12062,6 +12448,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           _tfOrigY = sel.y;
           _tfOrigW = effSz.width;
           _tfOrigH = effSz.height;
+          _tfOrigLayerW = sel.width;
+          _tfOrigLayerH = sel.height;
           _tfOrigScale = sel.scale;
           _tfOrigFontSize = sel.fontSize;
           _tfOrigRotDeg = sel.rotationDeg;
@@ -12516,81 +12904,187 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           return;
         }
 
-        // Corner Proportional Resize (Anchors opposite corner just like Photoshop!)
+        final isShiftFree = HardwareKeyboard.instance.isShiftPressed;
+        final origRad = _tfOrigRotDeg * math.pi / 180.0;
+        final origCos = math.cos(origRad);
+        final origSin = math.sin(origRad);
+        // Project cursor into ORIGINAL unrotated layer frame -> 100% zero drift!
+        final relDx = docPt.dx - _tfOrigX;
+        final relDy = docPt.dy - _tfOrigY;
+        final origLocalPt = Offset(
+          relDx * origCos + relDy * origSin,
+          -relDx * origSin + relDy * origCos,
+        );
+
+        // 1. CORNER HANDLES (tl, tr, bl, br):
+        //    - Default (No Shift): Proportional Aspect-Ratio Locked (1:1 original shape preserved!)
+        //    - Shift Held: Free Transform (Stretch Width & Height independently!)
         if (h == 'tl' || h == 'tr' || h == 'bl' || h == 'br') {
-          final curDist = math.max(12.0, (docPt - _tfAnchorDoc).distance);
-          final ratio = (curDist / _tfStartDist).clamp(0.08, 8.0);
-          setState(() {
-            if (sel.type == 'text') {
-              final nextFs = (_tfOrigFontSize * ratio).clamp(8.0, 4000.0);
-              final effRatio = nextFs / math.max(1.0, _tfOrigFontSize);
-              sel.fontSize = nextFs;
-              final sc = sel.scale.abs().clamp(0.05, 10.0);
-              sel.width = ((_tfOrigW / sc) * effRatio).clamp(80.0, _docWidth * 2.0);
-              sel.x = _tfAnchorDoc.dx + (_tfOrigX - _tfAnchorDoc.dx) * effRatio;
-              sel.y = _tfAnchorDoc.dy + (_tfOrigY - _tfAnchorDoc.dy) * effRatio;
+          if (!isShiftFree) {
+            final curDist = math.max(12.0, (docPt - _tfAnchorDoc).distance);
+            final ratio = (curDist / _tfStartDist).clamp(0.08, 12.0);
+            setState(() {
+              if (sel.type == 'text') {
+                final nextFs = (_tfOrigFontSize * ratio).clamp(8.0, 4000.0);
+                final effRatio = nextFs / math.max(1.0, _tfOrigFontSize);
+                sel.fontSize = nextFs;
+                sel.scale = _tfOrigScale;
+                final sc = sel.scale.abs().clamp(0.05, 10.0);
+                sel.width = ((_tfOrigW / sc) * effRatio).clamp(80.0, _docWidth * 2.5);
+                sel.x = _tfAnchorDoc.dx + (_tfOrigX - _tfAnchorDoc.dx) * effRatio;
+                sel.y = _tfAnchorDoc.dy + (_tfOrigY - _tfAnchorDoc.dy) * effRatio;
+                _statusText =
+                    'Resize Text "${sel.name}": ${sel.fontSize.round()}pt (Ratio Locked • Shift = Free • Enter = Done)';
+              } else {
+                sel.width = _tfOrigLayerW;
+                sel.height = _tfOrigLayerH;
+                final nextSc = (_tfOrigScale * ratio).clamp(0.04, 12.0);
+                final effRatio = nextSc / math.max(0.01, _tfOrigScale);
+                sel.scale = nextSc;
+                sel.x = _tfAnchorDoc.dx + (_tfOrigX - _tfAnchorDoc.dx) * effRatio;
+                sel.y = _tfAnchorDoc.dy + (_tfOrigY - _tfAnchorDoc.dy) * effRatio;
+                _statusText =
+                    'Resize "${sel.name}": ${(sel.width * sel.scale).round()}×${(sel.height * sel.scale).round()}px (Ratio Locked • Shift = Free • Enter = Done)';
+              }
+            });
+          } else {
+            // Shift Held -> Free Transform (Independent Width & Height from opposite corner!)
+            final signX = (h == 'tr' || h == 'br') ? 1.0 : -1.0;
+            final signY = (h == 'bl' || h == 'br') ? 1.0 : -1.0;
+            final anchorLocalX = -signX * (_tfOrigW * 0.5);
+            final anchorLocalY = -signY * (_tfOrigH * 0.5);
+            final newW = ((origLocalPt.dx - anchorLocalX) * signX).clamp(20.0, _docWidth * 3.0);
+            final newH = ((origLocalPt.dy - anchorLocalY) * signY).clamp(20.0, _docHeight * 3.0);
+            final shiftLocal = Offset(
+              (newW - _tfOrigW) * 0.5 * signX,
+              (newH - _tfOrigH) * 0.5 * signY,
+            );
+            setState(() {
+              sel.scale = _tfOrigScale;
+              final sc = math.max(0.05, _tfOrigScale.abs());
+              if (sel.type == 'text') {
+                sel.width = (newW / sc).clamp(60.0, _docWidth * 3.0);
+                final hRatio = (newH / math.max(12.0, _tfOrigH)).clamp(0.10, 12.0);
+                sel.fontSize = (_tfOrigFontSize * hRatio).clamp(8.0, 4000.0);
+              } else {
+                sel.width = (newW / sc).clamp(16.0, 8000.0);
+                sel.height = (newH / sc).clamp(16.0, 8000.0);
+              }
+              sel.x = _tfOrigX + (shiftLocal.dx * origCos - shiftLocal.dy * origSin);
+              sel.y = _tfOrigY + (shiftLocal.dx * origSin + shiftLocal.dy * origCos);
               _statusText =
-                  'Resize Text "${sel.name}": ${sel.fontSize.round()}pt';
-            } else {
-              final nextSc = (_tfOrigScale * ratio).clamp(0.05, 8.0);
-              final effRatio = nextSc / math.max(0.01, _tfOrigScale);
-              sel.scale = nextSc;
-              sel.x = _tfAnchorDoc.dx + (_tfOrigX - _tfAnchorDoc.dx) * effRatio;
-              sel.y = _tfAnchorDoc.dy + (_tfOrigY - _tfAnchorDoc.dy) * effRatio;
-              _statusText =
-                  'Resize "${sel.name}": ${(sel.width * sel.scale).round()}×${(sel.height * sel.scale).round()}px (${(sel.scale * 100).round()}%)';
-            }
-          });
+                  'Free Transform "${sel.name}": ${newW.round()}×${newH.round()}px (Shift Active • Enter = Done)';
+            });
+          }
           _scheduleCanvasTick();
           return;
         }
 
-        // Left / Right Side Handle (Adjusts Text Wrap Width OR Layer Width!)
+        // 2. LEFT / RIGHT SIDE HANDLES (ml, mr):
+        //    - Default (No Shift): Proportional 1:1 Aspect-Ratio Locked Resize (corners stay intact!)
+        //    - Shift Held: Free Horizontal Width Stretch ONLY (e.g. pull left/right side freely!)
         if (h == 'ml' || h == 'mr') {
           final sign = (h == 'mr') ? 1.0 : -1.0;
-          final localPt = _docToLayerLocal(sel, docPt);
-          final origHalfW = _tfOrigW / 2.0;
-          final anchorLocalX = -sign * origHalfW;
-          final newW = ((localPt.dx - anchorLocalX) * sign).clamp(80.0, _docWidth * 2.2);
-          final shiftLocal = Offset((newW - _tfOrigW) * 0.5 * sign, 0);
-          final rad = sel.rotationDeg * math.pi / 180.0;
-          final cosA = math.cos(rad);
-          final sinA = math.sin(rad);
-          setState(() {
-            if (sel.type == 'text') {
-              sel.width = (newW / math.max(0.05, sel.scale.abs())).clamp(80.0, _docWidth * 2.4);
-            } else {
-              sel.width = (newW / math.max(0.05, sel.scale)).clamp(20.0, 6000.0);
-            }
-            sel.x = _tfOrigX + (shiftLocal.dx * cosA - shiftLocal.dy * sinA);
-            sel.y = _tfOrigY + (shiftLocal.dx * sinA + shiftLocal.dy * cosA);
-            _statusText = 'Width "${sel.name}": ${newW.round()}px';
-          });
+          final anchorLocalX = -sign * (_tfOrigW * 0.5);
+          final newW = ((origLocalPt.dx - anchorLocalX) * sign).clamp(20.0, _docWidth * 3.0);
+          if (!isShiftFree) {
+            final ratio = (newW / math.max(12.0, _tfOrigW)).clamp(0.06, 12.0);
+            setState(() {
+              if (sel.type == 'text') {
+                final nextFs = (_tfOrigFontSize * ratio).clamp(8.0, 4000.0);
+                final effRatio = nextFs / math.max(1.0, _tfOrigFontSize);
+                sel.fontSize = nextFs;
+                sel.scale = _tfOrigScale;
+                final sc = sel.scale.abs().clamp(0.05, 10.0);
+                sel.width = ((_tfOrigW / sc) * effRatio).clamp(60.0, _docWidth * 3.0);
+                sel.x = _tfAnchorDoc.dx + (_tfOrigX - _tfAnchorDoc.dx) * effRatio;
+                sel.y = _tfAnchorDoc.dy + (_tfOrigY - _tfAnchorDoc.dy) * effRatio;
+                _statusText =
+                    'Resize Text "${sel.name}": ${sel.fontSize.round()}pt (Ratio Locked • Hold Shift to stretch width • Enter = Done)';
+              } else {
+                sel.width = _tfOrigLayerW;
+                sel.height = _tfOrigLayerH;
+                final nextSc = (_tfOrigScale * ratio).clamp(0.04, 12.0);
+                final effRatio = nextSc / math.max(0.01, _tfOrigScale);
+                sel.scale = nextSc;
+                sel.x = _tfAnchorDoc.dx + (_tfOrigX - _tfAnchorDoc.dx) * effRatio;
+                sel.y = _tfAnchorDoc.dy + (_tfOrigY - _tfAnchorDoc.dy) * effRatio;
+                _statusText =
+                    'Resize "${sel.name}": ${(sel.width * sel.scale).round()}×${(sel.height * sel.scale).round()}px (Ratio Locked • Hold Shift to stretch side • Enter = Done)';
+              }
+            });
+          } else {
+            final shiftLocal = Offset((newW - _tfOrigW) * 0.5 * sign, 0);
+            setState(() {
+              sel.scale = _tfOrigScale;
+              final sc = math.max(0.05, _tfOrigScale.abs());
+              if (sel.type == 'text') {
+                sel.width = (newW / sc).clamp(60.0, _docWidth * 3.0);
+              } else {
+                sel.width = (newW / sc).clamp(16.0, 8000.0);
+                sel.height = _tfOrigLayerH;
+              }
+              sel.x = _tfOrigX + (shiftLocal.dx * origCos - shiftLocal.dy * origSin);
+              sel.y = _tfOrigY + (shiftLocal.dx * origSin + shiftLocal.dy * origCos);
+              _statusText =
+                  'Free Width "${sel.name}": ${newW.round()}px (Shift Active • Enter = Done)';
+            });
+          }
           _scheduleCanvasTick();
           return;
         }
 
-        // Top / Bottom Side Handle (Adjusts Text FontSize OR Layer Height!)
+        // 3. TOP / BOTTOM SIDE HANDLES (mt, mb):
+        //    - Default (No Shift): Proportional 1:1 Aspect-Ratio Locked Resize!
+        //    - Shift Held: Free Vertical Height Stretch ONLY!
         if (h == 'mt' || h == 'mb') {
           final sign = (h == 'mb') ? 1.0 : -1.0;
-          final localPt = _docToLayerLocal(sel, docPt);
-          final origHalfH = _tfOrigH / 2.0;
-          final anchorLocalY = -sign * origHalfH;
-          final newH = ((localPt.dy - anchorLocalY) * sign).clamp(24.0, _docHeight * 2.2);
-          final ratio = (newH / math.max(12.0, _tfOrigH)).clamp(0.10, 8.0);
-          setState(() {
-            if (sel.type == 'text') {
-              sel.fontSize = (_tfOrigFontSize * ratio).clamp(8.0, 4000.0);
-              _statusText = 'Text Size "${sel.name}": ${sel.fontSize.round()}pt';
-            } else {
-              sel.height = (newH / math.max(0.05, sel.scale)).clamp(20.0, 6000.0);
-              final shiftLocal = Offset(0, (newH - _tfOrigH) * 0.5 * sign);
-              final rad = sel.rotationDeg * math.pi / 180.0;
-              sel.x = _tfOrigX - shiftLocal.dy * math.sin(rad);
-              sel.y = _tfOrigY + shiftLocal.dy * math.cos(rad);
-              _statusText = 'Height "${sel.name}": ${newH.round()}px';
-            }
-          });
+          final anchorLocalY = -sign * (_tfOrigH * 0.5);
+          final newH = ((origLocalPt.dy - anchorLocalY) * sign).clamp(20.0, _docHeight * 3.0);
+          if (!isShiftFree) {
+            final ratio = (newH / math.max(12.0, _tfOrigH)).clamp(0.06, 12.0);
+            setState(() {
+              if (sel.type == 'text') {
+                final nextFs = (_tfOrigFontSize * ratio).clamp(8.0, 4000.0);
+                final effRatio = nextFs / math.max(1.0, _tfOrigFontSize);
+                sel.fontSize = nextFs;
+                sel.scale = _tfOrigScale;
+                final sc = sel.scale.abs().clamp(0.05, 10.0);
+                sel.width = ((_tfOrigW / sc) * effRatio).clamp(60.0, _docWidth * 3.0);
+                sel.x = _tfAnchorDoc.dx + (_tfOrigX - _tfAnchorDoc.dx) * effRatio;
+                sel.y = _tfAnchorDoc.dy + (_tfOrigY - _tfAnchorDoc.dy) * effRatio;
+                _statusText =
+                    'Resize Text "${sel.name}": ${sel.fontSize.round()}pt (Ratio Locked • Hold Shift to stretch height • Enter = Done)';
+              } else {
+                sel.width = _tfOrigLayerW;
+                sel.height = _tfOrigLayerH;
+                final nextSc = (_tfOrigScale * ratio).clamp(0.04, 12.0);
+                final effRatio = nextSc / math.max(0.01, _tfOrigScale);
+                sel.scale = nextSc;
+                sel.x = _tfAnchorDoc.dx + (_tfOrigX - _tfAnchorDoc.dx) * effRatio;
+                sel.y = _tfAnchorDoc.dy + (_tfOrigY - _tfAnchorDoc.dy) * effRatio;
+                _statusText =
+                    'Resize "${sel.name}": ${(sel.width * sel.scale).round()}×${(sel.height * sel.scale).round()}px (Ratio Locked • Hold Shift to stretch side • Enter = Done)';
+              }
+            });
+          } else {
+            final shiftLocal = Offset(0, (newH - _tfOrigH) * 0.5 * sign);
+            setState(() {
+              sel.scale = _tfOrigScale;
+              final sc = math.max(0.05, _tfOrigScale.abs());
+              if (sel.type == 'text') {
+                final hRatio = (newH / math.max(12.0, _tfOrigH)).clamp(0.10, 12.0);
+                sel.fontSize = (_tfOrigFontSize * hRatio).clamp(8.0, 4000.0);
+              } else {
+                sel.width = _tfOrigLayerW;
+                sel.height = (newH / sc).clamp(16.0, 8000.0);
+              }
+              sel.x = _tfOrigX + (shiftLocal.dx * origCos - shiftLocal.dy * origSin);
+              sel.y = _tfOrigY + (shiftLocal.dx * origSin + shiftLocal.dy * origCos);
+              _statusText =
+                  'Free Height "${sel.name}": ${newH.round()}px (Shift Active • Enter = Done)';
+            });
+          }
           _scheduleCanvasTick();
           return;
         }
@@ -12931,7 +13425,13 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return;
     }
     if (_activeTransformHandle != null) {
-      setState(() => _activeTransformHandle = null);
+      setState(() {
+        _activeTransformHandle = null;
+        if (_transformSessionActive) {
+          _statusText =
+              'Press Enter or click ✓ Done to commit & hide handles (Esc = Cancel • Shift+Drag = Free Stretch)';
+        }
+      });
     }
     if (_moveRubberBandStartScreen != null) {
       final count = _selectedLayerIds.length;
@@ -13754,6 +14254,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     if (_textEditFocusNode.hasFocus ||
         _inlineCanvasTextFocusNode.hasFocus ||
         _layerRenameFocusNode.hasFocus ||
+        _layerOpacityFocusNode.hasFocus ||
+        _editingLayerOpacity ||
         _fontSizeFocusNode.hasFocus ||
         _renamingLayerId != null ||
         _customWFocusNode.hasFocus ||
@@ -14433,6 +14935,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           _deselectAllSelections();
           return true;
         }
+        if (_transformSessionActive) {
+          _cancelTransformSession();
+          return true;
+        }
         if (_perspectiveEditMode) {
           setState(() => _perspectiveEditMode = false);
           return true;
@@ -14660,14 +15166,23 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       }
     }
 
-    // 2B. Enter key commits pending Remove Tool pink strokes (exact Photoshop UX!)
+    // 2B. Enter key commits pending Remove Tool pink strokes OR commits active Transform & hides handles (exact Photoshop UX!)
     if ((key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) &&
         !isCtrl &&
         !isAlt &&
-        !isShift &&
-        _removeToolStrokes.isNotEmpty) {
-      _applyPendingRemoveToolStrokes();
-      return KeyEventResult.handled;
+        !isShift) {
+      if (_removeToolStrokes.isNotEmpty) {
+        _applyPendingRemoveToolStrokes();
+        return KeyEventResult.handled;
+      }
+      if (_transformSessionActive) {
+        _commitTransformSession(hideHandles: true);
+        return KeyEventResult.handled;
+      }
+      if (_selectedLayer != null && _areTransformHandlesVisible) {
+        _commitTransformSession(hideHandles: true);
+        return KeyEventResult.handled;
+      }
     }
 
     // 3. Secondary friendly Delete key fallbacks (Delete = Remove, Alt+Delete = Fill FG, Ctrl+Delete = Fill BG)
@@ -17440,20 +17955,26 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                     alignIconBtn(Icons.vertical_distribute_rounded, 'Distribute Vertically', 'dist_v'),
                     Container(width: 1, height: 14, margin: const EdgeInsets.symmetric(horizontal: 5), color: _proBorder),
                     Tooltip(
-                      message: _showTransformControls
+                      message: _areTransformHandlesVisible
                           ? 'Show Transform Controls: ON — Click to Hide resize/rotate handles'
                           : 'Show Transform Controls: OFF — Click to Show resize/rotate handles',
                       child: InkWell(
                         onTap: () {
                           setState(() {
-                            _showTransformControls = !_showTransformControls;
-                            if (!_showTransformControls) {
-                              _hoverTransformHandle = null;
-                              _activeTransformHandle = null;
+                            if (_showTransformControls && _transformHandlesDismissed) {
+                              _transformHandlesDismissed = false;
+                              _statusText = 'Transform Handles Shown (visible even outside canvas!)';
+                            } else {
+                              _showTransformControls = !_showTransformControls;
+                              _transformHandlesDismissed = false;
+                              if (!_showTransformControls) {
+                                _hoverTransformHandle = null;
+                                _activeTransformHandle = null;
+                              }
+                              _statusText = _showTransformControls
+                                  ? 'Transform Handles Shown (visible even outside canvas!)'
+                                  : 'Transform Handles Hidden';
                             }
-                            _statusText = _showTransformControls
-                                ? 'Transform Handles Shown (visible even outside canvas!)'
-                                : 'Transform Handles Hidden';
                           });
                           _scheduleCanvasTick();
                         },
@@ -17462,12 +17983,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                           height: 22,
                           padding: const EdgeInsets.symmetric(horizontal: 6),
                           decoration: BoxDecoration(
-                            color: _showTransformControls
+                            color: _areTransformHandlesVisible
                                 ? _proAccent.withAlpha(48)
                                 : _proBgControl,
                             borderRadius: BorderRadius.circular(4),
                             border: Border.all(
-                              color: _showTransformControls
+                              color: _areTransformHandlesVisible
                                   ? _proAccent
                                   : _proBorderSubtle,
                             ),
@@ -17476,11 +17997,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Icon(
-                                _showTransformControls
+                                _areTransformHandlesVisible
                                     ? Icons.check_box_rounded
                                     : Icons.check_box_outline_blank_rounded,
                                 size: 12.5,
-                                color: _showTransformControls
+                                color: _areTransformHandlesVisible
                                     ? _proAccentLight
                                     : _proTextMuted,
                               ),
@@ -17489,10 +18010,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                 'Transform Handles',
                                 style: TextStyle(
                                   fontSize: 9.2,
-                                  fontWeight: _showTransformControls
+                                  fontWeight: _areTransformHandlesVisible
                                       ? FontWeight.w700
                                       : FontWeight.w500,
-                                  color: _showTransformControls
+                                  color: _areTransformHandlesVisible
                                       ? Colors.white
                                       : _proTextMuted,
                                 ),
@@ -17502,6 +18023,72 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                         ),
                       ),
                     ),
+                    if (_transformSessionActive) ...[
+                      const SizedBox(width: 5),
+                      Tooltip(
+                        message: 'Cancel Transform & Restore Previous Size (Esc)',
+                        child: InkWell(
+                          onTap: _cancelTransformSession,
+                          borderRadius: BorderRadius.circular(4),
+                          child: Container(
+                            height: 22,
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            decoration: BoxDecoration(
+                              color: _proDanger.withAlpha(42),
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(color: _proDanger.withAlpha(170)),
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.close_rounded, size: 13, color: Color(0xFFFCA5A5)),
+                                SizedBox(width: 2),
+                                Text(
+                                  'Cancel',
+                                  style: TextStyle(
+                                    fontSize: 9.2,
+                                    fontWeight: FontWeight.w600,
+                                    color: Color(0xFFFCA5A5),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Tooltip(
+                        message: 'Commit Transform & Hide Handles (Enter)',
+                        child: InkWell(
+                          onTap: () => _commitTransformSession(hideHandles: true),
+                          borderRadius: BorderRadius.circular(4),
+                          child: Container(
+                            height: 22,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF16A34A),
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(color: const Color(0xFF4ADE80)),
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.check_rounded, size: 13.5, color: Colors.white),
+                                SizedBox(width: 3),
+                                Text(
+                                  'Done (Enter)',
+                                  style: TextStyle(
+                                    fontSize: 9.4,
+                                    fontWeight: FontWeight.w700,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                     if (selCount > 0) ...[
                       const SizedBox(width: 5),
                       Text('$selCount', style: const TextStyle(fontSize: 8.8, color: _proTextDim)),
@@ -21785,6 +22372,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                 final hit = _hitTestLayer(docPt);
                 if (hit != null && hit.type == 'text' && !hit.locked) {
                   _openInlineCanvasTextEditor(hit, selectAll: true);
+                } else if (_isFrameLayer(hit) && !hit!.locked) {
+                  _placePhotoIntoSelectedFrame(hit);
                 }
               },
               onPanStart: _onCanvasPanStart,
@@ -21848,6 +22437,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                       canvasBgBlur: _canvasBgBlur,
                                       showCheckerboard: _showCheckerboard,
                                       colorMatrix: _buildGlobalColorMatrix(),
+                                      curveMaster: _showBeforeOriginal ? null : _curveMaster,
+                                      curveR: _showBeforeOriginal ? null : _curveR,
+                                      curveG: _showBeforeOriginal ? null : _curveG,
+                                      curveB: _showBeforeOriginal ? null : _curveB,
                                       vignette:
                                           _showBeforeOriginal ? 0.0 : _vignette,
                                       showBeforeOriginal: _showBeforeOriginal,
@@ -21894,7 +22487,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                       gradPreviewC1: _activeColor,
                                       gradPreviewC2: _secondaryColor,
                                       viewZoom: _zoom,
-                                      showTransformControls: _showTransformControls,
+                                      showTransformControls: _areTransformHandlesVisible,
                                       perspectiveEditMode: _perspectiveEditMode,
                                       wandOverlayImage: _wandResult?.overlayImage,
                                       cloneSourceDocPt: (_activeTool == PsTool.cloneStamp ||
@@ -26225,9 +26818,31 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   onPressed: (sel != null && sel.type == 'shape')
                       ? () => _placePhotoIntoSelectedFrame(sel)
                       : null,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: _proAccent,
+                    foregroundColor: Colors.white,
+                    minimumSize: const Size(0, 28),
+                  ),
                   icon: const Icon(Icons.add_photo_alternate_outlined, size: 14),
-                  label: const Text('Place Photo Inside Selected Frame',
-                      style: TextStyle(fontSize: 9.8)),
+                  label: const Text('Place Photo from PC',
+                      style: TextStyle(fontSize: 9.8, fontWeight: FontWeight.w600)),
+                ),
+                const SizedBox(height: 5),
+                OutlinedButton.icon(
+                  onPressed: (sel != null &&
+                          sel.type == 'shape' &&
+                          _layers.any((l) =>
+                              l.type == 'image' && l.decodedImage != null))
+                      ? () => _clipExistingImageIntoFrame(sel)
+                      : null,
+                  style: OutlinedButton.styleFrom(
+                    side: const BorderSide(color: _proBorder),
+                    foregroundColor: _proText,
+                    minimumSize: const Size(0, 27),
+                  ),
+                  icon: const Icon(Icons.layers_outlined, size: 13.5),
+                  label: const Text('Place Canvas Image Inside Frame',
+                      style: TextStyle(fontSize: 9.5)),
                 ),
               ],
 
@@ -26707,6 +27322,75 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       ),
                     ),
                   ],
+                ),
+              ],
+            ),
+          ),
+
+        // 2A-1. PHOTO FRAME PLACEHOLDER QUICK CARD (Always visible whenever a Frame layer is selected!)
+        if (_isFrameLayer(sel))
+          Container(
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: _proBgCard,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: _proAccent.withAlpha(140)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.crop_free_rounded,
+                        size: 13.5, color: _proAccentLight),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: Text(
+                        'PHOTO FRAME (${sel!.name})',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 10.0,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.4,
+                          color: _proText,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 5),
+                const Text(
+                  'Place a photo from PC or clip an existing canvas image inside this frame (or Double-Click frame on canvas!):',
+                  style: TextStyle(fontSize: 9.0, color: _proTextMuted, height: 1.3),
+                ),
+                const SizedBox(height: 6),
+                ElevatedButton.icon(
+                  onPressed: () => _placePhotoIntoSelectedFrame(sel),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: _proAccent,
+                    foregroundColor: Colors.white,
+                    minimumSize: const Size(0, 28),
+                  ),
+                  icon: const Icon(Icons.add_photo_alternate_outlined, size: 14),
+                  label: const Text('Place Photo from PC',
+                      style: TextStyle(fontSize: 9.8, fontWeight: FontWeight.w600)),
+                ),
+                const SizedBox(height: 5),
+                OutlinedButton.icon(
+                  onPressed: _layers.any(
+                          (l) => l.type == 'image' && l.decodedImage != null)
+                      ? () => _clipExistingImageIntoFrame(sel)
+                      : null,
+                  style: OutlinedButton.styleFrom(
+                    side: const BorderSide(color: _proBorder),
+                    foregroundColor: _proText,
+                    minimumSize: const Size(0, 27),
+                  ),
+                  icon: const Icon(Icons.layers_outlined, size: 13.5),
+                  label: const Text('Use Existing Canvas Image',
+                      style: TextStyle(fontSize: 9.5)),
                 ),
               ],
             ),
@@ -28045,6 +28729,113 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                 ],
               ),
               const SizedBox(height: 6),
+              // Photoshop Curves Preset Dropdown + Reset Button!
+              Row(
+                children: [
+                  const Text(
+                    'Preset:',
+                    style: TextStyle(
+                      fontSize: 9.4,
+                      fontWeight: FontWeight.w600,
+                      color: _proTextMuted,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Container(
+                      height: 25,
+                      padding: const EdgeInsets.symmetric(horizontal: 7),
+                      decoration: BoxDecoration(
+                        color: _proBgControl,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(
+                          color: _hasActiveCurves ? _proAccent : _proBorder,
+                        ),
+                      ),
+                      child: DropdownButtonHideUnderline(
+                        child: DropdownButton<String>(
+                          value: _PsCurvesPresets.all.any(
+                                  (p) => p.id == _selectedCurvePresetId)
+                              ? _selectedCurvePresetId
+                              : 'custom',
+                          isDense: true,
+                          isExpanded: true,
+                          dropdownColor: _proBgPanel,
+                          icon: const Icon(Icons.arrow_drop_down_rounded,
+                              size: 16, color: _proTextMuted),
+                          style: const TextStyle(
+                            fontSize: 9.8,
+                            fontWeight: FontWeight.w600,
+                            color: _proText,
+                          ),
+                          items: [
+                            if (_selectedCurvePresetId == 'custom')
+                              const DropdownMenuItem<String>(
+                                value: 'custom',
+                                child: Text('Custom Curve',
+                                    style: TextStyle(color: _proAccentLight)),
+                              ),
+                            for (final pr in _PsCurvesPresets.all)
+                              DropdownMenuItem<String>(
+                                value: pr.id,
+                                child: Text(
+                                  pr.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                          ],
+                          onChanged: (v) {
+                            if (v == null || v == 'custom') return;
+                            _applyCurvePreset(v);
+                          },
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Tooltip(
+                    message: 'Reset Active Curve Channel (or Click Reset All)',
+                    child: InkWell(
+                      onTap: () => _resetCurves(activeChannelOnly: false),
+                      borderRadius: BorderRadius.circular(4),
+                      child: Container(
+                        height: 25,
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        decoration: BoxDecoration(
+                          color: _proBgControl,
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(color: _proBorderSubtle),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.restart_alt_rounded,
+                              size: 13,
+                              color: _hasActiveCurves
+                                  ? _proAccentLight
+                                  : _proTextDim,
+                            ),
+                            const SizedBox(width: 2),
+                            Text(
+                              'Reset',
+                              style: TextStyle(
+                                fontSize: 9.0,
+                                fontWeight: FontWeight.w600,
+                                color: _hasActiveCurves
+                                    ? _proText
+                                    : _proTextDim,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
               _PsCurvesGraphWidget(
                 points: _curveChannel == 'r'
                     ? _curveR
@@ -28058,8 +28849,18 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                         : (_curveChannel == 'b'
                             ? const Color(0xFF3B82F6)
                             : const Color(0xFFE5E7EB))),
+                ghostMaster: _curveChannel == 'rgb' ? null : _curveMaster,
+                ghostR: _curveChannel == 'r' ? null : _curveR,
+                ghostG: _curveChannel == 'g' ? null : _curveG,
+                ghostB: _curveChannel == 'b' ? null : _curveB,
+                histR: _histR,
+                histG: _histG,
+                histB: _histB,
+                onDragStart: () => _pushUndo('Curves (${_curveChannel.toUpperCase()})'),
+                onDoubleTapReset: () => _resetCurves(activeChannelOnly: true),
                 onChanged: (nextPts) {
                   setState(() {
+                    _selectedCurvePresetId = 'custom';
                     if (_curveChannel == 'r') {
                       _curveR = nextPts;
                     } else if (_curveChannel == 'g') {
@@ -28722,7 +29523,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             ),
           ),
 
-          // Ultra-Compact Single-Row Blend Mode + Opacity Strip (Always Visible — Zero Layout Jump!)
+          // Photoshop-Exact Compact Blend Mode + Full-Width Opacity Slider + Click-Editable % Box!
           Container(
             height: 30,
             padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -28734,94 +29535,246 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               opacity: sel == null ? 0.45 : 1.0,
               child: Row(
                 children: [
+                  // 1. Slim, Tight Blend Mode Pill (Zero wasted space between label & dropdown arrow!)
+                  PopupMenuButton<String>(
+                    enabled: sel != null,
+                    tooltip: 'Layer Blend Mode',
+                    color: _proBgCard,
+                    padding: EdgeInsets.zero,
+                    onSelected: (v) {
+                      if (sel == null) return;
+                      _pushUndo('Blend Mode');
+                      setState(() => sel.blendModeId = v);
+                      _scheduleCanvasTick();
+                    },
+                    itemBuilder: (_) => [
+                      for (final e in PsLayer.blendModes.entries)
+                        CheckedPopupMenuItem<String>(
+                          value: e.key,
+                          checked: (sel?.blendModeId ?? 'normal') == e.key,
+                          height: 28,
+                          child: Text(
+                            e.value.label,
+                            style: const TextStyle(
+                                fontSize: 10.5, color: _proText),
+                          ),
+                        ),
+                    ],
+                    child: Container(
+                      height: 21,
+                      padding: const EdgeInsets.only(left: 5, right: 2),
+                      decoration: BoxDecoration(
+                        color: _proBgControl,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: _proBorder),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            switch (sel?.blendModeId ?? 'normal') {
+                              'multiply' => 'Multiply',
+                              'screen' => 'Screen',
+                              'overlay' => 'Overlay',
+                              'darken' => 'Darken',
+                              'lighten' => 'Lighten',
+                              'softLight' => 'Soft Lt',
+                              'difference' => 'Diff',
+                              'plus' => 'Add',
+                              _ => 'Normal',
+                            },
+                            style: const TextStyle(
+                              fontSize: 9.2,
+                              fontWeight: FontWeight.w500,
+                              color: _proText,
+                            ),
+                          ),
+                          const SizedBox(width: 1),
+                          const Icon(Icons.arrow_drop_down_rounded,
+                              size: 14, color: _proTextMuted),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
                   const Text(
                     'Opac',
-                    style: TextStyle(fontSize: 9.2, color: _proTextMuted),
-                  ),
-                  Expanded(
-                    child: SliderTheme(
-                      data: SliderTheme.of(context).copyWith(
-                        trackHeight: 2.2,
-                        thumbShape: const RoundSliderThumbShape(
-                            enabledThumbRadius: 4.5),
-                        overlayShape: const RoundSliderOverlayShape(
-                            overlayRadius: 9),
-                        activeTrackColor: _proAccent,
-                        inactiveTrackColor: _proBgControl,
-                        thumbColor: Colors.white,
-                      ),
-                      child: Slider(
-                        value: (sel?.opacity ?? 1.0).clamp(0.0, 1.0),
-                        min: 0.0,
-                        max: 1.0,
-                        onChanged: sel == null
-                            ? null
-                            : (v) {
-                                setState(() => sel.opacity = v);
-                                _scheduleCanvasTick();
-                              },
-                      ),
-                    ),
-                  ),
-                  Container(
-                    width: 34,
-                    height: 20,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: _proBgControl,
-                      borderRadius: BorderRadius.circular(3),
-                      border: Border.all(color: _proBorder),
-                    ),
-                    child: Text(
-                      sel == null ? '--' : '${(sel.opacity * 100).round()}%',
-                      style: const TextStyle(
-                        fontSize: 9.0,
-                        fontFamily: 'Consolas',
-                        color: _proText,
-                      ),
-                    ),
+                    style: TextStyle(fontSize: 9.0, color: _proTextMuted),
                   ),
                   const SizedBox(width: 5),
-                  Container(
-                    width: 84,
-                    height: 22,
-                    padding: const EdgeInsets.symmetric(horizontal: 5),
-                    decoration: BoxDecoration(
-                      color: _proBgControl,
-                      borderRadius: BorderRadius.circular(4),
-                      border: Border.all(color: _proBorder),
-                    ),
-                    child: DropdownButtonHideUnderline(
-                      child: DropdownButton<String>(
-                        value: sel?.blendModeId ?? 'normal',
-                        isDense: true,
-                        isExpanded: true,
-                        icon: const Icon(Icons.arrow_drop_down_rounded,
-                            size: 14, color: _proTextMuted),
-                        dropdownColor: _proBgCard,
-                        style: const TextStyle(fontSize: 9.4, color: _proText),
-                        items: [
-                          for (final e in PsLayer.blendModes.entries)
-                            DropdownMenuItem(
-                              value: e.key,
-                              child: Text(
-                                e.value.label,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontSize: 9.6),
+                  // 2. Zero-Padding Full-Track Photoshop Opacity Slider (Always 100% visible, never squished!)
+                  Expanded(
+                    child: LayoutBuilder(
+                      builder: (_, sBox) {
+                        final trackW = math.max(24.0, sBox.maxWidth);
+                        final opac = (sel?.opacity ?? 1.0).clamp(0.0, 1.0);
+                        void applyAtDx(double dx) {
+                          if (sel == null) return;
+                          final nextV = (dx / trackW).clamp(0.0, 1.0);
+                          setState(() {
+                            sel.opacity = nextV;
+                            if (_editingLayerOpacity) {
+                              _layerOpacityCtrl.text =
+                                  '${(nextV * 100).round()}';
+                            }
+                          });
+                          _scheduleCanvasTick();
+                        }
+
+                        return MouseRegion(
+                          cursor: sel == null
+                              ? SystemMouseCursors.basic
+                              : SystemMouseCursors.click,
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTapDown: sel == null
+                                ? null
+                                : (d) {
+                                    _pushUndo('Layer Opacity');
+                                    applyAtDx(d.localPosition.dx);
+                                  },
+                            onHorizontalDragStart: sel == null
+                                ? null
+                                : (d) {
+                                    _pushUndo('Layer Opacity');
+                                    applyAtDx(d.localPosition.dx);
+                                  },
+                            onHorizontalDragUpdate: sel == null
+                                ? null
+                                : (d) => applyAtDx(d.localPosition.dx),
+                            child: SizedBox(
+                              height: 22,
+                              width: trackW,
+                              child: Stack(
+                                alignment: Alignment.centerLeft,
+                                clipBehavior: Clip.none,
+                                children: [
+                                  // Full Background Track
+                                  Container(
+                                    height: 3.0,
+                                    width: trackW,
+                                    decoration: BoxDecoration(
+                                      color: _proBgHeader,
+                                      borderRadius: BorderRadius.circular(2),
+                                      border: Border.all(
+                                          color: _proBorder, width: 0.5),
+                                    ),
+                                  ),
+                                  // Active Blue Filled Track
+                                  Container(
+                                    height: 3.0,
+                                    width: (trackW * opac).clamp(0.0, trackW),
+                                    decoration: BoxDecoration(
+                                      color: _proAccent,
+                                      borderRadius: BorderRadius.circular(2),
+                                    ),
+                                  ),
+                                  // Crisp White Draggable Thumb
+                                  Positioned(
+                                    left: ((trackW - 10.0) * opac)
+                                        .clamp(0.0, math.max(0.0, trackW - 10.0)),
+                                    child: Container(
+                                      width: 10,
+                                      height: 10,
+                                      decoration: BoxDecoration(
+                                        color: Colors.white,
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                            color: _proAccent, width: 1.4),
+                                        boxShadow: const [
+                                          BoxShadow(
+                                            color: Colors.black54,
+                                            blurRadius: 3,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
-                        ],
-                        onChanged: sel == null
-                            ? null
-                            : (v) {
-                                if (v == null) return;
-                                _pushUndo('Blend Mode');
-                                setState(() => sel.blendModeId = v);
-                                _scheduleCanvasTick();
-                              },
-                      ),
+                          ),
+                        );
+                      },
                     ),
+                  ),
+                  const SizedBox(width: 6),
+                  // 3. Click-Editable Opacity Percentage Box (Click -> Type 0..100 + Enter!)
+                  Tooltip(
+                    message: sel == null
+                        ? 'Select a layer to adjust opacity'
+                        : 'Click to type exact Opacity (0–100%)',
+                    child: (_editingLayerOpacity && sel != null)
+                        ? SizedBox(
+                            width: 38,
+                            height: 21,
+                            child: TextField(
+                              controller: _layerOpacityCtrl,
+                              focusNode: _layerOpacityFocusNode,
+                              autofocus: true,
+                              textAlign: TextAlign.center,
+                              keyboardType: TextInputType.number,
+                              inputFormatters: [
+                                FilteringTextInputFormatter.allow(
+                                    RegExp(r'[0-9.]')),
+                              ],
+                              style: const TextStyle(
+                                fontSize: 9.2,
+                                fontFamily: 'Consolas',
+                                fontWeight: FontWeight.w700,
+                                color: Colors.white,
+                              ),
+                              cursorColor: _proAccentLight,
+                              decoration: InputDecoration(
+                                isDense: true,
+                                filled: true,
+                                fillColor: _proBgHeader,
+                                contentPadding: const EdgeInsets.symmetric(
+                                    horizontal: 3, vertical: 4),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(3),
+                                  borderSide:
+                                      const BorderSide(color: _proAccent),
+                                ),
+                                focusedBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(3),
+                                  borderSide: const BorderSide(
+                                      color: _proAccentLight, width: 1.2),
+                                ),
+                              ),
+                              onSubmitted: (_) =>
+                                  _commitLayerOpacityInput(sel),
+                              onTapOutside: (_) =>
+                                  _commitLayerOpacityInput(sel),
+                            ),
+                          )
+                        : InkWell(
+                            onTap: sel == null
+                                ? null
+                                : () => _startEditingLayerOpacity(sel),
+                            borderRadius: BorderRadius.circular(3),
+                            child: Container(
+                              width: 38,
+                              height: 21,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: _proBgControl,
+                                borderRadius: BorderRadius.circular(3),
+                                border: Border.all(color: _proBorder),
+                              ),
+                              child: Text(
+                                sel == null
+                                    ? '--'
+                                    : '${(sel.opacity * 100).round()}%',
+                                style: const TextStyle(
+                                  fontSize: 9.0,
+                                  fontFamily: 'Consolas',
+                                  fontWeight: FontWeight.w600,
+                                  color: _proText,
+                                ),
+                              ),
+                            ),
+                          ),
                   ),
                 ],
               ),
@@ -30596,7 +31549,51 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (_layers.isEmpty) ...[
+          if (_transformSessionActive) ...[
+            InkWell(
+              onTap: () => _commitTransformSession(hideHandles: true),
+              borderRadius: BorderRadius.circular(4),
+              child: Container(
+                height: 24,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF16A34A),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.check_rounded, size: 14, color: Colors.white),
+                    SizedBox(width: 4),
+                    Text(
+                      'Done (Enter)',
+                      style: TextStyle(
+                        fontSize: 10.4,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 4),
+            btn('Cancel (Esc)', Icons.close_rounded, _cancelTransformSession),
+            vSep(),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              child: Text(
+                sel != null
+                    ? '${_getEffectiveLayerBoxSize(sel).width.round()}×${_getEffectiveLayerBoxSize(sel).height.round()}px • ${sel.rotationDeg.round()}° • Shift = Free Stretch'
+                    : 'Shift = Free Stretch • Enter = Commit',
+                style: const TextStyle(
+                  fontSize: 9.6,
+                  fontFamily: 'Consolas',
+                  color: _proTextMuted,
+                ),
+              ),
+            ),
+          ] else if (_layers.isEmpty) ...[
             btn(
               'AI Generate',
               Icons.auto_awesome_rounded,
@@ -30717,6 +31714,22 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             ),
             btn('Mask', Icons.masks_outlined,
                 () => _applyPathOrSelectionAsMask(keepInside: true)),
+          ] else if (_isFrameLayer(sel)) ...[
+            btn(
+              'Place Photo in Frame',
+              Icons.add_photo_alternate_outlined,
+              () => _placePhotoIntoSelectedFrame(sel),
+              primary: true,
+            ),
+            if (_layers.any(
+                (l) => l.type == 'image' && l.decodedImage != null)) ...[
+              vSep(),
+              btn(
+                'Use Canvas Image',
+                Icons.layers_outlined,
+                () => _clipExistingImageIntoFrame(sel!),
+              ),
+            ],
           ] else if (isText) ...[
             btn(
               'Edit Text',
@@ -33668,6 +34681,10 @@ class _PsDocumentPainter extends CustomPainter {
   final double canvasBgBlur;
   final bool showCheckerboard;
   final List<double>? colorMatrix;
+  final List<double>? curveMaster;
+  final List<double>? curveR;
+  final List<double>? curveG;
+  final List<double>? curveB;
   final double vignette;
   final bool showBeforeOriginal;
   final String? selectedLayerId;
@@ -33737,6 +34754,10 @@ class _PsDocumentPainter extends CustomPainter {
     required this.canvasBgBlur,
     required this.showCheckerboard,
     required this.colorMatrix,
+    this.curveMaster,
+    this.curveR,
+    this.curveG,
+    this.curveB,
     required this.vignette,
     required this.showBeforeOriginal,
     required this.selectedLayerId,
@@ -35419,10 +36440,26 @@ class _PsDocumentPainter extends CustomPainter {
       _drawCheckerboard(canvas, docRect);
     }
 
-    // 2. Global Color Grading / LUT Wrapper
+    // 2. Global Color Grading / LUT + True Non-Linear GPU Curves Wrapper
+    final hasCurves = !showBeforeOriginal &&
+        curveMaster != null &&
+        curveR != null &&
+        curveG != null &&
+        curveB != null &&
+        _PsCurvesEngine.hasAnyCurve(curveMaster!, curveR!, curveG!, curveB!);
     final hasColorGrade = colorMatrix != null && !showBeforeOriginal;
+
+    ui.PictureRecorder? curvesCaptureRec;
+    final Canvas activeSceneCanvas;
+    if (hasCurves) {
+      curvesCaptureRec = ui.PictureRecorder();
+      activeSceneCanvas = Canvas(curvesCaptureRec, docRect);
+    } else {
+      activeSceneCanvas = canvas;
+    }
+
     if (hasColorGrade) {
-      canvas.saveLayer(
+      activeSceneCanvas.saveLayer(
         docRect,
         Paint()..colorFilter = ColorFilter.matrix(colorMatrix!),
       );
@@ -35430,9 +36467,9 @@ class _PsDocumentPainter extends CustomPainter {
 
     // 3. Smart Canvas Background Fill (Solid / Gradient / Blur BG)
     if (canvasBgMode == 'solid') {
-      canvas.drawRect(docRect, Paint()..color = canvasBgColor1);
+      activeSceneCanvas.drawRect(docRect, Paint()..color = canvasBgColor1);
     } else if (canvasBgMode == 'gradient') {
-      canvas.drawRect(
+      activeSceneCanvas.drawRect(
         docRect,
         Paint()
           ..shader = ui.Gradient.linear(
@@ -35453,21 +36490,21 @@ class _PsDocumentPainter extends CustomPainter {
         final im = firstImg.decodedImage!;
         final sc = math.max(docRect.width / im.width, docRect.height / im.height);
         final dw = im.width * sc, dh = im.height * sc;
-        canvas.saveLayer(
+        activeSceneCanvas.saveLayer(
           docRect,
           Paint()
             ..imageFilter = ui.ImageFilter.blur(
                 sigmaX: canvasBgBlur, sigmaY: canvasBgBlur),
         );
-        canvas.drawImageRect(
+        activeSceneCanvas.drawImageRect(
           im,
           Rect.fromLTWH(0, 0, im.width.toDouble(), im.height.toDouble()),
           Rect.fromCenter(center: docRect.center, width: dw, height: dh),
           Paint()..filterQuality = FilterQuality.medium,
         );
-        canvas.restore();
+        activeSceneCanvas.restore();
       } else {
-        canvas.drawRect(docRect, Paint()..color = canvasBgColor1);
+        activeSceneCanvas.drawRect(docRect, Paint()..color = canvasBgColor1);
       }
     }
 
@@ -35634,7 +36671,7 @@ class _PsDocumentPainter extends CustomPainter {
       final glowC = Canvas(glowRec, docRect);
       paintStackUpToOn(glowC, drawableLayers.length);
       final compPic = glowRec.endRecording();
-      canvas.drawPicture(compPic);
+      activeSceneCanvas.drawPicture(compPic);
 
       if (bloomStrength > 0.01) {
         final sig = (8.0 + bloomStrength * 26.0).clamp(4.0, 36.0);
@@ -35645,7 +36682,7 @@ class _PsDocumentPainter extends CustomPainter {
           0, 0, 1.8, 0, -140,
           0, 0, 0, 1, 0,
         ];
-        canvas.saveLayer(
+        activeSceneCanvas.saveLayer(
           docRect,
           Paint()
             ..blendMode = BlendMode.screen
@@ -35653,8 +36690,8 @@ class _PsDocumentPainter extends CustomPainter {
             ..imageFilter = ui.ImageFilter.blur(sigmaX: sig, sigmaY: sig)
             ..colorFilter = const ColorFilter.matrix(hiMat),
         );
-        canvas.drawPicture(compPic);
-        canvas.restore();
+        activeSceneCanvas.drawPicture(compPic);
+        activeSceneCanvas.restore();
       }
       if (halationStrength > 0.01) {
         final sig = (10.0 + halationStrength * 30.0).clamp(6.0, 42.0);
@@ -35665,7 +36702,7 @@ class _PsDocumentPainter extends CustomPainter {
           0, 0, 0.12, 0, -180,
           0, 0, 0, 1, 0,
         ];
-        canvas.saveLayer(
+        activeSceneCanvas.saveLayer(
           docRect,
           Paint()
             ..blendMode = BlendMode.screen
@@ -35673,12 +36710,12 @@ class _PsDocumentPainter extends CustomPainter {
             ..imageFilter = ui.ImageFilter.blur(sigmaX: sig, sigmaY: sig)
             ..colorFilter = const ColorFilter.matrix(halMat),
         );
-        canvas.drawPicture(compPic);
-        canvas.restore();
+        activeSceneCanvas.drawPicture(compPic);
+        activeSceneCanvas.restore();
       }
       compPic.dispose();
     } else {
-      paintStackUpToOn(canvas, drawableLayers.length);
+      paintStackUpToOn(activeSceneCanvas, drawableLayers.length);
     }
 
     // 5. Vignette Overlay
@@ -35693,11 +36730,25 @@ class _PsDocumentPainter extends CustomPainter {
           ],
           const [0.48, 1.0],
         );
-      canvas.drawRect(docRect, vPaint);
+      activeSceneCanvas.drawRect(docRect, vPaint);
     }
 
     if (hasColorGrade) {
-      canvas.restore();
+      activeSceneCanvas.restore();
+    }
+
+    if (curvesCaptureRec != null) {
+      final scenePic = curvesCaptureRec.endRecording();
+      _PsCurvesEngine.paintCurvesOnCanvas(
+        canvas,
+        docRect,
+        scenePic,
+        master: curveMaster!,
+        r: curveR!,
+        g: curveG!,
+        b: curveB!,
+      );
+      scenePic.dispose();
     }
 
     // 5B. Film Grain Overlay (Camera RAW — strictly inside docRect)
@@ -37557,15 +38608,458 @@ class _PsLiquifyEngine {
   }
 }
 
-/// Interactive Photoshop-Style 5-Point RGB / Master Curves Graph Widget
+/// Authentic Adobe Photoshop + Cinematic Color-Enhancement Curves Presets!
+class _PsCurvePreset {
+  final String id;
+  final String name;
+  final List<double> master;
+  final List<double> r;
+  final List<double> g;
+  final List<double> b;
+
+  const _PsCurvePreset({
+    required this.id,
+    required this.name,
+    this.master = const [0.0, 0.25, 0.50, 0.75, 1.0],
+    this.r = const [0.0, 0.25, 0.50, 0.75, 1.0],
+    this.g = const [0.0, 0.25, 0.50, 0.75, 1.0],
+    this.b = const [0.0, 0.25, 0.50, 0.75, 1.0],
+  });
+}
+
+class _PsCurvesPresets {
+  static const List<_PsCurvePreset> all = [
+    _PsCurvePreset(
+      id: 'default',
+      name: 'Default (Linear)',
+    ),
+    _PsCurvePreset(
+      id: 'med_contrast',
+      name: 'Medium Contrast (S-Curve)',
+      master: [0.0, 0.19, 0.50, 0.81, 1.0],
+    ),
+    _PsCurvePreset(
+      id: 'strong_contrast',
+      name: 'Strong Contrast (Deep S)',
+      master: [0.0, 0.12, 0.50, 0.88, 1.0],
+    ),
+    _PsCurvePreset(
+      id: 'linear_contrast',
+      name: 'Linear Contrast',
+      master: [0.0, 0.16, 0.50, 0.84, 1.0],
+    ),
+    _PsCurvePreset(
+      id: 'lighter',
+      name: 'Lighter (Lift Midtones)',
+      master: [0.0, 0.36, 0.63, 0.84, 1.0],
+    ),
+    _PsCurvePreset(
+      id: 'darker',
+      name: 'Darker (Rich Shadows)',
+      master: [0.0, 0.14, 0.37, 0.67, 1.0],
+    ),
+    _PsCurvePreset(
+      id: 'matte_film',
+      name: 'Matte / Faded Film',
+      master: [0.13, 0.27, 0.50, 0.77, 0.94],
+      r: [0.02, 0.26, 0.52, 0.77, 1.0],
+      b: [0.05, 0.28, 0.49, 0.72, 0.95],
+    ),
+    _PsCurvePreset(
+      id: 'cross_process',
+      name: 'Cross Process (Retro RGB)',
+      r: [0.0, 0.15, 0.54, 0.89, 1.0],
+      g: [0.0, 0.22, 0.52, 0.78, 0.96],
+      b: [0.08, 0.33, 0.48, 0.67, 0.88],
+    ),
+    _PsCurvePreset(
+      id: 'warm_golden',
+      name: 'Warm Golden Glow',
+      master: [0.0, 0.22, 0.53, 0.82, 1.0],
+      r: [0.0, 0.29, 0.58, 0.84, 1.0],
+      g: [0.0, 0.26, 0.52, 0.78, 1.0],
+      b: [0.0, 0.17, 0.41, 0.68, 0.92],
+    ),
+    _PsCurvePreset(
+      id: 'cool_teal',
+      name: 'Cool Teal Cinema',
+      master: [0.0, 0.18, 0.50, 0.82, 1.0],
+      r: [0.0, 0.18, 0.47, 0.78, 1.0],
+      g: [0.0, 0.27, 0.52, 0.77, 1.0],
+      b: [0.06, 0.34, 0.56, 0.76, 0.96],
+    ),
+    _PsCurvePreset(
+      id: 'vivid_pop',
+      name: 'Punchy Vivid Pop',
+      master: [0.0, 0.14, 0.52, 0.88, 1.0],
+      r: [0.0, 0.23, 0.52, 0.79, 1.0],
+      b: [0.0, 0.27, 0.50, 0.74, 1.0],
+    ),
+    _PsCurvePreset(
+      id: 'soft_portrait',
+      name: 'Soft Portrait Skin',
+      master: [0.03, 0.31, 0.56, 0.79, 0.98],
+      r: [0.0, 0.27, 0.53, 0.77, 1.0],
+      b: [0.0, 0.23, 0.48, 0.73, 0.97],
+    ),
+    _PsCurvePreset(
+      id: 'moody_dark',
+      name: 'Moody Dramatic',
+      master: [0.0, 0.10, 0.36, 0.72, 0.96],
+      b: [0.04, 0.26, 0.49, 0.73, 0.96],
+    ),
+    _PsCurvePreset(
+      id: 'negative',
+      name: 'Color Negative (Invert)',
+      master: [1.0, 0.75, 0.50, 0.25, 0.0],
+    ),
+  ];
+
+  static _PsCurvePreset? byId(String id) {
+    for (final p in all) {
+      if (p.id == id) return p;
+    }
+    return null;
+  }
+}
+
+/// Real Non-Linear Photoshop 5-Point RGB + Master Curves Engine:
+/// 1) 120-FPS GPU Skia Live Preview (Exact S-Curve Overlay + Parabolic Gamma Screen/Multiply + Linear Endpoint + Alpha Preservation!)
+/// 2) Exact 256-Entry Fritsch-Carlson Monotone Cubic Hermite Spline LUT on Full-Resolution Export!
+class _PsCurvesEngine {
+  static const List<double> _linear = [0.0, 0.25, 0.50, 0.75, 1.0];
+
+  static bool isCurveActive(List<double> c) {
+    if (c.length < 5) return false;
+    for (int i = 0; i < 5; i++) {
+      if ((c[i] - _linear[i]).abs() > 0.004) return true;
+    }
+    return false;
+  }
+
+  static bool hasAnyCurve(
+    List<double> master,
+    List<double> r,
+    List<double> g,
+    List<double> b,
+  ) =>
+      isCurveActive(master) ||
+      isCurveActive(r) ||
+      isCurveActive(g) ||
+      isCurveActive(b);
+
+  /// Fritsch-Carlson Monotone Cubic Hermite Spline evaluation at [x] in [0.0, 1.0].
+  static double evalMonotoneCubic(List<double> y, double x) {
+    final xv = x.clamp(0.0, 1.0);
+    if (y.length < 5) return xv;
+    const h = 0.25;
+    final d = List<double>.generate(4, (i) => (y[i + 1] - y[i]) / h);
+    final m = List<double>.filled(5, 0.0);
+    m[0] = d[0];
+    m[4] = d[3];
+    for (int i = 1; i < 4; i++) {
+      if (d[i - 1] * d[i] <= 0.0) {
+        m[i] = 0.0;
+      } else {
+        m[i] = 2.0 / (1.0 / d[i - 1] + 1.0 / d[i]);
+      }
+    }
+    for (int i = 0; i < 4; i++) {
+      if (d[i].abs() < 1e-6) {
+        m[i] = 0.0;
+        m[i + 1] = 0.0;
+      } else {
+        final a = m[i] / d[i];
+        final b = m[i + 1] / d[i];
+        final s2 = a * a + b * b;
+        if (s2 > 9.0) {
+          final tau = 3.0 / math.sqrt(s2);
+          m[i] = tau * a * d[i];
+          m[i + 1] = tau * b * d[i];
+        }
+      }
+    }
+    final seg = (xv / h).floor().clamp(0, 3);
+    final t = ((xv - seg * h) / h).clamp(0.0, 1.0);
+    final t2 = t * t;
+    final t3 = t2 * t;
+    final h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    final h10 = t3 - 2.0 * t2 + t;
+    final h01 = -2.0 * t3 + 3.0 * t2;
+    final h11 = t3 - t2;
+    return (h00 * y[seg] + h10 * h * m[seg] + h01 * y[seg + 1] + h11 * h * m[seg + 1])
+        .clamp(0.0, 1.0);
+  }
+
+  static Uint8List buildComposedChannelLut(
+    List<double> master,
+    List<double> channel,
+  ) {
+    final lut = Uint8List(256);
+    final hasM = isCurveActive(master);
+    final hasC = isCurveActive(channel);
+    for (int v = 0; v < 256; v++) {
+      double x = v / 255.0;
+      if (hasM) x = evalMonotoneCubic(master, x);
+      if (hasC) x = evalMonotoneCubic(channel, x);
+      lut[v] = (x * 255.0).round().clamp(0, 255);
+    }
+    return lut;
+  }
+
+  /// Exact 256-Level Pixel-Accurate Monotone Cubic Curves LUT Pass for Full-Res Export!
+  /// Preserves transparent PNG & anti-aliased Text edges cleanly (proper premul alpha handling).
+  static Future<ui.Image> applyExactCurvesLutToImage(
+    ui.Image src, {
+    required List<double> master,
+    required List<double> r,
+    required List<double> g,
+    required List<double> b,
+  }) async {
+    if (!hasAnyCurve(master, r, g, b)) return src;
+    final bd = await src.toByteData(format: ui.ImageByteFormat.rawRgba);
+    if (bd == null) return src;
+
+    final lutR = buildComposedChannelLut(master, r);
+    final lutG = buildComposedChannelLut(master, g);
+    final lutB = buildComposedChannelLut(master, b);
+
+    final bytes = Uint8List.fromList(bd.buffer.asUint8List());
+    final len = bytes.length;
+    for (int i = 0; i < len; i += 4) {
+      final a = bytes[i + 3];
+      if (a == 0) continue;
+      if (a == 255) {
+        bytes[i] = lutR[bytes[i]];
+        bytes[i + 1] = lutG[bytes[i + 1]];
+        bytes[i + 2] = lutB[bytes[i + 2]];
+      } else {
+        final ur = ((bytes[i] * 255) ~/ a).clamp(0, 255);
+        final ug = ((bytes[i + 1] * 255) ~/ a).clamp(0, 255);
+        final ub = ((bytes[i + 2] * 255) ~/ a).clamp(0, 255);
+        bytes[i] = ((lutR[ur] * a + 127) ~/ 255).clamp(0, a);
+        bytes[i + 1] = ((lutG[ug] * a + 127) ~/ 255).clamp(0, a);
+        bytes[i + 2] = ((lutB[ub] * a + 127) ~/ 255).clamp(0, a);
+      }
+    }
+
+    final buf = await ui.ImmutableBuffer.fromUint8List(bytes);
+    final desc = ui.ImageDescriptor.raw(
+      buf,
+      width: src.width,
+      height: src.height,
+      pixelFormat: ui.PixelFormat.rgba8888,
+    );
+    final codec = await desc.instantiateCodec();
+    final frame = await codec.getNextFrame();
+    codec.dispose();
+    desc.dispose();
+    buf.dispose();
+    return frame.image;
+  }
+
+  /// Fits exact GPU Skia Curves parameters (Linear b, a + Parabolic Gamma g + S-Curve s) for one composed channel!
+  static ({double b, double a, double g, double s}) _fitSkiaChannel(
+    List<double> master,
+    List<double> channel,
+  ) {
+    final y = List<double>.generate(5, (i) {
+      final mx = evalMonotoneCubic(master, i * 0.25);
+      return evalMonotoneCubic(channel, mx);
+    });
+    final y0 = y[0], y1 = y[1], y2 = y[2], y3 = y[3], y4 = y[4];
+    final b = y0;
+    final a = y4 - y0;
+    if (a.abs() < 0.08) {
+      final avg = (y0 + y1 + y2 + y3 + y4) * 0.2;
+      return (b: avg, a: a, g: 0.0, s: 0.0);
+    }
+    final u1 = ((y1 - b) / a).clamp(0.0, 1.0);
+    final u2 = ((y2 - b) / a).clamp(0.0, 1.0);
+    final u3 = ((y3 - b) / a).clamp(0.0, 1.0);
+    final g = (4.0 * ((u2 - 0.5) * 0.72 + (((u1 + u3) * 0.5) - 0.5) * 0.28))
+        .clamp(-1.85, 1.85);
+    final s = (4.0 * ((u3 - u1) - 0.5)).clamp(-1.0, 1.0);
+    return (b: b, a: a, g: g, s: s);
+  }
+
+  /// Renders true Non-Linear S-Curve + Gamma + Channel Slope/Lift at 120 FPS on GPU via Skia BlendModes!
+  /// Preserves exact alpha of transparent PNGs, Icons, Drop Shadows & Anti-Aliased Text!
+  static void paintCurvesOnCanvas(
+    Canvas canvas,
+    Rect docRect,
+    ui.Picture compPic, {
+    required List<double> master,
+    required List<double> r,
+    required List<double> g,
+    required List<double> b,
+  }) {
+    final pR = _fitSkiaChannel(master, r);
+    final pG = _fitSkiaChannel(master, g);
+    final pB = _fitSkiaChannel(master, b);
+
+    final toDispose = <ui.Picture>[];
+
+    // Step 0: Promote straight RGB to opaque so Overlay / Screen / Multiply / Lift never double or clip semi-transparent alpha!
+    final opRec = ui.PictureRecorder();
+    final opC = Canvas(opRec, docRect);
+    opC.saveLayer(
+      docRect,
+      Paint()
+        ..colorFilter = const ColorFilter.matrix(<double>[
+          1, 0, 0, 0, 0,
+          0, 1, 0, 0, 0,
+          0, 0, 1, 0, 0,
+          0, 0, 0, 0, 255,
+        ]),
+    );
+    opC.drawPicture(compPic);
+    opC.restore();
+    ui.Picture curPic = opRec.endRecording();
+    toDispose.add(curPic);
+
+    // Stage 1: True Non-Linear S-Curve / Inverse S-Curve via single Skia Overlay pass!
+    if (pR.s.abs() > 0.006 || pG.s.abs() > 0.006 || pB.s.abs() > 0.006) {
+      final rec = ui.PictureRecorder();
+      final c = Canvas(rec, docRect);
+      c.drawPicture(curPic);
+      c.saveLayer(docRect, Paint()..blendMode = BlendMode.overlay);
+      c.saveLayer(
+        docRect,
+        Paint()
+          ..colorFilter = ColorFilter.matrix(<double>[
+            pR.s, 0, 0, 0, 127.5 * (1.0 - pR.s),
+            0, pG.s, 0, 0, 127.5 * (1.0 - pG.s),
+            0, 0, pB.s, 0, 127.5 * (1.0 - pB.s),
+            0, 0, 0, 0, 255,
+          ]),
+      );
+      c.drawPicture(curPic);
+      c.restore();
+      c.restore();
+      curPic = rec.endRecording();
+      toDispose.add(curPic);
+    }
+
+    // Stage 2A: Positive Parabolic Midtone Lift via Skia Screen pass (up to 2 passes for strong lifts!)
+    double remPosR = math.max(0.0, pR.g);
+    double remPosG = math.max(0.0, pG.g);
+    double remPosB = math.max(0.0, pB.g);
+    while (remPosR > 0.006 || remPosG > 0.006 || remPosB > 0.006) {
+      final gR = remPosR.clamp(0.0, 1.0);
+      final gG = remPosG.clamp(0.0, 1.0);
+      final gB = remPosB.clamp(0.0, 1.0);
+      remPosR = math.max(0.0, remPosR - 1.0);
+      remPosG = math.max(0.0, remPosG - 1.0);
+      remPosB = math.max(0.0, remPosB - 1.0);
+
+      final rec = ui.PictureRecorder();
+      final c = Canvas(rec, docRect);
+      c.drawPicture(curPic);
+      c.saveLayer(docRect, Paint()..blendMode = BlendMode.screen);
+      c.saveLayer(
+        docRect,
+        Paint()
+          ..colorFilter = ColorFilter.matrix(<double>[
+            gR, 0, 0, 0, 0,
+            0, gG, 0, 0, 0,
+            0, 0, gB, 0, 0,
+            0, 0, 0, 0, 255,
+          ]),
+      );
+      c.drawPicture(curPic);
+      c.restore();
+      c.restore();
+      curPic = rec.endRecording();
+      toDispose.add(curPic);
+    }
+
+    // Stage 2B: Negative Parabolic Midtone Deepen via Skia Multiply pass!
+    double remNegR = math.max(0.0, -pR.g);
+    double remNegG = math.max(0.0, -pG.g);
+    double remNegB = math.max(0.0, -pB.g);
+    while (remNegR > 0.006 || remNegG > 0.006 || remNegB > 0.006) {
+      final kR = remNegR.clamp(0.0, 1.0);
+      final kG = remNegG.clamp(0.0, 1.0);
+      final kB = remNegB.clamp(0.0, 1.0);
+      remNegR = math.max(0.0, remNegR - 1.0);
+      remNegG = math.max(0.0, remNegG - 1.0);
+      remNegB = math.max(0.0, remNegB - 1.0);
+
+      final rec = ui.PictureRecorder();
+      final c = Canvas(rec, docRect);
+      c.drawPicture(curPic);
+      c.saveLayer(docRect, Paint()..blendMode = BlendMode.multiply);
+      c.saveLayer(
+        docRect,
+        Paint()
+          ..colorFilter = ColorFilter.matrix(<double>[
+            kR, 0, 0, 0, 255.0 * (1.0 - kR),
+            0, kG, 0, 0, 255.0 * (1.0 - kG),
+            0, 0, kB, 0, 255.0 * (1.0 - kB),
+            0, 0, 0, 0, 255,
+          ]),
+      );
+      c.drawPicture(curPic);
+      c.restore();
+      c.restore();
+      curPic = rec.endRecording();
+      toDispose.add(curPic);
+    }
+
+    // Stage 3: Final Linear Slope/Lift (Matte Blacks, White Point, Negative Invert, RGB Balance) + Exact Alpha Restore!
+    canvas.saveLayer(docRect, Paint());
+    canvas.saveLayer(
+      docRect,
+      Paint()
+        ..colorFilter = ColorFilter.matrix(<double>[
+          pR.a, 0, 0, 0, pR.b * 255.0,
+          0, pG.a, 0, 0, pG.b * 255.0,
+          0, 0, pB.a, 0, pB.b * 255.0,
+          0, 0, 0, 0, 255,
+        ]),
+    );
+    canvas.drawPicture(curPic);
+    canvas.restore();
+    // Restore exact original alpha silhouette via dstIn (0% edge thickening, 100% transparent BG safe!)
+    canvas.saveLayer(docRect, Paint()..blendMode = BlendMode.dstIn);
+    canvas.drawPicture(compPic);
+    canvas.restore();
+    canvas.restore();
+
+    for (final p in toDispose) {
+      p.dispose();
+    }
+  }
+}
+
+/// Interactive Photoshop-Style 5-Point RGB / Master Curves Graph Widget (with Ghost Channels, Histogram & Live In/Out Readout!)
 class _PsCurvesGraphWidget extends StatefulWidget {
   final List<double> points;
   final Color lineColor;
+  final List<double>? ghostMaster;
+  final List<double>? ghostR;
+  final List<double>? ghostG;
+  final List<double>? ghostB;
+  final List<double> histR;
+  final List<double> histG;
+  final List<double> histB;
+  final VoidCallback? onDragStart;
+  final VoidCallback? onDoubleTapReset;
   final ValueChanged<List<double>> onChanged;
 
   const _PsCurvesGraphWidget({
     required this.points,
     required this.lineColor,
+    this.ghostMaster,
+    this.ghostR,
+    this.ghostG,
+    this.ghostB,
+    this.histR = const [],
+    this.histG = const [],
+    this.histB = const [],
+    this.onDragStart,
+    this.onDoubleTapReset,
     required this.onChanged,
   });
 
@@ -37576,6 +39070,14 @@ class _PsCurvesGraphWidget extends StatefulWidget {
 class _PsCurvesGraphWidgetState extends State<_PsCurvesGraphWidget> {
   int? _dragIdx;
 
+  static const List<String> _zoneNames = [
+    'Blacks',
+    'Shadows',
+    'Midtones',
+    'Highlights',
+    'Whites',
+  ];
+
   void _updateAt(Offset local, Size sz) {
     if (_dragIdx == null) return;
     final next = List<double>.from(widget.points);
@@ -37583,47 +39085,99 @@ class _PsCurvesGraphWidgetState extends State<_PsCurvesGraphWidget> {
     widget.onChanged(next);
   }
 
+  int _nearestControlIndex(Offset local, Size sz) {
+    int best = 0;
+    double bestD = double.infinity;
+    for (int i = 0; i < 5; i++) {
+      final px = (i / 4.0) * sz.width;
+      final py = (1.0 - widget.points[i]) * sz.height;
+      // Bias slightly toward X column so clicking anywhere vertically above/below a zone grabs that zone cleanly!
+      final dx = (px - local.dx) * 1.35;
+      final dy = (py - local.dy) * 0.75;
+      final dist = dx * dx + dy * dy;
+      if (dist < bestD) {
+        bestD = dist;
+        best = i;
+      }
+    }
+    return best;
+  }
+
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      height: 118,
-      child: LayoutBuilder(
-        builder: (_, box) {
-          final sz = Size(box.maxWidth, box.maxHeight);
-          return GestureDetector(
-            onPanStart: (d) {
-              int best = 0;
-              double bestD = double.infinity;
-              for (int i = 0; i < 5; i++) {
-                final px = (i / 4.0) * sz.width;
-                final py = (1.0 - widget.points[i]) * sz.height;
-                final dist = (Offset(px, py) - d.localPosition).distance;
-                if (dist < bestD) {
-                  bestD = dist;
-                  best = i;
-                }
-              }
-              _dragIdx = best;
-              _updateAt(d.localPosition, sz);
-            },
-            onPanUpdate: (d) => _updateAt(d.localPosition, sz),
-            onPanEnd: (_) => _dragIdx = null,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(5),
-              child: Container(
-                color: const Color(0xFF141518),
-                child: CustomPaint(
-                  size: sz,
-                  painter: _PsCurvesPainter(
-                    points: widget.points,
-                    lineColor: widget.lineColor,
+    final activeIdx = _dragIdx;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(
+          height: 130,
+          child: LayoutBuilder(
+            builder: (_, box) {
+              final sz = Size(box.maxWidth, box.maxHeight);
+              return GestureDetector(
+                onDoubleTap: widget.onDoubleTapReset,
+                onTapDown: (d) {
+                  widget.onDragStart?.call();
+                  setState(() => _dragIdx = _nearestControlIndex(d.localPosition, sz));
+                  _updateAt(d.localPosition, sz);
+                },
+                onTapUp: (_) => setState(() => _dragIdx = null),
+                onPanStart: (d) {
+                  widget.onDragStart?.call();
+                  setState(() => _dragIdx = _nearestControlIndex(d.localPosition, sz));
+                  _updateAt(d.localPosition, sz);
+                },
+                onPanUpdate: (d) => _updateAt(d.localPosition, sz),
+                onPanEnd: (_) => setState(() => _dragIdx = null),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(5),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF141518),
+                      border: Border.all(color: const Color(0xFF2D3036)),
+                      borderRadius: BorderRadius.circular(5),
+                    ),
+                    child: CustomPaint(
+                      size: sz,
+                      painter: _PsCurvesPainter(
+                        points: widget.points,
+                        lineColor: widget.lineColor,
+                        activeIndex: activeIdx,
+                        ghostMaster: widget.ghostMaster,
+                        ghostR: widget.ghostR,
+                        ghostG: widget.ghostG,
+                        ghostB: widget.ghostB,
+                        histR: widget.histR,
+                        histG: widget.histG,
+                        histB: widget.histB,
+                      ),
+                    ),
                   ),
+                ),
+              );
+            },
+          ),
+        ),
+        const SizedBox(height: 4),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                activeIdx != null
+                    ? '${_zoneNames[activeIdx]}  In: ${(activeIdx * 64).clamp(0, 255)} → Out: ${(widget.points[activeIdx] * 255).round()}'
+                    : 'Drag any point • Double-click graph to reset channel',
+                style: TextStyle(
+                  fontSize: 8.6,
+                  fontFamily: activeIdx != null ? 'Consolas' : null,
+                  color: activeIdx != null
+                      ? const Color(0xFF60A5FA)
+                      : const Color(0xFF9CA3AF),
                 ),
               ),
             ),
-          );
-        },
-      ),
+          ],
+        ),
+      ],
     );
   }
 }
@@ -37631,11 +39185,63 @@ class _PsCurvesGraphWidgetState extends State<_PsCurvesGraphWidget> {
 class _PsCurvesPainter extends CustomPainter {
   final List<double> points;
   final Color lineColor;
+  final int? activeIndex;
+  final List<double>? ghostMaster;
+  final List<double>? ghostR;
+  final List<double>? ghostG;
+  final List<double>? ghostB;
+  final List<double> histR;
+  final List<double> histG;
+  final List<double> histB;
 
-  const _PsCurvesPainter({required this.points, required this.lineColor});
+  const _PsCurvesPainter({
+    required this.points,
+    required this.lineColor,
+    this.activeIndex,
+    this.ghostMaster,
+    this.ghostR,
+    this.ghostG,
+    this.ghostB,
+    this.histR = const [],
+    this.histG = const [],
+    this.histB = const [],
+  });
+
+  void _drawSpline(Canvas canvas, Size size, List<double> yPts, Paint paint) {
+    final path = Path();
+    const steps = 64;
+    for (int s = 0; s <= steps; s++) {
+      final xFrac = s / steps;
+      final yVal = _PsCurvesEngine.evalMonotoneCubic(yPts, xFrac);
+      final pt = Offset(xFrac * size.width, (1.0 - yVal) * size.height);
+      if (s == 0) {
+        path.moveTo(pt.dx, pt.dy);
+      } else {
+        path.lineTo(pt.dx, pt.dy);
+      }
+    }
+    canvas.drawPath(path, paint);
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
+    // 1. Subtle Background RGB Histogram (just like Photoshop Curves!)
+    if (histR.length >= 24 && histG.length >= 24 && histB.length >= 24) {
+      final bw = size.width / 24.0;
+      final hp = Paint()..color = Colors.white.withAlpha(22);
+      for (int i = 0; i < 24; i++) {
+        final avg = ((histR[i] + histG[i] + histB[i]) / 3.0).clamp(0.0, 1.0);
+        if (avg > 0.01) {
+          final hh = avg * size.height * 0.85;
+          canvas.drawRect(
+            Rect.fromLTWH(i * bw, size.height - hh, bw - 0.5, hh),
+            hp,
+          );
+        }
+      }
+    }
+
+    // 2. 4x4 Photoshop Curves Grid + Diagonal Baseline
     final gridP = Paint()
       ..color = Colors.white.withAlpha(24)
       ..strokeWidth = 0.8;
@@ -37649,53 +39255,65 @@ class _PsCurvesPainter extends CustomPainter {
       Offset(0, size.height),
       Offset(size.width, 0),
       Paint()
-        ..color = Colors.white.withAlpha(35)
+        ..color = Colors.white.withAlpha(40)
         ..strokeWidth = 1.0,
     );
 
-    final pts = List.generate(
-      5,
-      (i) => Offset((i / 4.0) * size.width, (1.0 - points[i]) * size.height),
-    );
-    final path = Path()..moveTo(pts.first.dx, pts.first.dy);
-    for (int i = 0; i < 4; i++) {
-      final mid = Offset(
-        (pts[i].dx + pts[i + 1].dx) * 0.5,
-        (pts[i].dy + pts[i + 1].dy) * 0.5,
-      );
-      path.quadraticBezierTo(pts[i].dx, pts[i].dy, mid.dx, mid.dy);
+    // 3. Ghost Curves for other edited channels (R, G, B, Master)
+    for (final ghost in [
+      (ghostMaster, const Color(0x55E5E7EB)),
+      (ghostR, const Color(0x66EF4444)),
+      (ghostG, const Color(0x6622C55E)),
+      (ghostB, const Color(0x663B82F6)),
+    ]) {
+      final gp = ghost.$1;
+      if (gp != null && _PsCurvesEngine.isCurveActive(gp)) {
+        _drawSpline(
+          canvas,
+          size,
+          gp,
+          Paint()
+            ..color = ghost.$2
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.25,
+        );
+      }
     }
-    path.lineTo(pts.last.dx, pts.last.dy);
 
-    canvas.drawPath(
-      path,
+    // 4. Active Monotone Cubic Spline (passes EXACTLY through all 5 control dots!)
+    _drawSpline(
+      canvas,
+      size,
+      points,
       Paint()
         ..color = lineColor
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.0,
+        ..strokeWidth = 2.1,
     );
 
-    for (final pt in pts) {
-      canvas.drawCircle(pt, 4.2, Paint()..color = lineColor);
+    // 5. 5 Draggable Control Nodes (Blacks 0%, Shadows 25%, Midtones 50%, Highlights 75%, Whites 100%)
+    for (int i = 0; i < 5; i++) {
+      final pt = Offset((i / 4.0) * size.width, (1.0 - points[i]) * size.height);
+      final isAct = activeIndex == i;
+      final rad = isAct ? 5.6 : 4.2;
       canvas.drawCircle(
         pt,
-        4.2,
+        rad,
+        Paint()..color = isAct ? Colors.white : lineColor,
+      );
+      canvas.drawCircle(
+        pt,
+        rad,
         Paint()
-          ..color = Colors.black
+          ..color = isAct ? const Color(0xFF3B82F6) : Colors.black
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.2,
+          ..strokeWidth = isAct ? 1.8 : 1.2,
       );
     }
   }
 
   @override
-  bool shouldRepaint(covariant _PsCurvesPainter old) {
-    if (old.lineColor != lineColor || old.points.length != points.length) return true;
-    for (int i = 0; i < points.length; i++) {
-      if ((old.points[i] - points[i]).abs() > 0.0005) return true;
-    }
-    return false;
-  }
+  bool shouldRepaint(covariant _PsCurvesPainter old) => true;
 }
 
 /// Persistent Brand Kit Storage (Colors + Logo + 4 Brand Typography Fonts!)
