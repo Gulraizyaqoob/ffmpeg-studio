@@ -16831,7 +16831,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             PsTool.hand => _isHandDragging
                 ? SystemMouseCursors.grabbing
                 : SystemMouseCursors.grab,
-            PsTool.move => SystemMouseCursors.basic,
+            PsTool.move ||
+            PsTool.pathSelect ||
+            PsTool.directSelect =>
+              SystemMouseCursors.basic,
             PsTool.text || PsTool.verticalText => SystemMouseCursors.text,
             PsTool.zoom => _shiftHeld
                 ? SystemMouseCursors.zoomOut
@@ -16849,6 +16852,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             PsTool.burn ||
             PsTool.sponge ||
             PsTool.smudge ||
+            PsTool.liquify ||
             PsTool.frame ||
             PsTool.measure ||
             PsTool.pen ||
