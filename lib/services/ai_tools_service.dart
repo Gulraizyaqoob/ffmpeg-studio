@@ -811,6 +811,40 @@ class AiToolsService {
     'gemini-2.0-flash-lite',
   ];
 
+  /// Agent/voice requests: same live model list and retries as caption proofreading.
+  static Future<String> agentGemini(Map<String, dynamic> payload) async {
+    final key = geminiApiKey.trim();
+    if (key.isEmpty) throw Exception('Gemini API key is empty.');
+    final client = HttpClient();
+    var problem = 'no model available';
+    try {
+      final models = <String>{
+        if (_lastWorkingGeminiModel != null) _lastWorkingGeminiModel!,
+        ...await _resolveGeminiModels(client, key),
+        ..._geminiModelCascade,
+      };
+      for (final model in models.take(5)) {
+        try {
+          final res = await _postGeminiJson(
+              client: client, model: model, apiKey: key,
+              payload: payload, timeout: const Duration(seconds: 60));
+          if (res.statusCode == 200) {
+            _lastWorkingGeminiModel = model;
+            final parts = jsonDecode(res.body)['candidates'][0]['content']['parts'] as List;
+            return parts.map((e) => e['text'] ?? '').join().trim();
+          }
+          final m = RegExp(r'"message"\s*:\s*"([^"]*)"').firstMatch(res.body)?[1];
+          problem = '$model: ${res.statusCode} ${m ?? ''}';
+        } catch (e) {
+          problem = '$model: $e';
+        }
+      }
+      throw Exception(problem);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
   static List<String>? _cachedLiveGeminiModels;
   static String _cachedLiveModelsForKey = '';
   static String? _lastWorkingGeminiModel;

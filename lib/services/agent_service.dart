@@ -1,5 +1,5 @@
 import 'dart:convert';
-import 'dart:io';
+import 'ai_tools_service.dart';
 import 'feature_notes.dart';
 
 /// One editor capability. Register a new feature as one more AgentTool.
@@ -24,7 +24,6 @@ class AgentPlan {
 
 class AgentService {
   static Future<AgentPlan> plan({
-    required String apiKey,
     required List<AgentTool> tools,
     required String projectState,
     required List<Map<String, String>> history, // {role: user|model, text}
@@ -44,34 +43,18 @@ App features (UI labels). For one without a tool, tell the user where to find it
 $features
 Current project:
 $projectState''';
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
-    try {
-      final req = await client.postUrl(Uri.https(
-          'generativelanguage.googleapis.com',
-          '/v1beta/models/gemini-2.5-flash:generateContent',
-          {'key': apiKey}));
-      req.headers.contentType = ContentType('application', 'json', charset: 'utf-8');
-      req.add(utf8.encode(jsonEncode({
-        'systemInstruction': {'parts': [{'text': system}]},
-        'contents': [
-          for (final m in history)
-            {'role': m['role'], 'parts': [{'text': m['text']}]}
-        ],
-        'generationConfig': {'responseMimeType': 'application/json'},
-      })));
-      final res = await req.close().timeout(const Duration(seconds: 60));
-      final body = await res.transform(utf8.decoder).join();
-      if (res.statusCode != 200) {
-        throw Exception('Gemini error ${res.statusCode}');
-      }
-      final text = jsonDecode(body)['candidates'][0]['content']['parts'][0]['text'];
-      final data = jsonDecode(text as String) as Map<String, dynamic>;
-      return AgentPlan('${data['reply'] ?? ''}', [
-        for (final a in (data['actions'] as List? ?? const []))
-          AgentAction('${a['tool']}', Map<String, dynamic>.from(a['args'] ?? {})),
-      ]);
-    } finally {
-      client.close(force: true);
-    }
+    final text = await AiToolsService.agentGemini({
+      'systemInstruction': {'parts': [{'text': system}]},
+      'contents': [
+        for (final m in history)
+          {'role': m['role'], 'parts': [{'text': m['text']}]}
+      ],
+      'generationConfig': {'responseMimeType': 'application/json'},
+    });
+    final data = jsonDecode(text) as Map<String, dynamic>;
+    return AgentPlan('${data['reply'] ?? ''}', [
+      for (final a in (data['actions'] as List? ?? const []))
+        AgentAction('${a['tool']}', Map<String, dynamic>.from(a['args'] ?? {})),
+    ]);
   }
 }
