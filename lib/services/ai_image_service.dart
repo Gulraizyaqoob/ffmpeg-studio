@@ -2,9 +2,172 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:path/path.dart' as p;
 import 'ai_tools_service.dart';
 import 'ffmpeg_service.dart';
+
+/// Persistent Settings for Free & Cloud Text-to-Image Generation
+/// Stored in %LOCALAPPDATA%\FFmpegStudioPro\ai_image_gen_settings.json
+class FreeImageGenSettings {
+  /// 'pollinations' | 'huggingface' | 'aihorde' | 'local_sd_cpp' | 'local_webui' | 'gemini'
+  final String selectedProvider;
+  final String hfToken;
+  final String localServerUrl;
+  final int defaultWidth;
+  final int defaultHeight;
+
+  const FreeImageGenSettings({
+    this.selectedProvider = 'pollinations',
+    this.hfToken = '',
+    this.localServerUrl = '',
+    this.defaultWidth = 1024,
+    this.defaultHeight = 1024,
+  });
+
+  static const List<({String id, String label, String shortLabel})> providers = [
+    (
+      id: 'pollinations',
+      label: 'Pollinations AI (Free • No Key)',
+      shortLabel: 'Pollinations',
+    ),
+    (
+      id: 'aihorde',
+      label: 'AI Horde Community (Free • No Key)',
+      shortLabel: 'AI Horde',
+    ),
+    (
+      id: 'huggingface',
+      label: 'Hugging Face FLUX / SDXL (Free Token)',
+      shortLabel: 'HF FLUX',
+    ),
+    (
+      id: 'local_sd_cpp',
+      label: 'Offline SD-Turbo (sd.cpp • No Internet)',
+      shortLabel: 'Local SD',
+    ),
+    (
+      id: 'local_webui',
+      label: 'Local WebUI (Automatic1111 / Forge)',
+      shortLabel: 'Local WebUI',
+    ),
+    (
+      id: 'gemini',
+      label: 'Gemini Cloud AI (API Key)',
+      shortLabel: 'Gemini',
+    ),
+  ];
+
+  static String labelFor(String id) {
+    for (final pItem in providers) {
+      if (pItem.id == id) return pItem.label;
+    }
+    return 'Pollinations AI (Free • No Key)';
+  }
+
+  static String shortLabelFor(String id) {
+    for (final pItem in providers) {
+      if (pItem.id == id) return pItem.shortLabel;
+    }
+    return 'Pollinations';
+  }
+
+  FreeImageGenSettings copyWith({
+    String? selectedProvider,
+    String? hfToken,
+    String? localServerUrl,
+    int? defaultWidth,
+    int? defaultHeight,
+  }) =>
+      FreeImageGenSettings(
+        selectedProvider: selectedProvider ?? this.selectedProvider,
+        hfToken: hfToken ?? this.hfToken,
+        localServerUrl: localServerUrl ?? this.localServerUrl,
+        defaultWidth: defaultWidth ?? this.defaultWidth,
+        defaultHeight: defaultHeight ?? this.defaultHeight,
+      );
+
+  /// Computes safe generation dimensions matching [canvasW]×[canvasH] aspect ratio, snapped to [multipleOf].
+  ({int w, int h}) resolveDimensions({
+    int? canvasW,
+    int? canvasH,
+    int minSide = 256,
+    int maxSide = 1024,
+    int multipleOf = 64,
+  }) {
+    final double srcW = (canvasW != null && canvasW > 0)
+        ? canvasW.toDouble()
+        : defaultWidth.toDouble();
+    final double srcH = (canvasH != null && canvasH > 0)
+        ? canvasH.toDouble()
+        : defaultHeight.toDouble();
+    final cap = math.min(
+      maxSide,
+      math.max(defaultWidth, defaultHeight).clamp(minSide, maxSide),
+    );
+    final ratio = srcW / math.max(1.0, srcH);
+
+    double tw, th;
+    if (ratio >= 1.0) {
+      tw = cap.toDouble();
+      th = tw / ratio;
+    } else {
+      th = cap.toDouble();
+      tw = th * ratio;
+    }
+    int snap(double v) =>
+        ((v / multipleOf).round() * multipleOf).clamp(minSide, maxSide);
+    return (w: snap(tw), h: snap(th));
+  }
+
+  static File get _file {
+    final appData = Platform.environment['LOCALAPPDATA'] ??
+        Platform.environment['USERPROFILE'] ??
+        Directory.systemTemp.path;
+    final dir = Directory(p.join(appData, 'FFmpegStudioPro'));
+    if (!dir.existsSync()) dir.createSync(recursive: true);
+    return File(p.join(dir.path, 'ai_image_gen_settings.json'));
+  }
+
+  static FreeImageGenSettings load() {
+    try {
+      final f = _file;
+      if (!f.existsSync()) return const FreeImageGenSettings();
+      final decoded = jsonDecode(f.readAsStringSync());
+      if (decoded is! Map) return const FreeImageGenSettings();
+      final rawProv = (decoded['selectedProvider'] ?? 'pollinations').toString();
+      final validProv = providers.any((e) => e.id == rawProv)
+          ? rawProv
+          : 'pollinations';
+      return FreeImageGenSettings(
+        selectedProvider: validProv,
+        hfToken: (decoded['hfToken'] ?? '').toString().trim(),
+        localServerUrl: (decoded['localServerUrl'] ?? '').toString().trim(),
+        defaultWidth: ((decoded['defaultWidth'] as num?)?.toInt() ?? 1024)
+            .clamp(256, 1536),
+        defaultHeight: ((decoded['defaultHeight'] as num?)?.toInt() ?? 1024)
+            .clamp(256, 1536),
+      );
+    } catch (_) {
+      return const FreeImageGenSettings();
+    }
+  }
+
+  void save() {
+    try {
+      _file.writeAsStringSync(
+        const JsonEncoder.withIndent('  ').convert({
+          'selectedProvider': selectedProvider,
+          'hfToken': hfToken.trim(),
+          'localServerUrl': localServerUrl.trim(),
+          'defaultWidth': defaultWidth.clamp(256, 1536),
+          'defaultHeight': defaultHeight.clamp(256, 1536),
+        }),
+        flush: true,
+      );
+    } catch (_) {}
+  }
+}
 
 /// Metadata for an On-Demand Offline AI Image Model / Binary
 class AiImageModelSpec {
@@ -296,14 +459,40 @@ class PsActionStorage {
 /// - Smart Offline FFmpeg Fallbacks so EVERY button works reliably on Intel laptops without GPU!
 class AiImageService {
   static bool _cancelRequested = false;
-  static Process? _activeProcess;
-  static HttpClient? _activeHttpClient;
+  static int _cancelGeneration = 0;
+  static final Set<Process> _activeProcesses = <Process>{};
+  static final Set<HttpClient> _activeHttpClients = <HttpClient>{};
   static String? lastGeminiImageError;
+  static String? lastCloudFallbackError;
   static String? _discoveredModelsKey;
   static List<String> _discoveredGenImageModels = const [];
   static List<String> _discoveredImagenModels = const [];
+  static FreeImageGenSettings? _freeGenSettings;
+
+  static const String _sdCppBinZipUrl =
+      'https://github.com/leejet/stable-diffusion.cpp/releases/latest/download/sd-master-bin-win-avx2-x64.zip';
+  static const String _sdTurboGgufUrl =
+      'https://huggingface.co/second-state/SD-Turbo-GGUF/resolve/main/sd_turbo-q4_0.gguf';
+
+  static FreeImageGenSettings get freeGenSettings {
+    _freeGenSettings ??= FreeImageGenSettings.load();
+    return _freeGenSettings!;
+  }
+
+  static void saveFreeGenSettings(FreeImageGenSettings settings) {
+    _freeGenSettings = settings;
+    settings.save();
+  }
 
   static bool get isCancelRequested => _cancelRequested;
+
+  static bool _isCancelledFor(int token) =>
+      _cancelRequested || token != _cancelGeneration;
+
+  static int _beginTaskToken() {
+    _cancelRequested = false;
+    return _cancelGeneration;
+  }
 
   static void resetCancelFlag() {
     _cancelRequested = false;
@@ -311,13 +500,17 @@ class AiImageService {
 
   static void cancelActiveTask() {
     _cancelRequested = true;
-    try {
-      _activeHttpClient?.close(force: true);
-    } catch (_) {}
-    _activeHttpClient = null;
-    final proc = _activeProcess;
-    _activeProcess = null;
-    if (proc != null) {
+    _cancelGeneration++;
+    final clients = List<HttpClient>.from(_activeHttpClients);
+    _activeHttpClients.clear();
+    for (final c in clients) {
+      try {
+        c.close(force: true);
+      } catch (_) {}
+    }
+    final procs = List<Process>.from(_activeProcesses);
+    _activeProcesses.clear();
+    for (final proc in procs) {
       try {
         proc.kill(ProcessSignal.sigkill);
       } catch (_) {}
@@ -358,6 +551,17 @@ class AiImageService {
       targetFileName: 'realesrgan-windows.zip',
       isZipArchive: true,
       verifyFileName: 'realesrgan-ncnn-vulkan.exe',
+    ),
+    AiImageModelSpec(
+      id: 'local_sd_cpp',
+      name: 'SD-Turbo Offline (sd.cpp)',
+      subtitle: 'Offline CPU/AVX2 Text-to-Image (Intel i5 / 16GB RAM, No Python/GPU)',
+      sizeLabel: '~1.2 GB',
+      downloadUrl: _sdCppBinZipUrl,
+      relativeFolder: 'local_sd_cpp',
+      targetFileName: 'sd_cpp_bin.zip',
+      isZipArchive: true,
+      verifyFileName: 'sd.exe',
     ),
     AiImageModelSpec(
       id: 'lama_onnx',
@@ -420,7 +624,45 @@ class AiImageService {
     return null;
   }
 
+  static File? _findLocalSdCppExe() {
+    final dir = Directory(p.join(modelsRootDir.path, 'local_sd_cpp'));
+    if (!dir.existsSync()) return null;
+    try {
+      for (final ent in dir.listSync(recursive: true, followLinks: false)) {
+        if (ent is File && ent.lengthSync() > 1024) {
+          final low = p.basename(ent.path).toLowerCase();
+          if (low == 'sd.exe' || low == 'sd-cli.exe') return ent;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static File? _findLocalSdCppModelFile() {
+    final dir = Directory(p.join(modelsRootDir.path, 'local_sd_cpp'));
+    if (!dir.existsSync()) return null;
+    try {
+      for (final ent in dir.listSync(recursive: true, followLinks: false)) {
+        if (ent is File && ent.lengthSync() > 10 * 1024 * 1024) {
+          final ext = p.extension(ent.path).toLowerCase();
+          if (ext == '.gguf' || ext == '.safetensors' || ext == '.ckpt') {
+            return ent;
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static String _psSingleQuote(String rawPath) =>
+      "'${rawPath.replaceAll("'", "''")}'";
+
   static String? resolveInstalledFile(String modelId) {
+    if (modelId == 'local_sd_cpp') {
+      final exe = _findLocalSdCppExe();
+      final model = _findLocalSdCppModelFile();
+      return (exe != null && model != null) ? exe.path : null;
+    }
     final spec = specById(modelId);
     if (spec == null) return null;
     final folder = Directory(p.join(modelsRootDir.path, spec.relativeFolder));
@@ -466,6 +708,12 @@ class AiImageService {
       onProgress?.call('${spec.name} already installed!', 1.0);
       return existing;
     }
+    if (modelId == 'local_sd_cpp') {
+      return _downloadLocalSdCppBundle(
+        cancelToken: _beginTaskToken(),
+        onProgress: onProgress,
+      );
+    }
 
     final folder = Directory(p.join(modelsRootDir.path, spec.relativeFolder));
     if (!folder.existsSync()) folder.createSync(recursive: true);
@@ -485,7 +733,7 @@ class AiImageService {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 25)
       ..userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) FFmpegStudioPro/2.0';
-    _activeHttpClient = client;
+    _activeHttpClients.add(client);
 
     try {
       HttpClientResponse? okResp;
@@ -554,7 +802,7 @@ class AiImageService {
         final exRes = await Process.run('powershell', [
           '-NoProfile',
           '-Command',
-          'Expand-Archive -LiteralPath "${dstPath.replaceAll('"', '`"')}" -DestinationPath "${folder.path.replaceAll('"', '`"')}" -Force',
+          'Expand-Archive -LiteralPath ${_psSingleQuote(dstPath)} -DestinationPath ${_psSingleQuote(folder.path)} -Force',
         ]);
         if (exRes.exitCode != 0) {
           throw Exception('Extraction failed: ${exRes.stderr}');
@@ -574,7 +822,7 @@ class AiImageService {
       try {
         client.close(force: true);
       } catch (_) {}
-      if (_activeHttpClient == client) _activeHttpClient = null;
+      _activeHttpClients.remove(client);
     }
   }
 
@@ -599,14 +847,14 @@ class AiImageService {
       args,
       workingDirectory: workingDirectory,
     );
-    _activeProcess = proc;
+    _activeProcesses.add(proc);
     final outBuf = StringBuffer();
     final errBuf = StringBuffer();
     final f1 = proc.stdout.transform(utf8.decoder).forEach(outBuf.write);
     final f2 = proc.stderr.transform(utf8.decoder).forEach(errBuf.write);
     final code = await proc.exitCode;
     await Future.wait([f1, f2]);
-    if (_activeProcess == proc) _activeProcess = null;
+    _activeProcesses.remove(proc);
     return ProcessResult(proc.pid, code, outBuf.toString(), errBuf.toString());
   }
 
@@ -614,6 +862,755 @@ class AiImageService {
         _workTmpDir.path,
         '${prefix}_${DateTime.now().microsecondsSinceEpoch}.png',
       );
+
+  static Future<void> _downloadStreamingFile({
+    required List<String> urls,
+    required File destFile,
+    required String label,
+    required int cancelToken,
+    required double baseProg,
+    required double progSpan,
+    void Function(String status, double progress)? onProgress,
+  }) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 25)
+      ..userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) FFmpegStudioPro/2.0';
+    _activeHttpClients.add(client);
+    final tmpPath = '${destFile.path}.part';
+    try {
+      HttpClientResponse? okResp;
+      int lastStatus = 0;
+      for (final rawUrl in urls) {
+        if (_isCancelledFor(cancelToken)) throw Exception('Download cancelled.');
+        Uri curUri = Uri.parse(rawUrl);
+        for (int hop = 0; hop < 8; hop++) {
+          if (_isCancelledFor(cancelToken)) throw Exception('Download cancelled.');
+          final req = await client.getUrl(curUri);
+          req.followRedirects = false;
+          req.headers.set(HttpHeaders.acceptHeader, '*/*');
+          final resp = await req.close();
+          if (resp.isRedirect &&
+              resp.headers.value(HttpHeaders.locationHeader) != null) {
+            final loc = resp.headers.value(HttpHeaders.locationHeader)!;
+            await resp.drain<void>();
+            curUri = curUri.resolve(loc);
+            continue;
+          }
+          if (resp.statusCode == 200) {
+            okResp = resp;
+            break;
+          }
+          lastStatus = resp.statusCode;
+          await resp.drain<void>();
+          break;
+        }
+        if (okResp != null) break;
+      }
+      if (okResp == null) {
+        throw Exception('Download unavailable (HTTP $lastStatus) for $label.');
+      }
+
+      final total = okResp.contentLength;
+      int received = 0;
+      final sink = File(tmpPath).openWrite();
+      try {
+        await for (final chunk in okResp) {
+          if (_isCancelledFor(cancelToken)) {
+            await sink.close();
+            try {
+              if (File(tmpPath).existsSync()) File(tmpPath).deleteSync();
+            } catch (_) {}
+            throw Exception('Download cancelled.');
+          }
+          sink.add(chunk);
+          received += chunk.length;
+          if (total > 0) {
+            final frac = (received / total).clamp(0.0, 1.0);
+            final mb = (received / (1024 * 1024)).toStringAsFixed(1);
+            final tmb = (total / (1024 * 1024)).toStringAsFixed(1);
+            onProgress?.call(
+              'Downloading $label: $mb / $tmb MB',
+              baseProg + frac * progSpan,
+            );
+          }
+        }
+        await sink.flush();
+        await sink.close();
+      } catch (e) {
+        try {
+          await sink.close();
+        } catch (_) {}
+        try {
+          if (File(tmpPath).existsSync()) File(tmpPath).deleteSync();
+        } catch (_) {}
+        rethrow;
+      }
+      if (destFile.existsSync()) destFile.deleteSync();
+      File(tmpPath).renameSync(destFile.path);
+    } finally {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+      _activeHttpClients.remove(client);
+    }
+  }
+
+  static Future<String> _downloadLocalSdCppBundle({
+    required int cancelToken,
+    void Function(String status, double progress)? onProgress,
+  }) async {
+    final folder = Directory(p.join(modelsRootDir.path, 'local_sd_cpp'));
+    if (!folder.existsSync()) folder.createSync(recursive: true);
+
+    if (_findLocalSdCppExe() == null) {
+      final zipFile = File(p.join(folder.path, 'sd_cpp_bin.zip'));
+      onProgress?.call('Downloading stable-diffusion.cpp Windows binary...', 0.03);
+      await _downloadStreamingFile(
+        urls: const [_sdCppBinZipUrl],
+        destFile: zipFile,
+        label: 'sd.cpp binary',
+        cancelToken: cancelToken,
+        baseProg: 0.03,
+        progSpan: 0.14,
+        onProgress: onProgress,
+      );
+      if (_isCancelledFor(cancelToken)) throw Exception('Download cancelled.');
+      onProgress?.call('Extracting stable-diffusion.cpp binary...', 0.18);
+      final exRes = await Process.run('powershell', [
+        '-NoProfile',
+        '-Command',
+        'Expand-Archive -LiteralPath ${_psSingleQuote(zipFile.path)} -DestinationPath ${_psSingleQuote(folder.path)} -Force',
+      ]);
+      try {
+        if (zipFile.existsSync()) zipFile.deleteSync();
+      } catch (_) {}
+      if (exRes.exitCode != 0 || _findLocalSdCppExe() == null) {
+        throw Exception('Extraction failed for sd.cpp: ${exRes.stderr}');
+      }
+    }
+
+    if (_findLocalSdCppModelFile() == null) {
+      final ggufFile = File(p.join(folder.path, 'sd_turbo-q4_0.gguf'));
+      onProgress?.call('Downloading SD-Turbo Q4_0 offline model...', 0.20);
+      await _downloadStreamingFile(
+        urls: const [_sdTurboGgufUrl],
+        destFile: ggufFile,
+        label: 'SD-Turbo Q4_0',
+        cancelToken: cancelToken,
+        baseProg: 0.20,
+        progSpan: 0.78,
+        onProgress: onProgress,
+      );
+    }
+
+    final verified = resolveInstalledFile('local_sd_cpp');
+    if (verified == null) {
+      throw Exception('SD-Turbo Offline verification failed after download.');
+    }
+    onProgress?.call('SD-Turbo Offline (sd.cpp) ready!', 1.0);
+    return verified;
+  }
+
+  /// Validates raw image magic bytes (PNG, JPEG, or WEBP) before saving to disk.
+  static String? _detectImageMagicExt(List<int> b) {
+    if (b.length < 12) return null;
+    if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) {
+      return 'png';
+    }
+    if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) {
+      return 'jpg';
+    }
+    if (b[0] == 0x52 &&
+        b[1] == 0x49 &&
+        b[2] == 0x46 &&
+        b[3] == 0x46 &&
+        b[8] == 0x57 &&
+        b[9] == 0x45 &&
+        b[10] == 0x42 &&
+        b[11] == 0x50) {
+      return 'webp';
+    }
+    return null;
+  }
+
+  static Future<String> _saveValidatedImageBytes(
+    List<int> bytes,
+    String prefix,
+  ) async {
+    final ext = _detectImageMagicExt(bytes);
+    if (ext == null) {
+      String snippet = '';
+      try {
+        final txt = utf8.decode(bytes.take(240).toList(), allowMalformed: true).trim();
+        if (txt.isNotEmpty) snippet = ' (${txt.replaceAll('\n', ' ')})';
+      } catch (_) {}
+      throw Exception('Provider returned non-image response$snippet');
+    }
+    final dir = _workTmpDir;
+    if (!dir.existsSync()) dir.createSync(recursive: true);
+    final outPath = p.join(
+      dir.path,
+      '${prefix}_${DateTime.now().microsecondsSinceEpoch}.$ext',
+    );
+    await File(outPath).writeAsBytes(bytes, flush: true);
+    return outPath;
+  }
+
+  // ===========================================================================
+  // 0. FREE / OFFLINE / CLOUD TEXT-TO-IMAGE GENERATOR (NO BILLING REQUIRED!)
+  //    Providers: Pollinations | AI Horde | Hugging Face | Local sd.cpp | Local WebUI | Gemini
+  // ===========================================================================
+  static Future<({String outputPath, String engineLabel})> generateFreeImage({
+    required String prompt,
+    int? targetWidth,
+    int? targetHeight,
+    String? providerOverride,
+    bool allowHordeFallback = true,
+    void Function(String msg, double progress)? onProgress,
+  }) async {
+    final token = _beginTaskToken();
+    final cleanPrompt = prompt.trim();
+    if (cleanPrompt.isEmpty) {
+      throw Exception('Please enter a prompt to generate an image.');
+    }
+
+    final settings = freeGenSettings;
+    final provider = (providerOverride ?? settings.selectedProvider).trim();
+
+    switch (provider) {
+      case 'pollinations':
+        try {
+          final dims = settings.resolveDimensions(
+            canvasW: targetWidth,
+            canvasH: targetHeight,
+            minSide: 256,
+            maxSide: 1024,
+          );
+          final out = await _generateWithPollinations(
+            prompt: cleanPrompt,
+            width: dims.w,
+            height: dims.h,
+            cancelToken: token,
+            onProgress: onProgress,
+          );
+          return (outputPath: out, engineLabel: 'Pollinations AI (Free)');
+        } catch (e) {
+          if (_isCancelledFor(token) || !allowHordeFallback) rethrow;
+          onProgress?.call(
+            'Pollinations unavailable ($e) — switching to free AI Horde fallback...',
+            0.18,
+          );
+          final dims = settings.resolveDimensions(
+            canvasW: targetWidth,
+            canvasH: targetHeight,
+            minSide: 256,
+            maxSide: 512,
+          );
+          final out = await _generateWithAiHorde(
+            prompt: cleanPrompt,
+            width: dims.w,
+            height: dims.h,
+            cancelToken: token,
+            onProgress: onProgress,
+          );
+          return (outputPath: out, engineLabel: 'AI Horde (Auto Fallback)');
+        }
+
+      case 'huggingface':
+        try {
+          final dims = settings.resolveDimensions(
+            canvasW: targetWidth,
+            canvasH: targetHeight,
+            minSide: 256,
+            maxSide: 1024,
+          );
+          final out = await _generateWithHuggingFace(
+            prompt: cleanPrompt,
+            hfToken: settings.hfToken,
+            width: dims.w,
+            height: dims.h,
+            cancelToken: token,
+            onProgress: onProgress,
+          );
+          return (outputPath: out, engineLabel: 'Hugging Face FLUX (Free)');
+        } catch (e) {
+          final missingToken = settings.hfToken.trim().isEmpty;
+          if (_isCancelledFor(token) || !allowHordeFallback || missingToken) {
+            rethrow;
+          }
+          onProgress?.call(
+            'Hugging Face error ($e) — switching to free AI Horde fallback...',
+            0.18,
+          );
+          final dims = settings.resolveDimensions(
+            canvasW: targetWidth,
+            canvasH: targetHeight,
+            minSide: 256,
+            maxSide: 512,
+          );
+          final out = await _generateWithAiHorde(
+            prompt: cleanPrompt,
+            width: dims.w,
+            height: dims.h,
+            cancelToken: token,
+            onProgress: onProgress,
+          );
+          return (outputPath: out, engineLabel: 'AI Horde (Auto Fallback)');
+        }
+
+      case 'aihorde':
+        final dims = settings.resolveDimensions(
+          canvasW: targetWidth,
+          canvasH: targetHeight,
+          minSide: 256,
+          maxSide: 512,
+        );
+        final out = await _generateWithAiHorde(
+          prompt: cleanPrompt,
+          width: dims.w,
+          height: dims.h,
+          cancelToken: token,
+          onProgress: onProgress,
+        );
+        return (outputPath: out, engineLabel: 'AI Horde (Free)');
+
+      case 'local_sd_cpp':
+        final dims = settings.resolveDimensions(
+          canvasW: targetWidth,
+          canvasH: targetHeight,
+          minSide: 256,
+          maxSide: 512,
+        );
+        final out = await _generateWithLocalSdCpp(
+          prompt: cleanPrompt,
+          width: dims.w,
+          height: dims.h,
+          cancelToken: token,
+          onProgress: onProgress,
+        );
+        return (outputPath: out, engineLabel: 'SD-Turbo Offline (sd.cpp)');
+
+      case 'local_webui':
+        final dims = settings.resolveDimensions(
+          canvasW: targetWidth,
+          canvasH: targetHeight,
+          minSide: 256,
+          maxSide: 1024,
+        );
+        final out = await _generateWithLocalWebUi(
+          prompt: cleanPrompt,
+          serverUrl: settings.localServerUrl,
+          width: dims.w,
+          height: dims.h,
+          cancelToken: token,
+          onProgress: onProgress,
+        );
+        return (outputPath: out, engineLabel: 'Local WebUI');
+
+      case 'gemini':
+        final out = await generateOrEditWithGemini(
+          prompt: cleanPrompt,
+          targetWidth: targetWidth ?? settings.defaultWidth,
+          targetHeight: targetHeight ?? settings.defaultHeight,
+          onProgress: onProgress,
+        );
+        return (outputPath: out, engineLabel: 'Gemini Cloud AI');
+
+      default:
+        throw Exception('Unknown image generation provider: $provider');
+    }
+  }
+
+  /// 0.1 POLLINATIONS AI — Free HTTP GET Text-to-Image (No API Key!)
+  static Future<String> _generateWithPollinations({
+    required String prompt,
+    required int width,
+    required int height,
+    required int cancelToken,
+    void Function(String msg, double progress)? onProgress,
+  }) async {
+    final seed = math.Random().nextInt(999999999);
+    final encoded = Uri.encodeComponent(prompt);
+    final url =
+        'https://image.pollinations.ai/prompt/$encoded?width=$width&height=$height&seed=$seed&nologo=true&model=flux';
+
+    onProgress?.call('Pollinations AI: Generating ${width}×$height image...', 0.25);
+
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 25)
+      ..userAgent = 'FFmpegStudioPro/2.0';
+    _activeHttpClients.add(client);
+    try {
+      Uri cur = Uri.parse(url);
+      HttpClientResponse? resp;
+      for (int hop = 0; hop < 6; hop++) {
+        if (_isCancelledFor(cancelToken)) throw Exception('Cancelled by user.');
+        final req = await client.getUrl(cur).timeout(const Duration(seconds: 65));
+        req.followRedirects = false;
+        req.headers.set(
+          HttpHeaders.acceptHeader,
+          'image/png,image/jpeg,image/webp,*/*;q=0.8',
+        );
+        final r = await req.close().timeout(const Duration(seconds: 65));
+        if (r.isRedirect && r.headers.value(HttpHeaders.locationHeader) != null) {
+          final loc = r.headers.value(HttpHeaders.locationHeader)!;
+          await r.drain<void>();
+          cur = cur.resolve(loc);
+          continue;
+        }
+        resp = r;
+        break;
+      }
+
+      if (resp == null) {
+        throw Exception('Pollinations did not respond.');
+      }
+      final bytes = <int>[];
+      await for (final chunk in resp.timeout(const Duration(seconds: 65))) {
+        if (_isCancelledFor(cancelToken)) throw Exception('Cancelled by user.');
+        bytes.addAll(chunk);
+      }
+      if (resp.statusCode != 200) {
+        final msg = utf8.decode(bytes.take(200).toList(), allowMalformed: true).trim();
+        throw Exception('HTTP ${resp.statusCode}${msg.isNotEmpty ? ": $msg" : ""}');
+      }
+
+      onProgress?.call('Pollinations AI: Validating & saving image...', 0.88);
+      return await _saveValidatedImageBytes(bytes, 'free_pollinations');
+    } finally {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+      _activeHttpClients.remove(client);
+    }
+  }
+
+  /// 0.2 HUGGING FACE INFERENCE ROUTER — Free FLUX.1-schnell / SDXL with Free HF Read Token
+  static Future<String> _generateWithHuggingFace({
+    required String prompt,
+    required String hfToken,
+    required int width,
+    required int height,
+    required int cancelToken,
+    void Function(String msg, double progress)? onProgress,
+  }) async {
+    final token = hfToken.trim();
+    if (token.isEmpty) {
+      throw Exception(
+        'Hugging Face token is empty — open AI Provider Settings and paste your free HF token (hf_...).',
+      );
+    }
+
+    const models = [
+      'black-forest-labs/FLUX.1-schnell',
+      'stabilityai/stable-diffusion-xl-base-1.0',
+    ];
+
+    String lastErr = 'Unknown Hugging Face error';
+    for (int mIdx = 0; mIdx < models.length; mIdx++) {
+      if (_isCancelledFor(cancelToken)) throw Exception('Cancelled by user.');
+      final modelId = models[mIdx];
+      onProgress?.call(
+        'Hugging Face ($modelId): Generating ${width}×$height...',
+        0.22 + mIdx * 0.25,
+      );
+
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 25)
+        ..userAgent = 'FFmpegStudioPro/2.0';
+      _activeHttpClients.add(client);
+      try {
+        final uri = Uri.parse(
+          'https://router.huggingface.co/hf-inference/models/$modelId',
+        );
+        final req = await client.postUrl(uri).timeout(const Duration(seconds: 65));
+        req.headers.set('Authorization', 'Bearer $token');
+        req.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
+        req.headers.set(HttpHeaders.acceptHeader, 'image/png');
+        req.write(jsonEncode({
+          'inputs': prompt,
+          'parameters': {'width': width, 'height': height},
+        }));
+        final resp = await req.close().timeout(const Duration(seconds: 65));
+        final bytes = <int>[];
+        await for (final chunk in resp.timeout(const Duration(seconds: 65))) {
+          if (_isCancelledFor(cancelToken)) throw Exception('Cancelled by user.');
+          bytes.addAll(chunk);
+        }
+
+        if (resp.statusCode == 200) {
+          onProgress?.call('Hugging Face: Validating & saving image...', 0.90);
+          return await _saveValidatedImageBytes(bytes, 'free_hf');
+        }
+        final errBody = utf8.decode(bytes.take(260).toList(), allowMalformed: true).trim();
+        lastErr = 'HTTP ${resp.statusCode} ($modelId): $errBody';
+        if (resp.statusCode == 401 || resp.statusCode == 403) {
+          throw Exception('Invalid/unauthorized Hugging Face token ($lastErr)');
+        }
+      } finally {
+        try {
+          client.close(force: true);
+        } catch (_) {}
+        _activeHttpClients.remove(client);
+      }
+    }
+    throw Exception(lastErr);
+  }
+
+  /// 0.3 AI HORDE COMMUNITY — 100% Free Anonymous Async Queue + Cancelable Polling
+  static Future<String> _generateWithAiHorde({
+    required String prompt,
+    required int width,
+    required int height,
+    required int cancelToken,
+    void Function(String msg, double progress)? onProgress,
+  }) async {
+    const base = 'https://stablehorde.net/api/v2';
+    const anonKey = '0000000000';
+    const clientAgent = 'FFmpegStudioPro:2.0:desktop';
+
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 25)
+      ..userAgent = 'FFmpegStudioPro/2.0';
+    _activeHttpClients.add(client);
+
+    try {
+      onProgress?.call('AI Horde: Submitting free generation job (${width}×$height)...', 0.22);
+      final submitReq = await client
+          .postUrl(Uri.parse('$base/generate/async'))
+          .timeout(const Duration(seconds: 30));
+      submitReq.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
+      submitReq.headers.set('apikey', anonKey);
+      submitReq.headers.set('Client-Agent', clientAgent);
+      submitReq.write(jsonEncode({
+        'prompt': prompt,
+        'params': {
+          'width': width,
+          'height': height,
+          'steps': 20,
+          'cfg_scale': 7.0,
+          'karras': true,
+          'n': 1,
+        },
+        'nsfw': false,
+        'censor_nsfw': true,
+        'r2': true,
+      }));
+
+      final submitResp = await submitReq.close().timeout(const Duration(seconds: 30));
+      final submitBody = await submitResp.transform(utf8.decoder).join();
+      if (submitResp.statusCode < 200 || submitResp.statusCode >= 300) {
+        throw Exception('AI Horde submit failed (HTTP ${submitResp.statusCode}): $submitBody');
+      }
+      final submitJson = jsonDecode(submitBody);
+      final jobId = (submitJson is Map ? submitJson['id'] : null)?.toString() ?? '';
+      if (jobId.isEmpty) {
+        throw Exception('AI Horde did not return a job ID.');
+      }
+
+      bool isDone = false;
+      for (int attempt = 0; attempt < 60; attempt++) {
+        if (_isCancelledFor(cancelToken)) throw Exception('AI Horde generation cancelled.');
+        await Future<void>.delayed(const Duration(seconds: 3));
+        if (_isCancelledFor(cancelToken)) throw Exception('AI Horde generation cancelled.');
+
+        final chkReq = await client
+            .getUrl(Uri.parse('$base/generate/check/$jobId'))
+            .timeout(const Duration(seconds: 20));
+        chkReq.headers.set('Client-Agent', clientAgent);
+        final chkResp = await chkReq.close().timeout(const Duration(seconds: 20));
+        final chkBody = await chkResp.transform(utf8.decoder).join();
+        if (chkResp.statusCode != 200) continue;
+
+        final chkJson = jsonDecode(chkBody);
+        if (chkJson is Map) {
+          if (chkJson['faulted'] == true || chkJson['is_possible'] == false) {
+            throw Exception('AI Horde job could not be fulfilled by workers.');
+          }
+          if (chkJson['done'] == true) {
+            isDone = true;
+            break;
+          }
+          final waitSec = chkJson['wait_time'] ?? '?';
+          final qPos = chkJson['queue_position'] ?? 0;
+          final prog = (0.28 + (attempt / 60.0) * 0.56).clamp(0.28, 0.84);
+          onProgress?.call(
+            'AI Horde: Queue #$qPos (~${waitSec}s left)...',
+            prog,
+          );
+        }
+      }
+      if (!isDone) {
+        throw Exception('AI Horde timed out waiting for a free worker.');
+      }
+
+      onProgress?.call('AI Horde: Downloading generated image...', 0.88);
+      final stReq = await client
+          .getUrl(Uri.parse('$base/generate/status/$jobId'))
+          .timeout(const Duration(seconds: 25));
+      stReq.headers.set('Client-Agent', clientAgent);
+      final stResp = await stReq.close().timeout(const Duration(seconds: 25));
+      final stBody = await stResp.transform(utf8.decoder).join();
+      final stJson = jsonDecode(stBody);
+      final gens = (stJson is Map) ? stJson['generations'] : null;
+      if (gens is! List || gens.isEmpty || gens.first is! Map) {
+        throw Exception('AI Horde returned no image generations.');
+      }
+      final imgField = (gens.first['img'] ?? '').toString().trim();
+      if (imgField.isEmpty) {
+        throw Exception('AI Horde returned empty image data.');
+      }
+
+      List<int> imgBytes;
+      if (imgField.startsWith('http://') || imgField.startsWith('https://')) {
+        final dlReq = await client.getUrl(Uri.parse(imgField)).timeout(const Duration(seconds: 35));
+        final dlResp = await dlReq.close().timeout(const Duration(seconds: 35));
+        if (dlResp.statusCode != 200) {
+          await dlResp.drain<void>();
+          throw Exception('AI Horde R2 download failed (HTTP ${dlResp.statusCode}).');
+        }
+        imgBytes = <int>[];
+        await for (final ch in dlResp) {
+          if (_isCancelledFor(cancelToken)) throw Exception('Cancelled by user.');
+          imgBytes.addAll(ch);
+        }
+      } else {
+        imgBytes = base64Decode(imgField);
+      }
+
+      return await _saveValidatedImageBytes(imgBytes, 'free_aihorde');
+    } finally {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+      _activeHttpClients.remove(client);
+    }
+  }
+
+  /// 0.4 LOCAL OFFLINE STABLE-DIFFUSION.CPP — Runs on Intel Core i5 / 16GB RAM (No GPU / No Python)
+  static Future<String> _generateWithLocalSdCpp({
+    required String prompt,
+    required int width,
+    required int height,
+    required int cancelToken,
+    void Function(String msg, double progress)? onProgress,
+  }) async {
+    final exe = _findLocalSdCppExe();
+    final model = _findLocalSdCppModelFile();
+    if (exe == null || model == null) {
+      throw Exception(
+        'SD-Turbo Offline (sd.cpp) is not installed yet — click "Get" next to it in AI Studio → Offline AI Models.',
+      );
+    }
+
+    final outPath = _newOutPng('free_sdcpp');
+    final threads = math.max(2, Platform.numberOfProcessors - 1);
+
+    onProgress?.call(
+      'SD-Turbo Offline (sd.cpp): Rendering ${width}×$height on $threads CPU threads...',
+      0.25,
+    );
+
+    final res = await _runProcess(
+      exe.path,
+      [
+        '-m',
+        model.path,
+        '-p',
+        prompt,
+        '-W',
+        '$width',
+        '-H',
+        '$height',
+        '--steps',
+        '4',
+        '--cfg-scale',
+        '1.0',
+        '-t',
+        '$threads',
+        '-o',
+        outPath,
+      ],
+      workingDirectory: exe.parent.path,
+    );
+
+    if (_isCancelledFor(cancelToken)) {
+      throw Exception('Offline sd.cpp generation cancelled.');
+    }
+    if (res.exitCode != 0 || !File(outPath).existsSync()) {
+      final err = res.stderr.toString().trim();
+      throw Exception(
+        'stable-diffusion.cpp failed (exit code ${res.exitCode})${err.isNotEmpty ? ": $err" : ""}',
+      );
+    }
+    final bytes = await File(outPath).readAsBytes();
+    if (_detectImageMagicExt(bytes) == null) {
+      throw Exception('stable-diffusion.cpp produced an invalid output image.');
+    }
+    onProgress?.call('SD-Turbo Offline complete!', 0.95);
+    return outPath;
+  }
+
+  /// 0.5 LOCAL WEBUI (Automatic1111 / Forge `/sdapi/v1/txt2img`)
+  static Future<String> _generateWithLocalWebUi({
+    required String prompt,
+    required String serverUrl,
+    required int width,
+    required int height,
+    required int cancelToken,
+    void Function(String msg, double progress)? onProgress,
+  }) async {
+    var baseUrl = serverUrl.trim();
+    if (baseUrl.isEmpty) {
+      throw Exception(
+        'Local WebUI URL is not set — open AI Provider Settings and enter e.g. http://127.0.0.1:7860',
+      );
+    }
+    while (baseUrl.endsWith('/')) {
+      baseUrl = baseUrl.substring(0, baseUrl.length - 1);
+    }
+
+    onProgress?.call('Local WebUI: Generating ${width}×$height at $baseUrl...', 0.25);
+
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15)
+      ..userAgent = 'FFmpegStudioPro/2.0';
+    _activeHttpClients.add(client);
+    try {
+      final uri = Uri.parse('$baseUrl/sdapi/v1/txt2img');
+      final req = await client.postUrl(uri).timeout(const Duration(seconds: 120));
+      req.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
+      req.write(jsonEncode({
+        'prompt': prompt,
+        'width': width,
+        'height': height,
+        'steps': 20,
+        'cfg_scale': 7.0,
+      }));
+      final resp = await req.close().timeout(const Duration(seconds: 120));
+      if (_isCancelledFor(cancelToken)) throw Exception('Cancelled by user.');
+      final body = await resp.transform(utf8.decoder).join();
+      if (resp.statusCode != 200) {
+        throw Exception('Local WebUI error (HTTP ${resp.statusCode}): $body');
+      }
+      final j = jsonDecode(body);
+      final images = (j is Map) ? j['images'] : null;
+      if (images is! List || images.isEmpty) {
+        throw Exception('Local WebUI returned no images.');
+      }
+      var b64 = images.first.toString().trim();
+      final commaIdx = b64.indexOf(',');
+      if (commaIdx != -1) b64 = b64.substring(commaIdx + 1);
+      final bytes = base64Decode(b64);
+      onProgress?.call('Local WebUI: Saving image...', 0.92);
+      return await _saveValidatedImageBytes(bytes, 'free_local_webui');
+    } finally {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+      _activeHttpClients.remove(client);
+    }
+  }
 
   // ===========================================================================
   // 1. AI 2x / 4x UPSCALER & DETAIL RESTORATION (Real-ESRGAN NCNN + FFmpeg Pro)
@@ -735,8 +1732,12 @@ class AiImageService {
           onProgress?.call('AI Magic Eraser complete (Cloud AI)!', 1.0);
           return (outputPath: cloudOut, engineLabel: 'Gemini AI Inpaint');
         }
-      } catch (_) {
-        // Gracefully fall back to local FFmpeg content-aware removal below!
+      } catch (e) {
+        lastCloudFallbackError = '$e';
+        onProgress?.call(
+          'Cloud erase failed ($e) — using Local Content-Aware Eraser...',
+          0.42,
+        );
       }
     }
 
@@ -978,24 +1979,28 @@ class AiImageService {
         ? 'luxury dark moody studio photography backdrop with soft rim spotlight and subtle bokeh'
         : prompt.trim();
 
-    if (AiToolsService.geminiApiKey.trim().isNotEmpty) {
+    final prov = freeGenSettings.selectedProvider;
+    final canUseProvider = prov != 'gemini' || AiToolsService.geminiApiKey.trim().isNotEmpty;
+    if (canUseProvider) {
       try {
-        onProgress?.call('Generating AI Studio Background via Cloud AI...', 0.30);
-        final out = await _callGeminiImageEdit(
-          imagePaths: const [],
+        final genRes = await generateFreeImage(
           prompt:
-              'Generate a clean, professional, high-resolution photography background backdrop with NO people and NO text: $cleanPrompt. '
-              'Aspect ratio ${w}x$h, cinematic studio lighting, ready for placing a foreground subject or product.',
-          outPrefix: 'studio_bg_ai',
+              'Clean professional high-resolution photography background backdrop with NO people and NO text: $cleanPrompt. '
+              'Cinematic studio lighting, ready for placing a foreground subject or product.',
+          targetWidth: w,
+          targetHeight: h,
+          providerOverride: prov,
+          allowHordeFallback: true,
+          onProgress: onProgress,
         );
-        if (out != null && File(out).existsSync()) {
+        if (File(genRes.outputPath).existsSync()) {
           final resized = _newOutPng('studio_bg_sized');
           await _runProcess(
             FFmpegService.ffmpegPath,
             [
               '-y',
               '-i',
-              out,
+              genRes.outputPath,
               '-vf',
               'scale=$w:$h:force_original_aspect_ratio=increase:flags=lanczos,crop=$w:$h',
               '-frames:v',
@@ -1004,13 +2009,19 @@ class AiImageService {
             ],
           );
           if (File(resized).existsSync()) {
-            onProgress?.call('AI Studio Background ready!', 1.0);
+            onProgress?.call('AI Studio Background ready (${genRes.engineLabel})!', 1.0);
             return (outputPath: resized, usedCloudAi: true);
           }
-          onProgress?.call('AI Studio Background ready!', 1.0);
-          return (outputPath: out, usedCloudAi: true);
+          onProgress?.call('AI Studio Background ready (${genRes.engineLabel})!', 1.0);
+          return (outputPath: genRes.outputPath, usedCloudAi: true);
         }
-      } catch (_) {}
+      } catch (e) {
+        lastCloudFallbackError = '$e';
+        onProgress?.call(
+          'AI backdrop unavailable ($e) — crafting Procedural Studio Backdrop...',
+          0.52,
+        );
+      }
     }
 
     // Offline Procedural Studio Spotlight Backdrop matching prompt mood keywords
@@ -1400,7 +2411,7 @@ class AiImageService {
     for (final model in models) {
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 25);
-      _activeHttpClient = client;
+      _activeHttpClients.add(client);
       try {
         final uri = Uri.parse(
           'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key',
@@ -1437,7 +2448,7 @@ class AiImageService {
         try {
           client.close(force: true);
         } catch (_) {}
-        if (_activeHttpClient == client) _activeHttpClient = null;
+        _activeHttpClients.remove(client);
       }
     }
     throw lastErr ?? Exception('Gemini Vision request failed.');
@@ -1663,7 +2674,7 @@ class AiImageService {
       if (_cancelRequested) return null;
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 45);
-      _activeHttpClient = client;
+      _activeHttpClients.add(client);
       try {
         final uri = Uri.parse(
           'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key',
@@ -1723,7 +2734,7 @@ class AiImageService {
         try {
           client.close(force: true);
         } catch (_) {}
-        if (_activeHttpClient == client) _activeHttpClient = null;
+        _activeHttpClients.remove(client);
       }
     }
 
@@ -1743,7 +2754,7 @@ class AiImageService {
         if (_cancelRequested) return null;
         final client = HttpClient()
           ..connectionTimeout = const Duration(seconds: 45);
-        _activeHttpClient = client;
+        _activeHttpClients.add(client);
         try {
           final uri = Uri.parse(
             'https://generativelanguage.googleapis.com/v1beta/models/$imModel:predict?key=$key',
@@ -1784,7 +2795,7 @@ class AiImageService {
           try {
             client.close(force: true);
           } catch (_) {}
-          if (_activeHttpClient == client) _activeHttpClient = null;
+          _activeHttpClients.remove(client);
         }
       }
     }
