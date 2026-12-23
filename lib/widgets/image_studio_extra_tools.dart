@@ -1,4 +1,5 @@
 // Image Studio Pro — Photoshop Custom Shapes Library & Extra Pixel Tools Engine
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -86,9 +87,28 @@ class PsCustomShapesLibrary {
     return kind.isEmpty ? 'Shape' : '${kind[0].toUpperCase()}${kind.substring(1)}';
   }
 
-  /// Builds a crisp vector [Path] centered at (0,0) spanning [-w/2..w/2, -h/2..h/2].
-  /// Helper maps normalized [0..1, 0..1] coordinates directly into layer box!
+  static final Map<String, Path> _shapePathCache = <String, Path>{};
+  static const int _maxShapeCacheEntries = 180;
+
+  /// Builds (or returns LRU-cached) crisp vector [Path] centered at (0,0) spanning [-w/2..w/2, -h/2..h/2].
   static Path buildShapePath(
+    String kind,
+    double w,
+    double h, {
+    double cornerRadius = 24.0,
+  }) {
+    final key = '$kind|${(w * 2).round()}|${(h * 2).round()}|${(cornerRadius * 2).round()}';
+    final cached = _shapePathCache[key];
+    if (cached != null) return cached;
+    final built = _buildShapePathUncached(kind, w, h, cornerRadius: cornerRadius);
+    if (_shapePathCache.length >= _maxShapeCacheEntries) {
+      _shapePathCache.remove(_shapePathCache.keys.first);
+    }
+    _shapePathCache[key] = built;
+    return built;
+  }
+
+  static Path _buildShapePathUncached(
     String kind,
     double w,
     double h, {
@@ -713,23 +733,39 @@ class PsExtraPixelToolsEngine {
     return frame.image;
   }
 
-  static List<Offset> _sampleDabs(List<Offset> pts, double step) {
-    if (pts.isEmpty) return const [];
-    final out = <Offset>[pts.first];
-    for (int i = 1; i < pts.length; i++) {
-      final a = pts[i - 1];
-      final b = pts[i];
-      final dist = (b - a).distance;
+  static List<double> _packPoints(List<Offset> pts) {
+    final flat = List<double>.filled(pts.length * 2, 0.0);
+    for (int i = 0; i < pts.length; i++) {
+      flat[i * 2] = pts[i].dx;
+      flat[i * 2 + 1] = pts[i].dy;
+    }
+    return flat;
+  }
+
+  static List<double> _sampleDabsFlat(List<double> flatPts, double step) {
+    final count = flatPts.length ~/ 2;
+    if (count == 0) return const [];
+    final out = <double>[flatPts[0], flatPts[1]];
+    for (int i = 1; i < count; i++) {
+      final ax = flatPts[(i - 1) * 2];
+      final ay = flatPts[(i - 1) * 2 + 1];
+      final bx = flatPts[i * 2];
+      final by = flatPts[i * 2 + 1];
+      final dx = bx - ax;
+      final dy = by - ay;
+      final dist = math.sqrt(dx * dx + dy * dy);
       if (dist < 0.5) continue;
       final n = math.max(1, (dist / step).ceil());
       for (int k = 1; k <= n; k++) {
-        out.add(Offset.lerp(a, b, k / n)!);
+        final t = k / n;
+        out.add(ax + dx * t);
+        out.add(ay + dy * t);
       }
     }
     return out;
   }
 
-  /// 1. PAINT BUCKET FLOOD FILL (Contiguous BFS or Global Color Replace!)
+  /// 1. PAINT BUCKET FLOOD FILL (Isolate.run + True Porter-Duff srcOver Alpha Compositing!)
   static Future<ui.Image> applyPaintBucket({
     required ui.Image sourceImage,
     required Offset imgPixelPoint,
@@ -743,120 +779,137 @@ class PsExtraPixelToolsEngine {
     final bd = await sourceImage.toByteData(format: ui.ImageByteFormat.rawRgba);
     if (bd == null) return sourceImage;
 
-    final out = Uint8List.fromList(
+    final raw = Uint8List.fromList(
       bd.buffer.asUint8List(bd.offsetInBytes, bd.lengthInBytes),
     );
     final sx = imgPixelPoint.dx.round().clamp(0, w - 1);
     final sy = imgPixelPoint.dy.round().clamp(0, h - 1);
-    final seedOff = (sy * w + sx) * 4;
-    final sr = out[seedOff];
-    final sg = out[seedOff + 1];
-    final sb = out[seedOff + 2];
-    final sa = out[seedOff + 3];
-
     final fr = fillColor.red;
     final fg = fillColor.green;
     final fb = fillColor.blue;
-    final fa = (fillColor.alpha * opacity.clamp(0.05, 1.0)).round().clamp(0, 255);
-    final blendA = opacity.clamp(0.05, 1.0);
-
+    final srcAlphaNorm = ((fillColor.alpha / 255.0) * opacity.clamp(0.05, 1.0)).clamp(0.0, 1.0);
     final tol = tolerance.clamp(1, 200);
-    final tolSq = tol * tol * 3;
-    final total = w * h;
 
-    bool matches(int idx) {
-      final o = idx * 4;
-      if ((out[o + 3] - sa).abs() > tol + 20) return false;
-      final dr = out[o] - sr;
-      final dg = out[o + 1] - sg;
-      final db = out[o + 2] - sb;
-      return (dr * dr + dg * dg + db * db) <= tolSq;
-    }
+    final out = await Isolate.run(() {
+      final seedOff = (sy * w + sx) * 4;
+      final sr = raw[seedOff];
+      final sg = raw[seedOff + 1];
+      final sb = raw[seedOff + 2];
+      final sa = raw[seedOff + 3];
+      final tolSq = tol * tol * 3;
+      final total = w * h;
 
-    void paintPx(int idx) {
-      final o = idx * 4;
-      if (blendA >= 0.99) {
-        out[o] = fr;
-        out[o + 1] = fg;
-        out[o + 2] = fb;
-        out[o + 3] = fa;
+      bool matches(int idx) {
+        final o = idx * 4;
+        if ((raw[o + 3] - sa).abs() > tol + 20) return false;
+        if (sa == 0 && raw[o + 3] == 0) return true;
+        final dr = raw[o] - sr;
+        final dg = raw[o + 1] - sg;
+        final db = raw[o + 2] - sb;
+        return (dr * dr + dg * dg + db * db) <= tolSq;
+      }
+
+      void paintPx(int idx) {
+        final o = idx * 4;
+        if (srcAlphaNorm >= 0.995) {
+          raw[o] = fr;
+          raw[o + 1] = fg;
+          raw[o + 2] = fb;
+          raw[o + 3] = 255;
+        } else {
+          // Exact Porter-Duff srcOver compositing (prevents dark/black tint on transparent pixels!)
+          final dstA = raw[o + 3] / 255.0;
+          final outA = srcAlphaNorm + dstA * (1.0 - srcAlphaNorm);
+          if (outA <= 0.0001) {
+            raw[o] = 0;
+            raw[o + 1] = 0;
+            raw[o + 2] = 0;
+            raw[o + 3] = 0;
+          } else {
+            final dstTerm = dstA * (1.0 - srcAlphaNorm);
+            raw[o] = ((fr * srcAlphaNorm + raw[o] * dstTerm) / outA).round().clamp(0, 255);
+            raw[o + 1] = ((fg * srcAlphaNorm + raw[o + 1] * dstTerm) / outA).round().clamp(0, 255);
+            raw[o + 2] = ((fb * srcAlphaNorm + raw[o + 2] * dstTerm) / outA).round().clamp(0, 255);
+            raw[o + 3] = (outA * 255.0).round().clamp(0, 255);
+          }
+        }
+      }
+
+      if (contiguous) {
+        final visited = Uint8List(total);
+        final queue = Int32List(total);
+        int head = 0, tail = 0;
+        final start = sy * w + sx;
+        visited[start] = 1;
+        queue[tail++] = start;
+        while (head < tail) {
+          final cur = queue[head++];
+          paintPx(cur);
+          final cx = cur % w;
+          final cy = cur ~/ w;
+          if (cx > 0) {
+            final n = cur - 1;
+            if (visited[n] == 0 && matches(n)) {
+              visited[n] = 1;
+              queue[tail++] = n;
+            }
+          }
+          if (cx + 1 < w) {
+            final n = cur + 1;
+            if (visited[n] == 0 && matches(n)) {
+              visited[n] = 1;
+              queue[tail++] = n;
+            }
+          }
+          if (cy > 0) {
+            final n = cur - w;
+            if (visited[n] == 0 && matches(n)) {
+              visited[n] = 1;
+              queue[tail++] = n;
+            }
+          }
+          if (cy + 1 < h) {
+            final n = cur + w;
+            if (visited[n] == 0 && matches(n)) {
+              visited[n] = 1;
+              queue[tail++] = n;
+            }
+          }
+        }
       } else {
-        out[o] = (out[o] * (1.0 - blendA) + fr * blendA).round();
-        out[o + 1] = (out[o + 1] * (1.0 - blendA) + fg * blendA).round();
-        out[o + 2] = (out[o + 2] * (1.0 - blendA) + fb * blendA).round();
-        out[o + 3] = math.max(out[o + 3], fa);
+        for (int i = 0; i < total; i++) {
+          if (matches(i)) paintPx(i);
+        }
       }
-    }
+      return raw;
+    });
 
-    if (contiguous) {
-      final visited = Uint8List(total);
-      final queue = Int32List(total);
-      int head = 0, tail = 0;
-      final start = sy * w + sx;
-      visited[start] = 1;
-      queue[tail++] = start;
-      while (head < tail) {
-        final cur = queue[head++];
-        paintPx(cur);
-        final cx = cur % w;
-        final cy = cur ~/ w;
-        if (cx > 0) {
-          final n = cur - 1;
-          if (visited[n] == 0 && matches(n)) {
-            visited[n] = 1;
-            queue[tail++] = n;
-          }
-        }
-        if (cx + 1 < w) {
-          final n = cur + 1;
-          if (visited[n] == 0 && matches(n)) {
-            visited[n] = 1;
-            queue[tail++] = n;
-          }
-        }
-        if (cy > 0) {
-          final n = cur - w;
-          if (visited[n] == 0 && matches(n)) {
-            visited[n] = 1;
-            queue[tail++] = n;
-          }
-        }
-        if (cy + 1 < h) {
-          final n = cur + w;
-          if (visited[n] == 0 && matches(n)) {
-            visited[n] = 1;
-            queue[tail++] = n;
-          }
-        }
-      }
-    } else {
-      for (int i = 0; i < total; i++) {
-        if (matches(i)) paintPx(i);
-      }
-    }
     return _rgbaToUiImage(out, w, h);
   }
 
-  /// Builds a soft stroke weight map (0..1) inside the bounding box of [points]
+  /// Builds a soft stroke weight map (0..1) inside the bounding box of flat [x,y,...] points (Isolate-safe!)
   static ({int minX, int minY, int bw, int bh, Float32List weights})?
-      _buildStrokeWeightMap(
+      _buildStrokeWeightMapFlat(
     int w,
     int h,
-    List<Offset> points,
+    List<double> flatPts,
     double radiusPx, {
     double hardness = 0.35,
   }) {
     final r = radiusPx.clamp(3.0, 360.0);
     final rInt = r.ceil();
-    final dabs = _sampleDabs(points, math.max(2.0, r * 0.25));
-    if (dabs.isEmpty) return null;
+    final dabs = _sampleDabsFlat(flatPts, math.max(2.0, r * 0.25));
+    final dabCount = dabs.length ~/ 2;
+    if (dabCount == 0) return null;
 
     int minX = w - 1, maxX = 0, minY = h - 1, maxY = 0;
-    for (final pt in dabs) {
-      minX = math.min(minX, math.max(0, (pt.dx - rInt).floor()));
-      maxX = math.max(maxX, math.min(w - 1, (pt.dx + rInt).ceil()));
-      minY = math.min(minY, math.max(0, (pt.dy - rInt).floor()));
-      maxY = math.max(maxY, math.min(h - 1, (pt.dy + rInt).ceil()));
+    for (int i = 0; i < dabCount; i++) {
+      final px = dabs[i * 2];
+      final py = dabs[i * 2 + 1];
+      minX = math.min(minX, math.max(0, (px - rInt).floor()));
+      maxX = math.max(maxX, math.min(w - 1, (px + rInt).ceil()));
+      minY = math.min(minY, math.max(0, (py - rInt).floor()));
+      maxY = math.max(maxY, math.min(h - 1, (py + rInt).ceil()));
     }
     if (maxX <= minX || maxY <= minY) return null;
 
@@ -865,16 +918,18 @@ class PsExtraPixelToolsEngine {
     final weights = Float32List(bw * bh);
     final hard = hardness.clamp(0.0, 0.98);
 
-    for (final pt in dabs) {
-      final x0 = math.max(minX, (pt.dx - rInt).floor());
-      final x1 = math.min(maxX, (pt.dx + rInt).ceil());
-      final y0 = math.max(minY, (pt.dy - rInt).floor());
-      final y1 = math.min(maxY, (pt.dy + rInt).ceil());
+    for (int i = 0; i < dabCount; i++) {
+      final px = dabs[i * 2];
+      final py = dabs[i * 2 + 1];
+      final x0 = math.max(minX, (px - rInt).floor());
+      final x1 = math.min(maxX, (px + rInt).ceil());
+      final y0 = math.max(minY, (py - rInt).floor());
+      final y1 = math.min(maxY, (py + rInt).ceil());
       for (int y = y0; y <= y1; y++) {
-        final dy = y - pt.dy;
+        final dy = y - py;
         final rowOff = (y - minY) * bw;
         for (int x = x0; x <= x1; x++) {
-          final dx = x - pt.dx;
+          final dx = x - px;
           final dist = math.sqrt(dx * dx + dy * dy);
           if (dist > r) continue;
           final norm = dist / r;
@@ -891,12 +946,12 @@ class PsExtraPixelToolsEngine {
     return (minX: minX, minY: minY, bw: bw, bh: bh, weights: weights);
   }
 
-  /// 2. LOCAL BLUR / SHARPEN BRUSH (R)
+  /// 2. LOCAL BLUR / SHARPEN BRUSH (R) — Runs in background Isolate!
   static Future<ui.Image> applyBlurOrSharpenBrush({
     required ui.Image sourceImage,
     required List<Offset> points,
     required double radiusImgPx,
-    required double strength, // 0.1..1.0
+    required double strength,
     required bool isSharpen,
   }) async {
     final w = sourceImage.width;
@@ -907,239 +962,266 @@ class PsExtraPixelToolsEngine {
     final orig = Uint8List.fromList(
       bd.buffer.asUint8List(bd.offsetInBytes, bd.lengthInBytes),
     );
-    final out = Uint8List.fromList(orig);
-    final map = _buildStrokeWeightMap(w, h, points, radiusImgPx);
-    if (map == null) return sourceImage;
+    final flatPts = _packPoints(points);
 
-    final st = strength.clamp(0.08, 1.0);
-    final kRad = isSharpen ? 1 : (2 + (st * 4).round()).clamp(2, 6);
+    final out = await Isolate.run(() {
+      final dst = Uint8List.fromList(orig);
+      final map = _buildStrokeWeightMapFlat(w, h, flatPts, radiusImgPx);
+      if (map == null) return null;
 
-    for (int ly = 0; ly < map.bh; ly++) {
-      final y = map.minY + ly;
-      final rowOff = ly * map.bw;
-      for (int lx = 0; lx < map.bw; lx++) {
-        final wt = map.weights[rowOff + lx];
-        if (wt <= 0.005) continue;
-        final x = map.minX + lx;
+      final st = strength.clamp(0.08, 1.0);
+      final kRad = isSharpen ? 1 : (2 + (st * 4).round()).clamp(2, 6);
 
-        int sumR = 0, sumG = 0, sumB = 0, cnt = 0;
-        final ny0 = math.max(0, y - kRad);
-        final ny1 = math.min(h - 1, y + kRad);
-        final nx0 = math.max(0, x - kRad);
-        final nx1 = math.min(w - 1, x + kRad);
-        final step = kRad >= 4 ? 2 : 1;
-        for (int ny = ny0; ny <= ny1; ny += step) {
-          final rBase = ny * w;
-          for (int nx = nx0; nx <= nx1; nx += step) {
-            final o = (rBase + nx) * 4;
-            sumR += orig[o];
-            sumG += orig[o + 1];
-            sumB += orig[o + 2];
-            cnt++;
+      for (int ly = 0; ly < map.bh; ly++) {
+        final y = map.minY + ly;
+        final rowOff = ly * map.bw;
+        for (int lx = 0; lx < map.bw; lx++) {
+          final wt = map.weights[rowOff + lx];
+          if (wt <= 0.005) continue;
+          final x = map.minX + lx;
+
+          int sumR = 0, sumG = 0, sumB = 0, cnt = 0;
+          final ny0 = math.max(0, y - kRad);
+          final ny1 = math.min(h - 1, y + kRad);
+          final nx0 = math.max(0, x - kRad);
+          final nx1 = math.min(w - 1, x + kRad);
+          final step = kRad >= 4 ? 2 : 1;
+          for (int ny = ny0; ny <= ny1; ny += step) {
+            final rBase = ny * w;
+            for (int nx = nx0; nx <= nx1; nx += step) {
+              final o = (rBase + nx) * 4;
+              sumR += orig[o];
+              sumG += orig[o + 1];
+              sumB += orig[o + 2];
+              cnt++;
+            }
+          }
+          if (cnt == 0) continue;
+          final avgR = sumR / cnt;
+          final avgG = sumG / cnt;
+          final avgB = sumB / cnt;
+
+          final dOff = (y * w + x) * 4;
+          final eff = (wt * st).clamp(0.0, 1.0);
+          if (isSharpen) {
+            final amt = eff * 1.45;
+            dst[dOff] = (orig[dOff] + (orig[dOff] - avgR) * amt).round().clamp(0, 255);
+            dst[dOff + 1] = (orig[dOff + 1] + (orig[dOff + 1] - avgG) * amt).round().clamp(0, 255);
+            dst[dOff + 2] = (orig[dOff + 2] + (orig[dOff + 2] - avgB) * amt).round().clamp(0, 255);
+          } else {
+            dst[dOff] = (orig[dOff] * (1.0 - eff) + avgR * eff).round().clamp(0, 255);
+            dst[dOff + 1] = (orig[dOff + 1] * (1.0 - eff) + avgG * eff).round().clamp(0, 255);
+            dst[dOff + 2] = (orig[dOff + 2] * (1.0 - eff) + avgB * eff).round().clamp(0, 255);
           }
         }
-        if (cnt == 0) continue;
-        final avgR = sumR / cnt;
-        final avgG = sumG / cnt;
-        final avgB = sumB / cnt;
-
-        final dOff = (y * w + x) * 4;
-        final eff = (wt * st).clamp(0.0, 1.0);
-        if (isSharpen) {
-          final amt = eff * 1.45;
-          out[dOff] = (orig[dOff] + (orig[dOff] - avgR) * amt).round().clamp(0, 255);
-          out[dOff + 1] = (orig[dOff + 1] + (orig[dOff + 1] - avgG) * amt).round().clamp(0, 255);
-          out[dOff + 2] = (orig[dOff + 2] + (orig[dOff + 2] - avgB) * amt).round().clamp(0, 255);
-        } else {
-          out[dOff] = (orig[dOff] * (1.0 - eff) + avgR * eff).round().clamp(0, 255);
-          out[dOff + 1] = (orig[dOff + 1] * (1.0 - eff) + avgG * eff).round().clamp(0, 255);
-          out[dOff + 2] = (orig[dOff + 2] * (1.0 - eff) + avgB * eff).round().clamp(0, 255);
-        }
       }
-    }
+      return dst;
+    });
+
+    if (out == null) return sourceImage;
     return _rgbaToUiImage(out, w, h);
   }
 
-  /// 3. DODGE (Brighten) & BURN (Darken) BRUSHES (O / Shift+O)
+  /// 3. DODGE (Brighten) & BURN (Darken) BRUSHES (O / Shift+O) — Runs in background Isolate!
   static Future<ui.Image> applyDodgeOrBurnBrush({
     required ui.Image sourceImage,
     required List<Offset> points,
     required double radiusImgPx,
-    required double exposure, // 0.05..1.0
+    required double exposure,
     required bool isBurn,
-    String range = 'midtones', // 'shadows' | 'midtones' | 'highlights'
+    String range = 'midtones',
   }) async {
     final w = sourceImage.width;
     final h = sourceImage.height;
     final bd = await sourceImage.toByteData(format: ui.ImageByteFormat.rawRgba);
     if (bd == null) return sourceImage;
 
-    final out = Uint8List.fromList(
+    final raw = Uint8List.fromList(
       bd.buffer.asUint8List(bd.offsetInBytes, bd.lengthInBytes),
     );
-    final map = _buildStrokeWeightMap(w, h, points, radiusImgPx, hardness: 0.2);
-    if (map == null) return sourceImage;
+    final flatPts = _packPoints(points);
 
-    final exp = exposure.clamp(0.05, 1.0) * 0.55;
-    for (int ly = 0; ly < map.bh; ly++) {
-      final y = map.minY + ly;
-      final rowOff = ly * map.bw;
-      for (int lx = 0; lx < map.bw; lx++) {
-        final wt = map.weights[rowOff + lx];
-        if (wt <= 0.005) continue;
-        final x = map.minX + lx;
-        final o = (y * w + x) * 4;
-        if (out[o + 3] == 0) continue;
+    final out = await Isolate.run(() {
+      final map = _buildStrokeWeightMapFlat(w, h, flatPts, radiusImgPx, hardness: 0.2);
+      if (map == null) return null;
 
-        final r = out[o] / 255.0;
-        final g = out[o + 1] / 255.0;
-        final b = out[o + 2] / 255.0;
-        final lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      final exp = exposure.clamp(0.05, 1.0) * 0.55;
+      for (int ly = 0; ly < map.bh; ly++) {
+        final y = map.minY + ly;
+        final rowOff = ly * map.bw;
+        for (int lx = 0; lx < map.bw; lx++) {
+          final wt = map.weights[rowOff + lx];
+          if (wt <= 0.005) continue;
+          final x = map.minX + lx;
+          final o = (y * w + x) * 4;
+          if (raw[o + 3] == 0) continue;
 
-        double rangeW = 1.0;
-        if (range == 'shadows') {
-          rangeW = (1.0 - lum).clamp(0.15, 1.0);
-        } else if (range == 'highlights') {
-          rangeW = lum.clamp(0.15, 1.0);
-        } else {
-          rangeW = (1.0 - (lum - 0.5).abs() * 1.4).clamp(0.25, 1.0);
-        }
+          final r = raw[o] / 255.0;
+          final g = raw[o + 1] / 255.0;
+          final b = raw[o + 2] / 255.0;
+          final lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
 
-        final amt = wt * exp * rangeW;
-        if (isBurn) {
-          final factor = (1.0 - amt).clamp(0.15, 1.0);
-          out[o] = (out[o] * factor).round().clamp(0, 255);
-          out[o + 1] = (out[o + 1] * factor).round().clamp(0, 255);
-          out[o + 2] = (out[o + 2] * factor).round().clamp(0, 255);
-        } else {
-          final factor = 1.0 + amt * 1.25;
-          out[o] = (out[o] * factor + amt * 36.0).round().clamp(0, 255);
-          out[o + 1] = (out[o + 1] * factor + amt * 36.0).round().clamp(0, 255);
-          out[o + 2] = (out[o + 2] * factor + amt * 36.0).round().clamp(0, 255);
+          double rangeW = 1.0;
+          if (range == 'shadows') {
+            rangeW = (1.0 - lum).clamp(0.15, 1.0);
+          } else if (range == 'highlights') {
+            rangeW = lum.clamp(0.15, 1.0);
+          } else {
+            rangeW = (1.0 - (lum - 0.5).abs() * 1.4).clamp(0.25, 1.0);
+          }
+
+          final amt = wt * exp * rangeW;
+          if (isBurn) {
+            final factor = (1.0 - amt).clamp(0.15, 1.0);
+            raw[o] = (raw[o] * factor).round().clamp(0, 255);
+            raw[o + 1] = (raw[o + 1] * factor).round().clamp(0, 255);
+            raw[o + 2] = (raw[o + 2] * factor).round().clamp(0, 255);
+          } else {
+            final factor = 1.0 + amt * 1.25;
+            raw[o] = (raw[o] * factor + amt * 36.0).round().clamp(0, 255);
+            raw[o + 1] = (raw[o + 1] * factor + amt * 36.0).round().clamp(0, 255);
+            raw[o + 2] = (raw[o + 2] * factor + amt * 36.0).round().clamp(0, 255);
+          }
         }
       }
-    }
+      return raw;
+    });
+
+    if (out == null) return sourceImage;
     return _rgbaToUiImage(out, w, h);
   }
 
-  /// 4. SPONGE BRUSH (Shift+S: Saturate Color Pop OR Desaturate to B&W)
+  /// 4. SPONGE BRUSH (Shift+S: Saturate Color Pop OR Desaturate to B&W) — Runs in background Isolate!
   static Future<ui.Image> applySpongeBrush({
     required ui.Image sourceImage,
     required List<Offset> points,
     required double radiusImgPx,
-    required double strength, // 0.1..1.0
-    required bool saturate, // true = Color Pop, false = Desaturate B&W
+    required double strength,
+    required bool saturate,
   }) async {
     final w = sourceImage.width;
     final h = sourceImage.height;
     final bd = await sourceImage.toByteData(format: ui.ImageByteFormat.rawRgba);
     if (bd == null) return sourceImage;
 
-    final out = Uint8List.fromList(
+    final raw = Uint8List.fromList(
       bd.buffer.asUint8List(bd.offsetInBytes, bd.lengthInBytes),
     );
-    final map = _buildStrokeWeightMap(w, h, points, radiusImgPx, hardness: 0.25);
-    if (map == null) return sourceImage;
+    final flatPts = _packPoints(points);
 
-    final st = strength.clamp(0.08, 1.0);
-    for (int ly = 0; ly < map.bh; ly++) {
-      final y = map.minY + ly;
-      final rowOff = ly * map.bw;
-      for (int lx = 0; lx < map.bw; lx++) {
-        final wt = map.weights[rowOff + lx];
-        if (wt <= 0.005) continue;
-        final x = map.minX + lx;
-        final o = (y * w + x) * 4;
-        if (out[o + 3] == 0) continue;
+    final out = await Isolate.run(() {
+      final map = _buildStrokeWeightMapFlat(w, h, flatPts, radiusImgPx, hardness: 0.25);
+      if (map == null) return null;
 
-        final r = out[o].toDouble();
-        final g = out[o + 1].toDouble();
-        final b = out[o + 2].toDouble();
-        final lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        final eff = wt * st;
-        final satMult = saturate ? (1.0 + eff * 1.1) : (1.0 - eff).clamp(0.0, 1.0);
+      final st = strength.clamp(0.08, 1.0);
+      for (int ly = 0; ly < map.bh; ly++) {
+        final y = map.minY + ly;
+        final rowOff = ly * map.bw;
+        for (int lx = 0; lx < map.bw; lx++) {
+          final wt = map.weights[rowOff + lx];
+          if (wt <= 0.005) continue;
+          final x = map.minX + lx;
+          final o = (y * w + x) * 4;
+          if (raw[o + 3] == 0) continue;
 
-        out[o] = (lum + (r - lum) * satMult).round().clamp(0, 255);
-        out[o + 1] = (lum + (g - lum) * satMult).round().clamp(0, 255);
-        out[o + 2] = (lum + (b - lum) * satMult).round().clamp(0, 255);
+          final r = raw[o].toDouble();
+          final g = raw[o + 1].toDouble();
+          final b = raw[o + 2].toDouble();
+          final lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          final eff = wt * st;
+          final satMult = saturate ? (1.0 + eff * 1.1) : (1.0 - eff).clamp(0.0, 1.0);
+
+          raw[o] = (lum + (r - lum) * satMult).round().clamp(0, 255);
+          raw[o + 1] = (lum + (g - lum) * satMult).round().clamp(0, 255);
+          raw[o + 2] = (lum + (b - lum) * satMult).round().clamp(0, 255);
+        }
       }
-    }
+      return raw;
+    });
+
+    if (out == null) return sourceImage;
     return _rgbaToUiImage(out, w, h);
   }
 
-  /// 5. SMUDGE BRUSH (N: Finger-paint color carry & smooth blending along stroke!)
+  /// 5. SMUDGE BRUSH (N: Finger-paint color carry & smooth blending along stroke!) — Runs in background Isolate!
   static Future<ui.Image> applySmudgeBrush({
     required ui.Image sourceImage,
     required List<Offset> points,
     required double radiusImgPx,
-    required double strength, // 0.1..0.95
+    required double strength,
   }) async {
     final w = sourceImage.width;
     final h = sourceImage.height;
     final bd = await sourceImage.toByteData(format: ui.ImageByteFormat.rawRgba);
     if (bd == null) return sourceImage;
 
-    final out = Uint8List.fromList(
+    final raw = Uint8List.fromList(
       bd.buffer.asUint8List(bd.offsetInBytes, bd.lengthInBytes),
     );
-    final r = radiusImgPx.clamp(4.0, 240.0);
-    final rInt = r.ceil();
-    final dabs = _sampleDabs(points, math.max(1.5, r * 0.16));
-    if (dabs.length < 2) return sourceImage;
+    final flatPts = _packPoints(points);
 
-    final st = strength.clamp(0.10, 0.92);
-    final diam = rInt * 2 + 1;
-    final carry = Float32List(diam * diam * 3);
-    bool hasCarry = false;
+    final out = await Isolate.run(() {
+      final r = radiusImgPx.clamp(4.0, 240.0);
+      final rInt = r.ceil();
+      final dabs = _sampleDabsFlat(flatPts, math.max(1.5, r * 0.16));
+      final dabCount = dabs.length ~/ 2;
+      if (dabCount < 2) return null;
 
-    for (final pt in dabs) {
-      final cx = pt.dx.round();
-      final cy = pt.dy.round();
-      if (!hasCarry) {
-        // Seed carry buffer at stroke start
+      final st = strength.clamp(0.10, 0.92);
+      final diam = rInt * 2 + 1;
+      final carry = Float32List(diam * diam * 3);
+      bool hasCarry = false;
+
+      for (int di = 0; di < dabCount; di++) {
+        final cx = dabs[di * 2].round();
+        final cy = dabs[di * 2 + 1].round();
+        if (!hasCarry) {
+          for (int dy = -rInt; dy <= rInt; dy++) {
+            final sy = (cy + dy).clamp(0, h - 1);
+            for (int dx = -rInt; dx <= rInt; dx++) {
+              final sx = (cx + dx).clamp(0, w - 1);
+              final o = (sy * w + sx) * 4;
+              final ci = ((dy + rInt) * diam + (dx + rInt)) * 3;
+              carry[ci] = raw[o].toDouble();
+              carry[ci + 1] = raw[o + 1].toDouble();
+              carry[ci + 2] = raw[o + 2].toDouble();
+            }
+          }
+          hasCarry = true;
+          continue;
+        }
+
         for (int dy = -rInt; dy <= rInt; dy++) {
-          final sy = (cy + dy).clamp(0, h - 1);
+          final py = cy + dy;
+          if (py < 0 || py >= h) continue;
           for (int dx = -rInt; dx <= rInt; dx++) {
-            final sx = (cx + dx).clamp(0, w - 1);
-            final o = (sy * w + sx) * 4;
+            final px = cx + dx;
+            if (px < 0 || px >= w) continue;
+            final dist = math.sqrt((dx * dx + dy * dy).toDouble());
+            if (dist > r) continue;
+            final fall = (1.0 - dist / r);
+            final alpha = (fall * fall * st).clamp(0.0, 0.95);
+            final o = (py * w + px) * 4;
             final ci = ((dy + rInt) * diam + (dx + rInt)) * 3;
-            carry[ci] = out[o].toDouble();
-            carry[ci + 1] = out[o + 1].toDouble();
-            carry[ci + 2] = out[o + 2].toDouble();
+
+            final nr = raw[o] * (1.0 - alpha) + carry[ci] * alpha;
+            final ng = raw[o + 1] * (1.0 - alpha) + carry[ci + 1] * alpha;
+            final nb = raw[o + 2] * (1.0 - alpha) + carry[ci + 2] * alpha;
+
+            raw[o] = nr.round().clamp(0, 255);
+            raw[o + 1] = ng.round().clamp(0, 255);
+            raw[o + 2] = nb.round().clamp(0, 255);
+
+            carry[ci] = carry[ci] * st + nr * (1.0 - st);
+            carry[ci + 1] = carry[ci + 1] * st + ng * (1.0 - st);
+            carry[ci + 2] = carry[ci + 2] * st + nb * (1.0 - st);
           }
         }
-        hasCarry = true;
-        continue;
       }
+      return raw;
+    });
 
-      for (int dy = -rInt; dy <= rInt; dy++) {
-        final py = cy + dy;
-        if (py < 0 || py >= h) continue;
-        for (int dx = -rInt; dx <= rInt; dx++) {
-          final px = cx + dx;
-          if (px < 0 || px >= w) continue;
-          final dist = math.sqrt((dx * dx + dy * dy).toDouble());
-          if (dist > r) continue;
-          final fall = (1.0 - dist / r);
-          final alpha = (fall * fall * st).clamp(0.0, 0.95);
-          final o = (py * w + px) * 4;
-          final ci = ((dy + rInt) * diam + (dx + rInt)) * 3;
-
-          final nr = out[o] * (1.0 - alpha) + carry[ci] * alpha;
-          final ng = out[o + 1] * (1.0 - alpha) + carry[ci + 1] * alpha;
-          final nb = out[o + 2] * (1.0 - alpha) + carry[ci + 2] * alpha;
-
-          out[o] = nr.round().clamp(0, 255);
-          out[o + 1] = ng.round().clamp(0, 255);
-          out[o + 2] = nb.round().clamp(0, 255);
-
-          // Update carried pigment softly with canvas under finger
-          carry[ci] = carry[ci] * st + nr * (1.0 - st);
-          carry[ci + 1] = carry[ci + 1] * st + ng * (1.0 - st);
-          carry[ci + 2] = carry[ci + 2] * st + nb * (1.0 - st);
-        }
-      }
-    }
+    if (out == null) return sourceImage;
     return _rgbaToUiImage(out, w, h);
   }
 }

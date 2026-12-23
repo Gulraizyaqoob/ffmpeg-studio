@@ -2,6 +2,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -500,6 +501,9 @@ class PsLayer {
   int cachedMaskH = 0;
 
   void invalidateMaskCache() {
+    try {
+      cachedMaskImage?.dispose();
+    } catch (_) {}
     cachedMaskImage = null;
     cachedMaskStrokeCount = -1;
   }
@@ -553,11 +557,14 @@ class PsLayer {
   double textBgOpacity;
   double textBgRadius;
 
-  // Gradient Layer Properties (Full Photoshop 5-Style Gradient!)
+  // Gradient Layer Properties (Full Photoshop 5-Style Multi-Stop Gradient!)
   Color gradColor1;
   Color gradColor2;
   bool gradHasMidColor;
   Color gradMidColor;
+  /// Optional unlimited Photoshop multi-stop gradient colors & stops (0.0..1.0)
+  List<Color> gradColors;
+  List<double> gradStops;
   /// 'linear' | 'radial' | 'angle' | 'reflected' | 'diamond'
   String gradStyle;
   bool gradReverse;
@@ -709,6 +716,8 @@ class PsLayer {
     this.gradColor2 = const Color(0xFFA855F7),
     this.gradHasMidColor = false,
     this.gradMidColor = const Color(0xFF3B82F6),
+    List<Color>? gradColors,
+    List<double>? gradStops,
     this.gradStyle = 'linear',
     this.gradReverse = false,
     this.gradIsRadial = false,
@@ -757,7 +766,9 @@ class PsLayer {
     this.adjColor = const Color(0xFF3B82F6),
     List<Offset>? perspectiveCorners,
     List<PsLayer>? smartChildren,
-  })  : paintStrokes = paintStrokes ?? [],
+  })  : gradColors = gradColors ?? [],
+        gradStops = gradStops ?? [],
+        paintStrokes = paintStrokes ?? [],
         maskStrokes = maskStrokes ?? [],
         customPolygonPts = customPolygonPts ?? [],
         perspectiveCorners = perspectiveCorners == null
@@ -765,9 +776,15 @@ class PsLayer {
             : List<Offset>.from(perspectiveCorners),
         smartChildren = smartChildren ?? [];
 
-  PsLayer copy() => PsLayer(
-        id: id,
-        name: name,
+  PsLayer copy({
+    String? newId,
+    String? newName,
+    double dx = 0.0,
+    double dy = 0.0,
+  }) =>
+      PsLayer(
+        id: newId ?? id,
+        name: newName ?? name,
         type: type,
         visible: visible,
         locked: locked,
@@ -776,8 +793,8 @@ class PsLayer {
         clippedToBelow: clippedToBelow,
         groupId: groupId,
         groupExpanded: groupExpanded,
-        x: x,
-        y: y,
+        x: x + dx,
+        y: y + dy,
         width: width,
         height: height,
         scale: scale,
@@ -841,6 +858,8 @@ class PsLayer {
         gradColor2: gradColor2,
         gradHasMidColor: gradHasMidColor,
         gradMidColor: gradMidColor,
+        gradColors: List<Color>.from(gradColors),
+        gradStops: List<double>.from(gradStops),
         gradStyle: gradStyle,
         gradReverse: gradReverse,
         gradIsRadial: gradIsRadial,
@@ -930,6 +949,21 @@ class _PsHistorySnapshot {
   final double shadows;
   final double vignette;
   final double sharpen;
+  final double dehaze;
+  final double noiseReduction;
+  final double filmGrain;
+  final double bloomStrength;
+  final double halationStrength;
+  final bool relightEnabled;
+  final double relightX;
+  final double relightY;
+  final Color relightColor;
+  final double relightIntensity;
+  final double relightSpread;
+  final List<double> curveMaster;
+  final List<double> curveR;
+  final List<double> curveG;
+  final List<double> curveB;
   final String? selectedLutId;
   final String? customLutPath;
   final List<double>? activeLutMatrix;
@@ -963,6 +997,21 @@ class _PsHistorySnapshot {
     required this.shadows,
     required this.vignette,
     required this.sharpen,
+    required this.dehaze,
+    required this.noiseReduction,
+    required this.filmGrain,
+    required this.bloomStrength,
+    required this.halationStrength,
+    required this.relightEnabled,
+    required this.relightX,
+    required this.relightY,
+    required this.relightColor,
+    required this.relightIntensity,
+    required this.relightSpread,
+    required this.curveMaster,
+    required this.curveR,
+    required this.curveG,
+    required this.curveB,
     required this.selectedLutId,
     required this.customLutPath,
     required this.activeLutMatrix,
@@ -1967,6 +2016,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   PsTool _lastPathSelSubTool = PsTool.pathSelect;
   bool _showPathSelFlyout = false;
   Offset? _pathMoveLastDocPt;
+  final Set<int> _penSelectedNodeIndices = <int>{};
+  Offset? _directSelMarqueeStart;
+  Offset? _directSelMarqueeEnd;
+  Offset? _directDragLastDocPt;
+  final GlobalKey _workspaceStackKey = GlobalKey();
+  double _flyoutTopY = 28.0;
   PsTool _lastTextSubTool = PsTool.text;
   bool _showTextFlyout = false;
   bool _showShapeFlyout = false;
@@ -2005,13 +2060,16 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   ({bool isHorizontal, int index})? _draggingGuide;
   static const double _rulerThickness = 10.0;
 
-  // Interactive Gradient Drag State & Photoshop Defaults
+  // Interactive Gradient Drag State & Photoshop Unlimited Multi-Stop Defaults
   Offset? _gradDragStart;
   Offset? _gradDragEnd;
   String _newGradStyle = 'linear'; // 'linear' | 'radial' | 'angle' | 'reflected' | 'diamond'
   bool _newGradReverse = false;
   bool _newGradHasMid = false;
   Color _newGradMidColor = const Color(0xFF3B82F6);
+  List<Color> _newGradColors = [const Color(0xFF06B6D4), const Color(0xFFA855F7)];
+  List<double> _newGradStops = [0.0, 1.0];
+  int _selectedGradStopIdx = 0;
   double _newGradAngleDeg = 135.0;
 
   // Interactive 4-Side Crop State (0..1 fractions)
@@ -2200,7 +2258,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   bool _onGlobalHardwareKey(KeyEvent event) {
     final nowAlt = HardwareKeyboard.instance.isAltPressed;
-    final nowShift = HardwareKeyboard.instance.isShiftPressed || nowAlt;
+    final nowShift = HardwareKeyboard.instance.isShiftPressed;
     if (mounted && (nowAlt != _altHeld || nowShift != _shiftHeld)) {
       setState(() {
         _altHeld = nowAlt;
@@ -2222,6 +2280,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _recordedActions = PsActionStorage.loadActions();
     // Prewarm brush sprite tip for instant first-frame GPU/Skia drawAtlas!
     _PsBrushSpriteCache.prewarm(_brushHardness);
+    // Prune stale >24h temporary files asynchronously to prevent disk bloat
+    Future.microtask(_pruneStaleTempFiles);
 
     // Check for unsaved crash / power-cut auto-save recovery snapshot!
     _hasImageAutosaveRecovery = ProjectRecoveryService.hasImageAutosave();
@@ -2259,9 +2319,65 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
   }
 
+  Future<void> _pruneStaleTempFiles() async {
+    try {
+      final cutoff = DateTime.now().subtract(const Duration(hours: 24));
+      final sysTmp = Directory.systemTemp;
+      for (final ent in sysTmp.listSync(followLinks: false)) {
+        if (ent is File) {
+          final name = p.basename(ent.path);
+          if (name.startsWith('ps_') && ent.lastModifiedSync().isBefore(cutoff)) {
+            try { ent.deleteSync(); } catch (_) {}
+          }
+        }
+      }
+      for (final sub in const ['studio_stock_downloads', 'studio_ai_img']) {
+        final d = Directory(p.join(sysTmp.path, sub));
+        if (!d.existsSync()) continue;
+        for (final ent in d.listSync(followLinks: false)) {
+          if (ent is File && ent.lastModifiedSync().isBefore(cutoff)) {
+            try { ent.deleteSync(); } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  void _disposeWandResult() {
+    final w = _wandResult;
+    if (w != null) {
+      try { w.maskImage.dispose(); } catch (_) {}
+      try { w.overlayImage.dispose(); } catch (_) {}
+      _wandResult = null;
+    }
+  }
+
+  void _clearAllSelectionStates() {
+    _selectionPath = null;
+    _selectionRect = null;
+    _marqueeAnchor = null;
+    _selectionInverted = false;
+    _lassoPoints.clear();
+    _lassoClosed = false;
+    _penNodes.clear();
+    _penPathClosed = false;
+    _penEditingShapeLayerId = null;
+    _penSelectedNodeIdx = null;
+    _penSelectedNodeIndices.clear();
+    _penDraggingNodeIdx = null;
+    _penHoverClosesPath = false;
+    _disposeWandResult();
+  }
+
   @override
   void dispose() {
     _autosaveTimer?.cancel();
+    _disposeWandResult();
+    try { _beforeCompareImage?.dispose(); } catch (_) {}
+    _beforeCompareImage = null;
+    for (final l in _layers) {
+      l.invalidateMaskCache();
+    }
     _lifecycleListener.dispose();
     HardwareKeyboard.instance.removeHandler(_onGlobalHardwareKey);
     _textEditCtrl.dispose();
@@ -2324,6 +2440,21 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         shadows: _shadows,
         vignette: _vignette,
         sharpen: _sharpen,
+        dehaze: _dehaze,
+        noiseReduction: _noiseReduction,
+        filmGrain: _filmGrain,
+        bloomStrength: _bloomStrength,
+        halationStrength: _halationStrength,
+        relightEnabled: _relightEnabled,
+        relightX: _relightX,
+        relightY: _relightY,
+        relightColor: _relightColor,
+        relightIntensity: _relightIntensity,
+        relightSpread: _relightSpread,
+        curveMaster: List<double>.from(_curveMaster),
+        curveR: List<double>.from(_curveR),
+        curveG: List<double>.from(_curveG),
+        curveB: List<double>.from(_curveB),
         selectedLutId: _selectedLutId,
         customLutPath: _customLutPath,
         activeLutMatrix: _activeLutMatrix == null
@@ -2357,53 +2488,75 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _lastTextUndoMs = now;
   }
 
+  void _applyHistoryFieldsSilent(_PsHistorySnapshot snap) {
+    _hasUnsavedChanges = true;
+    _docWidth = snap.docWidth;
+    _docHeight = snap.docHeight;
+    for (final oldL in _layers) {
+      oldL.invalidateMaskCache();
+    }
+    _layers
+      ..clear()
+      ..addAll(snap.layers.map((l) => l.copy()));
+    _selectedLayerId = snap.selectedLayerId;
+    _selectedLayerIds
+      ..clear()
+      ..addAll(snap.selectedLayerIds.isNotEmpty
+          ? snap.selectedLayerIds
+          : (snap.selectedLayerId != null ? [snap.selectedLayerId!] : const []));
+    _layerSelectionAnchorId = snap.selectedLayerId;
+    _editingMask = snap.editingMask;
+    _canvasBgMode = snap.canvasBgMode;
+    _canvasBgColor1 = snap.canvasBgColor1;
+    _canvasBgColor2 = snap.canvasBgColor2;
+    _canvasBgBlur = snap.canvasBgBlur;
+    _brightness = snap.brightness;
+    _contrast = snap.contrast;
+    _saturation = snap.saturation;
+    _warmth = snap.warmth;
+    _highlights = snap.highlights;
+    _shadows = snap.shadows;
+    _vignette = snap.vignette;
+    _sharpen = snap.sharpen;
+    _dehaze = snap.dehaze;
+    _noiseReduction = snap.noiseReduction;
+    _filmGrain = snap.filmGrain;
+    _bloomStrength = snap.bloomStrength;
+    _halationStrength = snap.halationStrength;
+    _relightEnabled = snap.relightEnabled;
+    _relightX = snap.relightX;
+    _relightY = snap.relightY;
+    _relightColor = snap.relightColor;
+    _relightIntensity = snap.relightIntensity;
+    _relightSpread = snap.relightSpread;
+    _curveMaster = List<double>.from(snap.curveMaster);
+    _curveR = List<double>.from(snap.curveR);
+    _curveG = List<double>.from(snap.curveG);
+    _curveB = List<double>.from(snap.curveB);
+    _selectedLutId = snap.selectedLutId;
+    _customLutPath = snap.customLutPath;
+    _activeLutMatrix = snap.activeLutMatrix == null
+        ? null
+        : List<double>.from(snap.activeLutMatrix!);
+    _lutIntensity = snap.lutIntensity;
+    _hGuides
+      ..clear()
+      ..addAll(snap.hGuides);
+    _vGuides
+      ..clear()
+      ..addAll(snap.vGuides);
+    _cropTop = snap.cropTop;
+    _cropBottom = snap.cropBottom;
+    _cropLeft = snap.cropLeft;
+    _cropRight = snap.cropRight;
+    _cropAspectLock = snap.cropAspectLock;
+  }
+
   void _restoreHistory(_PsHistorySnapshot snap) {
     setState(() {
-      _hasUnsavedChanges = true;
-      _docWidth = snap.docWidth;
-      _docHeight = snap.docHeight;
+      _applyHistoryFieldsSilent(snap);
       _customWCtrl.text = '$_docWidth';
       _customHCtrl.text = '$_docHeight';
-      _layers
-        ..clear()
-        ..addAll(snap.layers.map((l) => l.copy()));
-      _selectedLayerId = snap.selectedLayerId;
-      _selectedLayerIds
-        ..clear()
-        ..addAll(snap.selectedLayerIds.isNotEmpty
-            ? snap.selectedLayerIds
-            : (snap.selectedLayerId != null ? [snap.selectedLayerId!] : const []));
-      _layerSelectionAnchorId = snap.selectedLayerId;
-      _editingMask = snap.editingMask;
-      _canvasBgMode = snap.canvasBgMode;
-      _canvasBgColor1 = snap.canvasBgColor1;
-      _canvasBgColor2 = snap.canvasBgColor2;
-      _canvasBgBlur = snap.canvasBgBlur;
-      _brightness = snap.brightness;
-      _contrast = snap.contrast;
-      _saturation = snap.saturation;
-      _warmth = snap.warmth;
-      _highlights = snap.highlights;
-      _shadows = snap.shadows;
-      _vignette = snap.vignette;
-      _sharpen = snap.sharpen;
-      _selectedLutId = snap.selectedLutId;
-      _customLutPath = snap.customLutPath;
-      _activeLutMatrix = snap.activeLutMatrix == null
-          ? null
-          : List<double>.from(snap.activeLutMatrix!);
-      _lutIntensity = snap.lutIntensity;
-      _hGuides
-        ..clear()
-        ..addAll(snap.hGuides);
-      _vGuides
-        ..clear()
-        ..addAll(snap.vGuides);
-      _cropTop = snap.cropTop;
-      _cropBottom = snap.cropBottom;
-      _cropLeft = snap.cropLeft;
-      _cropRight = snap.cropRight;
-      _cropAspectLock = snap.cropAspectLock;
       final sel = _selectedLayer;
       if (sel != null && sel.type == 'text') {
         _textEditCtrl.text = sel.text;
@@ -2438,7 +2591,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _setStatus('Redo "${next.label}" (${_undoStack.length}/$_maxHistorySteps)');
   }
 
-  /// Jumps directly to ANY state in the 100-Step History Panel (backward or forward!)
+  /// Jumps directly to ANY state in the History Panel (backward or forward!) without state corruption
   void _jumpToHistoryIndex(int targetIndex) {
     final curIdx = _undoStack.length;
     if (targetIndex == curIdx) return;
@@ -2450,27 +2603,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         if (i == stepsBack - 1) {
           _restoreHistory(prev);
         } else {
-          // Fast silent restore for intermediate steps
-          _layers
-            ..clear()
-            ..addAll(prev.layers.map((l) => l.copy()));
-          _docWidth = prev.docWidth;
-          _docHeight = prev.docHeight;
-          _selectedLayerId = prev.selectedLayerId;
-          _editingMask = prev.editingMask;
-          _canvasBgMode = prev.canvasBgMode;
-          _canvasBgColor1 = prev.canvasBgColor1;
-          _canvasBgColor2 = prev.canvasBgColor2;
-          _brightness = prev.brightness;
-          _contrast = prev.contrast;
-          _saturation = prev.saturation;
-          _warmth = prev.warmth;
-          _highlights = prev.highlights;
-          _shadows = prev.shadows;
-          _vignette = prev.vignette;
-          _sharpen = prev.sharpen;
-          _selectedLutId = prev.selectedLutId;
-          _lutIntensity = prev.lutIntensity;
+          _applyHistoryFieldsSilent(prev);
         }
       }
       _setStatus('Jumped back to History Step #$targetIndex');
@@ -2482,26 +2615,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         if (i == stepsFwd - 1) {
           _restoreHistory(next);
         } else {
-          _layers
-            ..clear()
-            ..addAll(next.layers.map((l) => l.copy()));
-          _docWidth = next.docWidth;
-          _docHeight = next.docHeight;
-          _selectedLayerId = next.selectedLayerId;
-          _editingMask = next.editingMask;
-          _canvasBgMode = next.canvasBgMode;
-          _canvasBgColor1 = next.canvasBgColor1;
-          _canvasBgColor2 = next.canvasBgColor2;
-          _brightness = next.brightness;
-          _contrast = next.contrast;
-          _saturation = next.saturation;
-          _warmth = next.warmth;
-          _highlights = next.highlights;
-          _shadows = next.shadows;
-          _vignette = next.vignette;
-          _sharpen = next.sharpen;
-          _selectedLutId = next.selectedLutId;
-          _lutIntensity = next.lutIntensity;
+          _applyHistoryFieldsSilent(next);
         }
       }
       _setStatus('Jumped forward to History Step #$targetIndex');
@@ -2555,6 +2669,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       }
       if (layer.maskStrokes.length == strokeCount &&
           layer.maskInverted == inverted) {
+        try {
+          layer.cachedMaskImage?.dispose();
+        } catch (_) {}
         layer.cachedMaskImage = baked;
         layer.cachedMaskStrokeCount = strokeCount;
         layer.cachedMaskInverted = inverted;
@@ -4602,10 +4719,16 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       width: _docWidth.toDouble(),
       height: _docHeight.toDouble(),
       opacity: 1.0,
-      gradColor1: c1 ?? _activeColor,
-      gradColor2: c2 ?? _secondaryColor,
+      gradColor1: c1 ?? (_newGradColors.isNotEmpty ? _newGradColors.first : _activeColor),
+      gradColor2: c2 ?? (_newGradColors.length >= 2 ? _newGradColors.last : _secondaryColor),
       gradHasMidColor: hasMid ?? _newGradHasMid,
       gradMidColor: cMid ?? _newGradMidColor,
+      gradColors: (c1 != null && c2 != null)
+          ? (cMid != null ? [c1, cMid, c2] : [c1, c2])
+          : List<Color>.from(_newGradColors),
+      gradStops: (c1 != null && c2 != null)
+          ? (cMid != null ? [0.0, 0.5, 1.0] : [0.0, 1.0])
+          : List<double>.from(_newGradStops),
       gradStyle: st,
       gradReverse: _newGradReverse,
       gradIsRadial: st == 'radial',
@@ -4797,7 +4920,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _selectionInverted = false;
       _lassoPoints.clear();
       _lassoClosed = false;
-      _wandResult = null;
+      _disposeWandResult();
       _penNodes.clear();
       _penPathClosed = false;
       _penEditingShapeLayerId = null;
@@ -5578,20 +5701,34 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     final newW = (_docWidth * (1.0 - l - r)).round().clamp(64, 4096);
     final newH = (_docHeight * (1.0 - t - b)).round().clamp(64, 4096);
 
+    PsStroke shiftStroke(PsStroke st, double sx, double sy) => PsStroke(
+          points: st.points.map((pt) => Offset(pt.dx + sx, pt.dy + sy)).toList(),
+          color: st.color,
+          size: st.size,
+          opacity: st.opacity,
+          hardness: st.hardness,
+          flow: st.flow,
+          feather: st.feather,
+          isEraser: st.isEraser,
+          isReveal: st.isReveal,
+          isFilledShape: st.isFilledShape,
+          isEllipse: st.isEllipse,
+          customPath: st.customPath?.shift(Offset(sx, sy)),
+        );
+
     setState(() {
       for (final layer in _layers) {
         layer.x -= offX;
         layer.y -= offY;
-        for (final st in layer.paintStrokes) {
-          for (int i = 0; i < st.points.length; i++) {
-            st.points[i] = Offset(st.points[i].dx - offX, st.points[i].dy - offY);
-          }
-        }
-        for (final st in layer.maskStrokes) {
-          for (int i = 0; i < st.points.length; i++) {
-            st.points[i] = Offset(st.points[i].dx - offX, st.points[i].dy - offY);
-          }
-        }
+        layer.paintStrokes = layer.paintStrokes.map((st) => shiftStroke(st, -offX, -offY)).toList();
+        layer.maskStrokes = layer.maskStrokes.map((st) => shiftStroke(st, -offX, -offY)).toList();
+        layer.invalidateMaskCache();
+      }
+      for (int i = 0; i < _hGuides.length; i++) {
+        _hGuides[i] -= offY;
+      }
+      for (int i = 0; i < _vGuides.length; i++) {
+        _vGuides[i] -= offX;
       }
       _docWidth = newW;
       _docHeight = newH;
@@ -5610,10 +5747,37 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _pushUndo();
     final dx = (safeW - _docWidth) / 2.0;
     final dy = (safeH - _docHeight) / 2.0;
+    PsStroke shiftStroke(PsStroke st, double sx, double sy) => PsStroke(
+          points: st.points.map((pt) => Offset(pt.dx + sx, pt.dy + sy)).toList(),
+          color: st.color,
+          size: st.size,
+          opacity: st.opacity,
+          hardness: st.hardness,
+          flow: st.flow,
+          feather: st.feather,
+          isEraser: st.isEraser,
+          isReveal: st.isReveal,
+          isFilledShape: st.isFilledShape,
+          isEllipse: st.isEllipse,
+          customPath: st.customPath?.shift(Offset(sx, sy)),
+        );
     setState(() {
       for (final layer in _layers) {
         layer.x += dx;
         layer.y += dy;
+        if (layer.paintStrokes.isNotEmpty) {
+          layer.paintStrokes = layer.paintStrokes.map((st) => shiftStroke(st, dx, dy)).toList();
+        }
+        if (layer.maskStrokes.isNotEmpty) {
+          layer.maskStrokes = layer.maskStrokes.map((st) => shiftStroke(st, dx, dy)).toList();
+        }
+        layer.invalidateMaskCache();
+      }
+      for (int i = 0; i < _hGuides.length; i++) {
+        _hGuides[i] += dy;
+      }
+      for (int i = 0; i < _vGuides.length; i++) {
+        _vGuides[i] += dx;
       }
       _docWidth = safeW;
       _docHeight = safeH;
@@ -6046,7 +6210,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         includeGlobalColorGrade: !layerOnly,
       );
       final needsFfmpegPost =
-          fmt != 'png' || _sharpen > 0.02 || _layers.any((l) => l.spillClean > 0.02);
+          fmt != 'png' ||
+          _sharpen > 0.02 ||
+          (!layerOnly && _noiseReduction > 0.02) ||
+          _layers.any((l) => l.spillClean > 0.02);
 
       if (!needsFfmpegPost) {
         await File(outPath).writeAsBytes(pngBytes, flush: true);
@@ -6057,6 +6224,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         );
         await File(tmpPng).writeAsBytes(pngBytes, flush: true);
         final vfParts = <String>[];
+        if (!layerOnly && _noiseReduction > 0.02) {
+          final nrLuma = (_noiseReduction * 7.5).toStringAsFixed(2);
+          final nrChroma = (_noiseReduction * 5.0).toStringAsFixed(2);
+          vfParts.add('hqdn3d=$nrLuma:$nrChroma:0:0');
+        }
         if (!layerOnly && _sharpen > 0.02) {
           final amt = (_sharpen * 1.6).toStringAsFixed(2);
           vfParts.add('unsharp=5:5:$amt:5:5:0.0');
@@ -6152,7 +6324,13 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
     int doneCount = 0;
     String? lastSaved;
+    ui.Image? sharedLogoImg;
     try {
+      if (_batchApplyWatermark &&
+          _batchWatermarkLogoPath != null &&
+          File(_batchWatermarkLogoPath!).existsSync()) {
+        sharedLogoImg = await _decodeFileToUiImage(_batchWatermarkLogoPath!);
+      }
       for (int i = 0; i < _batchImagePaths.length; i++) {
         final src = _batchImagePaths[i];
         if (!File(src).existsSync()) continue;
@@ -6198,24 +6376,20 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         ];
 
         if (_batchApplyWatermark) {
-          if (_batchWatermarkLogoPath != null &&
-              File(_batchWatermarkLogoPath!).existsSync()) {
-            final logoImg = await _decodeFileToUiImage(_batchWatermarkLogoPath!);
-            if (logoImg != null) {
-              final lw = (tw * 0.16).clamp(60.0, 360.0);
-              final lh = lw * (logoImg.height / math.max(1, logoImg.width));
-              batchLayers.add(PsLayer(
-                id: 'b_wm',
-                name: 'Logo',
-                type: 'image',
-                x: tw - lw / 2 - 36,
-                y: th - lh / 2 - 36,
-                width: lw,
-                height: lh,
-                opacity: 0.78,
-                decodedImage: logoImg,
-              ));
-            }
+          if (sharedLogoImg != null) {
+            final lw = (tw * 0.16).clamp(60.0, 360.0);
+            final lh = lw * (sharedLogoImg.height / math.max(1, sharedLogoImg.width));
+            batchLayers.add(PsLayer(
+              id: 'b_wm',
+              name: 'Logo',
+              type: 'image',
+              x: tw - lw / 2 - 36,
+              y: th - lh / 2 - 36,
+              width: lw,
+              height: lh,
+              opacity: 0.78,
+              decodedImage: sharedLogoImg,
+            ));
           } else if (_batchWatermarkText.trim().isNotEmpty) {
             batchLayers.add(PsLayer(
               id: 'b_wmt',
@@ -6315,6 +6489,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     } catch (e) {
       _setStatus('Batch Error: $e');
     } finally {
+      try { sharedLogoImg?.dispose(); } catch (_) {}
       if (mounted) setState(() => _isBusy = false);
     }
   }
@@ -6575,6 +6750,21 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       'shadows': _shadows,
       'vignette': _vignette,
       'sharpen': _sharpen,
+      'dehaze': _dehaze,
+      'noiseReduction': _noiseReduction,
+      'filmGrain': _filmGrain,
+      'bloomStrength': _bloomStrength,
+      'halationStrength': _halationStrength,
+      'relightEnabled': _relightEnabled,
+      'relightX': _relightX,
+      'relightY': _relightY,
+      'relightColor': _relightColor.value,
+      'relightIntensity': _relightIntensity,
+      'relightSpread': _relightSpread,
+      'curveMaster': List<double>.from(_curveMaster),
+      'curveR': List<double>.from(_curveR),
+      'curveG': List<double>.from(_curveG),
+      'curveB': List<double>.from(_curveB),
       'selectedLutId': _selectedLutId,
       'customLutPath': _customLutPath,
       'lutIntensity': _lutIntensity,
@@ -6758,6 +6948,27 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _shadows = (raw['shadows'] as num?)?.toDouble() ?? 0.0;
         _vignette = (raw['vignette'] as num?)?.toDouble() ?? 0.0;
         _sharpen = (raw['sharpen'] as num?)?.toDouble() ?? 0.0;
+        _dehaze = (raw['dehaze'] as num?)?.toDouble() ?? 0.0;
+        _noiseReduction = (raw['noiseReduction'] as num?)?.toDouble() ?? 0.0;
+        _filmGrain = (raw['filmGrain'] as num?)?.toDouble() ?? 0.0;
+        _bloomStrength = (raw['bloomStrength'] as num?)?.toDouble() ?? 0.0;
+        _halationStrength = (raw['halationStrength'] as num?)?.toDouble() ?? 0.0;
+        _relightEnabled = raw['relightEnabled'] == true;
+        _relightX = (raw['relightX'] as num?)?.toDouble() ?? 0.50;
+        _relightY = (raw['relightY'] as num?)?.toDouble() ?? 0.30;
+        _relightColor = Color((raw['relightColor'] as num?)?.toInt() ?? 0xFFFFD166);
+        _relightIntensity = (raw['relightIntensity'] as num?)?.toDouble() ?? 0.45;
+        _relightSpread = (raw['relightSpread'] as num?)?.toDouble() ?? 0.55;
+        List<double> loadCurve(dynamic v) {
+          if (v is List && v.length == 5) {
+            return v.map((e) => (e is num ? e.toDouble() : 0.5).clamp(0.0, 1.0)).toList();
+          }
+          return [0.0, 0.25, 0.50, 0.75, 1.0];
+        }
+        _curveMaster = loadCurve(raw['curveMaster']);
+        _curveR = loadCurve(raw['curveR']);
+        _curveG = loadCurve(raw['curveG']);
+        _curveB = loadCurve(raw['curveB']);
         _selectedLutId = loadedLutId;
         _customLutPath = loadedLutPath;
         _activeLutMatrix = loadedLutMat;
@@ -7365,6 +7576,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       );
       if (mounted) {
         setState(() {
+          _disposeWandResult();
           _wandResult = res;
           _selectionRect = res?.docBounds;
           _statusText = res == null
@@ -8485,8 +8697,33 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _lastArrowUndoMs = now;
   }
 
-  /// Nudges ALL selected unlocked layers (or unlinked mask) by (dx, dy) via Keyboard Arrow keys!
+  /// Nudges ALL selected Direct Selection anchor points OR selected unlocked layers by (dx, dy) via Arrow keys!
   bool _nudgeSelectedLayersByArrow(double dx, double dy) {
+    if ((_activeTool == PsTool.directSelect ||
+            _activeTool == PsTool.pen ||
+            _activeTool == PsTool.curvature) &&
+        _penNodes.isNotEmpty) {
+      final targets = <int>{..._penSelectedNodeIndices};
+      if (targets.isEmpty && _penSelectedNodeIdx != null) {
+        targets.add(_penSelectedNodeIdx!);
+      }
+      if (targets.isNotEmpty) {
+        _pushDebouncedArrowUndo('Nudge Anchor Point(s)');
+        setState(() {
+          for (final idx in targets) {
+            if (idx >= 0 && idx < _penNodes.length) {
+              _penNodes[idx].pos =
+                  Offset(_penNodes[idx].pos.dx + dx, _penNodes[idx].pos.dy + dy);
+            }
+          }
+          _syncPenNodesToEditingShapeLayer();
+          _statusText =
+              'Nudged ${targets.length} anchor point(s) (${dx.round()}px, ${dy.round()}px • Shift+Arrow = 10px)';
+        });
+        _scheduleCanvasTick();
+        return true;
+      }
+    }
     final ids = <String>{..._selectedLayerIds};
     if (ids.isEmpty && _selectedLayerId != null) {
       ids.add(_selectedLayerId!);
@@ -8871,28 +9108,54 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       final hitR = (16.0 / _zoom).clamp(8.0, 36.0);
 
       if (_activeTool == PsTool.directSelect) {
+        final isShift = HardwareKeyboard.instance.isShiftPressed;
         // 1. Check if grabbing an existing anchor point on active path
         for (int i = 0; i < _penNodes.length; i++) {
           if ((_penNodes[i].pos - docPt).distance <= hitR) {
-            _pushUndo('Move Anchor Point');
+            _pushUndo('Move Anchor Point(s)');
             setState(() {
+              if (isShift) {
+                if (_penSelectedNodeIndices.contains(i)) {
+                  _penSelectedNodeIndices.remove(i);
+                } else {
+                  _penSelectedNodeIndices.add(i);
+                }
+              } else if (!_penSelectedNodeIndices.contains(i)) {
+                _penSelectedNodeIndices
+                  ..clear()
+                  ..add(i);
+              }
               _penSelectedNodeIdx = i;
               _penDraggingNodeIdx = i;
+              _directDragLastDocPt = docPt;
               _penDraggingNewHandle = false;
-              _statusText = 'Direct Selection: Moving Anchor #${i + 1}';
+              _statusText =
+                  'Direct Selection: Moving ${_penSelectedNodeIndices.length} anchor(s) (Use Arrow keys ↑↓←→ to nudge!)';
             });
+            _scheduleCanvasTick();
             return;
           }
         }
-        // 2. Otherwise click any Vector Shape Layer to load its editable anchors immediately!
+        // 2. If anchors exist, dragging on canvas starts Multi-Anchor Marquee Box!
+        if (_penNodes.isNotEmpty) {
+          setState(() {
+            _directSelMarqueeStart = d.localPosition;
+            _directSelMarqueeEnd = d.localPosition;
+            if (!isShift) _penSelectedNodeIndices.clear();
+          });
+          _scheduleCanvasTick();
+          return;
+        }
+        // 3. Otherwise click any Vector Shape Layer to load its editable anchors immediately!
         final hitShp = _hitTestLayer(docPt);
         if (hitShp != null && hitShp.type == 'shape' && !hitShp.locked) {
           _pushUndo('Direct Edit Shape Anchors');
           if (_loadShapeLayerIntoCurvatureNodes(hitShp)) {
             setState(() {
               _setSingleLayerSelection(hitShp.id);
+              _penSelectedNodeIndices.clear();
               _statusText =
-                  'Direct Selection: Loaded ${_penNodes.length} anchors of "${hitShp.name}" — drag any anchor!';
+                  'Direct Selection: Loaded ${_penNodes.length} anchors — Drag box to select multiple anchors or click one!';
             });
             _scheduleCanvasTick();
           }
@@ -9331,6 +9594,29 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return;
     }
 
+    if (_activeTool == PsTool.directSelect && _directSelMarqueeStart != null) {
+      final docA = _screenToDoc(_directSelMarqueeStart!);
+      final box = Rect.fromPoints(docA, docPt);
+      setState(() {
+        _directSelMarqueeEnd = d.localPosition;
+        if (!HardwareKeyboard.instance.isShiftPressed) {
+          _penSelectedNodeIndices.clear();
+        }
+        for (int i = 0; i < _penNodes.length; i++) {
+          if (box.contains(_penNodes[i].pos)) {
+            _penSelectedNodeIndices.add(i);
+          }
+        }
+        _penSelectedNodeIdx = _penSelectedNodeIndices.isNotEmpty
+            ? _penSelectedNodeIndices.last
+            : null;
+        _statusText =
+            'Direct Selection: ${_penSelectedNodeIndices.length} anchor(s) selected — Drag any selected anchor or press Arrow keys (↑↓←→)!';
+      });
+      _scheduleCanvasTick();
+      return;
+    }
+
     if ((_activeTool == PsTool.pen ||
             _activeTool == PsTool.curvature ||
             _activeTool == PsTool.directSelect) &&
@@ -9338,16 +9624,29 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _penDraggingNodeIdx! < _penNodes.length) {
       final idx = _penDraggingNodeIdx!;
       setState(() {
-        final node = _penNodes[idx];
-        if (_penDraggingNewHandle) {
-          final delta = docPt - node.pos;
-          if (delta.distance > 4.0) {
-            node.handleOut = delta;
-            node.handleIn = -delta;
-            node.isSmooth = true;
+        if (_activeTool == PsTool.directSelect &&
+            _penSelectedNodeIndices.length > 1 &&
+            _directDragLastDocPt != null) {
+          final delta = docPt - _directDragLastDocPt!;
+          _directDragLastDocPt = docPt;
+          for (final si in _penSelectedNodeIndices) {
+            if (si >= 0 && si < _penNodes.length) {
+              _penNodes[si].pos = _penNodes[si].pos + delta;
+            }
           }
         } else {
-          node.pos = docPt;
+          final node = _penNodes[idx];
+          if (_penDraggingNewHandle) {
+            final delta = docPt - node.pos;
+            if (delta.distance > 4.0) {
+              node.handleOut = delta;
+              node.handleIn = -delta;
+              node.isSmooth = true;
+            }
+          } else {
+            node.pos = docPt;
+          }
+          _directDragLastDocPt = docPt;
         }
         _syncPenNodesToEditingShapeLayer();
       });
@@ -9663,6 +9962,15 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _pathMoveLastDocPt = null;
       return;
     }
+    if (_directSelMarqueeStart != null) {
+      setState(() {
+        _directSelMarqueeStart = null;
+        _directSelMarqueeEnd = null;
+      });
+      _scheduleCanvasTick();
+      return;
+    }
+    _directDragLastDocPt = null;
     if (_activeTool == PsTool.lasso && _lassoMode != 'polygonal' && _lassoPoints.length >= 2 && !_lassoClosed) {
       if (_lassoMode == 'brush') {
         // Selection Brush: expand painted stroke into a compound selection path!
@@ -10699,84 +11007,15 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     final sel = _selectedLayer;
     if (sel == null || sel.type == 'group') return;
     _pushUndo('Duplicate Layer');
-    final dup = sel.copy();
-    final copyLayer = PsLayer(
-      id: 'dup_${DateTime.now().microsecondsSinceEpoch}',
-      name: '${dup.name} Copy',
-      type: dup.type,
-      groupId: dup.groupId,
-      x: dup.x + 24,
-      y: dup.y + 24,
-      width: dup.width,
-      height: dup.height,
-      scale: dup.scale,
-      rotationDeg: dup.rotationDeg,
-      flipH: dup.flipH,
-      flipV: dup.flipV,
-      opacity: dup.opacity,
-      blendModeId: dup.blendModeId,
-      imagePath: dup.imagePath,
-      originalImagePath: dup.originalImagePath,
-      decodedImage: dup.decodedImage,
-      paintStrokes: dup.paintStrokes,
-      hasMask: dup.hasMask,
-      maskInverted: dup.maskInverted,
-      maskStrokes: dup.maskStrokes,
-      shapeKind: dup.shapeKind,
-      fillColor: dup.fillColor,
-      hasFill: dup.hasFill,
-      strokeColor: dup.strokeColor,
-      strokeWidth: dup.strokeWidth,
-      cornerRadius: dup.cornerRadius,
-      text: dup.text,
-      fontSize: dup.fontSize,
-      fontFamily: dup.fontFamily,
-      fontDisplayName: dup.fontDisplayName,
-      fontPath: dup.fontPath,
-      fontWeightVal: dup.fontWeightVal,
-      textColor: dup.textColor,
-      appliedTextStyleId: dup.appliedTextStyleId,
-      textHasGradient: dup.textHasGradient,
-      textGradColor1: dup.textGradColor1,
-      textGradColor2: dup.textGradColor2,
-      textGradAngleDeg: dup.textGradAngleDeg,
-      textGlowEnabled: dup.textGlowEnabled,
-      textGlowColor: dup.textGlowColor,
-      textGlowBlur: dup.textGlowBlur,
-      textGlowOpacity: dup.textGlowOpacity,
-      textGlowPasses: dup.textGlowPasses,
-      isBold: dup.isBold,
-      isItalic: dup.isItalic,
-      isUnderline: dup.isUnderline,
-      isStrikethrough: dup.isStrikethrough,
-      isOverline: dup.isOverline,
-      textCase: dup.textCase,
-      lineHeight: dup.lineHeight,
-      letterSpacing: dup.letterSpacing,
-      wordSpacing: dup.wordSpacing,
-      textAlign: dup.textAlign,
-      textHasBg: dup.textHasBg,
-      textBgColor: dup.textBgColor,
-      textBgOpacity: dup.textBgOpacity,
-      textBgRadius: dup.textBgRadius,
-      isRtl: dup.isRtl,
-      isVertical: dup.isVertical,
-      textCurveBend: dup.textCurveBend,
-      gradColor1: dup.gradColor1,
-      gradColor2: dup.gradColor2,
-      gradIsRadial: dup.gradIsRadial,
-      gradStartFrac: dup.gradStartFrac,
-      gradEndFrac: dup.gradEndFrac,
-      dropShadowEnabled: dup.dropShadowEnabled,
-      dropShadowColor: dup.dropShadowColor,
-      dropShadowBlur: dup.dropShadowBlur,
-      dropShadowOffsetX: dup.dropShadowOffsetX,
-      dropShadowOffsetY: dup.dropShadowOffsetY,
-      dropShadowOpacity: dup.dropShadowOpacity,
-      contactShadowEnabled: dup.contactShadowEnabled,
+    final copyLayer = sel.copy(
+      newId: 'dup_${DateTime.now().microsecondsSinceEpoch}',
+      newName: '${sel.name} Copy',
+      dx: 24.0,
+      dy: 24.0,
     );
     setState(() {
       _layers.add(copyLayer);
+      _sanitizeClippingMasks();
       _setSingleLayerSelection(copyLayer.id);
       _statusText = 'Duplicated "${sel.name}"';
     });
@@ -10929,19 +11168,37 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _redo();
         return true;
       case 'edit_delete':
-        if ((_activeTool == PsTool.pen || _activeTool == PsTool.curvature) &&
+        if ((_activeTool == PsTool.pen ||
+                _activeTool == PsTool.curvature ||
+                _activeTool == PsTool.directSelect) &&
             _penNodes.isNotEmpty) {
+          _pushUndo('Delete Anchor Point(s)');
           setState(() {
-            if (_penSelectedNodeIdx != null &&
+            final toRemove = <int>{..._penSelectedNodeIndices};
+            if (toRemove.isEmpty &&
+                _penSelectedNodeIdx != null &&
                 _penSelectedNodeIdx! < _penNodes.length) {
-              _penNodes.removeAt(_penSelectedNodeIdx!);
+              toRemove.add(_penSelectedNodeIdx!);
+            }
+            if (toRemove.isNotEmpty) {
+              final sortedDesc = toRemove.toList()..sort((a, b) => b.compareTo(a));
+              for (final idx in sortedDesc) {
+                if (idx >= 0 && idx < _penNodes.length) {
+                  _penNodes.removeAt(idx);
+                }
+              }
+              _penSelectedNodeIndices.clear();
               _penSelectedNodeIdx =
                   _penNodes.isNotEmpty ? _penNodes.length - 1 : null;
             } else {
               _penNodes.removeLast();
+              _penSelectedNodeIdx =
+                  _penNodes.isNotEmpty ? _penNodes.length - 1 : null;
             }
             if (_penNodes.length < 3) _penPathClosed = false;
+            _syncPenNodesToEditingShapeLayer();
           });
+          _scheduleCanvasTick();
           return true;
         }
         if (_editingMask && _selectedLayer != null && _selectedLayer!.hasMask) {
@@ -11113,9 +11370,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   /// Keyboard Shortcuts inside Image Studio — 100% Customizable & Isolated from Text Typing!
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
-    // Track live Shift/Alt modifier so Zoom cursor toggles cleanly between (+) and (-)
-    final nowShift = HardwareKeyboard.instance.isShiftPressed ||
-        HardwareKeyboard.instance.isAltPressed;
+    // Track live Shift modifier so Zoom cursor toggles cleanly between (+) and (-) without Alt conflict
+    final nowShift = HardwareKeyboard.instance.isShiftPressed;
     if (nowShift != _shiftHeld) {
       setState(() => _shiftHeld = nowShift);
     }
@@ -11279,25 +11535,30 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       final codec = await ui.instantiateImageCodec(pngBytes);
       final frame = await codec.getNextFrame();
       if (mounted) {
+        final oldImg = _beforeCompareImage;
         setState(() {
           _beforeCompareImage = frame.image;
         });
+        try { oldImg?.dispose(); } catch (_) {}
+      } else {
+        frame.image.dispose();
       }
     } catch (_) {}
   }
 
-  /// Renders active Marquee Selection, Closed Pen Path, OR Mask Strokes into a binary White/Black PNG mask!
+  /// Renders active Marquee/Lasso Selection, Closed Pen Path, OR Layer Mask into a binary White/Black PNG mask!
   Future<String?> _exportSelectionOrMaskToBinaryPng() async {
     final hasSelPath = _selectionPath != null;
+    final hasLasso = _lassoPoints.length >= 3;
     final hasSelRect = _selectionRect != null &&
         _selectionRect!.width.abs() > 4 &&
         _selectionRect!.height.abs() > 4;
     final hasPen = _penNodes.length >= 3;
     final sel = _selectedLayer;
     final hasMaskStrokes =
-        sel != null && sel.hasMask && sel.maskStrokes.isNotEmpty;
+        sel != null && sel.hasMask && !sel.maskDisabled && sel.maskStrokes.isNotEmpty;
 
-    if (!hasSelPath && !hasSelRect && !hasPen && !hasMaskStrokes) return null;
+    if (!hasSelPath && !hasLasso && !hasSelRect && !hasPen && !hasMaskStrokes) return null;
 
     final rec = ui.PictureRecorder();
     final rect = Rect.fromLTWH(0, 0, _docWidth.toDouble(), _docHeight.toDouble());
@@ -11308,44 +11569,49 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       ..color = const Color(0xFFFFFFFF)
       ..style = PaintingStyle.fill;
 
+    Path applyInvert(Path p0) => _selectionInverted
+        ? Path.combine(PathOperation.difference, Path()..addRect(rect), p0)
+        : p0;
+
     if (hasPen) {
       final pts = PsPenPathHelper.sampleSmoothPoints(_penNodes, closed: true);
       if (pts.length >= 3) {
-        c.drawPath(Path()..addPolygon(pts, true), whiteP);
+        c.drawPath(applyInvert(Path()..addPolygon(pts, true)), whiteP);
       }
     } else if (hasSelPath) {
-      final effPath = _selectionInverted
-          ? Path.combine(
-              PathOperation.difference,
-              Path()..addRect(rect),
-              _selectionPath!,
-            )
-          : _selectionPath!;
-      c.drawPath(effPath, whiteP);
+      c.drawPath(applyInvert(_selectionPath!), whiteP);
+    } else if (hasLasso) {
+      c.drawPath(applyInvert(Path()..addPolygon(_lassoPoints, true)), whiteP);
     } else if (hasSelRect) {
+      final p0 = Path();
       if (_marqueeIsEllipse) {
-        c.drawOval(_selectionRect!, whiteP);
+        p0.addOval(_selectionRect!);
       } else {
-        c.drawRect(_selectionRect!, whiteP);
+        p0.addRect(_selectionRect!);
       }
+      c.drawPath(applyInvert(p0), whiteP);
     } else if (hasMaskStrokes) {
+      if (sel.maskInverted) {
+        c.drawRect(rect, whiteP);
+      }
       for (final st in sel.maskStrokes) {
-        if (!st.isReveal) {
-          _PsDocumentPainter.drawStrokeStatic(
-            c,
-            PsStroke(
-              points: st.points,
-              color: Colors.white,
-              size: st.size,
-              opacity: 1.0,
-              hardness: 1.0,
-              flow: 1.0,
-              isFilledShape: st.isFilledShape,
-              isEllipse: st.isEllipse,
-            ),
-            isMaskMode: false,
-          );
-        }
+        final col = st.isReveal ? Colors.black : Colors.white;
+        _PsDocumentPainter.drawStrokeStatic(
+          c,
+          PsStroke(
+            points: st.points,
+            color: col,
+            size: st.size,
+            opacity: 1.0,
+            hardness: 1.0,
+            flow: 1.0,
+            feather: math.max(st.feather, sel.maskFeather),
+            isFilledShape: st.isFilledShape,
+            isEllipse: st.isEllipse,
+            customPath: st.customPath,
+          ),
+          isMaskMode: false,
+        );
       }
     }
 
@@ -11396,9 +11662,19 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     });
 
     try {
-      final canvasPng = await _exportCurrentCanvasTempPng();
+      // Render ONLY the target image layer (never flatten text/shapes/other layers into imgLayer!)
+      final singleLayerBytes = await _renderDocumentToPngBytes(
+        overrideLayers: [imgLayer],
+        overrideBgMode: 'transparent',
+        includeGlobalColorGrade: false,
+      );
+      final layerTmpPng = p.join(
+        Directory.systemTemp.path,
+        'ps_ai_layer_${DateTime.now().microsecondsSinceEpoch}.png',
+      );
+      await File(layerTmpPng).writeAsBytes(singleLayerBytes, flush: true);
       final res = await AiImageService.magicEraseObject(
-        canvasPng,
+        layerTmpPng,
         maskPng,
         onProgress: (m, pr) {
           if (mounted) setState(() { _statusText = m; _busyProgress = pr; });
@@ -11415,11 +11691,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           imgLayer.width = _docWidth.toDouble();
           imgLayer.height = _docHeight.toDouble();
           imgLayer.scale = 1.0;
+          imgLayer.rotationDeg = 0.0;
           imgLayer.maskStrokes.clear();
           imgLayer.invalidateMaskCache();
-          _selectionRect = null;
-          _penNodes.clear();
-          _penPathClosed = false;
+          _clearAllSelectionStates();
           _statusText = 'AI Magic Eraser Done (${res.engineLabel}) (Click "Split" in top bar anytime to compare Before/After)';
         });
         _recordActionStep('ai_magic_erase', 'AI Magic Eraser');
@@ -11741,9 +12016,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         setState(() {
           _layers.add(genLayer);
           _setSingleLayerSelection(genLayer.id);
-          _selectionRect = null;
-          _penNodes.clear();
-          _penPathClosed = false;
+          _clearAllSelectionStates();
           _statusText = 'AI Generative Fill Complete (Added on new non-destructive layer)!';
         });
       }
@@ -11918,22 +12191,33 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         return;
       }
 
-      // Build binary mask covering detected text boxes to erase old baked text cleanly
+      // Map OCR normalized coords directly through imgLayer's canvas transform so boxes align accurately!
+      final effLayerW = (imgLayer.width * imgLayer.scale).abs();
+      final effLayerH = (imgLayer.height * imgLayer.scale).abs();
+      Offset mapOcrCenter(double xFrac, double yFrac) {
+        final lx = (xFrac - 0.5) * effLayerW * (imgLayer.flipH ? -1.0 : 1.0);
+        final ly = (yFrac - 0.5) * effLayerH * (imgLayer.flipV ? -1.0 : 1.0);
+        return _layerLocalToDoc(imgLayer, Offset(lx, ly));
+      }
+
+      // Build binary mask strictly aligned to imgLayer's raw dimensions to erase baked text without flattening other layers!
+      final rawW = imgLayer.decodedImage?.width ?? _docWidth;
+      final rawH = imgLayer.decodedImage?.height ?? _docHeight;
       final rec = ui.PictureRecorder();
-      final rect = Rect.fromLTWH(0, 0, _docWidth.toDouble(), _docHeight.toDouble());
-      final c = Canvas(rec, rect);
-      c.drawRect(rect, Paint()..color = const Color(0xFF000000));
+      final rawRect = Rect.fromLTWH(0, 0, rawW.toDouble(), rawH.toDouble());
+      final c = Canvas(rec, rawRect);
+      c.drawRect(rawRect, Paint()..color = const Color(0xFF000000));
       final wp = Paint()..color = const Color(0xFFFFFFFF);
       for (final b in blocks) {
         final r = Rect.fromCenter(
-          center: Offset(b.xFrac * _docWidth, b.yFrac * _docHeight),
-          width: (b.wFrac * _docWidth) + 18,
-          height: (b.hFrac * _docHeight) + 14,
+          center: Offset(b.xFrac * rawW, b.yFrac * rawH),
+          width: (b.wFrac * rawW) + 18,
+          height: (b.hFrac * rawH) + 14,
         );
         c.drawRRect(RRect.fromRectAndRadius(r, const Radius.circular(6)), wp);
       }
       final pic = rec.endRecording();
-      final mImg = await pic.toImage(_docWidth, _docHeight);
+      final mImg = await pic.toImage(rawW, rawH);
       final bd = await mImg.toByteData(format: ui.ImageByteFormat.png);
       mImg.dispose();
       pic.dispose();
@@ -11943,9 +12227,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       );
       await File(maskPath).writeAsBytes(bd!.buffer.asUint8List(), flush: true);
 
-      final canvasPng = await _exportCurrentCanvasTempPng();
       final erased = await AiImageService.magicEraseObject(
-        canvasPng,
+        imgLayer.imagePath!,
         maskPath,
         promptHint: 'Cleanly remove baked text while keeping background seamless',
       );
@@ -11960,16 +12243,20 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           }
           PsLayer? lastTxt;
           for (final b in blocks) {
+            final docPos = mapOcrCenter(b.xFrac, b.yFrac);
+            final boxW = (b.wFrac * effLayerW * 1.15).clamp(120.0, _docWidth.toDouble());
+            final boxH = (b.hFrac * effLayerH).clamp(40.0, 360.0);
             final l = PsLayer(
               id: 'ocr_${DateTime.now().microsecondsSinceEpoch}_${b.text.hashCode.abs()}',
               name: b.text.length > 18 ? '${b.text.substring(0, 17)}…' : b.text,
               type: 'text',
-              x: b.xFrac * _docWidth,
-              y: b.yFrac * _docHeight,
-              width: (b.wFrac * _docWidth * 1.15).clamp(160.0, _docWidth.toDouble()),
-              height: (b.hFrac * _docHeight).clamp(48.0, 360.0),
+              x: docPos.dx,
+              y: docPos.dy,
+              width: boxW,
+              height: boxH,
+              rotationDeg: imgLayer.rotationDeg,
               text: b.text,
-              fontSize: (b.hFrac * _docHeight * 0.72).clamp(24.0, 180.0),
+              fontSize: (boxH * 0.72).clamp(20.0, 180.0),
               fontFamily: _defaultFontFamily,
               fontDisplayName: _defaultFontDisplayName,
               fontPath: _defaultFontPath,
@@ -11997,7 +12284,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
   }
 
-  /// Unified Contextual Bar AI Prompt Runner (Gemini Generate New Image | Gemini Edit Canvas/Selection | Offline FX)
+  /// Unified Contextual Bar AI Prompt Runner (Free/Cloud Text-to-Image | Gemini Edit | Offline FX)
   Future<void> _runContextualAiPrompt([String? overridePrompt]) async {
     if (_isBusy) return;
     final raw = (overridePrompt ?? _aiCmdCtrl.text).trim();
@@ -12013,50 +12300,80 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return;
     }
 
-    // 2. Gemini API modes ('generate' or 'edit'): ensure Gemini API Key is set!
-    if (AiToolsService.geminiApiKey.trim().isEmpty) {
-      _setStatus('Add your Gemini API Key to generate or edit images with AI.');
-      await _showGeminiKeyDialog();
-      if (AiToolsService.geminiApiKey.trim().isEmpty) return;
+    final bool doGenerateNew = _ctxAiMode == 'generate' || _layers.isEmpty;
+    final genSettings = AiImageService.freeGenSettings;
+    final selectedProvider = genSettings.selectedProvider;
+
+    // 2. Only require Gemini API Key for 'edit' mode OR when 'gemini' provider is explicitly selected!
+    final bool needsGeminiKey = !doGenerateNew || selectedProvider == 'gemini';
+    if (needsGeminiKey && AiToolsService.geminiApiKey.trim().isEmpty) {
+      _setStatus(doGenerateNew
+          ? 'Add your Gemini API Key or switch to a Free Provider (Pollinations / AI Horde).'
+          : 'Add your Gemini API Key to edit existing canvas images with AI.');
+      await _showAiProviderSettingsDialog();
+      if (AiToolsService.geminiApiKey.trim().isEmpty &&
+          (!doGenerateNew || AiImageService.freeGenSettings.selectedProvider == 'gemini')) {
+        return;
+      }
     }
 
-    final bool doGenerateNew = _ctxAiMode == 'generate' || _layers.isEmpty;
+    final activeProvider = AiImageService.freeGenSettings.selectedProvider;
+    final providerTitle = FreeImageGenSettings.labelFor(activeProvider);
+
     await _captureBeforeCompareSnapshot();
     setState(() {
       _isBusy = true;
-      _busyProgress = 0.18;
+      _busyProgress = 0.14;
       _statusText = doGenerateNew
-          ? 'Gemini AI: Generating "$raw"...'
+          ? '$providerTitle: Generating "$raw"...'
           : 'Gemini AI: Editing canvas "$raw"...';
     });
 
     try {
-      String? baseImgPath;
-      String? maskPngPath;
-      if (!doGenerateNew) {
-        baseImgPath = await _exportCurrentCanvasTempPng();
-        maskPngPath = await _exportSelectionOrMaskToBinaryPng();
-      }
+      String outPath;
+      String engineLabel;
 
-      final outPath = await AiImageService.generateOrEditWithGemini(
-        prompt: raw,
-        baseImagePath: baseImgPath,
-        maskPngPath: maskPngPath,
-        targetWidth: _docWidth,
-        targetHeight: _docHeight,
-        onProgress: (m, pr) {
-          if (mounted) {
-            setState(() {
-              _statusText = m;
-              _busyProgress = pr;
-            });
-          }
-        },
-      );
+      if (doGenerateNew) {
+        final res = await AiImageService.generateFreeImage(
+          prompt: raw,
+          targetWidth: _docWidth,
+          targetHeight: _docHeight,
+          providerOverride: activeProvider,
+          onProgress: (m, pr) {
+            if (mounted) {
+              setState(() {
+                _statusText = m;
+                _busyProgress = pr;
+              });
+            }
+          },
+        );
+        outPath = res.outputPath;
+        engineLabel = res.engineLabel;
+      } else {
+        final baseImgPath = await _exportCurrentCanvasTempPng();
+        final maskPngPath = await _exportSelectionOrMaskToBinaryPng();
+        outPath = await AiImageService.generateOrEditWithGemini(
+          prompt: raw,
+          baseImagePath: baseImgPath,
+          maskPngPath: maskPngPath,
+          targetWidth: _docWidth,
+          targetHeight: _docHeight,
+          onProgress: (m, pr) {
+            if (mounted) {
+              setState(() {
+                _statusText = m;
+                _busyProgress = pr;
+              });
+            }
+          },
+        );
+        engineLabel = 'Gemini AI';
+      }
 
       final uiImg = await _decodeFileToUiImage(outPath);
       if (uiImg != null && mounted) {
-        _pushUndo(doGenerateNew ? 'Gemini AI Generate' : 'Gemini AI Edit');
+        _pushUndo(doGenerateNew ? 'AI Generate ($engineLabel)' : 'Gemini AI Edit');
         final fitScale = math.min(
           _docWidth / math.max(1, uiImg.width),
           _docHeight / math.max(1, uiImg.height),
@@ -12079,18 +12396,16 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         setState(() {
           _layers.add(newLayer);
           _setSingleLayerSelection(newLayer.id);
-          _selectionRect = null;
-          _penNodes.clear();
-          _penPathClosed = false;
+          _clearAllSelectionStates();
           _aiCmdCtrl.clear();
           _statusText = doGenerateNew
-              ? 'Gemini AI Image Generated (Added as new layer)!'
+              ? '$engineLabel generated image (${uiImg.width}×${uiImg.height}) — added as new layer!'
               : 'Gemini AI Edit Complete (Click "Split" in top bar anytime to compare Before/After)';
         });
         _scheduleCanvasTick();
       }
     } catch (e) {
-      _setStatus('Gemini AI: $e');
+      _setStatus('AI Image Error: $e');
     } finally {
       if (mounted) setState(() => _isBusy = false);
     }
@@ -12262,6 +12577,174 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             : 'Saved Gemini API Key — Cloud Generative AI unlocked!';
       });
     }
+  }
+
+  /// Settings Dialog for Free & Cloud Text-to-Image Providers (Pollinations, HF, AI Horde, Local sd.cpp, Local WebUI, Gemini)
+  Future<void> _showAiProviderSettingsDialog() async {
+    final cur = AiImageService.freeGenSettings;
+    String selectedProv = cur.selectedProvider;
+    final hfCtrl = TextEditingController(text: cur.hfToken);
+    final localUrlCtrl = TextEditingController(text: cur.localServerUrl);
+    final gemCtrl = TextEditingController(text: AiToolsService.geminiApiKey);
+    final wCtrl = TextEditingController(text: '${cur.defaultWidth}');
+    final hCtrl = TextEditingController(text: '${cur.defaultHeight}');
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: _proBgPanel,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: const BorderSide(color: _proBorder),
+          ),
+          title: const Row(
+            children: [
+              Icon(Icons.auto_awesome_rounded, size: 17, color: _proAccentLight),
+              SizedBox(width: 8),
+              Text(
+                'AI Text-to-Image Providers & Keys',
+                style: TextStyle(fontSize: 13.2, color: _proText),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: 420,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    'Pollinations & AI Horde are 100% FREE with no billing or API key. Optional tokens/URLs below unlock Hugging Face, Local WebUI, or Gemini:',
+                    style: TextStyle(fontSize: 10.2, color: _proTextMuted, height: 1.35),
+                  ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String>(
+                    value: selectedProv,
+                    dropdownColor: _proBgCard,
+                    style: const TextStyle(fontSize: 11.2, color: _proText),
+                    decoration: const InputDecoration(
+                      labelText: 'Active Text-to-Image Provider',
+                      isDense: true,
+                    ),
+                    items: [
+                      for (final pItem in FreeImageGenSettings.providers)
+                        DropdownMenuItem<String>(
+                          value: pItem.id,
+                          child: Text(pItem.label, style: const TextStyle(fontSize: 11)),
+                        ),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) setDlg(() => selectedProv = v);
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: hfCtrl,
+                    obscureText: true,
+                    style: const TextStyle(fontSize: 11, color: _proText),
+                    decoration: const InputDecoration(
+                      labelText: 'Hugging Face Free Token (Optional • hf_...)',
+                      hintText: 'Free read token from huggingface.co/settings/tokens',
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: localUrlCtrl,
+                    style: const TextStyle(fontSize: 11, color: _proText),
+                    decoration: const InputDecoration(
+                      labelText: 'Local WebUI URL (Optional • Automatic1111 / Forge)',
+                      hintText: 'http://127.0.0.1:7860',
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: gemCtrl,
+                    obscureText: true,
+                    style: const TextStyle(fontSize: 11, color: _proText),
+                    decoration: const InputDecoration(
+                      labelText: 'Gemini API Key (Optional • Edit / Fill / Gemini Gen)',
+                      hintText: 'AIza...',
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: wCtrl,
+                          keyboardType: TextInputType.number,
+                          style: const TextStyle(fontSize: 11, color: _proText),
+                          decoration: const InputDecoration(
+                            labelText: 'Max Default Width',
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: hCtrl,
+                          keyboardType: TextInputType.number,
+                          style: const TextStyle(fontSize: 11, color: _proText),
+                          decoration: const InputDecoration(
+                            labelText: 'Max Default Height',
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel', style: TextStyle(color: _proTextMuted)),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _proAccent,
+                foregroundColor: Colors.white,
+              ),
+              child: const Text('Save Settings'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (saved == true && mounted) {
+      final dw = (int.tryParse(wCtrl.text.trim()) ?? cur.defaultWidth).clamp(256, 1536);
+      final dh = (int.tryParse(hCtrl.text.trim()) ?? cur.defaultHeight).clamp(256, 1536);
+      AiImageService.saveFreeGenSettings(
+        FreeImageGenSettings(
+          selectedProvider: selectedProv,
+          hfToken: hfCtrl.text.trim(),
+          localServerUrl: localUrlCtrl.text.trim(),
+          defaultWidth: dw,
+          defaultHeight: dh,
+        ),
+      );
+      AiToolsService.geminiApiKey = gemCtrl.text.trim();
+      AiToolsService.saveGeminiSettings();
+      setState(() {
+        _statusText =
+            'Saved AI Image Settings — Active Generator: ${FreeImageGenSettings.labelFor(selectedProv)}';
+      });
+    }
+    hfCtrl.dispose();
+    localUrlCtrl.dispose();
+    gemCtrl.dispose();
+    wCtrl.dispose();
+    hCtrl.dispose();
   }
 
   /// 100-Step Visual Photoshop History Browser Dialog (Jump to ANY step!)
@@ -13354,7 +13837,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   // ===========================================================================
   // UI BUILDERS
   // ===========================================================================
-  /// Always-Visible Photoshop-Style Top Alignment, Templates & Quick Tool Options Bar!
+  /// Always-Visible Photoshop-Style Top Bar: Quick Tools (Left) | ALIGNMENT (Exact Center!) | Pro Tools (Right)
   Widget _buildTopAlignmentOptionsBar(StudioThemePalette th) {
     final selCount = _selectedLayerIds.isNotEmpty
         ? _selectedLayerIds.length
@@ -13381,423 +13864,176 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       );
     }
 
+    Widget toolPill(IconData icon, String label, String tip, VoidCallback onTap,
+        {Color iconColor = _proAccentLight, bool active = false, bool danger = false}) {
+      return Tooltip(
+        message: tip,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(5),
+          child: Container(
+            height: 23,
+            margin: const EdgeInsets.only(right: 4),
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            decoration: BoxDecoration(
+              color: danger
+                  ? _proDanger.withAlpha(48)
+                  : (active ? _proAccent.withAlpha(48) : _proBgControl),
+              borderRadius: BorderRadius.circular(5),
+              border: Border.all(
+                color: danger
+                    ? _proDanger.withAlpha(150)
+                    : (active ? _proAccent : _proBorder),
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: 12.5, color: iconColor),
+                const SizedBox(width: 3),
+                Text(label,
+                    style: const TextStyle(
+                        fontSize: 9.2, fontWeight: FontWeight.w600, color: _proText)),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     return Container(
-      height: 31,
-      padding: const EdgeInsets.symmetric(horizontal: 10),
+      height: 32,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
       decoration: const BoxDecoration(
         color: _proBgPanel,
         border: Border(bottom: BorderSide(color: _proBorder)),
       ),
       child: Row(
         children: [
-          // 1. PHOTOSHOP ALIGN TO TARGET SELECTOR (Canvas vs Selection/Layers)
-          const Icon(Icons.align_horizontal_center_rounded,
-              size: 13, color: _proAccentLight),
-          const SizedBox(width: 5),
-          const Text(
-            'Align:',
-            style: TextStyle(
-              fontSize: 9.8,
-              fontWeight: FontWeight.w600,
-              color: _proTextMuted,
-            ),
-          ),
-          const SizedBox(width: 5),
-          Container(
-            height: 22,
-            padding: const EdgeInsets.all(2),
-            decoration: BoxDecoration(
-              color: _proBgHeader,
-              borderRadius: BorderRadius.circular(4),
-              border: Border.all(color: _proBorder),
-            ),
+          // LEFT TOOLS
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                for (final opt in const [
-                  ('selection', 'Layers', 'Align selected layers relative to each other'),
-                  ('canvas', 'Canvas', 'Align selected layer(s) relative to full Canvas'),
-                ])
-                  Tooltip(
-                    message: opt.$3,
-                    child: InkWell(
-                      onTap: () => setState(() => _alignTargetMode = opt.$1),
-                      borderRadius: BorderRadius.circular(3),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 7),
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: _alignTargetMode == opt.$1
-                              ? _proAccent
-                              : Colors.transparent,
-                          borderRadius: BorderRadius.circular(3),
-                        ),
-                        child: Text(
-                          opt.$2,
-                          style: TextStyle(
-                            fontSize: 9.2,
-                            fontWeight: _alignTargetMode == opt.$1
-                                ? FontWeight.w700
-                                : FontWeight.w500,
-                            color: _alignTargetMode == opt.$1
-                                ? Colors.white
-                                : _proTextMuted,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
+                toolPill(Icons.grid_view_rounded, 'Collage', 'Photo Collage & Grid Maker',
+                    _openPhotoCollageDialog, iconColor: const Color(0xFFA78BFA)),
+                toolPill(Icons.texture_rounded, 'Pattern', 'Pattern & Texture Fill Layer',
+                    _openPatternFillDialog, iconColor: const Color(0xFF2DD4BF)),
+                toolPill(Icons.verified_outlined, 'Seal', 'Circular Seal / Stamp Maker',
+                    _openCircularSealMakerDialog, iconColor: const Color(0xFFF472B6)),
+                toolPill(Icons.emoji_emotions_outlined, 'Icons', '36 Offline Vector Icons',
+                    _openIconStickerLibraryDialog, iconColor: const Color(0xFF38BDF8)),
               ],
             ),
           ),
-          const SizedBox(width: 6),
 
-          // 2. ALL 6 ALIGN + 2 DISTRIBUTE BUTTONS (ALWAYS VISIBLE AT TOP!)
-          alignIconBtn(Icons.align_horizontal_left_rounded, 'Align Left Edges', 'left'),
-          alignIconBtn(Icons.align_horizontal_center_rounded, 'Align Horizontal Centers', 'center_h'),
-          alignIconBtn(Icons.align_horizontal_right_rounded, 'Align Right Edges', 'right'),
-          Container(width: 1, height: 15, margin: const EdgeInsets.symmetric(horizontal: 4), color: _proBorder),
-          alignIconBtn(Icons.align_vertical_top_rounded, 'Align Top Edges', 'top'),
-          alignIconBtn(Icons.align_vertical_center_rounded, 'Align Vertical Centers', 'center_v'),
-          alignIconBtn(Icons.align_vertical_bottom_rounded, 'Align Bottom Edges', 'bottom'),
-          Container(width: 1, height: 15, margin: const EdgeInsets.symmetric(horizontal: 4), color: _proBorder),
-          alignIconBtn(Icons.horizontal_distribute_rounded, 'Distribute Horizontally', 'dist_h'),
-          alignIconBtn(Icons.vertical_distribute_rounded, 'Distribute Vertically', 'dist_v'),
-
-          if (selCount > 0) ...[
-            const SizedBox(width: 6),
-            Text(
-              '$selCount selected',
-              style: const TextStyle(fontSize: 9.2, color: _proTextDim),
-            ),
-          ],
-
-          const Spacer(),
-
-          // 3-PRE. COMPACT PRO STUDIO BUTTONS (Collage, Pattern, Seal, Icons, Snap, Bleed, PDF!)
-          Tooltip(
-            message: 'Photo Collage & Grid Maker (2, 3, 4, 6 Layouts)',
-            child: InkWell(
-              onTap: _openPhotoCollageDialog,
-              borderRadius: BorderRadius.circular(5),
-              child: Container(
-                height: 23,
-                margin: const EdgeInsets.only(right: 4),
-                padding: const EdgeInsets.symmetric(horizontal: 6),
-                decoration: BoxDecoration(
-                  color: _proBgControl,
-                  borderRadius: BorderRadius.circular(5),
-                  border: Border.all(color: _proBorder),
-                ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.grid_view_rounded, size: 12.5, color: Color(0xFFA78BFA)),
-                    SizedBox(width: 3),
-                    Text('Collage', style: TextStyle(fontSize: 9.2, fontWeight: FontWeight.w600, color: _proText)),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          Tooltip(
-            message: 'Pattern & Texture Fill Layer (Dots, Stripes, Grid, Diagonal, Paper)',
-            child: InkWell(
-              onTap: _openPatternFillDialog,
-              borderRadius: BorderRadius.circular(5),
-              child: Container(
-                height: 23,
-                margin: const EdgeInsets.only(right: 4),
-                padding: const EdgeInsets.symmetric(horizontal: 6),
-                decoration: BoxDecoration(
-                  color: _proBgControl,
-                  borderRadius: BorderRadius.circular(5),
-                  border: Border.all(color: _proBorder),
-                ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.texture_rounded, size: 12.5, color: Color(0xFF2DD4BF)),
-                    SizedBox(width: 3),
-                    Text('Pattern', style: TextStyle(fontSize: 9.2, fontWeight: FontWeight.w600, color: _proText)),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          Tooltip(
-            message: 'Circular Seal / Stamp & Text-on-Path Maker',
-            child: InkWell(
-              onTap: _openCircularSealMakerDialog,
-              borderRadius: BorderRadius.circular(5),
-              child: Container(
-                height: 23,
-                margin: const EdgeInsets.only(right: 4),
-                padding: const EdgeInsets.symmetric(horizontal: 6),
-                decoration: BoxDecoration(
-                  color: _proBgControl,
-                  borderRadius: BorderRadius.circular(5),
-                  border: Border.all(color: _proBorder),
-                ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.verified_outlined, size: 12.5, color: Color(0xFFF472B6)),
-                    SizedBox(width: 3),
-                    Text('Seal', style: TextStyle(fontSize: 9.2, fontWeight: FontWeight.w600, color: _proText)),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          Tooltip(
-            message: 'Offline Built-in Vector Icons & Stickers Library (36+)',
-            child: InkWell(
-              onTap: _openIconStickerLibraryDialog,
-              borderRadius: BorderRadius.circular(5),
-              child: Container(
-                height: 23,
-                margin: const EdgeInsets.only(right: 4),
-                padding: const EdgeInsets.symmetric(horizontal: 6),
-                decoration: BoxDecoration(
-                  color: _proBgControl,
-                  borderRadius: BorderRadius.circular(5),
-                  border: Border.all(color: _proBorder),
-                ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.emoji_emotions_outlined, size: 12.5, color: Color(0xFF38BDF8)),
-                    SizedBox(width: 3),
-                    Text('Icons', style: TextStyle(fontSize: 9.2, fontWeight: FontWeight.w600, color: _proText)),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          Tooltip(
-            message: 'History Snapshots — Save & Restore Milestones Anytime',
-            child: InkWell(
-              onTap: _openSnapshotsDialog,
-              borderRadius: BorderRadius.circular(5),
-              child: Container(
-                height: 23,
-                margin: const EdgeInsets.only(right: 4),
-                padding: const EdgeInsets.symmetric(horizontal: 6),
-                decoration: BoxDecoration(
-                  color: _proBgControl,
-                  borderRadius: BorderRadius.circular(5),
-                  border: Border.all(color: _proBorder),
-                ),
+          // EXACT CENTER: PHOTOSHOP ALIGNMENT BAR (Layers/Canvas + 6 Align + 2 Distribute!)
+          Expanded(
+            child: Center(
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(Icons.camera_alt_outlined, size: 12.5, color: _proTextMuted),
-                    const SizedBox(width: 3),
-                    Text(
-                      _savedSnapshots.isEmpty ? 'Snap' : 'Snap (${_savedSnapshots.length})',
-                      style: const TextStyle(fontSize: 9.2, fontWeight: FontWeight.w600, color: _proText),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          Tooltip(
-            message: 'Toggle Print Bleed & Safe Margins Overlay (For Cards & Flyers)',
-            child: InkWell(
-              onTap: () {
-                setState(() {
-                  _showPrintBleed = !_showPrintBleed;
-                  _statusText = _showPrintBleed
-                      ? 'Print Bleed (Red) & Safe Margins (Blue) ON'
-                      : 'Print Bleed Overlay OFF';
-                });
-                _scheduleCanvasTick();
-              },
-              borderRadius: BorderRadius.circular(5),
-              child: Container(
-                height: 23,
-                margin: const EdgeInsets.only(right: 4),
-                padding: const EdgeInsets.symmetric(horizontal: 6),
-                decoration: BoxDecoration(
-                  color: _showPrintBleed ? _proDanger.withAlpha(55) : _proBgControl,
-                  borderRadius: BorderRadius.circular(5),
-                  border: Border.all(color: _showPrintBleed ? _proDanger : _proBorder),
-                ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.crop_free_rounded, size: 12.5, color: Color(0xFFFB7185)),
-                    SizedBox(width: 3),
-                    Text('Bleed', style: TextStyle(fontSize: 9.2, fontWeight: FontWeight.w600, color: _proText)),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          Tooltip(
-            message: 'PDF Studio — Export Canvas to PDF or Open & Edit an Existing PDF!',
-            child: InkWell(
-              onTap: _openPdfStudioDialog,
-              borderRadius: BorderRadius.circular(5),
-              child: Container(
-                height: 23,
-                margin: const EdgeInsets.only(right: 4),
-                padding: const EdgeInsets.symmetric(horizontal: 6),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFDC2626).withAlpha(42),
-                  borderRadius: BorderRadius.circular(5),
-                  border: Border.all(color: const Color(0xFFEF4444).withAlpha(150)),
-                ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.picture_as_pdf_rounded, size: 12.5, color: Color(0xFFF87171)),
-                    SizedBox(width: 3),
-                    Text('PDF', style: TextStyle(fontSize: 9.2, fontWeight: FontWeight.w700, color: _proText)),
-                  ],
-                ),
-              ),
-            ),
-          ),
-
-          // 3A. QR CODE GENERATOR LAYER
-          Tooltip(
-            message: 'Generate Crisp QR Code Layer (URL, WhatsApp, Phone, Business Card)',
-            child: InkWell(
-              onTap: _openQrCodeGeneratorDialog,
-              borderRadius: BorderRadius.circular(5),
-              child: Container(
-                height: 23,
-                margin: const EdgeInsets.only(right: 5),
-                padding: const EdgeInsets.symmetric(horizontal: 7),
-                decoration: BoxDecoration(
-                  color: _proBgControl,
-                  borderRadius: BorderRadius.circular(5),
-                  border: Border.all(color: _proBorder),
-                ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.qr_code_2_rounded,
-                        size: 13, color: _proAccentLight),
-                    SizedBox(width: 4),
-                    Text('QR Code',
-                        style: TextStyle(
-                            fontSize: 9.5,
-                            fontWeight: FontWeight.w600,
-                            color: _proText)),
-                  ],
-                ),
-              ),
-            ),
-          ),
-
-          // 3B. BRAND KIT SAVER & 1-CLICK APPLY
-          Tooltip(
-            message: 'Brand Kit — Save Brand Colors, Logo & Apply in 1 Click',
-            child: InkWell(
-              onTap: _openBrandKitDialog,
-              borderRadius: BorderRadius.circular(5),
-              child: Container(
-                height: 23,
-                margin: const EdgeInsets.only(right: 5),
-                padding: const EdgeInsets.symmetric(horizontal: 7),
-                decoration: BoxDecoration(
-                  color: _proBgControl,
-                  borderRadius: BorderRadius.circular(5),
-                  border: Border.all(color: _proBorder),
-                ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.palette_outlined,
-                        size: 13, color: Color(0xFFFACC15)),
-                    SizedBox(width: 4),
-                    Text('Brand Kit',
-                        style: TextStyle(
-                            fontSize: 9.5,
-                            fontWeight: FontWeight.w600,
-                            color: _proText)),
-                  ],
-                ),
-              ),
-            ),
-          ),
-
-          // 3C. 3D MOCKUP & SMART PERSPECTIVE PLACER
-          Tooltip(
-            message: 'Smart Mockups — Place Logo/Design on T-Shirt, Mug, Phone or Billboard',
-            child: InkWell(
-              onTap: _openSmartMockupsDialog,
-              borderRadius: BorderRadius.circular(5),
-              child: Container(
-                height: 23,
-                margin: const EdgeInsets.only(right: 5),
-                padding: const EdgeInsets.symmetric(horizontal: 7),
-                decoration: BoxDecoration(
-                  color: _proBgControl,
-                  borderRadius: BorderRadius.circular(5),
-                  border: Border.all(color: _proBorder),
-                ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.devices_other_rounded,
-                        size: 13, color: Color(0xFF34D399)),
-                    SizedBox(width: 4),
-                    Text('Mockups',
-                        style: TextStyle(
-                            fontSize: 9.5,
-                            fontWeight: FontWeight.w600,
-                            color: _proText)),
-                  ],
-                ),
-              ),
-            ),
-          ),
-
-          // 3D. PRE-MADE TEMPLATES LIBRARY BUTTON (150+ EDITABLE TEMPLATES!)
-          Tooltip(
-            message: 'Browse 150 Pre-Made Editable Templates (YouTube, Social, Reels, Business Cards, Flyers, Banners)',
-            child: InkWell(
-              onTap: _openPreMadeTemplatesDialog,
-              borderRadius: BorderRadius.circular(5),
-              child: Container(
-                height: 23,
-                padding: const EdgeInsets.symmetric(horizontal: 9),
-                decoration: BoxDecoration(
-                  color: _proAccent.withAlpha(42),
-                  borderRadius: BorderRadius.circular(5),
-                  border: Border.all(color: _proAccent.withAlpha(160)),
-                ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.dashboard_customize_rounded,
-                        size: 13, color: _proAccentLight),
-                    SizedBox(width: 5),
-                    Text(
-                      'Templates (150)',
-                      style: TextStyle(
-                        fontSize: 9.8,
-                        fontWeight: FontWeight.w700,
-                        color: _proText,
+                    Container(
+                      height: 22,
+                      padding: const EdgeInsets.all(2),
+                      decoration: BoxDecoration(
+                        color: _proBgHeader,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: _proBorder),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          for (final opt in const [
+                            ('selection', 'Layers', 'Align selected layers relative to each other'),
+                            ('canvas', 'Canvas', 'Align selected layer(s) relative to full Canvas'),
+                          ])
+                            Tooltip(
+                              message: opt.$3,
+                              child: InkWell(
+                                onTap: () => setState(() => _alignTargetMode = opt.$1),
+                                borderRadius: BorderRadius.circular(3),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: _alignTargetMode == opt.$1
+                                        ? _proAccent
+                                        : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(3),
+                                  ),
+                                  child: Text(
+                                    opt.$2,
+                                    style: TextStyle(
+                                      fontSize: 9.0,
+                                      fontWeight: _alignTargetMode == opt.$1
+                                          ? FontWeight.w700
+                                          : FontWeight.w500,
+                                      color: _alignTargetMode == opt.$1
+                                          ? Colors.white
+                                          : _proTextMuted,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
+                    const SizedBox(width: 5),
+                    alignIconBtn(Icons.align_horizontal_left_rounded, 'Align Left Edges', 'left'),
+                    alignIconBtn(Icons.align_horizontal_center_rounded, 'Align Horizontal Centers', 'center_h'),
+                    alignIconBtn(Icons.align_horizontal_right_rounded, 'Align Right Edges', 'right'),
+                    Container(width: 1, height: 14, margin: const EdgeInsets.symmetric(horizontal: 3), color: _proBorder),
+                    alignIconBtn(Icons.align_vertical_top_rounded, 'Align Top Edges', 'top'),
+                    alignIconBtn(Icons.align_vertical_center_rounded, 'Align Vertical Centers', 'center_v'),
+                    alignIconBtn(Icons.align_vertical_bottom_rounded, 'Align Bottom Edges', 'bottom'),
+                    Container(width: 1, height: 14, margin: const EdgeInsets.symmetric(horizontal: 3), color: _proBorder),
+                    alignIconBtn(Icons.horizontal_distribute_rounded, 'Distribute Horizontally', 'dist_h'),
+                    alignIconBtn(Icons.vertical_distribute_rounded, 'Distribute Vertically', 'dist_v'),
+                    if (selCount > 0) ...[
+                      const SizedBox(width: 4),
+                      Text('$selCount', style: const TextStyle(fontSize: 8.8, color: _proTextDim)),
+                    ],
                   ],
                 ),
               ),
+            ),
+          ),
+
+          // RIGHT PRO UTILITIES
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                toolPill(Icons.camera_alt_outlined,
+                    _savedSnapshots.isEmpty ? 'Snap' : 'Snap(${_savedSnapshots.length})',
+                    'History Snapshots', _openSnapshotsDialog, iconColor: _proTextMuted),
+                toolPill(Icons.crop_free_rounded, 'Bleed', 'Toggle Print Bleed & Safe Margins', () {
+                  setState(() => _showPrintBleed = !_showPrintBleed);
+                  _scheduleCanvasTick();
+                }, iconColor: const Color(0xFFFB7185), danger: _showPrintBleed),
+                toolPill(Icons.picture_as_pdf_rounded, 'PDF', 'Export / Edit PDF',
+                    _openPdfStudioDialog, iconColor: const Color(0xFFF87171), danger: true),
+                toolPill(Icons.qr_code_2_rounded, 'QR', 'Generate QR Code Layer',
+                    _openQrCodeGeneratorDialog),
+                toolPill(Icons.palette_outlined, 'Brand', 'Brand Kit Saver',
+                    _openBrandKitDialog, iconColor: const Color(0xFFFACC15)),
+                toolPill(Icons.devices_other_rounded, 'Mockups', 'Smart Perspective Mockups',
+                    _openSmartMockupsDialog, iconColor: const Color(0xFF34D399)),
+                toolPill(Icons.dashboard_customize_rounded, 'Templates', '150 Pro Editable Templates',
+                    _openPreMadeTemplatesDialog, active: true),
+              ],
             ),
           ),
         ],
       ),
     );
   }
-
-
-
 
   /// 1. Color Harmonize / Auto Match Background (Photoshop 2026 "Harmonize"!)
   Future<void> _handleColorHarmonizeSelected() async {
@@ -15340,7 +15576,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         if (top != null) {
           setState(() {
             top.name = '${_brandKit.brandName} Logo';
-            top.scale = 0.25;
+            final targetLogoW = (_docWidth * 0.18).clamp(90.0, 420.0);
+            top.scale = (targetLogoW / math.max(1.0, top.width)).clamp(0.08, 3.0);
             top.x = _docWidth * 0.88;
             top.y = _docHeight * 0.14;
           });
@@ -15471,7 +15708,15 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     );
 
     final sel = _selectedLayer;
+    final shiftDx = (w - _docWidth) * 0.5;
+    final shiftDy = (h - _docHeight) * 0.5;
     setState(() {
+      for (final other in _layers) {
+        if (sel == null || other.id != sel.id) {
+          other.x += shiftDx;
+          other.y += shiftDy;
+        }
+      }
       _docWidth = w;
       _docHeight = h;
       _customWCtrl.text = '$w';
@@ -15524,19 +15769,17 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _applyPreMadeTemplate(picked);
   }
 
-  /// Loads any of the 150 Pre-Made Templates with exact Category Canvas Size + Full Editable Layers!
+  /// Loads any of the 150 Real-Life Pro Templates with Category-Specific Asymmetric Layouts & Editable Layers!
   void _applyPreMadeTemplate(_PsTemplateSpec tpl) {
     _pushUndo('Template: ${tpl.title}');
     final w = tpl.width.toDouble();
     final h = tpl.height.toDouble();
     final minDim = math.min(w, h);
     final now = DateTime.now().microsecondsSinceEpoch;
-
     final newLayers = <PsLayer>[
-      // 1. Editable Gradient Background Layer
       PsLayer(
         id: 'tpl_bg_$now',
-        name: '${tpl.title} Background',
+        name: 'Background Gradient',
         type: 'gradient',
         x: w * 0.5,
         y: h * 0.5,
@@ -15544,90 +15787,285 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         height: h,
         gradColor1: tpl.bg1,
         gradColor2: tpl.bg2,
+        gradColors: [tpl.bg1, Color.lerp(tpl.bg1, tpl.bg2, 0.55)!, tpl.bg2],
+        gradStops: [0.0, 0.52, 1.0],
         gradStyle: tpl.gradStyle,
         gradIsRadial: tpl.gradStyle == 'radial',
         gradStartFrac: const Offset(0.0, 0.0),
         gradEndFrac: const Offset(1.0, 1.0),
       ),
-      // 2. Decorative Accent Shape Layer
-      PsLayer(
-        id: 'tpl_acc1_$now',
-        name: 'Accent Shape',
-        type: 'shape',
-        x: tpl.layoutVariant == 0
-            ? w * 0.82
-            : (tpl.layoutVariant == 1 ? w * 0.16 : w * 0.5),
-        y: tpl.layoutVariant == 2 ? h * 0.14 : h * 0.5,
-        width: tpl.layoutVariant == 2 ? w * 0.86 : minDim * 0.48,
-        height: tpl.layoutVariant == 2 ? minDim * 0.10 : minDim * 0.48,
-        opacity: 0.24,
-        shapeKind: tpl.layoutVariant == 0 ? 'circle' : 'rounded',
-        fillColor: tpl.accent,
-        hasFill: true,
-        strokeColor: tpl.accent,
-        strokeWidth: 3.0,
-        cornerRadius: 28.0,
-      ),
-      // 3. Top Badge / Tag Pill
-      PsLayer(
-        id: 'tpl_badge_$now',
-        name: 'Badge Pill',
-        type: 'text',
-        x: tpl.layoutVariant == 1 ? w * 0.24 : w * 0.5,
-        y: h * 0.20,
-        width: w * 0.72,
-        height: minDim * 0.12,
-        text: tpl.badgeText,
-        fontSize: (minDim * 0.042).clamp(18.0, 64.0),
-        fontWeightVal: 800,
-        isBold: true,
-        textCase: 'upper',
-        letterSpacing: 2.0,
-        textColor: Colors.black,
-        textHasBg: true,
-        textBgColor: tpl.accent,
-        textBgOpacity: 0.96,
-        textBgRadius: 12.0,
-      ),
-      // 4. Main Editable Headline
-      PsLayer(
-        id: 'tpl_head_$now',
-        name: 'Main Headline',
-        type: 'text',
-        x: w * 0.5,
-        y: h * 0.48,
-        width: w * 0.84,
-        height: minDim * 0.30,
-        text: tpl.headline,
-        fontSize: (minDim * 0.115).clamp(32.0, 148.0),
-        fontWeightVal: 900,
-        isBold: true,
-        lineHeight: 1.08,
-        textColor: Colors.white,
-        strokeColor: Colors.black,
-        strokeWidth: 4.0,
-        dropShadowEnabled: true,
-        dropShadowBlur: 18.0,
-        dropShadowOffsetY: 8.0,
-        dropShadowOpacity: 0.72,
-      ),
-      // 5. Subheading / Details / Contact Line
-      PsLayer(
-        id: 'tpl_sub_$now',
-        name: 'Subtitle / Details',
-        type: 'text',
-        x: w * 0.5,
-        y: h * 0.76,
-        width: w * 0.80,
-        height: minDim * 0.16,
-        text: tpl.subtitle,
-        fontSize: (minDim * 0.044).clamp(16.0, 54.0),
-        fontWeightVal: 600,
-        isBold: false,
-        textColor: const Color(0xFFE5E7EB),
-      ),
     ];
 
+    if (tpl.category == 'business_card') {
+      newLayers.addAll([
+        PsLayer(
+          id: 'tpl_stripe_$now',
+          name: 'Left Brand Stripe',
+          type: 'shape',
+          x: w * 0.04,
+          y: h * 0.5,
+          width: w * 0.08,
+          height: h,
+          shapeKind: 'rect',
+          fillColor: tpl.accent,
+          hasFill: true,
+          strokeWidth: 0,
+        ),
+        PsLayer(
+          id: 'tpl_geo_$now',
+          name: 'Corner Geometric Accent',
+          type: 'shape',
+          x: w * 0.92,
+          y: h * 0.16,
+          width: minDim * 0.42,
+          height: minDim * 0.42,
+          opacity: 0.20,
+          rotationDeg: 45,
+          shapeKind: 'rounded',
+          fillColor: tpl.accent,
+          hasFill: true,
+          strokeWidth: 0,
+        ),
+        PsLayer(
+          id: 'tpl_badge_$now',
+          name: 'Job Title / Role',
+          type: 'text',
+          x: w * 0.48,
+          y: h * 0.26,
+          width: w * 0.72,
+          height: 54,
+          text: tpl.badgeText,
+          fontSize: 28,
+          fontWeightVal: 800,
+          letterSpacing: 3.0,
+          textAlign: TextAlign.left,
+          textColor: tpl.accent,
+        ),
+        PsLayer(
+          id: 'tpl_head_$now',
+          name: 'Full Name / Company',
+          type: 'text',
+          x: w * 0.48,
+          y: h * 0.45,
+          width: w * 0.72,
+          height: 86,
+          text: tpl.headline,
+          fontSize: 64,
+          fontWeightVal: 900,
+          textAlign: TextAlign.left,
+          textColor: Colors.white,
+        ),
+        PsLayer(
+          id: 'tpl_div_$now',
+          name: 'Divider Line',
+          type: 'shape',
+          x: w * 0.30,
+          y: h * 0.62,
+          width: w * 0.36,
+          height: 5,
+          shapeKind: 'rect',
+          fillColor: tpl.accent,
+          hasFill: true,
+          strokeWidth: 0,
+        ),
+        PsLayer(
+          id: 'tpl_sub_$now',
+          name: 'Contact Details',
+          type: 'text',
+          x: w * 0.48,
+          y: h * 0.77,
+          width: w * 0.72,
+          height: 60,
+          text: tpl.subtitle,
+          fontSize: 24,
+          fontWeightVal: 500,
+          textAlign: TextAlign.left,
+          textColor: const Color(0xFFD1D5DB),
+        ),
+      ]);
+    } else if (tpl.category == 'youtube') {
+      newLayers.addAll([
+        PsLayer(
+          id: 'tpl_glow_$now',
+          name: 'Subject Backlight Glow',
+          type: 'shape',
+          x: w * 0.75,
+          y: h * 0.52,
+          width: h * 0.78,
+          height: h * 0.78,
+          opacity: 0.32,
+          shapeKind: 'circle',
+          fillColor: tpl.accent,
+          hasFill: true,
+          strokeWidth: 0,
+        ),
+        PsLayer(
+          id: 'tpl_frame_$now',
+          name: 'Subject Photo Frame (Clip Photo Here)',
+          type: 'shape',
+          x: w * 0.76,
+          y: h * 0.52,
+          width: w * 0.36,
+          height: h * 0.80,
+          shapeKind: 'rounded',
+          cornerRadius: 34,
+          fillColor: const Color(0xFF1F2937),
+          hasFill: true,
+          strokeColor: tpl.accent,
+          strokeWidth: 8,
+        ),
+        PsLayer(
+          id: 'tpl_badge_$now',
+          name: 'Top Hook Pill',
+          type: 'text',
+          x: w * 0.28,
+          y: h * 0.20,
+          width: w * 0.46,
+          height: 76,
+          text: tpl.badgeText,
+          fontSize: 40,
+          fontWeightVal: 900,
+          textCase: 'upper',
+          textColor: Colors.black,
+          textHasBg: true,
+          textBgColor: tpl.accent,
+          textBgOpacity: 1.0,
+          textBgRadius: 12,
+        ),
+        PsLayer(
+          id: 'tpl_head_$now',
+          name: 'Main Viral Headline',
+          type: 'text',
+          x: w * 0.30,
+          y: h * 0.50,
+          width: w * 0.52,
+          height: h * 0.42,
+          text: tpl.headline,
+          fontSize: 124,
+          fontWeightVal: 900,
+          lineHeight: 1.02,
+          textAlign: TextAlign.left,
+          textColor: Colors.white,
+          strokeColor: Colors.black,
+          strokeWidth: 8,
+          dropShadowEnabled: true,
+          dropShadowBlur: 24,
+          dropShadowOffsetY: 12,
+          dropShadowOpacity: 0.85,
+        ),
+        PsLayer(
+          id: 'tpl_sub_$now',
+          name: 'Bottom Subtitle Strip',
+          type: 'text',
+          x: w * 0.30,
+          y: h * 0.82,
+          width: w * 0.50,
+          height: 64,
+          text: tpl.subtitle,
+          fontSize: 38,
+          fontWeightVal: 700,
+          textAlign: TextAlign.left,
+          textColor: tpl.accent,
+        ),
+      ]);
+    } else {
+      newLayers.addAll([
+        PsLayer(
+          id: 'tpl_hero_$now',
+          name: 'Hero Photo Frame (Place Photo Here)',
+          type: 'shape',
+          x: w * 0.50,
+          y: h * 0.32,
+          width: w * 0.82,
+          height: h * 0.36,
+          shapeKind: 'rounded',
+          cornerRadius: 28,
+          fillColor: const Color(0xFF1F2937),
+          hasFill: true,
+          strokeColor: tpl.accent,
+          strokeWidth: 5,
+        ),
+        PsLayer(
+          id: 'tpl_badge_$now',
+          name: 'Offer / Tag Pill',
+          type: 'text',
+          x: w * 0.50,
+          y: h * 0.11,
+          width: w * 0.66,
+          height: minDim * 0.10,
+          text: tpl.badgeText,
+          fontSize: (minDim * 0.036).clamp(18.0, 52.0),
+          fontWeightVal: 900,
+          textCase: 'upper',
+          letterSpacing: 2.0,
+          textColor: Colors.black,
+          textHasBg: true,
+          textBgColor: tpl.accent,
+          textBgOpacity: 1.0,
+          textBgRadius: 12,
+        ),
+        PsLayer(
+          id: 'tpl_head_$now',
+          name: 'Main Headline',
+          type: 'text',
+          x: w * 0.50,
+          y: h * 0.64,
+          width: w * 0.86,
+          height: h * 0.22,
+          text: tpl.headline,
+          fontSize: (minDim * 0.092).clamp(32.0, 120.0),
+          fontWeightVal: 900,
+          lineHeight: 1.06,
+          textColor: Colors.white,
+          strokeColor: Colors.black,
+          strokeWidth: 4,
+          dropShadowEnabled: true,
+          dropShadowBlur: 18,
+          dropShadowOffsetY: 8,
+          dropShadowOpacity: 0.78,
+        ),
+        PsLayer(
+          id: 'tpl_cta_bar_$now',
+          name: 'Footer CTA Bar',
+          type: 'shape',
+          x: w * 0.50,
+          y: h * 0.86,
+          width: w * 0.82,
+          height: minDim * 0.10,
+          opacity: 0.90,
+          shapeKind: 'rounded',
+          cornerRadius: 16,
+          fillColor: tpl.accent,
+          hasFill: true,
+          strokeWidth: 0,
+        ),
+        PsLayer(
+          id: 'tpl_sub_$now',
+          name: 'Footer Details / CTA',
+          type: 'text',
+          x: w * 0.50,
+          y: h * 0.86,
+          width: w * 0.78,
+          height: minDim * 0.09,
+          text: tpl.subtitle,
+          fontSize: (minDim * 0.032).clamp(16.0, 42.0),
+          fontWeightVal: 800,
+          textColor: Colors.black,
+        ),
+      ]);
+    }
+
+    final isUrduTpl = tpl.title.toLowerCase().contains('urdu') ||
+        RegExp(r'[\u0600-\u06FF]').hasMatch('${tpl.headline} ${tpl.subtitle} ${tpl.badgeText}');
+    if (isUrduTpl) {
+      for (final l in newLayers) {
+        if (l.type == 'text') {
+          l.isRtl = true;
+          l.lineHeight = math.max(l.lineHeight, 1.50);
+          l.letterSpacing = 0.0;
+        }
+      }
+    }
     setState(() {
       _docWidth = tpl.width;
       _docHeight = tpl.height;
@@ -15638,12 +16076,31 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _layers
         ..clear()
         ..addAll(newLayers);
-      _setSingleLayerSelection(newLayers[3].id);
-      _textEditCtrl.text = newLayers[3].text;
+      _setSingleLayerSelection(newLayers.last.id);
       _autoFitPending = true;
       _statusText =
-          'Loaded "${tpl.title}" (${tpl.width}×${tpl.height}) — Click any text or shape to edit!';
+          'Loaded Pro Template "${tpl.title}" (${tpl.width}×${tpl.height}) — Drop photos into Frame & edit any text!';
     });
+    if (isUrduTpl) {
+      final allFonts = _getAvailableSystemAndAppFonts();
+      final urduHit = allFonts.where((f) => f.isUrdu).firstOrNull;
+      if (urduHit != null) {
+        _loadFontFamilyFromFile(urduHit.path).then((fam) {
+          if (fam != null && mounted) {
+            setState(() {
+              for (final l in _layers) {
+                if (l.type == 'text') {
+                  l.fontFamily = fam;
+                  l.fontDisplayName = urduHit.name;
+                  l.fontPath = urduHit.path;
+                }
+              }
+            });
+            _scheduleCanvasTick();
+          }
+        });
+      }
+    }
     _scheduleCanvasTick();
   }
 
@@ -16286,7 +16743,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       final btnH = _toolbarTwoColumns ? 28.0 : 28.0;
 
       return MouseRegion(
-        onEnter: (_) {
+        onEnter: (ev) {
+          final stackBox = _workspaceStackKey.currentContext?.findRenderObject() as RenderBox?;
+          if (stackBox != null) {
+            final localY = stackBox.globalToLocal(ev.position).dy;
+            _flyoutTopY = (localY - 18.0).clamp(8.0, math.max(8.0, stackBox.size.height - 170.0));
+          }
           if (isMarqueeGroup) {
             if (!_showMarqueeFlyout || _showPenFlyout || _showPathSelFlyout || _showTextFlyout || _showShapeFlyout) {
               setState(() {
@@ -16885,10 +17347,27 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
         return Listener(
           behavior: HitTestBehavior.opaque,
+          onPointerPanZoomUpdate: (ev) {
+            // Native Two-Finger Trackpad Scroll -> Smoothly Pan Up/Down/Left/Right (Photoshop Style!)
+            setState(() {
+              _panOffset += ev.panDelta;
+              if (ev.scale != 1.0 && ev.scale > 0.01) {
+                final scaleStep = 1.0 + (ev.scale - 1.0) * 0.08;
+                _zoom = (_zoom * scaleStep).clamp(0.10, 8.0);
+              }
+            });
+          },
           onPointerSignal: (sig) {
             if (sig is PointerScrollEvent) {
-              final zoomOut = sig.scrollDelta.dy > 0;
-              _zoomAtScreenPoint(sig.localPosition, zoomOut: zoomOut);
+              if (sig.kind == PointerDeviceKind.trackpad &&
+                  !HardwareKeyboard.instance.isControlPressed) {
+                setState(() {
+                  _panOffset -= sig.scrollDelta;
+                });
+              } else {
+                final zoomOut = sig.scrollDelta.dy > 0;
+                _zoomAtScreenPoint(sig.localPosition, zoomOut: zoomOut);
+              }
             }
           },
           onPointerDown: (ev) {
@@ -16990,6 +17469,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             },
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
+              // Exclude trackpad 2-finger pan/zoom so it NEVER creates a selection box!
+              supportedDevices: const {
+                PointerDeviceKind.mouse,
+                PointerDeviceKind.stylus,
+                PointerDeviceKind.touch,
+              },
               onDoubleTapDown: (d) {
                 final docPt = _screenToDoc(d.localPosition);
                 final hit = _hitTestLayer(docPt);
@@ -17232,12 +17717,17 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                     style: TextStyle(
                                       fontSize: scaledFontSz,
                                       fontFamily: editLayer.fontFamily,
-                                      fontWeight: editLayer.isBold
-                                          ? FontWeight.w800
-                                          : FontWeight.w500,
+                                      fontWeight: FontWeight.values[
+                                          ((editLayer.fontWeightVal ~/ 100) - 1)
+                                              .clamp(0, 8)],
                                       fontStyle: editLayer.isItalic
                                           ? FontStyle.italic
                                           : FontStyle.normal,
+                                      decoration: TextDecoration.combine([
+                                        if (editLayer.isUnderline) TextDecoration.underline,
+                                        if (editLayer.isStrikethrough) TextDecoration.lineThrough,
+                                        if (editLayer.isOverline) TextDecoration.overline,
+                                      ]),
                                       color: editLayer.textColor,
                                       height: editLayer.lineHeight
                                           .clamp(0.20, 4.0),
@@ -17267,6 +17757,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                       hintStyle: TextStyle(color: Colors.white38),
                                     ),
                                     onChanged: (v) {
+                                      _pushDebouncedTextUndo('Edit Text');
                                       setState(() {
                                         editLayer.text = v;
                                         editLayer.name = v.trim().isEmpty
@@ -17274,9 +17765,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                             : (v.trim().length > 20
                                                 ? '${v.trim().substring(0, 19)}…'
                                                 : v.trim());
-                                        if (RegExp(r'[\u0600-\u06FF]')
-                                            .hasMatch(v)) {
+                                        if (RegExp(r'[\u0600-\u06FF]').hasMatch(v)) {
                                           editLayer.isRtl = true;
+                                        } else if (RegExp(r'[A-Za-z]').hasMatch(v)) {
+                                          editLayer.isRtl = false;
                                         }
                                       });
                                       _scheduleCanvasTick();
@@ -17371,6 +17863,23 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
                     // Lightweight Brush/Eraser Size Ring Overlay (All other tools use 0ms OS hardware cursor!)
                     // Live Photoshop Move Tool Rubber-Band Drag-Select Box (Works starting outside & inside canvas!)
+                    // Direct Selection Multi-Anchor Marquee Box
+                    if (_directSelMarqueeStart != null &&
+                        _directSelMarqueeEnd != null)
+                      Positioned.fromRect(
+                        rect: Rect.fromPoints(
+                            _directSelMarqueeStart!, _directSelMarqueeEnd!),
+                        child: IgnorePointer(
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF38BDF8).withAlpha(34),
+                              border: Border.all(
+                                  color: const Color(0xFF38BDF8), width: 1.2),
+                            ),
+                          ),
+                        ),
+                      ),
+
                     if (_moveRubberBandStartScreen != null &&
                         _moveRubberBandEndScreen != null)
                       Builder(
@@ -17969,8 +18478,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       ),
 
                     // SIMPLE PHOTOSHOP CONTEXTUAL TASKBAR (Includes Embedded Gemini AI Generate / Edit Prompt!)
-                    if (true)
-                      Positioned(
+                    Positioned(
                         left: 12,
                         right: 12,
                         bottom: 36,
@@ -19509,6 +20017,132 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       ],
                     ],
                   ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'MULTI-STOP GRADIENT BAR (Click Bar = Add Color • Drag = Move)',
+                    style: TextStyle(fontSize: 8.5, fontWeight: FontWeight.w700, color: _proTextMuted),
+                  ),
+                  const SizedBox(height: 4),
+                  Builder(builder: (_) {
+                    final List<Color> gCols = (gLayer != null && gLayer.gradColors.length >= 2)
+                        ? gLayer.gradColors
+                        : _newGradColors;
+                    final List<double> gStps = (gLayer != null && gLayer.gradStops.length == gCols.length)
+                        ? gLayer.gradStops
+                        : _newGradStops;
+                    final selStop = _selectedGradStopIdx.clamp(0, gCols.length - 1);
+
+                    void commitStops(List<Color> nc, List<double> ns) {
+                      setState(() {
+                        _newGradColors = nc;
+                        _newGradStops = ns;
+                        if (gLayer != null) {
+                          gLayer.gradColors = List<Color>.from(nc);
+                          gLayer.gradStops = List<double>.from(ns);
+                          gLayer.gradColor1 = nc.first;
+                          gLayer.gradColor2 = nc.last;
+                        }
+                      });
+                      _scheduleCanvasTick();
+                    }
+
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        SizedBox(
+                          height: 36,
+                          child: LayoutBuilder(builder: (_, box) {
+                            final pairs = List.generate(gCols.length, (i) => (c: gCols[i], s: gStps[i]))
+                              ..sort((a, b) => a.s.compareTo(b.s));
+                            return GestureDetector(
+                              onTapUp: (d) {
+                                final pos = (d.localPosition.dx / box.maxWidth).clamp(0.0, 1.0);
+                                final nc = List<Color>.from(gCols)..add(_activeColor);
+                                final ns = List<double>.from(gStps)..add(pos);
+                                _selectedGradStopIdx = nc.length - 1;
+                                commitStops(nc, ns);
+                              },
+                              child: Stack(
+                                clipBehavior: Clip.none,
+                                children: [
+                                  Positioned(
+                                    left: 0,
+                                    right: 0,
+                                    top: 2,
+                                    height: 20,
+                                    child: Container(
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(4),
+                                        border: Border.all(color: Colors.white38),
+                                        gradient: LinearGradient(
+                                          colors: pairs.map((e) => e.c).toList(),
+                                          stops: pairs.map((e) => e.s).toList(),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  for (int i = 0; i < gCols.length; i++)
+                                    Positioned(
+                                      left: (gStps[i] * box.maxWidth - 7).clamp(0.0, box.maxWidth - 14),
+                                      top: 18,
+                                      child: GestureDetector(
+                                        onTap: () => setState(() => _selectedGradStopIdx = i),
+                                        onHorizontalDragUpdate: (d) {
+                                          final nextPos = (gStps[i] + d.delta.dx / box.maxWidth).clamp(0.0, 1.0);
+                                          final ns = List<double>.from(gStps)..[i] = nextPos;
+                                          _selectedGradStopIdx = i;
+                                          commitStops(List<Color>.from(gCols), ns);
+                                        },
+                                        child: Container(
+                                          width: 14,
+                                          height: 14,
+                                          decoration: BoxDecoration(
+                                            color: gCols[i],
+                                            shape: BoxShape.circle,
+                                            border: Border.all(
+                                              color: selStop == i ? _proAccentLight : Colors.white,
+                                              width: selStop == i ? 2.2 : 1.3,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            );
+                          }),
+                        ),
+                        const SizedBox(height: 4),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: StudioColorSwatchButton(
+                                label: 'Stop #${selStop + 1} (${(gStps[selStop] * 100).round()}%)',
+                                color: gCols[selStop],
+                                onColorPicked: (c) {
+                                  final nc = List<Color>.from(gCols)..[selStop] = c;
+                                  commitStops(nc, List<double>.from(gStps));
+                                },
+                              ),
+                            ),
+                            const SizedBox(width: 5),
+                            OutlinedButton(
+                              onPressed: gCols.length <= 2
+                                  ? null
+                                  : () {
+                                      final nc = List<Color>.from(gCols)..removeAt(selStop);
+                                      final ns = List<double>.from(gStps)..removeAt(selStop);
+                                      _selectedGradStopIdx = (selStop - 1).clamp(0, nc.length - 1);
+                                      commitStops(nc, ns);
+                                    },
+                              style: OutlinedButton.styleFrom(minimumSize: const Size(0, 28)),
+                              child: const Text('Del Stop', style: TextStyle(fontSize: 9.2)),
+                            ),
+                          ],
+                        ),
+                      ],
+                    );
+                  }),
                   const SizedBox(height: 4),
                   _miniSlider(
                     'Angle',
@@ -19724,17 +20358,22 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                         labelText: 'Type Text (English / Urdu • Press Enter for multi-line)',
                         isDense: true,
                       ),
-                      onChanged: (v) => setState(() {
-                        txtL.text = v;
-                        txtL.name = v.trim().isEmpty
-                            ? 'Text'
-                            : (v.trim().length > 20
-                                ? '${v.trim().substring(0, 19)}…'
-                                : v.trim());
-                        if (RegExp(r'[\u0600-\u06FF]').hasMatch(v)) {
-                          txtL.isRtl = true;
-                        }
-                      }),
+                      onChanged: (v) {
+                        _pushDebouncedTextUndo('Edit Text');
+                        setState(() {
+                          txtL.text = v;
+                          txtL.name = v.trim().isEmpty
+                              ? 'Text'
+                              : (v.trim().length > 20
+                                  ? '${v.trim().substring(0, 19)}…'
+                                  : v.trim());
+                          if (RegExp(r'[\u0600-\u06FF]').hasMatch(v)) {
+                            txtL.isRtl = true;
+                          } else if (RegExp(r'[A-Za-z]').hasMatch(v)) {
+                            txtL.isRtl = false;
+                          }
+                        });
+                      },
                     ),
                     const SizedBox(height: 6),
                   ] else ...[
@@ -20549,8 +21188,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                           ? null
                           : () {
                               setState(() {
-                                _wandResult = null;
+                                _disposeWandResult();
                                 _selectionRect = null;
+                                _selectionPath = null;
+                                _selectionInverted = false;
                               });
                               _scheduleCanvasTick();
                             },
@@ -21537,6 +22178,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                             sel.rotationDeg = 0.0;
                             sel.flipH = false;
                             sel.flipV = false;
+                            sel.perspectiveCorners = null;
+                            _perspectiveEditMode = false;
                           });
                         },
                         style: OutlinedButton.styleFrom(
@@ -22067,11 +22710,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       child: OutlinedButton(
                         onPressed: () {
                           _pushUndo();
-                          setState(() {
-                            sel.hasMask = false;
-                            sel.maskStrokes.clear();
-                            _editingMask = false;
-                          });
+                          _deleteLayerMaskOnly(sel);
                         },
                         style: OutlinedButton.styleFrom(
                           foregroundColor: Colors.redAccent,
@@ -24479,10 +25118,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           color: _proBorder,
         );
 
-    // EXPANDED AI PROMPT MODE (Direct Gemini Generate / Gemini Edit / Offline FX right in Contextual Bar!)
+    // EXPANDED AI PROMPT MODE (Free/Cloud Text-to-Image | Gemini Edit | Offline FX right in Contextual Bar!)
     if (_ctxAiPromptOpen) {
+      final genProv = AiImageService.freeGenSettings.selectedProvider;
+      final genShort = FreeImageGenSettings.shortLabelFor(genProv);
       final hint = switch (_ctxAiMode) {
-        'generate' => 'Describe new image to generate with Gemini (EN / Urdu)...',
+        'generate' => 'Describe image to generate FREE via $genShort (EN / Urdu)...',
         'fx' => 'Quick FX: e.g. "blur bg", "warm cinematic", "upscale 2x"...',
         _ => hasSelection
             ? 'Describe what to generate inside selection (Gemini AI)...'
@@ -24575,41 +25216,77 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               ),
             ),
             const SizedBox(width: 6),
+            if (_ctxAiMode == 'generate') ...[
+              Container(
+                height: 24,
+                padding: const EdgeInsets.symmetric(horizontal: 5),
+                decoration: BoxDecoration(
+                  color: _proBgCard,
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: _proBorder),
+                ),
+                child: DropdownButtonHideUnderline(
+                  child: DropdownButton<String>(
+                    value: genProv,
+                    isDense: true,
+                    dropdownColor: _proBgPanel,
+                    icon: const Icon(Icons.arrow_drop_down_rounded,
+                        size: 14, color: _proTextMuted),
+                    style: const TextStyle(
+                        fontSize: 9.4, fontWeight: FontWeight.w600, color: _proText),
+                    items: [
+                      for (final pItem in FreeImageGenSettings.providers)
+                        DropdownMenuItem<String>(
+                          value: pItem.id,
+                          child: Text(pItem.shortLabel,
+                              style: const TextStyle(fontSize: 9.6)),
+                        ),
+                    ],
+                    onChanged: (v) {
+                      if (v == null) return;
+                      final cur = AiImageService.freeGenSettings;
+                      AiImageService.saveFreeGenSettings(
+                        cur.copyWith(selectedProvider: v),
+                      );
+                      setState(() {
+                        _statusText =
+                            'AI Generator set to ${FreeImageGenSettings.labelFor(v)}';
+                      });
+                    },
+                  ),
+                ),
+              ),
+              const SizedBox(width: 5),
+            ],
             btn(
               _isBusy ? 'Working...' : runLabel,
               Icons.auto_awesome_rounded,
               _isBusy ? null : _runContextualAiPrompt,
               primary: true,
             ),
-            if (!hasKey && _ctxAiMode != 'fx') ...[
-              const SizedBox(width: 4),
-              Tooltip(
-                message: 'Add your Gemini API Key to enable AI Generate & Edit',
-                child: InkWell(
-                  onTap: _showGeminiKeyDialog,
-                  borderRadius: BorderRadius.circular(4),
-                  child: Container(
-                    height: 24,
-                    padding: const EdgeInsets.symmetric(horizontal: 7),
-                    decoration: BoxDecoration(
-                      color: _proBgControl,
-                      borderRadius: BorderRadius.circular(4),
-                      border: Border.all(color: _proBorder),
-                    ),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.key_rounded,
-                            size: 12, color: _proAccentLight),
-                        SizedBox(width: 4),
-                        Text('API Key',
-                            style: TextStyle(fontSize: 9.6, color: _proText)),
-                      ],
+            const SizedBox(width: 4),
+            Tooltip(
+              message: 'AI Provider Settings (Free Pollinations, HF Token, Local Server, Gemini Key)',
+              child: InkWell(
+                onTap: _showAiProviderSettingsDialog,
+                borderRadius: BorderRadius.circular(4),
+                child: Container(
+                  height: 24,
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  decoration: BoxDecoration(
+                    color: _proBgControl,
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(
+                      color: (!hasKey && (_ctxAiMode == 'edit' || genProv == 'gemini'))
+                          ? const Color(0xFFF59E0B).withAlpha(160)
+                          : _proBorder,
                     ),
                   ),
+                  child: const Icon(Icons.tune_rounded,
+                      size: 12.5, color: _proAccentLight),
                 ),
               ),
-            ],
+            ),
             vSep(),
             Tooltip(
               message: 'Hide Contextual Bar',
@@ -24845,46 +25522,99 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // 0. Cloud Gemini API Key Status Bar
+        // 0. Free & Cloud Text-to-Image Provider Selector + Settings Bar
         Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+          padding: const EdgeInsets.all(8),
           decoration: BoxDecoration(
             color: _proBgCard,
             borderRadius: BorderRadius.circular(6),
-            border: Border.all(
-              color: hasKey
-                  ? const Color(0xFF10B981).withAlpha(130)
-                  : const Color(0xFFF59E0B).withAlpha(130),
-            ),
+            border: Border.all(color: _proAccent.withAlpha(110)),
           ),
-          child: Row(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Icon(
-                hasKey ? Icons.cloud_done_rounded : Icons.cloud_off_rounded,
-                size: 14,
-                color: hasKey
-                    ? const Color(0xFF4ADE80)
-                    : const Color(0xFFFBBF24),
+              Row(
+                children: [
+                  const Icon(Icons.auto_awesome_rounded,
+                      size: 13.5, color: Color(0xFF4ADE80)),
+                  const SizedBox(width: 5),
+                  const Expanded(
+                    child: Text(
+                      'TEXT-TO-IMAGE PROVIDER (FREE)',
+                      style: TextStyle(
+                        fontSize: 9.4,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.4,
+                        color: _proText,
+                      ),
+                    ),
+                  ),
+                  InkWell(
+                    onTap: _showAiProviderSettingsDialog,
+                    borderRadius: BorderRadius.circular(4),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: _proBgControl,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: _proBorder),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.settings_outlined,
+                              size: 11, color: _proAccentLight),
+                          const SizedBox(width: 3),
+                          Text(
+                            hasKey ? 'Keys ✓' : 'Settings',
+                            style: const TextStyle(fontSize: 9.0, color: _proText),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  hasKey
-                      ? 'Cloud Generative AI Ready (Gemini)'
-                      : 'Offline AI Active • Add Gemini Key for Cloud Gen',
-                  style: const TextStyle(
-                      fontSize: 9.6,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.white),
+              const SizedBox(height: 6),
+              Container(
+                height: 28,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                decoration: BoxDecoration(
+                  color: _proBgHeader,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: _proBorder),
                 ),
-              ),
-              TextButton(
-                onPressed: _showGeminiKeyDialog,
-                style: TextButton.styleFrom(
-                    minimumSize: const Size(0, 24),
-                    padding: const EdgeInsets.symmetric(horizontal: 6)),
-                child: Text(hasKey ? 'Edit Key' : '+ Key',
-                    style: const TextStyle(fontSize: 9.6)),
+                child: DropdownButtonHideUnderline(
+                  child: DropdownButton<String>(
+                    value: AiImageService.freeGenSettings.selectedProvider,
+                    isExpanded: true,
+                    isDense: true,
+                    dropdownColor: _proBgPanel,
+                    style: const TextStyle(fontSize: 10.2, color: _proText),
+                    items: [
+                      for (final pItem in FreeImageGenSettings.providers)
+                        DropdownMenuItem<String>(
+                          value: pItem.id,
+                          child: Text(
+                            pItem.label,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 10.2),
+                          ),
+                        ),
+                    ],
+                    onChanged: (v) {
+                      if (v == null) return;
+                      final cur = AiImageService.freeGenSettings;
+                      AiImageService.saveFreeGenSettings(
+                        cur.copyWith(selectedProvider: v),
+                      );
+                      setState(() {
+                        _statusText =
+                            'Selected Text-to-Image Provider: ${FreeImageGenSettings.labelFor(v)}';
+                      });
+                    },
+                  ),
+                ),
               ),
             ],
           ),
@@ -25926,17 +26656,22 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       labelText: 'Text (EN / Urdu)',
                       isDense: true,
                     ),
-                    onChanged: (v) => setState(() {
-                      txtL.text = v;
-                      txtL.name = v.trim().isEmpty
-                          ? 'Text'
-                          : (v.trim().length > 20
-                              ? '${v.trim().substring(0, 19)}…'
-                              : v.trim());
-                      if (RegExp(r'[\u0600-\u06FF]').hasMatch(v)) {
-                        txtL.isRtl = true;
-                      }
-                    }),
+                    onChanged: (v) {
+                      _pushDebouncedTextUndo('Edit Text');
+                      setState(() {
+                        txtL.text = v;
+                        txtL.name = v.trim().isEmpty
+                            ? 'Text'
+                            : (v.trim().length > 20
+                                ? '${v.trim().substring(0, 19)}…'
+                                : v.trim());
+                        if (RegExp(r'[\u0600-\u06FF]').hasMatch(v)) {
+                          txtL.isRtl = true;
+                        } else if (RegExp(r'[A-Za-z]').hasMatch(v)) {
+                          txtL.isRtl = false;
+                        }
+                      });
+                    },
                   ),
                   const SizedBox(height: 5),
                   Row(
@@ -26002,9 +26737,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   const SizedBox(height: 5),
                   _miniSlider(
                     'Size',
-                    txtL.fontSize,
-                    12,
-                    320,
+                    txtL.fontSize.clamp(8.0, 4000.0),
+                    8,
+                    4000,
                     (v) => setState(() => txtL.fontSize = v),
                     suffix: 'px',
                   ),
@@ -26673,6 +27408,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               ),
             Expanded(
               child: Stack(
+                key: _workspaceStackKey,
                 children: [
                   Row(
                     children: [
@@ -26685,8 +27421,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   // Photoshop Flyout Sub-Menu for Marquee Tool (Rectangle & Circle / Ellipse)
                   if (_showMarqueeFlyout)
                     Positioned(
-                      left: _toolbarTwoColumns ? 82 : 52,
-                      top: 28,
+                      left: _toolbarTwoColumns ? 74 : 44,
+                      top: _flyoutTopY,
                       child: MouseRegion(
                         onExit: (_) => setState(() => _showMarqueeFlyout = false),
                         child: Material(
@@ -26845,8 +27581,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   // Photoshop Flyout Sub-Menu for Path Selection (A) & Direct Selection (Shift+A)
                   if (_showPathSelFlyout)
                     Positioned(
-                      left: _toolbarTwoColumns ? 82 : 52,
-                      top: 292,
+                      left: _toolbarTwoColumns ? 74 : 44,
+                      top: _flyoutTopY,
                       child: MouseRegion(
                         onExit: (_) => setState(() => _showPathSelFlyout = false),
                         child: Material(
@@ -26983,8 +27719,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   // Photoshop Flyout Sub-Menu for Pen Tool (P) + Curvature Tool (Shift+P)
                   if (_showPenFlyout)
                     Positioned(
-                      left: _toolbarTwoColumns ? 82 : 52,
-                      top: 152,
+                      left: _toolbarTwoColumns ? 74 : 44,
+                      top: _flyoutTopY,
                       child: MouseRegion(
                         onExit: (_) => setState(() => _showPenFlyout = false),
                         child: Material(
@@ -27107,8 +27843,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   // Photoshop Flyout Sub-Menu for Horizontal Type Tool (T) + Vertical Type Tool (Shift+T)
                   if (_showTextFlyout)
                     Positioned(
-                      left: _toolbarTwoColumns ? 82 : 52,
-                      top: 266,
+                      left: _toolbarTwoColumns ? 74 : 44,
+                      top: _flyoutTopY,
                       child: MouseRegion(
                         onExit: (_) => setState(() => _showTextFlyout = false),
                         child: Material(
@@ -27240,8 +27976,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   // Photoshop Flyout Sub-Menu for Shape Tool (U): Rect, Rounded, Circle, Line, Arrow, Star & Custom Shapes!
                   if (_showShapeFlyout)
                     Positioned(
-                      left: _toolbarTwoColumns ? 82 : 52,
-                      top: _toolbarTwoColumns ? 268 : 340,
+                      left: _toolbarTwoColumns ? 74 : 44,
+                      top: (_flyoutTopY - 80.0).clamp(8.0, 260.0),
                       child: MouseRegion(
                         onExit: (_) => setState(() => _showShapeFlyout = false),
                         child: Material(
@@ -27814,9 +28550,13 @@ class _PsDocumentPainter extends CustomPainter {
         txt = txt.toLowerCase();
         break;
       case 'title':
-        txt = txt.replaceAllMapped(
-          RegExp(r'(\b\w)'),
-          (m) => m.group(0)!.toUpperCase(),
+        txt = txt.splitMapJoin(
+          RegExp(r'\S+'),
+          onMatch: (m) {
+            final w = m.group(0)!;
+            if (w.isEmpty) return w;
+            return '${w[0].toUpperCase()}${w.substring(1).toLowerCase()}';
+          },
         );
         break;
     }
@@ -28211,11 +28951,26 @@ class _PsDocumentPainter extends CustomPainter {
       final effStyle = l.gradStyle.isNotEmpty
           ? l.gradStyle
           : (l.gradIsRadial ? 'radial' : 'linear');
-      final baseColors = l.gradHasMidColor
-          ? [l.gradColor1, l.gradMidColor, l.gradColor2]
-          : [l.gradColor1, l.gradColor2];
+      List<Color> baseColors;
+      List<double> baseStops;
+      if (l.gradColors.length >= 2 && l.gradStops.length == l.gradColors.length) {
+        final pairs = List.generate(
+          l.gradColors.length,
+          (i) => (c: l.gradColors[i], s: l.gradStops[i].clamp(0.0, 1.0)),
+        )..sort((a, b) => a.s.compareTo(b.s));
+        baseColors = pairs.map((e) => e.c).toList();
+        baseStops = pairs.map((e) => e.s).toList();
+      } else if (l.gradHasMidColor) {
+        baseColors = [l.gradColor1, l.gradMidColor, l.gradColor2];
+        baseStops = [0.0, 0.5, 1.0];
+      } else {
+        baseColors = [l.gradColor1, l.gradColor2];
+        baseStops = [0.0, 1.0];
+      }
       final colors = l.gradReverse ? baseColors.reversed.toList() : baseColors;
-      final stops = colors.length == 3 ? const [0.0, 0.5, 1.0] : const [0.0, 1.0];
+      final stops = l.gradReverse
+          ? baseStops.reversed.map((s) => 1.0 - s).toList()
+          : baseStops;
 
       if (effStyle == 'radial') {
         final shader = ui.Gradient.radial(
@@ -28227,10 +28982,13 @@ class _PsDocumentPainter extends CustomPainter {
         canvas.drawRect(docRect, Paint()..shader = shader);
       } else if (effStyle == 'angle') {
         final ang = math.atan2(p2.dy - p1.dy, p2.dx - p1.dx);
+        final int n = colors.length;
         final sweepColors = [...colors, colors.first];
-        final sweepStops = colors.length == 3
-            ? const [0.0, 0.35, 0.70, 1.0]
-            : const [0.0, 0.50, 1.0];
+        final double scaleSpan = n / (n + 1.0);
+        final sweepStops = <double>[
+          for (int si = 0; si < n; si++) (stops[si] * scaleSpan).clamp(0.0, 0.999),
+          1.0,
+        ];
         final mat = Matrix4.identity()
           ..translate(p1.dx, p1.dy)
           ..rotateZ(ang)
@@ -28246,12 +29004,16 @@ class _PsDocumentPainter extends CustomPainter {
         );
         canvas.drawRect(docRect, Paint()..shader = shader);
       } else if (effStyle == 'reflected') {
-        final refColors = colors.length == 3
-            ? [colors[2], colors[1], colors[0], colors[1], colors[2]]
-            : [colors[1], colors[0], colors[1]];
-        final refStops = colors.length == 3
-            ? const [0.0, 0.25, 0.5, 0.75, 1.0]
-            : const [0.0, 0.5, 1.0];
+        final refColors = <Color>[
+          ...colors.reversed,
+          ...colors.skip(1),
+        ];
+        final refStops = <double>[
+          for (int si = stops.length - 1; si >= 0; si--)
+            ((1.0 - stops[si]) * 0.5).clamp(0.0, 0.5),
+          for (int si = 1; si < stops.length; si++)
+            (0.5 + stops[si] * 0.5).clamp(0.5, 1.0),
+        ];
         final mirrorStart = p1 - (p2 - p1);
         final shader = ui.Gradient.linear(
           mirrorStart,
@@ -28268,13 +29030,20 @@ class _PsDocumentPainter extends CustomPainter {
         canvas.translate(p1.dx, p1.dy);
         canvas.rotate(ang);
         const int rings = 24;
+        Color sampleMultiStop(double t) {
+          if (t <= stops.first) return colors.first;
+          if (t >= stops.last) return colors.last;
+          for (int k = 0; k < stops.length - 1; k++) {
+            if (t >= stops[k] && t <= stops[k + 1]) {
+              final span = math.max(0.0001, stops[k + 1] - stops[k]);
+              return Color.lerp(colors[k], colors[k + 1], ((t - stops[k]) / span).clamp(0.0, 1.0))!;
+            }
+          }
+          return colors.last;
+        }
         for (int r = rings; r >= 1; r--) {
           final t = r / rings;
-          final c = colors.length == 3
-              ? (t < 0.5
-                  ? Color.lerp(colors[0], colors[1], t * 2.0)!
-                  : Color.lerp(colors[1], colors[2], (t - 0.5) * 2.0)!)
-              : Color.lerp(colors[0], colors[1], t)!;
+          final c = sampleMultiStop(t);
           final d = radius * t;
           final dp = Path()
             ..moveTo(0, -d)
@@ -28305,7 +29074,6 @@ class _PsDocumentPainter extends CustomPainter {
       canvas.rotate(l.rotationDeg * math.pi / 180.0);
     }
 
-    bool appliedPersp = false;
     if (l.perspectiveCorners != null && l.perspectiveCorners!.length == 4) {
       final Size effSz = l.type == 'text'
           ? measureTextVisualSize(l)
@@ -28324,7 +29092,6 @@ class _PsDocumentPainter extends CustomPainter {
       );
       if (m4 != null) {
         canvas.transform(m4);
-        appliedPersp = true;
       }
     }
 
@@ -28332,8 +29099,6 @@ class _PsDocumentPainter extends CustomPainter {
       l.scale * (l.flipH ? -1.0 : 1.0),
       l.scale * (l.flipV ? -1.0 : 1.0),
     );
-    // Avoid unused warning when perspective applied
-    if (appliedPersp) {}
 
     if ((l.type == 'image' || l.type == 'smart_object') &&
         l.decodedImage != null) {
@@ -28394,6 +29159,7 @@ class _PsDocumentPainter extends CustomPainter {
               isReveal: st.isReveal,
               isFilledShape: true,
               isEllipse: st.isEllipse,
+              customPath: st.customPath,
             ),
             isMaskMode: true,
           );
@@ -28747,8 +29513,8 @@ class _PsDocumentPainter extends CustomPainter {
     // 4. Composite All Drawable Layers Bottom-to-Top (Photoshop Clipping Masks + Non-Destructive Adjustment Layers!)
     final drawableLayers = layers.where((l) => l.type != 'group').toList();
 
-    void paintStackUpTo(int endExclusive) {
-      // Find topmost visible unclipped ColorMatrix Adjustment Layer below endExclusive!
+    // Linear O(n) stack renderer: records sub-stack ONCE into a ui.Picture when an Adjustment Layer is masked or translucent!
+    void paintStackUpToOn(Canvas targetCanvas, int endExclusive) {
       int topAdjIdx = -1;
       List<double>? topAdjMat;
       for (int m = endExclusive - 1; m >= 0; m--) {
@@ -28770,30 +29536,37 @@ class _PsDocumentPainter extends CustomPainter {
       if (topAdjIdx != -1 && topAdjMat != null) {
         final adjLayer = drawableLayers[topAdjIdx];
         final adjOpac = _effectiveLayerOpacity(adjLayer);
-        // If opacity < 1 or masked, draw unadjusted base first, then masked/blended adjusted pass!
-        if (adjOpac < 0.995 || adjLayer.hasMask) {
-          paintStackUpTo(topAdjIdx);
-          canvas.saveLayer(
+        final needsSplit = adjOpac < 0.995 || (adjLayer.hasMask && !adjLayer.maskDisabled);
+        if (needsSplit) {
+          // Record the lower stack ONCE (eliminates O(2^n) exponential freeze!)
+          final rec = ui.PictureRecorder();
+          final recCanvas = Canvas(rec, docRect);
+          paintStackUpToOn(recCanvas, topAdjIdx);
+          final basePic = rec.endRecording();
+
+          targetCanvas.drawPicture(basePic);
+          targetCanvas.saveLayer(
             docRect,
             Paint()
               ..color = Color.fromRGBO(255, 255, 255, adjOpac)
               ..blendMode = adjLayer.uiBlendMode,
           );
-          canvas.saveLayer(
+          targetCanvas.saveLayer(
             docRect,
             Paint()..colorFilter = ColorFilter.matrix(topAdjMat),
           );
-          paintStackUpTo(topAdjIdx);
-          canvas.restore();
-          _applyLayerMaskIfAny(canvas, adjLayer, docRect);
-          canvas.restore();
+          targetCanvas.drawPicture(basePic);
+          targetCanvas.restore();
+          _applyLayerMaskIfAny(targetCanvas, adjLayer, docRect);
+          targetCanvas.restore();
+          basePic.dispose();
         } else {
-          canvas.saveLayer(
+          targetCanvas.saveLayer(
             docRect,
             Paint()..colorFilter = ColorFilter.matrix(topAdjMat),
           );
-          paintStackUpTo(topAdjIdx);
-          canvas.restore();
+          paintStackUpToOn(targetCanvas, topAdjIdx);
+          targetCanvas.restore();
         }
         startIdx = topAdjIdx + 1;
       }
@@ -28806,96 +29579,146 @@ class _PsDocumentPainter extends CustomPainter {
           j++;
         }
         if (j == i + 1) {
-          _drawSingleLayerWithEffects(canvas, base, docRect);
+          _drawSingleLayerWithEffects(targetCanvas, base, docRect);
         } else {
-          // Photoshop Clipping Mask Group: supports Images, Text, Shapes, Smart Objects AND Clipped Adjustment Layers!
           final baseEffOpac = _effectiveLayerOpacity(base);
           if (baseEffOpac > 0.005) {
-            _drawLayerOuterShadows(canvas, base, docRect, baseEffOpac);
-            _drawLayerFxOuterStroke(canvas, base, docRect, baseEffOpac);
+            _drawLayerOuterShadows(targetCanvas, base, docRect, baseEffOpac);
+            _drawLayerFxOuterStroke(targetCanvas, base, docRect, baseEffOpac);
 
-            // Collect any clipped ColorMatrix adjustment layers attached to this base layer!
-            List<double>? combinedClipAdj;
-            for (int k = i + 1; k < j; k++) {
-              final cl = drawableLayers[k];
-              if (cl.type == 'adjustment' &&
-                  cl.adjKind != 'solid_color' &&
-                  _effectiveLayerOpacity(cl) > 0.005) {
-                final m = PsAdjustmentMath.buildMatrixForLayer(cl);
-                if (m != null) {
-                  combinedClipAdj = combinedClipAdj == null
-                      ? m
-                      : _combineMat(m, combinedClipAdj);
-                }
-              }
-            }
+            // Record base silhouette ONCE so clipped adjustments (including opacity & mask) & blend modes stay O(1)!
+            final baseRec = ui.PictureRecorder();
+            final baseRecC = Canvas(baseRec, docRect);
+            _drawRawLayerPixels(baseRecC, base, docRect);
+            _applyLayerMaskIfAny(baseRecC, base, docRect);
+            _drawLayerFxInnerStyles(baseRecC, base, docRect);
+            final baseSilPic = baseRec.endRecording();
 
-            canvas.saveLayer(
+            targetCanvas.saveLayer(
               docRect,
               Paint()
                 ..color = Color.fromRGBO(255, 255, 255, baseEffOpac)
                 ..blendMode = base.uiBlendMode,
             );
+            targetCanvas.drawPicture(baseSilPic);
 
-            // Draw base layer silhouette (with any clipped Adjustment Layer ColorFilter applied strictly to base!)
-            canvas.saveLayer(
-              docRect,
-              combinedClipAdj != null
-                  ? (Paint()..colorFilter = ColorFilter.matrix(combinedClipAdj))
-                  : Paint(),
-            );
-            _drawRawLayerPixels(canvas, base, docRect);
-            _applyLayerMaskIfAny(canvas, base, docRect);
-            _drawLayerFxInnerStyles(canvas, base, docRect);
-            canvas.restore();
-
-            // Composite every non-matrix clipped layer (Image, Gradient, Solid Color, Paint, Text, Shape) inside base alpha!
+            // Composite every clipped layer (Matrix Adjustments WITH Opacity/Mask + Images/Text/Shapes/Solid) inside base alpha!
             for (int k = i + 1; k < j; k++) {
               final cl = drawableLayers[k];
-              if (cl.type == 'adjustment' && cl.adjKind != 'solid_color') {
-                continue;
-              }
               final clOpac = _effectiveLayerOpacity(cl);
               if (clOpac <= 0.005) continue;
 
-              if (cl.blendModeId == 'normal') {
-                canvas.saveLayer(
+              if (cl.type == 'adjustment' && cl.adjKind != 'solid_color') {
+                final m = PsAdjustmentMath.buildMatrixForLayer(cl);
+                if (m == null) continue;
+                targetCanvas.saveLayer(
                   docRect,
                   Paint()
                     ..color = Color.fromRGBO(255, 255, 255, clOpac)
                     ..blendMode = BlendMode.srcATop,
                 );
-                _drawRawLayerPixels(canvas, cl, docRect);
-                _applyLayerMaskIfAny(canvas, cl, docRect);
-                _drawLayerFxInnerStyles(canvas, cl, docRect);
-                canvas.restore();
+                targetCanvas.saveLayer(
+                  docRect,
+                  Paint()..colorFilter = ColorFilter.matrix(m),
+                );
+                targetCanvas.drawPicture(baseSilPic);
+                targetCanvas.restore();
+                _applyLayerMaskIfAny(targetCanvas, cl, docRect);
+                targetCanvas.restore();
+                continue;
+              }
+
+              if (cl.blendModeId == 'normal') {
+                targetCanvas.saveLayer(
+                  docRect,
+                  Paint()
+                    ..color = Color.fromRGBO(255, 255, 255, clOpac)
+                    ..blendMode = BlendMode.srcATop,
+                );
+                _drawRawLayerPixels(targetCanvas, cl, docRect);
+                _applyLayerMaskIfAny(targetCanvas, cl, docRect);
+                _drawLayerFxInnerStyles(targetCanvas, cl, docRect);
+                targetCanvas.restore();
               } else {
-                canvas.saveLayer(
+                targetCanvas.saveLayer(
                   docRect,
                   Paint()
                     ..color = Color.fromRGBO(255, 255, 255, clOpac)
                     ..blendMode = cl.uiBlendMode,
                 );
-                _drawRawLayerPixels(canvas, cl, docRect);
-                _applyLayerMaskIfAny(canvas, cl, docRect);
-                _drawLayerFxInnerStyles(canvas, cl, docRect);
-                canvas.restore();
+                _drawRawLayerPixels(targetCanvas, cl, docRect);
+                _applyLayerMaskIfAny(targetCanvas, cl, docRect);
+                _drawLayerFxInnerStyles(targetCanvas, cl, docRect);
+                targetCanvas.restore();
 
-                canvas.saveLayer(docRect, Paint()..blendMode = BlendMode.dstIn);
-                _drawRawLayerPixels(canvas, base, docRect);
-                _applyLayerMaskIfAny(canvas, base, docRect);
-                canvas.restore();
+                targetCanvas.saveLayer(docRect, Paint()..blendMode = BlendMode.dstIn);
+                targetCanvas.drawPicture(baseSilPic);
+                targetCanvas.restore();
               }
             }
 
-            canvas.restore();
+            targetCanvas.restore();
+            baseSilPic.dispose();
           }
         }
         i = j;
       }
     }
 
-    paintStackUpTo(drawableLayers.length);
+    final bool needsHighlightGlow =
+        !showBeforeOriginal && (bloomStrength > 0.01 || halationStrength > 0.01);
+    if (needsHighlightGlow) {
+      // Record composed layers ONCE so Bloom & Halation glow REAL bright highlights (not a flat center circle!)
+      final glowRec = ui.PictureRecorder();
+      final glowC = Canvas(glowRec, docRect);
+      paintStackUpToOn(glowC, drawableLayers.length);
+      final compPic = glowRec.endRecording();
+      canvas.drawPicture(compPic);
+
+      if (bloomStrength > 0.01) {
+        final sig = (8.0 + bloomStrength * 26.0).clamp(4.0, 36.0);
+        // Extract bright highlights (threshold ~0.55) and screen-blend blurred glow!
+        const hiMat = <double>[
+          1.8, 0, 0, 0, -140,
+          0, 1.8, 0, 0, -140,
+          0, 0, 1.8, 0, -140,
+          0, 0, 0, 1, 0,
+        ];
+        canvas.saveLayer(
+          docRect,
+          Paint()
+            ..blendMode = BlendMode.screen
+            ..color = Color.fromRGBO(255, 255, 255, (bloomStrength * 0.65).clamp(0.0, 0.72))
+            ..imageFilter = ui.ImageFilter.blur(sigmaX: sig, sigmaY: sig)
+            ..colorFilter = const ColorFilter.matrix(hiMat),
+        );
+        canvas.drawPicture(compPic);
+        canvas.restore();
+      }
+      if (halationStrength > 0.01) {
+        final sig = (10.0 + halationStrength * 30.0).clamp(6.0, 42.0);
+        // Extract bright highlights with warm red-orange film halation tint!
+        const halMat = <double>[
+          2.2, 0.2, 0, 0, -165,
+          0.35, 0.55, 0, 0, -155,
+          0, 0, 0.12, 0, -180,
+          0, 0, 0, 1, 0,
+        ];
+        canvas.saveLayer(
+          docRect,
+          Paint()
+            ..blendMode = BlendMode.screen
+            ..color = Color.fromRGBO(255, 255, 255, (halationStrength * 0.72).clamp(0.0, 0.80))
+            ..imageFilter = ui.ImageFilter.blur(sigmaX: sig, sigmaY: sig)
+            ..colorFilter = const ColorFilter.matrix(halMat),
+        );
+        canvas.drawPicture(compPic);
+        canvas.restore();
+      }
+      compPic.dispose();
+    } else {
+      paintStackUpToOn(canvas, drawableLayers.length);
+    }
 
     // 5. Vignette Overlay
     if (vignette > 0.01 && !showBeforeOriginal) {
@@ -29315,39 +30138,7 @@ class _PsDocumentPainter extends CustomPainter {
       );
     }
 
-    // 8C-3. Camera RAW Glow — Soft Bloom & Film Halation
-    if (bloomStrength > 0.01) {
-      canvas.drawRect(
-        docRect,
-        Paint()
-          ..blendMode = BlendMode.screen
-          ..shader = ui.Gradient.radial(
-            docRect.center,
-            math.max(docRect.width, docRect.height) * 0.65,
-            [
-              Colors.white.withOpacity((bloomStrength * 0.24).clamp(0.0, 0.32)),
-              Colors.transparent,
-            ],
-          ),
-      );
-    }
-    if (halationStrength > 0.01) {
-      canvas.drawRect(
-        docRect,
-        Paint()
-          ..blendMode = BlendMode.screen
-          ..shader = ui.Gradient.radial(
-            docRect.center,
-            math.max(docRect.width, docRect.height) * 0.72,
-            [
-              const Color(0xFFFF4D2E).withOpacity((halationStrength * 0.26).clamp(0.0, 0.35)),
-              const Color(0xFFFF8A3D).withOpacity((halationStrength * 0.10).clamp(0.0, 0.20)),
-              Colors.transparent,
-            ],
-            const [0.0, 0.55, 1.0],
-          ),
-      );
-    }
+
 
     // 8C-4. Symmetry Drawing Axis Guide Lines
     if (symmetryMode != 'off') {
@@ -29631,34 +30422,21 @@ class _PsToolCursorPainter extends CustomPainter {
     this.penCloseHover = false,
   }) : super(repaint: cursorNotifier);
 
-  void _drawCrosshair(Canvas canvas, Offset c, {double arm = 9.0, double gap = 3.0}) {
-    final outer = Paint()
-      ..color = Colors.black.withAlpha(220)
-      ..strokeWidth = 3.0
-      ..strokeCap = StrokeCap.round;
-    final inner = Paint()
-      ..color = Colors.white
-      ..strokeWidth = 1.3
-      ..strokeCap = StrokeCap.round;
-
-    for (final p in [outer, inner]) {
-      canvas.drawLine(Offset(c.dx - arm, c.dy), Offset(c.dx - gap, c.dy), p);
-      canvas.drawLine(Offset(c.dx + gap, c.dy), Offset(c.dx + arm, c.dy), p);
-      canvas.drawLine(Offset(c.dx, c.dy - arm), Offset(c.dx, c.dy - gap), p);
-      canvas.drawLine(Offset(c.dx, c.dy + gap), Offset(c.dx, c.dy + arm), p);
-    }
-  }
-
   @override
   void paint(Canvas canvas, Size size) {
     final c = cursorNotifier.value;
     if (c == null) return;
-    if (tool != PsTool.brush &&
-        tool != PsTool.eraser &&
-        tool != PsTool.cloneStamp &&
-        tool != PsTool.spotHealing) {
-      return;
-    }
+    final isRingTool = tool == PsTool.brush ||
+        tool == PsTool.eraser ||
+        tool == PsTool.cloneStamp ||
+        tool == PsTool.spotHealing ||
+        tool == PsTool.blurBrush ||
+        tool == PsTool.dodge ||
+        tool == PsTool.burn ||
+        tool == PsTool.sponge ||
+        tool == PsTool.smudge ||
+        tool == PsTool.liquify;
+    if (!isRingTool) return;
 
     // Ultra-fast 2-call GPU brush radius ring (OS hardware crosshair stays 0ms instant in center!)
     canvas.drawCircle(
@@ -30185,7 +30963,12 @@ class _PsMaskThumbPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _PsMaskThumbPainter old) => true;
+  bool shouldRepaint(covariant _PsMaskThumbPainter old) =>
+      old.layer.id != layer.id ||
+      old.layer.maskInverted != layer.maskInverted ||
+      old.layer.maskStrokes.length != layer.maskStrokes.length ||
+      old.docWidth != docWidth ||
+      old.docHeight != docHeight;
 }
 
 /// Photoshop-Style Crisp Red X Cross Overlay for Temporarily Disabled Layer Masks (Shift+Click)
@@ -30766,7 +31549,7 @@ class _PsTemplatesBrowserDialogState extends State<_PsTemplatesBrowserDialog> {
 }
 
 
-/// Pure-Dart Offline Liquify / Face & Shape Warp Engine (Push, Pinch, Bloat, Twirl)
+/// Pure-Dart Offline Liquify / Face & Shape Warp Engine (Runs off UI thread via Isolate.run!)
 class _PsLiquifyEngine {
   static Future<ui.Image> applyLiquifyWarp({
     required ui.Image sourceImage,
@@ -30780,68 +31563,82 @@ class _PsLiquifyEngine {
     final bd = await sourceImage.toByteData(format: ui.ImageByteFormat.rawRgba);
     if (bd == null || points.isEmpty) return sourceImage;
 
-    final src = Uint8List.fromList(bd.buffer.asUint8List());
-    final dst = Uint8List.fromList(src);
-    final r = radiusImgPx.clamp(8.0, 600.0);
-    final r2 = r * r;
-    final str = strength.clamp(0.08, 1.0);
+    final raw = Uint8List.fromList(bd.buffer.asUint8List());
+    final flatPts = List<double>.filled(points.length * 2, 0.0);
+    for (int i = 0; i < points.length; i++) {
+      flatPts[i * 2] = points[i].dx;
+      flatPts[i * 2 + 1] = points[i].dy;
+    }
 
-    final int steps = points.length == 1 ? 1 : points.length - 1;
-    for (int s = 0; s < steps; s++) {
-      final p0 = points[s];
-      final p1 = points.length == 1 ? points[0] : points[s + 1];
-      final move = p1 - p0;
-      final cx = p1.dx;
-      final cy = p1.dy;
+    final dst = await Isolate.run(() {
+      final out = Uint8List.fromList(raw);
+      final r = radiusImgPx.clamp(8.0, 600.0);
+      final r2 = r * r;
+      final str = strength.clamp(0.08, 1.0);
+      final ptCount = flatPts.length ~/ 2;
+      final int steps = ptCount == 1 ? 1 : ptCount - 1;
 
-      final minX = (cx - r).floor().clamp(0, w - 1);
-      final maxX = (cx + r).ceil().clamp(0, w - 1);
-      final minY = (cy - r).floor().clamp(0, h - 1);
-      final maxY = (cy + r).ceil().clamp(0, h - 1);
+      for (int s = 0; s < steps; s++) {
+        final p0x = flatPts[s * 2];
+        final p0y = flatPts[s * 2 + 1];
+        final p1x = ptCount == 1 ? p0x : flatPts[(s + 1) * 2];
+        final p1y = ptCount == 1 ? p0y : flatPts[(s + 1) * 2 + 1];
+        final mvX = p1x - p0x;
+        final mvY = p1y - p0y;
+        final cx = p1x;
+        final cy = p1y;
 
-      final snap = Uint8List.fromList(dst);
-      for (int y = minY; y <= maxY; y++) {
-        final dy = y - cy;
-        for (int x = minX; x <= maxX; x++) {
-          final dx = x - cx;
-          final d2 = dx * dx + dy * dy;
-          if (d2 >= r2) continue;
-          final dist = math.sqrt(d2);
-          final falloff = math.pow(1.0 - (dist / r), 2.0).toDouble();
+        final minX = (cx - r).floor().clamp(0, w - 1);
+        final maxX = (cx + r).ceil().clamp(0, w - 1);
+        final minY = (cy - r).floor().clamp(0, h - 1);
+        final maxY = (cy + r).ceil().clamp(0, h - 1);
 
-          double sx = x.toDouble();
-          double sy = y.toDouble();
+        final snap = Uint8List.fromList(out);
+        for (int y = minY; y <= maxY; y++) {
+          final dy = y - cy;
+          for (int x = minX; x <= maxX; x++) {
+            final dx = x - cx;
+            final d2 = dx * dx + dy * dy;
+            if (d2 >= r2) continue;
+            final dist = math.sqrt(d2);
+            final f1 = 1.0 - (dist / r);
+            final falloff = f1 * f1;
 
-          if (mode == 'push') {
-            sx = x - move.dx * falloff * str * 0.9;
-            sy = y - move.dy * falloff * str * 0.9;
-          } else if (mode == 'pinch') {
-            final factor = 1.0 + falloff * str * 0.45;
-            sx = cx + dx * factor;
-            sy = cy + dy * factor;
-          } else if (mode == 'bloat') {
-            final factor = 1.0 - falloff * str * 0.38;
-            sx = cx + dx * factor;
-            sy = cy + dy * factor;
-          } else if (mode == 'twirl') {
-            final ang = falloff * str * 0.85;
-            final ca = math.cos(ang);
-            final sa = math.sin(ang);
-            sx = cx + dx * ca - dy * sa;
-            sy = cy + dx * sa + dy * ca;
+            double sx = x.toDouble();
+            double sy = y.toDouble();
+
+            if (mode == 'push') {
+              sx = x - mvX * falloff * str * 0.9;
+              sy = y - mvY * falloff * str * 0.9;
+            } else if (mode == 'pinch') {
+              final factor = 1.0 + falloff * str * 0.45;
+              sx = cx + dx * factor;
+              sy = cy + dy * factor;
+            } else if (mode == 'bloat') {
+              final factor = 1.0 - falloff * str * 0.38;
+              sx = cx + dx * factor;
+              sy = cy + dy * factor;
+            } else if (mode == 'twirl') {
+              final ang = falloff * str * 0.85;
+              final ca = math.cos(ang);
+              final sa = math.sin(ang);
+              sx = cx + dx * ca - dy * sa;
+              sy = cy + dx * sa + dy * ca;
+            }
+
+            final ix = sx.round().clamp(0, w - 1);
+            final iy = sy.round().clamp(0, h - 1);
+            final sOff = (iy * w + ix) * 4;
+            final dOff = (y * w + x) * 4;
+            out[dOff] = snap[sOff];
+            out[dOff + 1] = snap[sOff + 1];
+            out[dOff + 2] = snap[sOff + 2];
+            out[dOff + 3] = snap[sOff + 3];
           }
-
-          final ix = sx.round().clamp(0, w - 1);
-          final iy = sy.round().clamp(0, h - 1);
-          final sOff = (iy * w + ix) * 4;
-          final dOff = (y * w + x) * 4;
-          dst[dOff] = snap[sOff];
-          dst[dOff + 1] = snap[sOff + 1];
-          dst[dOff + 2] = snap[sOff + 2];
-          dst[dOff + 3] = snap[sOff + 3];
         }
       }
-    }
+      return out;
+    });
 
     final comp = Completer<ui.Image>();
     ui.decodeImageFromPixels(
@@ -30987,7 +31784,13 @@ class _PsCurvesPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _PsCurvesPainter old) => true;
+  bool shouldRepaint(covariant _PsCurvesPainter old) {
+    if (old.lineColor != lineColor || old.points.length != points.length) return true;
+    for (int i = 0; i < points.length; i++) {
+      if ((old.points[i] - points[i]).abs() > 0.0005) return true;
+    }
+    return false;
+  }
 }
 
 /// Persistent Brand Kit Storage
@@ -31051,29 +31854,170 @@ class _PsBrandKitStore {
   }
 }
 
-/// Self-Contained Crisp QR Matrix Renderer (for Business Cards, Flyers & Posters)
+/// Real Standards-Compliant Pure-Dart QR Code Encoder (ISO/IEC 18004, Versions 1..6, EC Level M, GF(256) Reed-Solomon!)
 class _PsQrMatrixGenerator {
+  // Version 1..6 Level M specs: (version, size, totalDataCw, ecCwPerBlock, numBlocks)
+  static const List<({int v, int sz, int dataCw, int ecPerBlk, int blocks})> _specs = [
+    (v: 1, sz: 21, dataCw: 16, ecPerBlk: 10, blocks: 1),
+    (v: 2, sz: 25, dataCw: 28, ecPerBlk: 16, blocks: 1),
+    (v: 3, sz: 29, dataCw: 44, ecPerBlk: 26, blocks: 1),
+    (v: 4, sz: 33, dataCw: 64, ecPerBlk: 18, blocks: 2),
+    (v: 5, sz: 37, dataCw: 86, ecPerBlk: 24, blocks: 2),
+    (v: 6, sz: 41, dataCw: 108, ecPerBlk: 16, blocks: 4),
+  ];
+
+  static const Map<int, List<int>> _alignCenters = {
+    2: [6, 18],
+    3: [6, 22],
+    4: [6, 26],
+    5: [6, 30],
+    6: [6, 34],
+  };
+
+  static int _gfMul(int a, int b) {
+    int res = 0;
+    int aa = a;
+    int bb = b;
+    while (bb > 0) {
+      if ((bb & 1) != 0) res ^= aa;
+      aa <<= 1;
+      if ((aa & 0x100) != 0) aa ^= 0x11D;
+      bb >>= 1;
+    }
+    return res & 0xFF;
+  }
+
+  static List<int> _rsComputeEc(List<int> data, int ecLen) {
+    List<int> gen = [1];
+    int alphaPow = 1;
+    for (int i = 0; i < ecLen; i++) {
+      final next = List<int>.filled(gen.length + 1, 0);
+      for (int j = 0; j < gen.length; j++) {
+        next[j] ^= gen[j];
+        next[j + 1] ^= _gfMul(gen[j], alphaPow);
+      }
+      gen = next;
+      alphaPow = _gfMul(alphaPow, 2);
+    }
+    final rem = List<int>.filled(ecLen, 0);
+    for (final b in data) {
+      final factor = b ^ rem[0];
+      for (int j = 0; j < ecLen - 1; j++) {
+        rem[j] = rem[j + 1] ^ _gfMul(gen[j + 1], factor);
+      }
+      rem[ecLen - 1] = _gfMul(gen[ecLen], factor);
+    }
+    return rem;
+  }
+
+  /// Computes 15-bit BCH format info for Level M (00) + mask (0..7) XOR 0x5412
+  static int _formatBitsLevelM(int mask) {
+    final int data5 = (0x00 << 3) | (mask & 7); // Level M = 00
+    int rem = data5 << 10;
+    const int poly = 0x537;
+    for (int bit = 14; bit >= 10; bit--) {
+      if (((rem >> bit) & 1) != 0) {
+        rem ^= poly << (bit - 10);
+      }
+    }
+    return (((data5 << 10) | rem) ^ 0x5412) & 0x7FFF;
+  }
+
   static Future<ui.Image> renderQrImage({
     required String data,
     required int sizePx,
     required Color fgColor,
     required Color bgColor,
   }) async {
-    const int n = 25;
-    final grid = List.generate(n, (_) => List<bool>.filled(n, false));
-    final reserved = List.generate(n, (_) => List<bool>.filled(n, false));
+    var payload = utf8.encode(data.isEmpty ? 'https://studio.pro' : data);
+    // Max Level M capacity for Version 6 Byte Mode is 106 bytes
+    if (payload.length > 106) {
+      payload = payload.sublist(0, 106);
+    }
+
+    // Pick smallest QR Version 1..6 that fits Byte Mode (4-bit mode + 8-bit count + payload)
+    var spec = _specs.last;
+    for (final s in _specs) {
+      if (payload.length + 2 <= s.dataCw) {
+        spec = s;
+        break;
+      }
+    }
+
+    // 1. Build Byte Mode Bitstream (0100 + 8-bit length + bytes + terminator + pad bytes)
+    final bits = <int>[];
+    void pushBits(int val, int count) {
+      for (int i = count - 1; i >= 0; i--) {
+        bits.add((val >> i) & 1);
+      }
+    }
+    pushBits(0x4, 4); // Byte mode indicator
+    pushBits(payload.length, 8);
+    for (final b in payload) {
+      pushBits(b, 8);
+    }
+    final capBits = spec.dataCw * 8;
+    final termLen = math.min(4, capBits - bits.length);
+    pushBits(0, termLen);
+    while (bits.length % 8 != 0) {
+      bits.add(0);
+    }
+    final dataCodewords = <int>[];
+    for (int i = 0; i < bits.length; i += 8) {
+      int byte = 0;
+      for (int j = 0; j < 8; j++) {
+        byte = (byte << 1) | bits[i + j];
+      }
+      dataCodewords.add(byte);
+    }
+    const padSeq = [0xEC, 0x11];
+    int padIdx = 0;
+    while (dataCodewords.length < spec.dataCw) {
+      dataCodewords.add(padSeq[padIdx++ & 1]);
+    }
+
+    // 2. Split into RS Blocks, compute Reed-Solomon EC codewords & interleave!
+    final int blkDataLen = spec.dataCw ~/ spec.blocks;
+    final dataBlocks = <List<int>>[];
+    final ecBlocks = <List<int>>[];
+    for (int b = 0; b < spec.blocks; b++) {
+      final chunk = dataCodewords.sublist(b * blkDataLen, (b + 1) * blkDataLen);
+      dataBlocks.add(chunk);
+      ecBlocks.add(_rsComputeEc(chunk, spec.ecPerBlk));
+    }
+    final finalBytes = <int>[];
+    for (int i = 0; i < blkDataLen; i++) {
+      for (final blk in dataBlocks) {
+        finalBytes.add(blk[i]);
+      }
+    }
+    for (int i = 0; i < spec.ecPerBlk; i++) {
+      for (final ec in ecBlocks) {
+        finalBytes.add(ec[i]);
+      }
+    }
+
+    // 3. Build Function Pattern Matrix (Finders, Separators, Alignment, Timing, Dark Module)
+    final int n = spec.sz;
+    final baseGrid = List.generate(n, (_) => List<bool>.filled(n, false));
+    final isFunc = List.generate(n, (_) => List<bool>.filled(n, false));
+
+    void setFunc(int x, int y, bool dark) {
+      if (x < 0 || y < 0 || x >= n || y >= n) return;
+      isFunc[y][x] = true;
+      baseGrid[y][x] = dark;
+    }
 
     void placeFinder(int ox, int oy) {
-      for (int y = -1; y <= 7; y++) {
-        for (int x = -1; x <= 7; x++) {
-          final gx = ox + x;
-          final gy = oy + y;
-          if (gx < 0 || gy < 0 || gx >= n || gy >= n) continue;
-          reserved[gy][gx] = true;
-          final inOuter = x >= 0 && x <= 6 && y >= 0 && y <= 6;
-          final onBorder = x == 0 || x == 6 || y == 0 || y == 6;
-          final inCore = x >= 2 && x <= 4 && y >= 2 && y <= 4;
-          grid[gy][gx] = inOuter && (onBorder || inCore);
+      for (int dy = -1; dy <= 7; dy++) {
+        for (int dx = -1; dx <= 7; dx++) {
+          final x = ox + dx;
+          final y = oy + dy;
+          if (x < 0 || y < 0 || x >= n || y >= n) continue;
+          final inBox = dx >= 0 && dx <= 6 && dy >= 0 && dy <= 6;
+          final border = dx == 0 || dx == 6 || dy == 0 || dy == 6;
+          final core = dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4;
+          setFunc(x, y, inBox && (border || core));
         }
       }
     }
@@ -31082,45 +32026,177 @@ class _PsQrMatrixGenerator {
     placeFinder(n - 7, 0);
     placeFinder(0, n - 7);
 
-    for (int i = 8; i < n - 8; i++) {
-      reserved[6][i] = true;
-      reserved[i][6] = true;
-      grid[6][i] = i.isEven;
-      grid[i][6] = i.isEven;
-    }
-
-    final bytes = utf8.encode(data);
-    int hash = 2166136261;
-    for (final b in bytes) {
-      hash = ((hash ^ b) * 16777619) & 0x7FFFFFFF;
-    }
-    int bitIdx = 0;
-    for (int y = 0; y < n; y++) {
-      for (int x = 0; x < n; x++) {
-        if (reserved[y][x]) continue;
-        final byteVal = bytes.isEmpty ? 0xA5 : bytes[bitIdx % bytes.length];
-        final mix = (byteVal ^ ((hash >> (bitIdx % 23)) & 0xFF) ^ (x * 13 + y * 7));
-        grid[y][x] = ((mix >> (bitIdx % 8)) & 1) == 1;
-        bitIdx++;
+    // Alignment patterns for Version 2..6
+    final centers = _alignCenters[spec.v];
+    if (centers != null) {
+      for (final cy in centers) {
+        for (final cx in centers) {
+          if (isFunc[cy][cx]) continue;
+          for (int dy = -2; dy <= 2; dy++) {
+            for (int dx = -2; dx <= 2; dx++) {
+              final dark = dx.abs() == 2 || dy.abs() == 2 || (dx == 0 && dy == 0);
+              setFunc(cx + dx, cy + dy, dark);
+            }
+          }
+        }
       }
     }
 
+    // Timing patterns
+    for (int i = 8; i < n - 8; i++) {
+      if (!isFunc[6][i]) setFunc(i, 6, i.isEven);
+      if (!isFunc[i][6]) setFunc(6, i, i.isEven);
+    }
+
+    // Reserve Format Info areas + Dark Module
+    for (int i = 0; i <= 8; i++) {
+      if (i != 6) {
+        isFunc[8][i] = true;
+        isFunc[i][8] = true;
+      }
+    }
+    for (int i = 0; i < 8; i++) {
+      isFunc[8][n - 1 - i] = true;
+      isFunc[n - 1 - i][8] = true;
+    }
+    setFunc(8, n - 8, true); // Dark module
+
+    // 4. Zig-Zag Data Placement
+    final rawBits = <bool>[];
+    for (final byte in finalBytes) {
+      for (int bit = 7; bit >= 0; bit--) {
+        rawBits.add(((byte >> bit) & 1) == 1);
+      }
+    }
+    int bitPtr = 0;
+    bool goingUp = true;
+    for (int right = n - 1; right >= 1; right -= 2) {
+      if (right == 6) right = 5;
+      for (int step = 0; step < n; step++) {
+        final y = goingUp ? (n - 1 - step) : step;
+        for (int dx = 0; dx < 2; dx++) {
+          final x = right - dx;
+          if (!isFunc[y][x]) {
+            baseGrid[y][x] = bitPtr < rawBits.length ? rawBits[bitPtr++] : false;
+          }
+        }
+      }
+      goingUp = !goingUp;
+    }
+
+    // 5. Evaluate All 8 Standard QR Masks & Pick Lowest Penalty
+    bool maskCond(int mask, int r, int c) => switch (mask) {
+          0 => (r + c) % 2 == 0,
+          1 => r % 2 == 0,
+          2 => c % 3 == 0,
+          3 => (r + c) % 3 == 0,
+          4 => ((r ~/ 2) + (c ~/ 3)) % 2 == 0,
+          5 => ((r * c) % 2) + ((r * c) % 3) == 0,
+          6 => (((r * c) % 2) + ((r * c) % 3)) % 2 == 0,
+          _ => (((r + c) % 2) + ((r * c) % 3)) % 2 == 0,
+        };
+
+    void writeFormat(List<List<bool>> g, int mask) {
+      final fmt = _formatBitsLevelM(mask);
+      for (int i = 0; i < 6; i++) {
+        g[8][i] = ((fmt >> (14 - i)) & 1) == 1;
+      }
+      g[8][7] = ((fmt >> 8) & 1) == 1;
+      g[8][8] = ((fmt >> 7) & 1) == 1;
+      g[7][8] = ((fmt >> 6) & 1) == 1;
+      for (int i = 0; i < 6; i++) {
+        g[5 - i][8] = ((fmt >> (5 - i)) & 1) == 1;
+      }
+      for (int i = 0; i < 8; i++) {
+        g[8][n - 1 - i] = ((fmt >> i) & 1) == 1;
+      }
+      for (int i = 0; i < 7; i++) {
+        g[n - 1 - i][8] = ((fmt >> (14 - i)) & 1) == 1;
+      }
+    }
+
+    int scoreGrid(List<List<bool>> g) {
+      int pen = 0;
+      int darkCount = 0;
+      for (int r = 0; r < n; r++) {
+        int run = 1;
+        for (int c = 0; c < n; c++) {
+          if (g[r][c]) darkCount++;
+          if (c > 0 && g[r][c] == g[r][c - 1]) {
+            run++;
+            if (run == 5) {
+              pen += 3;
+            } else if (run > 5) {
+              pen += 1;
+            }
+          } else {
+            run = 1;
+          }
+        }
+      }
+      for (int c = 0; c < n; c++) {
+        int run = 1;
+        for (int r = 1; r < n; r++) {
+          if (g[r][c] == g[r - 1][c]) {
+            run++;
+            if (run == 5) {
+              pen += 3;
+            } else if (run > 5) {
+              pen += 1;
+            }
+          } else {
+            run = 1;
+          }
+        }
+      }
+      for (int r = 0; r < n - 1; r++) {
+        for (int c = 0; c < n - 1; c++) {
+          final v = g[r][c];
+          if (g[r][c + 1] == v && g[r + 1][c] == v && g[r + 1][c + 1] == v) {
+            pen += 3;
+          }
+        }
+      }
+      final pct = (darkCount * 100) ~/ (n * n);
+      pen += ((pct - 50).abs() ~/ 5) * 10;
+      return pen;
+    }
+
+    List<List<bool>> bestGrid = baseGrid;
+    int bestPen = 1 << 30;
+    for (int m = 0; m < 8; m++) {
+      final g = List.generate(
+        n,
+        (r) => List.generate(
+          n,
+          (c) => isFunc[r][c] ? baseGrid[r][c] : (baseGrid[r][c] ^ maskCond(m, r, c)),
+        ),
+      );
+      writeFormat(g, m);
+      final sc = scoreGrid(g);
+      if (sc < bestPen) {
+        bestPen = sc;
+        bestGrid = g;
+      }
+    }
+
+    // 6. Render with Standard 4-Module Quiet Zone for Instant Camera Scanning!
     final rec = ui.PictureRecorder();
     final rect = Rect.fromLTWH(0, 0, sizePx.toDouble(), sizePx.toDouble());
     final c = Canvas(rec, rect);
     c.drawRect(rect, Paint()..color = bgColor);
-    const int quiet = 2;
+    const int quiet = 4;
     final cell = sizePx / (n + quiet * 2);
     final fgP = Paint()..color = fgColor;
     for (int y = 0; y < n; y++) {
       for (int x = 0; x < n; x++) {
-        if (grid[y][x]) {
+        if (bestGrid[y][x]) {
           c.drawRect(
             Rect.fromLTWH(
               (x + quiet) * cell,
               (y + quiet) * cell,
-              cell + 0.4,
-              cell + 0.4,
+              cell + 0.35,
+              cell + 0.35,
             ),
             fgP,
           );
@@ -31372,9 +32448,19 @@ class _PsPdfCodec {
     offsets.add(bb.length);
     writeStr('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n');
 
-    // Scale page points to standard 72 DPI (fit within reasonable print size)
-    final double ptW = (imgW * 0.75).clamp(72.0, 2400.0);
-    final double ptH = (imgH * 0.75).clamp(72.0, 2400.0);
+    // Scale page points proportionally to 72 DPI preserving exact aspect ratio!
+    double ptW = math.max(1.0, imgW * 0.75);
+    double ptH = math.max(1.0, imgH * 0.75);
+    final maxSide = math.max(ptW, ptH);
+    if (maxSide > 2400.0) {
+      final k = 2400.0 / maxSide;
+      ptW *= k;
+      ptH *= k;
+    } else if (maxSide < 72.0) {
+      final k = 72.0 / maxSide;
+      ptW *= k;
+      ptH *= k;
+    }
 
     // 3: Page
     offsets.add(bb.length);
@@ -31434,28 +32520,61 @@ class _PsPdfCodec {
       }
     } catch (_) {}
 
-    // Method 2: Pure-Dart Embedded JPEG Stream Extractor (Zero dependencies!)
+    // Method 2: Marker-Aware Pure-Dart Embedded JPEG Stream Extractor (Skips EXIF thumbnails safely!)
     try {
       final bytes = await File(pdfPath).readAsBytes();
       int idx = 0;
       int imgCount = 0;
       while (idx < bytes.length - 4 && imgCount < 5) {
         if (bytes[idx] == 0xFF && bytes[idx + 1] == 0xD8 && bytes[idx + 2] == 0xFF) {
-          int end = idx + 3;
-          while (end < bytes.length - 1) {
-            if (bytes[end] == 0xFF && bytes[end + 1] == 0xD9) {
-              end += 2;
+          int pos = idx + 2;
+          int? eoiEnd;
+          while (pos + 1 < bytes.length) {
+            if (bytes[pos] != 0xFF) {
+              pos++;
+              continue;
+            }
+            while (pos < bytes.length && bytes[pos] == 0xFF) {
+              pos++;
+            }
+            if (pos >= bytes.length) break;
+            final marker = bytes[pos++];
+            if (marker == 0xD9) {
+              eoiEnd = pos;
               break;
             }
-            end++;
+            if (marker == 0x00 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) {
+              continue;
+            }
+            if (pos + 1 >= bytes.length) break;
+            final segLen = (bytes[pos] << 8) | bytes[pos + 1];
+            if (segLen < 2 || pos + segLen > bytes.length) break;
+            pos += segLen;
+            if (marker == 0xDA) {
+              // Start of Scan: skip entropy-coded data until real unescaped marker (FF followed by non-00 & non-RST)
+              while (pos + 1 < bytes.length) {
+                if (bytes[pos] == 0xFF) {
+                  final nextB = bytes[pos + 1];
+                  if (nextB == 0x00 || (nextB >= 0xD0 && nextB <= 0xD7) || nextB == 0xFF) {
+                    pos += 2;
+                    continue;
+                  }
+                  break;
+                }
+                pos++;
+              }
+            }
           }
-          if (end - idx > 2048) {
+          final end = eoiEnd ?? pos;
+          if (eoiEnd != null && end - idx > 2048) {
             final jpgOut = '${prefix}_$imgCount.jpg';
             await File(jpgOut).writeAsBytes(bytes.sublist(idx, end), flush: true);
             outPaths.add(jpgOut);
             imgCount++;
+            idx = end;
+          } else {
+            idx += 3;
           }
-          idx = end;
         } else {
           idx++;
         }
@@ -31469,7 +32588,19 @@ class _PsPdfCodec {
 
 /// Pure-Dart Offline Pro FX Engine (Color Harmonize, Creative FX Filters, Selective Color Replace & Pattern Renderer)
 class _PsProStudioFxEngine {
-  /// Harmonizes [foreground] lighting & color warmth to match [backgroundSample] (Photoshop 2026 Harmonize!)
+  static Future<ui.Image> _decodeRgba(Uint8List rgba, int w, int h) {
+    final comp = Completer<ui.Image>();
+    ui.decodeImageFromPixels(
+      rgba,
+      w,
+      h,
+      ui.PixelFormat.rgba8888,
+      (img) => comp.complete(img),
+    );
+    return comp.future;
+  }
+
+  /// Harmonizes [foreground] lighting & color warmth to match [backgroundSample] (Isolate.run!)
   static Future<ui.Image> applyColorHarmonize({
     required ui.Image foreground,
     required ui.Image backgroundSample,
@@ -31479,59 +32610,52 @@ class _PsProStudioFxEngine {
     final fgBd = await foreground.toByteData(format: ui.ImageByteFormat.rawRgba);
     if (bgBd == null || fgBd == null) return foreground;
 
-    final bgBytes = bgBd.buffer.asUint8List();
-    double bgR = 0, bgG = 0, bgB = 0;
-    int bgCnt = 0;
-    for (int i = 0; i < bgBytes.length; i += 4) {
-      if (bgBytes[i + 3] < 20) continue;
-      bgR += bgBytes[i];
-      bgG += bgBytes[i + 1];
-      bgB += bgBytes[i + 2];
-      bgCnt++;
-    }
-    if (bgCnt == 0) return foreground;
-    bgR /= bgCnt;
-    bgG /= bgCnt;
-    bgB /= bgCnt;
-
+    final bgBytes = Uint8List.fromList(bgBd.buffer.asUint8List());
     final fgBytes = Uint8List.fromList(fgBd.buffer.asUint8List());
-    double fgR = 0, fgG = 0, fgB = 0;
-    int fgCnt = 0;
-    for (int i = 0; i < fgBytes.length; i += 4) {
-      if (fgBytes[i + 3] < 20) continue;
-      fgR += fgBytes[i];
-      fgG += fgBytes[i + 1];
-      fgB += fgBytes[i + 2];
-      fgCnt++;
-    }
-    if (fgCnt == 0) return foreground;
-    fgR /= fgCnt;
-    fgG /= fgCnt;
-    fgB /= fgCnt;
+    final out = await Isolate.run(() {
+      double bgR = 0, bgG = 0, bgB = 0;
+      int bgCnt = 0;
+      for (int i = 0; i < bgBytes.length; i += 4) {
+        if (bgBytes[i + 3] < 20) continue;
+        bgR += bgBytes[i];
+        bgG += bgBytes[i + 1];
+        bgB += bgBytes[i + 2];
+        bgCnt++;
+      }
+      if (bgCnt == 0) return fgBytes;
+      bgR /= bgCnt;
+      bgG /= bgCnt;
+      bgB /= bgCnt;
 
-    final dR = (bgR - fgR) * strength;
-    final dG = (bgG - fgG) * strength;
-    final dB = (bgB - fgB) * strength;
+      double fgR = 0, fgG = 0, fgB = 0;
+      int fgCnt = 0;
+      for (int i = 0; i < fgBytes.length; i += 4) {
+        if (fgBytes[i + 3] < 20) continue;
+        fgR += fgBytes[i];
+        fgG += fgBytes[i + 1];
+        fgB += fgBytes[i + 2];
+        fgCnt++;
+      }
+      if (fgCnt == 0) return fgBytes;
+      fgR /= fgCnt;
+      fgG /= fgCnt;
+      fgB /= fgCnt;
 
-    for (int i = 0; i < fgBytes.length; i += 4) {
-      if (fgBytes[i + 3] == 0) continue;
-      fgBytes[i] = (fgBytes[i] + dR).round().clamp(0, 255);
-      fgBytes[i + 1] = (fgBytes[i + 1] + dG).round().clamp(0, 255);
-      fgBytes[i + 2] = (fgBytes[i + 2] + dB).round().clamp(0, 255);
-    }
-
-    final comp = Completer<ui.Image>();
-    ui.decodeImageFromPixels(
-      fgBytes,
-      foreground.width,
-      foreground.height,
-      ui.PixelFormat.rgba8888,
-      (img) => comp.complete(img),
-    );
-    return comp.future;
+      final dR = (bgR - fgR) * strength;
+      final dG = (bgG - fgG) * strength;
+      final dB = (bgB - fgB) * strength;
+      for (int i = 0; i < fgBytes.length; i += 4) {
+        if (fgBytes[i + 3] == 0) continue;
+        fgBytes[i] = (fgBytes[i] + dR).round().clamp(0, 255);
+        fgBytes[i + 1] = (fgBytes[i + 1] + dG).round().clamp(0, 255);
+        fgBytes[i + 2] = (fgBytes[i + 2] + dB).round().clamp(0, 255);
+      }
+      return fgBytes;
+    });
+    return _decodeRgba(out, foreground.width, foreground.height);
   }
 
-  /// Offline Creative FX Filters: RGB Glitch, Motion Blur, Zoom Blur, Halftone, Pixelate/Mosaic
+  /// Offline Creative FX Filters (Isolate.run for Glitch, Pixelate, Motion Blur & Zoom Blur!)
   static Future<ui.Image> applyCreativeFilter({
     required ui.Image sourceImage,
     required String kind,
@@ -31541,88 +32665,9 @@ class _PsProStudioFxEngine {
     final h = sourceImage.height;
     final bd = await sourceImage.toByteData(format: ui.ImageByteFormat.rawRgba);
     if (bd == null) return sourceImage;
-    final src = bd.buffer.asUint8List();
-    final dst = Uint8List.fromList(src);
+    final src = Uint8List.fromList(bd.buffer.asUint8List());
 
-    if (kind == 'glitch') {
-      final shift = (w * 0.028 * strength).round().clamp(3, 60);
-      for (int y = 0; y < h; y++) {
-        for (int x = 0; x < w; x++) {
-          final rx = (x - shift).clamp(0, w - 1);
-          final bx = (x + shift).clamp(0, w - 1);
-          final dOff = (y * w + x) * 4;
-          dst[dOff] = src[(y * w + rx) * 4];
-          dst[dOff + 1] = src[dOff + 1];
-          dst[dOff + 2] = src[(y * w + bx) * 4 + 2];
-          dst[dOff + 3] = src[dOff + 3];
-        }
-      }
-    } else if (kind == 'pixelate') {
-      final cell = (math.max(w, h) * 0.032 * strength).round().clamp(6, 72);
-      for (int by = 0; by < h; by += cell) {
-        for (int bx = 0; bx < w; bx += cell) {
-          final cx = (bx + cell ~/ 2).clamp(0, w - 1);
-          final cy = (by + cell ~/ 2).clamp(0, h - 1);
-          final cOff = (cy * w + cx) * 4;
-          final r = src[cOff], g = src[cOff + 1], b = src[cOff + 2], a = src[cOff + 3];
-          for (int y = by; y < math.min(h, by + cell); y++) {
-            for (int x = bx; x < math.min(w, bx + cell); x++) {
-              final dOff = (y * w + x) * 4;
-              dst[dOff] = r;
-              dst[dOff + 1] = g;
-              dst[dOff + 2] = b;
-              dst[dOff + 3] = a;
-            }
-          }
-        }
-      }
-    } else if (kind == 'motion_blur') {
-      final span = (w * 0.025 * strength).round().clamp(3, 36);
-      const samples = 9;
-      for (int y = 0; y < h; y++) {
-        for (int x = 0; x < w; x++) {
-          int sr = 0, sg = 0, sb = 0, sa = 0;
-          for (int s = 0; s < samples; s++) {
-            final ox = (x + ((s - samples ~/ 2) * span) ~/ samples).clamp(0, w - 1);
-            final off = (y * w + ox) * 4;
-            sr += src[off];
-            sg += src[off + 1];
-            sb += src[off + 2];
-            sa += src[off + 3];
-          }
-          final dOff = (y * w + x) * 4;
-          dst[dOff] = sr ~/ samples;
-          dst[dOff + 1] = sg ~/ samples;
-          dst[dOff + 2] = sb ~/ samples;
-          dst[dOff + 3] = sa ~/ samples;
-        }
-      }
-    } else if (kind == 'zoom_blur') {
-      final cx = w * 0.5;
-      final cy = h * 0.5;
-      const samples = 8;
-      final factor = 0.14 * strength;
-      for (int y = 0; y < h; y++) {
-        for (int x = 0; x < w; x++) {
-          int sr = 0, sg = 0, sb = 0, sa = 0;
-          for (int s = 0; s < samples; s++) {
-            final t = 1.0 - (s / samples) * factor;
-            final sx = (cx + (x - cx) * t).round().clamp(0, w - 1);
-            final sy = (cy + (y - cy) * t).round().clamp(0, h - 1);
-            final off = (sy * w + sx) * 4;
-            sr += src[off];
-            sg += src[off + 1];
-            sb += src[off + 2];
-            sa += src[off + 3];
-          }
-          final dOff = (y * w + x) * 4;
-          dst[dOff] = sr ~/ samples;
-          dst[dOff + 1] = sg ~/ samples;
-          dst[dOff + 2] = sb ~/ samples;
-          dst[dOff + 3] = sa ~/ samples;
-        }
-      }
-    } else if (kind == 'halftone') {
+    if (kind == 'halftone') {
       final step = (math.max(w, h) * 0.018 * strength).round().clamp(6, 26);
       final rec = ui.PictureRecorder();
       final c = Canvas(rec, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
@@ -31647,18 +32692,93 @@ class _PsProStudioFxEngine {
       return outImg;
     }
 
-    final comp = Completer<ui.Image>();
-    ui.decodeImageFromPixels(
-      dst,
-      w,
-      h,
-      ui.PixelFormat.rgba8888,
-      (img) => comp.complete(img),
-    );
-    return comp.future;
+    final dst = await Isolate.run(() {
+      final out = Uint8List.fromList(src);
+      if (kind == 'glitch') {
+        final shift = (w * 0.028 * strength).round().clamp(3, 60);
+        for (int y = 0; y < h; y++) {
+          for (int x = 0; x < w; x++) {
+            final rx = (x - shift).clamp(0, w - 1);
+            final bx = (x + shift).clamp(0, w - 1);
+            final dOff = (y * w + x) * 4;
+            out[dOff] = src[(y * w + rx) * 4];
+            out[dOff + 1] = src[dOff + 1];
+            out[dOff + 2] = src[(y * w + bx) * 4 + 2];
+            out[dOff + 3] = src[dOff + 3];
+          }
+        }
+      } else if (kind == 'pixelate') {
+        final cell = (math.max(w, h) * 0.032 * strength).round().clamp(6, 72);
+        for (int by = 0; by < h; by += cell) {
+          for (int bx = 0; bx < w; bx += cell) {
+            final cx = (bx + cell ~/ 2).clamp(0, w - 1);
+            final cy = (by + cell ~/ 2).clamp(0, h - 1);
+            final cOff = (cy * w + cx) * 4;
+            final r = src[cOff], g = src[cOff + 1], b = src[cOff + 2], a = src[cOff + 3];
+            for (int y = by; y < math.min(h, by + cell); y++) {
+              for (int x = bx; x < math.min(w, bx + cell); x++) {
+                final dOff = (y * w + x) * 4;
+                out[dOff] = r;
+                out[dOff + 1] = g;
+                out[dOff + 2] = b;
+                out[dOff + 3] = a;
+              }
+            }
+          }
+        }
+      } else if (kind == 'motion_blur') {
+        final span = (w * 0.025 * strength).round().clamp(3, 36);
+        const samples = 9;
+        for (int y = 0; y < h; y++) {
+          for (int x = 0; x < w; x++) {
+            int sr = 0, sg = 0, sb = 0, sa = 0;
+            for (int s = 0; s < samples; s++) {
+              final ox = (x + ((s - samples ~/ 2) * span) ~/ samples).clamp(0, w - 1);
+              final off = (y * w + ox) * 4;
+              sr += src[off];
+              sg += src[off + 1];
+              sb += src[off + 2];
+              sa += src[off + 3];
+            }
+            final dOff = (y * w + x) * 4;
+            out[dOff] = sr ~/ samples;
+            out[dOff + 1] = sg ~/ samples;
+            out[dOff + 2] = sb ~/ samples;
+            out[dOff + 3] = sa ~/ samples;
+          }
+        }
+      } else if (kind == 'zoom_blur') {
+        final cx = w * 0.5;
+        final cy = h * 0.5;
+        const samples = 8;
+        final factor = 0.14 * strength;
+        for (int y = 0; y < h; y++) {
+          for (int x = 0; x < w; x++) {
+            int sr = 0, sg = 0, sb = 0, sa = 0;
+            for (int s = 0; s < samples; s++) {
+              final t = 1.0 - (s / samples) * factor;
+              final sx = (cx + (x - cx) * t).round().clamp(0, w - 1);
+              final sy = (cy + (y - cy) * t).round().clamp(0, h - 1);
+              final off = (sy * w + sx) * 4;
+              sr += src[off];
+              sg += src[off + 1];
+              sb += src[off + 2];
+              sa += src[off + 3];
+            }
+            final dOff = (y * w + x) * 4;
+            out[dOff] = sr ~/ samples;
+            out[dOff + 1] = sg ~/ samples;
+            out[dOff + 2] = sb ~/ samples;
+            out[dOff + 3] = sa ~/ samples;
+          }
+        }
+      }
+      return out;
+    });
+    return _decodeRgba(dst, w, h);
   }
 
-  /// Selective Color / Color Range Replace (Recolors ONLY pixels close to [targetColor]!)
+  /// Selective Color / Color Range Replace (Isolate.run pure-math HSL!)
   static Future<ui.Image> applySelectiveColorReplace({
     required ui.Image sourceImage,
     required Color targetColor,
@@ -31671,42 +32791,72 @@ class _PsProStudioFxEngine {
     final h = sourceImage.height;
     final bd = await sourceImage.toByteData(format: ui.ImageByteFormat.rawRgba);
     if (bd == null) return sourceImage;
-    final dst = Uint8List.fromList(bd.buffer.asUint8List());
-
+    final raw = Uint8List.fromList(bd.buffer.asUint8List());
     final tr = targetColor.red;
     final tg = targetColor.green;
     final tb = targetColor.blue;
-    final maxDist = tolerance.clamp(8.0, 200.0) * 1.9;
 
-    for (int i = 0; i < dst.length; i += 4) {
-      if (dst[i + 3] < 10) continue;
-      final dr = (dst[i] - tr).abs();
-      final dg = (dst[i + 1] - tg).abs();
-      final db = (dst[i + 2] - tb).abs();
-      final dist = math.sqrt((dr * dr + dg * dg + db * db).toDouble());
-      if (dist >= maxDist) continue;
+    final dst = await Isolate.run(() {
+      final maxDist = tolerance.clamp(8.0, 200.0) * 1.9;
+      double hueToRgb(double p, double q, double t) {
+        var tt = t;
+        if (tt < 0) tt += 1;
+        if (tt > 1) tt -= 1;
+        if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+        if (tt < 0.5) return q;
+        if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+        return p;
+      }
 
-      final weight = (1.0 - (dist / maxDist)).clamp(0.0, 1.0);
-      final origCol = Color.fromARGB(255, dst[i], dst[i + 1], dst[i + 2]);
-      final hsl = HSLColor.fromColor(origCol);
-      final nextH = (hsl.hue + hueShiftDeg * weight) % 360.0;
-      final nextS = (hsl.saturation + satShift * weight).clamp(0.0, 1.0);
-      final nextL = (hsl.lightness + lightShift * weight).clamp(0.0, 1.0);
-      final outCol = HSLColor.fromAHSL(1.0, nextH < 0 ? nextH + 360.0 : nextH, nextS, nextL).toColor();
-      dst[i] = outCol.red;
-      dst[i + 1] = outCol.green;
-      dst[i + 2] = outCol.blue;
-    }
+      for (int i = 0; i < raw.length; i += 4) {
+        if (raw[i + 3] < 10) continue;
+        final dr = raw[i] - tr;
+        final dg = raw[i + 1] - tg;
+        final db = raw[i + 2] - tb;
+        final dist = math.sqrt((dr * dr + dg * dg + db * db).toDouble());
+        if (dist >= maxDist) continue;
 
-    final comp = Completer<ui.Image>();
-    ui.decodeImageFromPixels(
-      dst,
-      w,
-      h,
-      ui.PixelFormat.rgba8888,
-      (img) => comp.complete(img),
-    );
-    return comp.future;
+        final weight = (1.0 - (dist / maxDist)).clamp(0.0, 1.0);
+        final r = raw[i] / 255.0;
+        final g = raw[i + 1] / 255.0;
+        final b = raw[i + 2] / 255.0;
+        final cMax = math.max(r, math.max(g, b));
+        final cMin = math.min(r, math.min(g, b));
+        final d = cMax - cMin;
+        double hh = 0.0;
+        final ll = (cMax + cMin) * 0.5;
+        final ss = d == 0 ? 0.0 : (d / (1.0 - (2.0 * ll - 1.0).abs()));
+        if (d > 0) {
+          if (cMax == r) {
+            hh = ((g - b) / d + (g < b ? 6.0 : 0.0)) / 6.0;
+          } else if (cMax == g) {
+            hh = ((b - r) / d + 2.0) / 6.0;
+          } else {
+            hh = ((r - g) / d + 4.0) / 6.0;
+          }
+        }
+        var nextH = (hh + (hueShiftDeg * weight) / 360.0) % 1.0;
+        if (nextH < 0) nextH += 1.0;
+        final nextS = (ss + satShift * weight).clamp(0.0, 1.0);
+        final nextL = (ll + lightShift * weight).clamp(0.0, 1.0);
+
+        double or, og, ob;
+        if (nextS == 0) {
+          or = og = ob = nextL;
+        } else {
+          final q = nextL < 0.5 ? nextL * (1.0 + nextS) : nextL + nextS - nextL * nextS;
+          final p = 2.0 * nextL - q;
+          or = hueToRgb(p, q, nextH + 1 / 3);
+          og = hueToRgb(p, q, nextH);
+          ob = hueToRgb(p, q, nextH - 1 / 3);
+        }
+        raw[i] = (or * 255.0).round().clamp(0, 255);
+        raw[i + 1] = (og * 255.0).round().clamp(0, 255);
+        raw[i + 2] = (ob * 255.0).round().clamp(0, 255);
+      }
+      return raw;
+    });
+    return _decodeRgba(dst, w, h);
   }
 
   /// Procedural Pattern & Texture Layer Renderer (Dots, Stripes, Grid, Diagonal, Paper Texture)
@@ -31749,7 +32899,6 @@ class _PsProStudioFxEngine {
         c.drawLine(Offset(x, 0), Offset(x + h, h.toDouble()), pFg);
       }
     } else {
-      // Paper Texture
       final rng = math.Random(99);
       final pts = <Offset>[];
       for (int i = 0; i < 6500; i++) {
@@ -31809,5 +32958,6 @@ class _PsHistogramPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _PsHistogramPainter old) => true;
+  bool shouldRepaint(covariant _PsHistogramPainter old) =>
+      !identical(old.r, r) || !identical(old.g, g) || !identical(old.b, b);
 }

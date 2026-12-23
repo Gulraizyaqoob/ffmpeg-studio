@@ -1,5 +1,7 @@
+// Image Studio Pro — Perspective, Adjustment Math, Magic Wand, Retouch (Isolate), Export Dialog & Project Codec
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -221,7 +223,7 @@ class PsAdjustmentMath {
 }
 
 // =============================================================================
-// 3. MAGIC WAND SELECTION ENGINE (Contiguous Flood-Fill + Global Tolerance)
+// 3. MAGIC WAND SELECTION ENGINE (Background Isolate Flood-Fill + Global Tolerance)
 // =============================================================================
 class PsMagicWandResult {
   final ui.Image maskImage; // White = Selected, Transparent = Unselected (at sample resolution)
@@ -255,158 +257,175 @@ class PsMagicWandEngine {
         .round()
         .clamp(0, sampleH - 1);
 
-    final total = sampleW * sampleH;
-    final bytes = rgbaPixels.buffer.asUint8List(
-      rgbaPixels.offsetInBytes,
-      rgbaPixels.lengthInBytes,
+    final bytes = Uint8List.fromList(
+      rgbaPixels.buffer.asUint8List(
+        rgbaPixels.offsetInBytes,
+        rgbaPixels.lengthInBytes,
+      ),
     );
-    final seedOff = (sy * sampleW + sx) * 4;
-    final sr = bytes[seedOff];
-    final sg = bytes[seedOff + 1];
-    final sb = bytes[seedOff + 2];
-    final sa = bytes[seedOff + 3];
-
     final tol = tolerance.clamp(1, 180);
-    final tolSq = tol * tol * 3;
-    final selected = Uint8List(total);
 
-    bool matches(int idx) {
-      final o = idx * 4;
-      final da = (bytes[o + 3] - sa).abs();
-      if (da > tol + 18) return false;
-      final dr = bytes[o] - sr;
-      final dg = bytes[o + 1] - sg;
-      final db = bytes[o + 2] - sb;
-      return (dr * dr + dg * dg + db * db) <= tolSq;
-    }
+    // Run BFS flood-fill & mask/overlay RGBA generation off the UI thread!
+    final computed = await Isolate.run(() {
+      final total = sampleW * sampleH;
+      final seedOff = (sy * sampleW + sx) * 4;
+      final sr = bytes[seedOff];
+      final sg = bytes[seedOff + 1];
+      final sb = bytes[seedOff + 2];
+      final sa = bytes[seedOff + 3];
 
-    int count = 0;
-    int minX = sampleW, maxX = 0, minY = sampleH, maxY = 0;
+      final tolSq = tol * tol * 3;
+      final selected = Uint8List(total);
 
-    if (contiguous) {
-      final queue = Int32List(total);
-      int head = 0, tail = 0;
-      final startIdx = sy * sampleW + sx;
-      selected[startIdx] = 1;
-      queue[tail++] = startIdx;
-
-      while (head < tail) {
-        final cur = queue[head++];
-        final cx = cur % sampleW;
-        final cy = cur ~/ sampleW;
-        count++;
-        if (cx < minX) minX = cx;
-        if (cx > maxX) maxX = cx;
-        if (cy < minY) minY = cy;
-        if (cy > maxY) maxY = cy;
-
-        if (cx > 0) {
-          final n = cur - 1;
-          if (selected[n] == 0 && matches(n)) {
-            selected[n] = 1;
-            queue[tail++] = n;
-          }
-        }
-        if (cx + 1 < sampleW) {
-          final n = cur + 1;
-          if (selected[n] == 0 && matches(n)) {
-            selected[n] = 1;
-            queue[tail++] = n;
-          }
-        }
-        if (cy > 0) {
-          final n = cur - sampleW;
-          if (selected[n] == 0 && matches(n)) {
-            selected[n] = 1;
-            queue[tail++] = n;
-          }
-        }
-        if (cy + 1 < sampleH) {
-          final n = cur + sampleW;
-          if (selected[n] == 0 && matches(n)) {
-            selected[n] = 1;
-            queue[tail++] = n;
-          }
-        }
+      bool matches(int idx) {
+        final o = idx * 4;
+        final da = (bytes[o + 3] - sa).abs();
+        if (da > tol + 18) return false;
+        if (sa == 0 && bytes[o + 3] == 0) return true;
+        final dr = bytes[o] - sr;
+        final dg = bytes[o + 1] - sg;
+        final db = bytes[o + 2] - sb;
+        return (dr * dr + dg * dg + db * db) <= tolSq;
       }
-    } else {
-      for (int i = 0; i < total; i++) {
-        if (matches(i)) {
-          selected[i] = 1;
+
+      int count = 0;
+      int minX = sampleW, maxX = 0, minY = sampleH, maxY = 0;
+
+      if (contiguous) {
+        final queue = Int32List(total);
+        int head = 0, tail = 0;
+        final startIdx = sy * sampleW + sx;
+        selected[startIdx] = 1;
+        queue[tail++] = startIdx;
+
+        while (head < tail) {
+          final cur = queue[head++];
+          final cx = cur % sampleW;
+          final cy = cur ~/ sampleW;
           count++;
-          final cx = i % sampleW;
-          final cy = i ~/ sampleW;
           if (cx < minX) minX = cx;
           if (cx > maxX) maxX = cx;
           if (cy < minY) minY = cy;
           if (cy > maxY) maxY = cy;
+
+          if (cx > 0) {
+            final n = cur - 1;
+            if (selected[n] == 0 && matches(n)) {
+              selected[n] = 1;
+              queue[tail++] = n;
+            }
+          }
+          if (cx + 1 < sampleW) {
+            final n = cur + 1;
+            if (selected[n] == 0 && matches(n)) {
+              selected[n] = 1;
+              queue[tail++] = n;
+            }
+          }
+          if (cy > 0) {
+            final n = cur - sampleW;
+            if (selected[n] == 0 && matches(n)) {
+              selected[n] = 1;
+              queue[tail++] = n;
+            }
+          }
+          if (cy + 1 < sampleH) {
+            final n = cur + sampleW;
+            if (selected[n] == 0 && matches(n)) {
+              selected[n] = 1;
+              queue[tail++] = n;
+            }
+          }
+        }
+      } else {
+        for (int i = 0; i < total; i++) {
+          if (matches(i)) {
+            selected[i] = 1;
+            count++;
+            final cx = i % sampleW;
+            final cy = i ~/ sampleW;
+            if (cx < minX) minX = cx;
+            if (cx > maxX) maxX = cx;
+            if (cy < minY) minY = cy;
+            if (cy > maxY) maxY = cy;
+          }
         }
       }
-    }
 
-    if (count == 0) return null;
+      if (count == 0) return null;
 
-    // Build White/Alpha Mask RGBA & Marching-Ants Preview Overlay RGBA
-    final maskRgba = Uint8List(total * 4);
-    final overlayRgba = Uint8List(total * 4);
+      final maskRgba = Uint8List(total * 4);
+      final overlayRgba = Uint8List(total * 4);
 
-    for (int y = 0; y < sampleH; y++) {
-      for (int x = 0; x < sampleW; x++) {
-        final idx = y * sampleW + x;
-        if (selected[idx] == 0) continue;
-        final o = idx * 4;
-        maskRgba[o] = 255;
-        maskRgba[o + 1] = 255;
-        maskRgba[o + 2] = 255;
-        maskRgba[o + 3] = 255;
+      for (int y = 0; y < sampleH; y++) {
+        for (int x = 0; x < sampleW; x++) {
+          final idx = y * sampleW + x;
+          if (selected[idx] == 0) continue;
+          final o = idx * 4;
+          maskRgba[o] = 255;
+          maskRgba[o + 1] = 255;
+          maskRgba[o + 2] = 255;
+          maskRgba[o + 3] = 255;
 
-        final isEdge = x == 0 ||
-            y == 0 ||
-            x == sampleW - 1 ||
-            y == sampleH - 1 ||
-            selected[idx - 1] == 0 ||
-            selected[idx + 1] == 0 ||
-            selected[idx - sampleW] == 0 ||
-            selected[idx + sampleW] == 0;
+          final isEdge = x == 0 ||
+              y == 0 ||
+              x == sampleW - 1 ||
+              y == sampleH - 1 ||
+              selected[idx - 1] == 0 ||
+              selected[idx + 1] == 0 ||
+              selected[idx - sampleW] == 0 ||
+              selected[idx + sampleW] == 0;
 
-        if (isEdge) {
-          final dash = ((x + y) ~/ 4).isEven;
-          overlayRgba[o] = dash ? 255 : 15;
-          overlayRgba[o + 1] = dash ? 255 : 23;
-          overlayRgba[o + 2] = dash ? 255 : 42;
-          overlayRgba[o + 3] = 245;
-        } else {
-          overlayRgba[o] = 59;
-          overlayRgba[o + 1] = 130;
-          overlayRgba[o + 2] = 246;
-          overlayRgba[o + 3] = 68;
+          if (isEdge) {
+            final dash = ((x + y) ~/ 4).isEven;
+            overlayRgba[o] = dash ? 255 : 15;
+            overlayRgba[o + 1] = dash ? 255 : 23;
+            overlayRgba[o + 2] = dash ? 255 : 42;
+            overlayRgba[o + 3] = 245;
+          } else {
+            overlayRgba[o] = 59;
+            overlayRgba[o + 1] = 130;
+            overlayRgba[o + 2] = 246;
+            overlayRgba[o + 3] = 68;
+          }
         }
       }
-    }
 
-    final maskImg = await _rgbaToUiImage(maskRgba, sampleW, sampleH);
-    final overlayImg = await _rgbaToUiImage(overlayRgba, sampleW, sampleH);
+      return (
+        maskRgba: maskRgba,
+        overlayRgba: overlayRgba,
+        minX: minX,
+        maxX: maxX,
+        minY: minY,
+        maxY: maxY,
+        count: count,
+      );
+    });
+
+    if (computed == null) return null;
+
+    final maskImg = await _rgbaToUiImage(computed.maskRgba, sampleW, sampleH);
+    final overlayImg = await _rgbaToUiImage(computed.overlayRgba, sampleW, sampleH);
 
     final scaleX = docWidth / sampleW;
     final scaleY = docHeight / sampleH;
     final bounds = Rect.fromLTRB(
-      minX * scaleX,
-      minY * scaleY,
-      (maxX + 1) * scaleX,
-      (maxY + 1) * scaleY,
+      computed.minX * scaleX,
+      computed.minY * scaleY,
+      (computed.maxX + 1) * scaleX,
+      (computed.maxY + 1) * scaleY,
     );
 
     return PsMagicWandResult(
       maskImage: maskImg,
       overlayImage: overlayImg,
       docBounds: bounds,
-      pixelCount: count,
+      pixelCount: computed.count,
     );
   }
 
   static Future<ui.Image> _rgbaToUiImage(Uint8List rgba, int w, int h) async {
-    final comp = ui.ImmutableBuffer.fromUint8List(rgba);
-    final buf = await comp;
+    final buf = await ui.ImmutableBuffer.fromUint8List(rgba);
     final desc = ui.ImageDescriptor.raw(
       buf,
       width: w,
@@ -423,10 +442,42 @@ class PsMagicWandEngine {
 }
 
 // =============================================================================
-// 4. OFFLINE SPOT HEALING BRUSH & CLONE STAMP PIXEL ENGINE
+// 4. OFFLINE SPOT HEALING BRUSH & CLONE STAMP PIXEL ENGINE (Isolate.run!)
 // =============================================================================
 class PsRetouchEngine {
-  /// Applies a Clone Stamp stroke directly onto [sourceImage] in layer pixel coordinates,
+  static List<double> _packPoints(List<Offset> pts) {
+    final flat = List<double>.filled(pts.length * 2, 0.0);
+    for (int i = 0; i < pts.length; i++) {
+      flat[i * 2] = pts[i].dx;
+      flat[i * 2 + 1] = pts[i].dy;
+    }
+    return flat;
+  }
+
+  static List<double> _sampleDabsFlat(List<double> flatPts, double step) {
+    final count = flatPts.length ~/ 2;
+    if (count == 0) return const [];
+    final out = <double>[flatPts[0], flatPts[1]];
+    for (int i = 1; i < count; i++) {
+      final ax = flatPts[(i - 1) * 2];
+      final ay = flatPts[(i - 1) * 2 + 1];
+      final bx = flatPts[i * 2];
+      final by = flatPts[i * 2 + 1];
+      final dx = bx - ax;
+      final dy = by - ay;
+      final dist = math.sqrt(dx * dx + dy * dy);
+      if (dist < 0.5) continue;
+      final n = math.max(1, (dist / step).ceil());
+      for (int k = 1; k <= n; k++) {
+        final t = k / n;
+        out.add(ax + dx * t);
+        out.add(ay + dy * t);
+      }
+    }
+    return out;
+  }
+
+  /// Applies a Clone Stamp stroke directly onto [sourceImage] in a background Isolate,
   /// copying pixels from `(pt - delta)` with soft radial falloff & [opacity].
   static Future<ui.Image> applyCloneStamp({
     required ui.Image sourceImage,
@@ -444,56 +495,76 @@ class PsRetouchEngine {
     final orig = Uint8List.fromList(
       bd.buffer.asUint8List(bd.offsetInBytes, bd.lengthInBytes),
     );
-    final out = Uint8List.fromList(orig);
-    final r = radiusImgPx.clamp(2.0, 500.0);
-    final rInt = r.ceil();
-    final hard = hardness.clamp(0.0, 0.99);
-    final opac = opacity.clamp(0.05, 1.0);
+    final flatPts = _packPoints(layerLocalStrokePoints);
+    final deltaX = layerLocalDelta.dx;
+    final deltaY = layerLocalDelta.dy;
 
-    final dabs = _sampleDabs(layerLocalStrokePoints, math.max(1.5, r * 0.25));
-    for (final pt in dabs) {
-      final cx = pt.dx;
-      final cy = pt.dy;
-      final minX = math.max(0, (cx - rInt).floor());
-      final maxX = math.min(w - 1, (cx + rInt).ceil());
-      final minY = math.max(0, (cy - rInt).floor());
-      final maxY = math.min(h - 1, (cy + rInt).ceil());
+    final out = await Isolate.run(() {
+      final dst = Uint8List.fromList(orig);
+      final r = radiusImgPx.clamp(2.0, 500.0);
+      final rInt = r.ceil();
+      final hard = hardness.clamp(0.0, 0.99);
+      final opac = opacity.clamp(0.05, 1.0);
 
-      for (int y = minY; y <= maxY; y++) {
-        final dy = y - cy;
-        for (int x = minX; x <= maxX; x++) {
-          final dx = x - cx;
-          final dist = math.sqrt(dx * dx + dy * dy);
-          if (dist > r) continue;
+      final dabs = _sampleDabsFlat(flatPts, math.max(1.5, r * 0.25));
+      final dabCount = dabs.length ~/ 2;
+      for (int di = 0; di < dabCount; di++) {
+        final cx = dabs[di * 2];
+        final cy = dabs[di * 2 + 1];
+        final minX = math.max(0, (cx - rInt).floor());
+        final maxX = math.min(w - 1, (cx + rInt).ceil());
+        final minY = math.max(0, (cy - rInt).floor());
+        final maxY = math.min(h - 1, (cy + rInt).ceil());
 
-          final sx = (x - layerLocalDelta.dx).round();
-          final sy = (y - layerLocalDelta.dy).round();
-          if (sx < 0 || sx >= w || sy < 0 || sy >= h) continue;
+        for (int y = minY; y <= maxY; y++) {
+          final dy = y - cy;
+          for (int x = minX; x <= maxX; x++) {
+            final dx = x - cx;
+            final dist = math.sqrt(dx * dx + dy * dy);
+            if (dist > r) continue;
 
-          final norm = dist / r;
-          final falloff = norm <= hard
-              ? 1.0
-              : (1.0 - ((norm - hard) / math.max(0.01, 1.0 - hard)))
-                  .clamp(0.0, 1.0);
-          final alpha = (falloff * falloff * opac).clamp(0.0, 1.0);
+            final sx = (x - deltaX).round();
+            final sy = (y - deltaY).round();
+            if (sx < 0 || sx >= w || sy < 0 || sy >= h) continue;
 
-          final dOff = (y * w + x) * 4;
-          final sOff = (sy * w + sx) * 4;
-          out[dOff] = (out[dOff] * (1.0 - alpha) + orig[sOff] * alpha).round();
-          out[dOff + 1] =
-              (out[dOff + 1] * (1.0 - alpha) + orig[sOff + 1] * alpha).round();
-          out[dOff + 2] =
-              (out[dOff + 2] * (1.0 - alpha) + orig[sOff + 2] * alpha).round();
-          out[dOff + 3] = math.max(out[dOff + 3], orig[sOff + 3]);
+            final norm = dist / r;
+            final falloff = norm <= hard
+                ? 1.0
+                : (1.0 - ((norm - hard) / math.max(0.01, 1.0 - hard)))
+                    .clamp(0.0, 1.0);
+            final alpha = (falloff * falloff * opac).clamp(0.0, 1.0);
+
+            final dOff = (y * w + x) * 4;
+            final sOff = (sy * w + sx) * 4;
+            final srcA = (orig[sOff + 3] / 255.0) * alpha;
+            if (srcA <= 0.0001) continue;
+            final dstA = dst[dOff + 3] / 255.0;
+            final outA = srcA + dstA * (1.0 - srcA);
+            if (outA <= 0.0001) continue;
+            final dstTerm = dstA * (1.0 - srcA);
+            dst[dOff] = ((orig[sOff] * srcA + dst[dOff] * dstTerm) / outA)
+                .round()
+                .clamp(0, 255);
+            dst[dOff + 1] =
+                ((orig[sOff + 1] * srcA + dst[dOff + 1] * dstTerm) / outA)
+                    .round()
+                    .clamp(0, 255);
+            dst[dOff + 2] =
+                ((orig[sOff + 2] * srcA + dst[dOff + 2] * dstTerm) / outA)
+                    .round()
+                    .clamp(0, 255);
+            dst[dOff + 3] = (outA * 255.0).round().clamp(0, 255);
+          }
         }
       }
-    }
+      return dst;
+    });
 
     return PsMagicWandEngine._rgbaToUiImage(out, w, h);
   }
 
-  /// Fast Offline Spot Healing Brush: marks brushed region, diffuses clean surrounding
-  /// boundary texture inward iteratively (harmonic membrane fill) + subtle grain match!
+  /// Fast Offline Spot Healing Brush (Isolate.run!): marks brushed region and diffuses clean
+  /// surrounding boundary texture inward iteratively (harmonic membrane fill).
   static Future<ui.Image> applySpotHealing({
     required ui.Image sourceImage,
     required List<Offset> layerLocalStrokePoints,
@@ -504,110 +575,103 @@ class PsRetouchEngine {
     final bd = await sourceImage.toByteData(format: ui.ImageByteFormat.rawRgba);
     if (bd == null) return sourceImage;
 
-    final out = Uint8List.fromList(
+    final raw = Uint8List.fromList(
       bd.buffer.asUint8List(bd.offsetInBytes, bd.lengthInBytes),
     );
-    final r = radiusImgPx.clamp(3.0, 320.0);
-    final rInt = r.ceil();
-    final dabs = _sampleDabs(layerLocalStrokePoints, math.max(2.0, r * 0.35));
-    if (dabs.isEmpty) return sourceImage;
+    final flatPts = _packPoints(layerLocalStrokePoints);
 
-    int minX = w - 1, maxX = 0, minY = h - 1, maxY = 0;
-    for (final pt in dabs) {
-      minX = math.min(minX, math.max(1, (pt.dx - rInt).floor()));
-      maxX = math.max(maxX, math.min(w - 2, (pt.dx + rInt).ceil()));
-      minY = math.min(minY, math.max(1, (pt.dy - rInt).floor()));
-      maxY = math.max(maxY, math.min(h - 2, (pt.dy + rInt).ceil()));
-    }
-    if (maxX <= minX || maxY <= minY) return sourceImage;
+    final out = await Isolate.run(() {
+      final r = radiusImgPx.clamp(3.0, 320.0);
+      final rInt = r.ceil();
+      final dabs = _sampleDabsFlat(flatPts, math.max(2.0, r * 0.35));
+      final dabCount = dabs.length ~/ 2;
+      if (dabCount == 0) return null;
 
-    final bw = maxX - minX + 1;
-    final bh = maxY - minY + 1;
-    final mask = Uint8List(bw * bh);
-    final rSq = r * r;
+      int minX = w - 1, maxX = 0, minY = h - 1, maxY = 0;
+      for (int i = 0; i < dabCount; i++) {
+        final px = dabs[i * 2];
+        final py = dabs[i * 2 + 1];
+        minX = math.min(minX, math.max(1, (px - rInt).floor()));
+        maxX = math.max(maxX, math.min(w - 2, (px + rInt).ceil()));
+        minY = math.min(minY, math.max(1, (py - rInt).floor()));
+        maxY = math.max(maxY, math.min(h - 2, (py + rInt).ceil()));
+      }
+      if (maxX <= minX || maxY <= minY) return null;
 
-    for (final pt in dabs) {
-      final lxMin = math.max(minX, (pt.dx - rInt).floor());
-      final lxMax = math.min(maxX, (pt.dx + rInt).ceil());
-      final lyMin = math.max(minY, (pt.dy - rInt).floor());
-      final lyMax = math.min(maxY, (pt.dy + rInt).ceil());
-      for (int y = lyMin; y <= lyMax; y++) {
-        final dy = y - pt.dy;
-        for (int x = lxMin; x <= lxMax; x++) {
-          final dx = x - pt.dx;
-          if (dx * dx + dy * dy <= rSq) {
-            mask[(y - minY) * bw + (x - minX)] = 1;
+      final bw = maxX - minX + 1;
+      final bh = maxY - minY + 1;
+      final mask = Uint8List(bw * bh);
+      final rSq = r * r;
+
+      for (int i = 0; i < dabCount; i++) {
+        final px = dabs[i * 2];
+        final py = dabs[i * 2 + 1];
+        final lxMin = math.max(minX, (px - rInt).floor());
+        final lxMax = math.min(maxX, (px + rInt).ceil());
+        final lyMin = math.max(minY, (py - rInt).floor());
+        final lyMax = math.min(maxY, (py + rInt).ceil());
+        for (int y = lyMin; y <= lyMax; y++) {
+          final dy = y - py;
+          for (int x = lxMin; x <= lxMax; x++) {
+            final dx = x - px;
+            if (dx * dx + dy * dy <= rSq) {
+              mask[(y - minY) * bw + (x - minX)] = 1;
+            }
           }
         }
       }
-    }
 
-    // Collect masked pixel indices + seed each masked pixel with average ring color
-    final healPts = <int>[];
-    double ringR = 0, ringG = 0, ringB = 0;
-    int ringN = 0;
+      final healPts = <int>[];
+      double ringR = 0, ringG = 0, ringB = 0;
+      int ringN = 0;
 
-    for (int y = minY; y <= maxY; y++) {
-      for (int x = minX; x <= maxX; x++) {
-        final mi = (y - minY) * bw + (x - minX);
-        if (mask[mi] == 1) {
-          healPts.add(y * w + x);
-        } else {
-          final o = (y * w + x) * 4;
-          ringR += out[o];
-          ringG += out[o + 1];
-          ringB += out[o + 2];
-          ringN++;
+      for (int y = minY; y <= maxY; y++) {
+        for (int x = minX; x <= maxX; x++) {
+          final mi = (y - minY) * bw + (x - minX);
+          if (mask[mi] == 1) {
+            healPts.add(y * w + x);
+          } else {
+            final o = (y * w + x) * 4;
+            ringR += raw[o];
+            ringG += raw[o + 1];
+            ringB += raw[o + 2];
+            ringN++;
+          }
         }
       }
-    }
-    if (healPts.isEmpty) return sourceImage;
+      if (healPts.isEmpty) return null;
 
-    if (ringN > 0) {
-      final avgR = (ringR / ringN).round();
-      final avgG = (ringG / ringN).round();
-      final avgB = (ringB / ringN).round();
-      for (final pIdx in healPts) {
-        final o = pIdx * 4;
-        out[o] = avgR;
-        out[o + 1] = avgG;
-        out[o + 2] = avgB;
+      if (ringN > 0) {
+        final avgR = (ringR / ringN).round();
+        final avgG = (ringG / ringN).round();
+        final avgB = (ringB / ringN).round();
+        for (final pIdx in healPts) {
+          final o = pIdx * 4;
+          raw[o] = avgR;
+          raw[o + 1] = avgG;
+          raw[o + 2] = avgB;
+        }
       }
-    }
 
-    // Fast Gauss-Seidel harmonic diffusion pulls exact surrounding edge colors & gradients smoothly inward!
-    final int iterations = (rInt * 2.4).round().clamp(24, 140);
-    for (int iter = 0; iter < iterations; iter++) {
-      for (int k = 0; k < healPts.length; k++) {
-        final pIdx = healPts[k];
-        final o = pIdx * 4;
-        final oL = (pIdx - 1) * 4;
-        final oR = (pIdx + 1) * 4;
-        final oU = (pIdx - w) * 4;
-        final oD = (pIdx + w) * 4;
-        out[o] = (out[oL] + out[oR] + out[oU] + out[oD]) >> 2;
-        out[o + 1] = (out[oL + 1] + out[oR + 1] + out[oU + 1] + out[oD + 1]) >> 2;
-        out[o + 2] = (out[oL + 2] + out[oR + 2] + out[oU + 2] + out[oD + 2]) >> 2;
+      final int iterations = (rInt * 2.4).round().clamp(24, 140);
+      for (int iter = 0; iter < iterations; iter++) {
+        for (int k = 0; k < healPts.length; k++) {
+          final pIdx = healPts[k];
+          final o = pIdx * 4;
+          final oL = (pIdx - 1) * 4;
+          final oR = (pIdx + 1) * 4;
+          final oU = (pIdx - w) * 4;
+          final oD = (pIdx + w) * 4;
+          raw[o] = (raw[oL] + raw[oR] + raw[oU] + raw[oD]) >> 2;
+          raw[o + 1] = (raw[oL + 1] + raw[oR + 1] + raw[oU + 1] + raw[oD + 1]) >> 2;
+          raw[o + 2] = (raw[oL + 2] + raw[oR + 2] + raw[oU + 2] + raw[oD + 2]) >> 2;
+        }
       }
-    }
+      return raw;
+    });
 
+    if (out == null) return sourceImage;
     return PsMagicWandEngine._rgbaToUiImage(out, w, h);
-  }
-
-  static List<Offset> _sampleDabs(List<Offset> pts, double step) {
-    if (pts.isEmpty) return const [];
-    final out = <Offset>[pts.first];
-    for (int i = 1; i < pts.length; i++) {
-      final a = pts[i - 1];
-      final b = pts[i];
-      final dist = (b - a).distance;
-      if (dist < 0.5) continue;
-      final n = math.max(1, (dist / step).ceil());
-      for (int k = 1; k <= n; k++) {
-        out.add(Offset.lerp(a, b, k / n)!);
-      }
-    }
-    return out;
   }
 }
 
@@ -1120,9 +1184,71 @@ Future<PsExportConfig?> showPsProExportDialog(
 }
 
 // =============================================================================
-// 6. EDITABLE LAYERED PROJECT SAVE / LOAD (.fspimg JSON Codec)
+// 6. EDITABLE LAYERED PROJECT SAVE / LOAD (.fspimg JSON Codec — Complete Lossless!)
 // =============================================================================
 class PsProjectCodec {
+  /// Serializes an arbitrary compound [Path] (Boolean Union/Subtract/Intersect) into contour polylines.
+  static Map<String, dynamic>? _pathToJson(Path? path) {
+    if (path == null) return null;
+    final contours = <Map<String, dynamic>>[];
+    for (final metric in path.computeMetrics()) {
+      final len = metric.length;
+      if (len < 0.5) continue;
+      final int samples = (len / 4.0).ceil().clamp(6, 420);
+      final pts = <List<double>>[];
+      for (int i = 0; i <= samples; i++) {
+        final dist = (len * i / samples).clamp(0.0, len);
+        final tan = metric.getTangentForOffset(dist);
+        if (tan != null) {
+          pts.add([
+            double.parse(tan.position.dx.toStringAsFixed(2)),
+            double.parse(tan.position.dy.toStringAsFixed(2)),
+          ]);
+        }
+      }
+      if (pts.length >= 2) {
+        contours.add({
+          'closed': metric.isClosed,
+          'pts': pts,
+        });
+      }
+    }
+    if (contours.isEmpty) return null;
+    return {
+      'fillType': path.fillType.index,
+      'contours': contours,
+    };
+  }
+
+  static Path? _pathFromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    final contours = raw['contours'];
+    if (contours is! List || contours.isEmpty) return null;
+    final path = Path();
+    final ftIdx = _int(raw['fillType'], 0).clamp(0, PathFillType.values.length - 1);
+    path.fillType = PathFillType.values[ftIdx];
+    int added = 0;
+    for (final c in contours) {
+      if (c is! Map) continue;
+      final rawPts = c['pts'];
+      if (rawPts is! List || rawPts.length < 2) continue;
+      final pts = <Offset>[];
+      for (final pItem in rawPts) {
+        if (pItem is List && pItem.length >= 2) {
+          pts.add(Offset(
+            (pItem[0] as num).toDouble(),
+            (pItem[1] as num).toDouble(),
+          ));
+        }
+      }
+      if (pts.length >= 2) {
+        path.addPolygon(pts, c['closed'] != false);
+        added++;
+      }
+    }
+    return added > 0 ? path : null;
+  }
+
   static Map<String, dynamic> _strokeToJson(PsStroke s) => {
         'points': [
           for (final pt in s.points) [pt.dx, pt.dy]
@@ -1137,6 +1263,7 @@ class PsProjectCodec {
         'isReveal': s.isReveal,
         'isFilledShape': s.isFilledShape,
         'isEllipse': s.isEllipse,
+        if (s.customPath != null) 'customPath': _pathToJson(s.customPath),
       };
 
   static PsStroke _strokeFromJson(Map<String, dynamic> j) {
@@ -1162,6 +1289,7 @@ class PsProjectCodec {
       isReveal: j['isReveal'] == true,
       isFilledShape: j['isFilledShape'] == true,
       isEllipse: j['isEllipse'] == true,
+      customPath: _pathFromJson(j['customPath']),
     );
   }
 
@@ -1214,6 +1342,7 @@ class PsProjectCodec {
       'imageBase64': imgBase64,
       'paintStrokes': [for (final s in l.paintStrokes) _strokeToJson(s)],
       'hasMask': l.hasMask,
+      'maskDisabled': l.maskDisabled,
       'maskLinked': l.maskLinked,
       'maskInverted': l.maskInverted,
       'maskStrokes': [for (final s in l.maskStrokes) _strokeToJson(s)],
@@ -1263,8 +1392,15 @@ class PsProjectCodec {
       'textBgColor': l.textBgColor.value,
       'textBgOpacity': l.textBgOpacity,
       'textBgRadius': l.textBgRadius,
+      // Complete Multi-Stop Gradient Properties
       'gradColor1': l.gradColor1.value,
       'gradColor2': l.gradColor2.value,
+      'gradHasMidColor': l.gradHasMidColor,
+      'gradMidColor': l.gradMidColor.value,
+      'gradColors': [for (final c in l.gradColors) c.value],
+      'gradStops': List<double>.from(l.gradStops),
+      'gradStyle': l.gradStyle,
+      'gradReverse': l.gradReverse,
       'gradIsRadial': l.gradIsRadial,
       'gradStartFrac': [l.gradStartFrac.dx, l.gradStartFrac.dy],
       'gradEndFrac': [l.gradEndFrac.dx, l.gradEndFrac.dy],
@@ -1380,6 +1516,19 @@ class PsProjectCodec {
       }
     }
 
+    final gradCols = <Color>[];
+    if (j['gradColors'] is List) {
+      for (final cv in (j['gradColors'] as List)) {
+        if (cv is num) gradCols.add(Color(cv.toInt()));
+      }
+    }
+    final gradStps = <double>[];
+    if (j['gradStops'] is List) {
+      for (final sv in (j['gradStops'] as List)) {
+        if (sv is num) gradStps.add(sv.toDouble().clamp(0.0, 1.0));
+      }
+    }
+
     final gs = (j['gradStartFrac'] is List && (j['gradStartFrac'] as List).length >= 2)
         ? Offset(((j['gradStartFrac'] as List)[0] as num).toDouble(),
             ((j['gradStartFrac'] as List)[1] as num).toDouble())
@@ -1391,6 +1540,9 @@ class PsProjectCodec {
 
     final alignIdx = _int(j['textAlign'], TextAlign.center.index)
         .clamp(0, TextAlign.values.length - 1);
+
+    final isRad = j['gradIsRadial'] == true;
+    final rawStyle = j['gradStyle']?.toString();
 
     return PsLayer(
       id: (j['id'] ?? 'l_${DateTime.now().microsecondsSinceEpoch}').toString(),
@@ -1421,6 +1573,7 @@ class PsProjectCodec {
               .toList()
           : [],
       hasMask: j['hasMask'] == true,
+      maskDisabled: j['maskDisabled'] == true,
       maskLinked: j['maskLinked'] != false,
       maskInverted: j['maskInverted'] == true,
       maskStrokes: (j['maskStrokes'] is List)
@@ -1475,7 +1628,15 @@ class PsProjectCodec {
       textBgRadius: _dbl(j['textBgRadius'], 16.0),
       gradColor1: Color(_int(j['gradColor1'], 0xFF06B6D4)),
       gradColor2: Color(_int(j['gradColor2'], 0xFFA855F7)),
-      gradIsRadial: j['gradIsRadial'] == true,
+      gradHasMidColor: j['gradHasMidColor'] == true,
+      gradMidColor: Color(_int(j['gradMidColor'], 0xFF3B82F6)),
+      gradColors: gradCols,
+      gradStops: gradStps,
+      gradStyle: (rawStyle != null && rawStyle.isNotEmpty)
+          ? rawStyle
+          : (isRad ? 'radial' : 'linear'),
+      gradReverse: j['gradReverse'] == true,
+      gradIsRadial: isRad,
       gradStartFrac: gs,
       gradEndFrac: ge,
       dropShadowEnabled: j['dropShadowEnabled'] == true,

@@ -125,6 +125,9 @@ class PsSvgIconRenderer {
       final w = ((entry['width'] ?? decoded['width'] ?? 24) as num).toDouble();
       final h = ((entry['height'] ?? decoded['height'] ?? 24) as num).toDouble();
       final result = (body: body, w: math.max(1.0, w), h: math.max(1.0, h));
+      if (_svgJsonCache.length >= 250) {
+        _svgJsonCache.remove(_svgJsonCache.keys.first);
+      }
       _svgJsonCache[iconId] = result;
       return result;
     } catch (_) {
@@ -187,6 +190,7 @@ class PsSvgIconRenderer {
     final stack = <Map<String, String>>[
       {'fill': 'currentColor', 'stroke': 'none', 'stroke-width': '1'},
     ];
+    final gCanvasSaved = <bool>[];
 
     for (final m in tagRe.allMatches(body)) {
       final isClose = m.group(1) == '/';
@@ -196,11 +200,25 @@ class PsSvgIconRenderer {
       if (tag == 'g') {
         if (isClose) {
           if (stack.length > 1) stack.removeLast();
+          if (gCanvasSaved.isNotEmpty) {
+            if (gCanvasSaved.removeLast()) canvas.restore();
+          }
         } else {
-          final merged = Map<String, String>.from(stack.last);
-          merged.addAll(_parseAttrs(attrStr));
+          final ownAttrs = _parseAttrs(attrStr);
+          final merged = Map<String, String>.from(stack.last)
+            ..addAll(ownAttrs)
+            ..remove('transform');
           stack.add(merged);
-          if (attrStr.trim().endsWith('/')) {
+          final tr = ownAttrs['transform'];
+          final selfClosing = attrStr.trim().endsWith('/');
+          if (tr != null && tr.trim().isNotEmpty && !selfClosing) {
+            canvas.save();
+            _applySvgTransform(canvas, tr);
+            gCanvasSaved.add(true);
+          } else if (!selfClosing) {
+            gCanvasSaved.add(false);
+          }
+          if (selfClosing) {
             if (stack.length > 1) stack.removeLast();
           }
         }
@@ -208,8 +226,9 @@ class PsSvgIconRenderer {
       }
       if (isClose) continue;
 
-      final attrs = Map<String, String>.from(stack.last)
-        ..addAll(_parseAttrs(attrStr));
+      final ownAttrs = _parseAttrs(attrStr);
+      final attrs = Map<String, String>.from(stack.last)..addAll(ownAttrs);
+      final elemTransform = ownAttrs['transform'];
 
       Path? shapePath;
       if (tag == 'path') {
@@ -269,6 +288,12 @@ class PsSvgIconRenderer {
       final fillAttr = (attrs['fill'] ?? 'currentColor').trim();
       final strokeAttr = (attrs['stroke'] ?? 'none').trim();
 
+      final hasElemTransform = elemTransform != null && elemTransform.trim().isNotEmpty;
+      if (hasElemTransform) {
+        canvas.save();
+        _applySvgTransform(canvas, elemTransform);
+      }
+
       if (fillAttr.toLowerCase() != 'none' && tag != 'line') {
         final fc = _resolveColor(fillAttr, defaultColor, forceTint: forceTint);
         if (fc != null) {
@@ -307,14 +332,69 @@ class PsSvgIconRenderer {
           );
         }
       }
+      if (hasElemTransform) {
+        canvas.restore();
+      }
+    }
+    while (gCanvasSaved.isNotEmpty) {
+      if (gCanvasSaved.removeLast()) canvas.restore();
+    }
+  }
+
+  static void _applySvgTransform(Canvas canvas, String raw) {
+    final fnRe = RegExp(r'(translate|scale|rotate|skewX|skewY|matrix)\s*\(([^)]*)\)',
+        caseSensitive: false);
+    final numRe = RegExp(r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?');
+    for (final m in fnRe.allMatches(raw)) {
+      final name = m.group(1)!.toLowerCase();
+      final args = numRe
+          .allMatches(m.group(2) ?? '')
+          .map((nm) => double.tryParse(nm.group(0)!) ?? 0.0)
+          .toList();
+      if (args.isEmpty) continue;
+      switch (name) {
+        case 'translate':
+          canvas.translate(args[0], args.length > 1 ? args[1] : 0.0);
+          break;
+        case 'scale':
+          canvas.scale(args[0], args.length > 1 ? args[1] : args[0]);
+          break;
+        case 'rotate':
+          final rad = args[0] * math.pi / 180.0;
+          if (args.length >= 3) {
+            canvas.translate(args[1], args[2]);
+            canvas.rotate(rad);
+            canvas.translate(-args[1], -args[2]);
+          } else {
+            canvas.rotate(rad);
+          }
+          break;
+        case 'skewx':
+          canvas.skew(math.tan(args[0] * math.pi / 180.0), 0.0);
+          break;
+        case 'skewy':
+          canvas.skew(0.0, math.tan(args[0] * math.pi / 180.0));
+          break;
+        case 'matrix':
+          if (args.length >= 6) {
+            final mat = Float64List.fromList([
+              args[0], args[1], 0, 0,
+              args[2], args[3], 0, 0,
+              0, 0, 1, 0,
+              args[4], args[5], 0, 1,
+            ]);
+            canvas.transform(mat);
+          }
+          break;
+      }
     }
   }
 
   static Map<String, String> _parseAttrs(String s) {
     final out = <String, String>{};
-    final re = RegExp(r'([a-zA-Z0-9_\-:]+)\s*=\s*"([^"]*)"');
+    final re = RegExp(r'''([a-zA-Z0-9_\-:]+)\s*=\s*(?:"([^"]*)"|'([^']*)')''');
     for (final m in re.allMatches(s)) {
-      out[m.group(1)!.toLowerCase()] = m.group(2)!;
+      out[m.group(1)!.toLowerCase()] = m.group(2) ?? m.group(3) ?? '';
     }
     return out;
   }
@@ -364,37 +444,101 @@ class PsSvgIconRenderer {
     return pts;
   }
 
-  /// Complete SVG Path `d` parser supporting M, L, H, V, C, S, Q, T, A, Z (absolute & relative!)
+  /// Complete SVG Path `d` parser supporting M, L, H, V, C, S, Q, T, A, Z (including compact 1-bit Arc flags like `a2 2 0 012 2`!)
   static Path _parseSvgPathData(String d) {
     final path = Path();
-    final tokens = <String>[];
-    final re = RegExp(
-      r'([a-zA-Z])|([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)',
-    );
-    for (final m in re.allMatches(d)) {
-      tokens.add(m.group(0)!);
+    final int len = d.length;
+    int pos = 0;
+
+    void skipSep() {
+      while (pos < len) {
+        final cu = d.codeUnitAt(pos);
+        if (cu == 32 || cu == 9 || cu == 10 || cu == 13 || cu == 44) {
+          pos++;
+        } else {
+          break;
+        }
+      }
     }
 
-    int i = 0;
+    bool isAsciiLetter(int cu) => (cu >= 65 && cu <= 90) || (cu >= 97 && cu <= 122);
+
+    bool hasNextNumber() {
+      skipSep();
+      if (pos >= len) return false;
+      final cu = d.codeUnitAt(pos);
+      return (cu >= 48 && cu <= 57) || cu == 43 || cu == 45 || cu == 46;
+    }
+
+    double nextNum() {
+      skipSep();
+      if (pos >= len) return 0.0;
+      final start = pos;
+      if (pos < len && (d.codeUnitAt(pos) == 43 || d.codeUnitAt(pos) == 45)) {
+        pos++;
+      }
+      bool hasDot = false;
+      while (pos < len) {
+        final cu = d.codeUnitAt(pos);
+        if (cu >= 48 && cu <= 57) {
+          pos++;
+        } else if (cu == 46 && !hasDot) {
+          hasDot = true;
+          pos++;
+        } else {
+          break;
+        }
+      }
+      if (pos < len && (d.codeUnitAt(pos) == 101 || d.codeUnitAt(pos) == 69)) {
+        final expPos = pos;
+        pos++;
+        if (pos < len && (d.codeUnitAt(pos) == 43 || d.codeUnitAt(pos) == 45)) {
+          pos++;
+        }
+        int digits = 0;
+        while (pos < len && d.codeUnitAt(pos) >= 48 && d.codeUnitAt(pos) <= 57) {
+          pos++;
+          digits++;
+        }
+        if (digits == 0) pos = expPos;
+      }
+      if (pos == start) {
+        pos++;
+        return 0.0;
+      }
+      return double.tryParse(d.substring(start, pos)) ?? 0.0;
+    }
+
+    /// Reads strictly ONE 1-bit Arc flag ('0' or '1') so compact sequences like `012` parse as `0`, `1`, `2`!
+    bool nextArcFlag() {
+      skipSep();
+      if (pos >= len) return false;
+      final ch = d.codeUnitAt(pos);
+      if (ch == 48) {
+        pos++;
+        return false;
+      }
+      if (ch == 49) {
+        pos++;
+        return true;
+      }
+      return nextNum() != 0;
+    }
+
     String cmd = '';
     double cx = 0, cy = 0;
     double sx = 0, sy = 0;
     double lastCtrlX = 0, lastCtrlY = 0;
     String lastCmd = '';
 
-    bool isLetter(String t) =>
-        t.length == 1 && RegExp(r'[a-zA-Z]').hasMatch(t);
-
-    double nextNum() {
-      if (i >= tokens.length) return 0.0;
-      return double.tryParse(tokens[i++]) ?? 0.0;
-    }
-
-    while (i < tokens.length) {
-      if (isLetter(tokens[i])) {
-        cmd = tokens[i++];
-      } else if (cmd.isEmpty) {
-        i++;
+    while (pos < len) {
+      skipSep();
+      if (pos >= len) break;
+      final cu = d.codeUnitAt(pos);
+      if (isAsciiLetter(cu)) {
+        cmd = d[pos++];
+      } else if (cmd.isEmpty || !hasNextNumber()) {
+        pos++;
         continue;
       }
 
@@ -498,8 +642,8 @@ class PsSvgIconRenderer {
           final rx = nextNum().abs();
           final ry = nextNum().abs();
           final rot = nextNum();
-          final largeArc = nextNum() != 0;
-          final sweep = nextNum() != 0;
+          final largeArc = nextArcFlag();
+          final sweep = nextArcFlag();
           final x = nextNum() + (rel ? cx : 0);
           final y = nextNum() + (rel ? cy : 0);
           path.arcToPoint(
@@ -1096,7 +1240,7 @@ class StockMediaService {
         if (rawH > 0 && rawH < 240) continue;
 
         final thumb = (info['thumburl'] ?? info['url'] ?? '').toString();
-        final full = (info['thumburl'] ?? info['url'] ?? '').toString();
+        final full = (info['url'] ?? info['thumburl'] ?? '').toString();
         if (thumb.isEmpty || full.isEmpty) continue;
 
         final rawTitle = (v['title'] ?? query).toString();
@@ -1115,12 +1259,12 @@ class StockMediaService {
           source: 'Wikimedia',
           thumbUrl: thumb,
           downloadUrl: full,
-          width: (info['thumbwidth'] is num)
-              ? (info['thumbwidth'] as num).toInt()
-              : rawW,
-          height: (info['thumbheight'] is num)
-              ? (info['thumbheight'] as num).toInt()
-              : rawH,
+          width: rawW > 0
+              ? rawW
+              : ((info['thumbwidth'] is num) ? (info['thumbwidth'] as num).toInt() : 0),
+          height: rawH > 0
+              ? rawH
+              : ((info['thumbheight'] is num) ? (info['thumbheight'] as num).toInt() : 0),
           isTransparentPng: mime == 'image/png',
         ));
       }
@@ -1569,7 +1713,12 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
         tintColor: _iconColor,
       );
       if (bytes != null && mounted) {
-        setState(() => _iconThumbCache[k] = bytes);
+        setState(() {
+          if (_iconThumbCache.length >= 160) {
+            _iconThumbCache.remove(_iconThumbCache.keys.first);
+          }
+          _iconThumbCache[k] = bytes;
+        });
       }
     }
   }
