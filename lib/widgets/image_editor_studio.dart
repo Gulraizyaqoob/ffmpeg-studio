@@ -11211,6 +11211,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         }
         return false;
       case 'edit_clear_cancel':
+        if (_isBusy) {
+          _cancelActiveAiTask();
+          return true;
+        }
         if (_showMarqueeFlyout || _showPenFlyout || _showPathSelFlyout || _showTextFlyout || _showShapeFlyout) {
           setState(() {
             _showMarqueeFlyout = false;
@@ -12405,10 +12409,24 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _scheduleCanvasTick();
       }
     } catch (e) {
-      _setStatus('AI Image Error: $e');
+      final low = e.toString().toLowerCase();
+      if (AiImageService.isCancelRequested || low.contains('cancelled')) {
+        _setStatus('AI generation cancelled — switch provider or try again.');
+      } else {
+        _setStatus('AI Image Error: $e');
+      }
     } finally {
       if (mounted) setState(() => _isBusy = false);
     }
+  }
+
+  /// Instantly cancels any active AI generation / download / processing task!
+  void _cancelActiveAiTask() {
+    if (!_isBusy) return;
+    AiImageService.cancelActiveTask();
+    setState(() {
+      _statusText = 'Cancelling AI request...';
+    });
   }
 
   /// 11. AI Prompt Command Bar Runner (Natural-Language Urdu & English Editing!)
@@ -18559,6 +18577,42 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                       ),
                                     ),
                                   ),
+                                  if (_isBusy) ...[
+                                    const SizedBox(width: 8),
+                                    Tooltip(
+                                      message: 'Cancel active AI task (Esc)',
+                                      child: InkWell(
+                                        onTap: _cancelActiveAiTask,
+                                        borderRadius: BorderRadius.circular(8),
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 7, vertical: 2),
+                                          decoration: BoxDecoration(
+                                            color: _proDanger.withAlpha(220),
+                                            borderRadius:
+                                                BorderRadius.circular(8),
+                                          ),
+                                          child: const Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Icon(Icons.close_rounded,
+                                                  size: 11,
+                                                  color: Colors.white),
+                                              SizedBox(width: 3),
+                                              Text(
+                                                'Cancel',
+                                                style: TextStyle(
+                                                  fontSize: 9.4,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: Colors.white,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                 ],
                               ),
                             ),
@@ -25258,12 +25312,45 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               ),
               const SizedBox(width: 5),
             ],
-            btn(
-              _isBusy ? 'Working...' : runLabel,
-              Icons.auto_awesome_rounded,
-              _isBusy ? null : _runContextualAiPrompt,
-              primary: true,
-            ),
+            if (_isBusy)
+              Tooltip(
+                message: 'Cancel active AI request (Esc)',
+                child: InkWell(
+                  onTap: _cancelActiveAiTask,
+                  borderRadius: BorderRadius.circular(4),
+                  child: Container(
+                    height: 24,
+                    padding: const EdgeInsets.symmetric(horizontal: 9),
+                    decoration: BoxDecoration(
+                      color: _proDanger,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.stop_circle_outlined,
+                            size: 13, color: Colors.white),
+                        SizedBox(width: 5),
+                        Text(
+                          'Cancel',
+                          style: TextStyle(
+                            fontSize: 10.2,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              )
+            else
+              btn(
+                runLabel,
+                Icons.auto_awesome_rounded,
+                _runContextualAiPrompt,
+                primary: true,
+              ),
             const SizedBox(width: 4),
             Tooltip(
               message: 'AI Provider Settings (Free Pollinations, HF Token, Local Server, Gemini Key)',
@@ -25616,6 +25703,27 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   ),
                 ),
               ),
+              if (_isBusy) ...[
+                const SizedBox(height: 6),
+                SizedBox(
+                  height: 26,
+                  child: ElevatedButton.icon(
+                    onPressed: _cancelActiveAiTask,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: _proDanger,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      minimumSize: const Size(0, 26),
+                    ),
+                    icon: const Icon(Icons.stop_circle_outlined, size: 13),
+                    label: const Text(
+                      'Cancel Active AI Request (Esc)',
+                      style:
+                          TextStyle(fontSize: 9.6, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
         ),
