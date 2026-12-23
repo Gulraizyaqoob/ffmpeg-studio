@@ -5,17 +5,20 @@ import '../services/voice_command.dart';
 class AgentPanel extends StatefulWidget {
   final List<AgentTool> tools;
   final String Function() readState;
-  const AgentPanel({super.key, required this.tools, required this.readState});
+  final VoidCallback onClose;
+  const AgentPanel({super.key, required this.tools, required this.readState, required this.onClose});
   @override
   State<AgentPanel> createState() => _AgentPanelState();
 }
 
 // Kept while the app runs, so closing the dialog keeps the chat.
 final List<Map<String, String>> _history = [];
+List<AgentAction> _pending = [];
+Offset? _pos;
+Size _size = const Size(320, 420);
 
 class _AgentPanelState extends State<AgentPanel> {
   final _input = TextEditingController();
-  List<AgentAction> _pending = [];
   bool _busy = false;
   final _voice = VoiceCommand();
 
@@ -43,6 +46,11 @@ class _AgentPanelState extends State<AgentPanel> {
     final text = _input.text.trim();
     if (text.isEmpty || _busy) return;
     _input.clear();
+    final word = text.toLowerCase();
+    if (_pending.isNotEmpty && const ['yes', 'ok', 'ہاں', 'جی ہاں'].contains(word)) {
+      _add('user', text);
+      return _approve();
+    }
     _pending = [];
     _busy = true;
     _add('user', text);
@@ -50,7 +58,9 @@ class _AgentPanelState extends State<AgentPanel> {
       final plan = await AgentService.plan(
         tools: widget.tools,
         projectState: widget.readState(),
-        history: _history,
+        history: _history.length > 20
+            ? _history.sublist(_history.length - 20)
+            : _history,
       );
       _pending = plan.actions;
       _add('model', [
@@ -81,20 +91,44 @@ class _AgentPanelState extends State<AgentPanel> {
     if (mounted) setState(() => _busy = false);
   }
 
+  // A floating window: drag the title bar, resize from the lower-left corner.
+  // Dropped near a side edge, it sticks to that edge. The editor stays usable.
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      alignment: Alignment.topRight,
-      insetPadding: const EdgeInsets.only(top: 56, right: 12, bottom: 12, left: 12),
-      titlePadding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-      contentPadding: const EdgeInsets.all(12),
-      title: const Text('AI Editing Agent', style: TextStyle(fontSize: 15)),
-      content: SizedBox(
-        width: 340,
-        height: 360,
+    final screen = MediaQuery.of(context).size;
+    final w = _size.width.clamp(260.0, screen.width).toDouble();
+    final h = _size.height.clamp(240.0, screen.height).toDouble();
+    final at = _pos ?? Offset(screen.width - w - 8, screen.height - h - 8);
+    final x = at.dx.clamp(0.0, screen.width - w).toDouble();
+    final y = at.dy.clamp(0.0, screen.height - h).toDouble();
+    return Positioned(
+      left: x,
+      top: y,
+      width: w,
+      height: h,
+      child: Material(
+        elevation: 12,
+        borderRadius: BorderRadius.circular(10),
+        clipBehavior: Clip.antiAlias,
         child: Column(children: [
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onPanUpdate: (d) => setState(() => _pos = Offset(x, y) + d.delta),
+            onPanEnd: (_) => setState(() {
+              if (x < 40) _pos = Offset(0, y);
+              if (x > screen.width - w - 40) _pos = Offset(screen.width - w, y);
+            }),
+            child: Row(children: [
+              const SizedBox(width: 10),
+              const Icon(Icons.drag_indicator, size: 16),
+              const Expanded(child: Text(' AI Agent')),
+              IconButton(
+                  icon: const Icon(Icons.close, size: 16),
+                  onPressed: widget.onClose),
+            ]),
+          ),
           Expanded(
-            child: ListView(reverse: true, children: [
+            child: ListView(reverse: true, padding: const EdgeInsets.all(8), children: [
               for (final m in _history.reversed)
                 Align(
                   alignment: m['role'] == 'user'
@@ -103,7 +137,8 @@ class _AgentPanelState extends State<AgentPanel> {
                   child: Card(
                     child: Padding(
                         padding: const EdgeInsets.all(8),
-                        child: SelectableText(m['text']!)),
+                        child: SelectableText(m['text']!,
+                            style: const TextStyle(fontSize: 13))),
                   ),
                 ),
             ]),
@@ -116,16 +151,35 @@ class _AgentPanelState extends State<AgentPanel> {
                   child: const Text('Cancel')),
               FilledButton(onPressed: _approve, child: const Text('OK, do it')),
             ]),
-          TextField(
-            controller: _input,
-            onSubmitted: (_) => _send(),
-            decoration: InputDecoration(
-              hintText: 'کیا کرنا ہے؟ مثلاً: 10 سیکنڈ پر کٹ لگاؤ',
-              prefixIcon: IconButton(
-                  icon: Icon(_voice.recording ? Icons.stop_circle : Icons.mic),
-                  onPressed: _busy ? null : _mic),
-              suffixIcon:
-                  IconButton(icon: const Icon(Icons.send), onPressed: _send),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: TextField(
+              controller: _input,
+              onSubmitted: (_) => _send(),
+              decoration: InputDecoration(
+                hintText: 'کیا کرنا ہے؟',
+                prefixIcon: IconButton(
+                    icon: Icon(_voice.recording ? Icons.stop_circle : Icons.mic),
+                    onPressed: _busy ? null : _mic),
+                suffixIcon:
+                    IconButton(icon: const Icon(Icons.send), onPressed: _send),
+              ),
+            ),
+          ),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: MouseRegion(
+              cursor: SystemMouseCursors.resizeDownLeft,
+              child: GestureDetector(
+                onPanUpdate: (d) => setState(() {
+                  final nw = (w - d.delta.dx).clamp(260.0, x + w).toDouble();
+                  _pos = Offset(x + w - nw, y);
+                  _size = Size(nw, h + d.delta.dy);
+                }),
+                child: const Padding(
+                    padding: EdgeInsets.all(3),
+                    child: Icon(Icons.south_west, size: 14)),
+              ),
             ),
           ),
         ]),
