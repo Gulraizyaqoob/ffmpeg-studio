@@ -98,10 +98,9 @@ extension AgentBridge on _HomeScreenState {
                 _setStatus('${added.length} ayat added (surah $surah). Please verify text.');
               })),
       AgentTool('quran_video',
-          'HyperFrames 9:16 video of one ayah (Arabic + Urdu) plus qari recitation audio. args {surah, ayah, seconds}',
+          'HyperFrames 9:16 video of one ayah (Arabic + Urdu) plus qari recitation audio. args {surah, ayah}. Length follows the recitation',
           (a) => done(() async {
                 final ref = '${n(a['surah']).toInt()}:${n(a['ayah']).toInt()}';
-                final len = n(a['seconds'] ?? 10);
                 final client = HttpClient();
                 late List d;
                 final audio = File('${Directory.systemTemp.path}/ayah_${ref.replaceAll(':', '_')}.mp3');
@@ -116,15 +115,12 @@ extension AgentBridge on _HomeScreenState {
                 } finally {
                   client.close();
                 }
-                final video = await HyperFramesService.renderHtmlToVideo(
-                  htmlContent: HyperFramesService.buildOfflineTemplateHtml(
-                      prompt: '${d[0]['text']}\n${d[1]['text']}',
-                      presetKind: 'title',
-                      durationSec: len,
-                      width: 1080,
-                      height: 1920,
-                      fps: 30,
-                      greenScreenBg: false),
+                final probe = await Process.run(FFmpegService.ffmpegPath, ['-i', audio.path]);
+                final m = RegExp(r'Duration: (\d+):(\d+):([\d.]+)').firstMatch('${probe.stderr}');
+                if (m == null) throw Exception('Recitation audio could not be read');
+                final len = int.parse(m[1]!) * 3600 + int.parse(m[2]!) * 60 + double.parse(m[3]!) + 1;
+                final silent = await HyperFramesService.renderHtmlToVideo(
+                  htmlContent: buildQuranHtml('${d[0]['text']}', '${d[1]['text']}', len),
                   durationSec: len,
                   width: 1080,
                   height: 1920,
@@ -132,8 +128,15 @@ extension AgentBridge on _HomeScreenState {
                   namePrefix: 'quran',
                   onProgress: (msg, _) => _setStatus(msg),
                 );
+                // Put the recitation inside the video so preview and export both have sound.
+                final video = silent.replaceFirst(RegExp(r'\.\w+$'), '_tilawat.mp4');
+                final mux = await Process.run(FFmpegService.ffmpegPath, [
+                  '-y', '-i', silent, '-i', audio.path, '-map', '0:v', '-map', '1:a',
+                  '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-af', 'apad', '-shortest', video
+                ]);
+                if (mux.exitCode != 0) throw Exception('Could not add recitation to video');
+                _applyReelsShortsTemplate();
                 await _addHyperFramesGraphicToTimeline(video, isGreenScreen: false);
-                await _addMediaToTimeline(audio.path);
               })),
       AgentTool('voiceover', 'TTS narration, never for Quran ayat. args {text, lang: ur|en|ar}',
           (a) => done(() async {
@@ -147,10 +150,18 @@ extension AgentBridge on _HomeScreenState {
   }
 
   void _openAgent() {
-    showDialog(
-      context: context,
-      barrierColor: Colors.transparent,
-      builder: (_) => AgentPanel(tools: _agentTools(), readState: _agentState),
+    if (_agentWindow != null) return _closeAgent();
+    _agentWindow = OverlayEntry(
+      builder: (_) => AgentPanel(
+          tools: _agentTools(), readState: _agentState, onClose: _closeAgent),
     );
+    Overlay.of(context).insert(_agentWindow!);
+  }
+
+  void _closeAgent() {
+    _agentWindow?.remove();
+    _agentWindow = null;
   }
 }
+
+OverlayEntry? _agentWindow;

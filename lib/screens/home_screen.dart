@@ -30,6 +30,7 @@ import '../widgets/offline_ai_studio_card.dart';
 import '../widgets/image_editor_studio.dart';
 import '../widgets/shortcut_handler.dart';
 import '../services/agent_service.dart';
+import '../services/quran_html.dart';
 import '../widgets/agent_panel.dart';
 
 part 'agent_bridge.dart';
