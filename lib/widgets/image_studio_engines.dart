@@ -2,7 +2,95 @@
 // Curves, Liquify, 52+ Custom Pattern GPU Cache, Content-Aware Healing, Brand Kit, QR, Circular Seal & PDF
 part of 'image_editor_studio.dart';
 
-/// Photoshop-Style Click-to-Type Editable Numeric Value Box (used by ALL 84+ sliders!)
+/// Shared Photoshop-Style Keyboard Arrow Key Stepper for ALL Editable Numeric Boxes:
+/// - Up / Right Arrow: +10 (or +0.10 on small fractional sliders like Line Space)
+/// - Down / Left Arrow: -10
+/// - Shift + Arrow: ±20 (Double step)
+/// - Alt + Arrow: ±1 (Fine 1px / 1% precision)
+KeyEventResult _handlePsNumericArrowKey({
+  required KeyEvent event,
+  required TextEditingController controller,
+  required double fallbackValue,
+  required double min,
+  required double max,
+  required ValueChanged<double> onValueStepped,
+  bool isFractionPercent = false,
+  bool allowDecimals = false,
+  double normalStep = 10.0,
+  double shiftStep = 20.0,
+  double altStep = 1.0,
+  VoidCallback? onEscape,
+  VoidCallback? onSubmit,
+}) {
+  if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+    return KeyEventResult.ignored;
+  }
+  final key = event.logicalKey;
+  if (key == LogicalKeyboardKey.escape && onEscape != null) {
+    onEscape();
+    return KeyEventResult.handled;
+  }
+  if ((key == LogicalKeyboardKey.enter ||
+          key == LogicalKeyboardKey.numpadEnter) &&
+      onSubmit != null) {
+    if (event is KeyDownEvent) onSubmit();
+    return KeyEventResult.handled;
+  }
+  final bool isIncrease = key == LogicalKeyboardKey.arrowUp ||
+      key == LogicalKeyboardKey.arrowRight;
+  final bool isDecrease = key == LogicalKeyboardKey.arrowDown ||
+      key == LogicalKeyboardKey.arrowLeft;
+  if (!isIncrease && !isDecrease) return KeyEventResult.ignored;
+
+  final bool isShift = HardwareKeyboard.instance.isShiftPressed;
+  final bool isAlt = HardwareKeyboard.instance.isAltPressed;
+
+  final cleaned = controller.text
+      .trim()
+      .replaceAll('%', '')
+      .replaceAll('px', '')
+      .replaceAll('°', '')
+      .replaceAll('x', '')
+      .replaceAll('X', '')
+      .replaceAll('×', '')
+      .replaceAll(',', '.')
+      .trim();
+  final double curDisplay = double.tryParse(cleaned) ??
+      (isFractionPercent ? fallbackValue * 100.0 : fallbackValue);
+
+  final double step = isShift ? shiftStep : (isAlt ? altStep : normalStep);
+  final double minDisplay = isFractionPercent ? (min * 100.0) : min;
+  final double maxDisplay = isFractionPercent ? (max * 100.0) : max;
+  double nextDisplay =
+      (curDisplay + (isIncrease ? step : -step)).clamp(minDisplay, maxDisplay);
+  nextDisplay = (nextDisplay * 100.0).roundToDouble() / 100.0;
+
+  final String formatted;
+  if (!allowDecimals || isFractionPercent || step >= 1.0) {
+    formatted = nextDisplay.round().toString();
+  } else {
+    final s = nextDisplay.toStringAsFixed(2);
+    if (s.endsWith('.00')) {
+      formatted = s.substring(0, s.length - 3);
+    } else if (s.endsWith('0')) {
+      formatted = s.substring(0, s.length - 1);
+    } else {
+      formatted = s;
+    }
+  }
+
+  controller.value = TextEditingValue(
+    text: formatted,
+    selection: TextSelection(baseOffset: 0, extentOffset: formatted.length),
+  );
+
+  final double nextInternal =
+      (isFractionPercent ? (nextDisplay / 100.0) : nextDisplay).clamp(min, max);
+  onValueStepped(nextInternal);
+  return KeyEventResult.handled;
+}
+
+/// Photoshop-Style Click-to-Type + Arrow-Key Stepping + Resettable Editable Numeric Value Box (used by ALL 125+ sliders!)
 class _PsEditableNumericBox extends StatefulWidget {
   final double value;
   final double min;
@@ -10,7 +98,11 @@ class _PsEditableNumericBox extends StatefulWidget {
   final String? suffix;
   final String displayText;
   final ValueChanged<double> onCommit;
+  final ValueChanged<double>? onStepChange;
+  final VoidCallback? onStepStart;
   final VoidCallback? onCancel;
+  final double? resetValue;
+  final ValueChanged<double>? onReset;
 
   const _PsEditableNumericBox({
     required this.value,
@@ -19,7 +111,11 @@ class _PsEditableNumericBox extends StatefulWidget {
     required this.suffix,
     required this.displayText,
     required this.onCommit,
+    this.onStepChange,
+    this.onStepStart,
     this.onCancel,
+    this.resetValue,
+    this.onReset,
   });
 
   @override
@@ -29,14 +125,27 @@ class _PsEditableNumericBox extends StatefulWidget {
 class _PsEditableNumericBoxState extends State<_PsEditableNumericBox> {
   bool _editing = false;
   bool _cancelled = false;
+  bool _stepUndoPushed = false;
+  late double _capturedInitialValue;
   late final TextEditingController _ctrl;
   late final FocusNode _focus;
+
+  bool get _isFractionPercent => widget.suffix == '%' && widget.max <= 10.0;
+
+  double get _effectiveResetValue =>
+      (widget.resetValue ?? _capturedInitialValue).clamp(widget.min, widget.max);
+
+  bool get _canReset => (widget.value - _effectiveResetValue).abs() > 0.004;
 
   @override
   void initState() {
     super.initState();
+    _capturedInitialValue = widget.value.clamp(widget.min, widget.max);
     _ctrl = TextEditingController();
-    _focus = FocusNode(debugLabel: 'PsNumericBoxInput');
+    _focus = FocusNode(
+      debugLabel: 'PsNumericBoxInput',
+      onKeyEvent: _onBoxKeyEvent,
+    );
     _focus.addListener(_onFocusChange);
   }
 
@@ -48,11 +157,50 @@ class _PsEditableNumericBoxState extends State<_PsEditableNumericBox> {
     super.dispose();
   }
 
+  KeyEventResult _onBoxKeyEvent(FocusNode _, KeyEvent ev) {
+    final bool isFracPct = _isFractionPercent;
+    final bool isSmallCount = widget.suffix == '×';
+    final bool isSmallFrac = !isFracPct &&
+        !isSmallCount &&
+        (widget.max - widget.min) <= 10.0 &&
+        widget.suffix != 'px' &&
+        widget.suffix != '%';
+
+    return _handlePsNumericArrowKey(
+      event: ev,
+      controller: _ctrl,
+      fallbackValue: widget.value,
+      min: widget.min,
+      max: widget.max,
+      isFractionPercent: isFracPct,
+      allowDecimals: isSmallFrac,
+      normalStep: isSmallCount ? 1.0 : (isSmallFrac ? 0.10 : 10.0),
+      shiftStep: isSmallCount ? 2.0 : (isSmallFrac ? 0.20 : 20.0),
+      altStep: isSmallCount ? 1.0 : (isSmallFrac ? 0.01 : 1.0),
+      onEscape: _cancelEditing,
+      onSubmit: _commitText,
+      onValueStepped: (nextVal) {
+        if (!_stepUndoPushed) {
+          _stepUndoPushed = true;
+          widget.onStepStart?.call();
+        }
+        if (widget.onStepChange != null) {
+          widget.onStepChange!(nextVal);
+        } else {
+          widget.onCommit(nextVal);
+        }
+      },
+    );
+  }
+
   String _rawEditableString() {
-    if (widget.suffix == '%') {
+    if (_isFractionPercent) {
       return (widget.value * 100).round().toString();
     }
-    if (widget.value.abs() < 10 && widget.suffix != 'px') {
+    if (widget.value.abs() < 10 &&
+        widget.suffix != 'px' &&
+        widget.suffix != '%' &&
+        widget.suffix != '×') {
       final s = widget.value.toStringAsFixed(2);
       if (s.endsWith('.00')) return s.substring(0, s.length - 3);
       if (s.endsWith('0')) return s.substring(0, s.length - 1);
@@ -64,6 +212,7 @@ class _PsEditableNumericBoxState extends State<_PsEditableNumericBox> {
   void _startEditing() {
     final raw = _rawEditableString();
     _cancelled = false;
+    _stepUndoPushed = false;
     _ctrl.value = TextEditingValue(
       text: raw,
       selection: TextSelection(baseOffset: 0, extentOffset: raw.length),
@@ -93,12 +242,13 @@ class _PsEditableNumericBoxState extends State<_PsEditableNumericBox> {
         .replaceAll('°', '')
         .replaceAll('x', '')
         .replaceAll('X', '')
+        .replaceAll('×', '')
         .replaceAll(',', '.')
         .trim();
     final parsed = double.tryParse(cleaned);
     setState(() => _editing = false);
     if (parsed != null) {
-      final scaled = widget.suffix == '%' ? (parsed / 100.0) : parsed;
+      final scaled = _isFractionPercent ? (parsed / 100.0) : parsed;
       final clamped = scaled.clamp(widget.min, widget.max);
       if ((clamped - widget.value).abs() > 0.0001) {
         widget.onCommit(clamped);
@@ -112,91 +262,271 @@ class _PsEditableNumericBoxState extends State<_PsEditableNumericBox> {
     widget.onCancel?.call();
   }
 
+  String _formatValForTooltip(double v) {
+    if (_isFractionPercent) return '${(v * 100).round()}%';
+    if (v.abs() < 10 &&
+        widget.suffix != 'px' &&
+        widget.suffix != '%' &&
+        widget.suffix != '×') {
+      return '${v.toStringAsFixed(2)}${widget.suffix ?? ''}';
+    }
+    return '${v.round()}${widget.suffix ?? ''}';
+  }
+
+  void _triggerReset() {
+    final target = _effectiveResetValue;
+    if (_editing) {
+      _cancelled = true;
+      setState(() => _editing = false);
+    }
+    if (widget.onReset != null) {
+      widget.onReset!(target);
+    } else {
+      widget.onCommit(target);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    if (_editing) {
-      return Container(
-        width: 52,
-        height: 20,
-        padding: const EdgeInsets.symmetric(horizontal: 4),
-        decoration: BoxDecoration(
-          color: const Color(0xFF141518),
-          borderRadius: BorderRadius.circular(4),
-          border: Border.all(color: const Color(0xFF3B82F6), width: 1.2),
-        ),
-        child: Focus(
-          onKeyEvent: (_, ev) {
-            if (ev is KeyDownEvent &&
-                ev.logicalKey == LogicalKeyboardKey.escape) {
-              _cancelEditing();
-              return KeyEventResult.handled;
-            }
-            return KeyEventResult.ignored;
-          },
-          child: TextField(
-            controller: _ctrl,
-            focusNode: _focus,
-            autofocus: true,
-            textAlign: TextAlign.right,
-            keyboardType: const TextInputType.numberWithOptions(
-              signed: true,
-              decimal: true,
-            ),
-            style: const TextStyle(
-              fontSize: 9.8,
-              fontFamily: 'Consolas',
-              color: Color(0xFFE5E7EB),
-            ),
-            cursorColor: const Color(0xFF60A5FA),
-            cursorWidth: 1.4,
-            decoration: const InputDecoration(
-              isDense: true,
-              filled: false,
-              border: InputBorder.none,
-              enabledBorder: InputBorder.none,
-              focusedBorder: InputBorder.none,
-              contentPadding: EdgeInsets.only(bottom: 10),
-            ),
-            onSubmitted: (_) => _commitText(),
-          ),
-        ),
-      );
-    }
-
-    return Tooltip(
-      message: 'Click to type exact value',
-      waitDuration: const Duration(milliseconds: 500),
-      child: MouseRegion(
-        cursor: SystemMouseCursors.text,
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: _startEditing,
-          child: Container(
-            width: 52,
+    final Widget valueBox = _editing
+        ? Container(
+            width: 48,
             height: 20,
-            alignment: Alignment.centerRight,
             padding: const EdgeInsets.symmetric(horizontal: 4),
             decoration: BoxDecoration(
-              color: const Color(0xFF18191C),
+              color: const Color(0xFF141518),
               borderRadius: BorderRadius.circular(4),
-              border: Border.all(color: const Color(0xFF2A2D34)),
+              border: Border.all(color: const Color(0xFF3B82F6), width: 1.2),
             ),
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              alignment: Alignment.centerRight,
-              child: Text(
-                widget.displayText,
-                style: const TextStyle(
-                  fontSize: 9.8,
-                  fontFamily: 'Consolas',
-                  color: Color(0xFFE5E7EB),
+            child: TextField(
+              controller: _ctrl,
+              focusNode: _focus,
+              autofocus: true,
+              textAlign: TextAlign.right,
+              keyboardType: const TextInputType.numberWithOptions(
+                signed: true,
+                decimal: true,
+              ),
+              style: const TextStyle(
+                fontSize: 9.8,
+                fontFamily: 'Consolas',
+                color: Color(0xFFE5E7EB),
+              ),
+              cursorColor: const Color(0xFF60A5FA),
+              cursorWidth: 1.4,
+              decoration: const InputDecoration(
+                isDense: true,
+                filled: false,
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                contentPadding: EdgeInsets.only(bottom: 10),
+              ),
+              onSubmitted: (_) => _commitText(),
+            ),
+          )
+        : Tooltip(
+            message:
+                'Click to type & press Enter • ↑↓←→ ±10 • Shift ±20 • Alt ±1',
+            waitDuration: const Duration(milliseconds: 500),
+            child: MouseRegion(
+              cursor: SystemMouseCursors.text,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: _startEditing,
+                child: Container(
+                  width: 48,
+                  height: 20,
+                  alignment: Alignment.centerRight,
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF18191C),
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(color: const Color(0xFF2A2D34)),
+                  ),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerRight,
+                    child: Text(
+                      widget.displayText,
+                      style: const TextStyle(
+                        fontSize: 9.8,
+                        fontFamily: 'Consolas',
+                        color: Color(0xFFE5E7EB),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+
+    final bool canReset = _canReset;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        valueBox,
+        const SizedBox(width: 2),
+        Tooltip(
+          message: canReset
+              ? 'Reset to ${_formatValForTooltip(_effectiveResetValue)}'
+              : 'Default (${_formatValForTooltip(_effectiveResetValue)})',
+          waitDuration: const Duration(milliseconds: 350),
+          child: MouseRegion(
+            cursor:
+                canReset ? SystemMouseCursors.click : SystemMouseCursors.basic,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: canReset ? _triggerReset : null,
+              child: Container(
+                width: 17,
+                height: 18,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: canReset
+                      ? const Color(0xFF2563EB).withAlpha(36)
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(3),
+                  border: Border.all(
+                    color: canReset
+                        ? const Color(0xFF60A5FA).withAlpha(110)
+                        : Colors.transparent,
+                    width: 0.7,
+                  ),
+                ),
+                child: Icon(
+                  Icons.replay_rounded,
+                  size: 11,
+                  color: canReset
+                      ? const Color(0xFF93C5FD)
+                      : const Color(0xFF4B5563).withAlpha(90),
                 ),
               ),
             ),
           ),
         ),
-      ),
+      ],
     );
+  }
+}
+
+/// Shared Multi-Stop Gradient Presets & Color Sampler used across Gradient Tool, Canvas BG, FX Overlay & Text Gradient!
+class _PsGradientPresetItem {
+  final String name;
+  final List<Color> colors;
+  final List<double> stops;
+  final String style;
+  const _PsGradientPresetItem({
+    required this.name,
+    required this.colors,
+    required this.stops,
+    this.style = 'linear',
+  });
+}
+
+class _PsMultiStopGradHelper {
+  static const List<_PsGradientPresetItem> presets = [
+    _PsGradientPresetItem(
+      name: 'Cyber Neon',
+      colors: [Color(0xFF06B6D4), Color(0xFF7C3AED)],
+      stops: [0.0, 1.0],
+      style: 'linear',
+    ),
+    _PsGradientPresetItem(
+      name: 'Sunset Glow',
+      colors: [Color(0xFFF97316), Color(0xFFFACC15), Color(0xFFEC4899)],
+      stops: [0.0, 0.5, 1.0],
+      style: 'linear',
+    ),
+    _PsGradientPresetItem(
+      name: 'Royal Gold',
+      colors: [Color(0xFFFEF08A), Color(0xFFF59E0B), Color(0xFFB45309)],
+      stops: [0.0, 0.5, 1.0],
+      style: 'linear',
+    ),
+    _PsGradientPresetItem(
+      name: 'Rainbow Pro',
+      colors: [
+        Color(0xFFEF4444),
+        Color(0xFFF59E0B),
+        Color(0xFF22C55E),
+        Color(0xFF06B6D4),
+        Color(0xFFA855F7),
+      ],
+      stops: [0.0, 0.25, 0.5, 0.75, 1.0],
+      style: 'linear',
+    ),
+    _PsGradientPresetItem(
+      name: 'Deep Ocean',
+      colors: [Color(0xFF0EA5E9), Color(0xFF1D4ED8), Color(0xFF0F172A)],
+      stops: [0.0, 0.45, 1.0],
+      style: 'radial',
+    ),
+    _PsGradientPresetItem(
+      name: 'Emerald Pro',
+      colors: [Color(0xFF34D399), Color(0xFF10B981), Color(0xFF064E3B)],
+      stops: [0.0, 0.5, 1.0],
+      style: 'linear',
+    ),
+    _PsGradientPresetItem(
+      name: 'Crimson Fire',
+      colors: [Color(0xFFFACC15), Color(0xFFF97316), Color(0xFFEF4444), Color(0xFF450A0A)],
+      stops: [0.0, 0.35, 0.70, 1.0],
+      style: 'radial',
+    ),
+    _PsGradientPresetItem(
+      name: 'Midnight',
+      colors: [Color(0xFF334155), Color(0xFF1E293B), Color(0xFF020617)],
+      stops: [0.0, 0.45, 1.0],
+      style: 'radial',
+    ),
+    _PsGradientPresetItem(
+      name: 'Rose Gold',
+      colors: [Color(0xFFFDA4AF), Color(0xFFFDE68A), Color(0xFF9F1239)],
+      stops: [0.0, 0.5, 1.0],
+      style: 'linear',
+    ),
+    _PsGradientPresetItem(
+      name: 'Aurora',
+      colors: [Color(0xFF22D3EE), Color(0xFF34D399), Color(0xFFA855F7)],
+      stops: [0.0, 0.5, 1.0],
+      style: 'angle',
+    ),
+    _PsGradientPresetItem(
+      name: 'Chrome',
+      colors: [Color(0xFFF8FAFC), Color(0xFF94A3B8), Color(0xFF1E293B)],
+      stops: [0.0, 0.5, 1.0],
+      style: 'reflected',
+    ),
+    _PsGradientPresetItem(
+      name: 'Diamond Pop',
+      colors: [Color(0xFFFACC15), Color(0xFFEC4899), Color(0xFF1E1B4B)],
+      stops: [0.0, 0.5, 1.0],
+      style: 'diamond',
+    ),
+  ];
+
+  /// Samples the interpolated color at [t] (0..1) along unsorted [colors] & [stops].
+  static Color sampleColorAt(List<Color> colors, List<double> stops, double t) {
+    if (colors.isEmpty) return const Color(0xFFFFFFFF);
+    if (colors.length == 1 || stops.length != colors.length) return colors.first;
+    final pairs = List.generate(
+      colors.length,
+      (i) => (c: colors[i], s: stops[i].clamp(0.0, 1.0)),
+    )..sort((a, b) => a.s.compareTo(b.s));
+    if (t <= pairs.first.s) return pairs.first.c;
+    if (t >= pairs.last.s) return pairs.last.c;
+    for (int i = 0; i < pairs.length - 1; i++) {
+      if (t >= pairs[i].s && t <= pairs[i + 1].s) {
+        final span = math.max(0.0001, pairs[i + 1].s - pairs[i].s);
+        return Color.lerp(
+          pairs[i].c,
+          pairs[i + 1].c,
+          ((t - pairs[i].s) / span).clamp(0.0, 1.0),
+        )!;
+      }
+    }
+    return pairs.last.c;
   }
 }
 

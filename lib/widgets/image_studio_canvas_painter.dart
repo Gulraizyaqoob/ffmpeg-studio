@@ -16,6 +16,11 @@ class _PsDocumentPainter extends CustomPainter {
   final String canvasBgMode;
   final Color canvasBgColor1;
   final Color canvasBgColor2;
+  final List<Color> canvasBgGradColors;
+  final List<double> canvasBgGradStops;
+  final String canvasBgGradStyle;
+  final double canvasBgGradAngleDeg;
+  final bool canvasBgGradReverse;
   final double canvasBgBlur;
   final bool showCheckerboard;
   final List<double>? colorMatrix;
@@ -61,6 +66,7 @@ class _PsDocumentPainter extends CustomPainter {
   final Color gradPreviewC2;
   final double viewZoom;
   final bool showTransformControls;
+  final bool showAnchorPoint;
   final bool perspectiveEditMode;
   final ui.Image? wandOverlayImage;
   final Offset? cloneSourceDocPt;
@@ -96,6 +102,11 @@ class _PsDocumentPainter extends CustomPainter {
     required this.canvasBgMode,
     required this.canvasBgColor1,
     required this.canvasBgColor2,
+    this.canvasBgGradColors = const [],
+    this.canvasBgGradStops = const [],
+    this.canvasBgGradStyle = 'linear',
+    this.canvasBgGradAngleDeg = 135.0,
+    this.canvasBgGradReverse = false,
     required this.canvasBgBlur,
     required this.showCheckerboard,
     required this.colorMatrix,
@@ -141,6 +152,7 @@ class _PsDocumentPainter extends CustomPainter {
     required this.gradPreviewC2,
     this.viewZoom = 1.0,
     this.showTransformControls = true,
+    this.showAnchorPoint = true,
     this.perspectiveEditMode = false,
     this.wandOverlayImage,
     this.cloneSourceDocPt,
@@ -456,10 +468,44 @@ class _PsDocumentPainter extends CustomPainter {
     return outLines.isEmpty ? raw : outLines.join('\n');
   }
 
+  /// Computes exact visual glyph ink vertical bounds from LineMetrics so Transform Handles
+  /// & Text Painting stay 100% locked together at ANY Line Spacing (0.20x tight to 4.00x wide)!
+  static ({double top, double bottom, double height, double centerY})
+      _computeTextVisualVerticalBounds(
+    TextPainter tp,
+    double effSize,
+    bool isRtl,
+  ) {
+    final lines = tp.computeLineMetrics();
+    if (lines.isEmpty) {
+      final h = math.max(effSize, tp.height);
+      return (top: 0.0, bottom: h, height: h, centerY: h * 0.5);
+    }
+    double minTop = double.infinity;
+    double maxBot = -double.infinity;
+    for (final lm in lines) {
+      final trueAsc = math.max(lm.unscaledAscent, effSize * 0.78);
+      final natDesc = isRtl
+          ? math.max(lm.descent, math.max(effSize * 0.30, lm.unscaledAscent * 0.36))
+          : math.max(effSize * 0.18, lm.unscaledAscent * 0.22);
+      final lineTop = lm.baseline - trueAsc;
+      final lineBot = lm.baseline + natDesc;
+      if (lineTop < minTop) minTop = lineTop;
+      if (lineBot > maxBot) maxBot = lineBot;
+    }
+    if (!minTop.isFinite || !maxBot.isFinite || maxBot <= minTop) {
+      final h = math.max(effSize, tp.height);
+      return (top: 0.0, bottom: h, height: h, centerY: h * 0.5);
+    }
+    final visH = math.max(effSize * 0.65, maxBot - minTop);
+    final visCenterY = (minTop + maxBot) * 0.5;
+    return (top: minTop, bottom: maxBot, height: visH, centerY: visCenterY);
+  }
+
   /// Shared O(1)-cached visual size calculation for Text Layers (Zero TextPainter layout on hover!)
   static Size measureTextVisualSize(PsLayer l) {
     final key =
-        '${l.text}|${l.textCase}|${l.fontSize.toStringAsFixed(1)}|${l.fontFamily}|${l.fontWeightVal}|${l.isItalic}|${l.lineHeight.toStringAsFixed(2)}|${l.letterSpacing.toStringAsFixed(1)}|${l.wordSpacing.toStringAsFixed(1)}|${l.isRtl}|${l.isVertical}|${l.textCurveBend.toStringAsFixed(1)}|${l.width.toStringAsFixed(1)}|${l.scale.toStringAsFixed(3)}|${l.textHasBg}|${l.strokeWidth.toStringAsFixed(1)}|${l.textAlign.index}';
+        '${l.text}|${l.textCase}|${l.fontSize.toStringAsFixed(1)}|${l.fontFamily}|${l.fontWeightVal}|${l.isItalic}|${l.lineHeight.toStringAsFixed(2)}|${l.letterSpacing.toStringAsFixed(1)}|${l.wordSpacing.toStringAsFixed(1)}|${l.isRtl}|${l.isVertical}|${l.textCurveBend.toStringAsFixed(1)}|${l.width.toStringAsFixed(1)}|${l.scale.toStringAsFixed(3)}|${l.textHasBg}|${l.strokeWidth.toStringAsFixed(1)}|${l.fxStrokeEnabled}|${l.fxStrokeWidth.toStringAsFixed(1)}|${l.fxStrokePosition}|${l.textAlign.index}';
     if (l.cachedTextMeasureKey == key && l.cachedTextMeasureSize != null) {
       return l.cachedTextMeasureSize!;
     }
@@ -499,8 +545,11 @@ class _PsDocumentPainter extends CustomPainter {
       _ => FontWeight.w900,
     };
     final sc = l.scale.abs().clamp(0.05, 10.0);
-    final padX = l.textHasBg ? 48.0 : math.max(16.0, l.strokeWidth * 2.5 + 10.0);
-    final padY = l.textHasBg ? 28.0 : math.max(10.0, l.strokeWidth * 2.5 + 6.0);
+    final double fxSwPad = (l.fxStrokeEnabled && l.fxStrokePosition != 'inside')
+        ? (l.fxStrokePosition == 'center' ? l.fxStrokeWidth : l.fxStrokeWidth * 2.0)
+        : 0.0;
+    final padX = (l.textHasBg ? 48.0 : math.max(16.0, l.strokeWidth * 2.5 + 10.0)) + fxSwPad;
+    final padY = (l.textHasBg ? 28.0 : math.max(10.0, l.strokeWidth * 2.5 + 6.0)) + fxSwPad;
 
     // Curved / Round Text Bounding Box
     if (!l.isVertical && l.textCurveBend.abs() > 0.5) {
@@ -557,9 +606,10 @@ class _PsDocumentPainter extends CustomPainter {
             : 0,
         maxWidth: math.max(effSize * 1.45, math.max(40.0, l.width)),
       );
+    final vBounds = _computeTextVisualVerticalBounds(tp, effSize, l.isRtl);
     final outSz = Size(
       math.max(40.0, (tp.width + padX) * sc),
-      math.max(24.0, (tp.height + padY) * sc),
+      math.max(24.0, (vBounds.height + padY) * sc),
     );
     tp.dispose();
     return finish(outSz);
@@ -678,21 +728,26 @@ class _PsDocumentPainter extends CustomPainter {
 
       // 3. Solid or Gradient Fill per glyph
       if (l.textHasGradient) {
-        final rad = l.textGradAngleDeg * math.pi / 180.0;
-        final cx = gp.width / 2.0;
-        final cy = maxH / 2.0;
+        final resG = _resolveMultiStopGradient(
+          rawColors: l.textGradColors,
+          rawStops: l.textGradStops,
+          fallback1: l.textGradColor1,
+          fallback2: l.textGradColor2,
+          reverse: l.textGradReverse,
+        );
         final span = math.max(12.0, math.max(gp.width, maxH) * 0.55);
-        final dx = math.cos(rad) * span;
-        final dy = math.sin(rad) * span;
         final gradTp = TextPainter(
           text: TextSpan(
             text: tokens[i],
             style: makeStyle(
               foreground: Paint()
-                ..shader = ui.Gradient.linear(
-                  Offset(cx - dx, cy - dy),
-                  Offset(cx + dx, cy + dy),
-                  [l.textGradColor1, l.textGradColor2],
+                ..shader = buildMultiStopShaderStatic(
+                  center: Offset(gp.width / 2.0, maxH / 2.0),
+                  radiusSpan: span,
+                  angleDeg: l.textGradAngleDeg,
+                  style: l.textGradStyle,
+                  colors: resG.colors,
+                  stops: resG.stops,
                 ),
             ).copyWith(letterSpacing: 0.0),
           ),
@@ -761,13 +816,17 @@ class _PsDocumentPainter extends CustomPainter {
         maxWidth: math.max(effSize * 1.45, math.max(40.0, l.width)),
       );
 
-    final off = Offset(-measureTp.width / 2, -measureTp.height / 2);
+    final vBounds = _computeTextVisualVerticalBounds(measureTp, effSize, l.isRtl);
+    final off = Offset(-measureTp.width / 2, -vBounds.centerY);
 
-    // 1. Background Pill / Box
+    // 1. Background Pill / Box (Centered strictly around visual glyph ink!)
     if (l.textHasBg) {
       final bgRect = RRect.fromRectAndRadius(
-        Rect.fromLTWH(
-            off.dx - 24, off.dy - 14, measureTp.width + 48, measureTp.height + 28),
+        Rect.fromCenter(
+          center: Offset.zero,
+          width: measureTp.width + 48,
+          height: vBounds.height + 28,
+        ),
         Radius.circular(l.textBgRadius),
       );
       canvas.drawRRect(
@@ -827,18 +886,23 @@ class _PsDocumentPainter extends CustomPainter {
 
     // 4. Main Text Fill (Solid Color OR Rotatable Linear Gradient!)
     if (l.textHasGradient) {
-      final rad = l.textGradAngleDeg * math.pi / 180.0;
-      final cx = measureTp.width / 2.0;
-      final cy = measureTp.height / 2.0;
+      final resG = _resolveMultiStopGradient(
+        rawColors: l.textGradColors,
+        rawStops: l.textGradStops,
+        fallback1: l.textGradColor1,
+        fallback2: l.textGradColor2,
+        reverse: l.textGradReverse,
+      );
       final span =
-          math.max(20.0, math.max(measureTp.width, measureTp.height) * 0.55);
-      final dx = math.cos(rad) * span;
-      final dy = math.sin(rad) * span;
+          math.max(20.0, math.max(measureTp.width, vBounds.height) * 0.55);
       final gradPaint = Paint()
-        ..shader = ui.Gradient.linear(
-          Offset(cx - dx, cy - dy),
-          Offset(cx + dx, cy + dy),
-          [l.textGradColor1, l.textGradColor2],
+        ..shader = buildMultiStopShaderStatic(
+          center: Offset(measureTp.width / 2.0, vBounds.centerY),
+          radiusSpan: span,
+          angleDeg: l.textGradAngleDeg,
+          style: l.textGradStyle,
+          colors: resG.colors,
+          stops: resG.stops,
         );
       final gradTp = TextPainter(
         text: TextSpan(
@@ -901,113 +965,20 @@ class _PsDocumentPainter extends CustomPainter {
       final effStyle = l.gradStyle.isNotEmpty
           ? l.gradStyle
           : (l.gradIsRadial ? 'radial' : 'linear');
-      List<Color> baseColors;
-      List<double> baseStops;
-      if (l.gradColors.length >= 2 && l.gradStops.length == l.gradColors.length) {
-        final pairs = List.generate(
-          l.gradColors.length,
-          (i) => (c: l.gradColors[i], s: l.gradStops[i].clamp(0.0, 1.0)),
-        )..sort((a, b) => a.s.compareTo(b.s));
-        baseColors = pairs.map((e) => e.c).toList();
-        baseStops = pairs.map((e) => e.s).toList();
-      } else if (l.gradHasMidColor) {
-        baseColors = [l.gradColor1, l.gradMidColor, l.gradColor2];
-        baseStops = [0.0, 0.5, 1.0];
-      } else {
-        baseColors = [l.gradColor1, l.gradColor2];
-        baseStops = [0.0, 1.0];
-      }
-      final colors = l.gradReverse ? baseColors.reversed.toList() : baseColors;
-      final stops = l.gradReverse
-          ? baseStops.reversed.map((s) => 1.0 - s).toList()
-          : baseStops;
-
-      if (effStyle == 'radial') {
-        final shader = ui.Gradient.radial(
-          p1,
-          math.max(20.0, (p2 - p1).distance),
-          colors,
-          stops,
-        );
-        canvas.drawRect(docRect, Paint()..shader = shader);
-      } else if (effStyle == 'angle') {
-        final ang = math.atan2(p2.dy - p1.dy, p2.dx - p1.dx);
-        final int n = colors.length;
-        final sweepColors = [...colors, colors.first];
-        final double scaleSpan = n / (n + 1.0);
-        final sweepStops = <double>[
-          for (int si = 0; si < n; si++) (stops[si] * scaleSpan).clamp(0.0, 0.999),
-          1.0,
-        ];
-        final mat = Matrix4.identity()
-          ..translate(p1.dx, p1.dy)
-          ..rotateZ(ang)
-          ..translate(-p1.dx, -p1.dy);
-        final shader = ui.Gradient.sweep(
-          p1,
-          sweepColors,
-          sweepStops,
-          TileMode.clamp,
-          0.0,
-          math.pi * 2.0,
-          mat.storage,
-        );
-        canvas.drawRect(docRect, Paint()..shader = shader);
-      } else if (effStyle == 'reflected') {
-        final refColors = <Color>[
-          ...colors.reversed,
-          ...colors.skip(1),
-        ];
-        final refStops = <double>[
-          for (int si = stops.length - 1; si >= 0; si--)
-            ((1.0 - stops[si]) * 0.5).clamp(0.0, 0.5),
-          for (int si = 1; si < stops.length; si++)
-            (0.5 + stops[si] * 0.5).clamp(0.5, 1.0),
-        ];
-        final mirrorStart = p1 - (p2 - p1);
-        final shader = ui.Gradient.linear(
-          mirrorStart,
-          p2,
-          refColors,
-          refStops,
-        );
-        canvas.drawRect(docRect, Paint()..shader = shader);
-      } else if (effStyle == 'diamond') {
-        final radius = math.max(30.0, (p2 - p1).distance);
-        final ang = math.atan2(p2.dy - p1.dy, p2.dx - p1.dx);
-        canvas.drawRect(docRect, Paint()..color = colors.last);
-        canvas.save();
-        canvas.translate(p1.dx, p1.dy);
-        canvas.rotate(ang);
-        const int rings = 24;
-        Color sampleMultiStop(double t) {
-          if (t <= stops.first) return colors.first;
-          if (t >= stops.last) return colors.last;
-          for (int k = 0; k < stops.length - 1; k++) {
-            if (t >= stops[k] && t <= stops[k + 1]) {
-              final span = math.max(0.0001, stops[k + 1] - stops[k]);
-              return Color.lerp(colors[k], colors[k + 1], ((t - stops[k]) / span).clamp(0.0, 1.0))!;
-            }
-          }
-          return colors.last;
-        }
-        for (int r = rings; r >= 1; r--) {
-          final t = r / rings;
-          final c = sampleMultiStop(t);
-          final d = radius * t;
-          final dp = Path()
-            ..moveTo(0, -d)
-            ..lineTo(d, 0)
-            ..lineTo(0, d)
-            ..lineTo(-d, 0)
-            ..close();
-          canvas.drawPath(dp, Paint()..color = c);
-        }
-        canvas.restore();
-      } else {
-        final shader = ui.Gradient.linear(p1, p2, colors, stops);
-        canvas.drawRect(docRect, Paint()..shader = shader);
-      }
+      drawMultiStopGradientRectStatic(
+        canvas,
+        docRect,
+        rawColors: l.gradColors,
+        rawStops: l.gradStops,
+        fallback1: l.gradColor1,
+        fallback2: l.gradColor2,
+        hasMidFallback: l.gradHasMidColor,
+        midFallback: l.gradMidColor,
+        style: effStyle,
+        reverse: l.gradReverse,
+        startPt: p1,
+        endPt: p2,
+      );
       return;
     }
 
@@ -1080,6 +1051,227 @@ class _PsDocumentPainter extends CustomPainter {
   }
 
   /// Renders the base layer mask (solid white OR AI B&W cutout silhouette!) before user brush strokes
+  /// Normalizes unlimited multi-stop colors/stops + reverse into strictly ordered (colors, stops) for GPU shaders!
+  static ({List<Color> colors, List<double> stops}) _resolveMultiStopGradient({
+    required List<Color> rawColors,
+    required List<double> rawStops,
+    required Color fallback1,
+    required Color fallback2,
+    bool hasMidFallback = false,
+    Color? midFallback,
+    bool reverse = false,
+  }) {
+    List<Color> baseColors;
+    List<double> baseStops;
+    if (rawColors.length >= 2 && rawStops.length == rawColors.length) {
+      final pairs = List.generate(
+        rawColors.length,
+        (i) => (c: rawColors[i], s: rawStops[i].clamp(0.0, 1.0)),
+      )..sort((a, b) => a.s.compareTo(b.s));
+      baseColors = pairs.map((e) => e.c).toList();
+      baseStops = pairs.map((e) => e.s).toList();
+    } else if (hasMidFallback && midFallback != null) {
+      baseColors = [fallback1, midFallback, fallback2];
+      baseStops = [0.0, 0.5, 1.0];
+    } else {
+      baseColors = [fallback1, fallback2];
+      baseStops = [0.0, 1.0];
+    }
+    final colors = reverse ? baseColors.reversed.toList() : baseColors;
+    final stops = reverse
+        ? baseStops.reversed.map((s) => (1.0 - s).clamp(0.0, 1.0)).toList()
+        : baseStops;
+    return (colors: colors, stops: stops);
+  }
+
+  /// Builds a Photoshop Multi-Stop Shader for Text / Fills (supports Linear, Radial, Angle, Reflected!).
+  static ui.Shader buildMultiStopShaderStatic({
+    required Offset center,
+    required double radiusSpan,
+    required double angleDeg,
+    required String style,
+    required List<Color> colors,
+    required List<double> stops,
+  }) {
+    final rad = angleDeg * math.pi / 180.0;
+    final span = math.max(12.0, radiusSpan);
+    final dx = math.cos(rad) * span;
+    final dy = math.sin(rad) * span;
+    final p1 = Offset(center.dx - dx, center.dy - dy);
+    final p2 = Offset(center.dx + dx, center.dy + dy);
+    if (style == 'radial') {
+      return ui.Gradient.radial(center, span, colors, stops);
+    } else if (style == 'angle') {
+      final int n = colors.length;
+      final sweepColors = [...colors, colors.first];
+      final double scaleSpan = n / (n + 1.0);
+      final sweepStops = <double>[
+        for (int si = 0; si < n; si++) (stops[si] * scaleSpan).clamp(0.0, 0.999),
+        1.0,
+      ];
+      final mat = Matrix4.identity()
+        ..translate(center.dx, center.dy)
+        ..rotateZ(rad)
+        ..translate(-center.dx, -center.dy);
+      return ui.Gradient.sweep(
+        center,
+        sweepColors,
+        sweepStops,
+        TileMode.clamp,
+        0.0,
+        math.pi * 2.0,
+        mat.storage,
+      );
+    } else if (style == 'reflected') {
+      final refColors = <Color>[...colors.reversed, ...colors.skip(1)];
+      final refStops = <double>[
+        for (int si = stops.length - 1; si >= 0; si--)
+          ((1.0 - stops[si]) * 0.5).clamp(0.0, 0.5),
+        for (int si = 1; si < stops.length; si++)
+          (0.5 + stops[si] * 0.5).clamp(0.5, 1.0),
+      ];
+      return ui.Gradient.linear(p1, p2, refColors, refStops);
+    }
+    return ui.Gradient.linear(p1, p2, colors, stops);
+  }
+
+  /// Draws ANY Unlimited Multi-Stop Photoshop Gradient (Linear | Radial | Angle | Reflected | Diamond) inside [rect]!
+  static void drawMultiStopGradientRectStatic(
+    Canvas canvas,
+    Rect rect, {
+    required List<Color> rawColors,
+    required List<double> rawStops,
+    required Color fallback1,
+    required Color fallback2,
+    bool hasMidFallback = false,
+    Color? midFallback,
+    required String style,
+    required bool reverse,
+    double angleDeg = 135.0,
+    Offset? startPt,
+    Offset? endPt,
+  }) {
+    final resolved = _resolveMultiStopGradient(
+      rawColors: rawColors,
+      rawStops: rawStops,
+      fallback1: fallback1,
+      fallback2: fallback2,
+      hasMidFallback: hasMidFallback,
+      midFallback: midFallback,
+      reverse: reverse,
+    );
+    final colors = resolved.colors;
+    final stops = resolved.stops;
+
+    final Offset p1;
+    final Offset p2;
+    if (startPt != null && endPt != null) {
+      p1 = startPt;
+      p2 = endPt;
+    } else {
+      final rad = angleDeg * math.pi / 180.0;
+      final span = math.max(
+        30.0,
+        math.sqrt(rect.width * rect.width + rect.height * rect.height) * 0.5,
+      );
+      final dx = math.cos(rad) * span;
+      final dy = math.sin(rad) * span;
+      if (style == 'radial' || style == 'angle' || style == 'diamond') {
+        p1 = rect.center;
+        p2 = Offset(rect.center.dx + dx, rect.center.dy + dy);
+      } else {
+        p1 = Offset(rect.center.dx - dx, rect.center.dy - dy);
+        p2 = Offset(rect.center.dx + dx, rect.center.dy + dy);
+      }
+    }
+
+    if (style == 'radial') {
+      final shader = ui.Gradient.radial(
+        p1,
+        math.max(20.0, (p2 - p1).distance),
+        colors,
+        stops,
+      );
+      canvas.drawRect(rect, Paint()..shader = shader);
+    } else if (style == 'angle') {
+      final ang = math.atan2(p2.dy - p1.dy, p2.dx - p1.dx);
+      final int n = colors.length;
+      final sweepColors = [...colors, colors.first];
+      final double scaleSpan = n / (n + 1.0);
+      final sweepStops = <double>[
+        for (int si = 0; si < n; si++) (stops[si] * scaleSpan).clamp(0.0, 0.999),
+        1.0,
+      ];
+      final mat = Matrix4.identity()
+        ..translate(p1.dx, p1.dy)
+        ..rotateZ(ang)
+        ..translate(-p1.dx, -p1.dy);
+      final shader = ui.Gradient.sweep(
+        p1,
+        sweepColors,
+        sweepStops,
+        TileMode.clamp,
+        0.0,
+        math.pi * 2.0,
+        mat.storage,
+      );
+      canvas.drawRect(rect, Paint()..shader = shader);
+    } else if (style == 'reflected') {
+      final refColors = <Color>[...colors.reversed, ...colors.skip(1)];
+      final refStops = <double>[
+        for (int si = stops.length - 1; si >= 0; si--)
+          ((1.0 - stops[si]) * 0.5).clamp(0.0, 0.5),
+        for (int si = 1; si < stops.length; si++)
+          (0.5 + stops[si] * 0.5).clamp(0.5, 1.0),
+      ];
+      final mirrorStart = (startPt != null && endPt != null)
+          ? (p1 - (p2 - p1))
+          : p1;
+      final shader = ui.Gradient.linear(mirrorStart, p2, refColors, refStops);
+      canvas.drawRect(rect, Paint()..shader = shader);
+    } else if (style == 'diamond') {
+      final radius = math.max(30.0, (p2 - p1).distance);
+      final ang = math.atan2(p2.dy - p1.dy, p2.dx - p1.dx);
+      canvas.save();
+      canvas.clipRect(rect);
+      canvas.drawRect(rect, Paint()..color = colors.last);
+      canvas.translate(p1.dx, p1.dy);
+      canvas.rotate(ang);
+      const int rings = 32;
+      Color sampleMultiStop(double t) {
+        if (t <= stops.first) return colors.first;
+        if (t >= stops.last) return colors.last;
+        for (int k = 0; k < stops.length - 1; k++) {
+          if (t >= stops[k] && t <= stops[k + 1]) {
+            final span = math.max(0.0001, stops[k + 1] - stops[k]);
+            return Color.lerp(
+              colors[k],
+              colors[k + 1],
+              ((t - stops[k]) / span).clamp(0.0, 1.0),
+            )!;
+          }
+        }
+        return colors.last;
+      }
+      for (int r = rings; r >= 1; r--) {
+        final t = r / rings;
+        final c = sampleMultiStop(t);
+        final d = radius * t;
+        final dp = Path()
+          ..moveTo(0, -d)
+          ..lineTo(d, 0)
+          ..lineTo(0, d)
+          ..lineTo(-d, 0)
+          ..close();
+        canvas.drawPath(dp, Paint()..color = c);
+      }
+      canvas.restore();
+    } else {
+      final shader = ui.Gradient.linear(p1, p2, colors, stops);
+      canvas.drawRect(rect, Paint()..shader = shader);
+    }
+  }
+
   static void drawBaseMaskLayerStatic(Canvas canvas, PsLayer l, Rect docRect) {
     if (l.baseMaskImage != null) {
       void drawTransformedMaskImg(Canvas tc, Paint p) {
@@ -1582,36 +1774,28 @@ class _PsDocumentPainter extends CustomPainter {
       }
     }
 
-    // 2. Gradient Overlay (Linear OR Radial + Reverse + Angle)
+    // 2. Gradient Overlay (Unlimited Multi-Stop + All 5 Photoshop Styles + Reverse + Angle!)
     if (l.fxGradOverlayEnabled && l.fxGradOverlayOpacity > 0.01) {
-      final cA = l.fxGradOverlayReverse
-          ? l.fxGradOverlayColor2
-          : l.fxGradOverlayColor1;
-      final cB = l.fxGradOverlayReverse
-          ? l.fxGradOverlayColor1
-          : l.fxGradOverlayColor2;
-      final cx = l.x;
-      final cy = l.y;
-      final span = math.max(
-        50.0,
-        math.max(fxRect.width, fxRect.height) * 0.55,
-      );
+      final effFxStyle = l.fxGradOverlayStyle.isNotEmpty
+          ? l.fxGradOverlayStyle
+          : (l.fxGradOverlayIsRadial ? 'radial' : 'linear');
       canvas.saveLayer(
         fxRect,
         Paint()
           ..color = Color.fromRGBO(255, 255, 255, l.fxGradOverlayOpacity.clamp(0.0, 1.0))
           ..blendMode = BlendMode.srcATop,
       );
-      final ui.Shader shader;
-      if (l.fxGradOverlayIsRadial) {
-        shader = ui.Gradient.radial(Offset(cx, cy), span, [cA, cB]);
-      } else {
-        final rad = l.fxGradOverlayAngleDeg * math.pi / 180.0;
-        final p1 = Offset(cx - math.cos(rad) * span, cy - math.sin(rad) * span);
-        final p2 = Offset(cx + math.cos(rad) * span, cy + math.sin(rad) * span);
-        shader = ui.Gradient.linear(p1, p2, [cA, cB]);
-      }
-      canvas.drawRect(fxRect, Paint()..shader = shader);
+      drawMultiStopGradientRectStatic(
+        canvas,
+        fxRect,
+        rawColors: l.fxGradOverlayColors,
+        rawStops: l.fxGradOverlayStops,
+        fallback1: l.fxGradOverlayColor1,
+        fallback2: l.fxGradOverlayColor2,
+        style: effFxStyle,
+        reverse: l.fxGradOverlayReverse,
+        angleDeg: l.fxGradOverlayAngleDeg,
+      );
       canvas.restore();
     }
 
@@ -1952,14 +2136,16 @@ class _PsDocumentPainter extends CustomPainter {
     if (canvasBgMode == 'solid') {
       activeSceneCanvas.drawRect(docRect, Paint()..color = canvasBgColor1);
     } else if (canvasBgMode == 'gradient') {
-      activeSceneCanvas.drawRect(
+      drawMultiStopGradientRectStatic(
+        activeSceneCanvas,
         docRect,
-        Paint()
-          ..shader = ui.Gradient.linear(
-            Offset.zero,
-            Offset(docRect.width, docRect.height),
-            [canvasBgColor1, canvasBgColor2],
-          ),
+        rawColors: canvasBgGradColors,
+        rawStops: canvasBgGradStops,
+        fallback1: canvasBgColor1,
+        fallback2: canvasBgColor2,
+        style: canvasBgGradStyle,
+        reverse: canvasBgGradReverse,
+        angleDeg: canvasBgGradAngleDeg,
       );
     } else if (canvasBgMode == 'blur') {
       PsLayer? firstImg;
@@ -2473,6 +2659,60 @@ class _PsDocumentPainter extends CustomPainter {
             final hr = Rect.fromCenter(center: pt, width: hSize, height: hSize);
             canvas.drawRect(hr, handleFill);
             canvas.drawRect(hr, handleStroke);
+          }
+
+          // Photoshop Reference / Anchor Point Target Crosshair (⊕ — Draggable anywhere!)
+          if (showAnchorPoint) {
+            final anchorPt = Offset(
+              l.anchorX * box.width,
+              l.anchorY * box.height,
+            );
+            final bool isMoved = l.anchorX.abs() > 0.005 || l.anchorY.abs() > 0.005;
+            final double aRad = (6.8 * invZ).clamp(4.5, 22.0);
+            final double tick = (11.2 * invZ).clamp(7.0, 34.0);
+            final Color aCol = isMoved
+                ? const Color(0xFFFACC15)
+                : const Color(0xFFFFFFFF);
+            if (isMoved) {
+              canvas.drawLine(
+                Offset.zero,
+                anchorPt,
+                Paint()
+                  ..color = const Color(0xFFFACC15).withAlpha(110)
+                  ..strokeWidth = (1.1 * invZ).clamp(0.7, 3.0),
+              );
+            }
+            final haloP = Paint()
+              ..color = Colors.black.withAlpha(210)
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = (3.0 * invZ).clamp(1.6, 8.0);
+            final ringP = Paint()
+              ..color = aCol
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = (1.5 * invZ).clamp(1.0, 4.5);
+            canvas.drawCircle(anchorPt, aRad, haloP);
+            canvas.drawLine(
+                Offset(anchorPt.dx - tick, anchorPt.dy),
+                Offset(anchorPt.dx + tick, anchorPt.dy),
+                haloP);
+            canvas.drawLine(
+                Offset(anchorPt.dx, anchorPt.dy - tick),
+                Offset(anchorPt.dx, anchorPt.dy + tick),
+                haloP);
+            canvas.drawCircle(anchorPt, aRad, ringP);
+            canvas.drawLine(
+                Offset(anchorPt.dx - tick, anchorPt.dy),
+                Offset(anchorPt.dx + tick, anchorPt.dy),
+                ringP);
+            canvas.drawLine(
+                Offset(anchorPt.dx, anchorPt.dy - tick),
+                Offset(anchorPt.dx, anchorPt.dy + tick),
+                ringP);
+            canvas.drawCircle(
+              anchorPt,
+              (2.0 * invZ).clamp(1.3, 6.0),
+              Paint()..color = isMoved ? const Color(0xFFF59E0B) : const Color(0xFF22D3EE),
+            );
           }
           canvas.restore();
           break;

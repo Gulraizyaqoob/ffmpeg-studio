@@ -63,10 +63,25 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   // Document Canvas Dimensions & Background
   int _docWidth = 1920;
   int _docHeight = 1080;
+  int _origDocWidth = 1920;
+  int _origDocHeight = 1080;
+  int _prevDocWidth = 1920;
+  int _prevDocHeight = 1080;
   String _docPresetId = 'yt_thumb';
   String _canvasBgMode = 'transparent'; // 'transparent', 'solid', 'gradient', 'blur'
   Color _canvasBgColor1 = const Color(0xFF0F172A);
   Color _canvasBgColor2 = const Color(0xFF1E1B4B);
+  List<Color> _canvasBgGradColors = [
+    const Color(0xFF0F172A),
+    const Color(0xFF1E1B4B),
+  ];
+  List<double> _canvasBgGradStops = [0.0, 1.0];
+  String _canvasBgGradStyle = 'linear';
+  double _canvasBgGradAngleDeg = 135.0;
+  bool _canvasBgGradReverse = false;
+  int _selectedCanvasBgGradStopIdx = 0;
+  int _selectedTextGradStopIdx = 0;
+  int _selectedFxGradStopIdx = 0;
   double _canvasBgBlur = 24.0;
   bool _showCheckerboard = true;
   bool _showBeforeOriginal = false;
@@ -395,8 +410,13 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   String _alignTargetMode = 'selection';
   /// Photoshop "Show Transform Controls" toggle (Show / Hide 8 resize + rotate handles!)
   bool _showTransformControls = true;
+  /// Photoshop "Show Reference / Anchor Point (⊕)" toggle
+  bool _showAnchorPoint = true;
   /// Clipboard for Photoshop Copy Layer Style / Paste Layer Style!
   PsLayer? _copiedLayerStyle;
+  /// Remembered position & size for the Movable/Resizable Layer Style (fx) window
+  Offset? _fxDialogPos;
+  Size? _fxDialogSize;
 
   /// Inline Layer Rename State (Double-click name, Right-click → Rename, or Pencil icon)
   String? _renamingLayerId;
@@ -753,6 +773,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         canvasBgMode: _canvasBgMode,
         canvasBgColor1: _canvasBgColor1,
         canvasBgColor2: _canvasBgColor2,
+        canvasBgGradColors: List<Color>.from(_canvasBgGradColors),
+        canvasBgGradStops: List<double>.from(_canvasBgGradStops),
+        canvasBgGradStyle: _canvasBgGradStyle,
+        canvasBgGradAngleDeg: _canvasBgGradAngleDeg,
+        canvasBgGradReverse: _canvasBgGradReverse,
         canvasBgBlur: _canvasBgBlur,
         brightness: _brightness,
         contrast: _contrast,
@@ -831,6 +856,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _canvasBgMode = snap.canvasBgMode;
     _canvasBgColor1 = snap.canvasBgColor1;
     _canvasBgColor2 = snap.canvasBgColor2;
+    _canvasBgGradColors = List<Color>.from(snap.canvasBgGradColors);
+    _canvasBgGradStops = List<double>.from(snap.canvasBgGradStops);
+    _canvasBgGradStyle = snap.canvasBgGradStyle;
+    _canvasBgGradAngleDeg = snap.canvasBgGradAngleDeg;
+    _canvasBgGradReverse = snap.canvasBgGradReverse;
     _canvasBgBlur = snap.canvasBgBlur;
     _brightness = snap.brightness;
     _contrast = snap.contrast;
@@ -951,6 +981,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _canvasBgMode,
       _canvasBgColor1.value,
       _canvasBgColor2.value,
+      Object.hashAll(_canvasBgGradColors.map((c) => c.value)),
+      Object.hashAll(_canvasBgGradStops.map((v) => (v * 1000).round())),
+      _canvasBgGradStyle,
+      _canvasBgGradAngleDeg.round(),
+      _canvasBgGradReverse,
       _canvasBgBlur.round(),
       _showCheckerboard,
       _showBeforeOriginal,
@@ -1035,6 +1070,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         l.textHasGradient,
         l.textGradColor1.value,
         l.textGradColor2.value,
+        Object.hashAll(l.textGradColors.map((c) => c.value)),
+        Object.hashAll(l.textGradStops.map((v) => (v * 1000).round())),
+        l.textGradStyle,
+        l.textGradReverse,
         l.textGradAngleDeg.round(),
         l.textGlowEnabled,
         l.textGlowColor.value,
@@ -1068,6 +1107,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         l.fxGradOverlayEnabled,
         l.fxGradOverlayColor1.value,
         l.fxGradOverlayColor2.value,
+        Object.hashAll(l.fxGradOverlayColors.map((c) => c.value)),
+        Object.hashAll(l.fxGradOverlayStops.map((v) => (v * 1000).round())),
+        l.fxGradOverlayStyle,
         l.fxGradOverlayAngleDeg.round(),
         l.fxGradOverlayOpacity.toStringAsFixed(2),
         l.fxGradOverlayIsRadial,
@@ -1200,6 +1242,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         canvasBgMode: _canvasBgMode,
         canvasBgColor1: _canvasBgColor1,
         canvasBgColor2: _canvasBgColor2,
+        canvasBgGradColors: _canvasBgGradColors,
+        canvasBgGradStops: _canvasBgGradStops,
+        canvasBgGradStyle: _canvasBgGradStyle,
+        canvasBgGradAngleDeg: _canvasBgGradAngleDeg,
+        canvasBgGradReverse: _canvasBgGradReverse,
         canvasBgBlur: _canvasBgBlur,
         showCheckerboard: _showCheckerboard,
         colorMatrix: _buildGlobalColorMatrix(),
@@ -1601,6 +1648,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         final ih = img.height.clamp(128, 4096);
         _docWidth = iw;
         _docHeight = ih;
+        _origDocWidth = iw;
+        _origDocHeight = ih;
+        _prevDocWidth = iw;
+        _prevDocHeight = ih;
         _docPresetId = 'custom';
         _customWCtrl.text = '$_docWidth';
         _customHCtrl.text = '$_docHeight';
@@ -2039,6 +2090,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         targetLayer.scale = backup.scale;
         targetLayer.fontSize = backup.fontSize;
         targetLayer.rotationDeg = backup.rotationDeg;
+        targetLayer.anchorX = backup.anchorX;
+        targetLayer.anchorY = backup.anchorY;
         targetLayer.perspectiveCorners = backup.perspectiveCorners == null
             ? null
             : List<Offset>.from(backup.perspectiveCorners!);
@@ -2411,24 +2464,27 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               ],
             ),
           ),
-        if (!isGroup && layer.type != 'adjustment')
+        if (layer.type != 'adjustment')
           PopupMenuItem<String>(
             value: 'fx',
             height: 32,
-            child: const Row(
+            child: Row(
               children: [
-                Text('fx',
+                const Text('fx',
                     style: TextStyle(
                         fontSize: 11,
                         fontStyle: FontStyle.italic,
                         fontWeight: FontWeight.w800,
                         color: _proAccentLight)),
-                SizedBox(width: 9),
+                const SizedBox(width: 9),
                 Expanded(
-                  child: Text('Blending Options / Layer Style...',
-                      style: TextStyle(fontSize: 11, color: _proText)),
+                  child: Text(
+                      isGroup
+                          ? 'Group Layer Style (All Layers)...'
+                          : 'Blending Options / Layer Style...',
+                      style: const TextStyle(fontSize: 11, color: _proText)),
                 ),
-                Text(
+                const Text(
                   'Dbl-Click',
                   style: TextStyle(
                       fontSize: 9.2,
@@ -2438,7 +2494,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               ],
             ),
           ),
-        if (!isGroup && layer.type != 'adjustment' && layer.hasAnyFx)
+        if (layer.type != 'adjustment' && layer.hasAnyFx)
           const PopupMenuItem<String>(
             value: 'copy_fx',
             height: 30,
@@ -2454,7 +2510,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               ],
             ),
           ),
-        if (!isGroup && layer.type != 'adjustment' && _copiedLayerStyle != null)
+        if (layer.type != 'adjustment' && _copiedLayerStyle != null)
           const PopupMenuItem<String>(
             value: 'paste_fx',
             height: 30,
@@ -2470,7 +2526,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               ],
             ),
           ),
-        if (!isGroup && layer.type != 'adjustment' && layer.hasAnyFx)
+        if (layer.type != 'adjustment' && layer.hasAnyFx)
           const PopupMenuItem<String>(
             value: 'clear_fx',
             height: 30,
@@ -2672,18 +2728,29 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               ? _layers
                   .where((x) =>
                       _selectedLayerIds.contains(x.id) &&
-                      x.type != 'group' &&
                       x.type != 'adjustment')
                   .toList()
               : [layer];
           _pushUndo('Paste Layer Style');
           setState(() {
+            int styledCount = 0;
             for (final t in targets) {
               t.copyFxFrom(_copiedLayerStyle!);
+              if (t.type == 'group') {
+                final children = _getStyleableChildrenOfGroup(t);
+                for (final c in children) {
+                  c.copyFxFrom(_copiedLayerStyle!);
+                }
+                styledCount += children.length;
+              } else {
+                styledCount++;
+              }
             }
-            _statusText = targets.length > 1
-                ? 'Pasted Layer Style to ${targets.length} selected layers!'
-                : 'Pasted Layer Style onto "${layer.name}"!';
+            _statusText = layer.type == 'group' && targets.length == 1
+                ? 'Pasted Layer Style onto Group "${layer.name}" ($styledCount layer(s))!'
+                : (styledCount > 1
+                    ? 'Pasted Layer Style to $styledCount layer(s)!'
+                    : 'Pasted Layer Style onto "${layer.name}"!');
           });
           _scheduleCanvasTick();
         }
@@ -2692,7 +2759,16 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _pushUndo('Clear Layer Style');
         setState(() {
           layer.clearAllFx();
-          _statusText = 'Cleared all Layer Styles on "${layer.name}"';
+          if (layer.type == 'group') {
+            final children = _getStyleableChildrenOfGroup(layer);
+            for (final c in children) {
+              c.clearAllFx();
+            }
+            _statusText =
+                'Cleared all Layer Styles on Group "${layer.name}" (${children.length} layer(s))';
+          } else {
+            _statusText = 'Cleared all Layer Styles on "${layer.name}"';
+          }
         });
         _scheduleCanvasTick();
         break;
@@ -4971,6 +5047,17 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                           hintText: usePercent ? '50' : '540',
                           isDense: true,
                         ),
+                        onSubmitted: (_) {
+                          final v = double.tryParse(posCtrl.text.trim()) ?? 50.0;
+                          final maxDim = isHorizontal
+                              ? _docHeight.toDouble()
+                              : _docWidth.toDouble();
+                          final coord = usePercent
+                              ? (v.clamp(0.0, 100.0) / 100.0) * maxDim
+                              : v.clamp(0.0, maxDim);
+                          Navigator.pop(
+                              ctx, (horizontal: isHorizontal, docCoord: coord));
+                        },
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -5225,7 +5312,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   void _applyCanvasSize(int newW, int newH, {String? presetId}) {
     final safeW = newW.clamp(64, 4096);
     final safeH = newH.clamp(64, 4096);
-    _pushUndo();
+    if (safeW == _docWidth && safeH == _docHeight) {
+      _customWCtrl.text = '$safeW';
+      _customHCtrl.text = '$safeH';
+      return;
+    }
+    _prevDocWidth = _docWidth;
+    _prevDocHeight = _docHeight;
+    _pushUndo('Canvas Size ${safeW}×$safeH');
     final dx = (safeW - _docWidth) / 2.0;
     final dy = (safeH - _docHeight) / 2.0;
     PsStroke shiftStroke(PsStroke st, double sx, double sy) => PsStroke(
@@ -5563,6 +5657,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       canvasBgMode: overrideBgMode ?? _canvasBgMode,
       canvasBgColor1: _canvasBgColor1,
       canvasBgColor2: _canvasBgColor2,
+      canvasBgGradColors: _canvasBgGradColors,
+      canvasBgGradStops: _canvasBgGradStops,
+      canvasBgGradStyle: _canvasBgGradStyle,
+      canvasBgGradAngleDeg: _canvasBgGradAngleDeg,
+      canvasBgGradReverse: _canvasBgGradReverse,
       canvasBgBlur: _canvasBgBlur,
       showCheckerboard: false,
       colorMatrix: includeGlobalColorGrade ? _buildGlobalColorMatrix() : null,
@@ -5646,6 +5745,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       canvasBgMode: overrideBgMode ?? _canvasBgMode,
       canvasBgColor1: _canvasBgColor1,
       canvasBgColor2: _canvasBgColor2,
+      canvasBgGradColors: _canvasBgGradColors,
+      canvasBgGradStops: _canvasBgGradStops,
+      canvasBgGradStyle: _canvasBgGradStyle,
+      canvasBgGradAngleDeg: _canvasBgGradAngleDeg,
+      canvasBgGradReverse: _canvasBgGradReverse,
       canvasBgBlur: _canvasBgBlur,
       showCheckerboard: false, // NEVER bake checkerboard into exported image!
       colorMatrix: includeGlobalColorGrade ? _buildGlobalColorMatrix() : null,
@@ -6032,6 +6136,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           canvasBgMode: _batchApplyRemoveBg ? 'transparent' : _canvasBgMode,
           canvasBgColor1: _canvasBgColor1,
           canvasBgColor2: _canvasBgColor2,
+          canvasBgGradColors: _canvasBgGradColors,
+          canvasBgGradStops: _canvasBgGradStops,
+          canvasBgGradStyle: _canvasBgGradStyle,
+          canvasBgGradAngleDeg: _canvasBgGradAngleDeg,
+          canvasBgGradReverse: _canvasBgGradReverse,
           canvasBgBlur: _canvasBgBlur,
           showCheckerboard: false,
           colorMatrix: _batchApplyColorGrade ? _buildGlobalColorMatrix() : null,
@@ -6363,6 +6472,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       'canvasBgMode': _canvasBgMode,
       'canvasBgColor1': _canvasBgColor1.value,
       'canvasBgColor2': _canvasBgColor2.value,
+      'canvasBgGradColors': _canvasBgGradColors.map((c) => c.value).toList(),
+      'canvasBgGradStops': List<double>.from(_canvasBgGradStops),
+      'canvasBgGradStyle': _canvasBgGradStyle,
+      'canvasBgGradAngleDeg': _canvasBgGradAngleDeg,
+      'canvasBgGradReverse': _canvasBgGradReverse,
       'canvasBgBlur': _canvasBgBlur,
       'brightness': _brightness,
       'contrast': _contrast,
@@ -6779,6 +6893,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       setState(() {
         _docWidth = canvasW;
         _docHeight = canvasH;
+        _origDocWidth = canvasW;
+        _origDocHeight = canvasH;
+        _prevDocWidth = canvasW;
+        _prevDocHeight = canvasH;
         _docPresetId = 'custom';
         _customWCtrl.text = '$canvasW';
         _customHCtrl.text = '$canvasH';
@@ -6861,11 +6979,42 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       setState(() {
         _docWidth = ((raw['docWidth'] as num?)?.toInt() ?? 1920).clamp(64, 4096);
         _docHeight = ((raw['docHeight'] as num?)?.toInt() ?? 1080).clamp(64, 4096);
+        _origDocWidth = _docWidth;
+        _origDocHeight = _docHeight;
+        _prevDocWidth = _docWidth;
+        _prevDocHeight = _docHeight;
         _customWCtrl.text = '$_docWidth';
         _customHCtrl.text = '$_docHeight';
         _canvasBgMode = (raw['canvasBgMode'] ?? 'transparent').toString();
         _canvasBgColor1 = Color((raw['canvasBgColor1'] as num?)?.toInt() ?? 0xFF0F172A);
         _canvasBgColor2 = Color((raw['canvasBgColor2'] as num?)?.toInt() ?? 0xFF1E1B4B);
+        if (raw['canvasBgGradColors'] is List &&
+            (raw['canvasBgGradColors'] as List).length >= 2) {
+          _canvasBgGradColors = (raw['canvasBgGradColors'] as List)
+              .whereType<num>()
+              .map((v) => Color(v.toInt()))
+              .toList();
+          if (raw['canvasBgGradStops'] is List &&
+              (raw['canvasBgGradStops'] as List).length ==
+                  _canvasBgGradColors.length) {
+            _canvasBgGradStops = (raw['canvasBgGradStops'] as List)
+                .whereType<num>()
+                .map((v) => v.toDouble().clamp(0.0, 1.0))
+                .toList();
+          } else {
+            _canvasBgGradStops = List.generate(
+              _canvasBgGradColors.length,
+              (i) => i / math.max(1, _canvasBgGradColors.length - 1),
+            );
+          }
+        } else {
+          _canvasBgGradColors = [_canvasBgColor1, _canvasBgColor2];
+          _canvasBgGradStops = [0.0, 1.0];
+        }
+        _canvasBgGradStyle = (raw['canvasBgGradStyle'] ?? 'linear').toString();
+        _canvasBgGradAngleDeg =
+            (raw['canvasBgGradAngleDeg'] as num?)?.toDouble() ?? 135.0;
+        _canvasBgGradReverse = raw['canvasBgGradReverse'] == true;
         _canvasBgBlur = (raw['canvasBgBlur'] as num?)?.toDouble() ?? 24.0;
         _brightness = (raw['brightness'] as num?)?.toDouble() ?? 0.0;
         _contrast = (raw['contrast'] as num?)?.toDouble() ?? 1.0;
@@ -7243,171 +7392,269 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
   }
 
-  /// Photoshop-Exact Alignment & Distribution Engine:
-  /// Honors user choice `_alignTargetMode`:
-  /// - `'canvas'`: Aligns & distributes ALL selected layers relative to the full Document Canvas!
-  /// - `'selection'`: Aligns & distributes 2+ selected layers relative to each other (1 layer falls back to Canvas).
-  void _alignSelectedLayers(String mode) {
-    final ids = <String>{..._selectedLayerIds};
-    if (ids.isEmpty && _selectedLayerId != null) ids.add(_selectedLayerId!);
-    final targets = _layers
+  /// Returns all unlocked, alignable child layers belonging to [group].
+  List<PsLayer> _getAlignableChildrenOfGroup(PsLayer group) {
+    if (group.type != 'group') return const [];
+    return _layers
         .where((l) =>
-            ids.contains(l.id) &&
+            l.groupId == group.id &&
             !l.locked &&
             l.type != 'group' &&
             l.type != 'adjustment' &&
             (l.type != 'paint' || l.paintStrokes.isNotEmpty) &&
             l.type != 'gradient')
         .toList();
-    if (targets.isEmpty) {
-      _setStatus('Select 1 or more layers to Align / Distribute.');
+  }
+
+  /// Returns all styleable child layers belonging to [group] (for Group Layer Styles `fx`).
+  List<PsLayer> _getStyleableChildrenOfGroup(PsLayer group) {
+    if (group.type != 'group') return const [];
+    return _layers
+        .where((l) =>
+            l.groupId == group.id &&
+            l.type != 'group' &&
+            l.type != 'adjustment')
+        .toList();
+  }
+
+  /// Propagates a Group Folder's Layer Styles (`fx`) onto every styleable layer inside that group.
+  void _propagateGroupFxToChildren(PsLayer group, {bool includeBlendMode = false}) {
+    if (group.type != 'group') return;
+    for (final child in _getStyleableChildrenOfGroup(group)) {
+      child.copyFxFrom(group, includeBlending: false);
+      if (includeBlendMode) {
+        child.blendModeId = group.blendModeId;
+      }
+    }
+  }
+
+  /// Computes the axis-aligned bounding box in Document coordinates for [l] (accounts for rotation!).
+  Rect _getLayerAxisAlignedDocBounds(PsLayer l) {
+    final sz = _getEffectiveLayerBoxSize(l);
+    final hw = sz.width * 0.5;
+    final hh = sz.height * 0.5;
+    if (l.rotationDeg.abs() <= 0.01) {
+      return Rect.fromLTRB(l.x - hw, l.y - hh, l.x + hw, l.y + hh);
+    }
+    final rad = l.rotationDeg * math.pi / 180.0;
+    final c = math.cos(rad).abs();
+    final s = math.sin(rad).abs();
+    final rx = hw * c + hh * s;
+    final ry = hw * s + hh * c;
+    return Rect.fromLTRB(l.x - rx, l.y - ry, l.x + rx, l.y + ry);
+  }
+
+  /// Photoshop-Exact Alignment & Distribution Engine (Supports Single Layers, Multi-Select & Group Folders!):
+  /// - Each selected Group Folder moves as ONE cohesive unit (preserving internal relative spacing of its children!).
+  /// - Honors user choice `_alignTargetMode`:
+  ///   - `'canvas'`: Aligns & distributes selected layer(s) / group(s) relative to the full Document Canvas!
+  ///   - `'selection'`: Aligns & distributes 2+ selected layers/groups relative to each other (1 unit falls back to Canvas).
+  void _alignSelectedLayers(String mode) {
+    final ids = <String>{..._selectedLayerIds};
+    if (ids.isEmpty && _selectedLayerId != null) ids.add(_selectedLayerId!);
+
+    // 1. Collect Group Units first so children of a selected group move together as 1 unit (never double-counted!)
+    final selectedGroupIds = <String>{};
+    final units = <({String label, List<PsLayer> members, Rect bounds})>[];
+
+    for (final l in _layers) {
+      if (ids.contains(l.id) && l.type == 'group' && !l.locked) {
+        selectedGroupIds.add(l.id);
+        final children = _getAlignableChildrenOfGroup(l);
+        if (children.isEmpty) continue;
+        double minL = double.infinity, maxR = -double.infinity;
+        double minT = double.infinity, maxB = -double.infinity;
+        for (final c in children) {
+          final b = _getLayerAxisAlignedDocBounds(c);
+          minL = math.min(minL, b.left);
+          maxR = math.max(maxR, b.right);
+          minT = math.min(minT, b.top);
+          maxB = math.max(maxB, b.bottom);
+        }
+        units.add((
+          label: l.name,
+          members: children,
+          bounds: Rect.fromLTRB(minL, minT, maxR, maxB),
+        ));
+      }
+    }
+
+    // 2. Collect standalone selected layers not already owned by a selected group
+    for (final l in _layers) {
+      if (!ids.contains(l.id) || l.locked) continue;
+      if (l.type == 'group' ||
+          l.type == 'adjustment' ||
+          l.type == 'gradient' ||
+          (l.type == 'paint' && l.paintStrokes.isEmpty)) {
+        continue;
+      }
+      if (l.groupId != null && selectedGroupIds.contains(l.groupId)) continue;
+      units.add((
+        label: l.name,
+        members: [l],
+        bounds: _getLayerAxisAlignedDocBounds(l),
+      ));
+    }
+
+    if (units.isEmpty) {
+      _setStatus(
+          selectedGroupIds.isNotEmpty
+              ? 'Selected Group has no unlocked movable layers to align.'
+              : 'Select 1 or more layers (or a Group Folder) to Align / Distribute.');
       return;
     }
 
     final bool alignToCanvas =
-        _alignTargetMode == 'canvas' || targets.length == 1;
+        _alignTargetMode == 'canvas' || units.length == 1;
 
     if ((mode == 'dist_h' || mode == 'dist_v') &&
         !alignToCanvas &&
-        targets.length < 3) {
+        units.length < 3) {
       _setStatus(
-          'Select 3+ layers to distribute between layers, or switch "Align To: Canvas" for 2 layers.');
+          'Select 3+ layers/groups to distribute between items, or switch "Align To: Canvas" for 2 items.');
       return;
     }
     if ((mode == 'dist_h' || mode == 'dist_v') &&
         alignToCanvas &&
-        targets.length < 2) {
-      _setStatus('Select 2+ layers (Shift+Click / Ctrl+Click) to distribute across Canvas.');
+        units.length < 2) {
+      _setStatus(
+          'Select 2+ layers/groups (Shift+Click / Ctrl+Click) to distribute across Canvas.');
       return;
     }
 
-    final prevPosMap = {for (final t in targets) t.id: Offset(t.x, t.y)};
+    void moveUnitBy(List<PsLayer> members, double dx, double dy) {
+      if (dx.abs() < 0.0001 && dy.abs() < 0.0001) return;
+      for (final m in members) {
+        m.x += dx;
+        m.y += dy;
+        if (m.type == 'paint') _shiftLayerPaintStrokes(m, dx, dy);
+        if (m.hasMask && m.maskLinked) _shiftLayerMaskStrokes(m, dx, dy);
+      }
+    }
+
     _pushUndo('Align: $mode (${alignToCanvas ? "Canvas" : "Layers"})');
     setState(() {
       if (alignToCanvas) {
-        // ALIGN / DISTRIBUTE RELATIVE TO FULL CANVAS (0.._docWidth, 0.._docHeight)
+        // ALIGN / DISTRIBUTE UNITS RELATIVE TO FULL CANVAS (0.._docWidth, 0.._docHeight)
         if (mode == 'dist_h') {
-          targets.sort((a, b) => a.x.compareTo(b.x));
+          units.sort((a, b) => a.bounds.center.dx.compareTo(b.bounds.center.dx));
           double sumW = 0.0;
-          final widths = <double>[];
-          for (final l in targets) {
-            final w = _getEffectiveLayerBoxSize(l).width;
-            widths.add(w);
-            sumW += w;
+          for (final u in units) {
+            sumW += u.bounds.width;
           }
-          final gap = (_docWidth - sumW) / (targets.length + 1);
+          final gap = (_docWidth - sumW) / (units.length + 1);
           double cursor = gap;
-          for (int k = 0; k < targets.length; k++) {
-            targets[k].x = cursor + widths[k] * 0.5;
-            cursor += widths[k] + gap;
+          for (final u in units) {
+            final targetLeft = cursor;
+            moveUnitBy(u.members, targetLeft - u.bounds.left, 0.0);
+            cursor += u.bounds.width + gap;
           }
         } else if (mode == 'dist_v') {
-          targets.sort((a, b) => a.y.compareTo(b.y));
+          units.sort((a, b) => a.bounds.center.dy.compareTo(b.bounds.center.dy));
           double sumH = 0.0;
-          final heights = <double>[];
-          for (final l in targets) {
-            final h = _getEffectiveLayerBoxSize(l).height;
-            heights.add(h);
-            sumH += h;
+          for (final u in units) {
+            sumH += u.bounds.height;
           }
-          final gap = (_docHeight - sumH) / (targets.length + 1);
+          final gap = (_docHeight - sumH) / (units.length + 1);
           double cursor = gap;
-          for (int k = 0; k < targets.length; k++) {
-            targets[k].y = cursor + heights[k] * 0.5;
-            cursor += heights[k] + gap;
+          for (final u in units) {
+            final targetTop = cursor;
+            moveUnitBy(u.members, 0.0, targetTop - u.bounds.top);
+            cursor += u.bounds.height + gap;
           }
         } else {
-          for (final l in targets) {
-            final sz = _getEffectiveLayerBoxSize(l);
+          for (final u in units) {
+            double dx = 0.0, dy = 0.0;
             switch (mode) {
               case 'left':
-                l.x = sz.width * 0.5;
+                dx = -u.bounds.left;
                 break;
               case 'center_h':
-                l.x = _docWidth * 0.5;
+                dx = (_docWidth * 0.5) - u.bounds.center.dx;
                 break;
               case 'right':
-                l.x = _docWidth - sz.width * 0.5;
+                dx = _docWidth - u.bounds.right;
                 break;
               case 'top':
-                l.y = sz.height * 0.5;
+                dy = -u.bounds.top;
                 break;
               case 'center_v':
-                l.y = _docHeight * 0.5;
+                dy = (_docHeight * 0.5) - u.bounds.center.dy;
                 break;
               case 'bottom':
-                l.y = _docHeight - sz.height * 0.5;
+                dy = _docHeight - u.bounds.bottom;
                 break;
             }
+            moveUnitBy(u.members, dx, dy);
           }
         }
       } else {
-        // ALIGN / DISTRIBUTE RELATIVE TO SELECTED LAYERS BOUNDING BOX
+        // ALIGN / DISTRIBUTE UNITS RELATIVE TO OVERALL SELECTION BOUNDING BOX
         double minL = double.infinity, maxR = -double.infinity;
         double minT = double.infinity, maxB = -double.infinity;
-        for (final l in targets) {
-          final sz = _getEffectiveLayerBoxSize(l);
-          minL = math.min(minL, l.x - sz.width * 0.5);
-          maxR = math.max(maxR, l.x + sz.width * 0.5);
-          minT = math.min(minT, l.y - sz.height * 0.5);
-          maxB = math.max(maxB, l.y + sz.height * 0.5);
+        for (final u in units) {
+          minL = math.min(minL, u.bounds.left);
+          maxR = math.max(maxR, u.bounds.right);
+          minT = math.min(minT, u.bounds.top);
+          maxB = math.max(maxB, u.bounds.bottom);
         }
         final midX = (minL + maxR) * 0.5;
         final midY = (minT + maxB) * 0.5;
 
-        if (mode == 'dist_h' && targets.length >= 3) {
-          targets.sort((a, b) => a.x.compareTo(b.x));
-          final startX = targets.first.x;
-          final endX = targets.last.x;
-          final step = (endX - startX) / (targets.length - 1);
-          for (int k = 1; k < targets.length - 1; k++) {
-            targets[k].x = startX + step * k;
+        if (mode == 'dist_h' && units.length >= 3) {
+          units.sort((a, b) => a.bounds.center.dx.compareTo(b.bounds.center.dx));
+          final startX = units.first.bounds.center.dx;
+          final endX = units.last.bounds.center.dx;
+          final step = (endX - startX) / (units.length - 1);
+          for (int k = 1; k < units.length - 1; k++) {
+            final targetCx = startX + step * k;
+            moveUnitBy(units[k].members, targetCx - units[k].bounds.center.dx, 0.0);
           }
-        } else if (mode == 'dist_v' && targets.length >= 3) {
-          targets.sort((a, b) => a.y.compareTo(b.y));
-          final startY = targets.first.y;
-          final endY = targets.last.y;
-          final step = (endY - startY) / (targets.length - 1);
-          for (int k = 1; k < targets.length - 1; k++) {
-            targets[k].y = startY + step * k;
+        } else if (mode == 'dist_v' && units.length >= 3) {
+          units.sort((a, b) => a.bounds.center.dy.compareTo(b.bounds.center.dy));
+          final startY = units.first.bounds.center.dy;
+          final endY = units.last.bounds.center.dy;
+          final step = (endY - startY) / (units.length - 1);
+          for (int k = 1; k < units.length - 1; k++) {
+            final targetCy = startY + step * k;
+            moveUnitBy(units[k].members, 0.0, targetCy - units[k].bounds.center.dy);
           }
         } else {
-          for (final l in targets) {
-            final sz = _getEffectiveLayerBoxSize(l);
+          for (final u in units) {
+            double dx = 0.0, dy = 0.0;
             switch (mode) {
               case 'left':
-                l.x = minL + sz.width * 0.5;
+                dx = minL - u.bounds.left;
                 break;
               case 'center_h':
-                l.x = midX;
+                dx = midX - u.bounds.center.dx;
                 break;
               case 'right':
-                l.x = maxR - sz.width * 0.5;
+                dx = maxR - u.bounds.right;
                 break;
               case 'top':
-                l.y = minT + sz.height * 0.5;
+                dy = minT - u.bounds.top;
                 break;
               case 'center_v':
-                l.y = midY;
+                dy = midY - u.bounds.center.dy;
                 break;
               case 'bottom':
-                l.y = maxB - sz.height * 0.5;
+                dy = maxB - u.bounds.bottom;
                 break;
             }
+            moveUnitBy(u.members, dx, dy);
           }
         }
       }
-      for (final t in targets) {
-        final oldP = prevPosMap[t.id];
-        if (oldP != null) {
-          final dx = t.x - oldP.dx;
-          final dy = t.y - oldP.dy;
-          if (t.type == 'paint') _shiftLayerPaintStrokes(t, dx, dy);
-          if (t.hasMask && t.maskLinked) _shiftLayerMaskStrokes(t, dx, dy);
-        }
-      }
+
       final refLabel = alignToCanvas ? 'Canvas' : 'Selected Layers';
-      _statusText = 'Aligned ${targets.length} layer(s) to $refLabel ($mode)';
+      if (selectedGroupIds.isNotEmpty && units.length == 1) {
+        _statusText =
+            'Aligned Group "${units.first.label}" (${units.first.members.length} layers) to $refLabel ($mode)';
+      } else {
+        _statusText =
+            'Aligned ${units.length} item(s) to $refLabel ($mode)';
+      }
     });
     _scheduleCanvasTick();
   }
@@ -7472,6 +7719,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         canvasBgMode: _canvasBgMode,
         canvasBgColor1: _canvasBgColor1,
         canvasBgColor2: _canvasBgColor2,
+        canvasBgGradColors: _canvasBgGradColors,
+        canvasBgGradStops: _canvasBgGradStops,
+        canvasBgGradStyle: _canvasBgGradStyle,
+        canvasBgGradAngleDeg: _canvasBgGradAngleDeg,
+        canvasBgGradReverse: _canvasBgGradReverse,
         canvasBgBlur: _canvasBgBlur,
         showCheckerboard: false,
         colorMatrix: _buildGlobalColorMatrix(),
@@ -9269,14 +9521,29 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   Future<void> _showLayerStylesFxDialog([PsLayer? target, String initialSection = 'blending', bool autoEnableInitial = false]) async {
     final l = target ?? _selectedLayer;
-    if (l == null || l.type == 'group' || l.type == 'adjustment') {
-      _setStatus('Select an Image, Icon, Text, Shape, Paint, or Smart Object layer for Layer Styles (fx).');
+    if (l == null || l.type == 'adjustment') {
+      _setStatus('Select an Image, Icon, Text, Shape, Paint, Smart Object, or Group Folder for Layer Styles (fx).');
       return;
     }
 
-    // Snapshot before opening so Cancel cleanly reverts ALL edits!
+    final bool isGroupTarget = l.type == 'group';
+    final List<PsLayer> groupChildren =
+        isGroupTarget ? _getStyleableChildrenOfGroup(l) : const [];
+    if (isGroupTarget && groupChildren.isEmpty) {
+      _setStatus('Group "${l.name}" has no styleable layers inside yet — add layers to the group first.');
+      return;
+    }
+
+    // Snapshot before opening so Cancel cleanly reverts BOTH the layer/group AND all group children!
     final beforeBackup = l.copy();
-    final undoSnapBefore = _captureHistory(label: 'Layer Style (${l.name})');
+    final Map<String, PsLayer> childBackups = {
+      for (final c in groupChildren) c.id: c.copy(),
+    };
+    final undoSnapBefore = _captureHistory(
+      label: isGroupTarget
+          ? 'Group Layer Style (${l.name})'
+          : 'Layer Style (${l.name})',
+    );
     bool changedAny = false;
 
     String activeSec = initialSection;
@@ -9317,6 +9584,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             l.dropShadowEnabled = true;
             break;
         }
+        if (isGroupTarget) {
+          _propagateGroupFxToChildren(l);
+        }
       });
       _scheduleCanvasTick();
     } else if (initialSection == 'blending') {
@@ -9353,31 +9623,50 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       Color(0xFF94A3B8),
     ];
 
-    const gradPresets = <({String name, Color c1, Color c2})>[
-      (name: 'Gold', c1: Color(0xFFFDE047), c2: Color(0xFFD97706)),
-      (name: 'Neon', c1: Color(0xFF22D3EE), c2: Color(0xFFA855F7)),
-      (name: 'Sunset', c1: Color(0xFFFB7185), c2: Color(0xFFF59E0B)),
-      (name: 'Ocean', c1: Color(0xFF38BDF8), c2: Color(0xFF1D4ED8)),
-      (name: 'Silver', c1: Color(0xFFF8FAFC), c2: Color(0xFF64748B)),
-      (name: 'Emerald', c1: Color(0xFF34D399), c2: Color(0xFF059669)),
-    ];
-
     final otherSelectedTargets = _layers
         .where((x) =>
             _selectedLayerIds.contains(x.id) &&
             x.id != l.id &&
             x.type != 'group' &&
-            x.type != 'adjustment')
+            x.type != 'adjustment' &&
+            (!isGroupTarget || x.groupId != l.id))
         .toList();
+
+    final initScreenSz = MediaQuery.of(context).size;
+    final double initMaxW = math.max(440.0, initScreenSz.width - 24.0);
+    final double initMaxH = math.max(360.0, initScreenSz.height - 24.0);
+    double dlgW = (_fxDialogSize?.width ?? 680.0).clamp(440.0, initMaxW);
+    double dlgH = (_fxDialogSize?.height ?? 540.0).clamp(360.0, initMaxH);
+    double dlgX = (_fxDialogPos?.dx ?? ((initScreenSz.width - dlgW) * 0.5))
+        .clamp(8.0, math.max(8.0, initScreenSz.width - dlgW - 8.0));
+    double dlgY = (_fxDialogPos?.dy ?? ((initScreenSz.height - dlgH) * 0.5))
+        .clamp(8.0, math.max(8.0, initScreenSz.height - dlgH - 8.0));
 
     final result = await showDialog<bool>(
       context: context,
-      barrierColor: Colors.black.withAlpha(65),
+      barrierColor: Colors.transparent,
+      barrierDismissible: false,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDlg) {
-          void upd(VoidCallback fn) {
+          void upd(
+            VoidCallback fn, {
+            bool propagateFx = true,
+            bool syncGroupBlend = false,
+          }) {
             changedAny = true;
-            setState(fn);
+            setState(() {
+              fn();
+              if (isGroupTarget) {
+                if (propagateFx) {
+                  _propagateGroupFxToChildren(l,
+                      includeBlendMode: syncGroupBlend);
+                } else if (syncGroupBlend) {
+                  for (final c in groupChildren) {
+                    c.blendModeId = l.blendModeId;
+                  }
+                }
+              }
+            });
             setDlg(() {});
             _scheduleCanvasTick();
           }
@@ -9540,14 +9829,20 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                   value: e.key, child: Text(e.value.label)),
                           ],
                           onChanged: (v) {
-                            if (v != null) upd(() => l.blendModeId = v);
+                            if (v != null) {
+                              upd(
+                                () => l.blendModeId = v,
+                                propagateFx: false,
+                                syncGroupBlend: true,
+                              );
+                            }
                           },
                         ),
                       ),
                     ),
                     const SizedBox(height: 10),
                     _miniSlider('Layer Opacity', l.opacity, 0.0, 1.0,
-                        (v) => upd(() => l.opacity = v),
+                        (v) => upd(() => l.opacity = v, propagateFx: false),
                         suffix: '%', recordUndo: false),
                     const SizedBox(height: 12),
                     Container(
@@ -9850,118 +10145,94 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                 );
 
               case 'grad_overlay':
+                final fxGCols = l.fxGradOverlayColors.length >= 2
+                    ? l.fxGradOverlayColors
+                    : [l.fxGradOverlayColor1, l.fxGradOverlayColor2];
+                final fxGStps = l.fxGradOverlayStops.length == fxGCols.length
+                    ? l.fxGradOverlayStops
+                    : List.generate(
+                        fxGCols.length,
+                        (i) => i / math.max(1, fxGCols.length - 1),
+                      );
+                final fxGStyle = l.fxGradOverlayStyle.isNotEmpty
+                    ? l.fxGradOverlayStyle
+                    : (l.fxGradOverlayIsRadial ? 'radial' : 'linear');
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    sectionHeader('Gradient Overlay', 'grad_overlay'),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: StudioColorSwatchButton(
-                            label: 'Start Color',
-                            color: l.fxGradOverlayColor1,
-                            onColorPicked: (c) => upd(() {
-                              l.fxGradOverlayEnabled = true;
-                              l.fxGradOverlayColor1 = c;
-                            }),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: StudioColorSwatchButton(
-                            label: 'End Color',
-                            color: l.fxGradOverlayColor2,
-                            onColorPicked: (c) => upd(() {
-                              l.fxGradOverlayEnabled = true;
-                              l.fxGradOverlayColor2 = c;
-                            }),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 5,
-                      runSpacing: 5,
-                      children: [
-                        for (final gp in gradPresets)
-                          InkWell(
-                            onTap: () => upd(() {
-                              l.fxGradOverlayEnabled = true;
-                              l.fxGradOverlayColor1 = gp.c1;
-                              l.fxGradOverlayColor2 = gp.c2;
-                            }),
-                            borderRadius: BorderRadius.circular(5),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 8, vertical: 4),
-                              decoration: BoxDecoration(
-                                gradient: LinearGradient(colors: [gp.c1, gp.c2]),
-                                borderRadius: BorderRadius.circular(5),
-                                border: Border.all(color: Colors.white24),
-                              ),
-                              child: Text(
-                                gp.name,
-                                style: const TextStyle(
-                                  fontSize: 9.2,
-                                  fontWeight: FontWeight.w700,
-                                  color: Colors.black87,
-                                ),
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: ChoiceChip(
-                            label: const Center(
-                                child: Text('Linear', style: TextStyle(fontSize: 9.8))),
-                            selected: !l.fxGradOverlayIsRadial,
-                            selectedColor: _proAccent,
-                            visualDensity: VisualDensity.compact,
-                            onSelected: (_) => upd(() {
-                              l.fxGradOverlayEnabled = true;
-                              l.fxGradOverlayIsRadial = false;
-                            }),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: ChoiceChip(
-                            label: const Center(
-                                child: Text('Radial', style: TextStyle(fontSize: 9.8))),
-                            selected: l.fxGradOverlayIsRadial,
-                            selectedColor: _proAccent,
-                            visualDensity: VisualDensity.compact,
-                            onSelected: (_) => upd(() {
-                              l.fxGradOverlayEnabled = true;
-                              l.fxGradOverlayIsRadial = true;
-                            }),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        ChoiceChip(
-                          label: const Text('Reverse', style: TextStyle(fontSize: 9.5)),
-                          selected: l.fxGradOverlayReverse,
-                          selectedColor: _proAccent,
-                          visualDensity: VisualDensity.compact,
-                          onSelected: (v) => upd(() {
-                            l.fxGradOverlayEnabled = true;
-                            l.fxGradOverlayReverse = v;
-                          }),
-                        ),
-                      ],
+                    sectionHeader('Gradient Overlay (Multi-Stop)', 'grad_overlay'),
+                    _buildProMultiStopGradientEditor(
+                      colors: fxGCols,
+                      stops: fxGStps,
+                      style: fxGStyle,
+                      reverse: l.fxGradOverlayReverse,
+                      angleDeg: l.fxGradOverlayAngleDeg,
+                      selectedStopIdx: _selectedFxGradStopIdx,
+                      recordUndo: false,
+                      defaultAngleDeg: 90.0,
+                      onSelectStop: (idx) =>
+                          setDlg(() => _selectedFxGradStopIdx = idx),
+                      onStopsChanged: (nc, ns) => upd(() {
+                        l.fxGradOverlayEnabled = true;
+                        l.fxGradOverlayColors = List<Color>.from(nc);
+                        l.fxGradOverlayStops = List<double>.from(ns);
+                        l.fxGradOverlayColor1 = nc.first;
+                        l.fxGradOverlayColor2 = nc.last;
+                      }),
+                      onStyleChanged: (st) => upd(() {
+                        l.fxGradOverlayEnabled = true;
+                        l.fxGradOverlayStyle = st;
+                        l.fxGradOverlayIsRadial = st == 'radial';
+                      }),
+                      onReverseChanged: (rev) => upd(() {
+                        l.fxGradOverlayEnabled = true;
+                        l.fxGradOverlayReverse = rev;
+                      }),
+                      onAngleChanged: (deg) => upd(() {
+                        l.fxGradOverlayEnabled = true;
+                        l.fxGradOverlayAngleDeg = deg;
+                      }),
+                      onApplyPreset: (gp) => upd(() {
+                        l.fxGradOverlayEnabled = true;
+                        l.fxGradOverlayColors = List<Color>.from(gp.colors);
+                        l.fxGradOverlayStops = List<double>.from(gp.stops);
+                        l.fxGradOverlayColor1 = gp.colors.first;
+                        l.fxGradOverlayColor2 = gp.colors.last;
+                        l.fxGradOverlayStyle = gp.style;
+                        l.fxGradOverlayIsRadial = gp.style == 'radial';
+                        _selectedFxGradStopIdx = 0;
+                      }),
+                      onResetGradient: () => upd(() {
+                        l.fxGradOverlayEnabled = true;
+                        l.fxGradOverlayColors = [
+                          const Color(0xFF06B6D4),
+                          const Color(0xFFA855F7),
+                        ];
+                        l.fxGradOverlayStops = [0.0, 1.0];
+                        l.fxGradOverlayColor1 = const Color(0xFF06B6D4);
+                        l.fxGradOverlayColor2 = const Color(0xFFA855F7);
+                        l.fxGradOverlayStyle = 'linear';
+                        l.fxGradOverlayIsRadial = false;
+                        l.fxGradOverlayReverse = false;
+                        l.fxGradOverlayAngleDeg = 90.0;
+                        l.fxGradOverlayOpacity = 0.90;
+                        _selectedFxGradStopIdx = 0;
+                      }),
                     ),
                     const SizedBox(height: 6),
-                    _miniSlider('Angle', l.fxGradOverlayAngleDeg, 0, 360,
-                        (v) => upd(() { l.fxGradOverlayEnabled = true; l.fxGradOverlayAngleDeg = v; }),
-                        suffix: '°', recordUndo: false),
-                    _miniSlider('Opacity', l.fxGradOverlayOpacity, 0.05, 1.0,
-                        (v) => upd(() { l.fxGradOverlayEnabled = true; l.fxGradOverlayOpacity = v; }),
-                        suffix: '%', recordUndo: false),
+                    _miniSlider(
+                      'Opacity',
+                      l.fxGradOverlayOpacity,
+                      0.05,
+                      1.0,
+                      (v) => upd(() {
+                        l.fxGradOverlayEnabled = true;
+                        l.fxGradOverlayOpacity = v;
+                      }),
+                      suffix: '%',
+                      recordUndo: false,
+                      resetValue: 0.90,
+                    ),
                   ],
                 );
 
@@ -10461,90 +10732,148 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           ];
 
           final screenSz = MediaQuery.of(ctx).size;
-          final dlgW = math.min(704.0, math.max(460.0, screenSz.width - 48.0));
-          final dlgH = math.min(568.0, math.max(380.0, screenSz.height - 56.0));
+          final double curMaxW = math.max(440.0, screenSz.width - 16.0);
+          final double curMaxH = math.max(360.0, screenSz.height - 16.0);
+          dlgW = dlgW.clamp(440.0, curMaxW);
+          dlgH = dlgH.clamp(360.0, curMaxH);
+          dlgX = dlgX.clamp(4.0, math.max(4.0, screenSz.width - 140.0));
+          dlgY = dlgY.clamp(4.0, math.max(4.0, screenSz.height - 52.0));
 
-          return Dialog(
-            backgroundColor: _proBgPanel,
-            insetPadding: const EdgeInsets.all(20),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(10),
-              side: const BorderSide(color: _proBorder, width: 1.2),
-            ),
-            child: SizedBox(
-              width: dlgW,
-              height: dlgH,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  // HEADER BAR
-                  Container(
-                    padding: const EdgeInsets.fromLTRB(14, 9, 8, 9),
-                    decoration: const BoxDecoration(
-                      color: _proBgHeader,
-                      borderRadius: BorderRadius.vertical(top: Radius.circular(9)),
-                      border: Border(bottom: BorderSide(color: _proBorder)),
-                    ),
-                    child: Row(
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: _proAccent,
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          child: const Text('fx',
-                              style: TextStyle(
-                                  fontSize: 11,
-                                  fontStyle: FontStyle.italic,
-                                  fontWeight: FontWeight.w800,
-                                  color: Colors.white)),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            'Layer Style — ${l.name}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                fontSize: 13, fontWeight: FontWeight.w700, color: _proText),
-                          ),
-                        ),
-                        TextButton.icon(
-                          onPressed: () {
-                            setState(() => _copiedLayerStyle = l.copy());
-                            setDlg(() {});
-                            _setStatus('Copied Layer Style from "${l.name}"');
-                          },
-                          icon: const Icon(Icons.content_copy_rounded, size: 13),
-                          label: const Text('Copy Style', style: TextStyle(fontSize: 10)),
-                        ),
-                        if (_copiedLayerStyle != null)
-                          TextButton.icon(
-                            onPressed: () => upd(() => l.copyFxFrom(_copiedLayerStyle!)),
-                            icon: const Icon(Icons.content_paste_rounded, size: 13),
-                            label: const Text('Paste', style: TextStyle(fontSize: 10)),
-                          ),
-                        IconButton(
-                          visualDensity: VisualDensity.compact,
-                          onPressed: () => Navigator.pop(ctx, false),
-                          icon: const Icon(Icons.close_rounded,
-                              size: 17, color: _proTextMuted),
-                        ),
-                      ],
-                    ),
+          final double leftMenuW = dlgW < 540.0 ? 156.0 : 194.0;
+
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              Positioned(
+                left: dlgX,
+                top: dlgY,
+                width: dlgW,
+                height: dlgH,
+                child: Material(
+                  color: _proBgPanel,
+                  elevation: 22,
+                  shadowColor: Colors.black87,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                    side: const BorderSide(color: _proBorder, width: 1.3),
                   ),
-
-                  // 2-PANE BODY (LEFT: 11 Photoshop Styles | RIGHT: Live Inspector)
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Row(
+                  clipBehavior: Clip.antiAlias,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          // LEFT COLUMN: Classic Photoshop "Styles" Checklist!
-                          Container(
-                            width: 196,
+                          // MOVABLE DRAG HEADER BAR (Grab anywhere on header to move freely!)
+                          MouseRegion(
+                            cursor: SystemMouseCursors.move,
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onPanUpdate: (d) {
+                                setDlg(() {
+                                  dlgX = (dlgX + d.delta.dx).clamp(
+                                    4.0,
+                                    math.max(4.0, screenSz.width - 140.0),
+                                  );
+                                  dlgY = (dlgY + d.delta.dy).clamp(
+                                    4.0,
+                                    math.max(4.0, screenSz.height - 52.0),
+                                  );
+                                  _fxDialogPos = Offset(dlgX, dlgY);
+                                });
+                              },
+                              child: Container(
+                                padding: const EdgeInsets.fromLTRB(10, 8, 8, 8),
+                                decoration: const BoxDecoration(
+                                  color: _proBgHeader,
+                                  border: Border(bottom: BorderSide(color: _proBorder)),
+                                ),
+                                child: Row(
+                                  children: [
+                                    const Tooltip(
+                                      message: 'Drag header to move • Drag corner/edges to resize',
+                                      child: Icon(Icons.drag_indicator_rounded,
+                                          size: 16, color: _proTextDim),
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 6, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: _proAccent,
+                                        borderRadius: BorderRadius.circular(4),
+                                      ),
+                                      child: const Text('fx',
+                                          style: TextStyle(
+                                              fontSize: 11,
+                                              fontStyle: FontStyle.italic,
+                                              fontWeight: FontWeight.w800,
+                                              color: Colors.white)),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        isGroupTarget
+                                            ? 'Group Style — ${l.name} (${groupChildren.length} layers)'
+                                            : 'Layer Style — ${l.name}',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w700,
+                                            color: _proText),
+                                      ),
+                                    ),
+                                    TextButton.icon(
+                                      style: TextButton.styleFrom(
+                                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                                        minimumSize: const Size(0, 26),
+                                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      onPressed: () {
+                                        setState(() => _copiedLayerStyle = l.copy());
+                                        setDlg(() {});
+                                        _setStatus('Copied Layer Style from "${l.name}"');
+                                      },
+                                      icon: const Icon(Icons.content_copy_rounded, size: 12.5),
+                                      label: const Text('Copy',
+                                          style: TextStyle(fontSize: 9.8)),
+                                    ),
+                                    if (_copiedLayerStyle != null)
+                                      TextButton.icon(
+                                        style: TextButton.styleFrom(
+                                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                                          minimumSize: const Size(0, 26),
+                                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                        ),
+                                        onPressed: () =>
+                                            upd(() => l.copyFxFrom(_copiedLayerStyle!)),
+                                        icon: const Icon(Icons.content_paste_rounded, size: 12.5),
+                                        label: const Text('Paste',
+                                            style: TextStyle(fontSize: 9.8)),
+                                      ),
+                                    IconButton(
+                                      visualDensity: VisualDensity.compact,
+                                      onPressed: () => Navigator.pop(ctx, false),
+                                      icon: const Icon(Icons.close_rounded,
+                                          size: 17, color: _proTextMuted),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+
+                          // 2-PANE BODY (LEFT: 11 Photoshop Styles | RIGHT: Live Inspector)
+                          Expanded(
+                            child: Padding(
+                              padding: const EdgeInsets.all(10),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  // LEFT COLUMN: Classic Photoshop "Styles" Checklist!
+                                  Container(
+                                    width: leftMenuW,
                             decoration: BoxDecoration(
                               color: _proBgHeader,
                               borderRadius: BorderRadius.circular(6),
@@ -10690,9 +11019,13 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                     child: Row(
                       children: [
                         TextButton(
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            minimumSize: const Size(0, 28),
+                          ),
                           onPressed: () => upd(() => l.clearAllFx()),
-                          child: const Text('Clear All Styles',
-                              style: TextStyle(fontSize: 10.5, color: _proDanger)),
+                          child: const Text('Clear All',
+                              style: TextStyle(fontSize: 10.2, color: _proDanger)),
                         ),
                         if (otherSelectedTargets.isNotEmpty) ...[
                           const SizedBox(width: 6),
@@ -10728,7 +11061,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                             backgroundColor: _proAccent,
                             foregroundColor: Colors.white,
                             elevation: 0,
-                            minimumSize: const Size(76, 32),
+                            minimumSize: const Size(72, 30),
                           ),
                           child: const Text('OK',
                               style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
@@ -10738,7 +11071,113 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   ),
                 ],
               ),
-            ),
+
+              // RIGHT EDGE RESIZE HANDLE
+              Positioned(
+                right: 0,
+                top: 38,
+                bottom: 18,
+                width: 6,
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.resizeLeftRight,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.translucent,
+                    onPanUpdate: (d) {
+                      setDlg(() {
+                        dlgW = (dlgW + d.delta.dx).clamp(440.0, curMaxW);
+                        _fxDialogSize = Size(dlgW, dlgH);
+                      });
+                    },
+                  ),
+                ),
+              ),
+
+              // LEFT EDGE RESIZE HANDLE
+              Positioned(
+                left: 0,
+                top: 38,
+                bottom: 18,
+                width: 6,
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.resizeLeftRight,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.translucent,
+                    onPanUpdate: (d) {
+                      setDlg(() {
+                        final nextW = (dlgW - d.delta.dx).clamp(440.0, curMaxW);
+                        final actualDelta = dlgW - nextW;
+                        dlgW = nextW;
+                        dlgX = (dlgX + actualDelta).clamp(
+                          4.0,
+                          math.max(4.0, screenSz.width - 140.0),
+                        );
+                        _fxDialogSize = Size(dlgW, dlgH);
+                        _fxDialogPos = Offset(dlgX, dlgY);
+                      });
+                    },
+                  ),
+                ),
+              ),
+
+              // BOTTOM EDGE RESIZE HANDLE
+              Positioned(
+                left: 18,
+                right: 18,
+                bottom: 0,
+                height: 6,
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.resizeUpDown,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.translucent,
+                    onPanUpdate: (d) {
+                      setDlg(() {
+                        dlgH = (dlgH + d.delta.dy).clamp(360.0, curMaxH);
+                        _fxDialogSize = Size(dlgW, dlgH);
+                      });
+                    },
+                  ),
+                ),
+              ),
+
+              // BOTTOM-RIGHT CORNER RESIZE GRIP
+              Positioned(
+                right: 0,
+                bottom: 0,
+                width: 18,
+                height: 18,
+                child: Tooltip(
+                  message: 'Drag corner to resize Layer Style window',
+                  child: MouseRegion(
+                    cursor: SystemMouseCursors.resizeUpLeftDownRight,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onPanUpdate: (d) {
+                        setDlg(() {
+                          dlgW = (dlgW + d.delta.dx).clamp(440.0, curMaxW);
+                          dlgH = (dlgH + d.delta.dy).clamp(360.0, curMaxH);
+                          _fxDialogSize = Size(dlgW, dlgH);
+                        });
+                      },
+                      child: const Align(
+                        alignment: Alignment.bottomRight,
+                        child: Padding(
+                          padding: EdgeInsets.all(2.5),
+                          child: Icon(
+                            Icons.signal_cellular_4_bar_rounded,
+                            size: 11,
+                            color: _proTextDim,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
           );
         },
       ),
@@ -10751,12 +11190,22 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _undoStack.add(undoSnapBefore);
         if (_undoStack.length > _maxHistorySteps) _undoStack.removeAt(0);
         _redoStack.clear();
-        _setStatus('Updated Layer Style on "${l.name}" (Ctrl+Z Undo)');
+        _setStatus(isGroupTarget
+            ? 'Updated Group Layer Style on "${l.name}" (${groupChildren.length} layers • Ctrl+Z Undo)'
+            : 'Updated Layer Style on "${l.name}" (Ctrl+Z Undo)');
       }
     } else if (changedAny) {
-      // Cancel cleanly reverts the layer back to before opening the dialog!
+      // Cancel cleanly reverts the layer/group AND all group children back to before opening!
       setState(() {
         l.copyFxFrom(beforeBackup, includeBlending: true);
+        if (isGroupTarget) {
+          for (final child in groupChildren) {
+            final orig = childBackups[child.id];
+            if (orig != null) {
+              child.copyFxFrom(orig, includeBlending: true);
+            }
+          }
+        }
       });
       _scheduleCanvasTick();
     }
@@ -10784,6 +11233,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         canvasBgMode: _canvasBgMode,
         canvasBgColor1: _canvasBgColor1,
         canvasBgColor2: _canvasBgColor2,
+        canvasBgGradColors: _canvasBgGradColors,
+        canvasBgGradStops: _canvasBgGradStops,
+        canvasBgGradStyle: _canvasBgGradStyle,
+        canvasBgGradAngleDeg: _canvasBgGradAngleDeg,
+        canvasBgGradReverse: _canvasBgGradReverse,
         canvasBgBlur: _canvasBgBlur,
         showCheckerboard: false,
         colorMatrix: _buildGlobalColorMatrix(),
@@ -10901,6 +11355,62 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _transformSessionActive ||
       _perspectiveEditMode;
 
+  Offset _getLayerAnchorLocal(PsLayer l) {
+    final sz = _getEffectiveLayerBoxSize(l);
+    return Offset(l.anchorX * sz.width, l.anchorY * sz.height);
+  }
+
+  Offset _getLayerAnchorDoc(PsLayer l) =>
+      _layerLocalToDoc(l, _getLayerAnchorLocal(l));
+
+  String _anchorNameFor(double ax, double ay) {
+    const eps = 0.03;
+    String hx = (ax + 0.5).abs() < eps
+        ? 'Left'
+        : (ax.abs() < eps ? 'Center' : ((ax - 0.5).abs() < eps ? 'Right' : '${(ax * 100).round()}%'));
+    String vy = (ay + 0.5).abs() < eps
+        ? 'Top'
+        : (ay.abs() < eps ? 'Middle' : ((ay - 0.5).abs() < eps ? 'Bottom' : '${(ay * 100).round()}%'));
+    if (vy == 'Middle' && hx == 'Center') return 'Center';
+    return '$vy-$hx';
+  }
+
+  void _setLayerAnchorNormalized(PsLayer l, double ax, double ay) {
+    _set(() {
+      l.anchorX = ax.clamp(-2.5, 2.5);
+      l.anchorY = ay.clamp(-2.5, 2.5);
+      _showAnchorPoint = true;
+      _transformHandlesDismissed = false;
+      _statusText =
+          'Anchor Point: ${_anchorNameFor(l.anchorX, l.anchorY)} — Rotate & Scale now pivot around ⊕!';
+    });
+    _scheduleCanvasTick(invalidateArtwork: false);
+  }
+
+  /// Rotates [l] to [newRotDeg] while keeping its Anchor Point (⊕) pinned on the canvas!
+  void _setLayerRotationAroundAnchor(PsLayer l, double newRotDeg) {
+    final pivotBefore = _getLayerAnchorDoc(l);
+    l.rotationDeg = ((newRotDeg + 180) % 360) - 180;
+    final pivotAfter = _getLayerAnchorDoc(l);
+    final corr = pivotBefore - pivotAfter;
+    l.x += corr.dx;
+    l.y += corr.dy;
+    if (l.type == 'paint') _shiftLayerPaintStrokes(l, corr.dx, corr.dy);
+    if (l.hasMask && l.maskLinked) _shiftLayerMaskStrokes(l, corr.dx, corr.dy);
+  }
+
+  /// Scales [l] to [newScale] while keeping its Anchor Point (⊕) pinned on the canvas!
+  void _setLayerScaleAroundAnchor(PsLayer l, double newScale) {
+    final pivotBefore = _getLayerAnchorDoc(l);
+    l.scale = newScale.clamp(0.04, 12.0);
+    final pivotAfter = _getLayerAnchorDoc(l);
+    final corr = pivotBefore - pivotAfter;
+    l.x += corr.dx;
+    l.y += corr.dy;
+    if (l.type == 'paint') _shiftLayerPaintStrokes(l, corr.dx, corr.dy);
+    if (l.hasMask && l.maskLinked) _shiftLayerMaskStrokes(l, corr.dx, corr.dy);
+  }
+
   String? _hitTestTransformHandle(PsLayer l, Offset docPt) {
     if (!_areTransformHandlesVisible) return null;
     if (!l.visible ||
@@ -10946,11 +11456,23 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     };
     String? bestKey;
     double bestDist = hitR;
+    // If Alt is held, let user grab the Anchor Point even when it sits directly on a corner handle!
+    final Offset anchorLocal = _getLayerAnchorLocal(l);
+    if (_showAnchorPoint && HardwareKeyboard.instance.isAltPressed) {
+      if ((local - anchorLocal).distance <= hitR * 1.1) {
+        return 'anchor';
+      }
+    }
     for (final e in handles.entries) {
       final d = (local - e.value).distance;
       if (d <= bestDist) {
         bestDist = d;
         bestKey = e.key;
+      }
+    }
+    if (bestKey == null && _showAnchorPoint) {
+      if ((local - anchorLocal).distance <= hitR) {
+        return 'anchor';
       }
     }
     return bestKey;
@@ -10962,6 +11484,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         'ml' || 'mr' => SystemMouseCursors.resizeLeftRight,
         'mt' || 'mb' => SystemMouseCursors.resizeUpDown,
         'rot' => SystemMouseCursors.grab,
+        'anchor' => SystemMouseCursors.move,
         'p0' || 'p1' || 'p2' || 'p3' => SystemMouseCursors.grab,
         _ => SystemMouseCursors.move,
       };
@@ -11747,17 +12270,22 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           final effSz = _getEffectiveLayerBoxSize(sel);
           final hw = math.max(12.0, effSz.width / 2.0);
           final hh = math.max(12.0, effSz.height / 2.0);
-          final anchorLocal = switch (handle) {
-            'tl' => Offset(hw, hh),
-            'tr' => Offset(-hw, hh),
-            'bl' => Offset(hw, -hh),
-            'br' => Offset(-hw, -hh),
-            'ml' => Offset(hw, 0),
-            'mr' => Offset(-hw, 0),
-            'mt' => Offset(0, hh),
-            'mb' => Offset(0, -hh),
-            _ => Offset.zero,
-          };
+          final bool useCustomAnchorScale =
+              HardwareKeyboard.instance.isAltPressed &&
+              (handle == 'tl' || handle == 'tr' || handle == 'bl' || handle == 'br');
+          final anchorLocal = (handle == 'rot' || handle == 'anchor' || useCustomAnchorScale)
+              ? _getLayerAnchorLocal(sel)
+              : switch (handle) {
+                  'tl' => Offset(hw, hh),
+                  'tr' => Offset(-hw, hh),
+                  'bl' => Offset(hw, -hh),
+                  'br' => Offset(-hw, -hh),
+                  'ml' => Offset(hw, 0),
+                  'mr' => Offset(-hw, 0),
+                  'mt' => Offset(0, hh),
+                  'mb' => Offset(0, -hh),
+                  _ => Offset.zero,
+                };
           _activeTransformHandle = handle;
           _tfOrigX = sel.x;
           _tfOrigY = sel.y;
@@ -11770,7 +12298,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           _tfOrigRotDeg = sel.rotationDeg;
           _tfAnchorDoc = _layerLocalToDoc(sel, anchorLocal);
           _tfStartDist = math.max(12.0, (docPt - _tfAnchorDoc).distance);
-          _tfStartAngleRad = math.atan2(docPt.dy - sel.y, docPt.dx - sel.x);
+          _tfStartAngleRad =
+              math.atan2(docPt.dy - _tfAnchorDoc.dy, docPt.dx - _tfAnchorDoc.dx);
           _dragStartDoc = docPt;
           setState(() {});
           return;
@@ -12199,13 +12728,40 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           _scheduleCanvasTick();
           return;
         }
+        if (h == 'anchor') {
+          final localPt = _docToLayerLocal(sel, docPt);
+          final double w = math.max(24.0, _tfOrigW);
+          final double hBox = math.max(24.0, _tfOrigH);
+          double nx = (localPt.dx / w).clamp(-2.5, 2.5);
+          double ny = (localPt.dy / hBox).clamp(-2.5, 2.5);
+          final snapX = (10.0 / _zoom) / w;
+          final snapY = (10.0 / _zoom) / hBox;
+          for (final t in const [-0.5, 0.0, 0.5]) {
+            if ((nx - t).abs() <= snapX) nx = t;
+            if ((ny - t).abs() <= snapY) ny = t;
+          }
+          sel.anchorX = nx;
+          sel.anchorY = ny;
+          _statusText =
+              'Anchor Point: ${_anchorNameFor(nx, ny)} (${(nx * 100).round()}%, ${(ny * 100).round()}%)';
+          _scheduleCanvasTick(invalidateArtwork: false);
+          return;
+        }
         if (h == 'rot') {
-          final curAngle = math.atan2(docPt.dy - sel.y, docPt.dx - sel.x);
+          final curAngle =
+              math.atan2(docPt.dy - _tfAnchorDoc.dy, docPt.dx - _tfAnchorDoc.dx);
           double nextDeg =
               _tfOrigRotDeg + (curAngle - _tfStartAngleRad) * 180.0 / math.pi;
           if (HardwareKeyboard.instance.isShiftPressed) {
             nextDeg = (nextDeg / 15.0).round() * 15.0;
           }
+          final dRad = (nextDeg - _tfOrigRotDeg) * math.pi / 180.0;
+          final vx = _tfOrigX - _tfAnchorDoc.dx;
+          final vy = _tfOrigY - _tfAnchorDoc.dy;
+          final cd = math.cos(dRad);
+          final sd = math.sin(dRad);
+          sel.x = _tfAnchorDoc.dx + (vx * cd - vy * sd);
+          sel.y = _tfAnchorDoc.dy + (vx * sd + vy * cd);
           sel.rotationDeg = ((nextDeg + 180) % 360) - 180;
           _scheduleCanvasTick();
           return;
@@ -13124,6 +13680,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                               }
                             }
                           },
+                          onSubmitted: (_) => Navigator.pop(ctx, current),
                         ),
                       ),
                       const SizedBox(width: 6),
@@ -13137,6 +13694,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                           decoration: const InputDecoration(
                               labelText: 'R', isDense: true),
                           onChanged: (_) => updateFromRgbFields(),
+                          onSubmitted: (_) {
+                            updateFromRgbFields();
+                            Navigator.pop(ctx, current);
+                          },
                         ),
                       ),
                       const SizedBox(width: 4),
@@ -13150,6 +13711,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                           decoration: const InputDecoration(
                               labelText: 'G', isDense: true),
                           onChanged: (_) => updateFromRgbFields(),
+                          onSubmitted: (_) {
+                            updateFromRgbFields();
+                            Navigator.pop(ctx, current);
+                          },
                         ),
                       ),
                       const SizedBox(width: 4),
@@ -13163,6 +13728,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                           decoration: const InputDecoration(
                               labelText: 'B', isDense: true),
                           onChanged: (_) => updateFromRgbFields(),
+                          onSubmitted: (_) {
+                            updateFromRgbFields();
+                            Navigator.pop(ctx, current);
+                          },
                         ),
                       ),
                     ],
@@ -15519,6 +16088,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   /// Popup Manager to Download / Remove ANY Local Offline AI Model directly from Contextual Bar!
   Future<void> _showOfflineModelsManagerDialog() async {
+    String? dlgError;
+    String dlgLiveStatus = '';
     await showDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -15673,6 +16244,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                               _modelDownloadProgress = 0.04;
                                             });
                                             setDlg(() {});
+                                            dlgError = null;
+                                            dlgLiveStatus = 'Starting ${m.name} download...';
                                             try {
                                               await AiImageService.downloadModel(
                                                 m.id,
@@ -15684,12 +16257,15 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                                           prog;
                                                     });
                                                     try {
-                                                      setDlg(() {});
+                                                      setDlg(() => dlgLiveStatus = msg);
                                                     } catch (_) {}
                                                   }
                                                 },
                                               );
+                                              dlgLiveStatus = '${m.name} installed & ready!';
                                             } catch (e) {
+                                              dlgError = '$e';
+                                              dlgLiveStatus = '';
                                               _setStatus('Download Error: $e');
                                             } finally {
                                               if (mounted) {
@@ -15725,11 +16301,42 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                 color: const Color(0xFF34D399),
                                 backgroundColor: _proBgControl,
                               ),
+                              if (dlgLiveStatus.isNotEmpty) ...[
+                                const SizedBox(height: 4),
+                                Text(
+                                  dlgLiveStatus,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 9.2,
+                                    color: Color(0xFF34D399),
+                                  ),
+                                ),
+                              ],
                             ],
                           ],
                         ),
                       );
                     }(),
+                  if (dlgError != null && dlgError!.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: _proDanger.withAlpha(32),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(color: _proDanger.withAlpha(160)),
+                      ),
+                      child: SelectableText(
+                        'Download Error: $dlgError',
+                        style: const TextStyle(
+                          fontSize: 9.8,
+                          color: Color(0xFFFCA5A5),
+                          height: 1.35,
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -15777,6 +16384,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   labelText: 'Gemini API Key (AIza...)',
                   isDense: true,
                 ),
+                onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
               ),
             ],
           ),
@@ -15879,6 +16487,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       hintText: 'Free read token from huggingface.co/settings/tokens',
                       isDense: true,
                     ),
+                    onSubmitted: (_) => Navigator.pop(ctx, true),
                   ),
                   const SizedBox(height: 8),
                   TextField(
@@ -15889,6 +16498,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       hintText: 'http://127.0.0.1:7860',
                       isDense: true,
                     ),
+                    onSubmitted: (_) => Navigator.pop(ctx, true),
                   ),
                   const SizedBox(height: 8),
                   TextField(
@@ -15900,6 +16510,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       hintText: 'AIza...',
                       isDense: true,
                     ),
+                    onSubmitted: (_) => Navigator.pop(ctx, true),
                   ),
                   const SizedBox(height: 10),
                   Row(
@@ -15913,6 +16524,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                             labelText: 'Max Default Width',
                             isDense: true,
                           ),
+                          onSubmitted: (_) => Navigator.pop(ctx, true),
                         ),
                       ),
                       const SizedBox(width: 8),
@@ -15925,6 +16537,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                             labelText: 'Max Default Height',
                             isDense: true,
                           ),
+                          onSubmitted: (_) => Navigator.pop(ctx, true),
                         ),
                       ),
                     ],

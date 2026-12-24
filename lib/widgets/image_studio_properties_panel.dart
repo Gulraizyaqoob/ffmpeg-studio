@@ -3,6 +3,56 @@
 part of 'image_editor_studio.dart';
 
 extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
+  double? _inferDefaultResetForSlider(
+    String label,
+    double min,
+    double max,
+    String? suffix,
+  ) {
+    final low = label.toLowerCase();
+    if (low == 'scale' ||
+        (low == 'contrast' && min > 0.0) ||
+        (low == 'saturation' && min >= 0.0) ||
+        low == 'lut mix' ||
+        low == 'layer opacity' ||
+        low == 'flow' ||
+        low == 'whites') {
+      return 1.0.clamp(min, max);
+    }
+    if (low == 'line space') return 1.20.clamp(min, max);
+    if (low == 'quality') return 92.0.clamp(min, max);
+    if (low == 'hardness') return 0.85.clamp(min, max);
+    if (low == 'angle' || low == 'light angle') {
+      return (low == 'light angle' ? 120.0 : 135.0).clamp(min, max);
+    }
+    if (low == 'pos x') return 0.50.clamp(min, max);
+    if (low == 'pos y') return 0.30.clamp(min, max);
+    if (min < 0.0 && max > 0.0) return 0.0;
+    if (min == 0.0 &&
+        (low.contains('blur') ||
+            low.contains('vignette') ||
+            low.contains('sharpen') ||
+            low.contains('denoise') ||
+            low.contains('grain') ||
+            low.contains('bloom') ||
+            low.contains('halation') ||
+            low.contains('feather') ||
+            low.contains('smooth') ||
+            low.contains('spill') ||
+            low.contains('top') ||
+            low.contains('bottom') ||
+            low.contains('left') ||
+            low.contains('right') ||
+            low.contains('blacks') ||
+            low.contains('outline') ||
+            low.contains('stroke') ||
+            low.contains('radius') ||
+            low.contains('distance'))) {
+      return 0.0;
+    }
+    return null;
+  }
+
   Widget _miniSlider(
     String label,
     double value,
@@ -12,10 +62,14 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
     String? suffix,
     Color activeColor = _proAccent,
     bool recordUndo = true,
+    double? resetValue,
   }) {
-    final valStr = suffix == '%'
+    final isFracPct = suffix == '%' && max <= 10.0;
+    final valStr = isFracPct
         ? '${(value * 100).round()}%'
-        : '${value.toStringAsFixed(value.abs() < 10 && suffix != 'px' ? 2 : 0)}${suffix ?? ''}';
+        : '${value.toStringAsFixed(value.abs() < 10 && suffix != 'px' && suffix != '%' && suffix != '×' ? 2 : 0)}${suffix ?? ''}';
+    final effReset =
+        resetValue ?? _inferDefaultResetForSlider(label, min, max, suffix);
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
       child: SizedBox(
@@ -23,19 +77,19 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
         child: Row(
           children: [
             SizedBox(
-              width: 72,
+              width: 68,
               child: Text(
                 label,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 10.2, color: _proTextMuted),
+                style: const TextStyle(fontSize: 10.0, color: _proTextMuted),
               ),
             ),
             Expanded(
               child: SliderTheme(
                 data: SliderTheme.of(context).copyWith(
                   trackHeight: 2.0,
-                  activeTrackColor: _proAccent,
+                  activeTrackColor: activeColor,
                   inactiveTrackColor: const Color(0xFF3A3E48),
                   thumbColor: const Color(0xFFF3F4F6),
                   thumbShape:
@@ -53,16 +107,24 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                 ),
               ),
             ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 5),
             _PsEditableNumericBox(
               value: value,
               min: min,
               max: max,
               suffix: suffix,
               displayText: valStr,
+              resetValue: effReset,
+              onStepStart: recordUndo ? () => _pushUndo('Adjust $label') : null,
+              onStepChange: onChanged,
               onCommit: (nextVal) {
                 if (recordUndo) _pushUndo('Set $label');
                 onChanged(nextVal);
+                _studioFocusNode.requestFocus();
+              },
+              onReset: (rstVal) {
+                if (recordUndo) _pushUndo('Reset $label');
+                onChanged(rstVal);
                 _studioFocusNode.requestFocus();
               },
               onCancel: () => _studioFocusNode.requestFocus(),
@@ -70,6 +132,383 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
           ],
         ),
       ),
+    );
+  }
+
+  /// Unified Photoshop Unlimited Multi-Stop Gradient Editor (5 Styles + Interactive Stop Bar + Reverse + Angle + 12 Presets!)
+  /// Used identically in Gradient Tool, Canvas Background Gradient, Layer Styles (fx) Gradient Overlay & Text Gradient!
+  Widget _buildProMultiStopGradientEditor({
+    required List<Color> colors,
+    required List<double> stops,
+    required String style,
+    required bool reverse,
+    required double angleDeg,
+    required int selectedStopIdx,
+    required ValueChanged<int> onSelectStop,
+    required void Function(List<Color> newColors, List<double> newStops) onStopsChanged,
+    required ValueChanged<String> onStyleChanged,
+    required ValueChanged<bool> onReverseChanged,
+    required ValueChanged<double> onAngleChanged,
+    required void Function(_PsGradientPresetItem preset) onApplyPreset,
+    VoidCallback? onResetGradient,
+    bool showDiamondStyle = true,
+    bool showPresets = true,
+    bool recordUndo = true,
+    double defaultAngleDeg = 135.0,
+  }) {
+    final List<Color> gCols = colors.length >= 2
+        ? colors
+        : const [Color(0xFF06B6D4), Color(0xFFA855F7)];
+    final List<double> gStps = stops.length == gCols.length
+        ? stops
+        : List.generate(
+            gCols.length,
+            (i) => i / math.max(1, gCols.length - 1),
+          );
+    final int selStop = selectedStopIdx.clamp(0, gCols.length - 1);
+
+    final styleDefs = <(String, IconData, String)>[
+      ('linear', Icons.linear_scale_rounded, 'Linear'),
+      ('radial', Icons.radio_button_checked_rounded, 'Radial'),
+      ('angle', Icons.rotate_right_rounded, 'Angle'),
+      ('reflected', Icons.compare_arrows_rounded, 'Reflect'),
+      if (showDiamondStyle) ('diamond', Icons.diamond_outlined, 'Diamond'),
+    ];
+
+    final sortedPreview = List.generate(
+      gCols.length,
+      (i) => (c: gCols[i], s: gStps[i].clamp(0.0, 1.0)),
+    )..sort((a, b) => a.s.compareTo(b.s));
+    final previewColors = reverse
+        ? sortedPreview.map((e) => e.c).toList().reversed.toList()
+        : sortedPreview.map((e) => e.c).toList();
+    final previewStops = reverse
+        ? sortedPreview
+            .map((e) => (1.0 - e.s).clamp(0.0, 1.0))
+            .toList()
+            .reversed
+            .toList()
+        : sortedPreview.map((e) => e.s).toList();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 1. 5 PHOTOSHOP GRADIENT STYLES
+        Row(
+          children: [
+            for (final gs in styleDefs)
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.only(right: 3),
+                  child: Tooltip(
+                    message: '${gs.$3} Gradient',
+                    child: InkWell(
+                      onTap: () => onStyleChanged(gs.$1),
+                      borderRadius: BorderRadius.circular(4),
+                      child: Container(
+                        height: 34,
+                        decoration: BoxDecoration(
+                          color: style == gs.$1 ? _proAccent : _proBgControl,
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(
+                            color:
+                                style == gs.$1 ? _proAccentLight : _proBorder,
+                          ),
+                        ),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(gs.$2,
+                                size: 13,
+                                color: style == gs.$1
+                                    ? Colors.white
+                                    : _proTextMuted),
+                            Text(
+                              gs.$3,
+                              style: TextStyle(
+                                fontSize: 8.0,
+                                fontWeight: style == gs.$1
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                color: style == gs.$1
+                                    ? Colors.white
+                                    : _proTextMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 6),
+
+        // 2. MULTI-STOP GRADIENT BAR HEADER + COUNT + REVERSE + ADD + RESET
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                'STOPS (${gCols.length}) • Click bar to add • Drag',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 8.4,
+                  fontWeight: FontWeight.w700,
+                  color: _proTextMuted,
+                ),
+              ),
+            ),
+            Tooltip(
+              message: 'Add Color Stop (+)',
+              child: InkWell(
+                onTap: () {
+                  final pos = ((gStps[selStop] + 0.15) % 0.90).clamp(0.05, 0.95);
+                  final sampled = _PsMultiStopGradHelper.sampleColorAt(
+                      gCols, gStps, pos);
+                  final nc = List<Color>.from(gCols)..add(sampled);
+                  final ns = List<double>.from(gStps)..add(pos);
+                  onSelectStop(nc.length - 1);
+                  onStopsChanged(nc, ns);
+                },
+                borderRadius: BorderRadius.circular(4),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: _proBgControl,
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(color: _proBorder),
+                  ),
+                  child: const Text('+ Stop',
+                      style: TextStyle(
+                          fontSize: 8.5,
+                          fontWeight: FontWeight.w600,
+                          color: _proAccentLight)),
+                ),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Tooltip(
+              message: 'Reverse Gradient Direction',
+              child: InkWell(
+                onTap: () => onReverseChanged(!reverse),
+                borderRadius: BorderRadius.circular(4),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: reverse ? _proAccent : _proBgControl,
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(
+                        color: reverse ? _proAccentLight : _proBorder),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.swap_horiz_rounded,
+                          size: 11.5,
+                          color: reverse ? Colors.white : _proTextMuted),
+                      const SizedBox(width: 2),
+                      Text('Rev',
+                          style: TextStyle(
+                              fontSize: 8.4,
+                              fontWeight: FontWeight.w600,
+                              color: reverse ? Colors.white : _proTextMuted)),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            if (onResetGradient != null) ...[
+              const SizedBox(width: 4),
+              Tooltip(
+                message: 'Reset Gradient',
+                child: InkWell(
+                  onTap: onResetGradient,
+                  borderRadius: BorderRadius.circular(4),
+                  child: Container(
+                    padding: const EdgeInsets.all(2.5),
+                    decoration: BoxDecoration(
+                      color: _proBgControl,
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: _proBorder),
+                    ),
+                    child: const Icon(Icons.replay_rounded,
+                        size: 11.5, color: _proTextMuted),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 4),
+
+        // 3. INTERACTIVE UNLIMITED MULTI-STOP GRADIENT BAR
+        SizedBox(
+          height: 38,
+          child: LayoutBuilder(builder: (_, box) {
+            final barW = math.max(40.0, box.maxWidth);
+            return GestureDetector(
+              onTapUp: (d) {
+                final pos = (d.localPosition.dx / barW).clamp(0.0, 1.0);
+                final sampled =
+                    _PsMultiStopGradHelper.sampleColorAt(gCols, gStps, pos);
+                final nc = List<Color>.from(gCols)..add(sampled);
+                final ns = List<double>.from(gStps)..add(pos);
+                onSelectStop(nc.length - 1);
+                onStopsChanged(nc, ns);
+              },
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    top: 2,
+                    height: 20,
+                    child: Container(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: Colors.white38),
+                        gradient: LinearGradient(
+                          colors: previewColors,
+                          stops: previewStops,
+                        ),
+                      ),
+                    ),
+                  ),
+                  for (int i = 0; i < gCols.length; i++)
+                    Positioned(
+                      left: ((reverse ? (1.0 - gStps[i]) : gStps[i]) * barW - 7)
+                          .clamp(0.0, math.max(0.0, barW - 14)),
+                      top: 19,
+                      child: GestureDetector(
+                        onTap: () => onSelectStop(i),
+                        onHorizontalDragUpdate: (d) {
+                          final deltaFrac = d.delta.dx / barW;
+                          final nextPos = (gStps[i] +
+                                  (reverse ? -deltaFrac : deltaFrac))
+                              .clamp(0.0, 1.0);
+                          final ns = List<double>.from(gStps)..[i] = nextPos;
+                          onSelectStop(i);
+                          onStopsChanged(List<Color>.from(gCols), ns);
+                        },
+                        child: Container(
+                          width: 15,
+                          height: 15,
+                          decoration: BoxDecoration(
+                            color: gCols[i],
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: selStop == i
+                                  ? _proAccentLight
+                                  : Colors.white,
+                              width: selStop == i ? 2.4 : 1.3,
+                            ),
+                            boxShadow: const [
+                              BoxShadow(color: Colors.black87, blurRadius: 3),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            );
+          }),
+        ),
+        const SizedBox(height: 4),
+
+        // 4. SELECTED STOP COLOR PICKER + POSITION % + DELETE STOP
+        Row(
+          children: [
+            Expanded(
+              child: StudioColorSwatchButton(
+                label:
+                    'Stop #${selStop + 1} (${(gStps[selStop] * 100).round()}%)',
+                color: gCols[selStop],
+                onColorPicked: (c) {
+                  final nc = List<Color>.from(gCols)..[selStop] = c;
+                  onStopsChanged(nc, List<double>.from(gStps));
+                },
+              ),
+            ),
+            const SizedBox(width: 5),
+            OutlinedButton(
+              onPressed: gCols.length <= 2
+                  ? null
+                  : () {
+                      final nc = List<Color>.from(gCols)..removeAt(selStop);
+                      final ns = List<double>.from(gStps)..removeAt(selStop);
+                      onSelectStop((selStop - 1).clamp(0, nc.length - 1));
+                      onStopsChanged(nc, ns);
+                    },
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(0, 28),
+                padding: const EdgeInsets.symmetric(horizontal: 7),
+              ),
+              child: const Text('Del Stop', style: TextStyle(fontSize: 9.2)),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+
+        // 5. ANGLE SLIDER (WITH ENTER COMMIT + RESET!)
+        _miniSlider(
+          'Angle',
+          angleDeg,
+          0,
+          360,
+          onAngleChanged,
+          suffix: '°',
+          recordUndo: recordUndo,
+          resetValue: defaultAngleDeg,
+        ),
+
+        // 6. 12 PRO MULTI-STOP GRADIENT PRESETS (1-CLICK)
+        if (showPresets) ...[
+          const SizedBox(height: 5),
+          const Text(
+            'PRO GRADIENT PRESETS (1-CLICK)',
+            style: TextStyle(
+              fontSize: 8.8,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 0.4,
+              color: _proTextMuted,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 4,
+            runSpacing: 4,
+            children: [
+              for (final gp in _PsMultiStopGradHelper.presets)
+                Tooltip(
+                  message: '${gp.name} (${gp.colors.length} colors • ${gp.style})',
+                  child: InkWell(
+                    onTap: () => onApplyPreset(gp),
+                    borderRadius: BorderRadius.circular(4),
+                    child: Container(
+                      width: 40,
+                      height: 20,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: Colors.white24),
+                        gradient: LinearGradient(
+                          colors: gp.colors,
+                          stops: gp.stops,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ],
     );
   }
 
@@ -262,41 +701,86 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                       ),
                     ),
                     const SizedBox(width: 4),
-                    SizedBox(
-                      width: 58,
-                      height: 24,
-                      child: TextField(
-                        controller: _brushSizeCtrl,
-                        focusNode: _brushSizeFocusNode,
-                        keyboardType: TextInputType.number,
-                        textAlign: TextAlign.right,
-                        style: const TextStyle(
-                          fontSize: 10.2,
-                          fontFamily: 'Consolas',
-                          color: Color(0xFF67E8F9),
-                        ),
-                        decoration: const InputDecoration(
-                          isDense: true,
-                          suffixText: 'px',
-                          suffixStyle:
-                              TextStyle(fontSize: 8.5, color: Colors.white38),
-                          contentPadding:
-                              EdgeInsets.symmetric(horizontal: 5, vertical: 3),
-                        ),
-                        onSubmitted: (raw) {
-                          final v = double.tryParse(raw.trim());
-                          if (v != null) _setBrushSize(v);
-                          _studioFocusNode.requestFocus();
-                        },
-                        onChanged: (raw) {
-                          final v = double.tryParse(raw.trim());
-                          if (v != null && v >= 1 && v <= 3000) {
-                            _set(() => _brushSize = v);
-                            _cursorPosNotifier.value = _cursorPosNotifier.value;
-                          }
-                        },
-                      ),
-                    ),
+                    Builder(builder: (_) {
+                      void commitBrushSize() {
+                        final v = double.tryParse(_brushSizeCtrl.text.trim());
+                        if (v != null) _setBrushSize(v);
+                        _studioFocusNode.requestFocus();
+                      }
+                      _brushSizeFocusNode.onKeyEvent = (_, ev) =>
+                          _handlePsNumericArrowKey(
+                            event: ev,
+                            controller: _brushSizeCtrl,
+                            fallbackValue: _brushSize,
+                            min: 1.0,
+                            max: 3000.0,
+                            onEscape: () => _studioFocusNode.requestFocus(),
+                            onSubmit: commitBrushSize,
+                            onValueStepped: (v) {
+                              _set(() => _brushSize = v);
+                              _cursorPosNotifier.value =
+                                  _cursorPosNotifier.value;
+                            },
+                          );
+                      final bool brushCanReset = (_brushSize - 60.0).abs() > 0.5;
+                      return Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          SizedBox(
+                            width: 54,
+                            height: 24,
+                            child: TextField(
+                              controller: _brushSizeCtrl,
+                              focusNode: _brushSizeFocusNode,
+                              keyboardType: TextInputType.number,
+                              textAlign: TextAlign.right,
+                              style: const TextStyle(
+                                fontSize: 10.2,
+                                fontFamily: 'Consolas',
+                                color: Color(0xFF67E8F9),
+                              ),
+                              decoration: const InputDecoration(
+                                isDense: true,
+                                suffixText: 'px',
+                                suffixStyle: TextStyle(
+                                    fontSize: 8.5, color: Colors.white38),
+                                contentPadding: EdgeInsets.symmetric(
+                                    horizontal: 4, vertical: 3),
+                              ),
+                              onSubmitted: (_) => commitBrushSize(),
+                              onChanged: (raw) {
+                                final v = double.tryParse(raw.trim());
+                                if (v != null && v >= 1 && v <= 3000) {
+                                  _set(() => _brushSize = v);
+                                  _cursorPosNotifier.value =
+                                      _cursorPosNotifier.value;
+                                }
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: 2),
+                          Tooltip(
+                            message: 'Reset Brush Size to 60px',
+                            child: InkWell(
+                              onTap: brushCanReset
+                                  ? () => _setBrushSize(60.0)
+                                  : null,
+                              borderRadius: BorderRadius.circular(3),
+                              child: Padding(
+                                padding: const EdgeInsets.all(2),
+                                child: Icon(
+                                  Icons.replay_rounded,
+                                  size: 12,
+                                  color: brushCanReset
+                                      ? _proAccentLight
+                                      : _proTextDim.withAlpha(90),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      );
+                    }),
                   ],
                 ),
                 const SizedBox(height: 4),
@@ -880,36 +1364,30 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                   ),
               ],
 
-              // PRO PHOTOSHOP GRADIENT TOOL CONTROLS (5 Styles + Reverse + 3-Stop + Angle + 12 Presets!)
+              // PRO PHOTOSHOP GRADIENT TOOL CONTROLS (Unified Unlimited Multi-Stop + 5 Styles + Reverse + Angle + 12 Presets!)
               if (_activeTool == PsTool.gradient ||
                   (sel != null && sel.type == 'gradient')) ...() {
                 final gLayer =
                     (sel != null && sel.type == 'gradient') ? sel : null;
                 final curStyle = gLayer?.gradStyle ?? _newGradStyle;
                 final curRev = gLayer?.gradReverse ?? _newGradReverse;
-                final curHasMid = gLayer?.gradHasMidColor ?? _newGradHasMid;
-                final curC1 = gLayer?.gradColor1 ?? _activeColor;
-                final curC2 = gLayer?.gradColor2 ?? _secondaryColor;
-                final curMid = gLayer?.gradMidColor ?? _newGradMidColor;
-
-                const gradPresets = <({String name, Color c1, Color c2, Color? mid, String style})>[
-                  (name: 'Cyber Neon', c1: Color(0xFF06B6D4), c2: Color(0xFF7C3AED), mid: null, style: 'linear'),
-                  (name: 'Sunset Glow', c1: Color(0xFFF97316), c2: Color(0xFFEC4899), mid: Color(0xFFFACC15), style: 'linear'),
-                  (name: 'Royal Gold', c1: Color(0xFFFEF08A), c2: Color(0xFFB45309), mid: Color(0xFFF59E0B), style: 'linear'),
-                  (name: 'Deep Ocean', c1: Color(0xFF0EA5E9), c2: Color(0xFF0F172A), mid: null, style: 'radial'),
-                  (name: 'Emerald Pro', c1: Color(0xFF10B981), c2: Color(0xFF064E3B), mid: null, style: 'linear'),
-                  (name: 'Crimson Fire', c1: Color(0xFFEF4444), c2: Color(0xFF450A0A), mid: Color(0xFFF97316), style: 'radial'),
-                  (name: 'Midnight', c1: Color(0xFF1E293B), c2: Color(0xFF020617), mid: null, style: 'radial'),
-                  (name: 'Rose Gold', c1: Color(0xFFFDA4AF), c2: Color(0xFF9F1239), mid: Color(0xFFFDE68A), style: 'linear'),
-                  (name: 'Aurora', c1: Color(0xFF22D3EE), c2: Color(0xFFA855F7), mid: Color(0xFF34D399), style: 'angle'),
-                  (name: 'Chrome', c1: Color(0xFFF8FAFC), c2: Color(0xFF334155), mid: Color(0xFF94A3B8), style: 'reflected'),
-                  (name: 'Diamond Pop', c1: Color(0xFFFACC15), c2: Color(0xFF1E1B4B), mid: Color(0xFFEC4899), style: 'diamond'),
-                  (name: 'Noir Matte', c1: Color(0xFF3F3F46), c2: Color(0xFF09090B), mid: null, style: 'linear'),
-                ];
+                final List<Color> gCols =
+                    (gLayer != null && gLayer.gradColors.length >= 2)
+                        ? gLayer.gradColors
+                        : (gLayer != null
+                            ? [gLayer.gradColor1, gLayer.gradColor2]
+                            : _newGradColors);
+                final List<double> gStps =
+                    (gLayer != null && gLayer.gradStops.length == gCols.length)
+                        ? gLayer.gradStops
+                        : (gCols.length == _newGradStops.length
+                            ? _newGradStops
+                            : List.generate(gCols.length,
+                                (i) => i / math.max(1, gCols.length - 1)));
 
                 return <Widget>[
                   const Text(
-                    'GRADIENT STYLE (PHOTOSHOP)',
+                    'GRADIENT TOOL (UNLIMITED MULTI-STOP)',
                     style: TextStyle(
                       fontSize: 9.2,
                       fontWeight: FontWeight.w700,
@@ -918,306 +1396,52 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                     ),
                   ),
                   const SizedBox(height: 5),
-                  Row(
-                    children: [
-                      for (final gs in const [
-                        ('linear', Icons.linear_scale_rounded, 'Linear'),
-                        ('radial', Icons.radio_button_checked_rounded, 'Radial'),
-                        ('angle', Icons.rotate_right_rounded, 'Angle'),
-                        ('reflected', Icons.compare_arrows_rounded, 'Reflect'),
-                        ('diamond', Icons.diamond_outlined, 'Diamond'),
-                      ])
-                        Expanded(
-                          child: Padding(
-                            padding: const EdgeInsets.only(right: 3),
-                            child: Tooltip(
-                              message: '${gs.$3} Gradient',
-                              child: InkWell(
-                                onTap: () {
-                                  if (gLayer != null) _pushUndo('Gradient Style');
-                                  _set(() {
-                                    _newGradStyle = gs.$1;
-                                    if (gLayer != null) {
-                                      gLayer.gradStyle = gs.$1;
-                                      gLayer.gradIsRadial = gs.$1 == 'radial';
-                                    }
-                                  });
-                                  _scheduleCanvasTick();
-                                },
-                                borderRadius: BorderRadius.circular(4),
-                                child: Container(
-                                  height: 36,
-                                  decoration: BoxDecoration(
-                                    color: curStyle == gs.$1
-                                        ? _proAccent
-                                        : _proBgControl,
-                                    borderRadius: BorderRadius.circular(4),
-                                    border: Border.all(
-                                      color: curStyle == gs.$1
-                                          ? _proAccentLight
-                                          : _proBorder,
-                                    ),
-                                  ),
-                                  child: Column(
-                                    mainAxisAlignment: MainAxisAlignment.center,
-                                    children: [
-                                      Icon(gs.$2,
-                                          size: 13.5,
-                                          color: curStyle == gs.$1
-                                              ? Colors.white
-                                              : _proTextMuted),
-                                      Text(
-                                        gs.$3,
-                                        style: TextStyle(
-                                          fontSize: 8.2,
-                                          fontWeight: curStyle == gs.$1
-                                              ? FontWeight.w700
-                                              : FontWeight.w500,
-                                          color: curStyle == gs.$1
-                                              ? Colors.white
-                                              : _proTextMuted,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 7),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: StudioColorSwatchButton(
-                          label: 'Color 1',
-                          color: curC1,
-                          onColorPicked: (c) {
-                            if (gLayer != null) _pushUndo('Gradient Color 1');
-                            _set(() {
-                              _activeColor = c;
-                              if (gLayer != null) gLayer.gradColor1 = c;
-                            });
-                            _scheduleCanvasTick();
-                          },
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                      Tooltip(
-                        message: 'Reverse Gradient Colors',
-                        child: InkWell(
-                          onTap: () {
-                            if (gLayer != null) _pushUndo('Reverse Gradient');
-                            _set(() {
-                              _newGradReverse = !curRev;
-                              if (gLayer != null) gLayer.gradReverse = !curRev;
-                            });
-                            _scheduleCanvasTick();
-                          },
-                          borderRadius: BorderRadius.circular(4),
-                          child: Container(
-                            width: 28,
-                            height: 28,
-                            decoration: BoxDecoration(
-                              color: curRev ? _proAccent : _proBgControl,
-                              borderRadius: BorderRadius.circular(4),
-                              border: Border.all(color: _proBorder),
-                            ),
-                            child: Icon(Icons.swap_horiz_rounded,
-                                size: 15,
-                                color: curRev ? Colors.white : _proTextMuted),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                      Expanded(
-                        child: StudioColorSwatchButton(
-                          label: 'Color 2',
-                          color: curC2,
-                          onColorPicked: (c) {
-                            if (gLayer != null) _pushUndo('Gradient Color 2');
-                            _set(() {
-                              _secondaryColor = c;
-                              if (gLayer != null) gLayer.gradColor2 = c;
-                            });
-                            _scheduleCanvasTick();
-                          },
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 5),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: StudioCompactToggle(
-                          label: '3rd Midpoint Color',
-                          value: curHasMid,
-                          onChanged: (v) {
-                            if (gLayer != null) _pushUndo('Gradient Mid Color');
-                            _set(() {
-                              _newGradHasMid = v;
-                              if (gLayer != null) gLayer.gradHasMidColor = v;
-                            });
-                            _scheduleCanvasTick();
-                          },
-                        ),
-                      ),
-                      if (curHasMid) ...[
-                        const SizedBox(width: 6),
-                        SizedBox(
-                          width: 96,
-                          child: StudioColorSwatchButton(
-                            label: 'Mid',
-                            color: curMid,
-                            onColorPicked: (c) {
-                              if (gLayer != null) _pushUndo('Gradient Mid');
-                              _set(() {
-                                _newGradMidColor = c;
-                                if (gLayer != null) gLayer.gradMidColor = c;
-                              });
-                              _scheduleCanvasTick();
-                            },
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  const Text(
-                    'MULTI-STOP GRADIENT BAR (Click Bar = Add Color • Drag = Move)',
-                    style: TextStyle(fontSize: 8.5, fontWeight: FontWeight.w700, color: _proTextMuted),
-                  ),
-                  const SizedBox(height: 4),
-                  Builder(builder: (_) {
-                    final List<Color> gCols = (gLayer != null && gLayer.gradColors.length >= 2)
-                        ? gLayer.gradColors
-                        : _newGradColors;
-                    final List<double> gStps = (gLayer != null && gLayer.gradStops.length == gCols.length)
-                        ? gLayer.gradStops
-                        : _newGradStops;
-                    final selStop = _selectedGradStopIdx.clamp(0, gCols.length - 1);
-
-                    void commitStops(List<Color> nc, List<double> ns) {
+                  _buildProMultiStopGradientEditor(
+                    colors: gCols,
+                    stops: gStps,
+                    style: curStyle,
+                    reverse: curRev,
+                    angleDeg: _newGradAngleDeg,
+                    selectedStopIdx: _selectedGradStopIdx,
+                    onSelectStop: (idx) =>
+                        _set(() => _selectedGradStopIdx = idx),
+                    onStopsChanged: (nc, ns) {
+                      if (gLayer != null) _pushUndo('Gradient Stops');
                       _set(() {
-                        _newGradColors = nc;
-                        _newGradStops = ns;
+                        _newGradColors = List<Color>.from(nc);
+                        _newGradStops = List<double>.from(ns);
+                        _activeColor = nc.first;
+                        _secondaryColor = nc.last;
                         if (gLayer != null) {
                           gLayer.gradColors = List<Color>.from(nc);
                           gLayer.gradStops = List<double>.from(ns);
                           gLayer.gradColor1 = nc.first;
                           gLayer.gradColor2 = nc.last;
+                          gLayer.gradHasMidColor = false;
                         }
                       });
                       _scheduleCanvasTick();
-                    }
-
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        SizedBox(
-                          height: 36,
-                          child: LayoutBuilder(builder: (_, box) {
-                            final pairs = List.generate(gCols.length, (i) => (c: gCols[i], s: gStps[i]))
-                              ..sort((a, b) => a.s.compareTo(b.s));
-                            return GestureDetector(
-                              onTapUp: (d) {
-                                final pos = (d.localPosition.dx / box.maxWidth).clamp(0.0, 1.0);
-                                final nc = List<Color>.from(gCols)..add(_activeColor);
-                                final ns = List<double>.from(gStps)..add(pos);
-                                _selectedGradStopIdx = nc.length - 1;
-                                commitStops(nc, ns);
-                              },
-                              child: Stack(
-                                clipBehavior: Clip.none,
-                                children: [
-                                  Positioned(
-                                    left: 0,
-                                    right: 0,
-                                    top: 2,
-                                    height: 20,
-                                    child: Container(
-                                      decoration: BoxDecoration(
-                                        borderRadius: BorderRadius.circular(4),
-                                        border: Border.all(color: Colors.white38),
-                                        gradient: LinearGradient(
-                                          colors: pairs.map((e) => e.c).toList(),
-                                          stops: pairs.map((e) => e.s).toList(),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  for (int i = 0; i < gCols.length; i++)
-                                    Positioned(
-                                      left: (gStps[i] * box.maxWidth - 7).clamp(0.0, box.maxWidth - 14),
-                                      top: 18,
-                                      child: GestureDetector(
-                                        onTap: () => _set(() => _selectedGradStopIdx = i),
-                                        onHorizontalDragUpdate: (d) {
-                                          final nextPos = (gStps[i] + d.delta.dx / box.maxWidth).clamp(0.0, 1.0);
-                                          final ns = List<double>.from(gStps)..[i] = nextPos;
-                                          _selectedGradStopIdx = i;
-                                          commitStops(List<Color>.from(gCols), ns);
-                                        },
-                                        child: Container(
-                                          width: 14,
-                                          height: 14,
-                                          decoration: BoxDecoration(
-                                            color: gCols[i],
-                                            shape: BoxShape.circle,
-                                            border: Border.all(
-                                              color: selStop == i ? _proAccentLight : Colors.white,
-                                              width: selStop == i ? 2.2 : 1.3,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            );
-                          }),
-                        ),
-                        const SizedBox(height: 4),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: StudioColorSwatchButton(
-                                label: 'Stop #${selStop + 1} (${(gStps[selStop] * 100).round()}%)',
-                                color: gCols[selStop],
-                                onColorPicked: (c) {
-                                  final nc = List<Color>.from(gCols)..[selStop] = c;
-                                  commitStops(nc, List<double>.from(gStps));
-                                },
-                              ),
-                            ),
-                            const SizedBox(width: 5),
-                            OutlinedButton(
-                              onPressed: gCols.length <= 2
-                                  ? null
-                                  : () {
-                                      final nc = List<Color>.from(gCols)..removeAt(selStop);
-                                      final ns = List<double>.from(gStps)..removeAt(selStop);
-                                      _selectedGradStopIdx = (selStop - 1).clamp(0, nc.length - 1);
-                                      commitStops(nc, ns);
-                                    },
-                              style: OutlinedButton.styleFrom(minimumSize: const Size(0, 28)),
-                              child: const Text('Del Stop', style: TextStyle(fontSize: 9.2)),
-                            ),
-                          ],
-                        ),
-                      ],
-                    );
-                  }),
-                  const SizedBox(height: 4),
-                  _miniSlider(
-                    'Angle',
-                    _newGradAngleDeg,
-                    0,
-                    360,
-                    (deg) {
+                    },
+                    onStyleChanged: (st) {
+                      if (gLayer != null) _pushUndo('Gradient Style');
+                      _set(() {
+                        _newGradStyle = st;
+                        if (gLayer != null) {
+                          gLayer.gradStyle = st;
+                          gLayer.gradIsRadial = st == 'radial';
+                        }
+                      });
+                      _scheduleCanvasTick();
+                    },
+                    onReverseChanged: (rev) {
+                      if (gLayer != null) _pushUndo('Reverse Gradient');
+                      _set(() {
+                        _newGradReverse = rev;
+                        if (gLayer != null) gLayer.gradReverse = rev;
+                      });
+                      _scheduleCanvasTick();
+                    },
+                    onAngleChanged: (deg) {
                       final rad = deg * math.pi / 180.0;
                       final dx = math.cos(rad) * 0.5;
                       final dy = math.sin(rad) * 0.5;
@@ -1230,69 +1454,62 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                       });
                       _scheduleCanvasTick();
                     },
-                    suffix: '°',
-                  ),
-                  const SizedBox(height: 6),
-                  const Text(
-                    'PRO GRADIENT PRESETS (1-CLICK)',
-                    style: TextStyle(
-                      fontSize: 9.0,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 0.4,
-                      color: _proTextMuted,
-                    ),
-                  ),
-                  const SizedBox(height: 5),
-                  Wrap(
-                    spacing: 5,
-                    runSpacing: 5,
-                    children: [
-                      for (final gp in gradPresets)
-                        Tooltip(
-                          message: '${gp.name} (${gp.style})',
-                          child: InkWell(
-                            onTap: () {
-                              if (gLayer != null) {
-                                _pushUndo('Gradient Preset: ${gp.name}');
-                                _set(() {
-                                  gLayer.gradColor1 = gp.c1;
-                                  gLayer.gradColor2 = gp.c2;
-                                  gLayer.gradHasMidColor = gp.mid != null;
-                                  if (gp.mid != null) gLayer.gradMidColor = gp.mid!;
-                                  gLayer.gradStyle = gp.style;
-                                  gLayer.gradIsRadial = gp.style == 'radial';
-                                  _activeColor = gp.c1;
-                                  _secondaryColor = gp.c2;
-                                  _newGradStyle = gp.style;
-                                });
-                                _scheduleCanvasTick();
-                              } else {
-                                _addGradientLayer(
-                                  styleOverride: gp.style,
-                                  c1: gp.c1,
-                                  c2: gp.c2,
-                                  cMid: gp.mid,
-                                  hasMid: gp.mid != null,
-                                );
-                              }
-                            },
-                            borderRadius: BorderRadius.circular(4),
-                            child: Container(
-                              width: 42,
-                              height: 22,
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(4),
-                                border: Border.all(color: Colors.white30),
-                                gradient: LinearGradient(
-                                  colors: gp.mid != null
-                                      ? [gp.c1, gp.mid!, gp.c2]
-                                      : [gp.c1, gp.c2],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
+                    onApplyPreset: (gp) {
+                      if (gLayer != null) {
+                        _pushUndo('Gradient Preset: ${gp.name}');
+                        _set(() {
+                          gLayer.gradColors = List<Color>.from(gp.colors);
+                          gLayer.gradStops = List<double>.from(gp.stops);
+                          gLayer.gradColor1 = gp.colors.first;
+                          gLayer.gradColor2 = gp.colors.last;
+                          gLayer.gradHasMidColor = false;
+                          gLayer.gradStyle = gp.style;
+                          gLayer.gradIsRadial = gp.style == 'radial';
+                          _newGradColors = List<Color>.from(gp.colors);
+                          _newGradStops = List<double>.from(gp.stops);
+                          _activeColor = gp.colors.first;
+                          _secondaryColor = gp.colors.last;
+                          _newGradStyle = gp.style;
+                          _selectedGradStopIdx = 0;
+                        });
+                        _scheduleCanvasTick();
+                      } else {
+                        _set(() {
+                          _newGradColors = List<Color>.from(gp.colors);
+                          _newGradStops = List<double>.from(gp.stops);
+                          _newGradStyle = gp.style;
+                          _activeColor = gp.colors.first;
+                          _secondaryColor = gp.colors.last;
+                          _selectedGradStopIdx = 0;
+                        });
+                        _addGradientLayer(styleOverride: gp.style);
+                      }
+                    },
+                    onResetGradient: () {
+                      if (gLayer != null) _pushUndo('Reset Gradient');
+                      const defC = [Color(0xFF06B6D4), Color(0xFFA855F7)];
+                      const defS = [0.0, 1.0];
+                      _set(() {
+                        _newGradColors = List<Color>.from(defC);
+                        _newGradStops = List<double>.from(defS);
+                        _newGradStyle = 'linear';
+                        _newGradReverse = false;
+                        _newGradAngleDeg = 135.0;
+                        _selectedGradStopIdx = 0;
+                        if (gLayer != null) {
+                          gLayer.gradColors = List<Color>.from(defC);
+                          gLayer.gradStops = List<double>.from(defS);
+                          gLayer.gradColor1 = defC.first;
+                          gLayer.gradColor2 = defC.last;
+                          gLayer.gradStyle = 'linear';
+                          gLayer.gradIsRadial = false;
+                          gLayer.gradReverse = false;
+                          gLayer.gradStartFrac = const Offset(0.0, 0.0);
+                          gLayer.gradEndFrac = const Offset(1.0, 1.0);
+                        }
+                      });
+                      _scheduleCanvasTick();
+                    },
                   ),
                   const SizedBox(height: 6),
                   if (gLayer == null)
@@ -1686,6 +1903,29 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                         _scheduleCanvasTick();
                       }
 
+                      void commitFontSize() {
+                        final parsed = double.tryParse(_fontSizeCtrl.text.trim());
+                        if (parsed != null) {
+                          _pushUndo('Text Size');
+                          applyFontSize(parsed);
+                        }
+                        _studioFocusNode.requestFocus();
+                      }
+                      _fontSizeFocusNode.onKeyEvent = (_, ev) =>
+                          _handlePsNumericArrowKey(
+                            event: ev,
+                            controller: _fontSizeCtrl,
+                            fallbackValue: curFontSize,
+                            min: 8.0,
+                            max: 4000.0,
+                            onEscape: () => _studioFocusNode.requestFocus(),
+                            onSubmit: commitFontSize,
+                            onValueStepped: (nextSz) {
+                              _pushDebouncedTextUndo('Text Size');
+                              applyFontSize(nextSz);
+                            },
+                          );
+
                       return Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
@@ -1724,7 +1964,7 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                                 ),
                               ),
                               SizedBox(
-                                width: 58,
+                                width: 54,
                                 height: 24,
                                 child: TextField(
                                   controller: _fontSizeCtrl,
@@ -1750,11 +1990,31 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                                       applyFontSize(parsed);
                                     }
                                   },
-                                  onSubmitted: (val) {
-                                    final parsed = double.tryParse(val.trim());
-                                    if (parsed != null) applyFontSize(parsed);
-                                    _studioFocusNode.requestFocus();
-                                  },
+                                  onSubmitted: (_) => commitFontSize(),
+                                ),
+                              ),
+                              const SizedBox(width: 2),
+                              Tooltip(
+                                message: 'Reset Font Size to 86px',
+                                child: InkWell(
+                                  onTap: (curFontSize - 86.0).abs() > 0.5
+                                      ? () {
+                                          _pushUndo('Reset Text Size');
+                                          _fontSizeCtrl.text = '86';
+                                          applyFontSize(86.0);
+                                        }
+                                      : null,
+                                  borderRadius: BorderRadius.circular(3),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(2),
+                                    child: Icon(
+                                      Icons.replay_rounded,
+                                      size: 12,
+                                      color: (curFontSize - 86.0).abs() > 0.5
+                                          ? _proAccentLight
+                                          : _proTextDim.withAlpha(90),
+                                    ),
+                                  ),
                                 ),
                               ),
                             ],
@@ -3852,7 +4112,9 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                       child: OutlinedButton(
                         onPressed: () {
                           _pushUndo('Rotate +90°');
-                          _set(() => sel.rotationDeg = (sel.rotationDeg + 90) % 360);
+                          _set(() => _setLayerRotationAroundAnchor(
+                              sel, sel.rotationDeg + 90));
+                          _scheduleCanvasTick();
                           _recordActionStep('layer_rotate90', 'Rotate +90°');
                         },
                         style: OutlinedButton.styleFrom(
@@ -3873,9 +4135,12 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                             sel.rotationDeg = 0.0;
                             sel.flipH = false;
                             sel.flipV = false;
+                            sel.anchorX = 0.0;
+                            sel.anchorY = 0.0;
                             sel.perspectiveCorners = null;
                             _perspectiveEditMode = false;
                           });
+                          _scheduleCanvasTick();
                         },
                         style: OutlinedButton.styleFrom(
                             padding: EdgeInsets.zero,
@@ -3885,13 +4150,57 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                     ),
                   ],
                 ),
+                const SizedBox(height: 6),
+                // Photoshop Reference / Anchor Point (9-Point Grid + Show ⊕ + Reset Center)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: _proBgHeader,
+                    borderRadius: BorderRadius.circular(5),
+                    border: Border.all(color: _proBorderSubtle),
+                  ),
+                  child: Row(
+                    children: [
+                      const Text(
+                        'ANCHOR',
+                        style: TextStyle(
+                          fontSize: 9.0,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.4,
+                          color: _proTextMuted,
+                        ),
+                      ),
+                      const SizedBox(width: 7),
+                      _buildAnchorPoint9GridWidget(sel, compact: false),
+                      const Spacer(),
+                      if (sel.anchorX.abs() > 0.005 || sel.anchorY.abs() > 0.005)
+                        InkWell(
+                          onTap: () => _setLayerAnchorNormalized(sel, 0.0, 0.0),
+                          borderRadius: BorderRadius.circular(4),
+                          child: const Padding(
+                            padding: EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                            child: Text(
+                              'Center',
+                              style: TextStyle(
+                                fontSize: 9.2,
+                                fontWeight: FontWeight.w600,
+                                color: _proAccentLight,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
                 const SizedBox(height: 5),
-                _miniSlider('Scale', sel.scale, 0.10, 4.0,
-                    (v) => _set(() => sel.scale = v),
-                    suffix: '%'),
-                _miniSlider('Rotate', sel.rotationDeg, -180, 180,
-                    (v) => _set(() => sel.rotationDeg = v),
-                    suffix: '°'),
+                _miniSlider('Scale', sel.scale, 0.10, 4.0, (v) {
+                  _set(() => _setLayerScaleAroundAnchor(sel, v));
+                  _scheduleCanvasTick();
+                }, suffix: '%'),
+                _miniSlider('Rotate', sel.rotationDeg, -180, 180, (v) {
+                  _set(() => _setLayerRotationAroundAnchor(sel, v));
+                  _scheduleCanvasTick();
+                }, suffix: '°'),
                 Row(
                   children: [
                     Expanded(
@@ -4408,75 +4717,265 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                     ),
                 ],
               ),
-              if (_canvasBgMode == 'solid' || _canvasBgMode == 'gradient') ...[
+              if (_canvasBgMode == 'solid') ...[
                 const SizedBox(height: 5),
+                StudioColorSwatchButton(
+                  label: 'Background Color',
+                  color: _canvasBgColor1,
+                  onColorPicked: (c) {
+                    _pushUndo('Canvas BG Color');
+                    _set(() => _canvasBgColor1 = c);
+                    _scheduleCanvasTick();
+                  },
+                ),
+              ],
+              if (_canvasBgMode == 'gradient') ...[
+                const SizedBox(height: 6),
                 Row(
                   children: [
-                    Expanded(
-                      child: StudioColorSwatchButton(
-                        label: 'BG 1',
-                        color: _canvasBgColor1,
-                        onColorPicked: (c) =>
-                            _set(() => _canvasBgColor1 = c),
-                      ),
-                    ),
-                    if (_canvasBgMode == 'gradient') ...[
-                      const SizedBox(width: 5),
-                      Expanded(
-                        child: StudioColorSwatchButton(
-                          label: 'BG 2',
-                          color: _canvasBgColor2,
-                          onColorPicked: (c) =>
-                              _set(() => _canvasBgColor2 = c),
+                    const Expanded(
+                      child: Text(
+                        'CANVAS MULTI-STOP GRADIENT',
+                        style: TextStyle(
+                          fontSize: 8.8,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.4,
+                          color: _proAccentLight,
                         ),
                       ),
-                    ],
+                    ),
+                    Tooltip(
+                      message: 'Switch to Interactive Gradient Tool (G) on Canvas',
+                      child: InkWell(
+                        onTap: () => _selectTool(PsTool.gradient),
+                        borderRadius: BorderRadius.circular(4),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: _proAccent.withAlpha(38),
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(
+                                color: _proAccent.withAlpha(140), width: 0.8),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.gradient_rounded,
+                                  size: 11, color: _proAccentLight),
+                              SizedBox(width: 3),
+                              Text('Gradient Tool',
+                                  style: TextStyle(
+                                      fontSize: 8.6,
+                                      fontWeight: FontWeight.w600,
+                                      color: _proAccentLight)),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
                   ],
+                ),
+                const SizedBox(height: 5),
+                _buildProMultiStopGradientEditor(
+                  colors: _canvasBgGradColors,
+                  stops: _canvasBgGradStops,
+                  style: _canvasBgGradStyle,
+                  reverse: _canvasBgGradReverse,
+                  angleDeg: _canvasBgGradAngleDeg,
+                  selectedStopIdx: _selectedCanvasBgGradStopIdx,
+                  onSelectStop: (idx) =>
+                      _set(() => _selectedCanvasBgGradStopIdx = idx),
+                  onStopsChanged: (nc, ns) {
+                    _pushUndo('Canvas Gradient Stops');
+                    _set(() {
+                      _canvasBgGradColors = List<Color>.from(nc);
+                      _canvasBgGradStops = List<double>.from(ns);
+                      _canvasBgColor1 = nc.first;
+                      _canvasBgColor2 = nc.last;
+                    });
+                    _scheduleCanvasTick();
+                  },
+                  onStyleChanged: (st) {
+                    _pushUndo('Canvas Gradient Style');
+                    _set(() => _canvasBgGradStyle = st);
+                    _scheduleCanvasTick();
+                  },
+                  onReverseChanged: (rev) {
+                    _pushUndo('Reverse Canvas Gradient');
+                    _set(() => _canvasBgGradReverse = rev);
+                    _scheduleCanvasTick();
+                  },
+                  onAngleChanged: (deg) {
+                    _set(() => _canvasBgGradAngleDeg = deg);
+                    _scheduleCanvasTick();
+                  },
+                  onApplyPreset: (gp) {
+                    _pushUndo('Canvas Gradient: ${gp.name}');
+                    _set(() {
+                      _canvasBgGradColors = List<Color>.from(gp.colors);
+                      _canvasBgGradStops = List<double>.from(gp.stops);
+                      _canvasBgColor1 = gp.colors.first;
+                      _canvasBgColor2 = gp.colors.last;
+                      _canvasBgGradStyle = gp.style;
+                      _selectedCanvasBgGradStopIdx = 0;
+                    });
+                    _scheduleCanvasTick();
+                  },
+                  onResetGradient: () {
+                    _pushUndo('Reset Canvas Gradient');
+                    _set(() {
+                      _canvasBgGradColors = [
+                        const Color(0xFF0F172A),
+                        const Color(0xFF1E1B4B),
+                      ];
+                      _canvasBgGradStops = [0.0, 1.0];
+                      _canvasBgColor1 = const Color(0xFF0F172A);
+                      _canvasBgColor2 = const Color(0xFF1E1B4B);
+                      _canvasBgGradStyle = 'linear';
+                      _canvasBgGradAngleDeg = 135.0;
+                      _canvasBgGradReverse = false;
+                      _selectedCanvasBgGradStopIdx = 0;
+                    });
+                    _scheduleCanvasTick();
+                  },
                 ),
               ],
               if (_canvasBgMode == 'blur')
                 _miniSlider('BG Blur', _canvasBgBlur, 4, 60,
                     (v) => _set(() => _canvasBgBlur = v),
-                    suffix: 'px'),
+                    suffix: 'px', resetValue: 24.0),
               const SizedBox(height: 6),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
+              Builder(builder: (_) {
+                void commitCanvasSize() {
+                  final w = int.tryParse(_customWCtrl.text.trim()) ?? _docWidth;
+                  final h = int.tryParse(_customHCtrl.text.trim()) ?? _docHeight;
+                  _applyCanvasSize(w, h, presetId: 'custom');
+                  _studioFocusNode.requestFocus();
+                }
+
+                final int resetTargetW = (_prevDocWidth != _docWidth ||
+                        _prevDocHeight != _docHeight)
+                    ? _prevDocWidth
+                    : _origDocWidth;
+                final int resetTargetH = (_prevDocWidth != _docWidth ||
+                        _prevDocHeight != _docHeight)
+                    ? _prevDocHeight
+                    : _origDocHeight;
+                final bool canResetSize =
+                    _docWidth != resetTargetW || _docHeight != resetTargetH;
+
+                _customWFocusNode.onKeyEvent = (_, ev) =>
+                    _handlePsNumericArrowKey(
+                      event: ev,
                       controller: _customWCtrl,
-                      focusNode: _customWFocusNode,
-                      keyboardType: TextInputType.number,
-                      style: const TextStyle(
-                          fontSize: 10.5, fontFamily: 'Consolas'),
-                      decoration: const InputDecoration(
-                          labelText: 'W', isDense: true),
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  Expanded(
-                    child: TextField(
+                      fallbackValue: _docWidth.toDouble(),
+                      min: 64.0,
+                      max: 4096.0,
+                      onEscape: () {
+                        _customWCtrl.text = '$_docWidth';
+                        _studioFocusNode.requestFocus();
+                      },
+                      onSubmit: commitCanvasSize,
+                      onValueStepped: (_) {},
+                    );
+                _customHFocusNode.onKeyEvent = (_, ev) =>
+                    _handlePsNumericArrowKey(
+                      event: ev,
                       controller: _customHCtrl,
-                      focusNode: _customHFocusNode,
-                      keyboardType: TextInputType.number,
-                      style: const TextStyle(
-                          fontSize: 10.5, fontFamily: 'Consolas'),
-                      decoration: const InputDecoration(
-                          labelText: 'H', isDense: true),
+                      fallbackValue: _docHeight.toDouble(),
+                      min: 64.0,
+                      max: 4096.0,
+                      onEscape: () {
+                        _customHCtrl.text = '$_docHeight';
+                        _studioFocusNode.requestFocus();
+                      },
+                      onSubmit: commitCanvasSize,
+                      onValueStepped: (_) {},
+                    );
+                return Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _customWCtrl,
+                        focusNode: _customWFocusNode,
+                        keyboardType: TextInputType.number,
+                        style: const TextStyle(
+                            fontSize: 10.5, fontFamily: 'Consolas'),
+                        decoration: const InputDecoration(
+                            labelText: 'W', isDense: true),
+                        onSubmitted: (_) => commitCanvasSize(),
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 5),
-                  OutlinedButton(
-                    onPressed: () {
-                      final w = int.tryParse(_customWCtrl.text.trim()) ?? _docWidth;
-                      final h = int.tryParse(_customHCtrl.text.trim()) ?? _docHeight;
-                      _applyCanvasSize(w, h, presetId: 'custom');
-                    },
-                    style: OutlinedButton.styleFrom(
-                        minimumSize: const Size(0, 30)),
-                    child: const Text('Set', style: TextStyle(fontSize: 10)),
-                  ),
-                ],
-              ),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: TextField(
+                        controller: _customHCtrl,
+                        focusNode: _customHFocusNode,
+                        keyboardType: TextInputType.number,
+                        style: const TextStyle(
+                            fontSize: 10.5, fontFamily: 'Consolas'),
+                        decoration: const InputDecoration(
+                            labelText: 'H', isDense: true),
+                        onSubmitted: (_) => commitCanvasSize(),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Tooltip(
+                      message: 'Apply Canvas Size (or press Enter)',
+                      child: OutlinedButton(
+                        onPressed: commitCanvasSize,
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(0, 30),
+                          padding: const EdgeInsets.symmetric(horizontal: 9),
+                        ),
+                        child: const Text('Set', style: TextStyle(fontSize: 10)),
+                      ),
+                    ),
+                    const SizedBox(width: 3),
+                    Tooltip(
+                      message: canResetSize
+                          ? 'Reset Canvas Size to ${resetTargetW}×$resetTargetH'
+                          : 'Canvas at original size (${_docWidth}×$_docHeight)',
+                      child: InkWell(
+                        onTap: canResetSize
+                            ? () {
+                                _applyCanvasSize(
+                                  resetTargetW,
+                                  resetTargetH,
+                                  presetId: 'custom',
+                                );
+                                _studioFocusNode.requestFocus();
+                              }
+                            : null,
+                        borderRadius: BorderRadius.circular(5),
+                        child: Container(
+                          width: 28,
+                          height: 30,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: canResetSize
+                                ? _proAccent.withAlpha(38)
+                                : _proBgHeader,
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(
+                              color:
+                                  canResetSize ? _proAccentLight : _proBorder,
+                            ),
+                          ),
+                          child: Icon(
+                            Icons.replay_rounded,
+                            size: 14,
+                            color: canResetSize
+                                ? _proAccentLight
+                                : _proTextDim.withAlpha(110),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              }),
             ],
           ),
         ),
@@ -4716,7 +5215,11 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                 focusNode: _wmStampFocusNode,
                 style: const TextStyle(fontSize: 11),
                 decoration: const InputDecoration(
-                    labelText: 'Stamp Text', isDense: true),
+                    labelText: 'Stamp Text (Enter to Add)', isDense: true),
+                onSubmitted: (_) {
+                  _addWatermarkStampLayer(isLogo: false);
+                  _studioFocusNode.requestFocus();
+                },
               ),
               const SizedBox(height: 5),
               Row(
@@ -5478,6 +5981,10 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                           isDense: true,
                         ),
                         onChanged: (v) => _batchWatermarkText = v,
+                        onSubmitted: (v) {
+                          _batchWatermarkText = v;
+                          _studioFocusNode.requestFocus();
+                        },
                       ),
                     ),
                     const SizedBox(width: 5),
@@ -5813,10 +6320,13 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                 focusNode: _genFillFocusNode,
                 style: const TextStyle(fontSize: 10.8),
                 decoration: const InputDecoration(
-                  labelText: 'Generative Fill Prompt (Select area first)',
+                  labelText: 'Generative Fill Prompt (Enter to Run)',
                   hintText: 'e.g. dark marble podium with warm rim light',
                   isDense: true,
                 ),
+                onSubmitted: (_) {
+                  if (!_isBusy) _handleAiGenerativeFill();
+                },
               ),
               const SizedBox(height: 5),
               ElevatedButton.icon(
@@ -5867,9 +6377,12 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                 focusNode: _studioBgFocusNode,
                 style: const TextStyle(fontSize: 10.6),
                 decoration: const InputDecoration(
-                  labelText: 'AI Studio Background Prompt',
+                  labelText: 'AI Studio Background Prompt (Enter to Gen)',
                   isDense: true,
                 ),
+                onSubmitted: (_) {
+                  if (!_isBusy) _handleAiStudioBackground();
+                },
               ),
               const SizedBox(height: 5),
               Row(
@@ -6354,34 +6867,77 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
           onChanged: (v) { _pushUndo('Toggle Text Gradient'); _set(() => txtL.textHasGradient = v); },
         ),
         if (txtL.textHasGradient) ...[
-          Row(
-            children: [
-              Expanded(
-                child: StudioColorSwatchButton(
-                  label: 'Grad 1',
-                  color: txtL.textGradColor1,
-                  onColorPicked: (c) { _pushUndo('Text Grad Color 1'); _set(() => txtL.textGradColor1 = c); },
-                ),
-              ),
-              const SizedBox(width: 5),
-              Expanded(
-                child: StudioColorSwatchButton(
-                  label: 'Grad 2',
-                  color: txtL.textGradColor2,
-                  onColorPicked: (c) { _pushUndo('Text Grad Color 2'); _set(() => txtL.textGradColor2 = c); },
-                ),
-              ),
-            ],
-          ),
           const SizedBox(height: 4),
-          _miniSlider(
-            'Angle',
-            txtL.textGradAngleDeg,
-            0,
-            360,
-            (v) => _set(() => txtL.textGradAngleDeg = v),
-            suffix: '°',
-            activeColor: const Color(0xFFF59E0B),
+          _buildProMultiStopGradientEditor(
+            colors: txtL.textGradColors.length >= 2
+                ? txtL.textGradColors
+                : [txtL.textGradColor1, txtL.textGradColor2],
+            stops: txtL.textGradStops.length ==
+                    (txtL.textGradColors.length >= 2
+                        ? txtL.textGradColors.length
+                        : 2)
+                ? txtL.textGradStops
+                : const [0.0, 1.0],
+            style: txtL.textGradStyle,
+            reverse: txtL.textGradReverse,
+            angleDeg: txtL.textGradAngleDeg,
+            selectedStopIdx: _selectedTextGradStopIdx,
+            showDiamondStyle: false,
+            defaultAngleDeg: 90.0,
+            onSelectStop: (idx) => _set(() => _selectedTextGradStopIdx = idx),
+            onStopsChanged: (nc, ns) {
+              _pushUndo('Text Gradient Stops');
+              _set(() {
+                txtL.textGradColors = List<Color>.from(nc);
+                txtL.textGradStops = List<double>.from(ns);
+                txtL.textGradColor1 = nc.first;
+                txtL.textGradColor2 = nc.last;
+              });
+              _scheduleCanvasTick();
+            },
+            onStyleChanged: (st) {
+              _pushUndo('Text Gradient Style');
+              _set(() => txtL.textGradStyle = st);
+              _scheduleCanvasTick();
+            },
+            onReverseChanged: (rev) {
+              _pushUndo('Reverse Text Gradient');
+              _set(() => txtL.textGradReverse = rev);
+              _scheduleCanvasTick();
+            },
+            onAngleChanged: (deg) {
+              _set(() => txtL.textGradAngleDeg = deg);
+              _scheduleCanvasTick();
+            },
+            onApplyPreset: (gp) {
+              _pushUndo('Text Gradient: ${gp.name}');
+              _set(() {
+                txtL.textGradColors = List<Color>.from(gp.colors);
+                txtL.textGradStops = List<double>.from(gp.stops);
+                txtL.textGradColor1 = gp.colors.first;
+                txtL.textGradColor2 = gp.colors.last;
+                txtL.textGradStyle = gp.style == 'diamond' ? 'radial' : gp.style;
+                _selectedTextGradStopIdx = 0;
+              });
+              _scheduleCanvasTick();
+            },
+            onResetGradient: () {
+              _pushUndo('Reset Text Gradient');
+              _set(() {
+                txtL.textGradColors = [
+                  const Color(0xFFFACC15),
+                  const Color(0xFFF97316),
+                ];
+                txtL.textGradStops = [0.0, 1.0];
+                txtL.textGradColor1 = const Color(0xFFFACC15);
+                txtL.textGradColor2 = const Color(0xFFF97316);
+                txtL.textGradStyle = 'linear';
+                txtL.textGradReverse = false;
+                txtL.textGradAngleDeg = 90.0;
+                _selectedTextGradStopIdx = 0;
+              });
+              _scheduleCanvasTick();
+            },
           ),
         ],
 

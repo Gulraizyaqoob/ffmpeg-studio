@@ -498,6 +498,9 @@ class PsLayer {
   double rotationDeg;
   bool flipH;
   bool flipV;
+  /// Normalized Photoshop Reference / Anchor Point (-0.5..+0.5 = edges/corners, 0.0 = center; draggable anywhere!)
+  double anchorX;
+  double anchorY;
 
   // Image Layer Data
   String? imagePath;
@@ -574,6 +577,10 @@ class PsLayer {
   bool textHasGradient;
   Color textGradColor1;
   Color textGradColor2;
+  List<Color> textGradColors;
+  List<double> textGradStops;
+  String textGradStyle;
+  bool textGradReverse;
   double textGradAngleDeg;
   bool textGlowEnabled;
   Color textGlowColor;
@@ -630,6 +637,9 @@ class PsLayer {
   bool fxGradOverlayEnabled;
   Color fxGradOverlayColor1;
   Color fxGradOverlayColor2;
+  List<Color> fxGradOverlayColors;
+  List<double> fxGradOverlayStops;
+  String fxGradOverlayStyle;
   double fxGradOverlayAngleDeg;
   double fxGradOverlayOpacity;
   bool fxGradOverlayIsRadial;
@@ -790,6 +800,9 @@ class PsLayer {
     fxGradOverlayEnabled = s.fxGradOverlayEnabled;
     fxGradOverlayColor1 = s.fxGradOverlayColor1;
     fxGradOverlayColor2 = s.fxGradOverlayColor2;
+    fxGradOverlayColors = List<Color>.from(s.fxGradOverlayColors);
+    fxGradOverlayStops = List<double>.from(s.fxGradOverlayStops);
+    fxGradOverlayStyle = s.fxGradOverlayStyle;
     fxGradOverlayAngleDeg = s.fxGradOverlayAngleDeg;
     fxGradOverlayOpacity = s.fxGradOverlayOpacity;
     fxGradOverlayIsRadial = s.fxGradOverlayIsRadial;
@@ -849,6 +862,8 @@ class PsLayer {
     this.rotationDeg = 0.0,
     this.flipH = false,
     this.flipV = false,
+    this.anchorX = 0.0,
+    this.anchorY = 0.0,
     this.imagePath,
     this.originalImagePath,
     this.decodedImage,
@@ -896,6 +911,10 @@ class PsLayer {
     this.textHasGradient = false,
     this.textGradColor1 = const Color(0xFFFACC15),
     this.textGradColor2 = const Color(0xFFF97316),
+    List<Color>? textGradColors,
+    List<double>? textGradStops,
+    this.textGradStyle = 'linear',
+    this.textGradReverse = false,
     this.textGradAngleDeg = 90.0,
     this.textGlowEnabled = false,
     this.textGlowColor = const Color(0xFF22D3EE),
@@ -939,6 +958,9 @@ class PsLayer {
     this.fxGradOverlayEnabled = false,
     this.fxGradOverlayColor1 = const Color(0xFF06B6D4),
     this.fxGradOverlayColor2 = const Color(0xFFA855F7),
+    List<Color>? fxGradOverlayColors,
+    List<double>? fxGradOverlayStops,
+    this.fxGradOverlayStyle = 'linear',
     this.fxGradOverlayAngleDeg = 90.0,
     this.fxGradOverlayOpacity = 0.90,
     this.fxGradOverlayIsRadial = false,
@@ -1000,7 +1022,11 @@ class PsLayer {
     this.smartSharpenAmount = 0.35,
     List<Offset>? perspectiveCorners,
     List<PsLayer>? smartChildren,
-  })  : gradColors = gradColors ?? [],
+  })  : textGradColors = textGradColors ?? [],
+        textGradStops = textGradStops ?? [],
+        fxGradOverlayColors = fxGradOverlayColors ?? [],
+        fxGradOverlayStops = fxGradOverlayStops ?? [],
+        gradColors = gradColors ?? [],
         gradStops = gradStops ?? [],
         paintStrokes = paintStrokes ?? [],
         maskStrokes = maskStrokes ?? [],
@@ -1035,6 +1061,8 @@ class PsLayer {
         rotationDeg: rotationDeg,
         flipH: flipH,
         flipV: flipV,
+        anchorX: anchorX,
+        anchorY: anchorY,
         imagePath: imagePath,
         originalImagePath: originalImagePath,
         decodedImage: decodedImage,
@@ -1082,6 +1110,10 @@ class PsLayer {
         textHasGradient: textHasGradient,
         textGradColor1: textGradColor1,
         textGradColor2: textGradColor2,
+        textGradColors: List<Color>.from(textGradColors),
+        textGradStops: List<double>.from(textGradStops),
+        textGradStyle: textGradStyle,
+        textGradReverse: textGradReverse,
         textGradAngleDeg: textGradAngleDeg,
         textGlowEnabled: textGlowEnabled,
         textGlowColor: textGlowColor,
@@ -1125,6 +1157,9 @@ class PsLayer {
         fxGradOverlayEnabled: fxGradOverlayEnabled,
         fxGradOverlayColor1: fxGradOverlayColor1,
         fxGradOverlayColor2: fxGradOverlayColor2,
+        fxGradOverlayColors: List<Color>.from(fxGradOverlayColors),
+        fxGradOverlayStops: List<double>.from(fxGradOverlayStops),
+        fxGradOverlayStyle: fxGradOverlayStyle,
         fxGradOverlayAngleDeg: fxGradOverlayAngleDeg,
         fxGradOverlayOpacity: fxGradOverlayOpacity,
         fxGradOverlayIsRadial: fxGradOverlayIsRadial,
@@ -1218,6 +1253,11 @@ class _PsHistorySnapshot {
   final String canvasBgMode;
   final Color canvasBgColor1;
   final Color canvasBgColor2;
+  final List<Color> canvasBgGradColors;
+  final List<double> canvasBgGradStops;
+  final String canvasBgGradStyle;
+  final double canvasBgGradAngleDeg;
+  final bool canvasBgGradReverse;
   final double canvasBgBlur;
   final double brightness;
   final double contrast;
@@ -1266,6 +1306,11 @@ class _PsHistorySnapshot {
     required this.canvasBgMode,
     required this.canvasBgColor1,
     required this.canvasBgColor2,
+    this.canvasBgGradColors = const [Color(0xFF0F172A), Color(0xFF1E1B4B)],
+    this.canvasBgGradStops = const [0.0, 1.0],
+    this.canvasBgGradStyle = 'linear',
+    this.canvasBgGradAngleDeg = 135.0,
+    this.canvasBgGradReverse = false,
     required this.canvasBgBlur,
     required this.brightness,
     required this.contrast,

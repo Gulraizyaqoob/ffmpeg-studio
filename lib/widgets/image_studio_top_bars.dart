@@ -3,6 +3,129 @@
 part of 'image_editor_studio.dart';
 
 extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
+  /// Photoshop-Exact 9-Point Reference / Anchor Point Proxy Grid (Top-Left .. Center .. Bottom-Right) + Show ⊕ Toggle!
+  Widget _buildAnchorPoint9GridWidget(PsLayer? sel, {bool compact = true}) {
+    final double curAx = sel?.anchorX ?? 0.0;
+    final double curAy = sel?.anchorY ?? 0.0;
+    final double cellSz = compact ? 5.2 : 8.0;
+    final double gap = compact ? 1.8 : 2.5;
+    const vals = [-0.5, 0.0, 0.5];
+    const names = [
+      ['Top-Left', 'Top-Center', 'Top-Right'],
+      ['Middle-Left', 'Center', 'Middle-Right'],
+      ['Bottom-Left', 'Bottom-Center', 'Bottom-Right'],
+    ];
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Tooltip(
+          message: _showAnchorPoint
+              ? 'Anchor Point Crosshair (⊕): ON — Click to Hide on canvas'
+              : 'Anchor Point Crosshair (⊕): OFF — Click to Show on canvas',
+          child: InkWell(
+            onTap: () {
+              _set(() {
+                _showAnchorPoint = !_showAnchorPoint;
+                _statusText = _showAnchorPoint
+                    ? 'Anchor Point Crosshair (⊕) Shown — Drag ⊕ or click any of the 9 squares!'
+                    : 'Anchor Point Crosshair (⊕) Hidden';
+              });
+              _scheduleCanvasTick(invalidateArtwork: false);
+            },
+            borderRadius: BorderRadius.circular(3),
+            child: Container(
+              height: compact ? 22 : 26,
+              padding: EdgeInsets.symmetric(horizontal: compact ? 4 : 6),
+              decoration: BoxDecoration(
+                color: _showAnchorPoint
+                    ? _proAccent.withAlpha(45)
+                    : _proBgControl,
+                borderRadius: BorderRadius.circular(4),
+                border: Border.all(
+                  color: _showAnchorPoint ? _proAccent : _proBorderSubtle,
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.my_location_rounded,
+                    size: compact ? 11.5 : 13.5,
+                    color: _showAnchorPoint ? _proAccentLight : _proTextDim,
+                  ),
+                  if (!compact) ...[
+                    const SizedBox(width: 4),
+                    Text(
+                      sel != null ? _anchorNameFor(curAx, curAy) : 'Center',
+                      style: const TextStyle(
+                        fontSize: 9.2,
+                        fontWeight: FontWeight.w600,
+                        color: _proText,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 4),
+        Container(
+          padding: EdgeInsets.all(compact ? 2.5 : 4.0),
+          decoration: BoxDecoration(
+            color: _proBgHeader,
+            borderRadius: BorderRadius.circular(4),
+            border: Border.all(color: _proBorder),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (int r = 0; r < 3; r++)
+                Padding(
+                  padding: EdgeInsets.only(bottom: r < 2 ? gap : 0),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (int c = 0; c < 3; c++)
+                        Padding(
+                          padding: EdgeInsets.only(right: c < 2 ? gap : 0),
+                          child: Tooltip(
+                            message: sel == null
+                                ? 'Select a layer to set Anchor Point (${names[r][c]})'
+                                : 'Set Anchor Point: ${names[r][c]}',
+                            child: InkWell(
+                              onTap: sel == null
+                                  ? null
+                                  : () => _setLayerAnchorNormalized(
+                                      sel, vals[c], vals[r]),
+                              child: Container(
+                                width: cellSz,
+                                height: cellSz,
+                                decoration: BoxDecoration(
+                                  color: (sel != null &&
+                                          (curAx - vals[c]).abs() < 0.04 &&
+                                          (curAy - vals[r]).abs() < 0.04)
+                                      ? const Color(0xFF22D3EE)
+                                      : (r == 1 && c == 1
+                                          ? _proTextMuted.withAlpha(150)
+                                          : _proTextDim.withAlpha(115)),
+                                  borderRadius: BorderRadius.circular(1.2),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildTopAlignmentOptionsBar(StudioThemePalette th) {
     final selCount = _selectedLayerIds.isNotEmpty
         ? _selectedLayerIds.length
@@ -229,6 +352,8 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                         ),
                       ),
                     ),
+                    const SizedBox(width: 5),
+                    _buildAnchorPoint9GridWidget(_selectedLayer, compact: true),
                     if (_transformSessionActive) ...[
                       if (_pendingPlaceTotal > 1) ...[
                         const SizedBox(width: 5),
@@ -1629,6 +1754,14 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                   style: const TextStyle(fontSize: 11.5, color: Colors.white),
                   decoration: const InputDecoration(
                       labelText: 'Top Curved / Header Text', isDense: true),
+                  onSubmitted: (_) => Navigator.pop(ctx, (
+                    style: styleId,
+                    top: topCtrl.text.trim(),
+                    bot: botCtrl.text.trim(),
+                    mid: midCtrl.text.trim(),
+                    col: sealColor,
+                    sz: sealSize,
+                  )),
                 ),
                 const SizedBox(height: 8),
                 TextField(
@@ -1636,6 +1769,14 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                   style: const TextStyle(fontSize: 11.5, color: Colors.white),
                   decoration: const InputDecoration(
                       labelText: 'Bottom Curved / Footer Text', isDense: true),
+                  onSubmitted: (_) => Navigator.pop(ctx, (
+                    style: styleId,
+                    top: topCtrl.text.trim(),
+                    bot: botCtrl.text.trim(),
+                    mid: midCtrl.text.trim(),
+                    col: sealColor,
+                    sz: sealSize,
+                  )),
                 ),
                 const SizedBox(height: 8),
                 TextField(
@@ -1644,6 +1785,14 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                   decoration: const InputDecoration(
                       labelText: 'Center Emblem / Main Stamp Text',
                       isDense: true),
+                  onSubmitted: (_) => Navigator.pop(ctx, (
+                    style: styleId,
+                    top: topCtrl.text.trim(),
+                    bot: botCtrl.text.trim(),
+                    mid: midCtrl.text.trim(),
+                    col: sealColor,
+                    sz: sealSize,
+                  )),
                 ),
                 const SizedBox(height: 10),
                 StudioColorSwatchButton(
@@ -2212,9 +2361,19 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                         controller: nameCtrl,
                         style: const TextStyle(fontSize: 11, color: Colors.white),
                         decoration: const InputDecoration(
-                          hintText: 'Snapshot Name...',
+                          hintText: 'Snapshot Name... (Enter to Save)',
                           isDense: true,
                         ),
+                        onSubmitted: (_) {
+                          final lbl = nameCtrl.text.trim().isEmpty
+                              ? 'Snapshot #${_savedSnapshots.length + 1}'
+                              : nameCtrl.text.trim();
+                          _set(() {
+                            _savedSnapshots.insert(0, _captureHistory(label: lbl));
+                          });
+                          nameCtrl.text = 'Snapshot #${_savedSnapshots.length + 1}';
+                          setDlg(() {});
+                        },
                       ),
                     ),
                     const SizedBox(width: 6),
@@ -2514,6 +2673,10 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                     labelText: 'URL, WhatsApp Link, Phone or Text',
                     hintText: 'https://yourwebsite.com',
                     isDense: true,
+                  ),
+                  onSubmitted: (_) => Navigator.pop(
+                    ctx,
+                    (data: dataCtrl.text.trim(), fg: fgColor, bg: bgColor, sz: qrSize),
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -5244,6 +5407,11 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                                       canvasBgMode: _canvasBgMode,
                                       canvasBgColor1: _canvasBgColor1,
                                       canvasBgColor2: _canvasBgColor2,
+                                      canvasBgGradColors: _canvasBgGradColors,
+                                      canvasBgGradStops: _canvasBgGradStops,
+                                      canvasBgGradStyle: _canvasBgGradStyle,
+                                      canvasBgGradAngleDeg: _canvasBgGradAngleDeg,
+                                      canvasBgGradReverse: _canvasBgGradReverse,
                                       canvasBgBlur: _canvasBgBlur,
                                       showCheckerboard: _showCheckerboard,
                                       colorMatrix: _buildGlobalColorMatrix(),
@@ -5298,6 +5466,7 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                                       gradPreviewC2: _secondaryColor,
                                       viewZoom: _zoom,
                                       showTransformControls: _areTransformHandlesVisible,
+                                      showAnchorPoint: _showAnchorPoint,
                                       perspectiveEditMode: _perspectiveEditMode,
                                       wandOverlayImage: _wandResult?.overlayImage,
                                       cloneSourceDocPt: (_activeTool == PsTool.cloneStamp ||

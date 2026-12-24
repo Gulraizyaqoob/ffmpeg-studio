@@ -500,7 +500,14 @@ extension _ImageEditorStudioLayersPanel on _ImageEditorStudioState {
                     onSelected: (v) {
                       if (sel == null) return;
                       _pushUndo('Blend Mode');
-                      _set(() => sel.blendModeId = v);
+                      _set(() {
+                        sel.blendModeId = v;
+                        if (sel.type == 'group') {
+                          for (final child in _getStyleableChildrenOfGroup(sel)) {
+                            child.blendModeId = v;
+                          }
+                        }
+                      });
                       _scheduleCanvasTick();
                     },
                     itemBuilder: (_) => [
@@ -661,7 +668,26 @@ extension _ImageEditorStudioLayersPanel on _ImageEditorStudioState {
                         ? 'Select a layer to adjust opacity'
                         : 'Click to type exact Opacity (0–100%)',
                     child: (_editingLayerOpacity && sel != null)
-                        ? SizedBox(
+                        ? Builder(builder: (_) {
+                            _layerOpacityFocusNode.onKeyEvent = (_, ev) =>
+                                _handlePsNumericArrowKey(
+                                  event: ev,
+                                  controller: _layerOpacityCtrl,
+                                  fallbackValue: sel.opacity * 100.0,
+                                  min: 0.0,
+                                  max: 100.0,
+                                  onEscape: () =>
+                                      _commitLayerOpacityInput(sel, cancel: true),
+                                  onSubmit: () => _commitLayerOpacityInput(sel),
+                                  onValueStepped: (pctVal) {
+                                    _pushDebouncedTextUndo('Layer Opacity');
+                                    _set(() {
+                                      sel.opacity = (pctVal / 100.0).clamp(0.0, 1.0);
+                                    });
+                                    _scheduleCanvasTick();
+                                  },
+                                );
+                            return SizedBox(
                             width: 38,
                             height: 21,
                             child: TextField(
@@ -703,7 +729,8 @@ extension _ImageEditorStudioLayersPanel on _ImageEditorStudioState {
                               onTapOutside: (_) =>
                                   _commitLayerOpacityInput(sel),
                             ),
-                          )
+                          );
+                          })
                         : InkWell(
                             onTap: sel == null
                                 ? null
@@ -732,6 +759,25 @@ extension _ImageEditorStudioLayersPanel on _ImageEditorStudioState {
                             ),
                           ),
                   ),
+                  if (sel != null && sel.opacity < 0.995) ...[
+                    const SizedBox(width: 2),
+                    Tooltip(
+                      message: 'Reset Layer Opacity to 100%',
+                      child: InkWell(
+                        onTap: () {
+                          _pushUndo('Reset Layer Opacity');
+                          _set(() => sel.opacity = 1.0);
+                          _scheduleCanvasTick();
+                        },
+                        borderRadius: BorderRadius.circular(3),
+                        child: const Padding(
+                          padding: EdgeInsets.all(2),
+                          child: Icon(Icons.replay_rounded,
+                              size: 11.5, color: _proAccentLight),
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -978,7 +1024,10 @@ extension _ImageEditorStudioLayersPanel on _ImageEditorStudioState {
                         onDoubleTap: () {
                           if (_renamingLayerId == l.id) return;
                           if (isGroup) {
-                            _set(() => l.groupExpanded = !l.groupExpanded);
+                            if (!_isLayerSelected(l.id)) {
+                              _set(() => _setSingleLayerSelection(l.id));
+                            }
+                            _showLayerStylesFxDialog(l);
                           } else if (l.type == 'adjustment') {
                             _set(() {
                               _setSingleLayerSelection(l.id);
@@ -1303,7 +1352,7 @@ extension _ImageEditorStudioLayersPanel on _ImageEditorStudioState {
                                       )
                                     : Tooltip(
                                         message: isGroup
-                                            ? 'Double-Click to Expand/Collapse • Click Pencil to Rename'
+                                            ? 'Double-Click for Group Layer Style (fx) • Click Arrow to Expand/Collapse'
                                             : 'Double-Click for Layer Style (fx) • Click Pencil to Rename',
                                         waitDuration: const Duration(milliseconds: 650),
                                         child: Column(
@@ -1421,7 +1470,7 @@ extension _ImageEditorStudioLayersPanel on _ImageEditorStudioState {
                                 ),
 
                               // Live fx Badge (Click to open Layer Styles)
-                              if (!isGroup && l.hasAnyFx)
+                              if (l.hasAnyFx)
                                 Tooltip(
                                   message: 'Edit Layer Styles (fx)',
                                   child: InkWell(
@@ -1829,14 +1878,10 @@ extension _ImageEditorStudioLayersPanel on _ImageEditorStudioState {
                 ),
                 // Authentic Photoshop Bottom `fx` Layer Style Button & Quick Menu!
                 PopupMenuButton<String>(
-                  enabled: sel != null &&
-                      sel.type != 'group' &&
-                      sel.type != 'adjustment',
-                  tooltip: sel == null ||
-                          sel.type == 'group' ||
-                          sel.type == 'adjustment'
-                      ? 'Select a layer to add Layer Style (fx)'
-                      : 'Add a Layer Style (fx) — Blending Options, Stroke, Glow, Color/Gradient/Pattern Overlay, Drop Shadow',
+                  enabled: sel != null && sel.type != 'adjustment',
+                  tooltip: sel == null || sel.type == 'adjustment'
+                      ? 'Select a layer or group to add Layer Style (fx)'
+                      : 'Add a Layer Style (fx) — Blending Options, Stroke, Glow, Color/Gradient/Pattern Overlay, Drop Shadow (Works on Groups too!)',
                   color: _proBgPanel,
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(7),
@@ -1853,14 +1898,28 @@ extension _ImageEditorStudioLayersPanel on _ImageEditorStudioState {
                       _pushUndo('Paste Layer Style');
                       _set(() {
                         sel.copyFxFrom(_copiedLayerStyle!);
-                        _statusText = 'Pasted Layer Style onto "${sel.name}"!';
+                        if (sel.type == 'group') {
+                          _propagateGroupFxToChildren(sel);
+                          _statusText =
+                              'Pasted Layer Style onto Group "${sel.name}" and all its layers!';
+                        } else {
+                          _statusText = 'Pasted Layer Style onto "${sel.name}"!';
+                        }
                       });
                       _scheduleCanvasTick();
                     } else if (sec == 'clear_fx') {
                       _pushUndo('Clear Layer Style');
                       _set(() {
                         sel.clearAllFx();
-                        _statusText = 'Cleared all Layer Styles on "${sel.name}"';
+                        if (sel.type == 'group') {
+                          for (final child in _getStyleableChildrenOfGroup(sel)) {
+                            child.clearAllFx();
+                          }
+                          _statusText =
+                              'Cleared all Layer Styles on Group "${sel.name}" and its layers';
+                        } else {
+                          _statusText = 'Cleared all Layer Styles on "${sel.name}"';
+                        }
                       });
                       _scheduleCanvasTick();
                     } else {
@@ -1963,9 +2022,7 @@ extension _ImageEditorStudioLayersPanel on _ImageEditorStudioState {
                         fontStyle: FontStyle.italic,
                         fontWeight: FontWeight.w800,
                         letterSpacing: -0.3,
-                        color: (sel == null ||
-                                sel.type == 'group' ||
-                                sel.type == 'adjustment')
+                        color: (sel == null || sel.type == 'adjustment')
                             ? _proTextDim.withAlpha(110)
                             : ((sel.hasAnyFx)
                                 ? _proAccentLight
