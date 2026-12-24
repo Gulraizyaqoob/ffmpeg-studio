@@ -811,34 +811,69 @@ class AiToolsService {
     'gemini-2.0-flash-lite',
   ];
 
-  /// Agent/voice requests: same live model list and retries as caption proofreading.
+  /// Agent/voice requests: fast Flash cascade with thinking disabled on 2.5 models for instant replies.
   static Future<String> agentGemini(Map<String, dynamic> payload) async {
     final key = geminiApiKey.trim();
     if (key.isEmpty) throw Exception('Gemini API key is empty.');
-    final client = HttpClient();
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     var problem = 'no model available';
     try {
       final models = <String>{
         if (_lastWorkingGeminiModel != null) _lastWorkingGeminiModel!,
-        ...await _resolveGeminiModels(client, key),
         ..._geminiModelCascade,
+        if (_cachedLiveGeminiModels != null && _cachedLiveModelsForKey == key)
+          ..._cachedLiveGeminiModels!,
       };
-      for (final model in models.take(5)) {
-        try {
-          final res = await _postGeminiJson(
-              client: client, model: model, apiKey: key,
-              payload: payload, timeout: const Duration(seconds: 60));
-          if (res.statusCode == 200) {
-            _lastWorkingGeminiModel = model;
-            final parts = jsonDecode(res.body)['candidates'][0]['content']['parts'] as List;
-            return parts.map((e) => e['text'] ?? '').join().trim();
+      Future<String?> tryModels(Iterable<String> list) async {
+        for (final model in list) {
+          try {
+            // Disable thinking budget on Gemini 2.5 Flash models so Urdu replies arrive in ~1-2s.
+            final reqPayload = Map<String, dynamic>.from(payload);
+            if (model.contains('2.5')) {
+              final gc = Map<String, dynamic>.from(
+                  (reqPayload['generationConfig'] as Map?) ?? const {});
+              gc.putIfAbsent('thinkingConfig', () => {'thinkingBudget': 0});
+              reqPayload['generationConfig'] = gc;
+            }
+            final res = await _postGeminiJson(
+                client: client,
+                model: model,
+                apiKey: key,
+                payload: reqPayload,
+                timeout: const Duration(seconds: 30));
+            if (res.statusCode == 200) {
+              _lastWorkingGeminiModel = model;
+              final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+              final candidates = decoded['candidates'] as List?;
+              if (candidates == null || candidates.isEmpty) {
+                problem = '$model: empty response';
+                continue;
+              }
+              final content = candidates[0]['content'] as Map<String, dynamic>?;
+              final parts = content?['parts'] as List? ?? const [];
+              final text = parts.map((e) => e['text'] ?? '').join().trim();
+              if (text.isNotEmpty) return text;
+              problem = '$model: empty text';
+              continue;
+            }
+            final m = RegExp(r'"message"\s*:\s*"([^"]*)"').firstMatch(res.body)?[1];
+            problem = '$model: ${res.statusCode} ${m ?? ''}';
+          } catch (e) {
+            problem = '$model: $e';
           }
-          final m = RegExp(r'"message"\s*:\s*"([^"]*)"').firstMatch(res.body)?[1];
-          problem = '$model: ${res.statusCode} ${m ?? ''}';
-        } catch (e) {
-          problem = '$model: $e';
         }
+        return null;
       }
+
+      final fastRes = await tryModels(models.take(4));
+      if (fastRes != null) return fastRes;
+
+      // Only query live /models endpoint if the fast cascade failed.
+      final live = await _resolveGeminiModels(client, key);
+      final remaining = live.where((m) => !models.contains(m)).take(3);
+      final fallbackRes = await tryModels(remaining);
+      if (fallbackRes != null) return fallbackRes;
+
       throw Exception(problem);
     } finally {
       client.close(force: true);

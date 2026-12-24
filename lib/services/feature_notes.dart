@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-/// Once a day, reads the app's UI labels from GitHub so the agent knows new features.
+/// Fast, non-blocking feature knowledge for the agent.
+/// Always returns immediately from memory/disk cache (or built-in summary)
+/// and refreshes from GitHub in the background at most once per day.
 class FeatureNotes {
   static const _base =
       'https://raw.githubusercontent.com/Gulraizyaqoob/ffmpeg-studio/HEAD/lib/';
@@ -17,31 +20,79 @@ class FeatureNotes {
     'widgets/offline_ai_studio_card.dart',
   ];
 
+  static const String _builtInSummary = '''
+Built-in FFmpeg Studio modules:
+- Timeline & Editing: Multi-track V1/V2/A1/A2/C1/C2/C3, Blade Split, Ripple Delete, Speed, Mute, Freeze Frame, Markers, Nesting, Clipping Mask, Auto Reframe, Multi-Cam Studio, Multiple Sequences.
+- Captions (C1/C2/C3): Auto Captions (Whisper/Gemini), Viral Presets (Hormozi, CapCut Neon, Urdu Nastaleeq, Cinematic Dual, MrBeast Pop, Highlight Pill, Glitch Tech, Minimal Clean), Pro Font Pack & Custom Fonts, AI Proofread/Fix, Translate to C2/C3, Auto Emojis, Timing Shift, Overlap Cleanup, Export SRT/VTT/TXT, Direct Burn.
+- Color & FX: Auto Color Enhance, Brightness/Contrast/Saturation/Warmth/Vignette/Sharpen, Film Grain/Soft Glow/RGB Split, Built-in LUT Pack & Custom .cube LUTs, Fade In/Out, Cinematic Bars, Retention Punch Zoom, Ken Burns Zoom, Green Screen / Chroma Key, Transitions between cuts.
+- Audio & SFX: Voice Noise Removal, Edge/Kokoro Voiceover TTS, Auto Ducking, SFX Studio, Beat Sync Cuts, Auto Silence Jump-Cut.
+- Media & Creation: Image Editor Studio (open_image_studio), Video/Image Background Removal, YouTube Video Search & Download, HyperFrames Motion Graphics, Quran Video (50 Islamic Themes + Reciters + Urdu Translations + Editable C1), Viral Reels & Batch Export Queue.
+''';
+
+  static String? _memCache;
+  static bool _refreshing = false;
+
+  static File get _cacheFile =>
+      File('${Directory.systemTemp.path}/ffmpeg_studio_features_v2.txt');
+
+  /// Instant non-blocking read (0ms network wait on user messages).
   static Future<String> load() async {
-    final cache = File('${Directory.systemTemp.path}/ffmpeg_studio_features.txt');
-    if (cache.existsSync() &&
-        DateTime.now().difference(cache.lastModifiedSync()).inHours < 24) {
-      return cache.readAsStringSync();
+    if (_memCache != null && _memCache!.isNotEmpty) {
+      return _memCache!;
     }
+    final cache = _cacheFile;
+    if (cache.existsSync()) {
+      try {
+        final text = cache.readAsStringSync();
+        if (text.isNotEmpty) {
+          _memCache = text;
+          final ageHours =
+              DateTime.now().difference(cache.lastModifiedSync()).inHours;
+          if (ageHours >= 24) {
+            unawaited(_refreshInBackground());
+          }
+          return text;
+        }
+      } catch (_) {}
+    }
+    unawaited(_refreshInBackground());
+    return _builtInSummary;
+  }
+
+  static Future<void> _refreshInBackground() async {
+    if (_refreshing) return;
+    _refreshing = true;
     final label = RegExp(
-        r'''(?:Text\(|tooltip:|label:|title:)\s*['"]([^'"$\n]{4,50})['"]''');
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-    final out = StringBuffer();
+        r'''(?:Text\(|tooltip:|label:|title:)\s*['"]([^'"$\n]{4,45})['"]''');
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 6);
+    final out = StringBuffer(_builtInSummary);
+    var fetchedAny = false;
     try {
       for (final f in _files) {
-        final req = await client.getUrl(Uri.parse('$_base$f'));
-        final res = await req.close().timeout(const Duration(seconds: 30));
-        if (res.statusCode != 200) continue;
-        final src = await res.transform(utf8.decoder).join();
-        final found = label.allMatches(src).map((m) => m[1]!).toSet().take(250);
-        out.writeln('$f: ${found.join(' | ')}');
+        try {
+          final req = await client.getUrl(Uri.parse('$_base$f'));
+          final res = await req.close().timeout(const Duration(seconds: 10));
+          if (res.statusCode != 200) continue;
+          final src = await res.transform(utf8.decoder).join();
+          final found =
+              label.allMatches(src).map((m) => m[1]!).toSet().take(60);
+          if (found.isNotEmpty) {
+            out.writeln('$f: ${found.join(' | ')}');
+            fetchedAny = true;
+          }
+        } catch (_) {}
       }
-      if (out.isNotEmpty) cache.writeAsStringSync(out.toString());
-    } catch (_) {
-      if (cache.existsSync()) return cache.readAsStringSync();
+      if (fetchedAny) {
+        final str = out.toString();
+        _memCache = str;
+        try {
+          _cacheFile.writeAsStringSync(str);
+        } catch (_) {}
+      }
     } finally {
       client.close(force: true);
+      _refreshing = false;
     }
-    return out.toString();
   }
 }
