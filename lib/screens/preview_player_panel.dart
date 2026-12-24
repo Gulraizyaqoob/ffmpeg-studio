@@ -496,49 +496,46 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                             valueListenable: _playheadPosNotifier,
                                                             builder: (context, livePos, _) {
                                                           final liveSec = livePos.inMilliseconds / 1000.0;
-                                                          final liveClip = _clipAtTime(liveSec) ??
-                                                              _currentPlayingClip() ??
-                                                              activeClip;
                                                           final activeCaption = _activeCaptionAtPlayhead;
                                                           final activeFx =
-                                                              liveClip != null
+                                                              activeClip != null
                                                                   ? EffectsStore
-                                                                      .of(liveClip
+                                                                      .of(activeClip
                                                                           .id)
                                                                   : null;
                                                           final kf = activeFx !=
                                                                   null
                                                               ? _evalKeyframes(
                                                                   activeFx,
-                                                                  liveSec)
+                                                                  _currentSec)
                                                               : null;
 
                                                           final clipScale =
                                                               kf?.scale ??
-                                                                  liveClip
+                                                                  activeClip
                                                                       ?.scale ??
                                                                   1.0;
                                                           final clipRotRad = ((kf
                                                                           ?.rotation ??
-                                                                      liveClip
+                                                                      activeClip
                                                                           ?.rotation ??
                                                                       0.0) *
                                                                   math.pi /
                                                                   180.0);
                                                           final clipOpacity = (kf
                                                                       ?.opacity ??
-                                                                  liveClip
+                                                                  activeClip
                                                                       ?.opacity ??
                                                                   1.0)
                                                               .clamp(0.0, 1.0);
                                                           final dx = ((kf?.xPos ??
-                                                                      liveClip
+                                                                      activeClip
                                                                           ?.xPos ??
                                                                       0.5) -
                                                                   0.5) *
                                                               canvasW;
                                                           final dy = ((kf?.yPos ??
-                                                                      liveClip
+                                                                      activeClip
                                                                           ?.yPos ??
                                                                       0.5) -
                                                                   0.5) *
@@ -563,119 +560,6 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                   activeFx
                                                                       ?.maskY ??
                                                                   0.5;
-                                                          final maskRadius =
-                                                              kf?.maskRadius ??
-                                                                  activeFx
-                                                                      ?.maskRadius ??
-                                                                  0.20;
-
-                                                          final activeVisLayers = TimelineLayer.flattenVisible(_layers)
-                                                              .where((l) =>
-                                                                  l.type != 'audio' &&
-                                                                  liveSec >= l.startSec &&
-                                                                  liveSec <= l.endSec)
-                                                              .toList()
-                                                            ..sort((a, b) => a.trackLane.compareTo(b.trackLane));
-                                                          final activeLayerById = <String, TimelineLayer>{
-                                                            for (final l in activeVisLayers) l.id: l,
-                                                          };
-                                                          final consumedClipMaskIds = <String>{};
-                                                          TimelineLayer? v1ClipMaskLayer;
-                                                          bool v1ClipMaskInvert = false;
-                                                          if (activeFx != null && activeFx.hasClippingMask) {
-                                                            final cand = activeLayerById[activeFx.clippingMaskLayerId!];
-                                                            if (cand != null &&
-                                                                (cand.type == 'shape' ||
-                                                                    cand.type == 'image' ||
-                                                                    cand.type == 'text')) {
-                                                              v1ClipMaskLayer = cand;
-                                                              v1ClipMaskInvert = activeFx.clippingMaskInvert;
-                                                              consumedClipMaskIds.add(cand.id);
-                                                            }
-                                                          }
-                                                          for (final l in activeVisLayers) {
-                                                            if (l.type != 'video' && l.type != 'image') continue;
-                                                            final lFxCheck = EffectsStore.of(l.id);
-                                                            if (lFxCheck.hasClippingMask) {
-                                                              final cand = activeLayerById[lFxCheck.clippingMaskLayerId!];
-                                                              if (cand != null &&
-                                                                  cand.id != l.id &&
-                                                                  (cand.type == 'shape' ||
-                                                                      cand.type == 'image' ||
-                                                                      cand.type == 'text')) {
-                                                                consumedClipMaskIds.add(cand.id);
-                                                              }
-                                                            }
-                                                          }
-
-                                                          /// For V2+ Skia Layers (Image/Video frames): direct dstIn/dstOut SaveLayer
-                                                          Widget wrapWithClippingMask({
-                                                            required Widget targetWidget,
-                                                            required TimelineLayer? maskLayer,
-                                                            required bool invert,
-                                                          }) {
-                                                            if (maskLayer == null) return targetWidget;
-                                                            return _SaveLayerBox(
-                                                              child: Stack(
-                                                                fit: StackFit.expand,
-                                                                children: [
-                                                                  targetWidget,
-                                                                  _BlendModeBox(
-                                                                    blendMode: invert
-                                                                        ? BlendMode.dstOut
-                                                                        : BlendMode.dstIn,
-                                                                    child: _buildClippingMaskStencil(
-                                                                      maskLayer,
-                                                                      canvasW,
-                                                                      canvasH,
-                                                                    ),
-                                                                  ),
-                                                                ],
-                                                              ),
-                                                            );
-                                                          }
-
-                                                          /// For V1 Native GPU Video (`TextureLayer` on Windows):
-                                                          /// Paints a pure-Skia Black Cutout Matte OVER V1 (ZERO TextureLayer inside saveLayer!)
-                                                          /// so 60 FPS video shines crisply INSIDE the text/shape/PNG while outside is solid black!
-                                                          Widget buildV1CutoutMatteOverlay(
-                                                            TimelineLayer maskLayer,
-                                                            bool invert,
-                                                          ) {
-                                                            if (invert) {
-                                                              return IgnorePointer(
-                                                                child: ColorFiltered(
-                                                                  colorFilter: const ColorFilter.mode(
-                                                                    Colors.black,
-                                                                    BlendMode.srcIn,
-                                                                  ),
-                                                                  child: _buildClippingMaskStencil(
-                                                                    maskLayer,
-                                                                    canvasW,
-                                                                    canvasH,
-                                                                  ),
-                                                                ),
-                                                              );
-                                                            }
-                                                            return IgnorePointer(
-                                                              child: _SaveLayerBox(
-                                                                child: Stack(
-                                                                  fit: StackFit.expand,
-                                                                  children: [
-                                                                    const ColoredBox(color: Colors.black),
-                                                                    _BlendModeBox(
-                                                                      blendMode: BlendMode.dstOut,
-                                                                      child: _buildClippingMaskStencil(
-                                                                        maskLayer,
-                                                                        canvasW,
-                                                                        canvasH,
-                                                                      ),
-                                                                    ),
-                                                                  ],
-                                                                ),
-                                                              ),
-                                                            );
-                                                          }
 
                                                           return Stack(
                                                             fit:
@@ -714,8 +598,6 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                             maskX,
                                                                         maskY:
                                                                             maskY,
-                                                                        maskRadius:
-                                                                            maskRadius,
                                                                         child: () {
                                                                           if (!_v1TrackVisible) {
                                                                             return const ColoredBox(color: Colors.black);
@@ -775,7 +657,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                     ),
                                                                   ),
                                                                 ),
-                                                                ),
+                                                              ),
                                                               if (_colorSplitScreen)
                                                                 Positioned(
                                                                   left: canvasW * _colorSplitPos.clamp(0.05, 0.95),
@@ -859,13 +741,6 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                         ],
                                                                       ),
                                                                     ),
-                                                                  ),
-                                                                ),
-                                                              if (v1ClipMaskLayer != null)
-                                                                Positioned.fill(
-                                                                  child: buildV1CutoutMatteOverlay(
-                                                                    v1ClipMaskLayer,
-                                                                    v1ClipMaskInvert,
                                                                   ),
                                                                 ),
                                                               if (_cinematicBarsEnabled &&
@@ -1083,8 +958,17 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                     ],
                                                                   ),
                                                                 ),
-                                                              ...activeVisLayers
-                                                                  .where((l) => !consumedClipMaskIds.contains(l.id))
+                                                              ...(TimelineLayer.flattenVisible(_layers)
+                                                                    .where((l) =>
+                                                                        l.type !=
+                                                                            'audio' &&
+                                                                        _currentSec >=
+                                                                            l.startSec &&
+                                                                        _currentSec <=
+                                                                            l.endSec)
+                                                                    .toList()
+                                                                  ..sort((a, b) => a.trackLane
+                                                                      .compareTo(b.trackLane)))
                                                                   .map((layer) {
                                                                 final isSel =
                                                                     layer.id ==
@@ -1138,12 +1022,6 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                 final effMaskY =
                                                                     lKf?.maskY ??
                                                                         lFx.maskY;
-                                                                final effMaskRadius =
-                                                                    lKf?.maskRadius ??
-                                                                        lFx.maskRadius;
-                                                                final layerMaskObj = lFx.hasClippingMask
-                                                                    ? activeLayerById[lFx.clippingMaskLayerId!]
-                                                                    : null;
 
                                                                 final layerFontFam =
                                                                     _layerFontFamilies[
@@ -1178,7 +1056,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                         .clamp(0.25, 12.0)
                                                                         .toDouble();
 
-                                                                final layerContentWidget = Center(
+                                                                return Center(
                                                                   child: OverflowBox(
                                                                     minWidth: 0,
                                                                     maxWidth: double.infinity,
@@ -1223,8 +1101,6 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                   effMaskX,
                                                                               maskY:
                                                                                   effMaskY,
-                                                                              maskRadius:
-                                                                                  effMaskRadius,
                                                                               child:
                                                                                   MouseRegion(
                                                                                 cursor: SystemMouseCursors.move,
@@ -1280,45 +1156,75 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                           )
                                                                                         : layer.type == 'video'
                                                                                             ? () {
-                                                                                                _ensureV2OverlayPreviewFrames(layer, lFx, prioritize: true);
-                                                                                                final prevCache = _v2OverlayPreviewCache[layer.id];
-                                                                                                if (prevCache != null && prevCache.frames.isNotEmpty) {
-                                                                                                  final localT = (_currentSec - layer.startSec).clamp(0.0, 99999.0);
-                                                                                                  final fIdx = (localT * prevCache.fps)
-                                                                                                      .floor()
-                                                                                                      .clamp(0, prevCache.frames.length - 1);
+                                                                                                final needsAlpha = _needsAlphaPngPreview(layer, lFx);
+                                                                                                if (needsAlpha) {
+                                                                                                  _ensureV2OverlayPreviewFrames(layer, lFx, prioritize: true);
+                                                                                                  final prevCache = _v2OverlayPreviewCache[layer.id];
+                                                                                                  if (prevCache != null && prevCache.frames.isNotEmpty) {
+                                                                                                    final localT = (_currentSec - layer.startSec).clamp(0.0, 99999.0);
+                                                                                                    final fIdx = (localT * prevCache.fps)
+                                                                                                        .floor()
+                                                                                                        .clamp(0, prevCache.frames.length - 1);
+                                                                                                    return SizedBox(
+                                                                                                      width: canvasW,
+                                                                                                      height: canvasH,
+                                                                                                      child: Image.file(
+                                                                                                        File(prevCache.frames[fIdx]),
+                                                                                                        fit: BoxFit.contain,
+                                                                                                        gaplessPlayback: true,
+                                                                                                        filterQuality: FilterQuality.medium,
+                                                                                                      ),
+                                                                                                    );
+                                                                                                  }
+                                                                                                }
+                                                                                                // Native 30/60 FPS live video player for V2+ clips (instant playback, zero lag!)
+                                                                                                final liveCtrl = _v2VideoControllerFor(layer);
+                                                                                                if (liveCtrl != null) {
                                                                                                   return SizedBox(
                                                                                                     width: canvasW,
                                                                                                     height: canvasH,
-                                                                                                    child: Image.file(
-                                                                                                      File(prevCache.frames[fIdx]),
+                                                                                                    child: Video(
+                                                                                                      controller: liveCtrl,
                                                                                                       fit: BoxFit.contain,
-                                                                                                      gaplessPlayback: true,
-                                                                                                      filterQuality: FilterQuality.medium,
+                                                                                                      controls: (state) => const SizedBox.shrink(),
                                                                                                     ),
                                                                                                   );
                                                                                                 }
+                                                                                                final durKey = (layer.endSec - layer.startSec)
+                                                                                                    .clamp(0.5, 60.0)
+                                                                                                    .toStringAsFixed(1);
+                                                                                                final sigKey =
+                                                                                                    '${layer.id}|${layer.content}|${layer.sourceOffsetSec.toStringAsFixed(2)}|$durKey|${lFx.chromaKeyEnabled}|${lFx.chromaKeyColor}|${lFx.chromaSimilarity.toStringAsFixed(2)}|${lFx.chromaBlend.toStringAsFixed(2)}|${lFx.chromaDespill}';
+                                                                                                final previewFailed = _v2OverlayPreviewFailed.contains(sigKey);
                                                                                                 return Container(
                                                                                                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                                                                                                   decoration: BoxDecoration(
                                                                                                     color: StudioTheme.current.bgPanel.withAlpha(205),
                                                                                                     borderRadius: BorderRadius.circular(8),
                                                                                                     border: Border.all(
-                                                                                                      color: const Color(0xFF4ADE80),
+                                                                                                      color: previewFailed
+                                                                                                          ? const Color(0xFFF59E0B)
+                                                                                                          : const Color(0xFF4ADE80),
                                                                                                       width: 1.4,
                                                                                                     ),
                                                                                                   ),
                                                                                                   child: Row(
                                                                                                     mainAxisSize: MainAxisSize.min,
                                                                                                     children: [
-                                                                                                      const Icon(
-                                                                                                        Icons.auto_awesome_motion_rounded,
+                                                                                                      Icon(
+                                                                                                        previewFailed
+                                                                                                            ? Icons.videocam_rounded
+                                                                                                            : Icons.auto_awesome_motion_rounded,
                                                                                                         size: 14,
-                                                                                                        color: Color(0xFF4ADE80),
+                                                                                                        color: previewFailed
+                                                                                                            ? const Color(0xFFF59E0B)
+                                                                                                            : const Color(0xFF4ADE80),
                                                                                                       ),
                                                                                                       const SizedBox(width: 6),
                                                                                                       Text(
-                                                                                                        'Loading Live Preview: ${layer.name}...',
+                                                                                                        previewFailed
+                                                                                                            ? 'V2 Video Overlay: ${layer.name}'
+                                                                                                            : 'Loading Live Preview: ${layer.name}...',
                                                                                                         style: const TextStyle(
                                                                                                           fontSize: 11.5,
                                                                                                           fontWeight: FontWeight.bold,
@@ -1380,20 +1286,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                     ),
                                                                   ),
                                                                 );
-                                                                return wrapWithClippingMask(
-                                                                  targetWidget: layerContentWidget,
-                                                                  maskLayer: layerMaskObj,
-                                                                  invert: lFx.clippingMaskInvert,
-                                                                );
                                                               }),
-                                                              // Interactive Draggable Overlay Handle for Active Clipping Mask Layers!
-                                                              ...activeVisLayers
-                                                                  .where((l) => consumedClipMaskIds.contains(l.id))
-                                                                  .map((maskL) => _buildClippingMaskDragHandle(
-                                                                        maskL,
-                                                                        canvasW,
-                                                                        canvasH,
-                                                                      )),
                                                               if (activeCaption !=
                                                                   null)
                                                                 _buildLiveAnimatedCaptionOverlay(
@@ -2444,241 +2337,4 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
     );
   }
 
-
-  /// Renders an opaque alpha stencil of a Shape, PNG Image, or Text layer for Live Clipping Mask
-  Widget _buildClippingMaskStencil(
-    TimelineLayer layer,
-    double canvasW,
-    double canvasH,
-  ) {
-    final lStyle = _layerStyles[layer.id] ?? LayerStyle();
-    final lFx = EffectsStore.of(layer.id);
-    final lKf = _evalKeyframes(lFx, _currentSec);
-
-    final effX = lKf?.xPos ?? layer.xPos;
-    final effY = lKf?.yPos ?? layer.yPos;
-    final effScale = lKf?.scale ?? lStyle.scale;
-    final effRot = lKf?.rotation ?? lStyle.rotation;
-    final imgSizeFactor = (layer.size / 500.0).clamp(0.05, 12.0).toDouble();
-    final effectiveLayerScale =
-        layer.type == 'image' ? (imgSizeFactor * effScale) : effScale;
-    final layerFontFam =
-        _layerFontFamilies[layer.id] ?? _loadedTextFontFamily;
-
-    Widget stencilBody;
-    if (layer.type == 'shape') {
-      final unit = (canvasH / 1080.0).clamp(0.08, 4.0);
-      final hPx = (layer.size * unit).clamp(12.0, canvasH * 4.0).toDouble();
-      final aspectW =
-          (hPx * (canvasW / canvasH)).clamp(12.0, canvasW * 4.0).toDouble();
-      final kind = layer.content.toLowerCase();
-      if (kind.contains('full')) {
-        stencilBody = Container(
-          width: canvasW,
-          height: canvasH,
-          color: Colors.white,
-        );
-      } else if (kind.contains('circle')) {
-        stencilBody = Container(
-          width: hPx,
-          height: hPx,
-          decoration: const BoxDecoration(
-            color: Colors.white,
-            shape: BoxShape.circle,
-          ),
-        );
-      } else if (kind.contains('round')) {
-        stencilBody = Container(
-          width: aspectW,
-          height: hPx,
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius:
-                BorderRadius.circular((18.0 * unit * 1.6).clamp(4.0, 32.0)),
-          ),
-        );
-      } else if (kind.contains('line')) {
-        final lh = (8.0 * unit) < 3.0 ? 3.0 : (8.0 * unit);
-        stencilBody = Container(
-          width: aspectW,
-          height: lh,
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(3),
-          ),
-        );
-      } else {
-        stencilBody = Container(
-          width: aspectW,
-          height: hPx,
-          color: Colors.white,
-        );
-      }
-    } else if (layer.type == 'image' && File(layer.content).existsSync()) {
-      stencilBody = SizedBox(
-        width: canvasW,
-        height: canvasH,
-        child: Image.file(
-          File(layer.content),
-          fit: BoxFit.contain,
-          filterQuality: FilterQuality.medium,
-        ),
-      );
-    } else {
-      stencilBody = ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: canvasW * 0.94),
-        child: _buildStrokedText(
-          text: layer.formattedText,
-          textAlign: layer.align == 'left'
-              ? TextAlign.left
-              : layer.align == 'right'
-                  ? TextAlign.right
-                  : TextAlign.center,
-          textDirection: lStyle.isRtl ? TextDirection.rtl : TextDirection.ltr,
-          fontSize: (layer.size * 0.45).clamp(10.0, 110.0),
-          fillColor: Colors.white,
-          isBold: layer.isBold,
-          isItalic: lStyle.isItalic,
-          isUnderline: lStyle.isUnderline,
-          hasFill: true,
-          letterSpacing: layer.letterSpacing * 0.5,
-          lineHeight: layer.lineSpacing,
-          hasStroke: false,
-          strokeColor: Colors.white,
-          strokeWidth: 0.0,
-          shadows: null,
-          fontFamily: layerFontFam,
-        ),
-      );
-    }
-
-    return IgnorePointer(
-      child: Center(
-        child: OverflowBox(
-          minWidth: 0,
-          maxWidth: double.infinity,
-          minHeight: 0,
-          maxHeight: double.infinity,
-          child: Transform.translate(
-            offset: Offset(
-              (effX - 0.5) * canvasW + lStyle.anchorX,
-              (effY - 0.5) * canvasH + lStyle.anchorY,
-            ),
-            child: Transform.rotate(
-              angle: effRot * math.pi / 180.0,
-              child: Transform.scale(
-                scale: effectiveLayerScale,
-                child: stencilBody,
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  /// Invisible interactive drag box + pink outline when selected so you can drag your Clipping Mask live!
-  Widget _buildClippingMaskDragHandle(
-    TimelineLayer layer,
-    double canvasW,
-    double canvasH,
-  ) {
-    final isSel = layer.id == _selectedLayerId;
-    final lStyle = _layerStyles[layer.id] ?? LayerStyle();
-    final lFx = EffectsStore.of(layer.id);
-    final lKf = _evalKeyframes(lFx, _currentSec);
-
-    final effX = lKf?.xPos ?? layer.xPos;
-    final effY = lKf?.yPos ?? layer.yPos;
-    final effScale = lKf?.scale ?? lStyle.scale;
-    final effRot = lKf?.rotation ?? lStyle.rotation;
-    final imgSizeFactor = (layer.size / 500.0).clamp(0.05, 12.0).toDouble();
-    final effectiveLayerScale =
-        layer.type == 'image' ? (imgSizeFactor * effScale) : effScale;
-    final safeBorderScale = effectiveLayerScale.clamp(0.25, 12.0).toDouble();
-
-    final unit = (canvasH / 1080.0).clamp(0.08, 4.0);
-    double boxW = 140.0;
-    double boxH = 80.0;
-    if (layer.type == 'shape') {
-      final hPx = (layer.size * unit).clamp(24.0, canvasH * 2.0).toDouble();
-      final kind = layer.content.toLowerCase();
-      boxH = kind.contains('line') ? 24.0 : hPx;
-      boxW = kind.contains('circle')
-          ? hPx
-          : (hPx * (canvasW / canvasH)).clamp(24.0, canvasW * 2.0).toDouble();
-    } else if (layer.type == 'image') {
-      boxW = canvasW * 0.5;
-      boxH = canvasH * 0.5;
-    } else {
-      final fSz = (layer.size * 0.45).clamp(14.0, 110.0);
-      boxW = (layer.formattedText.length * fSz * 0.65).clamp(80.0, canvasW * 0.9);
-      boxH = (fSz * 1.45).clamp(32.0, canvasH * 0.6);
-    }
-
-    return Center(
-      child: OverflowBox(
-        minWidth: 0,
-        maxWidth: double.infinity,
-        minHeight: 0,
-        maxHeight: double.infinity,
-        child: Transform.translate(
-          offset: Offset(
-            (effX - 0.5) * canvasW + lStyle.anchorX,
-            (effY - 0.5) * canvasH + lStyle.anchorY,
-          ),
-          child: Transform.rotate(
-            angle: effRot * math.pi / 180.0,
-            child: Transform.scale(
-              scale: effectiveLayerScale,
-              child: MouseRegion(
-                cursor: SystemMouseCursors.move,
-                child: GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  onTap: () => _selectLayer(layer),
-                  onPanStart: (_) => _selectLayer(layer),
-                  onPanUpdate: (details) {
-                    setState(() {
-                      final panGain =
-                          effectiveLayerScale.clamp(0.05, 15.0).toDouble();
-                      layer.xPos =
-                          (layer.xPos + (details.delta.dx * panGain) / canvasW)
-                              .clamp(-2.5, 3.5)
-                              .toDouble();
-                      layer.yPos =
-                          (layer.yPos + (details.delta.dy * panGain) / canvasH)
-                              .clamp(-2.5, 3.5)
-                              .toDouble();
-                      layer.position = 'custom';
-                    });
-                    _markHistoryDirty();
-                  },
-                  onPanEnd: (_) => _flushPendingHistory(),
-                  child: Container(
-                    width: boxW,
-                    height: boxH,
-                    decoration: isSel
-                        ? BoxDecoration(
-                            border: Border.all(
-                              color: const Color(0xFFEC4899),
-                              width: (1.6 / safeBorderScale)
-                                  .clamp(0.3, 2.5)
-                                  .toDouble(),
-                            ),
-                            borderRadius: BorderRadius.circular(
-                              layer.content.toLowerCase().contains('circle')
-                                  ? boxW / 2
-                                  : 6,
-                            ),
-                          )
-                        : null,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
 }

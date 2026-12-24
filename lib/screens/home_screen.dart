@@ -41,6 +41,26 @@ part 'resources_bin_panel.dart';
 part 'captions_editor_panel.dart';
 part 'preview_player_panel.dart';
 
+class _AuxAudioSlot {
+  final Player player = Player();
+  StreamSubscription<String>? errorSub;
+  String? layerId;
+  String? path;
+  bool switching = false;
+  DateTime lastSeekAt = DateTime.fromMillisecondsSinceEpoch(0);
+}
+
+class _V2VideoSlot {
+  final Player player = Player();
+  late final VideoController controller = VideoController(player);
+  StreamSubscription<String>? errorSub;
+  String? layerId;
+  String? path;
+  bool switching = false;
+  bool ready = false;
+  DateTime lastSeekAt = DateTime.fromMillisecondsSinceEpoch(0);
+}
+
 class _MediaPoolItem {
   final String id;
   final String path;
@@ -740,10 +760,15 @@ class _HomeScreenState extends State<HomeScreen>
 
   late final Player _player = Player();
   late final VideoController _videoController = VideoController(_player);
+  final List<_AuxAudioSlot> _auxAudioPool = [];
+  final List<_V2VideoSlot> _v2VideoPool = [];
+  static const int _maxSimultaneousAuxAudio = 16;
+  static const int _maxSimultaneousV2Video = 6;
   StreamSubscription<Duration>? _posSub;
   StreamSubscription<Duration>? _durSub;
   StreamSubscription<bool>? _playSub;
   StreamSubscription<bool>? _compSub;
+  StreamSubscription<String>? _playerErrorSub;
   String? _playingClipId;
   bool _isSwitchingClip = false;
 
@@ -799,6 +824,7 @@ class _HomeScreenState extends State<HomeScreen>
   final Map<String, ({List<String> frames, double fps, String sig})>
       _v2OverlayPreviewCache = {};
   final Set<String> _v2OverlayPreviewLoading = {};
+  final Set<String> _v2OverlayPreviewFailed = {};
   final List<({TimelineLayer layer, AdvancedEffectsData fx, String sig, String loadKey})>
       _v2OverlayPreviewQueue = [];
   int _v2OverlayPreviewActiveWorkers = 0;
@@ -3431,6 +3457,8 @@ class _HomeScreenState extends State<HomeScreen>
     // 1. Completely empty timeline -> full reset of player, preview, duration, playhead & In/Out
     if (!_hasTimelineContent) {
       _stopVirtualPlayback();
+      _stopAuxAudioLayer();
+      _stopV2VideoLayers();
       _player.stop();
       setState(() {
         _isPlaying = false;
@@ -3454,6 +3482,7 @@ class _HomeScreenState extends State<HomeScreen>
     // 2. No V1 clips left (only captions/text/shapes/audio remain) -> stop V1 video player cleanly
     if (_clips.isEmpty) {
       _stopVirtualPlayback();
+      _stopAuxAudioLayer();
       _player.stop();
       final remEndSec = _playableTimelineEndSec.clamp(15.0, 99999.0).toDouble();
       final nextPosSec = _currentSec.clamp(0.0, remEndSec).toDouble();
@@ -3468,6 +3497,7 @@ class _HomeScreenState extends State<HomeScreen>
         _currentPos = nextPos;
       });
       _playheadPosNotifier.value = nextPos;
+      _syncV2VideoLayersAt(nextPosSec, shouldPlay: false, forceSeek: true);
       return;
     }
 
@@ -3478,6 +3508,7 @@ class _HomeScreenState extends State<HomeScreen>
         _previewPath != null && _clips.any((c) => c.path == _previewPath);
     if (!playingStillExists || !previewStillExists) {
       _stopVirtualPlayback();
+      _stopAuxAudioLayer();
       _player.pause();
       final target = _clipAtTime(_currentSec) ?? _clips.first;
       final remEndSec = _playableTimelineEndSec.clamp(1.0, 99999.0).toDouble();
@@ -3539,6 +3570,343 @@ class _HomeScreenState extends State<HomeScreen>
         ? 0.0
         : (_volume * (activeClip?.volume ?? 1.0)).clamp(0.0, 100.0).toDouble();
     _player.setVolume(effVol);
+    if (_isPlaying) {
+      _syncAuxAudioLayerAt(_currentSec, shouldPlay: true);
+    } else {
+      for (final slot in _auxAudioPool) {
+        final st = slot.layerId != null ? _layerStyles[slot.layerId!] : null;
+        final lVol = (st?.scale ?? 1.0).clamp(0.0, 2.0).toDouble();
+        slot.player.setVolume((_volume * lVol).clamp(0.0, 100.0).toDouble());
+      }
+    }
+  }
+
+  void _stopAuxAudioLayer({String? onlyLayerId}) {
+    for (final slot in _auxAudioPool) {
+      if (onlyLayerId != null && slot.layerId != onlyLayerId) continue;
+      slot.layerId = null;
+      slot.switching = false;
+      try {
+        slot.player.pause();
+      } catch (_) {}
+    }
+  }
+
+  void _stopV2VideoLayers({String? onlyLayerId}) {
+    for (final slot in _v2VideoPool) {
+      if (onlyLayerId != null && slot.layerId != onlyLayerId) continue;
+      slot.layerId = null;
+      slot.switching = false;
+      try {
+        slot.player.pause();
+      } catch (_) {}
+    }
+  }
+
+  /// True when a V2+ video layer needs transparent RGBA frame compositing (Chroma Key or Alpha WebM/MOV)
+  bool _needsAlphaPngPreview(TimelineLayer layer, AdvancedEffectsData fx) {
+    final lower = layer.content.toLowerCase();
+    return fx.chromaKeyEnabled ||
+        lower.endsWith('_transparent.webm') ||
+        lower.endsWith('_transparent_vp8.webm') ||
+        lower.endsWith('.webm') ||
+        lower.endsWith('.mov');
+  }
+
+  /// Returns an active native 30/60fps VideoController for a V2+ video layer (creating/syncing slot on demand)
+  VideoController? _v2VideoControllerFor(TimelineLayer layer) {
+    if (layer.type != 'video' || !File(layer.content).existsSync()) return null;
+    for (final slot in _v2VideoPool) {
+      if (slot.layerId == layer.id && slot.path == layer.content) {
+        return slot.controller;
+      }
+    }
+    _syncV2VideoLayersAt(_currentSec, shouldPlay: _isPlaying, forceSeek: true);
+    for (final slot in _v2VideoPool) {
+      if (slot.layerId == layer.id && slot.path == layer.content) {
+        return slot.controller;
+      }
+    }
+    return null;
+  }
+
+  /// Syncs ALL active V2+ video layers at native 30/60 FPS with zero lag & zero audio duplication!
+  void _syncV2VideoLayersAt(
+    double timelineSec, {
+    required bool shouldPlay,
+    bool forceSeek = false,
+  }) {
+    if (!mounted) return;
+    final activeVideos = <TimelineLayer>[];
+    for (final l in TimelineLayer.flattenVisible(_layers)) {
+      if (l.type != 'video' ||
+          l.content.isEmpty ||
+          !File(l.content).existsSync()) {
+        continue;
+      }
+      if (timelineSec >= l.startSec - 0.03 && timelineSec <= l.endSec + 0.03) {
+        final fx = EffectsStore.of(l.id);
+        final needsPng = _needsAlphaPngPreview(l, fx);
+        final hasPng = _v2OverlayPreviewCache[l.id]?.frames.isNotEmpty == true;
+        // Use native live Video player whenever alpha PNGs aren't needed OR as instant fallback while/if PNGs aren't ready
+        if (!needsPng || !hasPng) {
+          activeVideos.add(l);
+        }
+      }
+    }
+
+    final activeIds = activeVideos.map((l) => l.id).toSet();
+    for (final slot in _v2VideoPool) {
+      if (slot.layerId != null && !activeIds.contains(slot.layerId)) {
+        slot.layerId = null;
+        if (slot.player.state.playing) {
+          slot.player.pause();
+        }
+      }
+    }
+
+    final now = DateTime.now();
+    for (final vid in activeVideos) {
+      _V2VideoSlot? slot;
+      for (final s in _v2VideoPool) {
+        if (s.layerId == vid.id) {
+          slot = s;
+          break;
+        }
+      }
+      if (slot == null) {
+        // Prefer an idle slot already holding the exact same media path for instant zero-open reuse
+        for (final s in _v2VideoPool) {
+          if (s.layerId == null && s.path == vid.content && !s.switching) {
+            slot = s;
+            break;
+          }
+        }
+      }
+      if (slot == null) {
+        for (final s in _v2VideoPool) {
+          if (s.layerId == null && !s.switching) {
+            slot = s;
+            break;
+          }
+        }
+      }
+      if (slot == null && _v2VideoPool.length < _maxSimultaneousV2Video) {
+        slot = _V2VideoSlot();
+        slot.errorSub = slot.player.stream.error.listen((_) {});
+        _v2VideoPool.add(slot);
+      }
+      if (slot == null) continue;
+
+      slot.layerId = vid.id;
+      final maxSrc = math.max<double>(0.0, vid.sourceDurationSec - 0.05);
+      final localSec = ((timelineSec - vid.startSec) + vid.sourceOffsetSec)
+          .clamp(0.0, maxSrc > 0.0 ? maxSrc : 99999.0)
+          .toDouble();
+
+      final needsOpen =
+          slot.path != vid.content || slot.player.state.playlist.medias.isEmpty;
+
+      if (needsOpen) {
+        if (slot.switching) continue;
+        final targetSlot = slot;
+        final targetId = vid.id;
+        targetSlot.switching = true;
+        targetSlot.ready = false;
+        targetSlot.path = vid.content;
+        () async {
+          try {
+            await targetSlot.player.open(Media(vid.content), play: false);
+            if (!mounted || targetSlot.layerId != targetId) return;
+            await targetSlot.player.setVolume(0.0); // Audio handled by multi-track audio mixer
+            if (localSec > 0.04) {
+              await Future.delayed(const Duration(milliseconds: 45));
+              if (!mounted || targetSlot.layerId != targetId) return;
+              await targetSlot.player
+                  .seek(Duration(milliseconds: (localSec * 1000).round()));
+            }
+            targetSlot.ready = true;
+            if (shouldPlay && _isPlaying && targetSlot.layerId == targetId) {
+              await targetSlot.player.play();
+            }
+            if (mounted) setState(() {});
+          } catch (_) {
+            // Never crash preview on unsupported V2 video codec
+          } finally {
+            targetSlot.switching = false;
+          }
+        }();
+        continue;
+      }
+
+      if (slot.switching) continue;
+      slot.player.setVolume(0.0);
+      final curSec = slot.player.state.position.inMilliseconds / 1000.0;
+      final drift = (curSec - localSec).abs();
+      final canSeekNow =
+          now.difference(slot.lastSeekAt).inMilliseconds >= (shouldPlay ? 220 : 65);
+      if ((forceSeek && drift > 0.04 && canSeekNow) ||
+          (shouldPlay && drift > 0.35 && canSeekNow)) {
+        slot.lastSeekAt = now;
+        slot.player.seek(Duration(milliseconds: (localSec * 1000).round()));
+      }
+      if (shouldPlay) {
+        if (!slot.player.state.playing) {
+          slot.player.play();
+        }
+      } else if (slot.player.state.playing) {
+        slot.player.pause();
+      }
+    }
+  }
+
+  /// Simultaneous Multi-Track Audio Mixer (10+ audio layers playing AT THE SAME TIME!)
+  /// Syncs EVERY active visible A1/A2/A3..A16 audio layer with individual Volume & Live Fade-In/Out!
+  void _syncAuxAudioLayerAt(
+    double timelineSec, {
+    required bool shouldPlay,
+    bool forceSeek = false,
+  }) {
+    if (!mounted) return;
+    if (!shouldPlay) {
+      for (final slot in _auxAudioPool) {
+        if (slot.player.state.playing) {
+          slot.player.pause();
+        }
+      }
+      return;
+    }
+
+    final activeAudios = <TimelineLayer>[];
+    for (final l in TimelineLayer.flattenVisible(_layers)) {
+      if (l.type != 'audio' ||
+          l.content.isEmpty ||
+          !File(l.content).existsSync()) {
+        continue;
+      }
+      if (timelineSec >= l.startSec - 0.02 && timelineSec < l.endSec - 0.02) {
+        activeAudios.add(l);
+      }
+    }
+
+    if (activeAudios.isEmpty) {
+      for (final slot in _auxAudioPool) {
+        slot.layerId = null;
+        if (slot.player.state.playing) {
+          slot.player.pause();
+        }
+      }
+      return;
+    }
+
+    final activeIds = activeAudios.map((l) => l.id).toSet();
+    for (final slot in _auxAudioPool) {
+      if (slot.layerId != null && !activeIds.contains(slot.layerId)) {
+        slot.layerId = null;
+        if (slot.player.state.playing) {
+          slot.player.pause();
+        }
+      }
+    }
+
+    final now = DateTime.now();
+    for (final aud in activeAudios) {
+      _AuxAudioSlot? slot;
+      for (final s in _auxAudioPool) {
+        if (s.layerId == aud.id) {
+          slot = s;
+          break;
+        }
+      }
+      if (slot == null) {
+        for (final s in _auxAudioPool) {
+          if (s.layerId == null && s.path == aud.content && !s.switching) {
+            slot = s;
+            break;
+          }
+        }
+      }
+      if (slot == null) {
+        for (final s in _auxAudioPool) {
+          if (s.layerId == null && !s.switching) {
+            slot = s;
+            break;
+          }
+        }
+      }
+      if (slot == null && _auxAudioPool.length < _maxSimultaneousAuxAudio) {
+        slot = _AuxAudioSlot();
+        slot.errorSub = slot.player.stream.error.listen((_) {});
+        _auxAudioPool.add(slot);
+      }
+      if (slot == null) continue;
+
+      slot.layerId = aud.id;
+      final maxSrc = math.max<double>(0.0, aud.sourceDurationSec - 0.05);
+      final localSec = ((timelineSec - aud.startSec) + aud.sourceOffsetSec)
+          .clamp(0.0, maxSrc > 0.0 ? maxSrc : 99999.0)
+          .toDouble();
+
+      // Compute per-layer live volume (0%..200% via style.scale) + real-time Fade-In / Fade-Out curve!
+      final st = _layerStyles[aud.id];
+      final layerVol = (st?.scale ?? 1.0).clamp(0.0, 2.0).toDouble();
+      double fadeGain = 1.0;
+      final relT = (timelineSec - aud.startSec).clamp(0.0, 99999.0);
+      final remT = (aud.endSec - timelineSec).clamp(0.0, 99999.0);
+      final fi = st?.fadeInSec ?? 0.0;
+      final fo = st?.fadeOutSec ?? 0.0;
+      if (fi > 0.05 && relT < fi) {
+        fadeGain = math.min(fadeGain, (relT / fi).clamp(0.0, 1.0));
+      }
+      if (fo > 0.05 && remT < fo) {
+        fadeGain = math.min(fadeGain, (remT / fo).clamp(0.0, 1.0));
+      }
+      final targetVol =
+          (_volume * layerVol * fadeGain).clamp(0.0, 100.0).toDouble();
+
+      final needsOpen =
+          slot.path != aud.content || slot.player.state.playlist.medias.isEmpty;
+
+      if (needsOpen) {
+        if (slot.switching) continue;
+        final targetSlot = slot;
+        final targetId = aud.id;
+        targetSlot.switching = true;
+        targetSlot.path = aud.content;
+        () async {
+          try {
+            await targetSlot.player.open(Media(aud.content), play: false);
+            if (!mounted || !_isPlaying || targetSlot.layerId != targetId) return;
+            await targetSlot.player.setVolume(targetVol);
+            if (localSec > 0.05) {
+              await Future.delayed(const Duration(milliseconds: 35));
+              if (!mounted || !_isPlaying || targetSlot.layerId != targetId) return;
+              await targetSlot.player
+                  .seek(Duration(milliseconds: (localSec * 1000).round()));
+            }
+            await targetSlot.player.play();
+          } catch (_) {
+            // Audio stream may be absent or unsupported; never crash preview
+          } finally {
+            targetSlot.switching = false;
+          }
+        }();
+        continue;
+      }
+
+      if (slot.switching) continue;
+      final curSec = slot.player.state.position.inMilliseconds / 1000.0;
+      final drift = (curSec - localSec).abs();
+      final canSeek = now.difference(slot.lastSeekAt).inMilliseconds >= 200;
+      if ((forceSeek && drift > 0.05) || (drift > 0.32 && canSeek)) {
+        slot.lastSeekAt = now;
+        slot.player.seek(Duration(milliseconds: (localSec * 1000).round()));
+      }
+      slot.player.setVolume(targetVol);
+      if (!slot.player.state.playing) {
+        slot.player.play();
+      }
+    }
   }
 
   /// Prompts confirmation before discarding unsaved project edits
@@ -3599,6 +3967,8 @@ class _HomeScreenState extends State<HomeScreen>
     bool resetHistory = true,
   }) async {
     _stopVirtualPlayback();
+    _stopAuxAudioLayer();
+    _stopV2VideoLayers();
     _historyCoalesceTimer?.cancel();
     await _player.stop();
     if (!mounted) return;
@@ -3816,6 +4186,8 @@ class _HomeScreenState extends State<HomeScreen>
           final nextDur = Duration(milliseconds: (globalSec * 1000).round());
           _currentPos = nextDur;
           _playheadPosNotifier.value = nextDur;
+          _syncAuxAudioLayerAt(globalSec, shouldPlay: true);
+          _syncV2VideoLayersAt(globalSec, shouldPlay: true);
           if (globalSec >= curClip.endSec - 0.06) {
             _advancePlaybackAfterClip(curClip);
           }
@@ -3824,6 +4196,16 @@ class _HomeScreenState extends State<HomeScreen>
       }
       _currentPos = pos;
       _playheadPosNotifier.value = pos;
+    });
+    _playerErrorSub = _player.stream.error.listen((err) {
+      if (!mounted || err.trim().isEmpty) return;
+      if (_clips.isEmpty) {
+        // Ignore stale V1 player errors when only V2/Audio layers are playing
+        return;
+      }
+      setState(() {
+        _statusMessage = 'Playback notice: $err';
+      });
     });
     _durSub = _player.stream.duration.listen((dur) {
       if (mounted &&
@@ -3884,7 +4266,18 @@ class _HomeScreenState extends State<HomeScreen>
     _durSub?.cancel();
     _playSub?.cancel();
     _compSub?.cancel();
+    _playerErrorSub?.cancel();
     _player.dispose();
+    for (final slot in _auxAudioPool) {
+      slot.errorSub?.cancel();
+      slot.player.dispose();
+    }
+    _auxAudioPool.clear();
+    for (final slot in _v2VideoPool) {
+      slot.errorSub?.cancel();
+      slot.player.dispose();
+    }
+    _v2VideoPool.clear();
     _propTextController.dispose();
     _startController.dispose();
     _endController.dispose();
@@ -8601,11 +8994,15 @@ class _HomeScreenState extends State<HomeScreen>
     bool prioritize = false,
   }) {
     if (layer.type != 'video' || !File(layer.content).existsSync()) return;
+    final durKey = (layer.endSec - layer.startSec)
+        .clamp(0.5, 60.0)
+        .toStringAsFixed(1);
     final sig =
-        '${layer.content}|${layer.sourceOffsetSec.toStringAsFixed(2)}|${fx.chromaKeyEnabled}|${fx.chromaKeyColor}|${fx.chromaSimilarity.toStringAsFixed(2)}|${fx.chromaBlend.toStringAsFixed(2)}|${fx.chromaDespill}';
+        '${layer.content}|${layer.sourceOffsetSec.toStringAsFixed(2)}|$durKey|${fx.chromaKeyEnabled}|${fx.chromaKeyColor}|${fx.chromaSimilarity.toStringAsFixed(2)}|${fx.chromaBlend.toStringAsFixed(2)}|${fx.chromaDespill}';
     final existing = _v2OverlayPreviewCache[layer.id];
     if (existing != null && existing.sig == sig) return;
     final loadKey = '${layer.id}|$sig';
+    if (_v2OverlayPreviewFailed.contains(loadKey)) return;
 
     if (_v2OverlayPreviewLoading.contains(loadKey)) {
       if (prioritize) {
@@ -8651,7 +9048,9 @@ class _HomeScreenState extends State<HomeScreen>
     final fx = job.fx;
     final sig = job.sig;
     try {
-      const previewFps = 10.0;
+      final maxDur =
+          (layer.endSec - layer.startSec).clamp(0.5, 60.0).toDouble();
+      final previewFps = maxDur > 30.0 ? 6.0 : 10.0;
       final cacheRoot = Directory(
         p.join(
           Directory.systemTemp.path,
@@ -8693,8 +9092,6 @@ class _HomeScreenState extends State<HomeScreen>
         }
 
         final outPattern = p.join(cacheRoot.path, 'f_%04d.png');
-        final maxDur =
-            (layer.endSec - layer.startSec).clamp(0.5, 30.0).toDouble();
         final lowerSrc = layer.content.toLowerCase();
         final webmDecoderArgs = lowerSrc.endsWith('.webm')
             ? <String>[
@@ -8710,35 +9107,52 @@ class _HomeScreenState extends State<HomeScreen>
           '-y',
           ...webmDecoderArgs,
           ...offsetArgs,
-          '-t',
-          maxDur.toStringAsFixed(2),
           '-i',
           layer.content,
+          '-t',
+          maxDur.toStringAsFixed(2),
           '-vf',
           vfParts.join(','),
           '-pix_fmt',
           'rgba',
           outPattern,
-        ]).timeout(const Duration(seconds: 30));
+        ]).timeout(const Duration(seconds: 35));
 
         // Fallback without despill if needed
         if (res.exitCode != 0 && fx.chromaKeyEnabled && fx.chromaDespill) {
           final simpleVf =
               vfParts.where((s) => !s.startsWith('despill=')).join(',');
-          await Process.run(FFmpegService.ffmpegPath, [
+          res = await Process.run(FFmpegService.ffmpegPath, [
             '-y',
             ...webmDecoderArgs,
             ...offsetArgs,
-            '-t',
-            maxDur.toStringAsFixed(2),
             '-i',
             layer.content,
+            '-t',
+            maxDur.toStringAsFixed(2),
             '-vf',
             simpleVf,
             '-pix_fmt',
             'rgba',
             outPattern,
-          ]).timeout(const Duration(seconds: 30));
+          ]).timeout(const Duration(seconds: 35));
+        }
+
+        // Fallback without explicit webm decoder if auto-detect is required
+        if (res.exitCode != 0 && webmDecoderArgs.isNotEmpty) {
+          await Process.run(FFmpegService.ffmpegPath, [
+            '-y',
+            ...offsetArgs,
+            '-i',
+            layer.content,
+            '-t',
+            maxDur.toStringAsFixed(2),
+            '-vf',
+            vfParts.join(','),
+            '-pix_fmt',
+            'rgba',
+            outPattern,
+          ]).timeout(const Duration(seconds: 35));
         }
 
         existingPngs = cacheRoot
@@ -8751,6 +9165,7 @@ class _HomeScreenState extends State<HomeScreen>
       }
 
       if (existingPngs.isNotEmpty && mounted) {
+        _v2OverlayPreviewFailed.remove(job.loadKey);
         setState(() {
           _v2OverlayPreviewCache[layer.id] = (
             frames: existingPngs,
@@ -8758,8 +9173,14 @@ class _HomeScreenState extends State<HomeScreen>
             sig: sig,
           );
         });
+      } else {
+        _v2OverlayPreviewFailed.add(job.loadKey);
+        if (mounted) setState(() {});
       }
-    } catch (_) {}
+    } catch (_) {
+      _v2OverlayPreviewFailed.add(job.loadKey);
+      if (mounted) setState(() {});
+    }
   }
 
   /// Adds a HyperFrames rendered MP4/Transparent MOV to Timeline:
@@ -8993,35 +9414,237 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
-  /// Moves a V1 clip (Video or Image) up to V2, or an A1 clip audio down to A2
+  /// True Premiere Pro Unlink / Re-Link between V1 Video & A1 Audio:
+  /// Unlinking genuinely detaches A1 into an independent audio TimelineLayer on Track A1 so
+  /// V1 video and A1 audio can be dragged, trimmed, split & deleted completely independently!
+  Future<void> _toggleClipAudioLink(VideoClipItem clip) async {
+    if (_isProcessing) return;
+
+    if (clip.hasAudio) {
+      // UNLINK: Detach A1 audio into a real, independently movable Audio layer right on Track A1!
+      _pushHistory();
+      final detachedId = 'a1_unlink_${DateTime.now().microsecondsSinceEpoch}';
+      final detachedAudio = TimelineLayer(
+        id: detachedId,
+        type: 'audio',
+        name: '${clip.name} (Audio)',
+        content: clip.path,
+        startSec: clip.startSec,
+        endSec: clip.endSec,
+        position: 'a1',
+        isVisible: !clip.isAudioMuted,
+        trackLane: 0,
+      );
+      detachedAudio.sourceOffsetSec = clip.trimStartSec;
+      detachedAudio.sourceDurationSec = clip.sourceDurationSec;
+
+      final wasAudioSelected =
+          _selectedClipId == clip.id && _selectedClipTarget == 'audio';
+
+      setState(() {
+        clip.hasAudio = false;
+        clip.isAudioLinked = false;
+        _layers.add(detachedAudio);
+        _layerStyles[detachedId] = LayerStyle(
+          scale: clip.volume.clamp(0.0, 2.0).toDouble(),
+          fadeInSec: clip.fadeInSec,
+          fadeOutSec: clip.fadeOutSec,
+        );
+        if (wasAudioSelected) {
+          _selectedClipId = null;
+          _selectedLayerId = detachedId;
+          _selectedClipTarget = 'video';
+        }
+        _statusMessage =
+            'Unlinked V1 & A1 — Video and Audio can now move & edit independently!';
+      });
+      _syncActivePlayerVolume();
+
+      // Safety check: if the source media actually had no audio stream, clean up silently
+      if (!_isImageClip(clip)) {
+        FFmpegService.probeHasAudio(clip.path).then((hasAud) {
+          if (!hasAud && mounted) {
+            setState(() {
+              _layers.removeWhere((l) => l.id == detachedId);
+              _layerStyles.remove(detachedId);
+              if (_selectedLayerId == detachedId) _selectedLayerId = null;
+            });
+          }
+        });
+      }
+      return;
+    }
+
+    // RE-LINK: Find a detached A1/A2 audio layer from the same source and re-attach to V1 clip
+    TimelineLayer? matchedAudio;
+    double bestDist = double.infinity;
+    for (final l in _layers) {
+      if (l.type != 'audio' || l.content != clip.path) continue;
+      final dist = (l.startSec - clip.startSec).abs() +
+          (l.position == 'a1' ? 0.0 : 1000.0);
+      if (dist < bestDist) {
+        bestDist = dist;
+        matchedAudio = l;
+      }
+    }
+
+    if (matchedAudio != null) {
+      final aud = matchedAudio;
+      final audStyle = _layerStyles[aud.id];
+      _pushHistory();
+      setState(() {
+        clip.hasAudio = true;
+        clip.isAudioLinked = true;
+        clip.isAudioMuted = !aud.isVisible;
+        if (audStyle != null) {
+          clip.volume = audStyle.scale.clamp(0.0, 2.0).toDouble();
+          clip.fadeInSec = audStyle.fadeInSec;
+          clip.fadeOutSec = audStyle.fadeOutSec;
+        }
+        _layers.removeWhere((l) => l.id == aud.id);
+        _layerStyles.remove(aud.id);
+        if (_selectedLayerId == aud.id) {
+          _selectedLayerId = null;
+          _selectedClipId = clip.id;
+          _selectedClipTarget = 'video';
+        }
+        _statusMessage = 'Linked V1 Video & A1 Audio for "${clip.name}"';
+      });
+      _stopAuxAudioLayer(onlyLayerId: aud.id);
+      _syncActivePlayerVolume();
+      return;
+    }
+
+    // Fallback: if no detached layer exists, re-enable original audio if the file has an audio stream
+    if (!_isImageClip(clip) && File(clip.path).existsSync()) {
+      final hasAud = await FFmpegService.probeHasAudio(clip.path);
+      if (!mounted) return;
+      if (hasAud) {
+        _pushHistory();
+        setState(() {
+          clip.hasAudio = true;
+          clip.isAudioLinked = true;
+          _statusMessage = 'Re-linked original A1 Audio for "${clip.name}"';
+        });
+        _syncActivePlayerVolume();
+      } else {
+        _setStatus('No audio track found in "${clip.name}".');
+      }
+    }
+  }
+
+  /// Re-links a detached Audio TimelineLayer back onto its matching V1 VideoClipItem
+  void _linkAudioLayerToV1Clip(int layerIdx) {
+    if (_isProcessing || layerIdx < 0 || layerIdx >= _layers.length) return;
+    final aud = _layers[layerIdx];
+    if (aud.type != 'audio') return;
+
+    VideoClipItem? targetClip;
+    double bestDist = double.infinity;
+    for (final c in _clips) {
+      if (c.hasAudio) continue;
+      if (c.path == aud.content) {
+        final d = (c.startSec - aud.startSec).abs();
+        if (d < bestDist) {
+          bestDist = d;
+          targetClip = c;
+        }
+      }
+    }
+    if (targetClip == null) {
+      _setStatus('No matching unlinked V1 video clip found for "${aud.name}".');
+      return;
+    }
+    _toggleClipAudioLink(targetClip);
+  }
+
+  /// Moves a V1 clip (Video or Image) up to V2 (PRESERVING A1 Audio, Trim, Effects & Preview!),
+  /// or moves an A1 clip audio down to A2
   void _handleMoveClipTrack(VideoClipItem clip, String target, int direction) {
     _pushHistory();
     if (target == 'video' && direction < 0) {
       final isImg = _isImageClip(clip);
+      final stamp = DateTime.now().microsecondsSinceEpoch;
       final newLayer = TimelineLayer(
-        id: 'v2_${DateTime.now().microsecondsSinceEpoch}',
+        id: 'v2_$stamp',
         type: isImg ? 'image' : 'video',
         name: clip.name,
         content: clip.path,
         startSec: clip.startSec,
         endSec: clip.endSec,
         position: 'center',
-        size: isImg ? 500 : 320,
+        xPos: clip.xPos,
+        yPos: clip.yPos,
+        size: 500,
         trackLane: 0,
       );
+      newLayer.sourceOffsetSec = clip.trimStartSec;
+      newLayer.sourceDurationSec = clip.sourceDurationSec;
+      _copyEffectsShifted(clip.id, newLayer.id, 0.0);
+
+      // Preserve the V1 clip's A1 audio track cleanly on Track A1 so audio NEVER disappears!
+      TimelineLayer? preservedAudio;
+      if (!isImg && clip.hasAudio && !_isBlackVideoClip(clip)) {
+        final audId = 'a1_v2_$stamp';
+        preservedAudio = TimelineLayer(
+          id: audId,
+          type: 'audio',
+          name: '${clip.name} (Audio)',
+          content: clip.path,
+          startSec: clip.startSec,
+          endSec: clip.endSec,
+          position: 'a1',
+          isVisible: !clip.isAudioMuted,
+          trackLane: 0,
+        );
+        preservedAudio.sourceOffsetSec = clip.trimStartSec;
+        preservedAudio.sourceDurationSec = clip.sourceDurationSec;
+      }
+
       setState(() {
         _clips.removeWhere((c) => c.id == clip.id);
+        _pruneOrphanedTransitions();
         _layers.add(newLayer);
         _layerStyles[newLayer.id] = LayerStyle(
           scale: clip.scale,
           rotation: clip.rotation,
           opacity: clip.opacity,
+          fadeInSec: clip.fadeInSec,
+          fadeOutSec: clip.fadeOutSec,
         );
+        if (preservedAudio != null) {
+          _layers.add(preservedAudio);
+          _layerStyles[preservedAudio.id] = LayerStyle(
+            scale: clip.volume.clamp(0.0, 2.0).toDouble(),
+            fadeInSec: clip.fadeInSec,
+            fadeOutSec: clip.fadeOutSec,
+          );
+        }
         _selectedClipId = null;
         _selectedLayerId = newLayer.id;
-        _statusMessage = 'Moved "${clip.name}" from V1 → V2';
+        _statusMessage = preservedAudio != null
+            ? 'Moved "${clip.name}" from V1 → V2 (Audio preserved on A1)'
+            : 'Moved "${clip.name}" from V1 → V2';
       });
       _syncPreviewAfterTimelineEdit();
+      if (!isImg) {
+        final newFx = EffectsStore.of(newLayer.id);
+        if (_needsAlphaPngPreview(newLayer, newFx)) {
+          _ensureV2OverlayPreviewFrames(newLayer, newFx, prioritize: true);
+        }
+        _syncV2VideoLayersAt(_currentSec, shouldPlay: false, forceSeek: true);
+      }
+      if (preservedAudio != null) {
+        final audId = preservedAudio.id;
+        FFmpegService.probeHasAudio(clip.path).then((hasAud) {
+          if (!hasAud && mounted) {
+            setState(() {
+              _layers.removeWhere((l) => l.id == audId);
+              _layerStyles.remove(audId);
+            });
+          }
+        });
+      }
     } else if (target == 'audio' && direction > 0 && clip.hasAudio) {
       final newAudio = TimelineLayer(
         id: 'a2_${DateTime.now().microsecondsSinceEpoch}',
@@ -9031,17 +9654,25 @@ class _HomeScreenState extends State<HomeScreen>
         startSec: clip.startSec,
         endSec: clip.endSec,
         position: 'a2',
+        isVisible: !clip.isAudioMuted,
         trackLane: 0,
       );
+      newAudio.sourceOffsetSec = clip.trimStartSec;
+      newAudio.sourceDurationSec = clip.sourceDurationSec;
       setState(() {
         clip.hasAudio = false;
+        clip.isAudioLinked = false;
         _layers.add(newAudio);
-        _layerStyles[newAudio.id] = LayerStyle();
+        _layerStyles[newAudio.id] = LayerStyle(
+          scale: clip.volume.clamp(0.0, 2.0).toDouble(),
+          fadeInSec: clip.fadeInSec,
+          fadeOutSec: clip.fadeOutSec,
+        );
         _selectedClipId = null;
         _selectedLayerId = newAudio.id;
         _statusMessage = 'Moved "${clip.name}" audio from A1 → A2';
       });
-      _player.setVolume(0.0);
+      _syncActivePlayerVolume();
     }
   }
 
@@ -9059,7 +9690,7 @@ class _HomeScreenState extends State<HomeScreen>
         _statusMessage = 'Moved "${layer.name}" → A1';
       } else {
         layer.position = 'a2';
-        layer.trackLane = (targetTrackNum - 2).clamp(0, 8).toInt();
+        layer.trackLane = (targetTrackNum - 2).clamp(0, 12).toInt();
         _statusMessage = 'Moved "${layer.name}" → A$targetTrackNum';
       }
     });
@@ -9083,7 +9714,7 @@ class _HomeScreenState extends State<HomeScreen>
         return;
       }
       if (direction > 0) {
-        if (layer.trackLane < 6) {
+        if (layer.trackLane < 12) {
           _pushHistory();
           setState(() {
             layer.trackLane = layer.trackLane + 1;
@@ -9110,7 +9741,7 @@ class _HomeScreenState extends State<HomeScreen>
 
     // Visual layers (V2, V3, V4...): drag UP increments trackLane, drag DOWN decrements trackLane!
     if (direction < 0) {
-      if (layer.trackLane < 6) {
+      if (layer.trackLane < 12) {
         _pushHistory();
         setState(() {
           layer.trackLane = layer.trackLane + 1;
@@ -9136,28 +9767,65 @@ class _HomeScreenState extends State<HomeScreen>
         final dur = (layer.endSec - layer.startSec).clamp(0.5, 99999.0).toDouble();
         final isImg = layer.type == 'image' || _isImagePath(layer.content);
         final prevStyle = _layerStyles[layer.id];
+        final restoredId = 'v1_${DateTime.now().microsecondsSinceEpoch}';
+
+        // Check if a matching preserved/detached A1 audio layer exists so we re-absorb it cleanly (no duplicate audio!)
+        TimelineLayer? matchingA1Audio;
+        if (!isImg) {
+          for (final l in _layers) {
+            if (l.type == 'audio' &&
+                l.position == 'a1' &&
+                l.content == layer.content &&
+                (l.startSec - layer.startSec).abs() < 0.25 &&
+                (l.endSec - layer.endSec).abs() < 0.25) {
+              matchingA1Audio = l;
+              break;
+            }
+          }
+        }
+
         final restoredClip = VideoClipItem(
-          id: 'v1_${DateTime.now().microsecondsSinceEpoch}',
+          id: restoredId,
           path: layer.content,
           name: layer.name,
           startSec: layer.startSec,
+          trimStartSec: isImg ? 0.0 : layer.sourceOffsetSec,
           durationSec: dur,
-          sourceDurationSec: isImg ? 36000.0 : dur,
+          sourceDurationSec: isImg
+              ? 36000.0
+              : math.max<double>(dur + layer.sourceOffsetSec, layer.sourceDurationSec),
           hasAudio: !isImg,
           isAudioLinked: !isImg,
+          isAudioMuted: matchingA1Audio != null ? !matchingA1Audio.isVisible : false,
           scale: prevStyle?.scale ?? 1.0,
           rotation: prevStyle?.rotation ?? 0.0,
+          xPos: layer.xPos,
+          yPos: layer.yPos,
           opacity: prevStyle?.opacity ?? 1.0,
+          fadeInSec: prevStyle?.fadeInSec ?? 0.0,
+          fadeOutSec: prevStyle?.fadeOutSec ?? 0.0,
         );
+        _copyEffectsShifted(layer.id, restoredId, 0.0);
+
         setState(() {
           _layers.removeAt(idx);
           _layerStyles.remove(layer.id);
+          _v2OverlayPreviewCache.remove(layer.id);
+          if (matchingA1Audio != null) {
+            _layers.removeWhere((l) => l.id == matchingA1Audio!.id);
+            _layerStyles.remove(matchingA1Audio.id);
+          }
           _clips.add(restoredClip);
           _selectedLayerId = null;
           _selectedClipId = restoredClip.id;
           _selectedClipTarget = 'video';
           _statusMessage = 'Moved "${layer.name}" from V2 → V1';
         });
+        if (matchingA1Audio != null) {
+          _stopAuxAudioLayer(onlyLayerId: matchingA1Audio.id);
+        }
+        _stopV2VideoLayers(onlyLayerId: layer.id);
+        _syncPreviewAfterTimelineEdit();
       }
     }
   }
@@ -11018,9 +11686,7 @@ class _HomeScreenState extends State<HomeScreen>
           ? 0.0
           : (_volume * (activeClip?.volume ?? 1.0)).clamp(0.0, 100.0).toDouble();
       await _player.setVolume(effVol);
-      if (activeClip != null && (activeClip.speed - 1.0).abs() > 0.01) {
-        await _player.setRate(activeClip.speed);
-      }
+      await _player.setRate(activeClip?.speed ?? 1.0);
       if (seekLocalSec > 0.05) {
         await Future.delayed(const Duration(milliseconds: 60));
         if (!mounted || _previewPath != path) return;
@@ -11028,6 +11694,13 @@ class _HomeScreenState extends State<HomeScreen>
       }
       if (autoPlay && mounted) {
         setState(() => _isPlaying = true);
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _isPlaying = false;
+          _statusMessage = 'Preview playback fallback (${p.basename(path)}): $e';
+        });
       }
     } finally {
       _isSwitchingClip = false;
@@ -11039,6 +11712,12 @@ class _HomeScreenState extends State<HomeScreen>
     _virtualPlayTimer = null;
     _virtualPlayWatch?.stop();
     _virtualPlayWatch = null;
+    for (final slot in _auxAudioPool) {
+      if (slot.player.state.playing) slot.player.pause();
+    }
+    for (final slot in _v2VideoPool) {
+      if (slot.player.state.playing) slot.player.pause();
+    }
   }
 
   double get _playableTimelineEndSec {
@@ -11141,6 +11820,8 @@ class _HomeScreenState extends State<HomeScreen>
         final stepDur = Duration(milliseconds: nextMs);
         _currentPos = stepDur;
         _playheadPosNotifier.value = stepDur;
+        _syncAuxAudioLayerAt(nextSec, shouldPlay: true);
+        _syncV2VideoLayersAt(nextSec, shouldPlay: true);
       }
     });
   }
@@ -11151,6 +11832,12 @@ class _HomeScreenState extends State<HomeScreen>
       _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 250));
       setState(() => _isPlaying = false);
       await _player.pause();
+      for (final slot in _auxAudioPool) {
+        if (slot.player.state.playing) await slot.player.pause();
+      }
+      for (final slot in _v2VideoPool) {
+        if (slot.player.state.playing) await slot.player.pause();
+      }
       return;
     }
 
@@ -11217,22 +11904,19 @@ class _HomeScreenState extends State<HomeScreen>
       return;
     }
 
-    // 2. Fallback: Audio-only or single preview file without V1 clips
-    String? targetPath = _previewPath;
-    if (targetPath == null) {
-      for (final l in _layers) {
-        if (l.type == 'audio' && File(l.content).existsSync()) {
-          targetPath = l.content;
-          break;
-        }
-      }
-    }
-    if (targetPath == null || !File(targetPath).existsSync()) {
-      if (_hasTimelineContent) {
-        _startVirtualPlayback();
-      }
+    // 2. No V1 clips (e.g. Video moved to V2 + Audio on A1/A2..A10, or Captions/Text/Images only):
+    // Always drive playback via Virtual Timeline + Multi-Track Audio Mixer + Live V2 Video Players!
+    if (_hasTimelineContent) {
+      await _player.pause();
+      _startVirtualPlayback();
+      _syncAuxAudioLayerAt(_currentSec, shouldPlay: true, forceSeek: true);
+      _syncV2VideoLayersAt(_currentSec, shouldPlay: true, forceSeek: true);
       return;
     }
+
+    // 3. Fallback: Standalone preview file outside timeline
+    final targetPath = _previewPath;
+    if (targetPath == null || !File(targetPath).existsSync()) return;
 
     final hasLoadedMedia = _player.state.playlist.medias.isNotEmpty;
     if (!hasLoadedMedia) {
@@ -11260,6 +11944,8 @@ class _HomeScreenState extends State<HomeScreen>
         _currentPos = seekDur;
       });
     }
+    _syncAuxAudioLayerAt(clamped, shouldPlay: wasPlaying, forceSeek: true);
+    _syncV2VideoLayersAt(clamped, shouldPlay: wasPlaying, forceSeek: true);
 
     if (_clips.isNotEmpty) {
       final clip = _clipAtTime(clamped);
@@ -11312,6 +11998,8 @@ class _HomeScreenState extends State<HomeScreen>
 
   Future<void> _stepFrames(int frames) async {
     if (_isPlaying) {
+      _stopVirtualPlayback();
+      setState(() => _isPlaying = false);
       await _player.pause();
     }
     final fps = _currentVideoFps > 0 ? _currentVideoFps : 30.0;
@@ -12195,8 +12883,8 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   void _queueDualYoutubeAndReels() {
-    if (_activePreviewClip == null) {
-      _setStatus('Add a video clip to Timeline first.');
+    if (_activePreviewClip == null && !_hasTimelineContent) {
+      _setStatus('Add media to Timeline first.');
       return;
     }
     final dur = _playableTimelineEndSec;
@@ -12275,9 +12963,10 @@ class _HomeScreenState extends State<HomeScreen>
                   Row(
                     children: [
                       OutlinedButton.icon(
-                        onPressed: _activePreviewClip == null
-                            ? null
-                            : () {
+                        onPressed:
+                            (_activePreviewClip == null && !_hasTimelineContent)
+                                ? null
+                                : () {
                                 final dur = _playableTimelineEndSec;
                                 final stamp =
                                     DateTime.now().microsecondsSinceEpoch;
@@ -12309,9 +12998,10 @@ class _HomeScreenState extends State<HomeScreen>
                       ),
                       const SizedBox(width: 6),
                       OutlinedButton.icon(
-                        onPressed: _activePreviewClip == null
-                            ? null
-                            : () {
+                        onPressed:
+                            (_activePreviewClip == null && !_hasTimelineContent)
+                                ? null
+                                : () {
                                 final dur = _playableTimelineEndSec;
                                 setState(() {
                                   _exportQueue.add(_ExportQueueJob(
@@ -12850,8 +13540,7 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _exportTimeline() async {
-    final activeClip = _activePreviewClip;
-    if (_isProcessing || activeClip == null) {
+    if (_isProcessing || (!_hasTimelineContent && _activePreviewClip == null)) {
       return;
     }
 
@@ -12906,10 +13595,12 @@ class _HomeScreenState extends State<HomeScreen>
     final activeLayers = _exportableLayers;
     final activeClip = _activePreviewClip;
     final activeFx = activeClip != null ? EffectsStore.of(activeClip.id) : null;
-    if (_isProcessing || activeClip == null) return null;
+    if (_isProcessing || (activeClip == null && !_hasTimelineContent)) {
+      return null;
+    }
     final ioRange = exportInOutOnly ? _resolvedInOutRange() : null;
 
-    if (ioRange != null && _clips.length == 1) {
+    if (ioRange != null && activeClip != null && _clips.length == 1) {
       final ovStart = math.max(activeClip.startSec, ioRange.start);
       final ovEnd = math.min(activeClip.endSec, ioRange.end);
       if (ovEnd - ovStart < 0.1) {
@@ -12950,19 +13641,65 @@ class _HomeScreenState extends State<HomeScreen>
     final tempExportIds = <String>[];
     try {
       final isMultiClip = _clips.length >= 2;
-      String baseVideoPath =
-          ProjectRecoveryService.resolveOriginalForExport(activeClip.path);
-      double? baseDurOverride = activeClip.durationSec;
-      double baseTrimStartOverride = activeClip.trimStartSec;
-      double baseSpeedOverride = isMultiClip ? 1.0 : activeClip.speed;
+      final isEmptyV1Canvas = activeClip == null;
+      String baseVideoPath = isEmptyV1Canvas
+          ? ''
+          : ProjectRecoveryService.resolveOriginalForExport(activeClip.path);
+      double? baseDurOverride = isEmptyV1Canvas
+          ? _playableTimelineEndSec.clamp(1.0, 359999.0).toDouble()
+          : activeClip.durationSec;
+      double baseTrimStartOverride =
+          isEmptyV1Canvas ? 0.0 : activeClip.trimStartSec;
+      double baseSpeedOverride =
+          (isMultiClip || isEmptyV1Canvas) ? 1.0 : activeClip.speed;
       double baseStartOffsetOverride =
-          (!isMultiClip && ioRange == null) ? activeClip.startSec : 0.0;
+          (!isMultiClip && !isEmptyV1Canvas && ioRange == null)
+              ? activeClip.startSec
+              : 0.0;
       double effectiveRangeStart = 0.0;
       double? effectiveRangeEnd;
       List<({double seamSec, double overlapSec})> transitionOverlaps = const [];
       VideoClipItem? firstSortedClip;
 
-      if (isMultiClip) {
+      if (isEmptyV1Canvas) {
+        // V1 is empty (e.g. Video on V2 + Audio on A1/A2..A10): synthesize a fast black canvas base!
+        tempStitchDir = await Directory.systemTemp.createTemp('ff_v2canvas_');
+        final blackBasePath = p.join(tempStitchDir.path, 'black_canvas.mp4');
+        final targetCanvas =
+            FFmpegService.resolveTargetCanvas(targetHeight, chosenRatio);
+        final cw = targetCanvas?.width ??
+            (chosenRatio == '9:16'
+                ? 1080
+                : (chosenRatio == '1:1' ? 1080 : 1920));
+        final ch = targetCanvas?.height ??
+            (chosenRatio == '9:16'
+                ? 1920
+                : (chosenRatio == '1:1' ? 1080 : 1080));
+        final genRes = await Process.run(FFmpegService.ffmpegPath, [
+          '-y',
+          '-f',
+          'lavfi',
+          '-i',
+          'color=c=black:s=${cw}x$ch:r=30:d=1',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-pix_fmt',
+          'yuv420p',
+          blackBasePath,
+        ]);
+        if (genRes.exitCode != 0 || !File(blackBasePath).existsSync()) {
+          throw Exception('Could not create canvas base for V2-only export.');
+        }
+        baseVideoPath = blackBasePath;
+        if (ioRange != null) {
+          effectiveRangeStart = ioRange.start;
+          effectiveRangeEnd = ioRange.end;
+          baseDurOverride =
+              (ioRange.end - ioRange.start).clamp(0.2, 359999.0).toDouble();
+        }
+      } else if (isMultiClip) {
         final sortedClips = List<VideoClipItem>.from(_clips)
           ..sort((a, b) => a.startSec.compareTo(b.startSec));
         firstSortedClip = sortedClips.first;
@@ -13150,7 +13887,7 @@ class _HomeScreenState extends State<HomeScreen>
         }).toList();
 
         // 3. Shift V1 clipEffects keyframes (single-clip mode only)
-        if (!isMultiClip && activeFx != null && activeFx.keyframes.isNotEmpty) {
+        if (!isMultiClip && activeClip != null && activeFx != null && activeFx.keyframes.isNotEmpty) {
           final tmpClipFxId = 'exp_clipfx_$stamp';
           tempExportIds.add(tmpClipFxId);
           _copyEffectsShifted(activeClip.id, tmpClipFxId, -rStart);
@@ -13158,17 +13895,37 @@ class _HomeScreenState extends State<HomeScreen>
         }
       }
 
-      // Always write final exported MP4 to user's output folder (or source clip's folder), NEVER inside tempStitchDir!
+      // Always write final exported MP4 to user's output folder (or source clip/layer folder), NEVER inside tempStitchDir!
       final refClipForDir = firstSortedClip ?? activeClip;
-      final exportDir =
-          FFmpegService.customOutputDir ?? p.dirname(refClipForDir.path);
+      String? fallbackMediaPath;
+      if (refClipForDir == null) {
+        for (final l in activeLayers) {
+          if ((l.type == 'video' || l.type == 'audio' || l.type == 'image') &&
+              l.content.isNotEmpty &&
+              File(l.content).existsSync()) {
+            fallbackMediaPath = l.content;
+            break;
+          }
+        }
+      }
+      final exportDir = FFmpegService.customOutputDir ??
+          (refClipForDir != null
+              ? p.dirname(refClipForDir.path)
+              : (fallbackMediaPath != null
+                  ? p.dirname(fallbackMediaPath)
+                  : Directory.current.path));
       final seqSafeName = _activeSequenceName
           .trim()
           .replaceAll(RegExp(r'[^\w\-]+'), '_')
           .replaceAll(RegExp(r'_+'), '_');
-      final exportBase = isMultiClip && seqSafeName.isNotEmpty
+      final exportBase = (isMultiClip || refClipForDir == null) &&
+              seqSafeName.isNotEmpty
           ? seqSafeName
-          : p.basenameWithoutExtension(refClipForDir.path);
+          : (refClipForDir != null
+              ? p.basenameWithoutExtension(refClipForDir.path)
+              : (fallbackMediaPath != null
+                  ? p.basenameWithoutExtension(fallbackMediaPath)
+                  : 'timeline_export'));
       final exportRatioTag = chosenRatio != 'auto'
           ? '_${chosenRatio.replaceAll(':', 'x')}'
           : '';
@@ -13196,14 +13953,16 @@ class _HomeScreenState extends State<HomeScreen>
         baseClipTrimStartSec: baseTrimStartOverride,
         baseClipSpeed: baseSpeedOverride,
         baseClipStartOffsetSec: baseStartOffsetOverride,
-        baseClipScale: isMultiClip ? 1.0 : activeClip.scale,
-        baseClipRotation: isMultiClip ? 0.0 : activeClip.rotation,
-        baseClipOpacity: isMultiClip ? 1.0 : activeClip.opacity,
-        baseAudioMuted:
-            !isMultiClip && (!activeClip.hasAudio || activeClip.isAudioMuted),
-        baseAudioVolume: isMultiClip ? 1.0 : activeClip.volume,
-        baseAudioFadeInSec: isMultiClip ? 0.0 : activeClip.fadeInSec,
-        baseAudioFadeOutSec: isMultiClip ? 0.0 : activeClip.fadeOutSec,
+        baseClipScale: (isMultiClip || activeClip == null) ? 1.0 : activeClip.scale,
+        baseClipRotation: (isMultiClip || activeClip == null) ? 0.0 : activeClip.rotation,
+        baseClipOpacity: (isMultiClip || activeClip == null) ? 1.0 : activeClip.opacity,
+        baseAudioMuted: activeClip == null ||
+            (!isMultiClip && (!activeClip.hasAudio || activeClip.isAudioMuted)),
+        baseAudioVolume: activeClip == null
+            ? 0.0
+            : (isMultiClip ? 1.0 : activeClip.volume),
+        baseAudioFadeInSec: (isMultiClip || activeClip == null) ? 0.0 : activeClip.fadeInSec,
+        baseAudioFadeOutSec: (isMultiClip || activeClip == null) ? 0.0 : activeClip.fadeOutSec,
         clipEffects: exportClipFx,
         brightness: _brightness,
         contrast: _contrast,
@@ -18304,16 +19063,18 @@ class _HomeScreenState extends State<HomeScreen>
                       // Primary Hero CTA: Export Button (Prominent Focal Accent!)
                       const SizedBox(width: 8),
                       Tooltip(
-                        message: hasVideos
+                        message: (hasVideos || _hasTimelineContent)
                             ? 'Export Video or Add to Export Queue (Ctrl+E)'
-                            : 'Add a video clip to timeline to enable Export',
+                            : 'Add media to timeline to enable Export',
                         child: InkWell(
-                          onTap: (_isProcessing || !hasVideos)
+                          onTap: (_isProcessing ||
+                                  !(hasVideos || _hasTimelineContent))
                               ? null
                               : _exportTimeline,
                           borderRadius: BorderRadius.circular(6),
                           child: Opacity(
-                            opacity: hasVideos ? 1.0 : 0.45,
+                            opacity:
+                                (hasVideos || _hasTimelineContent) ? 1.0 : 0.45,
                             child: Container(
                               height: 28,
                               padding:
@@ -18321,7 +19082,7 @@ class _HomeScreenState extends State<HomeScreen>
                               decoration: BoxDecoration(
                                 color: th.accent,
                                 borderRadius: BorderRadius.circular(6),
-                                boxShadow: hasVideos
+                                boxShadow: (hasVideos || _hasTimelineContent)
                                     ? [
                                         BoxShadow(
                                           color: th.accent.withAlpha(75),
@@ -18737,15 +19498,8 @@ class _HomeScreenState extends State<HomeScreen>
                                 (_pixelsPerSecond * 0.80).clamp(0.5, 150.0)),
                             onSeek: _seekToSeconds,
                             onSelectClip: _selectClip,
-                            onToggleClipLink: (clip) {
-                              _pushHistory();
-                              setState(() {
-                                clip.isAudioLinked = !clip.isAudioLinked;
-                                _statusMessage = clip.isAudioLinked
-                                    ? 'Linked V1 Video & A1 Audio'
-                                    : 'Unlinked A1 Audio';
-                              });
-                            },
+                            onToggleClipLink: _toggleClipAudioLink,
+                            onLinkAudioLayerToClip: _linkAudioLayerToV1Clip,
                             onDeleteClip: (clip) {
                               if (_isProcessing) return;
                               _pushHistory();
@@ -18779,6 +19533,10 @@ class _HomeScreenState extends State<HomeScreen>
                               _pushHistory();
                               setState(() => _layers[idx].isVisible =
                                   !_layers[idx].isVisible);
+                              _syncAuxAudioLayerAt(_currentSec,
+                                  shouldPlay: _isPlaying);
+                              _syncV2VideoLayersAt(_currentSec,
+                                  shouldPlay: _isPlaying);
                             },
                             onDeleteLayer: (idx) {
                               _pushHistory();
@@ -18876,6 +19634,20 @@ class _HomeScreenState extends State<HomeScreen>
                                   _statusMessage = 'Cleared Mark In / Out range.';
                                 }
                               });
+                            },
+                            layerStyles: _layerStyles,
+                            onBatchTimelineEdit: (mutate) {
+                              _pushHistory();
+                              setState(mutate);
+                              _syncActivePlayerVolume();
+                              _syncAuxAudioLayerAt(_currentSec,
+                                  shouldPlay: _isPlaying);
+                            },
+                            onLayerAudioChanged: (layer) {
+                              setState(() {});
+                              _markHistoryDirty();
+                              _syncAuxAudioLayerAt(_currentSec,
+                                  shouldPlay: _isPlaying);
                             },
                             onClipVolumeChanged: (clip, vol) {
                               if (_activePreviewClip?.id == clip.id) {
@@ -19256,6 +20028,9 @@ class _HomeScreenState extends State<HomeScreen>
                   (!c.hasAudio || c.isAudioMuted) ? 0.0 : _volume * c.volume);
               _player.setRate(c.speed);
             }
+            if (_selectedLayer?.type == 'audio') {
+              _syncAuxAudioLayerAt(_currentSec, shouldPlay: _isPlaying);
+            }
             _markHistoryDirty();
           },
           onDeleteClip: _deleteSelected,
@@ -19274,8 +20049,7 @@ class _HomeScreenState extends State<HomeScreen>
           onToggleClipLink: () {
             final c = _selectedClip;
             if (c != null) {
-              _pushHistory();
-              setState(() => c.isAudioLinked = !c.isAudioLinked);
+              _toggleClipAudioLink(c);
             }
           },
           onSplitClip: _runBladeSplit,
