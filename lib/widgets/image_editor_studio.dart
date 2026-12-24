@@ -6,6 +6,7 @@ import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
+import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -2479,8 +2480,19 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   String? _transformSessionLayerId;
   PsLayer? _transformSessionBackup;
   _PsHistorySnapshot? _transformSessionUndoSnap;
+  bool _transformSessionIsPlace = false;
   /// Set to true after pressing Enter / Done so handles hide cleanly while layer stays selected!
   bool _transformHandlesDismissed = false;
+
+  // Native Windows OS Drag-and-Drop + Sequential Photoshop "Place Embedded" Queue (1 to 100+ Images!)
+  bool _isOsFileDragging = false;
+  bool _isOsDragOverLayers = false;
+  final GlobalKey _dropRootKey = GlobalKey();
+  final GlobalKey _layersPanelDropKey = GlobalKey();
+  final List<String> _pendingPlaceQueue = [];
+  int _pendingPlaceTotal = 0;
+  int _pendingPlaceCurrent = 0;
+  bool _pendingPlaceInsertAtSelection = false;
 
   // Batch Enhancer State
   final List<String> _batchImagePaths = [];
@@ -3300,6 +3312,309 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   bool _isLayerSelected(String id) =>
       _selectedLayerIds.contains(id) || _selectedLayerId == id;
 
+  static const Set<String> _supportedDroppedImageExts = {
+    '.png',
+    '.jpg',
+    '.jpeg',
+    '.webp',
+    '.bmp',
+    '.gif',
+    '.tif',
+    '.tiff',
+    '.jfif',
+  };
+
+  bool _isLocalDropOverLayersPanel(Offset localPosInDropRoot) {
+    final rootCtx = _dropRootKey.currentContext;
+    final lpCtx = _layersPanelDropKey.currentContext;
+    if (rootCtx == null || lpCtx == null) return false;
+    final rootRb = rootCtx.findRenderObject();
+    final lpRb = lpCtx.findRenderObject();
+    if (rootRb is! RenderBox || !rootRb.hasSize) return false;
+    if (lpRb is! RenderBox || !lpRb.hasSize) return false;
+    final globalPos = rootRb.localToGlobal(localPosInDropRoot);
+    final lpTopLeft = lpRb.localToGlobal(Offset.zero);
+    return (lpTopLeft & lpRb.size).contains(globalPos);
+  }
+
+  List<String> _expandDroppedPaths(Iterable<String> rawPaths) {
+    final out = <String>[];
+    final seen = <String>{};
+    void addFile(String fPath) {
+      final key = fPath.toLowerCase();
+      if (seen.add(key)) out.add(fPath);
+    }
+
+    for (final raw in rawPaths) {
+      if (raw.isEmpty) continue;
+      try {
+        if (FileSystemEntity.isDirectorySync(raw)) {
+          final entries = Directory(raw)
+              .listSync(recursive: false, followLinks: false)
+              .whereType<File>()
+              .toList()
+            ..sort((a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()));
+          for (final ent in entries) {
+            final ext = p.extension(ent.path).toLowerCase();
+            if (_supportedDroppedImageExts.contains(ext)) {
+              addFile(ent.path);
+            }
+          }
+        } else if (File(raw).existsSync()) {
+          addFile(raw);
+        }
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  /// Handles native Windows OS Drag-and-Drop onto Canvas OR Layers Panel (1, 5, 10, or 100+ Images!)
+  Future<void> _handleOsFilesDropped(
+    List<String> rawPaths, {
+    required bool droppedOnLayers,
+  }) async {
+    if (!mounted || rawPaths.isEmpty) return;
+    final expanded = _expandDroppedPaths(rawPaths);
+    if (expanded.isEmpty) {
+      _setStatus('No supported image, PSD, or project files found in drop.');
+      return;
+    }
+
+    final imagePaths = <String>[];
+    String? projectPath;
+    String? psdPath;
+
+    for (final pth in expanded) {
+      final ext = p.extension(pth).toLowerCase();
+      if (_supportedDroppedImageExts.contains(ext)) {
+        imagePaths.add(pth);
+      } else if (ext == '.fspimg') {
+        projectPath ??= pth;
+      } else if (ext == '.psd' || ext == '.psb') {
+        psdPath ??= pth;
+      }
+    }
+
+    if (imagePaths.isEmpty) {
+      if (projectPath != null) {
+        await _loadEditableProjectFromPath(projectPath, isRecovery: false);
+        return;
+      }
+      if (psdPath != null) {
+        await _openPsdFileFromPath(psdPath);
+        return;
+      }
+      _setStatus(
+          'Unsupported file type dropped — drop PNG, JPG, WEBP, GIF, BMP, PSD, or .fspimg.');
+      return;
+    }
+
+    // If a non-place transform is currently active, commit it cleanly before placing!
+    final bool wasQueueEmpty = _pendingPlaceQueue.isEmpty && !_transformSessionIsPlace;
+    if (_transformSessionActive && !_transformSessionIsPlace) {
+      _commitTransformSession(
+        hideHandles: false,
+        updateStatus: false,
+        advancePlaceQueue: false,
+      );
+    }
+
+    _pendingPlaceInsertAtSelection = droppedOnLayers;
+    if (wasQueueEmpty) {
+      _pendingPlaceQueue
+        ..clear()
+        ..addAll(imagePaths);
+      _pendingPlaceTotal = imagePaths.length;
+      _pendingPlaceCurrent = 0;
+      await _placeNextQueuedImage();
+    } else {
+      setState(() {
+        _pendingPlaceQueue.addAll(imagePaths);
+        _pendingPlaceTotal += imagePaths.length;
+        _statusText =
+            'Added ${imagePaths.length} more image(s) to Place Queue (${_pendingPlaceQueue.length} waiting — press Enter after each or click Place All)!';
+      });
+    }
+  }
+
+  /// Places the next dropped image with Active Transform Handles & Done (Enter) / Cancel (Esc) just like Photoshop!
+  Future<void> _placeNextQueuedImage() async {
+    while (_pendingPlaceQueue.isNotEmpty) {
+      final nextPath = _pendingPlaceQueue.removeAt(0);
+      _pendingPlaceCurrent++;
+      if (!File(nextPath).existsSync()) continue;
+
+      final img = await _decodeFileToUiImage(nextPath);
+      if (!mounted) return;
+      if (img == null) {
+        _setStatus('Skipped unreadable image: ${p.basename(nextPath)}');
+        continue;
+      }
+
+      final prePlaceSnap = _captureHistory(
+        label: 'Place "${p.basenameWithoutExtension(nextPath)}"',
+      );
+      final fitScale = math.min(
+        _docWidth / math.max(1, img.width),
+        _docHeight / math.max(1, img.height),
+      );
+      // Comfortable fit margin so all 8 Transform Handles + Rotate handle are immediately visible & easy to grab!
+      final comfortScale = _layers.isEmpty ? (fitScale * 0.94) : (fitScale * 0.86);
+      final w = (img.width * comfortScale).clamp(48.0, _docWidth.toDouble());
+      final h = (img.height * comfortScale).clamp(48.0, _docHeight.toDouble());
+
+      final layer = PsLayer(
+        id: 'img_${DateTime.now().microsecondsSinceEpoch}',
+        name: p.basenameWithoutExtension(nextPath),
+        type: 'image',
+        x: _docWidth / 2.0,
+        y: _docHeight / 2.0,
+        width: w,
+        height: h,
+        imagePath: nextPath,
+        originalImagePath: nextPath,
+        decodedImage: img,
+      );
+
+      setState(() {
+        if (_pendingPlaceInsertAtSelection && _selectedLayer != null) {
+          final selIdx = _layers.indexOf(_selectedLayer!);
+          if (selIdx != -1) {
+            _layers.insert((selIdx + 1).clamp(0, _layers.length), layer);
+          } else {
+            _layers.add(layer);
+          }
+        } else {
+          _layers.add(layer);
+        }
+        _sanitizeClippingMasks();
+        _setSingleLayerSelection(layer.id);
+        _activeTool = PsTool.move;
+        _editingMask = false;
+        _showTransformControls = true;
+        _transformHandlesDismissed = false;
+        _beginTransformSessionIfNeeded(
+          layer,
+          isPlace: true,
+          undoSnapOverride: prePlaceSnap,
+        );
+        final rem = _pendingPlaceQueue.length;
+        _statusText = _pendingPlaceTotal > 1
+            ? 'Placing $_pendingPlaceCurrent/$_pendingPlaceTotal "${layer.name}" — Resize/Move & press Enter (${rem > 0 ? "$rem left in queue" : "last image"})'
+            : 'Placed "${layer.name}" — Resize/Move with handles & press Enter (or click ✓ Done) to commit!';
+      });
+      _scheduleCanvasTick();
+      _studioFocusNode.requestFocus();
+      return;
+    }
+
+    // Queue exhausted cleanly!
+    if (mounted) {
+      setState(() {
+        _pendingPlaceTotal = 0;
+        _pendingPlaceCurrent = 0;
+        _transformHandlesDismissed = true;
+      });
+      _scheduleCanvasTick();
+    }
+  }
+
+  /// 1-Click Batch Place for large drops (e.g. 10 or 100 images!): commits current image & places ALL remaining automatically!
+  Future<void> _placeAllRemainingQueuedImages() async {
+    if (_isBusy) return;
+    if (_transformSessionActive) {
+      _commitTransformSession(
+        hideHandles: true,
+        updateStatus: false,
+        advancePlaceQueue: false,
+      );
+    }
+    if (_pendingPlaceQueue.isEmpty) return;
+
+    final batch = List<String>.from(_pendingPlaceQueue);
+    _pendingPlaceQueue.clear();
+    _pendingPlaceTotal = 0;
+    _pendingPlaceCurrent = 0;
+
+    _pushUndo('Place ${batch.length} Dropped Images');
+    setState(() {
+      _isBusy = true;
+      _busyProgress = 0.04;
+      _statusText = 'Placing ${batch.length} remaining image(s) as layers...';
+    });
+
+    int addedCount = 0;
+    PsLayer? lastAdded;
+    try {
+      for (int i = 0; i < batch.length; i++) {
+        if (!mounted) break;
+        final pth = batch[i];
+        if (!File(pth).existsSync()) continue;
+        final img = await _decodeFileToUiImage(pth);
+        if (img == null || !mounted) continue;
+
+        final fitScale = math.min(
+          _docWidth / math.max(1, img.width),
+          _docHeight / math.max(1, img.height),
+        );
+        final w = (img.width * fitScale).clamp(48.0, _docWidth.toDouble());
+        final h = (img.height * fitScale).clamp(48.0, _docHeight.toDouble());
+        final layer = PsLayer(
+          id: 'img_${DateTime.now().microsecondsSinceEpoch}_$i',
+          name: p.basenameWithoutExtension(pth),
+          type: 'image',
+          x: _docWidth / 2.0,
+          y: _docHeight / 2.0,
+          width: w,
+          height: h,
+          imagePath: pth,
+          originalImagePath: pth,
+          decodedImage: img,
+        );
+        _layers.add(layer);
+        lastAdded = layer;
+        addedCount++;
+
+        if (i % 2 == 0 || i == batch.length - 1) {
+          setState(() {
+            _busyProgress = ((i + 1) / batch.length).clamp(0.05, 1.0);
+            _statusText = 'Placing ${i + 1}/${batch.length}: ${p.basename(pth)}...';
+          });
+          await Future<void>.delayed(Duration.zero);
+        }
+      }
+      if (mounted) {
+        setState(() {
+          _sanitizeClippingMasks();
+          if (lastAdded != null) {
+            _setSingleLayerSelection(lastAdded.id);
+          }
+          _transformHandlesDismissed = true;
+          _statusText =
+              'Placed $addedCount image(s) into Layers Panel! (Ctrl+Z Undo)';
+        });
+        _scheduleCanvasTick();
+      }
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+      if (mounted) _studioFocusNode.requestFocus();
+    }
+  }
+
+  void _stopPlaceQueue() {
+    final rem = _pendingPlaceQueue.length;
+    setState(() {
+      _pendingPlaceQueue.clear();
+      _pendingPlaceTotal = 0;
+      _pendingPlaceCurrent = 0;
+    });
+    if (_transformSessionActive && _transformSessionIsPlace) {
+      _cancelTransformSession();
+    } else if (rem > 0) {
+      _setStatus('Stopped Place Queue ($rem remaining image(s) skipped).');
+    }
+  }
+
   void _finalizeTransformSessionFieldsSilent({required bool hideHandles}) {
     if (_transformSessionActive) {
       if (_transformSessionUndoSnap != null) {
@@ -3312,6 +3627,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _transformSessionLayerId = null;
       _transformSessionBackup = null;
       _transformSessionUndoSnap = null;
+      _transformSessionIsPlace = false;
       _activeTransformHandle = null;
       _hoverTransformHandle = null;
       _perspectiveEditMode = false;
@@ -3319,9 +3635,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _transformHandlesDismissed = hideHandles;
   }
 
-  void _beginTransformSessionIfNeeded(PsLayer sel) {
+  void _beginTransformSessionIfNeeded(
+    PsLayer sel, {
+    bool isPlace = false,
+    _PsHistorySnapshot? undoSnapOverride,
+  }) {
     if (_transformSessionActive && _transformSessionLayerId == sel.id) {
       _transformHandlesDismissed = false;
+      if (isPlace) _transformSessionIsPlace = true;
       return;
     }
     if (_transformSessionActive) {
@@ -3330,23 +3651,36 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _transformSessionActive = true;
     _transformSessionLayerId = sel.id;
     _transformSessionBackup = sel.copy();
-    _transformSessionUndoSnap = _captureHistory(label: 'Transform "${sel.name}"');
+    _transformSessionUndoSnap =
+        undoSnapOverride ?? _captureHistory(label: 'Transform "${sel.name}"');
+    _transformSessionIsPlace = isPlace;
     _transformHandlesDismissed = false;
   }
 
-  void _commitTransformSession({bool hideHandles = true, bool updateStatus = true}) {
+  void _commitTransformSession({
+    bool hideHandles = true,
+    bool updateStatus = true,
+    bool advancePlaceQueue = true,
+  }) {
     final targetId = _transformSessionLayerId ?? _selectedLayerId;
     final targetLayer = targetId == null
         ? null
         : _layers.where((l) => l.id == targetId).firstOrNull;
     final wasActive = _transformSessionActive;
+    final hasNextQueued = advancePlaceQueue && _pendingPlaceQueue.isNotEmpty;
+
     setState(() {
-      _finalizeTransformSessionFieldsSilent(hideHandles: hideHandles);
-      if (updateStatus) {
+      _finalizeTransformSessionFieldsSilent(
+          hideHandles: hasNextQueued ? false : hideHandles);
+      if (!hasNextQueued) {
+        _pendingPlaceTotal = 0;
+        _pendingPlaceCurrent = 0;
+      }
+      if (updateStatus && !hasNextQueued) {
         if (wasActive && targetLayer != null) {
           _statusText = hideHandles
-              ? 'Committed Transform on "${targetLayer.name}" (Handles hidden • Click layer or Ctrl+T to transform again)'
-              : 'Committed Transform on "${targetLayer.name}" (Ctrl+Z Undo)';
+              ? 'Committed "${targetLayer.name}" (Handles hidden • Click layer or Ctrl+T to transform again)'
+              : 'Committed "${targetLayer.name}" (Ctrl+Z Undo)';
         } else if (hideHandles && targetLayer != null) {
           _statusText =
               'Transform Handles hidden on "${targetLayer.name}" (Click layer or Ctrl+T to show again)';
@@ -3354,17 +3688,37 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       }
     });
     _scheduleCanvasTick();
+
+    if (hasNextQueued) {
+      Future.microtask(_placeNextQueuedImage);
+    }
   }
 
   void _cancelTransformSession() {
     if (!_transformSessionActive) return;
     final backup = _transformSessionBackup;
     final targetId = _transformSessionLayerId;
+    final wasPlace = _transformSessionIsPlace;
     final targetLayer = targetId == null
         ? null
         : _layers.where((l) => l.id == targetId).firstOrNull;
+    final hasNextQueued = _pendingPlaceQueue.isNotEmpty;
+
     setState(() {
-      if (backup != null && targetLayer != null) {
+      if (wasPlace && targetLayer != null) {
+        // Photoshop Place Cancel: remove the un-committed dropped image layer cleanly!
+        _layers.remove(targetLayer);
+        _sanitizeClippingMasks();
+        _selectedLayerIds.remove(targetLayer.id);
+        if (_selectedLayerId == targetLayer.id) {
+          _selectedLayerId = _layers.isNotEmpty ? _layers.last.id : null;
+          if (_selectedLayerId != null) {
+            _selectedLayerIds
+              ..clear()
+              ..add(_selectedLayerId!);
+          }
+        }
+      } else if (backup != null && targetLayer != null) {
         targetLayer.x = backup.x;
         targetLayer.y = backup.y;
         targetLayer.width = backup.width;
@@ -3380,15 +3734,26 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _transformSessionLayerId = null;
       _transformSessionBackup = null;
       _transformSessionUndoSnap = null;
+      _transformSessionIsPlace = false;
       _activeTransformHandle = null;
       _hoverTransformHandle = null;
       _perspectiveEditMode = false;
       _transformHandlesDismissed = false;
-      _statusText = targetLayer != null
-          ? 'Cancelled Transform — restored "${targetLayer.name}" to previous size!'
-          : 'Cancelled Transform.';
+      if (!hasNextQueued) {
+        _pendingPlaceTotal = 0;
+        _pendingPlaceCurrent = 0;
+        _statusText = wasPlace
+            ? 'Cancelled placing "${targetLayer?.name ?? "image"}".'
+            : (targetLayer != null
+                ? 'Cancelled Transform — restored "${targetLayer.name}" to previous size!'
+                : 'Cancelled Transform.');
+      }
     });
     _scheduleCanvasTick();
+
+    if (hasNextQueued) {
+      Future.microtask(_placeNextQueuedImage);
+    }
   }
 
   void _setSingleLayerSelection(String? id, {bool clearMaskMode = false}) {
@@ -11183,247 +11548,285 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             (id: 'drop_shadow', label: 'Drop Shadow', hasCheck: true),
           ];
 
-          return AlertDialog(
+          final screenSz = MediaQuery.of(ctx).size;
+          final dlgW = math.min(704.0, math.max(460.0, screenSz.width - 48.0));
+          final dlgH = math.min(568.0, math.max(380.0, screenSz.height - 56.0));
+
+          return Dialog(
             backgroundColor: _proBgPanel,
+            insetPadding: const EdgeInsets.all(20),
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(10),
               side: const BorderSide(color: _proBorder, width: 1.2),
             ),
-            titlePadding: const EdgeInsets.fromLTRB(14, 10, 10, 8),
-            contentPadding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-            actionsPadding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
-            title: Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: _proAccent,
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: const Text('fx',
-                      style: TextStyle(
-                          fontSize: 11,
-                          fontStyle: FontStyle.italic,
-                          fontWeight: FontWeight.w800,
-                          color: Colors.white)),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'Layer Style — ${l.name}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        fontSize: 13, fontWeight: FontWeight.w700, color: _proText),
-                  ),
-                ),
-                TextButton.icon(
-                  onPressed: () {
-                    setState(() => _copiedLayerStyle = l.copy());
-                    setDlg(() {});
-                    _setStatus('Copied Layer Style from "${l.name}"');
-                  },
-                  icon: const Icon(Icons.content_copy_rounded, size: 13),
-                  label: const Text('Copy Style', style: TextStyle(fontSize: 10)),
-                ),
-                if (_copiedLayerStyle != null)
-                  TextButton.icon(
-                    onPressed: () => upd(() => l.copyFxFrom(_copiedLayerStyle!)),
-                    icon: const Icon(Icons.content_paste_rounded, size: 13),
-                    label: const Text('Paste', style: TextStyle(fontSize: 10)),
-                  ),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  onPressed: () => Navigator.pop(ctx, false),
-                  icon: const Icon(Icons.close_rounded,
-                      size: 17, color: _proTextMuted),
-                ),
-              ],
-            ),
-            content: SizedBox(
-              width: 680,
-              height: 468,
-              child: Row(
+            child: SizedBox(
+              width: dlgW,
+              height: dlgH,
+              child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  // LEFT COLUMN: Classic Photoshop "Styles" Checklist!
+                  // HEADER BAR
                   Container(
-                    width: 196,
-                    decoration: BoxDecoration(
+                    padding: const EdgeInsets.fromLTRB(14, 9, 8, 9),
+                    decoration: const BoxDecoration(
                       color: _proBgHeader,
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: _proBorder),
+                      borderRadius: BorderRadius.vertical(top: Radius.circular(9)),
+                      border: Border(bottom: BorderSide(color: _proBorder)),
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                    child: Row(
                       children: [
                         Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 10, vertical: 6),
-                          decoration: const BoxDecoration(
-                            border: Border(bottom: BorderSide(color: _proBorder)),
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: _proAccent,
+                            borderRadius: BorderRadius.circular(4),
                           ),
-                          child: const Text(
-                            'STYLES',
-                            style: TextStyle(
-                              fontSize: 9.5,
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: 0.7,
-                              color: _proTextMuted,
-                            ),
+                          child: const Text('fx',
+                              style: TextStyle(
+                                  fontSize: 11,
+                                  fontStyle: FontStyle.italic,
+                                  fontWeight: FontWeight.w800,
+                                  color: Colors.white)),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Layer Style — ${l.name}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                fontSize: 13, fontWeight: FontWeight.w700, color: _proText),
                           ),
                         ),
-                        Expanded(
-                          child: ListView(
-                            padding: const EdgeInsets.symmetric(vertical: 4),
-                            children: [
-                              for (final item in styleMenu) ...[
-                                if (item.id == 'bevel')
-                                  const Divider(color: _proBorderSubtle, height: 8),
-                                InkWell(
-                                  onTap: () => setDlg(() => activeSec = item.id),
-                                  child: Container(
-                                    height: 33,
-                                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                                    decoration: BoxDecoration(
-                                      color: activeSec == item.id
-                                          ? _proAccent.withAlpha(65)
-                                          : Colors.transparent,
-                                      border: Border(
-                                        left: BorderSide(
-                                          color: activeSec == item.id
-                                              ? _proAccentLight
-                                              : Colors.transparent,
-                                          width: 2.5,
-                                        ),
-                                      ),
-                                    ),
-                                    child: Row(
-                                      children: [
-                                        if (item.hasCheck)
-                                          SizedBox(
-                                            width: 22,
-                                            height: 22,
-                                            child: Checkbox(
-                                              value: isSecEnabled(item.id),
-                                              activeColor: _proAccent,
-                                              visualDensity: VisualDensity.compact,
-                                              materialTapTargetSize:
-                                                  MaterialTapTargetSize.shrinkWrap,
-                                              onChanged: (v) =>
-                                                  setSecEnabled(item.id, v == true),
-                                            ),
-                                          )
-                                        else
-                                          const SizedBox(
-                                            width: 22,
-                                            child: Icon(Icons.tune_rounded,
-                                                size: 13.5, color: _proAccentLight),
-                                          ),
-                                        const SizedBox(width: 5),
-                                        Expanded(
-                                          child: Text(
-                                            item.label,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 10.8,
-                                              fontWeight: activeSec == item.id ||
-                                                      (item.hasCheck &&
-                                                          isSecEnabled(item.id))
-                                                  ? FontWeight.w600
-                                                  : FontWeight.w400,
-                                              color: activeSec == item.id
-                                                  ? Colors.white
-                                                  : (item.hasCheck &&
-                                                          isSecEnabled(item.id)
-                                                      ? _proText
-                                                      : _proTextMuted),
-                                            ),
-                                          ),
-                                        ),
-                                        if (item.hasCheck && isSecEnabled(item.id))
-                                          Container(
-                                            width: 5,
-                                            height: 5,
-                                            decoration: const BoxDecoration(
-                                              color: _proAccentLight,
-                                              shape: BoxShape.circle,
-                                            ),
-                                          ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ],
+                        TextButton.icon(
+                          onPressed: () {
+                            setState(() => _copiedLayerStyle = l.copy());
+                            setDlg(() {});
+                            _setStatus('Copied Layer Style from "${l.name}"');
+                          },
+                          icon: const Icon(Icons.content_copy_rounded, size: 13),
+                          label: const Text('Copy Style', style: TextStyle(fontSize: 10)),
+                        ),
+                        if (_copiedLayerStyle != null)
+                          TextButton.icon(
+                            onPressed: () => upd(() => l.copyFxFrom(_copiedLayerStyle!)),
+                            icon: const Icon(Icons.content_paste_rounded, size: 13),
+                            label: const Text('Paste', style: TextStyle(fontSize: 10)),
                           ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => Navigator.pop(ctx, false),
+                          icon: const Icon(Icons.close_rounded,
+                              size: 17, color: _proTextMuted),
                         ),
                       ],
                     ),
                   ),
-                  const SizedBox(width: 12),
 
-                  // RIGHT COLUMN: Selected Style Live Inspector!
+                  // 2-PANE BODY (LEFT: 11 Photoshop Styles | RIGHT: Live Inspector)
                   Expanded(
-                    child: Container(
+                    child: Padding(
                       padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: _proBgCard.withAlpha(180),
-                        borderRadius: BorderRadius.circular(6),
-                        border: Border.all(color: _proBorder),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          // LEFT COLUMN: Classic Photoshop "Styles" Checklist!
+                          Container(
+                            width: 196,
+                            decoration: BoxDecoration(
+                              color: _proBgHeader,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: _proBorder),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 10, vertical: 6),
+                                  decoration: const BoxDecoration(
+                                    border: Border(bottom: BorderSide(color: _proBorder)),
+                                  ),
+                                  child: const Text(
+                                    'STYLES',
+                                    style: TextStyle(
+                                      fontSize: 9.5,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: 0.7,
+                                      color: _proTextMuted,
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  child: ListView(
+                                    padding: const EdgeInsets.symmetric(vertical: 4),
+                                    children: [
+                                      for (final item in styleMenu) ...[
+                                        if (item.id == 'bevel')
+                                          const Divider(color: _proBorderSubtle, height: 8),
+                                        InkWell(
+                                          onTap: () => setDlg(() => activeSec = item.id),
+                                          child: Container(
+                                            height: 33,
+                                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                                            decoration: BoxDecoration(
+                                              color: activeSec == item.id
+                                                  ? _proAccent.withAlpha(65)
+                                                  : Colors.transparent,
+                                              border: Border(
+                                                left: BorderSide(
+                                                  color: activeSec == item.id
+                                                      ? _proAccentLight
+                                                      : Colors.transparent,
+                                                  width: 2.5,
+                                                ),
+                                              ),
+                                            ),
+                                            child: Row(
+                                              children: [
+                                                if (item.hasCheck)
+                                                  SizedBox(
+                                                    width: 22,
+                                                    height: 22,
+                                                    child: Checkbox(
+                                                      value: isSecEnabled(item.id),
+                                                      activeColor: _proAccent,
+                                                      visualDensity: VisualDensity.compact,
+                                                      materialTapTargetSize:
+                                                          MaterialTapTargetSize.shrinkWrap,
+                                                      onChanged: (v) =>
+                                                          setSecEnabled(item.id, v == true),
+                                                    ),
+                                                  )
+                                                else
+                                                  const SizedBox(
+                                                    width: 22,
+                                                    child: Icon(Icons.tune_rounded,
+                                                        size: 13.5, color: _proAccentLight),
+                                                  ),
+                                                const SizedBox(width: 5),
+                                                Expanded(
+                                                  child: Text(
+                                                    item.label,
+                                                    maxLines: 1,
+                                                    overflow: TextOverflow.ellipsis,
+                                                    style: TextStyle(
+                                                      fontSize: 10.8,
+                                                      fontWeight: activeSec == item.id ||
+                                                              (item.hasCheck &&
+                                                                  isSecEnabled(item.id))
+                                                          ? FontWeight.w600
+                                                          : FontWeight.w400,
+                                                      color: activeSec == item.id
+                                                          ? Colors.white
+                                                          : (item.hasCheck &&
+                                                                  isSecEnabled(item.id)
+                                                              ? _proText
+                                                              : _proTextMuted),
+                                                    ),
+                                                  ),
+                                                ),
+                                                if (item.hasCheck && isSecEnabled(item.id))
+                                                  Container(
+                                                    width: 5,
+                                                    height: 5,
+                                                    decoration: const BoxDecoration(
+                                                      color: _proAccentLight,
+                                                      shape: BoxShape.circle,
+                                                    ),
+                                                  ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+
+                          // RIGHT COLUMN: Selected Style Live Inspector!
+                          Expanded(
+                            child: Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: _proBgCard.withAlpha(180),
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(color: _proBorder),
+                              ),
+                              child: SingleChildScrollView(
+                                child: buildRightPane(),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                      child: SingleChildScrollView(
-                        child: buildRightPane(),
-                      ),
+                    ),
+                  ),
+
+                  // FOOTER BAR (Proper Flex Row — Zero OverflowBar ParentData Error!)
+                  Container(
+                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
+                    decoration: const BoxDecoration(
+                      color: _proBgHeader,
+                      borderRadius: BorderRadius.vertical(bottom: Radius.circular(9)),
+                      border: Border(top: BorderSide(color: _proBorder)),
+                    ),
+                    child: Row(
+                      children: [
+                        TextButton(
+                          onPressed: () => upd(() => l.clearAllFx()),
+                          child: const Text('Clear All Styles',
+                              style: TextStyle(fontSize: 10.5, color: _proDanger)),
+                        ),
+                        if (otherSelectedTargets.isNotEmpty) ...[
+                          const SizedBox(width: 6),
+                          OutlinedButton(
+                            onPressed: () => upd(() {
+                              for (final other in otherSelectedTargets) {
+                                other.copyFxFrom(l);
+                              }
+                              _statusText =
+                                  'Applied Layer Style to all ${otherSelectedTargets.length + 1} selected layers!';
+                            }),
+                            style: OutlinedButton.styleFrom(
+                              side: const BorderSide(color: _proAccent),
+                              foregroundColor: _proAccentLight,
+                              minimumSize: const Size(0, 30),
+                            ),
+                            child: Text(
+                              'Apply to All ${otherSelectedTargets.length + 1} Selected',
+                              style: const TextStyle(fontSize: 10.2),
+                            ),
+                          ),
+                        ],
+                        const Spacer(),
+                        TextButton(
+                          onPressed: () => Navigator.pop(ctx, false),
+                          child: const Text('Cancel',
+                              style: TextStyle(fontSize: 11, color: _proTextMuted)),
+                        ),
+                        const SizedBox(width: 6),
+                        ElevatedButton(
+                          onPressed: () => Navigator.pop(ctx, true),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: _proAccent,
+                            foregroundColor: Colors.white,
+                            elevation: 0,
+                            minimumSize: const Size(76, 32),
+                          ),
+                          child: const Text('OK',
+                              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
+                        ),
+                      ],
                     ),
                   ),
                 ],
               ),
             ),
-            actions: [
-              TextButton(
-                onPressed: () => upd(() => l.clearAllFx()),
-                child: const Text('Clear All Styles',
-                    style: TextStyle(fontSize: 10.5, color: _proDanger)),
-              ),
-              if (otherSelectedTargets.isNotEmpty)
-                OutlinedButton(
-                  onPressed: () => upd(() {
-                    for (final other in otherSelectedTargets) {
-                      other.copyFxFrom(l);
-                    }
-                    _statusText =
-                        'Applied Layer Style to all ${otherSelectedTargets.length + 1} selected layers!';
-                  }),
-                  style: OutlinedButton.styleFrom(
-                    side: const BorderSide(color: _proAccent),
-                    foregroundColor: _proAccentLight,
-                    minimumSize: const Size(0, 30),
-                  ),
-                  child: Text(
-                    'Apply to All ${otherSelectedTargets.length + 1} Selected',
-                    style: const TextStyle(fontSize: 10.2),
-                  ),
-                ),
-              const Spacer(),
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Cancel',
-                    style: TextStyle(fontSize: 11, color: _proTextMuted)),
-              ),
-              ElevatedButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: _proAccent,
-                  foregroundColor: Colors.white,
-                  elevation: 0,
-                  minimumSize: const Size(76, 32),
-                ),
-                child: const Text('OK',
-                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
-              ),
-            ],
           );
         },
       ),
@@ -18024,9 +18427,34 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       ),
                     ),
                     if (_transformSessionActive) ...[
-                      const SizedBox(width: 5),
+                      if (_pendingPlaceTotal > 1) ...[
+                        const SizedBox(width: 5),
+                        Container(
+                          height: 22,
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: _proAccent.withAlpha(50),
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(color: _proAccentLight),
+                          ),
+                          child: Text(
+                            'Place $_pendingPlaceCurrent/$_pendingPlaceTotal',
+                            style: const TextStyle(
+                              fontSize: 9.0,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(width: 4),
                       Tooltip(
-                        message: 'Cancel Transform & Restore Previous Size (Esc)',
+                        message: _transformSessionIsPlace
+                            ? (_pendingPlaceQueue.isNotEmpty
+                                ? 'Skip this image & load next (Esc)'
+                                : 'Cancel placing this image (Esc)')
+                            : 'Cancel Transform & Restore Previous Size (Esc)',
                         child: InkWell(
                           onTap: _cancelTransformSession,
                           borderRadius: BorderRadius.circular(4),
@@ -18038,14 +18466,16 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                               borderRadius: BorderRadius.circular(4),
                               border: Border.all(color: _proDanger.withAlpha(170)),
                             ),
-                            child: const Row(
+                            child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Icon(Icons.close_rounded, size: 13, color: Color(0xFFFCA5A5)),
-                                SizedBox(width: 2),
+                                const Icon(Icons.close_rounded, size: 13, color: Color(0xFFFCA5A5)),
+                                const SizedBox(width: 2),
                                 Text(
-                                  'Cancel',
-                                  style: TextStyle(
+                                  (_transformSessionIsPlace && _pendingPlaceQueue.isNotEmpty)
+                                      ? 'Skip'
+                                      : 'Cancel',
+                                  style: const TextStyle(
                                     fontSize: 9.2,
                                     fontWeight: FontWeight.w600,
                                     color: Color(0xFFFCA5A5),
@@ -18058,7 +18488,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                       ),
                       const SizedBox(width: 4),
                       Tooltip(
-                        message: 'Commit Transform & Hide Handles (Enter)',
+                        message: _pendingPlaceQueue.isNotEmpty
+                            ? 'Commit this image & place next image (Enter)'
+                            : 'Commit Transform & Hide Handles (Enter)',
                         child: InkWell(
                           onTap: () => _commitTransformSession(hideHandles: true),
                           borderRadius: BorderRadius.circular(4),
@@ -18070,14 +18502,16 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                               borderRadius: BorderRadius.circular(4),
                               border: Border.all(color: const Color(0xFF4ADE80)),
                             ),
-                            child: const Row(
+                            child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Icon(Icons.check_rounded, size: 13.5, color: Colors.white),
-                                SizedBox(width: 3),
+                                const Icon(Icons.check_rounded, size: 13.5, color: Colors.white),
+                                const SizedBox(width: 3),
                                 Text(
-                                  'Done (Enter)',
-                                  style: TextStyle(
+                                  _pendingPlaceQueue.isNotEmpty
+                                      ? 'Place & Next (Enter)'
+                                      : 'Done (Enter)',
+                                  style: const TextStyle(
                                     fontSize: 9.4,
                                     fontWeight: FontWeight.w700,
                                     color: Colors.white,
@@ -18088,6 +18522,41 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                           ),
                         ),
                       ),
+                      if (_pendingPlaceQueue.isNotEmpty) ...[
+                        const SizedBox(width: 4),
+                        Tooltip(
+                          message:
+                              'Place ALL ${_pendingPlaceQueue.length} remaining dropped images immediately without waiting for Enter on each',
+                          child: InkWell(
+                            onTap: _placeAllRemainingQueuedImages,
+                            borderRadius: BorderRadius.circular(4),
+                            child: Container(
+                              height: 22,
+                              padding: const EdgeInsets.symmetric(horizontal: 7),
+                              decoration: BoxDecoration(
+                                color: _proAccent,
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(Icons.bolt_rounded,
+                                      size: 12.5, color: Colors.white),
+                                  const SizedBox(width: 2),
+                                  Text(
+                                    'Place All (${_pendingPlaceQueue.length})',
+                                    style: const TextStyle(
+                                      fontSize: 9.0,
+                                      fontWeight: FontWeight.w700,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
                     if (selCount > 0) ...[
                       const SizedBox(width: 5),
@@ -29361,12 +29830,23 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     final double rowIconSz = _layerRowSizeMode == 0 ? 11.5 : 12.5;
 
     return Container(
+      key: _layersPanelDropKey,
       width: _layersPanelWidth,
-      decoration: const BoxDecoration(
+      decoration: BoxDecoration(
         color: _proBgPanel,
-        border: Border(left: BorderSide(color: _proBorder)),
+        border: Border(
+          left: BorderSide(
+            color: (_isOsFileDragging && _isOsDragOverLayers)
+                ? _proAccentLight
+                : _proBorder,
+            width: (_isOsFileDragging && _isOsDragOverLayers) ? 2.0 : 1.0,
+          ),
+        ),
       ),
-      child: Column(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           // Top Header: Clean Neutral Photoshop Layers Header + S|M|L + Select All
@@ -31039,6 +31519,55 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           ),
         ],
       ),
+          if (_isOsFileDragging && _isOsDragOverLayers)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: Container(
+                  color: _proAccent.withAlpha(48),
+                  child: Center(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 10),
+                      margin: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: _proBgHeader.withAlpha(242),
+                        borderRadius: BorderRadius.circular(8),
+                        border:
+                            Border.all(color: _proAccentLight, width: 1.5),
+                      ),
+                      child: const Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.layers_outlined,
+                              size: 26, color: _proAccentLight),
+                          SizedBox(height: 6),
+                          Text(
+                            'Drop to Add Layers',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.white,
+                            ),
+                          ),
+                          SizedBox(height: 2),
+                          Text(
+                            '1 or 100+ Images • Transform & Enter',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 9.2,
+                              color: _proTextMuted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 
@@ -31550,6 +32079,27 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         mainAxisSize: MainAxisSize.min,
         children: [
           if (_transformSessionActive) ...[
+            if (_pendingPlaceTotal > 1) ...[
+              Container(
+                height: 24,
+                padding: const EdgeInsets.symmetric(horizontal: 7),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: _proAccent.withAlpha(55),
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: _proAccentLight),
+                ),
+                child: Text(
+                  'Placing $_pendingPlaceCurrent / $_pendingPlaceTotal',
+                  style: const TextStyle(
+                    fontSize: 9.8,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 5),
+            ],
             InkWell(
               onTap: () => _commitTransformSession(hideHandles: true),
               borderRadius: BorderRadius.circular(4),
@@ -31560,14 +32110,16 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   color: const Color(0xFF16A34A),
                   borderRadius: BorderRadius.circular(4),
                 ),
-                child: const Row(
+                child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(Icons.check_rounded, size: 14, color: Colors.white),
-                    SizedBox(width: 4),
+                    const Icon(Icons.check_rounded, size: 14, color: Colors.white),
+                    const SizedBox(width: 4),
                     Text(
-                      'Done (Enter)',
-                      style: TextStyle(
+                      _pendingPlaceQueue.isNotEmpty
+                          ? 'Place & Next (Enter)'
+                          : 'Done (Enter)',
+                      style: const TextStyle(
                         fontSize: 10.4,
                         fontWeight: FontWeight.w700,
                         color: Colors.white,
@@ -31577,8 +32129,25 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                 ),
               ),
             ),
+            if (_pendingPlaceQueue.isNotEmpty) ...[
+              const SizedBox(width: 4),
+              btn(
+                'Place All (${_pendingPlaceQueue.length})',
+                Icons.bolt_rounded,
+                _placeAllRemainingQueuedImages,
+                primary: true,
+              ),
+            ],
             const SizedBox(width: 4),
-            btn('Cancel (Esc)', Icons.close_rounded, _cancelTransformSession),
+            btn(
+              (_transformSessionIsPlace && _pendingPlaceQueue.isNotEmpty)
+                  ? 'Skip (Esc)'
+                  : 'Cancel (Esc)',
+              Icons.close_rounded,
+              _cancelTransformSession,
+            ),
+            if (_pendingPlaceQueue.isNotEmpty)
+              btn('Stop Queue', Icons.stop_circle_outlined, _stopPlaceQueue),
             vSep(),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -33773,13 +34342,57 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   @override
   Widget build(BuildContext context) {
     final th = StudioTheme.current;
-    return Focus(
-      focusNode: _studioFocusNode,
-      autofocus: true,
-      onKeyEvent: _handleKeyEvent,
-      child: Material(
-        color: th.bgBase,
-        child: Column(
+    return DropTarget(
+      onDragEntered: (detail) {
+        final overL = _isLocalDropOverLayersPanel(detail.localPosition);
+        if (!_isOsFileDragging || _isOsDragOverLayers != overL) {
+          setState(() {
+            _isOsFileDragging = true;
+            _isOsDragOverLayers = overL;
+          });
+        }
+      },
+      onDragUpdated: (detail) {
+        final overL = _isLocalDropOverLayersPanel(detail.localPosition);
+        if (!_isOsFileDragging || _isOsDragOverLayers != overL) {
+          setState(() {
+            _isOsFileDragging = true;
+            _isOsDragOverLayers = overL;
+          });
+        }
+      },
+      onDragExited: (_) {
+        if (_isOsFileDragging || _isOsDragOverLayers) {
+          setState(() {
+            _isOsFileDragging = false;
+            _isOsDragOverLayers = false;
+          });
+        }
+      },
+      onDragDone: (detail) {
+        final overL = _isLocalDropOverLayersPanel(detail.localPosition) ||
+            _isOsDragOverLayers;
+        final paths = detail.files
+            .map((f) => f.path)
+            .where((pStr) => pStr.isNotEmpty)
+            .toList();
+        setState(() {
+          _isOsFileDragging = false;
+          _isOsDragOverLayers = false;
+        });
+        if (paths.isNotEmpty) {
+          _handleOsFilesDropped(paths, droppedOnLayers: overL);
+        }
+      },
+      child: Container(
+        key: _dropRootKey,
+        child: Focus(
+          focusNode: _studioFocusNode,
+          autofocus: true,
+          onKeyEvent: _handleKeyEvent,
+          child: Material(
+            color: th.bgBase,
+            child: Column(
           children: [
             _buildTopBar(th),
             _buildTopAlignmentOptionsBar(th),
@@ -33797,7 +34410,79 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                   Row(
                     children: [
                       _buildLeftPhotoshopToolbar(th),
-                      Expanded(child: _buildCenterCanvas(th)),
+                      Expanded(
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            _buildCenterCanvas(th),
+                            if (_isOsFileDragging && !_isOsDragOverLayers)
+                              Positioned.fill(
+                                child: IgnorePointer(
+                                  child: Container(
+                                    decoration: BoxDecoration(
+                                      color: _proAccent.withAlpha(34),
+                                      border: Border.all(
+                                        color: _proAccentLight,
+                                        width: 2.2,
+                                      ),
+                                    ),
+                                    child: Center(
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 22, vertical: 16),
+                                        decoration: BoxDecoration(
+                                          color: _proBgHeader.withAlpha(242),
+                                          borderRadius:
+                                              BorderRadius.circular(10),
+                                          border: Border.all(
+                                            color: _proAccentLight,
+                                            width: 1.5,
+                                          ),
+                                          boxShadow: const [
+                                            BoxShadow(
+                                              color: Colors.black54,
+                                              blurRadius: 18,
+                                              offset: Offset(0, 6),
+                                            ),
+                                          ],
+                                        ),
+                                        child: const Column(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(
+                                              Icons.add_photo_alternate_rounded,
+                                              size: 34,
+                                              color: _proAccentLight,
+                                            ),
+                                            SizedBox(height: 8),
+                                            Text(
+                                              'Drop Images onto Canvas to Place',
+                                              style: TextStyle(
+                                                fontSize: 13.5,
+                                                fontWeight: FontWeight.w700,
+                                                color: Colors.white,
+                                              ),
+                                            ),
+                                            SizedBox(height: 4),
+                                            Text(
+                                              'Supports 1, 5, 10 or 100+ Images, Folders, PSD & .fspimg\nResize each with Transform Handles → Press Enter to Commit!',
+                                              textAlign: TextAlign.center,
+                                              style: TextStyle(
+                                                fontSize: 10.2,
+                                                color: _proTextMuted,
+                                                height: 1.35,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
                       _buildRightSidebar(th),
                     ],
                   ),
@@ -34658,6 +35343,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               ),
             ),
           ],
+        ),
+          ),
         ),
       ),
     );
