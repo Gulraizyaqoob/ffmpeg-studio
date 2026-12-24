@@ -945,7 +945,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   }
 
   int _computeArtworkHash() {
-    int h = Object.hash(
+    int h = Object.hashAll([
       _docWidth,
       _docHeight,
       _canvasBgMode,
@@ -966,9 +966,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _dehaze.toStringAsFixed(3),
       _filmGrain.toStringAsFixed(3),
       _bloomStrength.toStringAsFixed(3),
-    );
-    h = Object.hash(
-      h,
       _halationStrength.toStringAsFixed(3),
       _relightEnabled,
       _relightX.toStringAsFixed(3),
@@ -983,9 +980,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       Object.hashAll(_curveG),
       Object.hashAll(_curveB),
       _layers.length,
-    );
+    ]);
     for (final l in _layers) {
-      int lh = Object.hash(
+      final int lh = Object.hashAll([
         l.id,
         l.type,
         l.visible,
@@ -1006,9 +1003,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         l.hasMask,
         l.maskDisabled,
         l.maskInverted,
-      );
-      lh = Object.hash(
-        lh,
         l.maskStrokes.length,
         identityHashCode(l.cachedMaskImage),
         l.baseMaskOffsetX.round(),
@@ -1029,9 +1023,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         l.textCase,
         l.textColor.value,
         l.textAlign.index,
-      );
-      lh = Object.hash(
-        lh,
         l.lineHeight.toStringAsFixed(2),
         l.letterSpacing.toStringAsFixed(1),
         l.wordSpacing.toStringAsFixed(1),
@@ -1052,9 +1043,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         l.textHasBg,
         l.textBgColor.value,
         l.textBgOpacity.toStringAsFixed(2),
-      );
-      lh = Object.hash(
-        lh,
         l.gradColor1.value,
         l.gradColor2.value,
         l.gradStyle,
@@ -1075,9 +1063,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         l.fxStrokeOpacity.toStringAsFixed(2),
         l.fxColorOverlayEnabled,
         l.fxColorOverlayColor.value,
-      );
-      lh = Object.hash(
-        lh,
         l.fxColorOverlayOpacity.toStringAsFixed(2),
         l.fxColorOverlayBlendMode,
         l.fxGradOverlayEnabled,
@@ -1098,9 +1083,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         l.fxInnerGlowOpacity.toStringAsFixed(2),
         l.fxSatinEnabled,
         l.fxOuterGlowEnabled,
-      );
-      lh = Object.hash(
-        lh,
         l.fxOuterGlowColor.value,
         l.fxOuterGlowBlur.round(),
         l.fxOuterGlowOpacity.toStringAsFixed(2),
@@ -1121,9 +1103,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         l.fxInnerGlowBlur.round(),
         l.fxSatinColor.value,
         l.fxSatinBlur.round(),
-      );
-      lh = Object.hash(
-        lh,
         l.fxSatinDistance.round(),
         l.fxSatinOpacity.toStringAsFixed(2),
         l.fxSatinInvert,
@@ -1144,9 +1123,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         l.adjKind,
         l.adjBrightness.toStringAsFixed(2),
         l.adjContrast.toStringAsFixed(2),
-      );
-      lh = Object.hash(
-        lh,
         l.adjHue.toStringAsFixed(1),
         l.adjSaturation.toStringAsFixed(2),
         l.adjLightness.toStringAsFixed(2),
@@ -1165,7 +1141,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         l.smartSharpenEnabled,
         l.smartSharpenAmount.toStringAsFixed(2),
         l.perspectiveCorners == null ? 0 : Object.hashAll(l.perspectiveCorners!),
-      );
+      ]);
       h = Object.hash(h, lh);
     }
     return h;
