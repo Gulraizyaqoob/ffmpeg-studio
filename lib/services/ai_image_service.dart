@@ -1,4 +1,4 @@
-// Image Studio Pro — Hybrid AI Image Service (Latest Verified Release)
+// Image Studio Pro — Hybrid AI Image Service (Latest Verified Release — v16.3.1 sd.cpp 404 Fix)
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -454,7 +454,7 @@ class PsActionStorage {
 }
 
 /// Modular Hybrid AI Image Editing Engine for Image Studio PRO
-/// - Offline On-Demand Models (Real-ESRGAN, LaMa, Depth Anything V2, MobileSAM, Zero-DCE++)
+/// - Offline On-Demand Models (Real-ESRGAN, SD-Turbo sd.cpp, LaMa, Depth Anything V2, MobileSAM, Zero-DCE++)
 /// - Cloud Generative AI via Gemini Vision & Image API (Generative Fill, Expand, Studio BG, OCR, Assistant)
 /// - Smart Offline FFmpeg Fallbacks so EVERY button works reliably on Intel laptops without GPU!
 class AiImageService {
@@ -470,10 +470,21 @@ class AiImageService {
   static List<String> _discoveredImagenModels = const [];
   static FreeImageGenSettings? _freeGenSettings;
 
+  static const String _sdCppReleasesApiLatest =
+      'https://api.github.com/repos/leejet/stable-diffusion.cpp/releases/latest';
+  static const String _sdCppReleasesApiList =
+      'https://api.github.com/repos/leejet/stable-diffusion.cpp/releases?per_page=10';
+  static const String _sdCppReleasesWebLatest =
+      'https://github.com/leejet/stable-diffusion.cpp/releases/latest';
   static const String _sdCppBinZipUrl =
       'https://github.com/leejet/stable-diffusion.cpp/releases/latest/download/sd-master-bin-win-avx2-x64.zip';
-  static const String _sdTurboGgufUrl =
-      'https://huggingface.co/second-state/SD-Turbo-GGUF/resolve/main/sd_turbo-q4_0.gguf';
+  static const List<String> _sdTurboFallbackUrls = [
+    'https://huggingface.co/second-state/SD-Turbo-GGUF/resolve/main/sd_turbo-q4_0.gguf',
+    'https://huggingface.co/second-state/SD-Turbo-GGUF/resolve/main/sd_turbo-Q4_0.gguf',
+    'https://huggingface.co/second-state/SD-Turbo-GGUF/resolve/main/sd-turbo-q4_0.gguf',
+    'https://huggingface.co/second-state/SD-Turbo-GGUF/resolve/main/sd_turbo-q8_0.gguf',
+    'https://huggingface.co/stabilityai/sd-turbo/resolve/main/sd_turbo.safetensors',
+  ];
 
   static FreeImageGenSettings get freeGenSettings {
     _freeGenSettings ??= FreeImageGenSettings.load();
@@ -903,7 +914,234 @@ class AiImageService {
         '${prefix}_${DateTime.now().microsecondsSinceEpoch}.png',
       );
 
-  static Future<void> _downloadStreamingFile({
+  /// Lightweight HTTP GET text/JSON helper with redirect following & cancel support.
+  static Future<({int statusCode, Uri finalUri, String body})> _httpGetText(
+    String url, {
+    required int cancelToken,
+    Map<String, String> headers = const {},
+  }) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 20)
+      ..userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) FFmpegStudioPro/2.0';
+    _activeHttpClients.add(client);
+    try {
+      Uri curUri = Uri.parse(url);
+      for (int hop = 0; hop < 8; hop++) {
+        if (_isCancelledFor(cancelToken)) throw Exception('Download cancelled.');
+        final req = await client.getUrl(curUri).timeout(const Duration(seconds: 20));
+        req.followRedirects = false;
+        headers.forEach((k, v) => req.headers.set(k, v));
+        final resp = await req.close().timeout(const Duration(seconds: 20));
+        if (resp.isRedirect &&
+            resp.headers.value(HttpHeaders.locationHeader) != null) {
+          final loc = resp.headers.value(HttpHeaders.locationHeader)!;
+          await resp.drain<void>();
+          curUri = curUri.resolve(loc);
+          continue;
+        }
+        final body = await resp.transform(utf8.decoder).join();
+        return (statusCode: resp.statusCode, finalUri: curUri, body: body);
+      }
+      return (statusCode: 0, finalUri: curUri, body: '');
+    } finally {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+      _activeHttpClients.remove(client);
+    }
+  }
+
+  /// Ranks Windows x64 `stable-diffusion.cpp` release zip assets (AVX2 CPU -> AVX -> noavx -> Vulkan -> other Win x64).
+  static int _rankSdCppAssetName(String name) {
+    final low = name.toLowerCase();
+    if (!low.endsWith('.zip')) return 999;
+    if (!low.contains('win')) return 999;
+    if (low.contains('arm64') || low.contains('win32') || low.contains('x86')) {
+      return 999;
+    }
+    final isGpuSpecific = low.contains('cuda') ||
+        low.contains('rocm') ||
+        low.contains('hip') ||
+        low.contains('sycl') ||
+        low.contains('opencl');
+    if (isGpuSpecific) return 999;
+    if (low.contains('vulkan')) return 40;
+    if (low.contains('avx2')) return 0;
+    if (low.contains('avx') && !low.contains('noavx') && !low.contains('avx512')) {
+      return 10;
+    }
+    if (low.contains('noavx') || low.contains('cpu')) return 20;
+    if (low.contains('avx512')) return 30;
+    if (low.contains('x64') || low.contains('64')) return 35;
+    return 50;
+  }
+
+  /// Dynamically resolves the latest Windows x64 `.zip` asset URLs from `leejet/stable-diffusion.cpp`.
+  /// Fixes HTTP 404 caused by commit-hashed filenames (e.g. `sd-master-xxxxxxx-bin-win-avx2-x64.zip`).
+  static Future<List<String>> _resolveSdCppBinaryUrls({
+    required int cancelToken,
+  }) async {
+    final discovered = <({String url, int rank})>[];
+    final seen = <String>{};
+
+    void addCandidate(String name, String dlUrl) {
+      final clean = dlUrl.trim();
+      if (clean.isEmpty || !seen.add(clean)) return;
+      final rank = _rankSdCppAssetName(name);
+      if (rank < 999) {
+        discovered.add((url: clean, rank: rank));
+      }
+    }
+
+    void collectAssetsFromRelease(Map rel) {
+      final assets = rel['assets'];
+      if (assets is! List) return;
+      for (final a in assets) {
+        if (a is! Map) continue;
+        final name = (a['name'] ?? '').toString();
+        final url = (a['browser_download_url'] ?? '').toString();
+        addCandidate(name, url);
+      }
+    }
+
+    const ghHeaders = {
+      'Accept': 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+
+    // 1. Primary: GitHub Releases API (latest + recent 10 releases)
+    for (final apiUrl in const [_sdCppReleasesApiLatest, _sdCppReleasesApiList]) {
+      if (_isCancelledFor(cancelToken)) throw Exception('Download cancelled.');
+      try {
+        final res = await _httpGetText(
+          apiUrl,
+          cancelToken: cancelToken,
+          headers: ghHeaders,
+        );
+        if (res.statusCode == 200 && res.body.isNotEmpty) {
+          final decoded = jsonDecode(res.body);
+          if (decoded is Map) {
+            collectAssetsFromRelease(decoded);
+          } else if (decoded is List) {
+            for (final item in decoded) {
+              if (item is Map) {
+                collectAssetsFromRelease(item);
+                if (discovered.isNotEmpty) break;
+              }
+            }
+          }
+          if (discovered.isNotEmpty) break;
+        }
+      } catch (e) {
+        if (_isCancelledFor(cancelToken)) rethrow;
+      }
+    }
+
+    // 2. Rate-limit-proof Fallback: Follow GitHub web `/releases/latest` redirect -> scrape `/releases/expanded_assets/<tag>`
+    if (discovered.isEmpty && !_isCancelledFor(cancelToken)) {
+      try {
+        final webRes = await _httpGetText(
+          _sdCppReleasesWebLatest,
+          cancelToken: cancelToken,
+          headers: const {'Accept': 'text/html'},
+        );
+        final segs = webRes.finalUri.pathSegments;
+        final tagIdx = segs.indexOf('tag');
+        final String? tag =
+            (tagIdx != -1 && tagIdx + 1 < segs.length) ? segs[tagIdx + 1] : null;
+        final htmlSources = <String>[webRes.body];
+        if (tag != null && tag.isNotEmpty) {
+          final expRes = await _httpGetText(
+            'https://github.com/leejet/stable-diffusion.cpp/releases/expanded_assets/$tag',
+            cancelToken: cancelToken,
+            headers: const {'Accept': 'text/html'},
+          );
+          if (expRes.statusCode == 200) {
+            htmlSources.insert(0, expRes.body);
+          }
+        }
+        final hrefRe = RegExp(
+          r'href="([^"]*/leejet/stable-diffusion\.cpp/releases/download/[^"]+\.zip)"',
+          caseSensitive: false,
+        );
+        for (final html in htmlSources) {
+          for (final m in hrefRe.allMatches(html)) {
+            final rawHref = m.group(1) ?? '';
+            if (rawHref.isEmpty) continue;
+            final fullUrl = rawHref.startsWith('http')
+                ? rawHref
+                : 'https://github.com$rawHref';
+            final fileName = Uri.decodeComponent(p.basename(Uri.parse(fullUrl).path));
+            addCandidate(fileName, fullUrl);
+          }
+          if (discovered.isNotEmpty) break;
+        }
+      } catch (e) {
+        if (_isCancelledFor(cancelToken)) rethrow;
+      }
+    }
+
+    discovered.sort((a, b) => a.rank.compareTo(b.rank));
+    final out = discovered.map((e) => e.url).toList();
+    if (!out.contains(_sdCppBinZipUrl)) {
+      out.add(_sdCppBinZipUrl);
+    }
+    return out;
+  }
+
+  /// Dynamically discovers available SD-Turbo `.gguf` files on Hugging Face + adds verified fallback mirrors.
+  static Future<List<String>> _resolveSdTurboModelUrls({
+    required int cancelToken,
+  }) async {
+    final discovered = <({String url, int rank})>[];
+    final seen = <String>{};
+
+    int rankModelFile(String path) {
+      final low = path.toLowerCase();
+      if (!low.endsWith('.gguf')) return 999;
+      if (low.contains('q4_0')) return 0;
+      if (low.contains('q4_k')) return 10;
+      if (low.contains('q5_')) return 20;
+      if (low.contains('q8_0')) return 30;
+      return 40;
+    }
+
+    try {
+      final res = await _httpGetText(
+        'https://huggingface.co/api/models/second-state/SD-Turbo-GGUF/tree/main',
+        cancelToken: cancelToken,
+        headers: const {'Accept': 'application/json'},
+      );
+      if (res.statusCode == 200 && res.body.isNotEmpty) {
+        final decoded = jsonDecode(res.body);
+        if (decoded is List) {
+          for (final item in decoded) {
+            if (item is! Map) continue;
+            final fPath = (item['path'] ?? '').toString().trim();
+            final r = rankModelFile(fPath);
+            if (r < 999) {
+              final url =
+                  'https://huggingface.co/second-state/SD-Turbo-GGUF/resolve/main/$fPath';
+              if (seen.add(url)) {
+                discovered.add((url: url, rank: r));
+              }
+            }
+          }
+        }
+      }
+    } catch (e) {
+      if (_isCancelledFor(cancelToken)) rethrow;
+    }
+
+    discovered.sort((a, b) => a.rank.compareTo(b.rank));
+    final out = discovered.map((e) => e.url).toList();
+    for (final fb in _sdTurboFallbackUrls) {
+      if (seen.add(fb)) out.add(fb);
+    }
+    return out;
+  }
+
+  static Future<String> _downloadStreamingFile({
     required List<String> urls,
     required File destFile,
     required String label,
@@ -919,6 +1157,7 @@ class AiImageService {
     final tmpPath = '${destFile.path}.part';
     try {
       HttpClientResponse? okResp;
+      String winningUrl = '';
       int lastStatus = 0;
       for (final rawUrl in urls) {
         if (_isCancelledFor(cancelToken)) throw Exception('Download cancelled.');
@@ -938,6 +1177,7 @@ class AiImageService {
           }
           if (resp.statusCode == 200) {
             okResp = resp;
+            winningUrl = rawUrl;
             break;
           }
           lastStatus = resp.statusCode;
@@ -987,6 +1227,7 @@ class AiImageService {
       }
       if (destFile.existsSync()) destFile.deleteSync();
       File(tmpPath).renameSync(destFile.path);
+      return winningUrl;
     } finally {
       try {
         client.close(force: true);
@@ -1004,13 +1245,15 @@ class AiImageService {
 
     if (_findLocalSdCppExe() == null) {
       final zipFile = File(p.join(folder.path, 'sd_cpp_bin.zip'));
-      onProgress?.call('Downloading stable-diffusion.cpp Windows binary...', 0.03);
+      onProgress?.call('Finding latest stable-diffusion.cpp Windows release...', 0.02);
+      final binUrls = await _resolveSdCppBinaryUrls(cancelToken: cancelToken);
+      onProgress?.call('Downloading stable-diffusion.cpp Windows binary...', 0.04);
       await _downloadStreamingFile(
-        urls: const [_sdCppBinZipUrl],
+        urls: binUrls,
         destFile: zipFile,
         label: 'sd.cpp binary',
         cancelToken: cancelToken,
-        baseProg: 0.03,
+        baseProg: 0.04,
         progSpan: 0.14,
         onProgress: onProgress,
       );
@@ -1030,17 +1273,26 @@ class AiImageService {
     }
 
     if (_findLocalSdCppModelFile() == null) {
-      final ggufFile = File(p.join(folder.path, 'sd_turbo-q4_0.gguf'));
-      onProgress?.call('Downloading SD-Turbo Q4_0 offline model...', 0.20);
-      await _downloadStreamingFile(
-        urls: const [_sdTurboGgufUrl],
-        destFile: ggufFile,
-        label: 'SD-Turbo Q4_0',
+      onProgress?.call('Resolving SD-Turbo offline model mirror...', 0.20);
+      final modelUrls = await _resolveSdTurboModelUrls(cancelToken: cancelToken);
+      final tempModelFile = File(p.join(folder.path, 'sd_turbo-q4_0.gguf'));
+      onProgress?.call('Downloading SD-Turbo Q4_0 offline model...', 0.22);
+      final winningUrl = await _downloadStreamingFile(
+        urls: modelUrls,
+        destFile: tempModelFile,
+        label: 'SD-Turbo Offline',
         cancelToken: cancelToken,
-        baseProg: 0.20,
-        progSpan: 0.78,
+        baseProg: 0.22,
+        progSpan: 0.76,
         onProgress: onProgress,
       );
+      // Preserve exact extension (.safetensors vs .gguf) if fallback mirror was used
+      if (winningUrl.toLowerCase().endsWith('.safetensors') &&
+          tempModelFile.existsSync()) {
+        final safeDst = File(p.join(folder.path, 'sd_turbo.safetensors'));
+        if (safeDst.existsSync()) safeDst.deleteSync();
+        tempModelFile.renameSync(safeDst.path);
+      }
     }
 
     final verified = resolveInstalledFile('local_sd_cpp');
