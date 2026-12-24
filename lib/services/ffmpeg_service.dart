@@ -701,6 +701,9 @@ class FFmpegService {
     return 0.0;
   }
 
+  static Future<bool> probeHasAudio(String inputPath) =>
+      _probeHasAudio(inputPath);
+
   static Future<bool> _probeHasAudio(String inputPath) async {
     try {
       final res = await Process.run(ffmpegPath, ['-i', inputPath]);
@@ -2615,26 +2618,19 @@ class FFmpegService {
   }
 
   /// Rasterizes ANY Shape, PNG Image, or Text TimelineLayer into a full-canvas RGBA PNG
-  /// matching Live Preview 1-to-1!
-  /// - When [cutoutBlackMatte] is true (V1 Base Video): produces a direct Black Cutout Matte PNG
-  ///   (transparent window inside the text/shape/PNG, solid black outside — or inverted if [invert] is true)
-  ///   so FFmpeg overlays it cleanly with ZERO alphaextract/alphamerge format errors!
-  /// - When [cutoutBlackMatte] is false (V2+ Layer): produces an opaque stencil PNG for planar yuva444p alphamerge.
+  /// stencil matching Live Preview 1-to-1 so FFmpeg `alphamerge` exports exact Clipping Masks!
   static Future<String?> _rasterizeClippingMaskPng(
     TimelineLayer maskLayer,
     LayerStyle style,
     String outPath, {
     required int width,
     required int height,
-    bool cutoutBlackMatte = false,
-    bool invert = false,
   }) async {
     try {
       final w = width.clamp(64, 3840).toDouble();
       final h = height.clamp(64, 3840).toDouble();
-      final bounds = Rect.fromLTWH(0, 0, w, h);
       final recorder = ui.PictureRecorder();
-      final canvas = Canvas(recorder, bounds);
+      final canvas = Canvas(recorder, Rect.fromLTWH(0, 0, w, h));
 
       final lFx = EffectsStore.of(maskLayer.id);
       final effX =
@@ -2642,27 +2638,13 @@ class FFmpegService {
       final effY =
           lFx.keyframes.isNotEmpty ? lFx.keyframes.last.yPos : maskLayer.yPos;
       final effScale =
-          (lFx.keyframes.isNotEmpty ? lFx.keyframes.last.scale : style.scale)
-              .clamp(0.05, 15.0)
-              .toDouble();
+          lFx.keyframes.isNotEmpty ? lFx.keyframes.last.scale : style.scale;
       final effRot = lFx.keyframes.isNotEmpty
           ? lFx.keyframes.last.rotation
           : style.rotation;
 
       final cx = effX * w + (style.anchorX * (w / 640.0));
       final cy = effY * h + (style.anchorY * (h / 360.0));
-
-      // For V1 Black Cutout Matte (normal mode): fill pure black first, then punch a clean transparent hole via dstOut!
-      final bool punchHoleInBlack = cutoutBlackMatte && !invert;
-      final bool drawSolidBlackStencil = cutoutBlackMatte && invert;
-      final Color stencilColor = drawSolidBlackStencil
-          ? const Color(0xFF000000)
-          : const Color(0xFFFFFFFF);
-
-      if (punchHoleInBlack) {
-        canvas.drawRect(bounds, Paint()..color = const Color(0xFF000000));
-        canvas.saveLayer(bounds, Paint()..blendMode = BlendMode.dstOut);
-      }
 
       canvas.save();
       canvas.translate(cx, cy);
@@ -2677,7 +2659,7 @@ class FFmpegService {
             .toDouble();
         final aspectW = (hPx * (w / h)).clamp(12.0, w * 6.0).toDouble();
         final paint = Paint()
-          ..color = stencilColor
+          ..color = const Color(0xFFFFFFFF)
           ..style = PaintingStyle.fill
           ..isAntiAlias = true;
         final kind = maskLayer.content.toLowerCase();
@@ -2723,15 +2705,13 @@ class FFmpegService {
             File(maskLayer.fontPath).existsSync()) {
           fontFam = await StudioFontManager.loadFontFamily(maskLayer.fontPath);
         }
-        // Match Live Preview 1-to-1: lay out at base fontSize within 0.94*w, THEN apply effScale on canvas!
-        canvas.scale(effScale, effScale);
-        final baseFontPx =
-            (maskLayer.size * 0.45).clamp(10.0, 110.0) * (h / 360.0);
+        final fontSizePx =
+            (maskLayer.size * 0.45 * (h / 360.0) * effScale).clamp(12.0, 900.0);
         final tp = TextPainter(
           text: TextSpan(
             text: _fixUrduBracketsBidi(maskLayer.formattedText, style.isRtl),
             style: TextStyle(
-              fontSize: baseFontPx,
+              fontSize: fontSizePx,
               fontWeight: maskLayer.isBold ? FontWeight.bold : FontWeight.normal,
               fontStyle: style.isItalic ? FontStyle.italic : FontStyle.normal,
               decoration: style.isUnderline
@@ -2741,7 +2721,7 @@ class FFmpegService {
               height: maskLayer.lineSpacing,
               fontFamily: fontFam,
               fontFamilyFallback: const ['Nirmala UI', 'Tahoma', 'Arial'],
-              color: stencilColor,
+              color: const Color(0xFFFFFFFF),
             ),
           ),
           textAlign: maskLayer.align == 'left'
@@ -2750,7 +2730,7 @@ class FFmpegService {
                   ? TextAlign.right
                   : TextAlign.center,
           textDirection: style.isRtl ? TextDirection.rtl : TextDirection.ltr,
-        )..layout(maxWidth: w * 0.94);
+        )..layout(maxWidth: w * 0.94 * effScale.clamp(1.0, 4.0));
         tp.paint(canvas, Offset(-tp.width / 2.0, -tp.height / 2.0));
       } else if (maskLayer.type == 'image' &&
           maskLayer.content.isNotEmpty &&
@@ -2771,18 +2751,11 @@ class FFmpegService {
               boxW / math.max(1.0, srcW), boxH / math.max(1.0, srcH));
           final dstW = srcW * fitScale;
           final dstH = srcH * fitScale;
-          final imgPaint = Paint()..filterQuality = FilterQuality.high;
-          if (drawSolidBlackStencil) {
-            imgPaint.colorFilter = const ColorFilter.mode(
-              Color(0xFF000000),
-              BlendMode.srcIn,
-            );
-          }
           canvas.drawImageRect(
             uiImg,
             Rect.fromLTWH(0, 0, srcW, srcH),
             Rect.fromCenter(center: Offset.zero, width: dstW, height: dstH),
-            imgPaint,
+            Paint()..filterQuality = FilterQuality.high,
           );
         } finally {
           uiImg.dispose();
@@ -2790,9 +2763,6 @@ class FFmpegService {
       }
 
       canvas.restore();
-      if (punchHoleInBlack) {
-        canvas.restore();
-      }
       final pic = recorder.endRecording();
       final img = await pic.toImage(width, height);
       final bd = await img.toByteData(format: ui.ImageByteFormat.rawRgba);
@@ -2949,7 +2919,18 @@ class FFmpegService {
     final textLayers = visibleLayers
         .where((l) => l.type == 'text' && !consumedMaskLayerIds.contains(l.id))
         .toList();
-    final audioLayers = visibleLayers.where((l) => l.type == 'audio').toList();
+    final rawAudioLayers = visibleLayers
+        .where((l) =>
+            l.type == 'audio' &&
+            l.content.isNotEmpty &&
+            File(l.content).existsSync())
+        .toList();
+    final audioLayers = <TimelineLayer>[];
+    for (final aud in rawAudioLayers) {
+      if (await _probeHasAudio(aud.content)) {
+        audioLayers.add(aud);
+      }
+    }
 
     final allCaptionTracks = <({
       String tag,
@@ -3056,8 +3037,6 @@ class FFmpegService {
           p.join(tempClipMaskDir.path, 'cm_base.png'),
           width: cmW,
           height: cmH,
-          cutoutBlackMatte: true,
-          invert: clipEffects?.clippingMaskInvert ?? false,
         );
       }
       int cmIdx = 0;
@@ -3168,14 +3147,14 @@ class FFmpegService {
           final int? baseClipMaskInputIdx =
               baseClipMaskPngPath != null ? nextExtraInputIdx++ : null;
           if (baseClipMaskPngPath != null) {
-            args.addAll(['-i', baseClipMaskPngPath]);
+            args.addAll(['-loop', '1', '-i', baseClipMaskPngPath]);
           }
           final layerClipMaskInputIdx = <String, int>{};
           for (final img in imageLayers) {
             final pth = layerClipMaskPngPaths[img.id];
             if (pth != null) {
               layerClipMaskInputIdx[img.id] = nextExtraInputIdx++;
-              args.addAll(['-i', pth]);
+              args.addAll(['-loop', '1', '-i', pth]);
             }
           }
 
@@ -3369,14 +3348,24 @@ class FFmpegService {
             vLabel = 'v_cmask';
           }
 
-          // 0c-clip. Photoshop-Style Clipping Mask on Base V1 Video (Direct Black Cutout Matte Overlay — 100% FFmpeg-Safe!)
+          // 0c-clip. Photoshop-Style Clipping Mask on Base V1 Video (Shape / PNG Image / Text!)
           if (baseClipMaskLayer != null && baseClipMaskInputIdx != null) {
+            final cmW = outPxSize?.width ?? targetCanvas?.width ?? 1920;
+            final cmH = outPxSize?.height ?? targetCanvas?.height ?? 1080;
+            final invPart =
+                (clipEffects?.clippingMaskInvert ?? false) ? ',negate' : '';
+            filters.add('[$vLabel]split=2[v_cm_orig][v_cm_src]');
             filters.add(
-              '[$baseClipMaskInputIdx:v]format=rgba,loop=loop=-1:size=1:start=0[cm_braw]',
+              '[$baseClipMaskInputIdx:v]format=rgba,scale=$cmW:$cmH:flags=bilinear,alphaextract$invPart[cm_base_a]',
             );
-            filters.add('[cm_braw][$vLabel]scale2ref=flags=bilinear[cm_bs][v_cm_ref]');
+            filters.add('[v_cm_src]format=rgba[v_cm_rgba]');
+            filters.add('[v_cm_rgba][cm_base_a]alphamerge[v_cm_cut]');
+            filters.add('color=c=black:s=${cmW}x$cmH:r=30[cm_base_blk]');
             filters.add(
-              "[v_cm_ref][cm_bs]overlay=0:0:shortest=1:format=auto:"
+              '[cm_base_blk][v_cm_cut]overlay=0:0:shortest=1:format=auto[v_cm_comp]',
+            );
+            filters.add(
+              "[v_cm_orig][v_cm_comp]overlay=0:0:shortest=1:"
               "enable='between(t,${baseClipMaskLayer.startSec.toStringAsFixed(3)},${baseClipMaskLayer.endSec.toStringAsFixed(3)})'[v_clipmasked]",
             );
             vLabel = 'v_clipmasked';
@@ -3587,14 +3576,12 @@ class FFmpegService {
                 'color=c=black@0.0:s=${refOutW}x$refOutH:r=30,format=rgba[cm_lbg$i]',
               );
               filters.add(
-                "[cm_lbg$i][$scaledTag]overlay=x='$xPosExpr':y='$yPosExpr':shortest=1:format=auto,format=yuva444p[cm_lpos$i]",
+                "[cm_lbg$i][$scaledTag]overlay=x='$xPosExpr':y='$yPosExpr':shortest=1:format=auto[cm_lpos$i]",
               );
               filters.add(
-                '[$lMaskIdx:v]format=yuva444p,scale=$refOutW:$refOutH:flags=bilinear,alphaextract$invPart,format=gray,loop=loop=-1:size=1:start=0[cm_la$i]',
+                '[$lMaskIdx:v]format=rgba,scale=$refOutW:$refOutH:flags=bilinear,alphaextract$invPart[cm_la$i]',
               );
-              filters.add(
-                '[cm_lpos$i][cm_la$i]alphamerge=shortest=1,format=rgba[cm_lcut$i]',
-              );
+              filters.add('[cm_lpos$i][cm_la$i]alphamerge[cm_lcut$i]');
               filters.add(
                 "[$vLabel][cm_lcut$i]overlay=0:0$eofAction:format=auto:"
                 "enable='between(t,${effStart.toStringAsFixed(3)},${effEnd.toStringAsFixed(3)})'[$nextV]",
@@ -3901,9 +3888,31 @@ class FFmpegService {
             final delayedTags = <String>[];
             for (int i = 0; i < audioLayers.length; i++) {
               final aud = audioLayers[i];
+              final audStyle = layerStyles?[aud.id];
+              final audVol = (audStyle?.scale ?? 1.0).clamp(0.0, 3.0).toDouble();
+              final audFi = audStyle?.fadeInSec ?? 0.0;
+              final audFo = audStyle?.fadeOutSec ?? 0.0;
+              final audDur =
+                  (aud.endSec - aud.startSec).clamp(0.1, 99999.0).toDouble();
               final delayMs = (aud.startSec * 1000).round();
               final tag = 'aud_d$i';
-              filters.add('[$inputIdx:a]adelay=$delayMs|$delayMs[$tag]');
+              final aChain = <String>[];
+              if ((audVol - 1.0).abs() > 0.01) {
+                aChain.add('volume=${audVol.toStringAsFixed(2)}');
+              }
+              if (audFi > 0.05) {
+                aChain.add(
+                  'afade=t=in:st=0:d=${audFi.clamp(0.05, audDur).toStringAsFixed(2)}',
+                );
+              }
+              if (audFo > 0.05 && audDur > audFo + 0.05) {
+                final fSt = (audDur - audFo).clamp(0.0, audDur).toStringAsFixed(2);
+                aChain.add(
+                  'afade=t=out:st=$fSt:d=${audFo.clamp(0.05, audDur).toStringAsFixed(2)}',
+                );
+              }
+              aChain.add('adelay=$delayMs|$delayMs');
+              filters.add('[$inputIdx:a]${aChain.join(',')}[$tag]');
               delayedTags.add('[$tag]');
               inputIdx++;
             }
@@ -3944,12 +3953,15 @@ class FFmpegService {
                   );
                 }
               }
+            } else if (delayedTags.length == 1) {
+              aLabel = 'aud_d0';
             } else {
               filters.add(
                 '${delayedTags.join('')}amix=inputs=${delayedTags.length}:duration=longest:normalize=0[a_out]',
               );
+              aLabel = 'a_out';
             }
-            aLabel = 'a_out';
+            if (hasBaseAudio) aLabel = 'a_out';
           }
 
           // 6. Synced Video + Audio Fade In / Fade Out (Black or White Flash)
@@ -6932,7 +6944,6 @@ class FFmpegService {
     required int camCount,
     required int totalBins,
     required double stepSec,
-    bool lipSyncFocus = false,
   }) async {
     final envelopes = List<Float64List>.generate(
       camCount,
@@ -6942,9 +6953,9 @@ class FFmpegService {
       return envelopes;
     }
 
-    final int w = lipSyncFocus ? 96 : 64;
-    final int h = lipSyncFocus ? 54 : 36;
-    final double fps = lipSyncFocus ? 4.0 : 2.0;
+    const int w = 64;
+    const int h = 36;
+    const double fps = 2.0;
 
     try {
       final res = await Process.run(
@@ -6986,11 +6997,11 @@ class FFmpegService {
           final int tileW = w ~/ 2;
           final int tileH = isTwoCam ? h : (h ~/ 2);
 
-          // In Lip-Sync mode, zoom tightly onto center face/mouth/jaw ROI (28%..72% X, 22%..66% Y)!
-          final int rx0 = tileX0 + (tileW * (lipSyncFocus ? 0.28 : 0.15)).floor();
-          final int rx1 = tileX0 + (tileW * (lipSyncFocus ? 0.72 : 0.85)).ceil();
-          final int ry0 = tileY0 + (tileH * (lipSyncFocus ? 0.22 : 0.12)).floor();
-          final int ry1 = tileY0 + (tileH * (lipSyncFocus ? 0.66 : 0.82)).ceil();
+          // Upper-center face/mouth/shoulders region (15%..85% X, 12%..82% Y)
+          final int rx0 = tileX0 + (tileW * 0.15).floor();
+          final int rx1 = tileX0 + (tileW * 0.85).ceil();
+          final int ry0 = tileY0 + (tileH * 0.12).floor();
+          final int ry1 = tileY0 + (tileH * 0.82).ceil();
 
           double diffSum = 0.0;
           int pxCount = 0;
@@ -7039,7 +7050,6 @@ class FFmpegService {
     List<double>? cameraMicOffsetsSec,
     String? gridProxyPath,
     bool useVisualMotion = true,
-    bool lipSyncOnly = false,
     double minHoldSec = 2.5,
     double sensitivity = 0.55,
     int? wideCameraIndex,
@@ -7139,7 +7149,7 @@ class FFmpegService {
     // 3. Extract Offline Visual Face/Mouth/Gesture Motion if Hybrid mode is ON (or audio missing)
     List<Float64List>? visualEnvs;
     bool hasUsableVisual = false;
-    if ((lipSyncOnly || useVisualMotion || audibleCount < 2 || audioIsIdenticalRoomBleed) &&
+    if ((useVisualMotion || audibleCount < 2 || audioIsIdenticalRoomBleed) &&
         gridProxyPath != null &&
         File(gridProxyPath).existsSync()) {
       onProgress?.call(0.64);
@@ -7148,7 +7158,6 @@ class FFmpegService {
         camCount: camCount,
         totalBins: totalBins,
         stepSec: stepSec,
-        lipSyncFocus: lipSyncOnly,
       );
       for (final env in visualEnvs) {
         if (env.any((v) => v > 0.25)) {
@@ -7181,12 +7190,10 @@ class FFmpegService {
       return fallback;
     }
 
-    // 4. Fuse Audio + Visual Motion Intelligently (Lip-Sync Only uses 100% Mouth/Face ROI)!
-    final double audioWeight = (lipSyncOnly && hasUsableVisual)
-        ? 0.0
-        : ((audibleCount >= 2 && !audioIsIdenticalRoomBleed)
-            ? (hasUsableVisual && useVisualMotion ? 0.75 : 1.0)
-            : (hasUsableVisual ? 0.20 : 1.0));
+    // 4. Fuse Audio + Visual Motion Intelligently!
+    final double audioWeight = (audibleCount >= 2 && !audioIsIdenticalRoomBleed)
+        ? (hasUsableVisual && useVisualMotion ? 0.75 : 1.0)
+        : (hasUsableVisual ? 0.20 : 1.0);
     final double visualWeight = hasUsableVisual ? (1.0 - audioWeight) : 0.0;
 
     final fusedEnvs = List<Float64List>.generate(camCount, (ci) {
