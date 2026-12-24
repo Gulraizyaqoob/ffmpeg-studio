@@ -157,6 +157,7 @@ class TimelinePanel extends StatefulWidget {
   final void Function(double sec) onSeek;
   final void Function(VideoClipItem clip, String target) onSelectClip;
   final void Function(VideoClipItem clip) onToggleClipLink;
+  final void Function(int layerIdx)? onLinkAudioLayerToClip;
   final void Function(VideoClipItem clip) onDeleteClip;
   final void Function(VideoClipItem clip) onDeleteClipAudio;
   final void Function(VideoClipItem clip)? onDuplicateClip;
@@ -227,6 +228,9 @@ class TimelinePanel extends StatefulWidget {
   final VoidCallback? onInteractionStart;
   final VoidCallback? onInteractionEnd;
   final void Function(double? inSec, double? outSec)? onInOutChanged;
+  final Map<String, LayerStyle> layerStyles;
+  final void Function(void Function() mutate)? onBatchTimelineEdit;
+  final void Function(TimelineLayer layer)? onLayerAudioChanged;
   final void Function(VideoClipItem clip, double volume)? onClipVolumeChanged;
   final ImageProvider? Function(VideoClipItem clip, double timeSec)?
       onGetClipThumbnail;
@@ -287,6 +291,7 @@ class TimelinePanel extends StatefulWidget {
     required this.onSeek,
     required this.onSelectClip,
     required this.onToggleClipLink,
+    this.onLinkAudioLayerToClip,
     required this.onDeleteClip,
     required this.onDeleteClipAudio,
     this.onDuplicateClip,
@@ -335,6 +340,9 @@ class TimelinePanel extends StatefulWidget {
     this.onInteractionStart,
     this.onInteractionEnd,
     this.onInOutChanged,
+    this.layerStyles = const {},
+    this.onBatchTimelineEdit,
+    this.onLayerAudioChanged,
     this.onClipVolumeChanged,
     this.onGetClipThumbnail,
   });
@@ -355,6 +363,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
   final ScrollController _verticalCtrl = ScrollController();
 
   bool _snapEnabled = true;
+  bool _autoAvoidV1Overlap = true;
   bool _followPlayhead = true;
   bool _isResourceHovering = false;
   double _trackHeight = 26.0;
@@ -399,6 +408,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
   ({double xPx, double yPx, String text, bool isWarning})? _dragHud;
   ({double startSec, double endSec})? _overlapWarningSpan;
   String? _draggingVolumeClipId;
+  String? _draggingVolumeLayerId;
 
   // In / Out Work Area Range (Premiere Pro / DaVinci Resolve I & O)
   double? _inPointSec;
@@ -547,6 +557,51 @@ class _TimelinePanelState extends State<TimelinePanel> {
       }
     }
     return null;
+  }
+
+  /// Premiere Pro Clean Drop: if a dragged V1 clip overlaps another clip on release,
+  /// snaps it cleanly to the nearest non-overlapping edge (non-destructive, zero playback glitches!)
+  void _resolveV1OverlapOnDrop(VideoClipItem dragged) {
+    if (!_autoAvoidV1Overlap) return;
+    if (_detectV1Overlap(dragged) == null) return;
+    final dur = dragged.durationSec;
+    final others = widget.clips.where((c) => c.id != dragged.id).toList()
+      ..sort((a, b) => a.startSec.compareTo(b.startSec));
+    if (others.isEmpty) return;
+
+    bool fitsAt(double candidateStart) {
+      if (candidateStart < 0.0) return false;
+      final candEnd = candidateStart + dur;
+      for (final o in others) {
+        if (math.min(candEnd, o.endSec) - math.max(candidateStart, o.startSec) >
+            0.03) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    final candidates = <double>[0.0];
+    for (final o in others) {
+      candidates.add(o.endSec);
+      if (o.startSec - dur >= 0.0) {
+        candidates.add(o.startSec - dur);
+      }
+    }
+
+    double? best;
+    double bestDist = double.infinity;
+    for (final cand in candidates) {
+      if (!fitsAt(cand)) continue;
+      final d = (cand - dragged.startSec).abs();
+      if (d < bestDist) {
+        bestDist = d;
+        best = cand;
+      }
+    }
+    best ??= others.last.endSec;
+    dragged.startSec = best.clamp(0.0, 99999.0).toDouble();
+    widget.onLayerChanged();
   }
 
   void _setInPointAtPlayhead() {
@@ -1273,8 +1328,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
     String tag,
     List<MapEntry<int, TimelineLayer>> laneEntries,
   ) {
+    final hasV1Audio = tag == 'A1' && widget.clips.any((c) => c.hasAudio);
     final currentlyMuted = _mutedAudioTracks.contains(tag) ||
-        (tag != 'A1' &&
+        (!hasV1Audio &&
             laneEntries.isNotEmpty &&
             !laneEntries.any((e) => e.value.isVisible));
     final nowMuted = !currentlyMuted;
@@ -1287,37 +1343,56 @@ class _TimelinePanelState extends State<TimelinePanel> {
       }
     });
 
-    if (tag == 'A1') {
-      for (final c in widget.clips) {
-        if (!c.hasAudio) continue;
-        if (nowMuted) {
-          _preMuteClipMuted.putIfAbsent(c.id, () => c.isAudioMuted);
+    void applyBatch() {
+      if (tag == 'A1') {
+        for (final c in widget.clips) {
+          if (!c.hasAudio) continue;
+          if (nowMuted) {
+            _preMuteClipMuted.putIfAbsent(c.id, () => c.isAudioMuted);
+          }
+          final targetMuted =
+              nowMuted ? true : (_preMuteClipMuted.remove(c.id) ?? false);
+          if (c.isAudioMuted != targetMuted) {
+            if (widget.onBatchTimelineEdit != null) {
+              c.isAudioMuted = targetMuted;
+            } else if (widget.onToggleClipMute != null) {
+              widget.onToggleClipMute!(c);
+            } else {
+              c.isAudioMuted = targetMuted;
+            }
+          }
         }
-        final targetMuted =
-            nowMuted ? true : (_preMuteClipMuted.remove(c.id) ?? false);
-        if (c.isAudioMuted != targetMuted) {
-          if (widget.onToggleClipMute != null) {
-            widget.onToggleClipMute!(c);
-          } else {
-            c.isAudioMuted = targetMuted;
+      }
+      for (final e in laneEntries) {
+        if (nowMuted) {
+          _preMuteLayerVisibility.putIfAbsent(
+              e.value.id, () => e.value.isVisible);
+          if (e.value.isVisible) {
+            if (widget.onBatchTimelineEdit != null) {
+              e.value.isVisible = false;
+            } else {
+              widget.onToggleVisibility(e.key);
+            }
+          }
+        } else {
+          final restore = _preMuteLayerVisibility.remove(e.value.id) ?? true;
+          if (e.value.isVisible != restore) {
+            if (widget.onBatchTimelineEdit != null) {
+              e.value.isVisible = restore;
+            } else {
+              widget.onToggleVisibility(e.key);
+            }
           }
         }
       }
     }
-    for (final e in laneEntries) {
-      if (nowMuted) {
-        _preMuteLayerVisibility.putIfAbsent(e.value.id, () => e.value.isVisible);
-        if (e.value.isVisible) {
-          widget.onToggleVisibility(e.key);
-        }
-      } else {
-        final restore = _preMuteLayerVisibility.remove(e.value.id) ?? true;
-        if (e.value.isVisible != restore) {
-          widget.onToggleVisibility(e.key);
-        }
-      }
+
+    if (widget.onBatchTimelineEdit != null) {
+      widget.onBatchTimelineEdit!(applyBatch);
+    } else {
+      applyBatch();
+      widget.onLayerChanged();
     }
-    widget.onLayerChanged();
   }
 
   void _toggleAudioTrackSolo(String tag) {
@@ -1325,39 +1400,54 @@ class _TimelinePanelState extends State<TimelinePanel> {
       _soloAudioTrack = (_soloAudioTrack == tag) ? null : tag;
     });
     final soloTag = _soloAudioTrack;
-    for (final c in widget.clips) {
-      if (!c.hasAudio) continue;
-      if (soloTag != null) {
-        _preMuteClipMuted.putIfAbsent(c.id, () => c.isAudioMuted);
+
+    void applySoloBatch() {
+      for (final c in widget.clips) {
+        if (!c.hasAudio) continue;
+        if (soloTag != null) {
+          _preMuteClipMuted.putIfAbsent(c.id, () => c.isAudioMuted);
+        }
+        final shouldMute = soloTag != null
+            ? soloTag != 'A1'
+            : (_mutedAudioTracks.contains('A1') ||
+                (_preMuteClipMuted.remove(c.id) ?? false));
+        if (c.isAudioMuted != shouldMute) {
+          if (widget.onBatchTimelineEdit != null) {
+            c.isAudioMuted = shouldMute;
+          } else if (widget.onToggleClipMute != null) {
+            widget.onToggleClipMute!(c);
+          } else {
+            c.isAudioMuted = shouldMute;
+          }
+        }
       }
-      final shouldMute = soloTag != null
-          ? soloTag != 'A1'
-          : (_mutedAudioTracks.contains('A1') ||
-              (_preMuteClipMuted.remove(c.id) ?? false));
-      if (c.isAudioMuted != shouldMute) {
-        if (widget.onToggleClipMute != null) {
-          widget.onToggleClipMute!(c);
-        } else {
-          c.isAudioMuted = shouldMute;
+      for (int i = 0; i < widget.layers.length; i++) {
+        final l = widget.layers[i];
+        if (l.type != 'audio') continue;
+        final lTag = l.position == 'a1' ? 'A1' : 'A${l.trackLane + 2}';
+        if (soloTag != null) {
+          _preMuteLayerVisibility.putIfAbsent(l.id, () => l.isVisible);
+        }
+        final shouldBeVisible = soloTag != null
+            ? lTag == soloTag
+            : (!_mutedAudioTracks.contains(lTag) &&
+                (_preMuteLayerVisibility.remove(l.id) ?? true));
+        if (l.isVisible != shouldBeVisible) {
+          if (widget.onBatchTimelineEdit != null) {
+            l.isVisible = shouldBeVisible;
+          } else {
+            widget.onToggleVisibility(i);
+          }
         }
       }
     }
-    for (int i = 0; i < widget.layers.length; i++) {
-      final l = widget.layers[i];
-      if (l.type != 'audio') continue;
-      final lTag = l.position == 'a1' ? 'A1' : 'A${l.trackLane + 2}';
-      if (soloTag != null) {
-        _preMuteLayerVisibility.putIfAbsent(l.id, () => l.isVisible);
-      }
-      final shouldBeVisible = soloTag != null
-          ? lTag == soloTag
-          : (!_mutedAudioTracks.contains(lTag) &&
-              (_preMuteLayerVisibility.remove(l.id) ?? true));
-      if (l.isVisible != shouldBeVisible) {
-        widget.onToggleVisibility(i);
-      }
+
+    if (widget.onBatchTimelineEdit != null) {
+      widget.onBatchTimelineEdit!(applySoloBatch);
+    } else {
+      applySoloBatch();
+      widget.onLayerChanged();
     }
-    widget.onLayerChanged();
   }
 
   /// Samples real FFmpeg audio amplitude (0.0..1.0) at [atSec] across active V1/A1 & Audio layers (speed-accurate!).
@@ -1391,7 +1481,19 @@ class _TimelinePanelState extends State<TimelinePanel> {
                   l.sourceDurationSec)
               .clamp(0.0, 0.999);
           final idx = (frac * peaks.length).floor().clamp(0, peaks.length - 1);
-          if (peaks[idx] > peak) peak = peaks[idx];
+          final st = widget.layerStyles[l.id];
+          final vol = (st?.scale ?? 1.0).clamp(0.0, 2.0).toDouble();
+          double fadeGain = 1.0;
+          final fi = st?.fadeInSec ?? 0.0;
+          final fo = st?.fadeOutSec ?? 0.0;
+          if (fi > 0.05 && (atSec - l.startSec) < fi) {
+            fadeGain = math.min(fadeGain, ((atSec - l.startSec) / fi).clamp(0.0, 1.0));
+          }
+          if (fo > 0.05 && (l.endSec - atSec) < fo) {
+            fadeGain = math.min(fadeGain, ((l.endSec - atSec) / fo).clamp(0.0, 1.0));
+          }
+          final v = (peaks[idx] * vol * fadeGain).clamp(0.0, 1.0).toDouble();
+          if (v > peak) peak = v;
         }
       }
     }
@@ -1535,8 +1637,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
   }
 
   List<double> _collectSnapCandidates({String? ignoreId}) {
-    final currentSec =
-        _scrubSec ?? (widget.currentPos.inMilliseconds / 1000.0);
+    final currentSec = _scrubSec ?? _playheadSecNotifier.value;
     final candidates = <double>[0.0, currentSec];
 
     for (final c in widget.clips) {
@@ -1921,7 +2022,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final a1Bottom = v1Top + (_trackHeight * 2);
     for (final clip in widget.clips) {
       if (_isClipLockedForEdit(clip)) continue;
-      final clipBottom = clip.hasAudio ? (a1Bottom - 2) : (v1Bottom - 2);
+      final clipBottom =
+          (clip.hasAudio && clip.isAudioLinked) ? (a1Bottom - 2) : (v1Bottom - 2);
       final itemRect = Rect.fromLTRB(
         clip.startSec * pps,
         v1Top + 2,
@@ -2096,7 +2198,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
               Icon(Icons.arrow_upward_rounded,
                   size: 15, color: Color(0xFF06B6D4)),
               SizedBox(width: 8),
-              Text('Move to Track V2 (Up)', style: TextStyle(fontSize: 12)),
+              Text('Move to Track V2 (Up • Keep Audio)',
+                  style: TextStyle(fontSize: 12)),
             ]),
           ),
         if (target == 'audio')
@@ -2113,13 +2216,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
           value: 'toggle_link',
           child: Row(children: [
             Icon(
-              clip.isAudioLinked ? Icons.link_off_rounded : Icons.link_rounded,
+              clip.hasAudio ? Icons.link_off_rounded : Icons.link_rounded,
               size: 15,
               color: Colors.amberAccent,
             ),
             const SizedBox(width: 8),
             Text(
-              clip.isAudioLinked
+              clip.hasAudio
                   ? 'Unlink Video & Audio'
                   : 'Link Video & Audio',
               style: const TextStyle(fontSize: 12),
@@ -2539,15 +2642,40 @@ class _TimelinePanelState extends State<TimelinePanel> {
             Text('Move Track Up', style: TextStyle(fontSize: 12)),
           ]),
         ),
-        const PopupMenuItem(
+        PopupMenuItem(
           value: 'move_down',
           child: Row(children: [
-            Icon(Icons.arrow_downward_rounded,
+            const Icon(Icons.arrow_downward_rounded,
                 size: 15, color: Color(0xFFA855F7)),
-            SizedBox(width: 8),
-            Text('Move Track Down', style: TextStyle(fontSize: 12)),
+            const SizedBox(width: 8),
+            Text(
+              (layer.trackLane == 0 &&
+                      (layer.type == 'video' || layer.type == 'image'))
+                  ? 'Move to Track V1 (Down)'
+                  : 'Move Track Down',
+              style: const TextStyle(fontSize: 12),
+            ),
           ]),
         ),
+        if (layer.type == 'audio' &&
+            widget.onLinkAudioLayerToClip != null &&
+            widget.clips
+                .any((c) => !c.hasAudio && c.path == layer.content))
+          const PopupMenuItem(
+            value: 'link_to_v1',
+            child: Row(children: [
+              Icon(Icons.link_rounded, size: 15, color: Colors.amberAccent),
+              SizedBox(width: 8),
+              Text(
+                'Link with V1 Video',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: Colors.amberAccent,
+                ),
+              ),
+            ]),
+          ),
         if (layer.type == 'audio') ...[
           const PopupMenuDivider(),
           for (final tNum in const [1, 2, 3, 4])
@@ -2660,6 +2788,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
       _moveLayerVertical(idx, -1);
     } else if (choice == 'move_down') {
       _moveLayerVertical(idx, 1);
+    } else if (choice == 'link_to_v1') {
+      widget.onLinkAudioLayerToClip?.call(idx);
     } else if (choice != null && choice.startsWith('audio_track_')) {
       final tNum = int.tryParse(choice.replaceFirst('audio_track_', '')) ?? 1;
       widget.onMoveLayerToAudioTrack?.call(idx, tNum);
@@ -2752,8 +2882,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
             (l) => l.type != 'empty_video' && l.type != 'empty_audio') ||
         widget.captions.isNotEmpty ||
         widget.extraCaptionTracks.any((t) => t.captions.isNotEmpty);
-    final currentSec =
-        _scrubSec ?? (widget.currentPos.inMilliseconds / 1000.0);
+    final currentSec = _scrubSec ?? _playheadSecNotifier.value;
     final pps = widget.pixelsPerSecond.clamp(_minPps, _maxPps);
 
     final allVisualEntries = widget.layers
@@ -2885,7 +3014,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                           ),
                           _divider(),
                           InkWell(
-                            onTap: (widget.isProcessing || !hasVideos)
+                            onTap: (widget.isProcessing || !hasAnyMedia)
                                 ? null
                                 : widget.onBladeSplit,
                             borderRadius: BorderRadius.circular(5),
@@ -2894,12 +3023,12 @@ class _TimelinePanelState extends State<TimelinePanel> {
                               padding:
                                   const EdgeInsets.symmetric(horizontal: 7),
                               decoration: BoxDecoration(
-                                color: hasVideos
+                                color: hasAnyMedia
                                     ? th.accent.withAlpha(28)
                                     : th.bgSurface,
                                 borderRadius: BorderRadius.circular(5),
                                 border: Border.all(
-                                  color: hasVideos
+                                  color: hasAnyMedia
                                       ? th.accent.withAlpha(110)
                                       : th.border,
                                 ),
@@ -2908,7 +3037,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                 children: [
                                   Icon(Icons.content_cut_rounded,
                                       size: 11.5,
-                                      color: hasVideos
+                                      color: hasAnyMedia
                                           ? th.accentSoft
                                           : th.textMuted),
                                   const SizedBox(width: 4),
@@ -2916,7 +3045,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                       style: TextStyle(
                                           fontSize: 10,
                                           fontWeight: FontWeight.w600,
-                                          color: hasVideos
+                                          color: hasAnyMedia
                                               ? th.textPrimary
                                               : th.textMuted)),
                                 ],
@@ -3284,6 +3413,48 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                         style: TextStyle(
                                             fontSize: 10,
                                             color: _snapEnabled
+                                                ? th.textPrimary
+                                                : th.textMuted)),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Tooltip(
+                            message:
+                                'Auto-Avoid V1 Overlap: Dropping a clip smoothly aligns it next to neighbors with zero overlap glitches',
+                            child: InkWell(
+                              onTap: () => setState(() =>
+                                  _autoAvoidV1Overlap = !_autoAvoidV1Overlap),
+                              borderRadius: BorderRadius.circular(4),
+                              child: Container(
+                                height: 20,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 6),
+                                decoration: BoxDecoration(
+                                  color: _autoAvoidV1Overlap
+                                      ? const Color(0xFF10B981).withAlpha(28)
+                                      : th.bgSurface,
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(
+                                    color: _autoAvoidV1Overlap
+                                        ? const Color(0xFF10B981).withAlpha(115)
+                                        : th.border,
+                                  ),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Icon(Icons.view_carousel_rounded,
+                                        size: 11,
+                                        color: _autoAvoidV1Overlap
+                                            ? const Color(0xFF34D399)
+                                            : th.textMuted),
+                                    const SizedBox(width: 3),
+                                    Text('Clean Drop',
+                                        style: TextStyle(
+                                            fontSize: 10,
+                                            color: _autoAvoidV1Overlap
                                                 ? th.textPrimary
                                                 : th.textMuted)),
                                   ],
@@ -3886,7 +4057,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                           if (hasExportables) ...[
                             _divider(),
                             InkWell(
-                              onTap: (widget.isProcessing || !hasVideos)
+                              onTap: (widget.isProcessing || !hasAnyMedia)
                                   ? null
                                   : widget.onExportTimeline,
                               borderRadius: BorderRadius.circular(4),
@@ -3895,19 +4066,29 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                 padding:
                                     const EdgeInsets.symmetric(horizontal: 7),
                                 decoration: BoxDecoration(
-                                  color: th.accent,
+                                  color: hasAnyMedia
+                                      ? th.accent
+                                      : th.bgSurface,
                                   borderRadius: BorderRadius.circular(5),
+                                  border: hasAnyMedia
+                                      ? null
+                                      : Border.all(color: th.border),
                                 ),
                                 child: Row(
                                   children: [
-                                    const Icon(Icons.movie_creation_rounded,
-                                        size: 11, color: Colors.black),
+                                    Icon(Icons.movie_creation_rounded,
+                                        size: 11,
+                                        color: hasAnyMedia
+                                            ? Colors.black
+                                            : th.textMuted),
                                     const SizedBox(width: 3),
                                     Text('Export ($exportBadgeCount)',
-                                        style: const TextStyle(
+                                        style: TextStyle(
                                             fontSize: 10,
                                             fontWeight: FontWeight.bold,
-                                            color: Colors.black)),
+                                            color: hasAnyMedia
+                                                ? Colors.black
+                                                : th.textMuted)),
                                   ],
                                 ),
                               ),
@@ -4070,7 +4251,11 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                     isVisible: true,
                                     isLocked: _isTrackLocked('A1'),
                                     isAudioTrack: true,
-                                    isMuted: _mutedAudioTracks.contains('A1'),
+                                    isMuted: _mutedAudioTracks.contains('A1') ||
+                                        (!widget.clips.any((c) => c.hasAudio) &&
+                                            a1AudioEntries.isNotEmpty &&
+                                            !a1AudioEntries
+                                                .any((e) => e.value.isVisible)),
                                     isSolo: _soloAudioTrack == 'A1',
                                     onToggleMute: () =>
                                         _toggleAudioTrackMute('A1', a1AudioEntries),
@@ -4725,6 +4910,18 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                                       c.startSec,
                                                                   end: c.endSec,
                                                                 ),
+                                                              for (final l
+                                                                  in widget
+                                                                      .layers)
+                                                                if (l.type ==
+                                                                        'video' &&
+                                                                    l.isVisible)
+                                                                  (
+                                                                    start: l
+                                                                        .startSec,
+                                                                    end:
+                                                                        l.endSec,
+                                                                  ),
                                                             ],
                                                           ),
                                                         ),
@@ -7607,6 +7804,11 @@ class _TimelinePanelState extends State<TimelinePanel> {
           onPanEnd: allowDrag
               ? (_) {
                   _verticalDragAccum = 0.0;
+                  final isGroupDrag =
+                      isMultiSelected && _totalMultiSelected > 1;
+                  if (!isGroupDrag) {
+                    _resolveV1OverlapOnDrop(clip);
+                  }
                   _clearSnapLine();
                   widget.onInteractionEnd?.call();
                 }
@@ -7701,7 +7903,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                       .clamp(trimMinEdge, trimMaxEdge)
                                       .toDouble();
                               final snappedStart =
-                                  _snapTime(_trimRawEdgeSec!, ignoreId: clip.id);
+                                  _snapTime(_trimRawEdgeSec!, ignoreId: clip.id)
+                                      .clamp(trimMinEdge, trimMaxEdge)
+                                      .toDouble();
                               final actualDelta = snappedStart - clip.startSec;
                               if (actualDelta.abs() < 0.0001) return;
                               final nextDur = clip.durationSec - actualDelta;
@@ -8020,6 +8224,276 @@ class _TimelinePanelState extends State<TimelinePanel> {
     );
   }
 
+  /// Returns (or lazily initializes) an editable LayerStyle for audio volume & fade handles
+  LayerStyle? _editableStyleForLayer(TimelineLayer layer) {
+    final existing = widget.layerStyles[layer.id];
+    if (existing != null) return existing;
+    try {
+      final created = LayerStyle();
+      widget.layerStyles[layer.id] = created;
+      return created;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Premiere Pro / DaVinci Resolve Draggable Audio Volume Rubber-Band for A1/A2+ Audio Layers (0% - 200% / dB)
+  Widget _buildLayerAudioVolumeRubberBand(TimelineLayer layer, bool isLocked) {
+    final st = _editableStyleForLayer(layer);
+    final curVol = (st?.scale ?? 1.0).clamp(0.0, 2.0).toDouble();
+    final norm = (curVol / 2.0).clamp(0.0, 1.0);
+    final isDraggingThis = _draggingVolumeLayerId == layer.id;
+    final db = curVol <= 0.001
+        ? '-∞ dB'
+        : '${(20.0 * (math.log(curVol) / math.ln10)).toStringAsFixed(1)} dB';
+
+    return LayoutBuilder(
+      builder: (ctx, c) {
+        final h = math.max(12.0, c.maxHeight);
+        final lineY = (1.0 - norm) * (h - 4.0) + 2.0;
+        final canAdjust = !isLocked &&
+            st != null &&
+            _activeTool != _TimelineTool.hand &&
+            _activeTool != _TimelineTool.razor;
+        return Stack(
+          children: [
+            Positioned(
+              left: 8,
+              right: 8,
+              top: (lineY - 4.5)
+                  .clamp(0.0, math.max<double>(0.0, h - 9.0))
+                  .toDouble(),
+              height: 9,
+              child: MouseRegion(
+                cursor: canAdjust
+                    ? SystemMouseCursors.resizeUpDown
+                    : SystemMouseCursors.basic,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onDoubleTap: canAdjust
+                      ? () {
+                          widget.onInteractionStart?.call();
+                          st.scale = 1.0;
+                          widget.onLayerAudioChanged?.call(layer);
+                          widget.onLayerChanged();
+                          widget.onInteractionEnd?.call();
+                        }
+                      : null,
+                  onVerticalDragStart: canAdjust
+                      ? (_) {
+                          widget.onInteractionStart?.call();
+                          setState(() => _draggingVolumeLayerId = layer.id);
+                        }
+                      : null,
+                  onVerticalDragUpdate: canAdjust
+                      ? (d) {
+                          final nextVol =
+                              (st.scale - (d.delta.dy / h) * 2.0)
+                                  .clamp(0.0, 2.0)
+                                  .toDouble();
+                          st.scale = nextVol;
+                          widget.onLayerAudioChanged?.call(layer);
+                          widget.onLayerChanged();
+                        }
+                      : null,
+                  onVerticalDragEnd: canAdjust
+                      ? (_) {
+                          setState(() => _draggingVolumeLayerId = null);
+                          widget.onInteractionEnd?.call();
+                        }
+                      : null,
+                  onVerticalDragCancel: canAdjust
+                      ? () {
+                          setState(() => _draggingVolumeLayerId = null);
+                          widget.onInteractionEnd?.call();
+                        }
+                      : null,
+                  child: Center(
+                    child: Container(
+                      height: isDraggingThis ? 2.0 : 1.1,
+                      color: isDraggingThis
+                          ? const Color(0xFFFACC15)
+                          : Colors.white.withAlpha(110),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            if (isDraggingThis)
+              Positioned(
+                right: 4,
+                top: 1,
+                child: IgnorePointer(
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withAlpha(215),
+                      borderRadius: BorderRadius.circular(3),
+                      border: Border.all(
+                          color: const Color(0xFFFACC15), width: 0.7),
+                    ),
+                    child: Text(
+                      '$db (${(curVol * 100).round()}%)',
+                      style: const TextStyle(
+                        fontSize: 8,
+                        fontFamily: 'Consolas',
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFFFACC15),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  /// Premiere Pro Audio Fade-In / Fade-Out Visual Curve + Draggable Corner Handles!
+  Widget _buildAudioFadeOverlay({
+    required double blockStartSec,
+    required double durationSec,
+    required double blockWidthPx,
+    required double pps,
+    required double fadeInSec,
+    required double fadeOutSec,
+    required bool canEdit,
+    required void Function(double nextFadeIn) onFadeInChanged,
+    required void Function(double nextFadeOut) onFadeOutChanged,
+  }) {
+    final maxFade = math.min(5.0, durationSec * 0.48).clamp(0.0, 5.0).toDouble();
+    final safeFi = fadeInSec.clamp(0.0, maxFade).toDouble();
+    final safeFo = fadeOutSec.clamp(0.0, maxFade).toDouble();
+    final fiPx = (safeFi * pps).clamp(0.0, blockWidthPx * 0.48).toDouble();
+    final foPx = (safeFo * pps).clamp(0.0, blockWidthPx * 0.48).toDouble();
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (fiPx > 1.5 || foPx > 1.5)
+          IgnorePointer(
+            child: CustomPaint(
+              painter: _AudioFadePainter(fadeInPx: fiPx, fadeOutPx: foPx),
+            ),
+          ),
+        if (canEdit && blockWidthPx >= 42.0) ...[
+          // Top-Left Fade-In Draggable Handle
+          Positioned(
+            left: (fiPx + 5.0).clamp(5.0, math.max(5.0, blockWidthPx * 0.48)),
+            top: 0,
+            child: Tooltip(
+              message:
+                  'Audio Fade-In: ${safeFi.toStringAsFixed(2)}s (Drag right/left)',
+              waitDuration: const Duration(milliseconds: 300),
+              child: MouseRegion(
+                cursor: SystemMouseCursors.resizeLeftRight,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onHorizontalDragStart: (_) => widget.onInteractionStart?.call(),
+                  onHorizontalDragUpdate: (d) {
+                    if (_isTrackpadPanZooming) return;
+                    final next = (safeFi + (d.delta.dx / pps))
+                        .clamp(0.0, maxFade)
+                        .toDouble();
+                    onFadeInChanged(next);
+                    _dragHud = (
+                      xPx: (blockStartSec + next) * pps,
+                      yPx: 4,
+                      text: 'FADE IN ${next.toStringAsFixed(2)}s',
+                      isWarning: false,
+                    );
+                    widget.onLayerChanged();
+                  },
+                  onHorizontalDragEnd: (_) {
+                    _clearSnapLine();
+                    widget.onInteractionEnd?.call();
+                  },
+                  onHorizontalDragCancel: () {
+                    _clearSnapLine();
+                    widget.onInteractionEnd?.call();
+                  },
+                  child: Container(
+                    width: 10,
+                    height: 10,
+                    alignment: Alignment.topCenter,
+                    child: Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: safeFi > 0.05
+                            ? const Color(0xFF22D3EE)
+                            : Colors.white.withAlpha(135),
+                        shape: BoxShape.circle,
+                        border: Border.all(color: Colors.black, width: 0.7),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          // Top-Right Fade-Out Draggable Handle
+          Positioned(
+            right: (foPx + 5.0).clamp(5.0, math.max(5.0, blockWidthPx * 0.48)),
+            top: 0,
+            child: Tooltip(
+              message:
+                  'Audio Fade-Out: ${safeFo.toStringAsFixed(2)}s (Drag left/right)',
+              waitDuration: const Duration(milliseconds: 300),
+              child: MouseRegion(
+                cursor: SystemMouseCursors.resizeLeftRight,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onHorizontalDragStart: (_) => widget.onInteractionStart?.call(),
+                  onHorizontalDragUpdate: (d) {
+                    if (_isTrackpadPanZooming) return;
+                    final next = (safeFo - (d.delta.dx / pps))
+                        .clamp(0.0, maxFade)
+                        .toDouble();
+                    onFadeOutChanged(next);
+                    _dragHud = (
+                      xPx: (blockStartSec + durationSec - next) * pps,
+                      yPx: 4,
+                      text: 'FADE OUT ${next.toStringAsFixed(2)}s',
+                      isWarning: false,
+                    );
+                    widget.onLayerChanged();
+                  },
+                  onHorizontalDragEnd: (_) {
+                    _clearSnapLine();
+                    widget.onInteractionEnd?.call();
+                  },
+                  onHorizontalDragCancel: () {
+                    _clearSnapLine();
+                    widget.onInteractionEnd?.call();
+                  },
+                  child: Container(
+                    width: 10,
+                    height: 10,
+                    alignment: Alignment.topCenter,
+                    child: Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: safeFo > 0.05
+                            ? const Color(0xFF22D3EE)
+                            : Colors.white.withAlpha(135),
+                        shape: BoxShape.circle,
+                        border: Border.all(color: Colors.black, width: 0.7),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
   Widget _buildAudioClipBlock(
     BuildContext context,
     VideoClipItem clip,
@@ -8098,9 +8572,15 @@ class _TimelinePanelState extends State<TimelinePanel> {
           // 2D Drag: Smooth Non-Sticky Horizontal + Intentional Vertical (A1 -> A2)
           onPanStart: allowDrag
               ? (_) {
+                  if (!clip.isAudioLinked && clip.hasAudio) {
+                    // Legacy unlinked clip: detach into independent A1 audio layer immediately!
+                    widget.onToggleClipLink(clip);
+                    return;
+                  }
                   _activeInteractingItemId = clip.id;
                   _verticalDragAccum = 0.0;
                   _dragRawStartSec = clip.startSec;
+                  _dragInitStartSec = clip.startSec;
                   widget.onInteractionStart?.call();
                 }
               : null,
@@ -8123,6 +8603,14 @@ class _TimelinePanelState extends State<TimelinePanel> {
                         clip.durationSec,
                         ignoreId: clip.id,
                       );
+                      final moved = clip.startSec - _dragInitStartSec;
+                      _dragHud = (
+                        xPx: clip.startSec * pps,
+                        yPx: 4,
+                        text:
+                            '${_formatSmpteTimecode(clip.startSec)} (${moved >= 0 ? "+" : ""}${moved.toStringAsFixed(2)}s)',
+                        isWarning: false,
+                      );
                       widget.onLayerChanged();
                     }
                   }
@@ -8138,6 +8626,11 @@ class _TimelinePanelState extends State<TimelinePanel> {
           onPanEnd: allowDrag
               ? (_) {
                   _verticalDragAccum = 0.0;
+                  final isGroupDrag =
+                      isMultiSelected && _totalMultiSelected > 1;
+                  if (!isGroupDrag) {
+                    _resolveV1OverlapOnDrop(clip);
+                  }
                   _clearSnapLine();
                   widget.onInteractionEnd?.call();
                 }
@@ -8192,6 +8685,18 @@ class _TimelinePanelState extends State<TimelinePanel> {
                     ),
                   if (!clip.isAudioMuted && _trackHeight >= 24.0)
                     _buildAudioVolumeRubberBand(clip, isLocked),
+                  if (!clip.isAudioMuted)
+                    _buildAudioFadeOverlay(
+                      blockStartSec: clip.startSec,
+                      durationSec: clip.durationSec,
+                      blockWidthPx: widthPx,
+                      pps: pps,
+                      fadeInSec: clip.fadeInSec,
+                      fadeOutSec: clip.fadeOutSec,
+                      canEdit: allowDrag,
+                      onFadeInChanged: (v) => clip.fadeInSec = v,
+                      onFadeOutChanged: (v) => clip.fadeOutSec = v,
+                    ),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 4),
                     child: Row(
@@ -8319,6 +8824,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                   _activeInteractingItemId = layer.id;
                   _verticalDragAccum = 0.0;
                   _dragRawStartSec = layer.startSec;
+                  _dragInitStartSec = layer.startSec;
                   widget.onInteractionStart?.call();
                   if (HardwareKeyboard.instance.isAltPressed &&
                       widget.onAltDuplicateLayer != null) {
@@ -8348,12 +8854,21 @@ class _TimelinePanelState extends State<TimelinePanel> {
                       );
                       layer.startSec = snappedStart;
                       layer.endSec = snappedStart + duration;
+                      final moved = layer.startSec - _dragInitStartSec;
+                      _dragHud = (
+                        xPx: layer.startSec * pps,
+                        yPx: 4,
+                        text:
+                            'A1 • ${_formatSmpteTimecode(layer.startSec)} (${moved >= 0 ? "+" : ""}${moved.toStringAsFixed(2)}s)',
+                        isWarning: false,
+                      );
                       widget.onLayerChanged();
                     }
                   }
                   if (!isGroupDrag) {
                     final vStep = _consumeVerticalTrackStep(details.delta);
                     if (vStep > 0) {
+                      _clearSnapLine();
                       _moveLayerVertical(idx, 1); // Move A1 -> A2
                     }
                   }
@@ -8413,6 +8928,31 @@ class _TimelinePanelState extends State<TimelinePanel> {
                         ),
                       ),
                     ),
+                  if (layer.isVisible && _trackHeight >= 24.0)
+                    _buildLayerAudioVolumeRubberBand(layer, isLocked),
+                  if (layer.isVisible)
+                    () {
+                      final st = _editableStyleForLayer(layer);
+                      if (st == null) return const SizedBox.shrink();
+                      return _buildAudioFadeOverlay(
+                        blockStartSec: layer.startSec,
+                        durationSec:
+                            (layer.endSec - layer.startSec).clamp(0.2, 99999.0),
+                        blockWidthPx: widthPx,
+                        pps: pps,
+                        fadeInSec: st.fadeInSec,
+                        fadeOutSec: st.fadeOutSec,
+                        canEdit: allowDrag,
+                        onFadeInChanged: (v) {
+                          st.fadeInSec = v;
+                          widget.onLayerAudioChanged?.call(layer);
+                        },
+                        onFadeOutChanged: (v) {
+                          st.fadeOutSec = v;
+                          widget.onLayerAudioChanged?.call(layer);
+                        },
+                      );
+                    }(),
                   Row(
                     children: [
                       if (showHandles)
@@ -8464,6 +9004,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                           .toDouble();
                                 }
                                 layer.startSec = nextStart;
+                                _dragHud = (
+                                  xPx: layer.startSec * pps,
+                                  yPx: 4,
+                                  text:
+                                      'IN ${_formatSmpteTimecode(layer.startSec)} • DUR ${(layer.endSec - layer.startSec).toStringAsFixed(2)}s',
+                                  isWarning: false,
+                                );
                                 widget.onLayerChanged();
                               }
                             },
@@ -8494,9 +9041,26 @@ class _TimelinePanelState extends State<TimelinePanel> {
                           ),
                         ),
                       const SizedBox(width: 2),
+                      if (widget.onLinkAudioLayerToClip != null &&
+                          widget.clips.any((c) =>
+                              !c.hasAudio && c.path == layer.content)) ...[
+                        Tooltip(
+                          message: 'Unlinked Audio — Click to Re-Link with V1 Video',
+                          child: InkWell(
+                            onTap: () =>
+                                widget.onLinkAudioLayerToClip?.call(idx),
+                            child: const Icon(
+                              Icons.link_off_rounded,
+                              size: 11.5,
+                              color: Colors.amberAccent,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 3),
+                      ],
                       Expanded(
                         child: Text(
-                          layer.name,
+                          '${layer.name}${!layer.isVisible ? " [Muted]" : ""}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
@@ -8540,6 +9104,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
                               final delta = nextEnd - oldEnd;
                               if (delta.abs() < 0.0001) return;
                               layer.endSec = nextEnd;
+                              _dragHud = (
+                                xPx: layer.endSec * pps,
+                                yPx: 4,
+                                text:
+                                    'OUT ${_formatSmpteTimecode(layer.endSec)} • DUR ${(layer.endSec - layer.startSec).toStringAsFixed(2)}s',
+                                isWarning: false,
+                              );
                               if (_activeTool == _TimelineTool.rippleEdit) {
                                 widget.onRippleShift?.call(
                                   oldEnd,
@@ -8744,14 +9315,16 @@ class _TimelinePanelState extends State<TimelinePanel> {
         layer.sourceDurationSec < 10000.0;
     final baseColor = isNest
         ? const Color(0xFF10B981)
-        : layer.type == 'text'
-            ? const Color(0xFFA855F7)
-            : layer.type == 'shape'
-                ? ColorUtils.parseColor(layer.color,
-                    fallback: Colors.amberAccent)
-                : layer.type == 'image'
-                    ? const Color(0xFF06B6D4)
-                    : Colors.greenAccent;
+        : layer.type == 'video'
+            ? const Color(0xFF3B82F6)
+            : layer.type == 'text'
+                ? const Color(0xFFA855F7)
+                : layer.type == 'shape'
+                    ? ColorUtils.parseColor(layer.color,
+                        fallback: Colors.amberAccent)
+                    : layer.type == 'image'
+                        ? const Color(0xFF06B6D4)
+                        : Colors.greenAccent;
 
     return Positioned(
       key: GlobalObjectKey(layer.id),
@@ -8866,6 +9439,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                   if (!isGroupDrag) {
                     final vStep = _consumeVerticalTrackStep(details.delta);
                     if (vStep != 0) {
+                      _clearSnapLine();
                       _moveLayerVertical(idx, vStep);
                     }
                   }
@@ -8939,6 +9513,33 @@ class _TimelinePanelState extends State<TimelinePanel> {
                         ),
                       ),
                     ),
+                  if (layer.type == 'audio' &&
+                      layer.isVisible &&
+                      _trackHeight >= 24.0)
+                    _buildLayerAudioVolumeRubberBand(layer, isLocked),
+                  if (layer.type == 'audio' && layer.isVisible)
+                    () {
+                      final st = _editableStyleForLayer(layer);
+                      if (st == null) return const SizedBox.shrink();
+                      return _buildAudioFadeOverlay(
+                        blockStartSec: layer.startSec,
+                        durationSec:
+                            (layer.endSec - layer.startSec).clamp(0.2, 99999.0),
+                        blockWidthPx: widthPx,
+                        pps: pps,
+                        fadeInSec: st.fadeInSec,
+                        fadeOutSec: st.fadeOutSec,
+                        canEdit: allowDrag,
+                        onFadeInChanged: (v) {
+                          st.fadeInSec = v;
+                          widget.onLayerAudioChanged?.call(layer);
+                        },
+                        onFadeOutChanged: (v) {
+                          st.fadeOutSec = v;
+                          widget.onLayerAudioChanged?.call(layer);
+                        },
+                      );
+                    }(),
                   Row(
                     children: [
                       if (showHandles)
@@ -9031,6 +9632,10 @@ class _TimelinePanelState extends State<TimelinePanel> {
                         const Icon(Icons.folder_copy_rounded,
                             size: 11, color: Colors.white),
                         const SizedBox(width: 4),
+                      ] else if (layer.type == 'video' && widthPx >= 34) ...[
+                        const Icon(Icons.videocam_rounded,
+                            size: 10.5, color: Color(0xFF93C5FD)),
+                        const SizedBox(width: 3),
                       ] else if (layer.type == 'image' && widthPx >= 34) ...[
                         const Icon(Icons.image_rounded,
                             size: 10.5, color: Color(0xFF67E8F9)),
@@ -9527,4 +10132,47 @@ class _MarkerPinPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _MarkerPinPainter oldDelegate) =>
       oldDelegate.color != color || oldDelegate.hasNote != hasNote;
+}
+
+/// Visual Premiere Pro Audio Fade-In / Fade-Out Ramp Curve Overlay Painter
+class _AudioFadePainter extends CustomPainter {
+  final double fadeInPx;
+  final double fadeOutPx;
+
+  _AudioFadePainter({required this.fadeInPx, required this.fadeOutPx});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final shade = Paint()
+      ..color = Colors.black.withAlpha(115)
+      ..style = PaintingStyle.fill;
+    final stroke = Paint()
+      ..color = const Color(0xFF22D3EE).withAlpha(210)
+      ..strokeWidth = 1.2
+      ..style = PaintingStyle.stroke;
+
+    if (fadeInPx > 1.5) {
+      final p = Path()
+        ..moveTo(0, 0)
+        ..lineTo(fadeInPx, 0)
+        ..lineTo(0, size.height)
+        ..close();
+      canvas.drawPath(p, shade);
+      canvas.drawLine(Offset(0, size.height), Offset(fadeInPx, 0), stroke);
+    }
+    if (fadeOutPx > 1.5) {
+      final startX = (size.width - fadeOutPx).clamp(0.0, size.width).toDouble();
+      final p = Path()
+        ..moveTo(startX, 0)
+        ..lineTo(size.width, 0)
+        ..lineTo(size.width, size.height)
+        ..close();
+      canvas.drawPath(p, shade);
+      canvas.drawLine(Offset(startX, 0), Offset(size.width, size.height), stroke);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _AudioFadePainter oldDelegate) =>
+      oldDelegate.fadeInPx != fadeInPx || oldDelegate.fadeOutPx != fadeOutPx;
 }

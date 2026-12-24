@@ -3969,6 +3969,20 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                 ),
                 if (isAudio) ...[
                   _sliderRow(
+                    label: 'Audio Volume',
+                    valueText: '${(style.scale.clamp(0.0, 2.0) * 100).round()}%',
+                    value: style.scale.clamp(0.0, 2.0).toDouble(),
+                    defaultValue: 1.0,
+                    min: 0.0,
+                    max: 2.0,
+                    divisions: 40,
+                    activeColor: Colors.greenAccent,
+                    onChangedVal: (v) {
+                      style.scale = v;
+                      widget.onChanged();
+                    },
+                  ),
+                  _sliderRow(
                     label: 'Audio Fade In',
                     valueText: '${style.fadeInSec.toStringAsFixed(1)}s',
                     value: style.fadeInSec,
@@ -4118,13 +4132,13 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                       onPressed:
                           widget.isProcessing ? null : widget.onToggleClipLink,
                       icon: Icon(
-                        clip.isAudioLinked
+                        clip.hasAudio
                             ? Icons.link_off_rounded
                             : Icons.link_rounded,
                         size: 13,
                       ),
                       label: Text(
-                        clip.isAudioLinked ? 'Unlink A1' : 'Link A1',
+                        clip.hasAudio ? 'Unlink A1' : 'Link A1',
                         style: const TextStyle(fontSize: 10.5),
                       ),
                     ),
@@ -4379,7 +4393,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                 ? const Padding(
                     padding: EdgeInsets.symmetric(vertical: 8),
                     child: Text(
-                      'This clip has no attached A1 audio track (removed or moved to A2).',
+                      'A1 audio is currently unlinked/detached (move or edit it independently on A1/A2, or click "Link A1" above to re-link).',
                       style: TextStyle(fontSize: 11, color: Colors.white54),
                     ),
                   )
