@@ -63,10 +63,14 @@ class _AgentPanelState extends State<AgentPanel> {
             : _history,
       );
       _pending = plan.actions;
+      // Small, undoable edits run at once; everything else waits for approval.
+      const quick = {'split', 'add_captions', 'caption_style', 'enhance_color', 'reels_format', 'undo'};
+      final runNow = plan.actions.isNotEmpty && plan.actions.every((a) => quick.contains(a.tool));
       _add('model', [
         plan.reply,
         for (final a in plan.actions) '• ${a.tool} ${a.args}',
       ].join('\n'));
+      if (runNow) return _approve();
     } catch (e) {
       _add('model', 'Error: $e');
     }
