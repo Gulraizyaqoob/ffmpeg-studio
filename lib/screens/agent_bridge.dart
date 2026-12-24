@@ -8,7 +8,7 @@ extension AgentBridge on _HomeScreenState {
       b.writeln('${c.name}: start ${c.startSec}, length ${c.durationSec}');
     }
     b.writeln('Captions:');
-    for (final c in _captions.take(600)) {
+    for (final c in _captions.take(2500)) {
       b.writeln('[${c.startSec}-${c.endSec}] ${c.text}');
     }
     return b.toString();
@@ -159,6 +159,84 @@ extension AgentBridge on _HomeScreenState {
                 }
                 _applyReelsShortsTemplate();
                 await _addHyperFramesGraphicToTimeline(result, isGreenScreen: false);
+              })),
+      AgentTool(
+          'audio_reels',
+          'one new 9:16 sequence per reel: original voice, generated background, editable captions on C1. Needs one uncut source clip with captions. Does not export. args {reels:[{title,start,end}]}',
+          (a) => done(() async {
+                if (_clips.length != 1) throw Exception('Keep only the one source video on the timeline');
+                if (_captions.isEmpty) throw Exception('Add captions first');
+                final clip = _clips.first;
+                final source = List<CaptionItem>.of(_captions);
+                final style = _captionStyle.copy()
+                  ..yPosition = 0.55
+                  ..xPosition = 0.5
+                  ..fontSize = 36.0;
+                final home = Platform.environment['USERPROFILE'] ?? Directory.systemTemp.path;
+                final out = await Directory('$home/Downloads/agent_reels').create(recursive: true);
+                final stamp = DateTime.now().millisecondsSinceEpoch;
+                final reels = (a['reels'] as List).take(5).toList();
+                for (var i = 0; i < reels.length; i++) {
+                  final from = n(reels[i]['start']), to = n(reels[i]['end']);
+                  final len = to - from;
+                  if (len < 5 || len > 90) throw Exception('Reel ${i + 1} must be 5-90 seconds');
+                  _setStatus('Reel ${i + 1}/${reels.length}');
+                  final caps = <CaptionItem>[
+                    for (final c in source)
+                      if (c.endSec > from && c.startSec < to)
+                        CaptionItem(
+                            id: 'reel_${stamp}_${i}_${c.startSec}',
+                            startSec: (c.startSec - from).clamp(0.0, len).toDouble(),
+                            endSec: (c.endSec - from).clamp(0.0, len).toDouble(),
+                            text: c.text)
+                  ];
+                  final visual = await HyperFramesService.renderHtmlToVideo(
+                    htmlContent: buildReelHtml('${reels[i]['title']}', const [], len, i),
+                    durationSec: len,
+                    width: 1080,
+                    height: 1920,
+                    fps: 30,
+                    namePrefix: 'reel',
+                    onProgress: (msg, _) => _setStatus(msg),
+                  );
+                  final file = '${out.path}/reel_${stamp}_${i + 1}.mp4';
+                  final sourceStart = from - clip.startSec + clip.trimStartSec;
+                  final mux = await Process.run(FFmpegService.ffmpegPath, [
+                    '-y', '-i', visual, '-ss', '$sourceStart', '-t', '$len', '-i', clip.path,
+                    '-map', '0:v', '-map', '1:a', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                    '-c:a', 'aac', '-shortest', file
+                  ]);
+                  if (mux.exitCode != 0) throw Exception('Reel ${i + 1}: could not add the voice');
+                  final reelClip = VideoClipItem(
+                      id: 'reel_v1_${stamp}_$i',
+                      path: file,
+                      name: 'reel_${i + 1}.mp4',
+                      startSec: 0,
+                      durationSec: len,
+                      trimStartSec: 0,
+                      sourceDurationSec: len);
+                  _saveCurrentSequenceState();
+                  setState(() {
+                    _sequenceCounter++;
+                    _sequences.add(_SequenceData(
+                      id: 'seq_reel_${stamp}_$i',
+                      name: 'Reel ${i + 1}',
+                      clips: [reelClip],
+                      selectedClipId: reelClip.id,
+                      captions: caps,
+                      rawCaptions: _buildRawBaseCaptions(caps),
+                      captionStyle: style.copy(),
+                      aspectRatioMode: '9:16',
+                      aspectFitMode: 'crop',
+                      fps: 30,
+                      videoAspectRatio: 9.0 / 16.0,
+                      resolutionBadge: '1080x1920',
+                      previewPath: file,
+                    ));
+                  });
+                }
+                await _switchToSequence(_sequences.length - reels.length);
+                _setStatus('${reels.length} reel sequences ready. Edit captions on C1, then export each.');
               })),
       AgentTool('voiceover', 'TTS narration, never for Quran ayat. args {text, lang: ur|en|ar}',
           (a) => done(() async {
