@@ -35,6 +35,7 @@ import '../services/reel_html.dart';
 import '../widgets/agent_panel.dart';
 
 part 'agent_bridge.dart';
+part 'agent_podcast.dart';
 
 part 'resources_bin_panel.dart';
 part 'captions_editor_panel.dart';

@@ -98,13 +98,16 @@ extension AgentBridge on _HomeScreenState {
                 _setStatus('${added.length} ayat added (surah $surah). Please verify text.');
               })),
       AgentTool('quran_video',
-          'ONE continuous HyperFrames 9:16 video (Arabic + Urdu + recitation) for one or many ayat. Call once for a whole range. args {surah, from, to}',
+          'ONE continuous HyperFrames 9:16 video (Arabic + Urdu + recitation) for one or many ayat. Call once for a whole range. args {surah, from, to, spoken: none|ur|en}. spoken adds a recorded translation after each Arabic ayah',
           (a) => done(() async {
                 final surah = n(a['surah']).toInt();
                 final from = n(a['from']).toInt();
                 final to = n(a['to'] ?? from).toInt();
                 if (to < from) throw Exception('Wrong ayah range');
                 final parts = <String>[];
+                final spoken = '${a['spoken'] ?? 'none'}';
+                final textEdition = spoken == 'en' ? 'en.sahih' : 'ur.jalandhry';
+                final voiceEdition = spoken == 'en' ? 'en.walk' : 'ur.khan';
                 for (var i = from; i <= to; i++) {
                 final ref = '$surah:$i';
                 _setStatus('Ayah $ref (${i - from + 1}/${to - from + 1})');
@@ -113,12 +116,25 @@ extension AgentBridge on _HomeScreenState {
                 final audio = File('${Directory.systemTemp.path}/ayah_${ref.replaceAll(':', '_')}.mp3');
                 try {
                   final req = await client.getUrl(Uri.parse(
-                      'https://api.alquran.cloud/v1/ayah/$ref/editions/quran-uthmani,ur.jalandhry,ar.alafasy'));
+                      'https://api.alquran.cloud/v1/ayah/$ref/editions/quran-uthmani,$textEdition,ar.alafasy${spoken == 'none' ? '' : ',$voiceEdition'}'));
                   final res = await req.close();
                   if (res.statusCode != 200) throw Exception('Ayah $ref not found');
                   d = jsonDecode(await res.transform(utf8.decoder).join())['data'] as List;
                   final sound = await (await client.getUrl(Uri.parse('${d[2]['audio']}'))).close();
                   await sound.pipe(audio.openWrite());
+                  if (spoken != 'none') {
+                    final extra = File('${audio.path}.tr.mp3');
+                    await (await (await client.getUrl(Uri.parse('${d[3]['audio']}'))).close())
+                        .pipe(extra.openWrite());
+                    final both = '${audio.path}.both.mp3';
+                    final r = await Process.run(FFmpegService.ffmpegPath, [
+                      '-y', '-i', audio.path, '-i', extra.path, '-filter_complex',
+                      '[0:a]aresample=44100,aformat=channel_layouts=stereo[a];[1:a]aresample=44100,aformat=channel_layouts=stereo[b];[a][b]concat=n=2:v=0:a=1',
+                      both
+                    ]);
+                    if (r.exitCode != 0) throw Exception('Could not add the translation audio');
+                    await File(both).copy(audio.path);
+                  }
                 } finally {
                   client.close();
                 }
@@ -238,6 +254,8 @@ extension AgentBridge on _HomeScreenState {
                 await _switchToSequence(_sequences.length - reels.length);
                 _setStatus('${reels.length} reel sequences ready. Edit captions on C1, then export each.');
               })),
+      AgentTool('podcast_edit', 'full host+guest multicam edit with two-person shots and silence removal; opens file pickers. no args',
+          (a) => done(_agentPodcast)),
       AgentTool('voiceover', 'TTS narration, never for Quran ayat. args {text, lang: ur|en|ar}',
           (a) => done(() async {
                 const voices = {'ur': 'ur-PK-AsadNeural', 'en': 'en-US-GuyNeural', 'ar': 'ar-SA-HamedNeural'};
