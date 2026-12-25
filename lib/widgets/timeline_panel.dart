@@ -386,6 +386,15 @@ class _TimelinePanelState extends State<TimelinePanel> {
   // Accumulated vertical drag delta for smooth track-to-track switching
   double _verticalDragAccum = 0.0;
 
+  // Premiere-style deferred vertical track drag (clip follows the mouse like butter,
+  // the actual track change is committed ONCE on mouse release so the drag is never lost!)
+  String? _vDragItemId;
+  double _vDragTotalDy = 0.0;
+  int _vDragSteps = 0;
+  int _vDragMinSteps = 0;
+  int _vDragMaxSteps = 0;
+  DateTime _lastParentDragNotify = DateTime.fromMillisecondsSinceEpoch(0);
+
   // Unsnapped raw pointer accumulators so magnetic snap NEVER traps/glues clips!
   double? _dragRawStartSec;
   double? _trimRawEdgeSec;
@@ -1765,26 +1774,167 @@ class _TimelinePanelState extends State<TimelinePanel> {
     return safeStart;
   }
 
-  /// Smooth directional hysteresis for vertical track changes:
-  /// Horizontal drags decay vertical drift so clips NEVER jump tracks by accident!
-  int _consumeVerticalTrackStep(Offset delta) {
-    final ax = delta.dx.abs();
-    final ay = delta.dy.abs();
-    if (ax > ay * 1.4 && ay < 3.0) {
-      _verticalDragAccum *= 0.65;
-      return 0;
+  void _beginVerticalDrag(String itemId) {
+    _vDragItemId = itemId;
+    _vDragTotalDy = 0.0;
+    _vDragSteps = 0;
+    _vDragMinSteps = 0;
+    _vDragMaxSteps = 0;
+  }
+
+  /// Tracks total vertical pointer travel (no decay, no sticky threshold) and returns signed
+  /// track steps (negative = up, positive = down). A half-track dead zone prevents accidental jumps.
+  int _updateVerticalDrag(
+    Offset delta, {
+    required int minSteps,
+    required int maxSteps,
+  }) {
+    _vDragTotalDy += delta.dy;
+    _vDragMinSteps = minSteps;
+    _vDragMaxSteps = maxSteps;
+    final th = _trackHeight <= 1.0 ? 26.0 : _trackHeight;
+    final ady = _vDragTotalDy.abs();
+    int steps = 0;
+    if (ady >= th * 0.45) {
+      steps = ((ady + th * 0.55) / th).floor();
+      if (_vDragTotalDy < 0) steps = -steps;
     }
-    _verticalDragAccum += delta.dy;
-    final threshold = _trackHeight * 0.85;
-    if (_verticalDragAccum <= -threshold) {
-      _verticalDragAccum = 0.0;
-      return -1;
+    _vDragSteps = steps.clamp(minSteps, maxSteps).toInt();
+    return _vDragSteps;
+  }
+
+  /// Live visual vertical offset of the dragged block (follows the mouse 1:1)
+  double _vDragOffsetFor(String id) {
+    if (_vDragItemId != id) return 0.0;
+    final th = _trackHeight;
+    return _vDragTotalDy
+        .clamp(
+          _vDragMinSteps * th - th * 0.45,
+          _vDragMaxSteps * th + th * 0.45,
+        )
+        .toDouble();
+  }
+
+  void _endVerticalDrag() {
+    _vDragItemId = null;
+    _vDragTotalDy = 0.0;
+    _vDragSteps = 0;
+    _vDragMinSteps = 0;
+    _vDragMaxSteps = 0;
+  }
+
+  /// Repaints the timeline every pointer move, but throttles the heavy full-app rebuild
+  /// (preview, properties, history) to ~16 per second so dragging stays buttery smooth.
+  void _notifyDragChanged({bool force = false}) {
+    if (mounted) setState(() {});
+    final now = DateTime.now();
+    if (force || now.difference(_lastParentDragNotify).inMilliseconds >= 60) {
+      _lastParentDragNotify = now;
+      widget.onLayerChanged();
     }
-    if (_verticalDragAccum >= threshold) {
-      _verticalDragAccum = 0.0;
-      return 1;
+  }
+
+  bool _visualLaneExists(int lane) => widget.layers.any((l) =>
+      l.type != 'audio' && l.type != 'empty_audio' && l.trackLane == lane);
+
+  bool _audioLaneExists(int lane) => widget.layers.any((l) =>
+      ((l.type == 'audio' && l.position != 'a1') || l.type == 'empty_audio') &&
+      l.trackLane == lane);
+
+  String _vTrackLabel(int vNum) {
+    if (vNum <= 1) return 'V1';
+    return _visualLaneExists(vNum - 2) ? 'V$vNum' : 'V$vNum (New Track)';
+  }
+
+  String _aTrackLabel(int aNum) {
+    if (aNum <= 1) return 'A1';
+    return _audioLaneExists(aNum - 2) ? 'A$aNum' : 'A$aNum (New Track)';
+  }
+
+  /// Commits a V1 video clip drag upward onto V2 / V3 / V4... (auto-creates the track)
+  void _commitV1VideoTrackDrag(VideoClipItem clip, int steps) {
+    if (steps >= 0) return;
+    final targetV = (1 - steps).clamp(2, 14).toInt();
+    final path = clip.path;
+    final startSec = clip.startSec;
+    widget.onMoveClipTrack?.call(clip, 'video', -1);
+    if (targetV > 2) {
+      for (final l in widget.layers.reversed) {
+        if ((l.type == 'video' || l.type == 'image') &&
+            l.content == path &&
+            l.trackLane == 0 &&
+            (l.startSec - startSec).abs() < 0.01) {
+          l.trackLane = targetV - 2;
+          break;
+        }
+      }
+      widget.onLayerChanged();
     }
-    return 0;
+  }
+
+  /// Commits a linked A1 clip-audio drag downward onto A2 / A3 / A4... (auto-creates the track)
+  void _commitA1ClipTrackDrag(VideoClipItem clip, int steps) {
+    if (steps <= 0) return;
+    final targetA = (1 + steps).clamp(2, 14).toInt();
+    final path = clip.path;
+    final startSec = clip.startSec;
+    widget.onMoveClipTrack?.call(clip, 'audio', 1);
+    if (targetA > 2) {
+      for (final l in widget.layers.reversed) {
+        if (l.type == 'audio' &&
+            l.position != 'a1' &&
+            l.content == path &&
+            l.trackLane == 0 &&
+            (l.startSec - startSec).abs() < 0.01) {
+          l.trackLane = targetA - 2;
+          break;
+        }
+      }
+      widget.onLayerChanged();
+    }
+  }
+
+  /// Commits a layer drag across any number of tracks in ONE step (V2..V14 / A1..A14),
+  /// auto-creating new tracks and handling V2 -> V1 and A2 -> A1 cleanly.
+  void _commitLayerTrackDrag(int idx, TimelineLayer layer, int steps) {
+    if (steps == 0) return;
+    var i = widget.layers.indexOf(layer);
+    if (i < 0) i = idx;
+    if (i < 0 || i >= widget.layers.length) return;
+    final isAudio = layer.type == 'audio' || layer.type == 'empty_audio';
+
+    if (isAudio) {
+      final curA = (layer.type == 'audio' && layer.position == 'a1')
+          ? 1
+          : layer.trackLane + 2;
+      final minA = layer.type == 'audio' ? 1 : 2;
+      final targetA = (curA + steps).clamp(minA, 14).toInt();
+      if (targetA == curA) return;
+      if (layer.type == 'audio' && widget.onMoveLayerToAudioTrack != null) {
+        widget.onMoveLayerToAudioTrack!(i, targetA);
+      } else if (layer.type == 'audio') {
+        final dir = targetA > curA ? 1 : -1;
+        for (int k = 0; k < (targetA - curA).abs(); k++) {
+          _moveLayerVertical(widget.layers.indexOf(layer), dir);
+        }
+      } else {
+        layer.trackLane = targetA - 2;
+        widget.onLayerChanged();
+      }
+      return;
+    }
+
+    final curV = layer.trackLane + 2;
+    final canGoV1 = layer.type == 'video' || layer.type == 'image';
+    final targetV = (curV - steps).clamp(canGoV1 ? 1 : 2, 14).toInt();
+    if (targetV == curV) return;
+    if (targetV == 1) {
+      layer.trackLane = 0;
+      _moveLayerVertical(i, 1);
+      return;
+    }
+    layer.trackLane = targetV - 2;
+    widget.onLayerChanged();
   }
 
   /// Moves ALL unlocked multi-selected clips, layers & captions together in lockstep!
@@ -5033,6 +5183,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                                 .withAlpha(8))),
                                                   ),
                                                   child: Stack(
+                                                    clipBehavior: Clip.none,
                                                     children: [
                                                       for (final clip
                                                           in widget.clips)
@@ -7688,11 +7839,12 @@ class _TimelinePanelState extends State<TimelinePanel> {
         clipFx.blurStrength > 0.1 ||
         clipFx.maskType != 'none';
     final filmstrip = !isImgClip ? _buildClipFilmstrip(clip, widthPx) : null;
+    final vDragOff = _vDragOffsetFor(clip.id);
 
     return Positioned(
       left: leftPx,
-      top: 2,
-      bottom: 2,
+      top: 2 + vDragOff,
+      bottom: 2 - vDragOff,
       width: widthPx,
       child: MouseRegion(
         cursor: _activeTool == _TimelineTool.razor
@@ -7750,6 +7902,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
               ? (_) {
                   _activeInteractingItemId = clip.id;
                   _verticalDragAccum = 0.0;
+                  _beginVerticalDrag(clip.id);
                   _dragRawStartSec = clip.startSec;
                   _dragInitStartSec = clip.startSec;
                   widget.onInteractionStart?.call();
@@ -7789,15 +7942,26 @@ class _TimelinePanelState extends State<TimelinePanel> {
                             : '${_formatSmpteTimecode(clip.startSec)} (${moved >= 0 ? "+" : ""}${moved.toStringAsFixed(2)}s)',
                         isWarning: overlap != null,
                       );
-                      widget.onLayerChanged();
+                      _notifyDragChanged();
                     }
                   }
                   if (!isGroupDrag) {
-                    final vStep = _consumeVerticalTrackStep(d.delta);
-                    if (vStep < 0) {
-                      _clearSnapLine();
-                      widget.onMoveClipTrack?.call(clip, 'video', -1);
+                    final vStep = _updateVerticalDrag(
+                      d.delta,
+                      minSteps: -13,
+                      maxSteps: 0,
+                    );
+                    if (vStep != 0) {
+                      _activeSnapLineX = null;
+                      _overlapWarningSpan = null;
+                      _dragHud = (
+                        xPx: clip.startSec * pps,
+                        yPx: 4,
+                        text: '⇅ Drop → ${_vTrackLabel(1 - vStep)}',
+                        isWarning: false,
+                      );
                     }
+                    if (mounted) setState(() {});
                   }
                 }
               : null,
@@ -7806,7 +7970,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
                   _verticalDragAccum = 0.0;
                   final isGroupDrag =
                       isMultiSelected && _totalMultiSelected > 1;
-                  if (!isGroupDrag) {
+                  final steps = _vDragSteps;
+                  _endVerticalDrag();
+                  widget.onLayerChanged();
+                  if (!isGroupDrag && steps < 0) {
+                    _overlapWarningSpan = null;
+                    _commitV1VideoTrackDrag(clip, steps);
+                  } else if (!isGroupDrag) {
                     _resolveV1OverlapOnDrop(clip);
                   }
                   _clearSnapLine();
@@ -7816,6 +7986,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
           onPanCancel: allowDrag
               ? () {
                   _verticalDragAccum = 0.0;
+                  _endVerticalDrag();
+                  widget.onLayerChanged();
                   _clearSnapLine();
                   widget.onInteractionEnd?.call();
                 }
@@ -8512,11 +8684,12 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final allowDrag = !isLocked &&
         _activeTool != _TimelineTool.hand &&
         _activeTool != _TimelineTool.razor;
+    final vDragOff = _vDragOffsetFor('${clip.id}_a1');
 
     return Positioned(
       left: leftPx,
-      top: 2,
-      bottom: 2,
+      top: 2 + vDragOff,
+      bottom: 2 - vDragOff,
       width: widthPx,
       child: MouseRegion(
         cursor: _activeTool == _TimelineTool.razor
@@ -8579,6 +8752,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                   }
                   _activeInteractingItemId = clip.id;
                   _verticalDragAccum = 0.0;
+                  _beginVerticalDrag('${clip.id}_a1');
                   _dragRawStartSec = clip.startSec;
                   _dragInitStartSec = clip.startSec;
                   widget.onInteractionStart?.call();
@@ -8611,15 +8785,25 @@ class _TimelinePanelState extends State<TimelinePanel> {
                             '${_formatSmpteTimecode(clip.startSec)} (${moved >= 0 ? "+" : ""}${moved.toStringAsFixed(2)}s)',
                         isWarning: false,
                       );
-                      widget.onLayerChanged();
+                      _notifyDragChanged();
                     }
                   }
                   if (!isGroupDrag) {
-                    final vStep = _consumeVerticalTrackStep(d.delta);
-                    if (vStep > 0) {
-                      _clearSnapLine();
-                      widget.onMoveClipTrack?.call(clip, 'audio', 1);
+                    final vStep = _updateVerticalDrag(
+                      d.delta,
+                      minSteps: 0,
+                      maxSteps: 13,
+                    );
+                    if (vStep != 0) {
+                      _activeSnapLineX = null;
+                      _dragHud = (
+                        xPx: clip.startSec * pps,
+                        yPx: 4,
+                        text: '⇅ Drop → ${_aTrackLabel(1 + vStep)}',
+                        isWarning: false,
+                      );
                     }
+                    if (mounted) setState(() {});
                   }
                 }
               : null,
@@ -8628,7 +8812,12 @@ class _TimelinePanelState extends State<TimelinePanel> {
                   _verticalDragAccum = 0.0;
                   final isGroupDrag =
                       isMultiSelected && _totalMultiSelected > 1;
-                  if (!isGroupDrag) {
+                  final steps = _vDragSteps;
+                  _endVerticalDrag();
+                  widget.onLayerChanged();
+                  if (!isGroupDrag && steps > 0) {
+                    _commitA1ClipTrackDrag(clip, steps);
+                  } else if (!isGroupDrag) {
                     _resolveV1OverlapOnDrop(clip);
                   }
                   _clearSnapLine();
@@ -8638,6 +8827,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
           onPanCancel: allowDrag
               ? () {
                   _verticalDragAccum = 0.0;
+                  _endVerticalDrag();
+                  widget.onLayerChanged();
                   _clearSnapLine();
                   widget.onInteractionEnd?.call();
                 }
@@ -8761,12 +8952,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final showHandles = widthPx >= 30 && allowDrag;
     final hasSourceBounds = layer.sourceDurationSec > 0.2 &&
         layer.sourceDurationSec < 10000.0;
+    final vDragOff = _vDragOffsetFor(layer.id);
 
     return Positioned(
       key: GlobalObjectKey(layer.id),
       left: leftPx,
-      top: 2,
-      bottom: 2,
+      top: 2 + vDragOff,
+      bottom: 2 - vDragOff,
       width: widthPx,
       child: MouseRegion(
         cursor: _activeTool == _TimelineTool.razor
@@ -8823,6 +9015,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
               ? (_) {
                   _activeInteractingItemId = layer.id;
                   _verticalDragAccum = 0.0;
+                  _beginVerticalDrag(layer.id);
                   _dragRawStartSec = layer.startSec;
                   _dragInitStartSec = layer.startSec;
                   widget.onInteractionStart?.call();
@@ -8862,21 +9055,39 @@ class _TimelinePanelState extends State<TimelinePanel> {
                             'A1 • ${_formatSmpteTimecode(layer.startSec)} (${moved >= 0 ? "+" : ""}${moved.toStringAsFixed(2)}s)',
                         isWarning: false,
                       );
-                      widget.onLayerChanged();
+                      _notifyDragChanged();
                     }
                   }
                   if (!isGroupDrag) {
-                    final vStep = _consumeVerticalTrackStep(details.delta);
-                    if (vStep > 0) {
-                      _clearSnapLine();
-                      _moveLayerVertical(idx, 1); // Move A1 -> A2
+                    final vStep = _updateVerticalDrag(
+                      details.delta,
+                      minSteps: 0,
+                      maxSteps: 13,
+                    );
+                    if (vStep != 0) {
+                      _activeSnapLineX = null;
+                      _dragHud = (
+                        xPx: layer.startSec * pps,
+                        yPx: 4,
+                        text: '⇅ Drop → ${_aTrackLabel(1 + vStep)}',
+                        isWarning: false,
+                      );
                     }
+                    if (mounted) setState(() {});
                   }
                 }
               : null,
           onPanEnd: allowDrag
               ? (_) {
                   _verticalDragAccum = 0.0;
+                  final isGroupDrag =
+                      isMultiSelected && _totalMultiSelected > 1;
+                  final steps = _vDragSteps;
+                  _endVerticalDrag();
+                  widget.onLayerChanged();
+                  if (!isGroupDrag && steps > 0) {
+                    _commitLayerTrackDrag(idx, layer, steps);
+                  }
                   _clearSnapLine();
                   widget.onInteractionEnd?.call();
                 }
@@ -8884,6 +9095,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
           onPanCancel: allowDrag
               ? () {
                   _verticalDragAccum = 0.0;
+                  _endVerticalDrag();
+                  widget.onLayerChanged();
                   _clearSnapLine();
                   widget.onInteractionEnd?.call();
                 }
@@ -9184,6 +9397,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
         border: Border(bottom: BorderSide(color: Colors.white.withAlpha(8))),
       ),
       child: Stack(
+        clipBehavior: Clip.none,
         children: [
           for (final entry in realEntries)
             if (_isVisibleInViewport(
@@ -9325,12 +9539,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
                     : layer.type == 'image'
                         ? const Color(0xFF06B6D4)
                         : Colors.greenAccent;
+    final vDragOff = _vDragOffsetFor(layer.id);
 
     return Positioned(
       key: GlobalObjectKey(layer.id),
       left: leftPx,
-      top: 2,
-      bottom: 2,
+      top: 2 + vDragOff,
+      bottom: 2 - vDragOff,
       width: widthPx,
       child: MouseRegion(
         cursor: _activeTool == _TimelineTool.razor
@@ -9389,6 +9604,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
               ? (_) {
                   _activeInteractingItemId = layer.id;
                   _verticalDragAccum = 0.0;
+                  _beginVerticalDrag(layer.id);
                   _dragRawStartSec = layer.startSec;
                   _dragInitStartSec = layer.startSec;
                   widget.onInteractionStart?.call();
@@ -9433,21 +9649,61 @@ class _TimelinePanelState extends State<TimelinePanel> {
                             '${_formatSmpteTimecode(layer.startSec)} (${moved >= 0 ? "+" : ""}${moved.toStringAsFixed(2)}s)',
                         isWarning: false,
                       );
-                      widget.onLayerChanged();
+                      _notifyDragChanged();
                     }
                   }
                   if (!isGroupDrag) {
-                    final vStep = _consumeVerticalTrackStep(details.delta);
-                    if (vStep != 0) {
-                      _clearSnapLine();
-                      _moveLayerVertical(idx, vStep);
+                    final isAudLane =
+                        layer.type == 'audio' || layer.type == 'empty_audio';
+                    int minS;
+                    int maxS;
+                    int curNum;
+                    if (isAudLane) {
+                      curNum = (layer.type == 'audio' && layer.position == 'a1')
+                          ? 1
+                          : layer.trackLane + 2;
+                      final minA = layer.type == 'audio' ? 1 : 2;
+                      minS = minA - curNum;
+                      maxS = 14 - curNum;
+                    } else {
+                      curNum = layer.trackLane + 2;
+                      final minV =
+                          (layer.type == 'video' || layer.type == 'image')
+                              ? 1
+                              : 2;
+                      minS = curNum - 14;
+                      maxS = curNum - minV;
                     }
+                    final vStep = _updateVerticalDrag(
+                      details.delta,
+                      minSteps: math.min(0, minS),
+                      maxSteps: math.max(0, maxS),
+                    );
+                    if (vStep != 0) {
+                      _activeSnapLineX = null;
+                      _dragHud = (
+                        xPx: layer.startSec * pps,
+                        yPx: 4,
+                        text:
+                            '⇅ Drop → ${isAudLane ? _aTrackLabel(curNum + vStep) : _vTrackLabel(curNum - vStep)}',
+                        isWarning: false,
+                      );
+                    }
+                    if (mounted) setState(() {});
                   }
                 }
               : null,
           onPanEnd: allowDrag
               ? (_) {
                   _verticalDragAccum = 0.0;
+                  final isGroupDrag =
+                      isMultiSelected && _totalMultiSelected > 1;
+                  final steps = _vDragSteps;
+                  _endVerticalDrag();
+                  widget.onLayerChanged();
+                  if (!isGroupDrag && steps != 0) {
+                    _commitLayerTrackDrag(idx, layer, steps);
+                  }
                   _clearSnapLine();
                   widget.onInteractionEnd?.call();
                 }
@@ -9455,6 +9711,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
           onPanCancel: allowDrag
               ? () {
                   _verticalDragAccum = 0.0;
+                  _endVerticalDrag();
+                  widget.onLayerChanged();
                   _clearSnapLine();
                   widget.onInteractionEnd?.call();
                 }
