@@ -101,9 +101,18 @@ class FreeImageGenSettings {
     final double srcH = (canvasH != null && canvasH > 0)
         ? canvasH.toDouble()
         : defaultHeight.toDouble();
+    final int safeMin = math.max(64, minSide);
+    final int safeMax = math.max(safeMin, maxSide);
+    final int step = math.max(1, multipleOf);
+    final int requestedMax = (canvasW != null &&
+            canvasW > 0 &&
+            canvasH != null &&
+            canvasH > 0)
+        ? math.max(canvasW, canvasH)
+        : math.max(defaultWidth, defaultHeight);
     final cap = math.min(
-      maxSide,
-      math.max(defaultWidth, defaultHeight).clamp(minSide, maxSide),
+      safeMax,
+      requestedMax.clamp(safeMin, safeMax),
     );
     final ratio = srcW / math.max(1.0, srcH);
 
@@ -116,7 +125,7 @@ class FreeImageGenSettings {
       tw = th * ratio;
     }
     int snap(double v) =>
-        ((v / multipleOf).round() * multipleOf).clamp(minSide, maxSide);
+        ((v / step).round() * step).clamp(safeMin, safeMax);
     return (w: snap(tw), h: snap(th));
   }
 
@@ -397,13 +406,13 @@ class PsActionStorage {
           id: 'builtin_remove_bg_export',
           name: 'Remove BG & Export PNG',
           hotkey: 'F1',
-          steps: const [
-            PsActionStep(type: 'select_image', label: 'Select Image Layer'),
-            PsActionStep(type: 'remove_bg', label: '1-Click Remove Background'),
+          steps: [
+            const PsActionStep(type: 'select_image', label: 'Select Image Layer'),
+            const PsActionStep(type: 'remove_bg', label: '1-Click Remove Background'),
             PsActionStep(
               type: 'export_image',
               label: 'Export PNG (Alpha)',
-              params: {'format': 'png', 'sendToTimeline': false},
+              params: <String, dynamic>{'format': 'png', 'sendToTimeline': false},
             ),
           ],
         ),
@@ -411,14 +420,14 @@ class PsActionStorage {
           id: 'builtin_enhance_upscale',
           name: 'Auto Enhance + 2x Upscale + Relight',
           hotkey: 'F2',
-          steps: const [
-            PsActionStep(type: 'select_image', label: 'Select Image Layer'),
-            PsActionStep(type: 'auto_enhance', label: 'One-Tap Auto Enhance'),
-            PsActionStep(type: 'ai_relight', label: 'AI Studio Relight'),
+          steps: [
+            const PsActionStep(type: 'select_image', label: 'Select Image Layer'),
+            const PsActionStep(type: 'auto_enhance', label: 'One-Tap Auto Enhance'),
+            const PsActionStep(type: 'ai_relight', label: 'AI Studio Relight'),
             PsActionStep(
               type: 'ai_upscale',
               label: 'AI 2x Upscale & Sharpen',
-              params: {'scale': 2},
+              params: <String, dynamic>{'scale': 2},
             ),
           ],
         ),
@@ -434,11 +443,10 @@ class PsActionStorage {
       }
       final raw = jsonDecode(f.readAsStringSync());
       if (raw is List) {
-        final list = raw
+        return raw
             .whereType<Map>()
             .map((m) => PsRecordedAction.fromJson(Map<String, dynamic>.from(m)))
             .toList();
-        return list.isEmpty ? defaultStarterActions() : list;
       }
     } catch (_) {}
     return defaultStarterActions();
@@ -562,12 +570,19 @@ class AiImageService {
     final procs = List<Process>.from(_activeProcesses);
     _activeProcesses.clear();
     for (final proc in procs) {
-      try {
-        proc.kill(ProcessSignal.sigkill);
-      } catch (_) {}
       if (Platform.isWindows) {
+        final pid = proc.pid;
+        Process.run('taskkill', ['/F', '/T', '/PID', '$pid']).then(
+          (_) {},
+          onError: (_) {
+            try {
+              proc.kill(ProcessSignal.sigkill);
+            } catch (_) {}
+          },
+        );
+      } else {
         try {
-          Process.run('taskkill', ['/F', '/T', '/PID', '${proc.pid}']);
+          proc.kill(ProcessSignal.sigkill);
         } catch (_) {}
       }
     }
@@ -792,26 +807,35 @@ class AiImageService {
 
       for (int uIdx = 0; uIdx < candidateUrls.length; uIdx++) {
         if (_cancelRequested) throw Exception('Download cancelled.');
-        Uri curUri = Uri.parse(candidateUrls[uIdx]);
-        for (int hop = 0; hop < 6; hop++) {
-          final req = await client.getUrl(curUri);
-          req.followRedirects = false;
-          req.headers.set(HttpHeaders.acceptHeader, '*/*');
-          final resp = await req.close();
-          if (resp.isRedirect &&
-              resp.headers.value(HttpHeaders.locationHeader) != null) {
-            final loc = resp.headers.value(HttpHeaders.locationHeader)!;
-            await resp.drain<void>();
-            curUri = curUri.resolve(loc);
-            continue;
-          }
-          if (resp.statusCode == 200) {
-            okResp = resp;
+        try {
+          Uri curUri = Uri.parse(candidateUrls[uIdx]);
+          for (int hop = 0; hop < 6; hop++) {
+            if (_cancelRequested) throw Exception('Download cancelled.');
+            final req = await client
+                .getUrl(curUri)
+                .timeout(const Duration(seconds: 30));
+            req.followRedirects = false;
+            req.headers.set(HttpHeaders.acceptHeader, '*/*');
+            final resp =
+                await req.close().timeout(const Duration(seconds: 30));
+            if (resp.isRedirect &&
+                resp.headers.value(HttpHeaders.locationHeader) != null) {
+              final loc = resp.headers.value(HttpHeaders.locationHeader)!;
+              await resp.drain<void>().timeout(const Duration(seconds: 15));
+              curUri = curUri.resolve(loc);
+              continue;
+            }
+            if (resp.statusCode == 200) {
+              okResp = resp;
+              break;
+            }
+            lastStatus = resp.statusCode;
+            await resp.drain<void>().timeout(const Duration(seconds: 15));
             break;
           }
-          lastStatus = resp.statusCode;
-          await resp.drain<void>();
-          break;
+        } catch (e) {
+          if (_cancelRequested) rethrow;
+          continue;
         }
         if (okResp != null) break;
       }
@@ -825,35 +849,45 @@ class AiImageService {
       final total = okResp.contentLength;
       int received = 0;
       final sink = File(tmpPath).openWrite();
-      await for (final chunk in okResp) {
-        if (_cancelRequested) {
+      try {
+        await for (final chunk in okResp.timeout(const Duration(seconds: 45))) {
+          if (_cancelRequested) {
+            throw Exception('Download cancelled.');
+          }
+          sink.add(chunk);
+          received += chunk.length;
+          if (total > 0) {
+            final frac = (received / total).clamp(0.05, 0.90);
+            final mb = (received / (1024 * 1024)).toStringAsFixed(1);
+            final tmb = (total / (1024 * 1024)).toStringAsFixed(1);
+            onProgress?.call('Downloading ${spec.name}: $mb / $tmb MB', frac);
+          }
+        }
+        await sink.flush();
+        await sink.close();
+        if (total > 0 && received != total) {
+          throw Exception(
+              'Incomplete download for ${spec.name} ($received / $total bytes).');
+        }
+      } catch (e) {
+        try {
           await sink.close();
-          try {
-            if (File(tmpPath).existsSync()) File(tmpPath).deleteSync();
-          } catch (_) {}
-          throw Exception('Download cancelled.');
-        }
-        sink.add(chunk);
-        received += chunk.length;
-        if (total > 0) {
-          final frac = (received / total).clamp(0.05, 0.90);
-          final mb = (received / (1024 * 1024)).toStringAsFixed(1);
-          final tmb = (total / (1024 * 1024)).toStringAsFixed(1);
-          onProgress?.call('Downloading ${spec.name}: $mb / $tmb MB', frac);
-        }
+        } catch (_) {}
+        try {
+          if (File(tmpPath).existsSync()) File(tmpPath).deleteSync();
+        } catch (_) {}
+        rethrow;
       }
-      await sink.flush();
-      await sink.close();
 
       if (File(dstPath).existsSync()) File(dstPath).deleteSync();
       File(tmpPath).renameSync(dstPath);
 
       if (spec.isZipArchive && Platform.isWindows) {
         onProgress?.call('Extracting ${spec.name}...', 0.94);
-        final exRes = await Process.run('powershell', [
+        final exRes = await _runProcess('powershell', [
           '-NoProfile',
           '-Command',
-          'Expand-Archive -LiteralPath ${_psSingleQuote(dstPath)} -DestinationPath ${_psSingleQuote(folder.path)} -Force',
+          "\$ProgressPreference = 'SilentlyContinue'; Expand-Archive -LiteralPath ${_psSingleQuote(dstPath)} -DestinationPath ${_psSingleQuote(folder.path)} -Force",
         ]);
         if (exRes.exitCode != 0) {
           throw Exception('Extraction failed: ${exRes.stderr}');
@@ -899,14 +933,18 @@ class AiImageService {
       workingDirectory: workingDirectory,
     );
     _activeProcesses.add(proc);
-    final outBuf = StringBuffer();
-    final errBuf = StringBuffer();
-    final f1 = proc.stdout.transform(utf8.decoder).forEach(outBuf.write);
-    final f2 = proc.stderr.transform(utf8.decoder).forEach(errBuf.write);
-    final code = await proc.exitCode;
-    await Future.wait([f1, f2]);
-    _activeProcesses.remove(proc);
-    return ProcessResult(proc.pid, code, outBuf.toString(), errBuf.toString());
+    try {
+      const lenientUtf8 = Utf8Decoder(allowMalformed: true);
+      final outBuf = StringBuffer();
+      final errBuf = StringBuffer();
+      final f1 = proc.stdout.transform(lenientUtf8).forEach(outBuf.write);
+      final f2 = proc.stderr.transform(lenientUtf8).forEach(errBuf.write);
+      final results = await Future.wait<dynamic>([f1, f2, proc.exitCode]);
+      final code = results[2] as int;
+      return ProcessResult(proc.pid, code, outBuf.toString(), errBuf.toString());
+    } finally {
+      _activeProcesses.remove(proc);
+    }
   }
 
   static String _newOutPng(String prefix) => p.join(
@@ -935,11 +973,14 @@ class AiImageService {
         if (resp.isRedirect &&
             resp.headers.value(HttpHeaders.locationHeader) != null) {
           final loc = resp.headers.value(HttpHeaders.locationHeader)!;
-          await resp.drain<void>();
+          await resp.drain<void>().timeout(const Duration(seconds: 20));
           curUri = curUri.resolve(loc);
           continue;
         }
-        final body = await resp.transform(utf8.decoder).join();
+        final body = await resp
+            .timeout(const Duration(seconds: 20))
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .join();
         return (statusCode: resp.statusCode, finalUri: curUri, body: body);
       }
       return (statusCode: 0, finalUri: curUri, body: '');
@@ -1868,6 +1909,14 @@ class AiImageService {
     while (baseUrl.endsWith('/')) {
       baseUrl = baseUrl.substring(0, baseUrl.length - 1);
     }
+    if (baseUrl.isEmpty) {
+      throw Exception(
+        'Local WebUI URL is invalid — enter e.g. http://127.0.0.1:7860',
+      );
+    }
+    if (!baseUrl.startsWith('http://') && !baseUrl.startsWith('https://')) {
+      baseUrl = 'http://$baseUrl';
+    }
 
     onProgress?.call('Local WebUI: Generating ${width}×$height at $baseUrl...', 0.25);
 
@@ -1888,7 +1937,10 @@ class AiImageService {
       }));
       final resp = await req.close().timeout(const Duration(seconds: 120));
       if (_isCancelledFor(cancelToken)) throw Exception('Cancelled by user.');
-      final body = await resp.transform(utf8.decoder).join();
+      final body = await resp
+          .timeout(const Duration(seconds: 120))
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .join();
       if (resp.statusCode != 200) {
         throw Exception('Local WebUI error (HTTP ${resp.statusCode}): $body');
       }
@@ -1919,24 +1971,25 @@ class AiImageService {
     int scale = 2,
     void Function(String status, double progress)? onProgress,
   }) async {
-    resetCancelFlag();
+    final token = _beginTaskToken();
     final s = (scale == 4) ? 4 : 2;
     final outPath = _newOutPng('upscale_${s}x');
 
-    // Priority 1: Native Real-ESRGAN NCNN binary if downloaded
+    // Priority 1: Native Real-ESRGAN NCNN binary if downloaded (realesrgan-x4plus requires -s 4)
     final esrganExe = resolveInstalledFile('realesrgan_ncnn');
     if (esrganExe != null) {
       onProgress?.call('Running Real-ESRGAN ${s}x Neural Upscaler...', 0.25);
       final exeDir = p.dirname(esrganExe);
+      final esrganTarget = (s == 2) ? _newOutPng('upscale_esrgan_4x_tmp') : outPath;
       final res = await _runProcess(
         esrganExe,
         [
           '-i',
           inputPath,
           '-o',
-          outPath,
+          esrganTarget,
           '-s',
-          '$s',
+          '4',
           '-n',
           'realesrgan-x4plus',
           '-f',
@@ -1944,20 +1997,55 @@ class AiImageService {
         ],
         workingDirectory: exeDir,
       );
-      if (res.exitCode == 0 && File(outPath).existsSync()) {
-        onProgress?.call('Real-ESRGAN ${s}x Upscale complete!', 1.0);
-        return (outputPath: outPath, usedNeuralModel: true);
+      if (_isCancelledFor(token)) {
+        try {
+          if (File(esrganTarget).existsSync()) File(esrganTarget).deleteSync();
+        } catch (_) {}
+        throw Exception('Upscale cancelled.');
+      }
+      if (res.exitCode == 0 && File(esrganTarget).existsSync()) {
+        if (s == 2) {
+          final dsRes = await _runProcess(
+            FFmpegService.ffmpegPath,
+            [
+              '-y',
+              '-i',
+              esrganTarget,
+              '-vf',
+              'format=rgba,scale=iw/2:ih/2:flags=lanczos',
+              '-frames:v',
+              '1',
+              outPath,
+            ],
+          );
+          try {
+            if (File(esrganTarget).existsSync()) File(esrganTarget).deleteSync();
+          } catch (_) {}
+          if (dsRes.exitCode == 0 && File(outPath).existsSync()) {
+            onProgress?.call('Real-ESRGAN 2x Upscale complete!', 1.0);
+            return (outputPath: outPath, usedNeuralModel: true);
+          }
+        } else {
+          onProgress?.call('Real-ESRGAN 4x Upscale complete!', 1.0);
+          return (outputPath: outPath, usedNeuralModel: true);
+        }
       }
     }
 
-    // Priority 2: Instant High-Detail Lanczos + Adaptive Unsharp + Clean Denoise FFmpeg Pipeline
+    if (_isCancelledFor(token)) throw Exception('Upscale cancelled.');
+
+    // Priority 2: Alpha-Preserving High-Detail Lanczos + Adaptive Unsharp + Clean Denoise FFmpeg Pipeline
     onProgress?.call('Upscaling ${s}x with Pro Lanczos + Detail Sharpen...', 0.35);
-    final vf =
-        'hqdn3d=1.2:1.2:3:3,scale=iw*$s:ih*$s:flags=lanczos+accurate_rnd+full_chroma_int,'
-        'unsharp=5:5:0.95:5:5:0.0,eq=contrast=1.03:saturation=1.04';
+    final fc =
+        '[0:v]format=rgba,split[rgb_in][a_in];'
+        '[rgb_in]format=yuv444p,hqdn3d=1.2:1.2:3:3,'
+        'scale=iw*$s:ih*$s:flags=lanczos+accurate_rnd+full_chroma_int,'
+        'unsharp=5:5:0.95:5:5:0.0,eq=contrast=1.03:saturation=1.04,format=rgb24[rgb_out];'
+        '[a_in]alphaextract,scale=iw*$s:ih*$s:flags=lanczos[a_out];'
+        '[rgb_out][a_out]alphamerge';
     final res = await _runProcess(
       FFmpegService.ffmpegPath,
-      ['-y', '-i', inputPath, '-vf', vf, '-frames:v', '1', outPath],
+      ['-y', '-i', inputPath, '-filter_complex', fc, '-frames:v', '1', outPath],
     );
     if (res.exitCode != 0 || !File(outPath).existsSync()) {
       throw Exception('Upscale failed: ${res.stderr}');
@@ -1983,19 +2071,22 @@ class AiImageService {
     final bright = (st * 0.045).toStringAsFixed(3);
     final cont = (1.0 + st * 0.11).toStringAsFixed(2);
     final sat = (1.0 + st * 0.14).toStringAsFixed(2);
-    // Smooth studio S-curve shadow lift + highlight preservation + chroma denoise
+    // Smooth studio S-curve shadow lift + highlight preservation + chroma denoise (Alpha-preserving!)
     final shadowLift = (0.16 + st * 0.09).toStringAsFixed(2);
     final midLift = (0.50 + st * 0.07).toStringAsFixed(2);
-    final vf =
-        'hqdn3d=1.5:1.5:3:3,'
+    final fc =
+        '[0:v]format=rgba,split[rgb_in][a_in];'
+        '[rgb_in]format=yuv444p,hqdn3d=1.5:1.5:3:3,'
         'curves=all=\'0/0 0.12/$shadowLift 0.50/$midLift 0.88/0.92 1/1\','
         'eq=gamma=$gamma:brightness=$bright:contrast=$cont:saturation=$sat,'
-        'unsharp=5:5:0.45:5:5:0.0';
+        'unsharp=5:5:0.45:5:5:0.0,format=rgb24[rgb_out];'
+        '[a_in]alphaextract[a_out];'
+        '[rgb_out][a_out]alphamerge';
 
     onProgress?.call('Applying studio shadow-lift & lighting balance...', 0.55);
     final res = await _runProcess(
       FFmpegService.ffmpegPath,
-      ['-y', '-i', inputPath, '-vf', vf, '-frames:v', '1', outPath],
+      ['-y', '-i', inputPath, '-filter_complex', fc, '-frames:v', '1', outPath],
     );
     if (res.exitCode != 0 || !File(outPath).existsSync()) {
       throw Exception('AI Relight failed: ${res.stderr}');
@@ -2040,10 +2131,15 @@ class AiImageService {
       }
     }
 
+    if (_cancelRequested) throw Exception('Magic Eraser cancelled.');
+
     // Priority 2: Instant Offline Content-Aware Masked Fill via FFmpeg `removelogo`
     onProgress?.call('Running Local Content-Aware Magic Eraser...', 0.45);
     final outPath = _newOutPng('magic_erase_local');
-    final escapedMask = maskPngPath.replaceAll('\\', '/').replaceAll(':', '\\:');
+    final escapedMask = maskPngPath
+        .replaceAll('\\', '/')
+        .replaceAll(':', '\\:')
+        .replaceAll("'", r"'\''");
     final res = await _runProcess(
       FFmpegService.ffmpegPath,
       [
@@ -2057,12 +2153,13 @@ class AiImageService {
         outPath,
       ],
     );
+    if (_cancelRequested) throw Exception('Magic Eraser cancelled.');
     if (res.exitCode == 0 && File(outPath).existsSync()) {
       onProgress?.call('Magic Eraser complete (Local Content-Aware)!', 1.0);
       return (outputPath: outPath, engineLabel: 'Local Content-Aware');
     }
 
-    // Priority 3: Soft radial-blur masked blend fallback (guaranteed never to fail)
+    // Priority 3: Soft radial-blur masked blend fallback (with scale2ref to prevent size mismatch)
     final fbRes = await _runProcess(
       FFmpegService.ffmpegPath,
       [
@@ -2072,7 +2169,7 @@ class AiImageService {
         '-i',
         maskPngPath,
         '-filter_complex',
-        '[0:v]gblur=sigma=22[bl];[1:v]format=gray,gblur=sigma=4[m];[bl][m]alphamerge[patch];[0:v][patch]overlay=0:0',
+        '[1:v][0:v]scale2ref[m_raw][base];[base]split[orig][for_bl];[for_bl]gblur=sigma=22[bl];[m_raw]format=gray,gblur=sigma=4[m];[bl][m]alphamerge[patch];[orig][patch]overlay=0:0',
         '-frames:v',
         '1',
         outPath,
@@ -2365,7 +2462,7 @@ class AiImageService {
     );
     if (res.exitCode != 0 || !File(outPath).existsSync()) {
       // Fallback simple solid + vignette if FFmpeg build lacks gradients filter
-      await _runProcess(
+      final fbRes = await _runProcess(
         FFmpegService.ffmpegPath,
         [
           '-y',
@@ -2380,6 +2477,9 @@ class AiImageService {
           outPath,
         ],
       );
+      if (fbRes.exitCode != 0 || !File(outPath).existsSync()) {
+        throw Exception('Studio Backdrop generation failed: ${fbRes.stderr}');
+      }
     }
     onProgress?.call('Studio Backdrop generated!', 1.0);
     return (outputPath: outPath, usedCloudAi: false);
@@ -2586,7 +2686,7 @@ class AiImageService {
       behind = true;
       notes.add('Text Behind Subject');
     }
-    if (low.contains('upscale') || low.contains('4k') || low.contains('hd') || q.contains('کلیئر')) {
+    if (RegExp(r'\b(upscale|4k|hd|4x|2x)\b').hasMatch(low) || q.contains('کلیئر')) {
       upscale = low.contains('4x') || low.contains('4k') ? 4 : 2;
       notes.add('Upscale ${upscale}x');
     }
@@ -2691,12 +2791,16 @@ class AiImageService {
     final parts = <Map<String, dynamic>>[
       {'text': prompt},
     ];
-    if (imagePath != null && File(imagePath).existsSync()) {
+    if (imagePath != null) {
+      if (!File(imagePath).existsSync()) {
+        throw Exception('Input image file not found: $imagePath');
+      }
       final bytes = await File(imagePath).readAsBytes();
+      final magic = _detectImageMagicExt(bytes);
       final ext = p.extension(imagePath).toLowerCase();
-      final mime = (ext == '.jpg' || ext == '.jpeg')
+      final mime = (magic == 'jpg' || ext == '.jpg' || ext == '.jpeg')
           ? 'image/jpeg'
-          : (ext == '.webp' ? 'image/webp' : 'image/png');
+          : ((magic == 'webp' || ext == '.webp') ? 'image/webp' : 'image/png');
       parts.add({
         'inlineData': {
           'mimeType': mime,
@@ -2708,14 +2812,17 @@ class AiImageService {
     final models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
     Exception? lastErr;
     for (final model in models) {
+      if (_cancelRequested) throw Exception('Cancelled by user.');
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 25);
       _activeHttpClients.add(client);
       try {
         final uri = Uri.parse(
-          'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key',
+          'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent',
         );
-        final req = await client.postUrl(uri);
+        final req =
+            await client.postUrl(uri).timeout(const Duration(seconds: 45));
+        req.headers.set('x-goog-api-key', key);
         req.headers.contentType = ContentType.json;
         req.write(jsonEncode({
           'contents': [
@@ -2723,8 +2830,11 @@ class AiImageService {
           ],
           'generationConfig': {'temperature': 0.35},
         }));
-        final resp = await req.close();
-        final body = await resp.transform(utf8.decoder).join();
+        final resp = await req.close().timeout(const Duration(seconds: 45));
+        final body = await resp
+            .timeout(const Duration(seconds: 45))
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .join();
         if (resp.statusCode == 200) {
           final decoded = jsonDecode(body);
           final cands = decoded['candidates'];
@@ -2831,13 +2941,18 @@ class AiImageService {
     }
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15);
+    _activeHttpClients.add(client);
     try {
       final uri = Uri.parse(
-        'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=$key',
+        'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100',
       );
-      final req = await client.getUrl(uri);
-      final resp = await req.close();
-      final body = await resp.transform(utf8.decoder).join();
+      final req = await client.getUrl(uri).timeout(const Duration(seconds: 20));
+      req.headers.set('x-goog-api-key', key);
+      final resp = await req.close().timeout(const Duration(seconds: 20));
+      final body = await resp
+          .timeout(const Duration(seconds: 20))
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .join();
       if (resp.statusCode != 200) return;
       final decoded = jsonDecode(body);
       final rawModels = decoded['models'];
@@ -2902,6 +3017,7 @@ class AiImageService {
       try {
         client.close(force: true);
       } catch (_) {}
+      _activeHttpClients.remove(client);
     }
   }
 
@@ -2925,10 +3041,11 @@ class AiImageService {
     for (final ip in imagePaths) {
       if (!File(ip).existsSync()) continue;
       final bytes = await File(ip).readAsBytes();
+      final magic = _detectImageMagicExt(bytes);
       final ext = p.extension(ip).toLowerCase();
-      final mime = (ext == '.jpg' || ext == '.jpeg')
+      final mime = (magic == 'jpg' || ext == '.jpg' || ext == '.jpeg')
           ? 'image/jpeg'
-          : (ext == '.webp' ? 'image/webp' : 'image/png');
+          : ((magic == 'webp' || ext == '.webp') ? 'image/webp' : 'image/png');
       parts.add({
         'inlineData': {
           'mimeType': mime,
@@ -2976,9 +3093,11 @@ class AiImageService {
       _activeHttpClients.add(client);
       try {
         final uri = Uri.parse(
-          'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key',
+          'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent',
         );
-        final req = await client.postUrl(uri);
+        final req =
+            await client.postUrl(uri).timeout(const Duration(seconds: 90));
+        req.headers.set('x-goog-api-key', key);
         req.headers.contentType = ContentType.json;
         req.write(jsonEncode({
           'contents': [
@@ -2988,8 +3107,11 @@ class AiImageService {
             'responseModalities': ['IMAGE', 'TEXT'],
           },
         }));
-        final resp = await req.close();
-        final body = await resp.transform(utf8.decoder).join();
+        final resp = await req.close().timeout(const Duration(seconds: 90));
+        final body = await resp
+            .timeout(const Duration(seconds: 90))
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .join();
         if (resp.statusCode != 200) {
           String errMsg = body;
           try {
@@ -3012,8 +3134,8 @@ class AiImageService {
               final inline = part['inlineData'] ?? part['inline_data'];
               if (inline is Map && inline['data'] is String) {
                 final outBytes = base64Decode(inline['data'] as String);
-                final outPath = _newOutPng(outPrefix);
-                await File(outPath).writeAsBytes(outBytes, flush: true);
+                final outPath =
+                    await _saveValidatedImageBytes(outBytes, outPrefix);
                 lastGeminiImageError = null;
                 return outPath;
               }
@@ -3056,9 +3178,11 @@ class AiImageService {
         _activeHttpClients.add(client);
         try {
           final uri = Uri.parse(
-            'https://generativelanguage.googleapis.com/v1beta/models/$imModel:predict?key=$key',
+            'https://generativelanguage.googleapis.com/v1beta/models/$imModel:predict',
           );
-          final req = await client.postUrl(uri);
+          final req =
+              await client.postUrl(uri).timeout(const Duration(seconds: 90));
+          req.headers.set('x-goog-api-key', key);
           req.headers.contentType = ContentType.json;
           req.write(jsonEncode({
             'instances': [
@@ -3066,16 +3190,19 @@ class AiImageService {
             ],
             'parameters': {'sampleCount': 1},
           }));
-          final resp = await req.close();
-          final body = await resp.transform(utf8.decoder).join();
+          final resp = await req.close().timeout(const Duration(seconds: 90));
+          final body = await resp
+              .timeout(const Duration(seconds: 90))
+              .transform(const Utf8Decoder(allowMalformed: true))
+              .join();
           if (resp.statusCode == 200) {
             final decoded = jsonDecode(body);
             final preds = decoded['predictions'];
             if (preds is List && preds.isNotEmpty && preds[0] is Map) {
               final b64 = preds[0]['bytesBase64Encoded'];
               if (b64 is String && b64.isNotEmpty) {
-                final outPath = _newOutPng(outPrefix);
-                await File(outPath).writeAsBytes(base64Decode(b64), flush: true);
+                final outPath = await _saveValidatedImageBytes(
+                    base64Decode(b64), outPrefix);
                 lastGeminiImageError = null;
                 return outPath;
               }
@@ -3109,12 +3236,44 @@ class AiImageService {
 
   static Map<String, dynamic>? _extractJsonObject(String raw) {
     final start = raw.indexOf('{');
+    if (start == -1) return null;
+    int depth = 0;
+    bool inStr = false;
+    bool esc = false;
+    for (int i = start; i < raw.length; i++) {
+      final ch = raw.codeUnitAt(i);
+      if (inStr) {
+        if (esc) {
+          esc = false;
+        } else if (ch == 0x5C) {
+          esc = true;
+        } else if (ch == 0x22) {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch == 0x22) {
+        inStr = true;
+      } else if (ch == 0x7B) {
+        depth++;
+      } else if (ch == 0x7D) {
+        depth--;
+        if (depth == 0) {
+          try {
+            final obj = jsonDecode(raw.substring(start, i + 1));
+            if (obj is Map) return Map<String, dynamic>.from(obj);
+          } catch (_) {}
+          break;
+        }
+      }
+    }
     final end = raw.lastIndexOf('}');
-    if (start == -1 || end <= start) return null;
-    try {
-      final obj = jsonDecode(raw.substring(start, end + 1));
-      if (obj is Map) return Map<String, dynamic>.from(obj);
-    } catch (_) {}
+    if (end > start) {
+      try {
+        final obj = jsonDecode(raw.substring(start, end + 1));
+        if (obj is Map) return Map<String, dynamic>.from(obj);
+      } catch (_) {}
+    }
     return null;
   }
 
@@ -3130,9 +3289,14 @@ class AiImageService {
     return fallback;
   }
 
-  static double _num(dynamic v, double fallback) =>
-      (v is num) ? v.toDouble() : (double.tryParse('$v') ?? fallback);
+  static double _num(dynamic v, double fallback) {
+    final d = (v is num) ? v.toDouble() : double.tryParse('$v');
+    return (d != null && d.isFinite) ? d : fallback;
+  }
 
-  static double? _optNum(dynamic v) =>
-      (v == null) ? null : ((v is num) ? v.toDouble() : double.tryParse('$v'));
+  static double? _optNum(dynamic v) {
+    if (v == null) return null;
+    final d = (v is num) ? v.toDouble() : double.tryParse('$v');
+    return (d != null && d.isFinite) ? d : null;
+  }
 }
