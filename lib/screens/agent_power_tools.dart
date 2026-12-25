@@ -363,6 +363,7 @@ Return ONLY JSON:
           height: outH,
           fps: 30,
           namePrefix: 'doc_hf_$i',
+          onProgress: (msg, _) => _setStatus(msg),
         );
       } else {
         final query = '${sc['query'] ?? cleanTopic}';

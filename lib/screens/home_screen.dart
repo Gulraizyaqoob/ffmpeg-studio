@@ -803,9 +803,13 @@ class _HomeScreenState extends State<HomeScreen>
   final Map<String, ({List<String> frames, double fps, String sig})>
       _v2OverlayPreviewCache = {};
   final Set<String> _v2OverlayPreviewLoading = {};
+  final Set<String> _v2OverlayPreviewFailed = {};
   final List<({TimelineLayer layer, AdvancedEffectsData fx, String sig, String loadKey})>
       _v2OverlayPreviewQueue = [];
   int _v2OverlayPreviewActiveWorkers = 0;
+  final Map<String, ({Player player, VideoController controller, String path})>
+      _v2VideoPlayers = {};
+  final Map<String, int> _v2VideoLastSyncMs = {};
 
   final _textController = TextEditingController(text: 'FFmpeg Studio');
   String _textPosition = 'bottom';
@@ -3888,6 +3892,7 @@ class _HomeScreenState extends State<HomeScreen>
     _durSub?.cancel();
     _playSub?.cancel();
     _compSub?.cancel();
+    _disposeAllV2VideoPlayers();
     _player.dispose();
     _propTextController.dispose();
     _startController.dispose();
@@ -8596,6 +8601,78 @@ class _HomeScreenState extends State<HomeScreen>
     await _loadPreview(newPath, autoPlay: autoPlay, clipId: targetClip.id);
   }
 
+  bool _needsAlphaPngPreview(TimelineLayer layer, AdvancedEffectsData fx) {
+    if (fx.chromaKeyEnabled) return true;
+    final lower = layer.content.toLowerCase();
+    return lower.endsWith('.webm') ||
+        lower.endsWith('.mov') ||
+        lower.contains('_transparent');
+  }
+
+  VideoController? _v2VideoControllerFor(TimelineLayer layer) {
+    if (layer.type != 'video' || !File(layer.content).existsSync()) {
+      return null;
+    }
+    if (_needsAlphaPngPreview(layer, EffectsStore.of(layer.id))) {
+      return null;
+    }
+    final existing = _v2VideoPlayers[layer.id];
+    final localSec = ((_currentSec - layer.startSec) + layer.sourceOffsetSec)
+        .clamp(0.0, 99999.0)
+        .toDouble();
+    final targetPos = Duration(milliseconds: (localSec * 1000).round());
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+
+    if (existing == null || existing.path != layer.content) {
+      if (existing != null) {
+        existing.player.dispose();
+      }
+      final p2 = Player();
+      final ctrl = VideoController(p2);
+      _v2VideoPlayers[layer.id] = (
+        player: p2,
+        controller: ctrl,
+        path: layer.content,
+      );
+      _v2VideoLastSyncMs[layer.id] = nowMs;
+      p2.setVolume(0.0);
+      p2.open(Media(layer.content), play: _isPlaying).then((_) {
+        if (!mounted || _v2VideoPlayers[layer.id]?.player != p2) return;
+        if (targetPos.inMilliseconds > 50) {
+          p2.seek(targetPos);
+        }
+      });
+      return ctrl;
+    }
+
+    final p2 = existing.player;
+    if (_isPlaying && !p2.state.playing) {
+      p2.play();
+    } else if (!_isPlaying && p2.state.playing) {
+      p2.pause();
+    }
+
+    final lastMs = _v2VideoLastSyncMs[layer.id] ?? 0;
+    final driftMs =
+        (p2.state.position.inMilliseconds - targetPos.inMilliseconds).abs();
+    final maxDriftMs = _isPlaying ? 450 : 120;
+    if (driftMs > maxDriftMs && (nowMs - lastMs) >= 180) {
+      _v2VideoLastSyncMs[layer.id] = nowMs;
+      p2.seek(targetPos);
+    }
+    return existing.controller;
+  }
+
+  void _disposeAllV2VideoPlayers() {
+    for (final entry in _v2VideoPlayers.values) {
+      try {
+        entry.player.dispose();
+      } catch (_) {}
+    }
+    _v2VideoPlayers.clear();
+    _v2VideoLastSyncMs.clear();
+  }
+
   /// Extracts a lightweight 10 FPS transparent RGBA PNG sequence for any V2 video overlay
   /// (transparent `.mov`/`.webm` OR green/blue-screen `.mp4` with Chroma Key ON) so Live Preview
   /// displays the ACTUAL transparent animated graphic directly over V1 video — zero green screen!
@@ -8754,16 +8831,34 @@ class _HomeScreenState extends State<HomeScreen>
           ..sort();
       }
 
+      final durKey = (layer.endSec - layer.startSec)
+          .clamp(0.5, 60.0)
+          .toStringAsFixed(1);
+      final failKey =
+          '${layer.id}|${layer.content}|${layer.sourceOffsetSec.toStringAsFixed(2)}|$durKey|${fx.chromaKeyEnabled}|${fx.chromaKeyColor}|${fx.chromaSimilarity.toStringAsFixed(2)}|${fx.chromaBlend.toStringAsFixed(2)}|${fx.chromaDespill}';
+
       if (existingPngs.isNotEmpty && mounted) {
         setState(() {
+          _v2OverlayPreviewFailed.remove(failKey);
           _v2OverlayPreviewCache[layer.id] = (
             frames: existingPngs,
             fps: previewFps,
             sig: sig,
           );
         });
+      } else if (mounted) {
+        setState(() => _v2OverlayPreviewFailed.add(failKey));
       }
-    } catch (_) {}
+    } catch (_) {
+      final durKey = (layer.endSec - layer.startSec)
+          .clamp(0.5, 60.0)
+          .toStringAsFixed(1);
+      final failKey =
+          '${layer.id}|${layer.content}|${layer.sourceOffsetSec.toStringAsFixed(2)}|$durKey|${fx.chromaKeyEnabled}|${fx.chromaKeyColor}|${fx.chromaSimilarity.toStringAsFixed(2)}|${fx.chromaBlend.toStringAsFixed(2)}|${fx.chromaDespill}';
+      if (mounted) {
+        setState(() => _v2OverlayPreviewFailed.add(failKey));
+      }
+    }
   }
 
   /// Adds a HyperFrames rendered MP4/Transparent MOV to Timeline:
@@ -11154,6 +11249,9 @@ class _HomeScreenState extends State<HomeScreen>
       _stopVirtualPlayback();
       _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 250));
       setState(() => _isPlaying = false);
+      for (final entry in _v2VideoPlayers.values) {
+        entry.player.pause();
+      }
       await _player.pause();
       return;
     }
