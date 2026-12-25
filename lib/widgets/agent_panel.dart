@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import '../services/agent_service.dart';
 import '../services/voice_command.dart';
@@ -27,8 +29,38 @@ class AgentPanel extends StatefulWidget {
 final List<Map<String, String>> _history = [];
 List<AgentAction> _pending = [];
 Offset? _pos;
-Size _size = const Size(400, 540);
+Size _size = const Size(415, 550);
 bool _minimized = false;
+String _agentLang = 'ur'; // 'ur' | 'en'
+bool _langLoaded = false;
+
+File _prefsFile() {
+  final base = Platform.environment['LOCALAPPDATA'] ??
+      Platform.environment['USERPROFILE'] ??
+      Directory.systemTemp.path;
+  final dir = Directory('$base/FFmpegStudioPro');
+  if (!dir.existsSync()) dir.createSync(recursive: true);
+  return File('${dir.path}/agent_prefs.json');
+}
+
+void _loadAgentPrefsOnce() {
+  if (_langLoaded) return;
+  _langLoaded = true;
+  try {
+    final f = _prefsFile();
+    if (f.existsSync()) {
+      final map = jsonDecode(f.readAsStringSync()) as Map<String, dynamic>;
+      final saved = '${map['lang'] ?? 'ur'}'.trim().toLowerCase();
+      if (saved == 'en' || saved == 'ur') _agentLang = saved;
+    }
+  } catch (_) {}
+}
+
+void _saveAgentPrefs() {
+  try {
+    _prefsFile().writeAsStringSync(jsonEncode({'lang': _agentLang}));
+  } catch (_) {}
+}
 
 const Set<String> _kQuickTools = {
   'seek',
@@ -60,6 +92,9 @@ const Set<String> _kQuickTools = {
   'add_sfx',
   'switch_sequence',
   'list_quran_options',
+  'quran_topic_search',
+  'list_brand_kits',
+  'save_brand_kit',
   'youtube_search',
 };
 
@@ -78,6 +113,7 @@ const Map<String, String> _kToolLabelsUrdu = {
   'redo': 'دوبارہ (Redo)',
   'set_aspect_ratio': 'ویڈیو ریشو بدلیں',
   'reels_format': '9:16 ریل فارمیٹ',
+  'auto_reframe': 'AI آٹو ری فریم',
   'punch_zoom': 'پنچ زوم لگائیں',
   'ken_burns': 'کین برنز اینیمیشن',
   'add_transition': 'ٹرانزیشن لگائیں',
@@ -99,12 +135,17 @@ const Map<String, String> _kToolLabelsUrdu = {
   'burn_captions': 'کیپشنز ویڈیو میں برن کریں',
   'add_text_layer': 'ایڈیٹ ایبل ٹیکسٹ لیئر',
   'add_shape_layer': 'شیپ لیئر شامل کریں',
+  'add_image': 'تصویر / PNG شامل کریں',
+  'edit_image': 'تصویر ایڈٹ کریں',
+  'auto_broll': 'AI آٹو B-Roll لگائیں (V2)',
   'open_image_studio': 'امیج اسٹوڈیو کھولیں',
   'remove_background': 'بیک گراؤنڈ ہٹائیں',
   'voiceover': 'AI وائس اوور بنائیں',
   'clean_audio_noise': 'آواز کا شور ہٹائیں',
   'set_volume': 'والیوم سیٹ کریں',
   'add_sfx': 'ساؤنڈ ایفیکٹ (SFX)',
+  'extract_audio': 'آڈیو الگ نکالیں',
+  'replace_audio': 'ویڈیو کی آڈیو بدلیں',
   'list_quran_options': '50 اسلامی تھیمز اور قاری فہرست',
   'quran_captions': 'قرآنی آیات C1 پر لگائیں',
   'quran_video': 'قرآن ویڈیو بنائیں (C1 ایڈیٹ ایبل)',
@@ -113,47 +154,185 @@ const Map<String, String> _kToolLabelsUrdu = {
   'make_reel': 'شارٹ ریل بنائیں',
   'audio_reels': '5 ریلز سیکوئنس بنائیں',
   'switch_sequence': 'سیکوئنس بدلیں',
+  'trim_clip': 'ویڈیو ٹرم کریں',
+  'rotate_flip': 'ویڈیو گھمائیں / فلپ کریں',
+  'merge_clips': 'کلپس آپس میں جوڑیں',
+  'add_watermark': 'واٹر مارک / لوگو لگائیں',
+  'extract_frame': 'فریم تصویر (JPG) نکالیں',
+  'convert_or_compress': 'کمپریس / فارمیٹ / GIF بدلیں',
+  'add_black_video': 'بلیک کینوس ویڈیو شامل کریں',
   'export': 'ایکسپورٹ ونڈو کھولیں',
   'export_reel': 'ریل ایکسپورٹ کریں (9:16)',
   'export_all_reels': 'تمام ریلز ایک ساتھ ایکسپورٹ',
   'podcast_edit': 'پوڈکاسٹ ملٹی کیم ایڈٹ',
+  'multicam_edit': 'ملٹی کیم ویڈیو شوٹ ایڈٹ (2-4 کیمرے)',
+  'quran_topic_search': 'موضوع سے قرآنی آیات تلاش کریں',
+  'remove_retakes': 'غلط بولے جملے اور Retakes کاٹیں',
+  'analyze_video_vision': 'Gemini Vision سے ویڈیو مناظر دیکھیں',
+  'full_video_polish': '1-کلک مکمل ویڈیو پولش (آٹو پائلٹ)',
+  'topic_to_video': 'موضوع سے پوری ویڈیو بنائیں (AI ڈاکیومنٹری)',
+  'generate_thumbnail': 'AI وائرل تھمب نیل بنائیں',
+  'youtube_seo_package': 'یوٹیوب ٹائٹلز، چیپٹرز اور ٹیگز',
+  'list_brand_kits': 'برانڈ کٹس دکھائیں',
+  'save_brand_kit': 'چینل برانڈ کٹ محفوظ کریں',
+  'apply_brand_kit': 'چینل برانڈ کٹ لگائیں',
+  'add_bgm_and_beats': 'بیک گراؤنڈ ہم/میوزک + آٹو ڈکنگ/بیٹ کٹس',
 };
 
-const List<({String label, String prompt, IconData icon})> _kQuickChips = [
+const Map<String, String> _kToolLabelsEn = {
+  'seek': 'Move Playhead',
+  'split': 'Split Clip',
+  'delete_ranges': 'Ripple Delete Ranges',
+  'remove_silence': 'Auto Remove Silence',
+  'set_clip_speed': 'Set Clip Speed',
+  'toggle_clip_mute': 'Mute / Unmute Clip',
+  'duplicate_clip': 'Duplicate Clip',
+  'delete_selected': 'Delete Selected Item',
+  'freeze_frame': 'Insert Freeze Frame',
+  'add_marker': 'Add Timeline Marker',
+  'undo': 'Undo',
+  'redo': 'Redo',
+  'set_aspect_ratio': 'Set Aspect Ratio',
+  'reels_format': '9:16 Reels Format',
+  'auto_reframe': 'AI Auto-Reframe Subject',
+  'punch_zoom': 'Retention Punch Zoom',
+  'ken_burns': 'Ken Burns Animation',
+  'add_transition': 'Apply Transition',
+  'enhance_color': 'Auto Color Enhance',
+  'set_color_grade': 'Adjust Color Grading',
+  'apply_lut': 'Apply Cinematic LUT',
+  'set_fades': 'Set Fade In / Out',
+  'set_cinematic_bars': 'Cinematic Letterbox Bars',
+  'add_captions': 'Generate C1 Auto Captions',
+  'caption_style': 'Apply Caption Style Preset',
+  'set_caption_font': 'Configure Caption Font & Layout',
+  'edit_caption': 'Edit C1 Captions',
+  'fix_captions_ai': 'AI Proofread & Fix Captions',
+  'translate_captions': 'Translate Captions (C2/C3)',
+  'caption_emojis': 'Caption Emojis',
+  'shift_captions': 'Shift Caption Timings',
+  'cleanup_captions': 'Clean Caption Overlaps',
+  'export_srt': 'Export .SRT File',
+  'burn_captions': 'Direct Burn Captions',
+  'add_text_layer': 'Add Editable Text Layer',
+  'add_shape_layer': 'Add Shape Layer',
+  'add_image': 'Add Image / Stock / PNG',
+  'edit_image': 'Edit Image / Layer',
+  'auto_broll': 'Smart AI Auto B-Roll (V2)',
+  'open_image_studio': 'Open Image Editor Studio',
+  'remove_background': 'Remove Background (AI)',
+  'voiceover': 'Generate AI Voiceover',
+  'clean_audio_noise': 'Clean Voice Background Noise',
+  'set_volume': 'Set Master Volume',
+  'add_sfx': 'Add Sound Effect (SFX)',
+  'extract_audio': 'Extract Audio Track',
+  'replace_audio': 'Replace Video Audio',
+  'list_quran_options': 'List 50 Islamic Themes & Qaris',
+  'quran_captions': 'Add Quran Ayat to C1',
+  'quran_video': 'Create Quran Video (Editable C1)',
+  'youtube_search': 'Search YouTube',
+  'download_video': 'Download Video to Timeline',
+  'make_reel': 'Create Viral Short Sequence',
+  'audio_reels': 'Create 5 Reel Sequences',
+  'switch_sequence': 'Switch Sequence',
+  'trim_clip': 'Trim Video Clip',
+  'rotate_flip': 'Rotate / Mirror Video',
+  'merge_clips': 'Merge Timeline Clips',
+  'add_watermark': 'Apply Text / Logo Watermark',
+  'extract_frame': 'Capture Frame Snapshot (JPG)',
+  'convert_or_compress': 'Compress / Convert / GIF',
+  'add_black_video': 'Add Solid Canvas Video',
+  'export': 'Open Export Dialog',
+  'export_reel': 'Export 9:16 Reel (1080p)',
+  'export_all_reels': 'Batch Export All Reels',
+  'podcast_edit': '2-Cam Podcast Edit',
+  'multicam_edit': 'Multi-Cam Shoot Edit (2–4 Cams)',
+  'quran_topic_search': 'Search Quran Ayat by Topic',
+  'remove_retakes': 'Smart AI Retake & Filler Cutter',
+  'analyze_video_vision': 'Gemini Vision Scene Analyzer',
+  'full_video_polish': '1-Click Full Video Polish (Auto-Pilot)',
+  'topic_to_video': 'Topic-to-Full-Video Maker',
+  'generate_thumbnail': 'AI Viral Thumbnail Maker',
+  'youtube_seo_package': 'YouTube Chapters, Titles & SEO',
+  'list_brand_kits': 'List Channel Brand Kits',
+  'save_brand_kit': 'Save Channel Brand Kit',
+  'apply_brand_kit': 'Apply Channel Brand Kit',
+  'add_bgm_and_beats': 'Add BGM / Hum + Auto-Duck & Beat-Sync',
+};
+
+const List<({String label, String prompt, IconData icon})> _kQuickChipsUr = [
   (
-    label: 'قرآن ویڈیو',
-    prompt: 'سورۃ الفاتحہ کی قرآن ویڈیو بناؤ مدینہ تھیم کے ساتھ اور کیپشنز C1 پر رکھو',
+    label: '1-کلک مکمل ویڈیو ایڈٹ',
+    prompt: 'اس ویڈیو کو مکمل پولش کر دو: آواز کا شور صاف کرو، خاموشی اور غلط ری ٹیکس کاٹو، C1 کیپشنز، کلر، B-Rolls اور SFX لگا دو',
+    icon: Icons.rocket_launch_outlined,
+  ),
+  (
+    label: 'غلط Retakes کاٹیں',
+    prompt: 'ویڈیو میں جہاں میں نے غلط یا دوبارہ جملے بولے ہیں (Retakes اور فالتو الفاظ) وہ خود کاٹ دو',
+    icon: Icons.auto_fix_high,
+  ),
+  (
+    label: 'آٹو B-Rolls لگائیں',
+    prompt: 'میری ویڈیو کا ٹرانسکرپٹ بنا کر اس کے مطابق بہترین Stock امیجز (Ken Burns کے ساتھ)، PNG اور HyperFrames والے B-Rolls لگا دو',
+    icon: Icons.layers_outlined,
+  ),
+  (
+    label: 'موضوع سے پوری ویڈیو',
+    prompt: 'اسلامی تاریخ کے سنہری دور پر 5 مناظر والی معلوماتی اردو ریل بنا دو وائس اوور اور کیپشنز کے ساتھ',
+    icon: Icons.movie_filter_outlined,
+  ),
+  (
+    label: 'قرآن ویڈیو (50 تھیمز)',
+    prompt: 'صبر کے موضوع پر قرآنی آیات تلاش کرو اور مدینہ تھیم کے ساتھ لفظ بہ لفظ سنہری ہائی لائٹ والی ویڈیو بناؤ',
     icon: Icons.auto_awesome,
   ),
   (
-    label: '50 اسلامی تھیمز',
-    prompt: 'قرآن ویڈیو کے تمام اسلامی تھیمز، قاری اور اردو تراجم دکھاؤ',
-    icon: Icons.palette_outlined,
+    label: 'وائرل تھمب نیل + SEO',
+    prompt: 'اس ویڈیو کا بہترین فریم چن کر وائرل یوٹیوب تھمب نیل بناؤ اور یوٹیوب چیپٹرز و ٹائٹلز بھی بنا دو',
+    icon: Icons.image_outlined,
   ),
   (
-    label: 'خاموشی ہٹائیں',
-    prompt: 'اس ویڈیو سے تمام فالتو خاموشی ہٹا دو',
-    icon: Icons.content_cut,
+    label: 'ملٹی کیم شوٹ ایڈٹ',
+    prompt: 'میری ملٹی کیم ویڈیو شوٹ کو آڈیو سنک کر کے آٹو اسپیکر کٹس اور خاموشی ہٹا کر ایڈٹ کر دو',
+    icon: Icons.videocam_outlined,
+  ),
+];
+
+const List<({String label, String prompt, IconData icon})> _kQuickChipsEn = [
+  (
+    label: '1-Click Full Polish',
+    prompt: 'Run Full Video Polish: clean noise, cut silence & retakes, style C1 captions, enhance color, and add Smart V2 B-Rolls + SFX',
+    icon: Icons.rocket_launch_outlined,
   ),
   (
-    label: 'C1 آٹو کیپشنز',
-    prompt: 'اس ویڈیو کے اردو آٹو کیپشنز C1 پر بنا دو',
-    icon: Icons.subtitles_outlined,
+    label: 'Cut Retakes & Fillers',
+    prompt: 'Detect and cut out repeated retakes, stumbles, and filler words from my video',
+    icon: Icons.auto_fix_high,
   ),
   (
-    label: 'کلر اور آواز بہتر',
-    prompt: 'ویڈیو کا کلر بہتر کرو اور آواز کا بیک گراؤنڈ شور ہٹا دو',
-    icon: Icons.tune,
+    label: 'Smart Auto B-Roll',
+    prompt: 'Transcribe my video and add relevant Stock images with Ken Burns, transparent PNGs, and HyperFrames B-rolls onto V2',
+    icon: Icons.layers_outlined,
   ),
   (
-    label: 'پوڈکاسٹ ایڈٹ',
-    prompt: 'میرا دو کیمروں والا پوڈکاسٹ ایڈٹ کر دو',
-    icon: Icons.podcasts,
+    label: 'Topic-to-Full-Video',
+    prompt: 'Create a 5-scene vertical documentary reel about Honeybees with AI voiceover, Ken Burns visuals, and C1 captions',
+    icon: Icons.movie_filter_outlined,
   ),
   (
-    label: 'تمام ریلز ایکسپورٹ',
-    prompt: 'تمام تیار ریلز ایک ساتھ ایکسپورٹ کر دو',
-    icon: Icons.movie_creation_outlined,
+    label: 'Quran Video (50 Themes)',
+    prompt: 'Search Quran ayat about Patience and build a Medina-theme video with golden word highlight on C1',
+    icon: Icons.auto_awesome,
+  ),
+  (
+    label: 'Viral Thumbnail + SEO',
+    prompt: 'Generate an AI cutout viral thumbnail and YouTube chapters/titles package for this video',
+    icon: Icons.image_outlined,
+  ),
+  (
+    label: 'Multi-Cam Edit',
+    prompt: 'Sync and auto-edit my multi-cam shoot with speaker switching and silence removal',
+    icon: Icons.videocam_outlined,
   ),
 ];
 
@@ -166,9 +345,19 @@ class _AgentPanelState extends State<AgentPanel> {
   String _liveStatus = '';
   Timer? _statusTimer;
 
-  static final _rtlRx = RegExp(r'[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]');
+  static final _rtlRx =
+      RegExp(r'[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]');
 
+  bool get _isUr => _agentLang == 'ur';
   bool _isRtl(String text) => _rtlRx.hasMatch(text);
+  Map<String, String> get _toolLabels =>
+      _isUr ? _kToolLabelsUrdu : _kToolLabelsEn;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAgentPrefsOnce();
+  }
 
   @override
   void dispose() {
@@ -179,6 +368,12 @@ class _AgentPanelState extends State<AgentPanel> {
     _input.dispose();
     _scroll.dispose();
     super.dispose();
+  }
+
+  void _setLanguage(String lang) {
+    if (_agentLang == lang) return;
+    setState(() => _agentLang = lang);
+    _saveAgentPrefs();
   }
 
   void _startStatusPolling(String initial) {
@@ -199,16 +394,30 @@ class _AgentPanelState extends State<AgentPanel> {
     _liveStatus = '';
   }
 
-  // Tap to start recording, tap again to transcribe cleanly into Urdu/English text.
+  /// Toggle live voice dictation. As the user speaks, partial words stream live
+  /// into [_input.text]! Pressing Send at any time finishes & sends in 1 click!
   Future<void> _mic() async {
     try {
       if (!_voice.recording) {
-        await _voice.start();
+        await _voice.start(
+          lang: _agentLang,
+          initialText: _input.text,
+          onLiveText: (liveText) {
+            if (!mounted) return;
+            setState(() {
+              _input.text = liveText;
+              _input.selection =
+                  TextSelection.collapsed(offset: _input.text.length);
+            });
+          },
+        );
         if (mounted) setState(() {});
       } else {
         setState(() {
           _busy = true;
-          _liveStatus = 'آواز کو اردو متن میں بدلا جا رہا ہے...';
+          _liveStatus = _isUr
+              ? 'آخری الفاظ مکمل کیے جا رہے ہیں...'
+              : 'Finishing live dictation...';
         });
         final text = await _voice.stop();
         if (text.isNotEmpty && mounted) {
@@ -217,7 +426,7 @@ class _AgentPanelState extends State<AgentPanel> {
         }
       }
     } catch (e) {
-      _add('model', 'وائس ایرر: $e');
+      _add('model', _isUr ? 'وائس ایرر: $e' : 'Voice error: $e');
     } finally {
       if (mounted) {
         setState(() {
@@ -246,10 +455,52 @@ class _AgentPanelState extends State<AgentPanel> {
     });
   }
 
+  /// Sends message immediately. If the microphone is currently recording,
+  /// automatically stops recording, captures the final spoken words, and sends!
   Future<void> _send([String? overrideText]) async {
-    final text = (overrideText ?? _input.text).trim();
-    if (text.isEmpty || _busy) return;
-    if (overrideText == null) _input.clear();
+    if (_busy) return;
+
+    String text;
+    if (overrideText != null) {
+      if (_voice.recording) await _voice.cancel();
+      text = overrideText.trim();
+    } else if (_voice.recording) {
+      setState(() {
+        _busy = true;
+        _runningTool = false;
+        _liveStatus = _isUr
+            ? 'آواز مکمل کر کے پیغام بھیجا جا رہا ہے...'
+            : 'Finishing voice & sending...';
+      });
+      try {
+        final dictated = (await _voice.stop()).trim();
+        final currentBox = _input.text.trim();
+        text = dictated.isNotEmpty ? dictated : currentBox;
+      } catch (e) {
+        if (mounted) {
+          setState(() {
+            _busy = false;
+            _liveStatus = '';
+          });
+        }
+        _add('model', _isUr ? 'وائس ایرر: $e' : 'Voice error: $e');
+        return;
+      }
+      _input.clear();
+    } else {
+      text = _input.text.trim();
+      if (text.isNotEmpty) _input.clear();
+    }
+
+    if (text.isEmpty) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _liveStatus = '';
+        });
+      }
+      return;
+    }
 
     final word = text.toLowerCase();
     const approveWords = {
@@ -258,6 +509,8 @@ class _AgentPanelState extends State<AgentPanel> {
       'okay',
       'go',
       'do it',
+      'run',
+      'approve',
       'ہاں',
       'جی ہاں',
       'جی',
@@ -275,7 +528,7 @@ class _AgentPanelState extends State<AgentPanel> {
     setState(() {
       _busy = true;
       _runningTool = false;
-      _liveStatus = 'ایجنٹ سوچ رہا ہے...';
+      _liveStatus = _isUr ? 'ایجنٹ سوچ رہا ہے...' : 'Agent is planning...';
     });
     _add('user', text);
 
@@ -286,6 +539,7 @@ class _AgentPanelState extends State<AgentPanel> {
         history: _history.length > 16
             ? _history.sublist(_history.length - 16)
             : _history,
+        lang: _agentLang,
       );
       _pending = plan.actions;
       final runNow = plan.actions.isNotEmpty &&
@@ -295,7 +549,7 @@ class _AgentPanelState extends State<AgentPanel> {
       }
       if (runNow) return _approve();
     } catch (e) {
-      _add('model', 'مسئلہ پیش آیا: $e');
+      _add('model', _isUr ? 'مسئلہ پیش آیا: $e' : 'Error: $e');
     }
     if (mounted) {
       setState(() {
@@ -313,11 +567,12 @@ class _AgentPanelState extends State<AgentPanel> {
       _busy = true;
       _runningTool = true;
     });
-    _startStatusPolling('کام شروع کیا جا رہا ہے...');
+    _startStatusPolling(
+        _isUr ? 'کام شروع کیا جا رہا ہے...' : 'Starting task...');
     try {
       for (var i = 0; i < actions.length; i++) {
         final a = actions[i];
-        final label = _kToolLabelsUrdu[a.tool] ?? a.tool;
+        final label = _toolLabels[a.tool] ?? a.tool;
         if (mounted) {
           setState(() => _liveStatus = '${i + 1}/${actions.length}: $label...');
         }
@@ -327,10 +582,16 @@ class _AgentPanelState extends State<AgentPanel> {
           if (result.trim().isNotEmpty) {
             _add('model', '✓ $label\n$result');
           } else {
-            _add('model', '✓ $label مکمل ہو گیا');
+            _add(
+              'model',
+              _isUr ? '✓ $label مکمل ہو گیا' : '✓ $label completed',
+            );
           }
         } catch (e) {
-          _add('model', '✕ $label ناکام ہوا:\n$e');
+          _add(
+            'model',
+            _isUr ? '✕ $label ناکام ہوا:\n$e' : '✕ $label failed:\n$e',
+          );
           break;
         }
       }
@@ -346,7 +607,7 @@ class _AgentPanelState extends State<AgentPanel> {
   }
 
   String _formatActionPreview(AgentAction a) {
-    final label = _kToolLabelsUrdu[a.tool] ?? a.tool;
+    final label = _toolLabels[a.tool] ?? a.tool;
     if (a.args.isEmpty) return label;
     final compactArgs = a.args.entries
         .map((e) {
@@ -368,13 +629,18 @@ class _AgentPanelState extends State<AgentPanel> {
     const borderCol = Color(0xFF253552);
 
     final screen = MediaQuery.of(context).size;
-    final w = _size.width.clamp(300.0, screen.width - 16).toDouble();
+    final w = _size.width.clamp(320.0, screen.width - 16).toDouble();
     final h = _minimized
         ? 48.0
-        : _size.height.clamp(300.0, screen.height - 16).toDouble();
+        : _size.height.clamp(320.0, screen.height - 16).toDouble();
     final at = _pos ?? Offset(screen.width - w - 16, screen.height - h - 16);
-    final x = at.dx.clamp(8.0, (screen.width - w - 8).clamp(8.0, screen.width)).toDouble();
-    final y = at.dy.clamp(8.0, (screen.height - h - 8).clamp(8.0, screen.height)).toDouble();
+    final x = at.dx
+        .clamp(8.0, (screen.width - w - 8).clamp(8.0, screen.width))
+        .toDouble();
+    final y = at.dy
+        .clamp(8.0, (screen.height - h - 8).clamp(8.0, screen.height))
+        .toDouble();
+    final isRec = _voice.recording;
 
     return Positioned(
       left: x,
@@ -399,26 +665,30 @@ class _AgentPanelState extends State<AgentPanel> {
           clipBehavior: Clip.antiAlias,
           child: Column(
             children: [
-              // ==================== HEADER BAR ====================
+              // ==================== HEADER BAR + LANGUAGE SWITCH ====================
               GestureDetector(
                 behavior: HitTestBehavior.opaque,
-                onPanUpdate: (d) => setState(() => _pos = Offset(x, y) + d.delta),
+                onPanUpdate: (d) =>
+                    setState(() => _pos = Offset(x, y) + d.delta),
                 onPanEnd: (_) => setState(() {
                   if (x < 36) _pos = Offset(8, y);
-                  if (x > screen.width - w - 36) _pos = Offset(screen.width - w - 8, y);
+                  if (x > screen.width - w - 36) {
+                    _pos = Offset(screen.width - w - 8, y);
+                  }
                 }),
                 child: Container(
                   height: 46,
                   padding: const EdgeInsets.symmetric(horizontal: 10),
                   decoration: const BoxDecoration(
                     color: bgHeader,
-                    border: Border(bottom: BorderSide(color: borderCol, width: 1)),
+                    border:
+                        Border(bottom: BorderSide(color: borderCol, width: 1)),
                   ),
                   child: Row(
                     children: [
                       Container(
-                        width: 26,
-                        height: 26,
+                        width: 25,
+                        height: 25,
                         decoration: BoxDecoration(
                           gradient: const LinearGradient(
                             colors: [accent, accentGreen],
@@ -426,29 +696,31 @@ class _AgentPanelState extends State<AgentPanel> {
                           borderRadius: BorderRadius.circular(7),
                         ),
                         child: const Icon(Icons.auto_awesome,
-                            size: 15, color: Colors.white),
+                            size: 14, color: Colors.white),
                       ),
                       const SizedBox(width: 8),
-                      const Expanded(
+                      Expanded(
                         child: Column(
                           mainAxisAlignment: MainAxisAlignment.center,
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
+                            const Text(
                               'FFmpeg Studio AI Agent',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 color: Colors.white,
-                                fontSize: 13,
+                                fontSize: 12.5,
                                 fontWeight: FontWeight.w700,
                               ),
                             ),
                             Text(
-                              'اردو اسسٹنٹ • مکمل ایڈیٹر کنٹرول',
+                              _isUr
+                                  ? 'اردو اسسٹنٹ • مکمل ایڈیٹر کنٹرول'
+                                  : 'AI Assistant • Full Studio Control',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
+                              style: const TextStyle(
                                 color: Color(0xFF94A3B8),
                                 fontSize: 10,
                               ),
@@ -456,32 +728,56 @@ class _AgentPanelState extends State<AgentPanel> {
                           ],
                         ),
                       ),
+                      // Language Toggle Pill: اردو | EN
+                      Container(
+                        height: 24,
+                        padding: const EdgeInsets.all(2),
+                        decoration: BoxDecoration(
+                          color: bgSurface,
+                          borderRadius: BorderRadius.circular(7),
+                          border: Border.all(color: borderCol),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _buildLangBtn('اردو', 'ur', accent),
+                            _buildLangBtn('EN', 'en', accent),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 4),
                       if (_history.isNotEmpty && !_minimized)
                         IconButton(
-                          tooltip: 'چیٹ صاف کریں',
+                          tooltip: _isUr ? 'چیٹ صاف کریں' : 'Clear chat',
                           padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                          constraints:
+                              const BoxConstraints(minWidth: 28, minHeight: 28),
                           icon: const Icon(Icons.delete_sweep_outlined,
-                              size: 17, color: Color(0xFF94A3B8)),
+                              size: 16, color: Color(0xFF94A3B8)),
                           onPressed: _busy ? null : _clearChat,
                         ),
                       IconButton(
-                        tooltip: _minimized ? 'کھولیں' : 'چھوٹا کریں',
+                        tooltip: _minimized
+                            ? (_isUr ? 'کھولیں' : 'Expand')
+                            : (_isUr ? 'چھوٹا کریں' : 'Minimize'),
                         padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                        constraints:
+                            const BoxConstraints(minWidth: 28, minHeight: 28),
                         icon: Icon(
                           _minimized ? Icons.open_in_full : Icons.minimize,
-                          size: 16,
+                          size: 15,
                           color: const Color(0xFF94A3B8),
                         ),
-                        onPressed: () => setState(() => _minimized = !_minimized),
+                        onPressed: () =>
+                            setState(() => _minimized = !_minimized),
                       ),
                       IconButton(
-                        tooltip: 'بند کریں',
+                        tooltip: _isUr ? 'بند کریں' : 'Close',
                         padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                        constraints:
+                            const BoxConstraints(minWidth: 28, minHeight: 28),
                         icon: const Icon(Icons.close,
-                            size: 17, color: Color(0xFF94A3B8)),
+                            size: 16, color: Color(0xFF94A3B8)),
                         onPressed: widget.onClose,
                       ),
                     ],
@@ -518,8 +814,10 @@ class _AgentPanelState extends State<AgentPanel> {
                                   borderRadius: BorderRadius.only(
                                     topLeft: const Radius.circular(12),
                                     topRight: const Radius.circular(12),
-                                    bottomLeft: Radius.circular(isUser ? 12 : 3),
-                                    bottomRight: Radius.circular(isUser ? 3 : 12),
+                                    bottomLeft:
+                                        Radius.circular(isUser ? 12 : 3),
+                                    bottomRight:
+                                        Radius.circular(isUser ? 3 : 12),
                                   ),
                                   border: Border.all(
                                     color: isUser
@@ -550,7 +848,8 @@ class _AgentPanelState extends State<AgentPanel> {
                 if (_busy)
                   Container(
                     width: double.infinity,
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
                     decoration: const BoxDecoration(
                       color: Color(0xFF101B2E),
                       border: Border(top: BorderSide(color: borderCol)),
@@ -572,7 +871,9 @@ class _AgentPanelState extends State<AgentPanel> {
                             Expanded(
                               child: Text(
                                 _liveStatus.isEmpty
-                                    ? 'پروسیسنگ جاری ہے...'
+                                    ? (_isUr
+                                        ? 'پروسیسنگ جاری ہے...'
+                                        : 'Processing...')
                                     : _liveStatus,
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
@@ -589,15 +890,22 @@ class _AgentPanelState extends State<AgentPanel> {
                               TextButton.icon(
                                 style: TextButton.styleFrom(
                                   foregroundColor: const Color(0xFFF87171),
-                                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                                  padding:
+                                      const EdgeInsets.symmetric(horizontal: 8),
                                   minimumSize: const Size(0, 28),
                                 ),
                                 onPressed: () {
                                   widget.onCancel?.call();
-                                  setState(() => _liveStatus = 'روکا جا رہا ہے...');
+                                  setState(() => _liveStatus = _isUr
+                                      ? 'روکا جا رہا ہے...'
+                                      : 'Stopping...');
                                 },
-                                icon: const Icon(Icons.stop_circle_outlined, size: 15),
-                                label: const Text('روکیں', style: TextStyle(fontSize: 12)),
+                                icon: const Icon(Icons.stop_circle_outlined,
+                                    size: 15),
+                                label: Text(
+                                  _isUr ? 'روکیں' : 'Stop',
+                                  style: const TextStyle(fontSize: 12),
+                                ),
                               ),
                           ],
                         ),
@@ -625,10 +933,13 @@ class _AgentPanelState extends State<AgentPanel> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        const Text(
-                          'اجازت درکار ہے (یہ کام چلائے جائیں گے):',
-                          textDirection: TextDirection.rtl,
-                          style: TextStyle(
+                        Text(
+                          _isUr
+                              ? 'اجازت درکار ہے (یہ کام چلائے جائیں گے):'
+                              : 'Approval required (actions to run):',
+                          textDirection:
+                              _isUr ? TextDirection.rtl : TextDirection.ltr,
+                          style: const TextStyle(
                             color: Color(0xFF67E8F9),
                             fontSize: 12,
                             fontWeight: FontWeight.w700,
@@ -640,7 +951,8 @@ class _AgentPanelState extends State<AgentPanel> {
                             padding: const EdgeInsets.symmetric(vertical: 2),
                             child: Text(
                               '• ${_formatActionPreview(a)}',
-                              textDirection: TextDirection.rtl,
+                              textDirection:
+                                  _isUr ? TextDirection.rtl : TextDirection.ltr,
                               style: const TextStyle(
                                 color: Color(0xFFE2E8F0),
                                 fontSize: 12,
@@ -657,7 +969,7 @@ class _AgentPanelState extends State<AgentPanel> {
                               style: TextButton.styleFrom(
                                 foregroundColor: const Color(0xFF94A3B8),
                               ),
-                              child: const Text('منسوخ'),
+                              child: Text(_isUr ? 'منسوخ' : 'Cancel'),
                             ),
                             const SizedBox(width: 6),
                             FilledButton.icon(
@@ -668,8 +980,11 @@ class _AgentPanelState extends State<AgentPanel> {
                                 padding: const EdgeInsets.symmetric(
                                     horizontal: 14, vertical: 8),
                               ),
-                              icon: const Icon(Icons.play_arrow_rounded, size: 18),
-                              label: const Text('منظور کریں اور چلائیں'),
+                              icon: const Icon(Icons.play_arrow_rounded,
+                                  size: 18),
+                              label: Text(_isUr
+                                  ? 'منظور کریں اور چلائیں'
+                                  : 'Approve & Run'),
                             ),
                           ],
                         ),
@@ -677,38 +992,46 @@ class _AgentPanelState extends State<AgentPanel> {
                     ),
                   ),
 
-                // ==================== VOICE RECORDING BANNER ====================
-                if (_voice.recording)
+                // ==================== LIVE VOICE DICTATION BANNER ====================
+                if (isRec)
                   Container(
                     width: double.infinity,
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    color: const Color(0xFF450A0A),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    color: const Color(0xFF3B0A14),
                     child: Row(
                       children: [
-                        const Icon(Icons.fiber_manual_record,
-                            color: Color(0xFFEF4444), size: 14),
-                        const SizedBox(width: 8),
-                        const Expanded(
+                        const Icon(Icons.graphic_eq_rounded,
+                            color: Color(0xFFFB7185), size: 15),
+                        const SizedBox(width: 7),
+                        Expanded(
                           child: Text(
-                            'آواز ریکارڈ ہو رہی ہے... ختم کرنے پر مائیک بٹن دبائیں',
-                            textDirection: TextDirection.rtl,
-                            style: TextStyle(color: Colors.white, fontSize: 12),
+                            _isUr
+                                ? 'لائیو سن رہا ہوں... بولتے جائیں اور سیدھا Send دبا دیں!'
+                                : 'Listening live... speak & press Send directly!',
+                            textDirection:
+                                _isUr ? TextDirection.rtl : TextDirection.ltr,
+                            style: const TextStyle(
+                                color: Color(0xFFFFE4E6), fontSize: 11.5),
                           ),
                         ),
                         TextButton(
                           onPressed: _cancelVoice,
                           style: TextButton.styleFrom(
-                            foregroundColor: const Color(0xFFFCA5A5),
-                            minimumSize: const Size(0, 26),
+                            foregroundColor: const Color(0xFFFDA4AF),
+                            minimumSize: const Size(0, 24),
                             padding: const EdgeInsets.symmetric(horizontal: 6),
                           ),
-                          child: const Text('کینسل', style: TextStyle(fontSize: 11)),
+                          child: Text(
+                            _isUr ? 'کینسل' : 'Cancel',
+                            style: const TextStyle(fontSize: 11),
+                          ),
                         ),
                       ],
                     ),
                   ),
 
-                // ==================== INPUT BAR ====================
+                // ==================== INPUT BAR (LIVE DICTATION + 1-CLICK SEND) ====================
                 Container(
                   padding: const EdgeInsets.fromLTRB(8, 6, 8, 2),
                   decoration: const BoxDecoration(
@@ -718,12 +1041,14 @@ class _AgentPanelState extends State<AgentPanel> {
                   child: Row(
                     children: [
                       IconButton(
-                        tooltip: _voice.recording ? 'ریکارڈنگ بند کریں' : 'اردو میں بولیں',
+                        tooltip: isRec
+                            ? (_isUr
+                                ? 'صرف ریکارڈنگ روکیں (یا سیدھا Send دبائیں)'
+                                : 'Pause mic (or press Send directly)')
+                            : (_isUr ? 'بول کر لکھیں' : 'Live voice dictation'),
                         icon: Icon(
-                          _voice.recording ? Icons.stop_circle : Icons.mic_none_rounded,
-                          color: _voice.recording
-                              ? const Color(0xFFEF4444)
-                              : accent,
+                          isRec ? Icons.pause_circle_filled : Icons.mic_none_rounded,
+                          color: isRec ? const Color(0xFFFB7185) : accent,
                           size: 22,
                         ),
                         onPressed: _busy ? null : _mic,
@@ -732,17 +1057,31 @@ class _AgentPanelState extends State<AgentPanel> {
                         child: TextField(
                           controller: _input,
                           enabled: !_busy,
-                          textDirection: _input.text.isEmpty || _isRtl(_input.text)
-                              ? TextDirection.rtl
-                              : TextDirection.ltr,
-                          style: const TextStyle(color: Colors.white, fontSize: 13.5),
+                          textDirection: _input.text.isEmpty
+                              ? (_isUr ? TextDirection.rtl : TextDirection.ltr)
+                              : (_isRtl(_input.text)
+                                  ? TextDirection.rtl
+                                  : TextDirection.ltr),
+                          style: const TextStyle(
+                              color: Colors.white, fontSize: 13.5),
                           onChanged: (_) => setState(() {}),
                           onSubmitted: (_) => _send(),
                           decoration: InputDecoration(
-                            hintText: 'اردو میں حکم لکھیں یا بولیں...',
-                            hintTextDirection: TextDirection.rtl,
-                            hintStyle: const TextStyle(
-                                color: Color(0xFF64748B), fontSize: 13),
+                            hintText: isRec
+                                ? (_isUr
+                                    ? 'بولتے جائیں، الفاظ یہاں لکھے جا رہے ہیں...'
+                                    : 'Speak now, words appear here live...')
+                                : (_isUr
+                                    ? 'اردو میں بولیں یا لکھیں...'
+                                    : 'Speak or type an editing command...'),
+                            hintTextDirection:
+                                _isUr ? TextDirection.rtl : TextDirection.ltr,
+                            hintStyle: TextStyle(
+                              color: isRec
+                                  ? const Color(0xFFFDA4AF)
+                                  : const Color(0xFF64748B),
+                              fontSize: 12.5,
+                            ),
                             isDense: true,
                             contentPadding: const EdgeInsets.symmetric(
                                 horizontal: 12, vertical: 10),
@@ -750,23 +1089,43 @@ class _AgentPanelState extends State<AgentPanel> {
                             fillColor: bgSurface,
                             border: OutlineInputBorder(
                               borderRadius: BorderRadius.circular(10),
-                              borderSide: const BorderSide(color: borderCol),
+                              borderSide: BorderSide(
+                                color: isRec
+                                    ? const Color(0xFFFB7185)
+                                    : borderCol,
+                              ),
                             ),
                             enabledBorder: OutlineInputBorder(
                               borderRadius: BorderRadius.circular(10),
-                              borderSide: const BorderSide(color: borderCol),
+                              borderSide: BorderSide(
+                                color: isRec
+                                    ? const Color(0xFFFB7185)
+                                    : borderCol,
+                              ),
                             ),
                             focusedBorder: OutlineInputBorder(
                               borderRadius: BorderRadius.circular(10),
-                              borderSide: const BorderSide(color: accent, width: 1.3),
+                              borderSide: BorderSide(
+                                color: isRec ? const Color(0xFFFB7185) : accent,
+                                width: 1.3,
+                              ),
                             ),
                           ),
                         ),
                       ),
                       const SizedBox(width: 4),
+                      // Send works BOTH normally AND while live recording!
                       IconButton(
-                        tooltip: 'بھیجیں',
-                        icon: const Icon(Icons.send_rounded, color: accent, size: 20),
+                        tooltip: isRec
+                            ? (_isUr
+                                ? 'ریکارڈنگ مکمل کر کے فوراً بھیجیں'
+                                : 'Finish voice & send immediately')
+                            : (_isUr ? 'بھیجیں' : 'Send'),
+                        icon: Icon(
+                          Icons.send_rounded,
+                          color: isRec ? accentGreen : accent,
+                          size: 21,
+                        ),
                         onPressed: _busy ? null : () => _send(),
                       ),
                     ],
@@ -782,9 +1141,13 @@ class _AgentPanelState extends State<AgentPanel> {
                     cursor: SystemMouseCursors.resizeDownLeft,
                     child: GestureDetector(
                       onPanUpdate: (d) => setState(() {
-                        final nw = (w - d.delta.dx).clamp(300.0, x + w).toDouble();
+                        final nw =
+                            (w - d.delta.dx).clamp(320.0, x + w).toDouble();
                         _pos = Offset(x + w - nw, y);
-                        _size = Size(nw, (h + d.delta.dy).clamp(300.0, screen.height - 24));
+                        _size = Size(
+                          nw,
+                          (h + d.delta.dy).clamp(320.0, screen.height - 24),
+                        );
                       }),
                       child: const Padding(
                         padding: EdgeInsets.all(2),
@@ -802,7 +1165,32 @@ class _AgentPanelState extends State<AgentPanel> {
     );
   }
 
+  Widget _buildLangBtn(String label, String code, Color accent) {
+    final active = _agentLang == code;
+    return InkWell(
+      onTap: () => _setLanguage(code),
+      borderRadius: BorderRadius.circular(5),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+        decoration: BoxDecoration(
+          color: active ? accent : Colors.transparent,
+          borderRadius: BorderRadius.circular(5),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: active ? const Color(0xFF041019) : const Color(0xFF94A3B8),
+            fontSize: 10.5,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildWelcomeEmptyState(Color bgCard, Color borderCol, Color accent) {
+    final chips = _isUr ? _kQuickChipsUr : _kQuickChipsEn;
+    final dir = _isUr ? TextDirection.rtl : TextDirection.ltr;
     return SingleChildScrollView(
       padding: const EdgeInsets.all(14),
       child: Column(
@@ -815,36 +1203,41 @@ class _AgentPanelState extends State<AgentPanel> {
               borderRadius: BorderRadius.circular(12),
               border: Border.all(color: borderCol),
             ),
-            child: const Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
+            child: Column(
+              crossAxisAlignment:
+                  _isUr ? CrossAxisAlignment.end : CrossAxisAlignment.start,
               children: [
                 Text(
-                  'السلام علیکم! میں آپ کا ویڈیو ایڈیٹنگ ایجنٹ ہوں 🎬',
-                  textDirection: TextDirection.rtl,
-                  style: TextStyle(
+                  _isUr
+                      ? 'السلام علیکم! میں آپ کا ویڈیو ایڈیٹنگ ایجنٹ ہوں 🎬'
+                      : 'Hi! I am your FFmpeg Studio AI Editor 🎬',
+                  textDirection: dir,
+                  style: const TextStyle(
                     color: Colors.white,
                     fontSize: 14,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
-                SizedBox(height: 6),
+                const SizedBox(height: 6),
                 Text(
-                  'مجھے اردو میں لکھیں یا مائیک سے بولیں — میں ویڈیو کٹنگ، خاموشی ہٹانے، C1 کیپشنز، فونٹس، کلر گریڈنگ، 50 اسلامی تھیمز والی قرآن ویڈیو، 5 ریلز اور پوڈکاسٹ ایڈیٹنگ سب خود کر سکتا ہوں۔',
-                  textDirection: TextDirection.rtl,
-                  style: TextStyle(
+                  _isUr
+                      ? 'مائیک دبا کر بولتے جائیں (الفاظ ساتھ ساتھ لکھے جائیں گے) اور سیدھا Send دبا دیں! میں آٹو B-Rolls (Stock + Ken Burns + PNG + HyperFrames)، تصاویر ایڈ/ایڈٹ، ملٹی کیم شوٹ، C1 کیپشنز، 50 اسلامی تھیمز والی قرآن ویڈیو اور مکمل ویڈیو ایڈیٹنگ خود کر سکتا ہوں۔'
+                      : 'Tap the mic, speak live (words stream as you talk), and hit Send directly! I can create Smart Auto B-Rolls (Stock + Ken Burns + PNG + HyperFrames), add/edit images, edit multi-cam shoots, style C1 captions, build Quran videos (50 Islamic themes), and run every studio tool.',
+                  textDirection: dir,
+                  style: const TextStyle(
                     color: Color(0xFF94A3B8),
-                    fontSize: 12.5,
-                    height: 1.55,
+                    fontSize: 12.3,
+                    height: 1.5,
                   ),
                 ),
               ],
             ),
           ),
           const SizedBox(height: 12),
-          const Text(
-            'فوری کمانڈز:',
-            textDirection: TextDirection.rtl,
-            style: TextStyle(
+          Text(
+            _isUr ? 'فوری کمانڈز:' : 'Quick Actions:',
+            textDirection: dir,
+            style: const TextStyle(
               color: Color(0xFF94A3B8),
               fontSize: 11.5,
               fontWeight: FontWeight.w600,
@@ -852,16 +1245,17 @@ class _AgentPanelState extends State<AgentPanel> {
           ),
           const SizedBox(height: 8),
           Wrap(
-            alignment: WrapAlignment.end,
+            alignment: _isUr ? WrapAlignment.end : WrapAlignment.start,
             spacing: 6,
             runSpacing: 6,
             children: [
-              for (final chip in _kQuickChips)
+              for (final chip in chips)
                 InkWell(
                   onTap: () => _send(chip.prompt),
                   borderRadius: BorderRadius.circular(20),
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
                     decoration: BoxDecoration(
                       color: bgCard,
                       borderRadius: BorderRadius.circular(20),
@@ -869,18 +1263,30 @@ class _AgentPanelState extends State<AgentPanel> {
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          chip.label,
-                          textDirection: TextDirection.rtl,
-                          style: const TextStyle(
-                            color: Color(0xFFE2E8F0),
-                            fontSize: 12,
-                          ),
-                        ),
-                        const SizedBox(width: 5),
-                        Icon(chip.icon, size: 14, color: accent),
-                      ],
+                      children: _isUr
+                          ? [
+                              Text(
+                                chip.label,
+                                textDirection: TextDirection.rtl,
+                                style: const TextStyle(
+                                  color: Color(0xFFE2E8F0),
+                                  fontSize: 12,
+                                ),
+                              ),
+                              const SizedBox(width: 5),
+                              Icon(chip.icon, size: 14, color: accent),
+                            ]
+                          : [
+                              Icon(chip.icon, size: 14, color: accent),
+                              const SizedBox(width: 5),
+                              Text(
+                                chip.label,
+                                style: const TextStyle(
+                                  color: Color(0xFFE2E8F0),
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
                     ),
                   ),
                 ),
