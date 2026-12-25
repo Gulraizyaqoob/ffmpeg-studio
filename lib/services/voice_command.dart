@@ -1,14 +1,28 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
 import 'ai_tools_service.dart';
 import 'ffmpeg_service.dart';
 
-/// Records the user's microphone with FFmpeg, then Gemini transcribes it cleanly
-/// in Urdu script (never Hindi/Devanagari) or English.
+/// Live streaming microphone dictation with FFmpeg segment capture + fast Gemini Flash.
+/// Streams partial text into the input field every ~2.5s as the user speaks,
+/// and supports 1-click "Send while recording" without pressing Stop first.
 class VoiceCommand {
   Process? _proc;
-  String? _activePath;
-  bool get recording => _proc != null;
+  Directory? _sessionDir;
+  Timer? _pollTimer;
+  String _lang = 'ur';
+  String _basePrefix = '';
+  final List<String> _spokenParts = [];
+  final List<File> _pendingFiles = [];
+  final Set<String> _queuedPaths = {};
+  Future<void>? _workerFuture;
+  bool _stopping = false;
+  void Function(String liveText)? _onLiveText;
+
+  bool get recording => _proc != null && !_stopping;
 
   /// Lists available DirectShow audio input devices on Windows.
   static Future<List<String>> listMicrophones() async {
@@ -26,7 +40,6 @@ class VoiceCommand {
     return mics;
   }
 
-  /// Picks the best real microphone (avoids Stereo Mix / virtual loopback if another exists).
   static String? _pickBestMic(List<String> mics) {
     if (mics.isEmpty) return null;
     for (final m in mics) {
@@ -41,18 +54,44 @@ class VoiceCommand {
     return mics.first;
   }
 
-  Future<void> start({String? preferredMic}) async {
+  String _composeFullText() {
+    final spoken = _spokenParts.where((s) => s.trim().isNotEmpty).join(' ').trim();
+    if (_basePrefix.isEmpty) return spoken;
+    if (spoken.isEmpty) return _basePrefix;
+    return '$_basePrefix $spoken';
+  }
+
+  /// Starts continuous live dictation. Calls [onLiveText] as each spoken phrase arrives.
+  Future<void> start({
+    String lang = 'ur',
+    String initialText = '',
+    String? preferredMic,
+    void Function(String liveText)? onLiveText,
+  }) async {
     if (_proc != null) await cancel();
     final mics = await listMicrophones();
     final mic = (preferredMic != null && mics.contains(preferredMic))
         ? preferredMic
         : _pickBestMic(mics);
     if (mic == null) {
-      throw Exception('کوئی مائیکروفون نہیں ملا (No microphone found)');
+      throw Exception(lang == 'en'
+          ? 'No microphone found on this computer.'
+          : 'کوئی مائیکروفون نہیں ملا');
     }
-    final path =
-        '${Directory.systemTemp.path}/agent_voice_${DateTime.now().millisecondsSinceEpoch}.wav';
-    _activePath = path;
+
+    _lang = lang;
+    _basePrefix = initialText.trim();
+    _spokenParts.clear();
+    _pendingFiles.clear();
+    _queuedPaths.clear();
+    _stopping = false;
+    _onLiveText = onLiveText;
+
+    final dir = await Directory(
+      '${Directory.systemTemp.path}/agent_voice_live_${DateTime.now().millisecondsSinceEpoch}',
+    ).create(recursive: true);
+    _sessionDir = dir;
+
     _proc = await Process.start(
       FFmpegService.ffmpegPath,
       [
@@ -62,21 +101,138 @@ class VoiceCommand {
         '-i',
         'audio=$mic',
         '-t',
-        '60',
+        '180',
         '-ac',
         '1',
         '-ar',
         '16000',
         '-c:a',
         'pcm_s16le',
-        path,
+        '-f',
+        'segment',
+        '-segment_time',
+        '2.4',
+        '-reset_timestamps',
+        '1',
+        '${dir.path}/chunk_%04d.wav',
       ],
     );
     _proc!.stderr.drain<void>();
     _proc!.stdout.drain<void>();
+
+    _pollTimer = Timer.periodic(const Duration(milliseconds: 350), (_) {
+      _collectCompletedChunks(includeLast: false);
+    });
+  }
+
+  void _collectCompletedChunks({required bool includeLast}) {
+    final dir = _sessionDir;
+    if (dir == null || !dir.existsSync()) return;
+    final files = dir
+        .listSync()
+        .whereType<File>()
+        .where((f) => f.path.endsWith('.wav'))
+        .toList()
+      ..sort((a, b) => a.path.compareTo(b.path));
+    if (files.isEmpty) return;
+
+    final limit = includeLast ? files.length : files.length - 1;
+    for (var i = 0; i < limit; i++) {
+      final f = files[i];
+      if (_queuedPaths.add(f.path)) {
+        _pendingFiles.add(f);
+      }
+    }
+    if (_pendingFiles.isNotEmpty && _workerFuture == null) {
+      _workerFuture = _drainQueue();
+    }
+  }
+
+  Future<void> _drainQueue() async {
+    try {
+      while (_pendingFiles.isNotEmpty) {
+        final f = _pendingFiles.removeAt(0);
+        try {
+          if (!f.existsSync()) continue;
+          final bytes = await f.readAsBytes();
+          if (!_hasSpeechEnergyPcm16(bytes)) continue;
+          final chunkText = await _transcribeChunk(bytes);
+          if (chunkText.isNotEmpty) {
+            _spokenParts.add(chunkText);
+            _onLiveText?.call(_composeFullText());
+          }
+        } catch (_) {
+          // Ignore transient chunk error during live streaming so dictation continues smoothly.
+        }
+      }
+    } finally {
+      _workerFuture = null;
+      if (_pendingFiles.isNotEmpty) {
+        _workerFuture = _drainQueue();
+      }
+    }
+  }
+
+  /// Fast 0ms pure-Dart PCM16 energy gate so room silence never triggers API calls.
+  static bool _hasSpeechEnergyPcm16(Uint8List wavBytes) {
+    if (wavBytes.length < 1600) return false; // < ~0.05s
+    const headerOffset = 44;
+    final bd = ByteData.sublistView(wavBytes);
+    var sumSq = 0.0;
+    var peak = 0;
+    var samples = 0;
+    for (var pos = headerOffset; pos + 1 < wavBytes.length; pos += 4) {
+      final s = bd.getInt16(pos, Endian.little).abs();
+      if (s > peak) peak = s;
+      sumSq += s * s;
+      samples++;
+    }
+    if (samples == 0) return false;
+    final rms = math.sqrt(sumSq / samples);
+    return rms > 175.0 || peak > 1100;
+  }
+
+  Future<String> _transcribeChunk(Uint8List wavBytes) async {
+    final contextTail = _spokenParts.isEmpty
+        ? ''
+        : 'Previous words spoken just before this clip: "${_spokenParts.last}" (do NOT repeat previous words; transcribe ONLY new words in this audio clip).';
+    final langRule = _lang == 'en'
+        ? 'Write in clean English (if the speaker speaks Urdu, you may write English or Urdu script, NEVER Hindi/Devanagari).'
+        : 'If spoken in Urdu, ALWAYS write in Urdu script (اردو رسم الخط / Nastaliq Arabic letters). NEVER use Hindi or Devanagari script! Technical terms (9:16, C1, B-Roll, PNG, Ken Burns, LUT, MP4) may stay in English.';
+
+    final raw = await AiToolsService.agentGemini({
+      'contents': [
+        {
+          'parts': [
+            {
+              'text': 'Transcribe this short live voice-dictation audio clip for a video editor.\n'
+                  '$langRule\n'
+                  '$contextTail\n'
+                  'If the clip has ONLY silence, breathing, or background noise with no clear words, return an empty string "".\n'
+                  'Output ONLY the transcribed words, no quotes or extra text.'
+            },
+            {
+              'inlineData': {
+                'mimeType': 'audio/wav',
+                'data': base64Encode(wavBytes),
+              }
+            },
+          ]
+        }
+      ],
+      'generationConfig': {'temperature': 0.0},
+    });
+    final cleaned = raw.trim().replaceAll(RegExp(r'^["\s]+|["\s]+$'), '');
+    if (cleaned == '""' || cleaned == "''") return '';
+    return cleaned;
   }
 
   Future<void> cancel() async {
+    _stopping = true;
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _onLiveText = null;
+    _pendingFiles.clear();
     final p = _proc;
     _proc = null;
     if (p != null) {
@@ -92,70 +248,54 @@ class VoiceCommand {
         } catch (_) {}
       }
     }
-    _cleanupFile();
+    _cleanupDir();
+    _stopping = false;
   }
 
-  void _cleanupFile() {
-    final path = _activePath;
-    _activePath = null;
-    if (path != null) {
-      try {
-        final f = File(path);
-        if (f.existsSync()) f.deleteSync();
-      } catch (_) {}
-    }
-  }
-
+  /// Stops recording, flushes and transcribes the final tail audio chunk,
+  /// and returns the complete dictated text (ready for immediate 1-click Send!).
   Future<String> stop() async {
     final p = _proc;
-    final path = _activePath;
+    if (p == null) return _composeFullText();
+    _stopping = true;
+    _pollTimer?.cancel();
+    _pollTimer = null;
     _proc = null;
-    if (p == null || path == null) return '';
 
     try {
       p.stdin.write('q');
       await p.stdin.flush();
     } catch (_) {}
     try {
-      await p.exitCode.timeout(const Duration(seconds: 4));
+      await p.exitCode.timeout(const Duration(seconds: 3));
     } catch (_) {
       try {
         p.kill();
       } catch (_) {}
     }
 
-    final file = File(path);
     try {
-      if (!file.existsSync() || await file.length() < 1200) {
-        throw Exception('آواز ریکارڈ نہیں ہو سکی، دوبارہ بولیں');
+      _collectCompletedChunks(includeLast: true);
+      while (_workerFuture != null) {
+        await _workerFuture;
       }
-      final bytes = await file.readAsBytes();
-      final text = await AiToolsService.agentGemini({
-        'contents': [
-          {
-            'parts': [
-              {
-                'text':
-                    'Transcribe this spoken video-editing command accurately.\n'
-                        'RULES:\n'
-                        '1. If spoken in Urdu, ALWAYS write in Urdu script (اردو رسم الخط / Nastaliq Arabic letters). NEVER use Hindi/Devanagari script!\n'
-                        '2. Technical video terms or numbers (like 9:16, 1080p, C1, LUT, MP4, zoom, reel) can stay in English/digits.\n'
-                        '3. Return ONLY the clean transcribed text, no quotes or extra explanation.'
-              },
-              {
-                'inlineData': {
-                  'mimeType': 'audio/wav',
-                  'data': base64Encode(bytes),
-                }
-              },
-            ]
-          }
-        ],
-        'generationConfig': {'temperature': 0.0},
-      });
-      return text.trim();
+      final finalText = _composeFullText();
+      _onLiveText?.call(finalText);
+      return finalText;
     } finally {
-      _cleanupFile();
+      _onLiveText = null;
+      _cleanupDir();
+      _stopping = false;
+    }
+  }
+
+  void _cleanupDir() {
+    final dir = _sessionDir;
+    _sessionDir = null;
+    if (dir != null) {
+      try {
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      } catch (_) {}
     }
   }
 }
