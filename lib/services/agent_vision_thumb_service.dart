@@ -65,7 +65,7 @@ class AgentVisionThumbService {
       final sampledTimes = <double>[];
 
       for (var i = 0; i < count; i++) {
-        final t = (i * step + step * 0.35).clamp(0.1, math.max(0.2, dur - 0.3));
+        final t = (i * step + step * 0.35).clamp(0.1, math.max(0.2, dur - 0.3)).toDouble();
         sampledTimes.add(t);
         onStatus?.call('Vision AI: sampling frame ${i + 1}/$count (${t.toStringAsFixed(1)}s)...');
         final jpg = File('${tempDir.path}/f_$i.jpg');
@@ -293,6 +293,7 @@ window.__timelines['main'] = tl;
       height: h,
       fps: 2,
       namePrefix: 'thumb_render',
+      onProgress: (msg, _) => onStatus?.call(msg),
     );
 
     final finalPng = p.join(outDir.path, 'thumbnail_$stamp.png');

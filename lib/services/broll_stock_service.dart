@@ -232,15 +232,15 @@ class BrollStockService {
     }
 
     // Fallback to stock photo + AI background cutout if no PNG found directly
-    downloaded ??= await fetchStockImage(cleanQ);
+    var result = downloaded ?? await fetchStockImage(cleanQ);
 
-    if (autoCutoutFallback && !_pngHasAlphaChannel(downloaded)) {
+    if (autoCutoutFallback && !_pngHasAlphaChannel(result)) {
       try {
         onStatus?.call('Removing background for transparent PNG "$cleanQ"...');
-        downloaded = await AiToolsService.removeImageBackground(downloaded);
+        result = await AiToolsService.removeImageBackground(result);
       } catch (_) {}
     }
-    return downloaded;
+    return result;
   }
 
   /// Checks PNG IHDR colorType byte (6 = RGBA, 4 = Grayscale+Alpha, or tRNS chunk) in 0ms!
