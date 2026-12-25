@@ -181,6 +181,10 @@ extension _ImageEditorStudioLayersPanel on _ImageEditorStudioState {
   }
 
   Widget _buildPhotoshopLayersPanel(StudioThemePalette th) {
+    if (_layerRowKeys.length > _layers.length + 32) {
+      final activeIds = _layers.map((l) => l.id).toSet();
+      _layerRowKeys.removeWhere((id, _) => !activeIds.contains(id));
+    }
     final sel = _selectedLayer;
     final displayRows = _buildVisibleLayerDisplayRows();
     final selCount = _selectedLayerIds.isNotEmpty
@@ -1184,6 +1188,7 @@ extension _ImageEditorStudioLayersPanel on _ImageEditorStudioState {
                                       : 'Mask Unlinked (Click to Re-Link)',
                                   child: InkWell(
                                     onTap: () {
+                                      _pushUndo('Toggle Mask Link');
                                       _set(() {
                                         l.maskLinked = !l.maskLinked;
                                         _statusText = l.maskLinked
@@ -1420,7 +1425,7 @@ extension _ImageEditorStudioLayersPanel on _ImageEditorStudioState {
                                               Text(
                                                 isGroup
                                                     ? 'Group ($childCount) • ${(l.opacity * 100).round()}%'
-                                                    : '${l.type[0].toUpperCase()}${l.type.substring(1)}${l.clippedToBelow ? " • Clipped" : ""}${l.hasMask ? " • Mask" : ""} • ${(l.opacity * 100).round()}%',
+                                                    : '${l.type.isEmpty ? "Layer" : "${l.type[0].toUpperCase()}${l.type.substring(1)}"}${l.clippedToBelow ? " • Clipped" : ""}${l.hasMask ? " • Mask" : ""} • ${(l.opacity * 100).round()}%',
                                                 maxLines: 1,
                                                 overflow: TextOverflow.ellipsis,
                                                 style: TextStyle(

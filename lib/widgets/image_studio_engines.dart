@@ -150,6 +150,21 @@ class _PsEditableNumericBoxState extends State<_PsEditableNumericBox> {
   }
 
   @override
+  void didUpdateWidget(covariant _PsEditableNumericBox oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.resetValue == null &&
+        (oldWidget.min != widget.min ||
+            oldWidget.max != widget.max ||
+            oldWidget.suffix != widget.suffix)) {
+      _capturedInitialValue = widget.value.clamp(widget.min, widget.max);
+      if (_editing) {
+        _cancelled = true;
+        _editing = false;
+      }
+    }
+  }
+
+  @override
   void dispose() {
     _focus.removeListener(_onFocusChange);
     _focus.dispose();
@@ -1947,6 +1962,7 @@ class _PsCircularSealRenderer {
           textDirection: TextDirection.ltr,
         )..layout();
         tp.paint(c, Offset(-tp.width * 0.5, -tp.height * 0.5));
+        tp.dispose();
         c.restore();
       }
     }
@@ -1969,6 +1985,7 @@ class _PsCircularSealRenderer {
         textDirection: TextDirection.ltr,
       )..layout(maxWidth: maxW > 0 ? maxW : innerR * 1.8);
       tp.paint(c, Offset(p.dx - tp.width * 0.5, p.dy - tp.height * 0.5));
+      tp.dispose();
     }
 
     void drawMiniStar(Offset pt, double r, Color col) {
@@ -2381,10 +2398,11 @@ class _PsProStudioFxEngine {
       double bgR = 0, bgG = 0, bgB = 0;
       int bgCnt = 0;
       for (int i = 0; i < bgBytes.length; i += 4) {
-        if (bgBytes[i + 3] < 20) continue;
-        bgR += bgBytes[i];
-        bgG += bgBytes[i + 1];
-        bgB += bgBytes[i + 2];
+        final a = bgBytes[i + 3];
+        if (a < 20) continue;
+        bgR += (bgBytes[i] * 255) / a;
+        bgG += (bgBytes[i + 1] * 255) / a;
+        bgB += (bgBytes[i + 2] * 255) / a;
         bgCnt++;
       }
       if (bgCnt == 0) return fgBytes;
@@ -2395,10 +2413,11 @@ class _PsProStudioFxEngine {
       double fgR = 0, fgG = 0, fgB = 0;
       int fgCnt = 0;
       for (int i = 0; i < fgBytes.length; i += 4) {
-        if (fgBytes[i + 3] < 20) continue;
-        fgR += fgBytes[i];
-        fgG += fgBytes[i + 1];
-        fgB += fgBytes[i + 2];
+        final a = fgBytes[i + 3];
+        if (a < 20) continue;
+        fgR += (fgBytes[i] * 255) / a;
+        fgG += (fgBytes[i + 1] * 255) / a;
+        fgB += (fgBytes[i + 2] * 255) / a;
         fgCnt++;
       }
       if (fgCnt == 0) return fgBytes;
@@ -2410,10 +2429,20 @@ class _PsProStudioFxEngine {
       final dG = (bgG - fgG) * strength;
       final dB = (bgB - fgB) * strength;
       for (int i = 0; i < fgBytes.length; i += 4) {
-        if (fgBytes[i + 3] == 0) continue;
-        fgBytes[i] = (fgBytes[i] + dR).round().clamp(0, 255);
-        fgBytes[i + 1] = (fgBytes[i + 1] + dG).round().clamp(0, 255);
-        fgBytes[i + 2] = (fgBytes[i + 2] + dB).round().clamp(0, 255);
+        final a = fgBytes[i + 3];
+        if (a == 0) continue;
+        if (a == 255) {
+          fgBytes[i] = (fgBytes[i] + dR).round().clamp(0, 255);
+          fgBytes[i + 1] = (fgBytes[i + 1] + dG).round().clamp(0, 255);
+          fgBytes[i + 2] = (fgBytes[i + 2] + dB).round().clamp(0, 255);
+        } else {
+          final ur = ((fgBytes[i] * 255) / a + dR).clamp(0.0, 255.0);
+          final ug = ((fgBytes[i + 1] * 255) / a + dG).clamp(0.0, 255.0);
+          final ub = ((fgBytes[i + 2] * 255) / a + dB).clamp(0.0, 255.0);
+          fgBytes[i] = ((ur * a + 127) ~/ 255).clamp(0, a);
+          fgBytes[i + 1] = ((ug * a + 127) ~/ 255).clamp(0, a);
+          fgBytes[i + 2] = ((ub * a + 127) ~/ 255).clamp(0, a);
+        }
       }
       return fgBytes;
     });
@@ -2465,11 +2494,16 @@ class _PsProStudioFxEngine {
           for (int x = 0; x < w; x++) {
             final rx = (x - shift).clamp(0, w - 1);
             final bx = (x + shift).clamp(0, w - 1);
+            final rOff = (y * w + rx) * 4;
+            final bOff = (y * w + bx) * 4;
             final dOff = (y * w + x) * 4;
-            out[dOff] = src[(y * w + rx) * 4];
+            out[dOff] = src[rOff];
             out[dOff + 1] = src[dOff + 1];
-            out[dOff + 2] = src[(y * w + bx) * 4 + 2];
-            out[dOff + 3] = src[dOff + 3];
+            out[dOff + 2] = src[bOff + 2];
+            out[dOff + 3] = math.max(
+              src[dOff + 3],
+              math.max(src[rOff + 3], src[bOff + 3]),
+            );
           }
         }
       } else if (kind == 'pixelate') {
@@ -2574,17 +2608,21 @@ class _PsProStudioFxEngine {
       }
 
       for (int i = 0; i < raw.length; i += 4) {
-        if (raw[i + 3] < 10) continue;
-        final dr = raw[i] - tr;
-        final dg = raw[i + 1] - tg;
-        final db = raw[i + 2] - tb;
+        final a = raw[i + 3];
+        if (a < 10) continue;
+        final sr = a == 255 ? raw[i] : ((raw[i] * 255) ~/ a).clamp(0, 255);
+        final sg = a == 255 ? raw[i + 1] : ((raw[i + 1] * 255) ~/ a).clamp(0, 255);
+        final sb = a == 255 ? raw[i + 2] : ((raw[i + 2] * 255) ~/ a).clamp(0, 255);
+        final dr = sr - tr;
+        final dg = sg - tg;
+        final db = sb - tb;
         final dist = math.sqrt((dr * dr + dg * dg + db * db).toDouble());
         if (dist >= maxDist) continue;
 
         final weight = (1.0 - (dist / maxDist)).clamp(0.0, 1.0);
-        final r = raw[i] / 255.0;
-        final g = raw[i + 1] / 255.0;
-        final b = raw[i + 2] / 255.0;
+        final r = sr / 255.0;
+        final g = sg / 255.0;
+        final b = sb / 255.0;
         final cMax = math.max(r, math.max(g, b));
         final cMin = math.min(r, math.min(g, b));
         final d = cMax - cMin;
@@ -2615,9 +2653,15 @@ class _PsProStudioFxEngine {
           og = hueToRgb(p, q, nextH);
           ob = hueToRgb(p, q, nextH - 1 / 3);
         }
-        raw[i] = (or * 255.0).round().clamp(0, 255);
-        raw[i + 1] = (og * 255.0).round().clamp(0, 255);
-        raw[i + 2] = (ob * 255.0).round().clamp(0, 255);
+        if (a == 255) {
+          raw[i] = (or * 255.0).round().clamp(0, 255);
+          raw[i + 1] = (og * 255.0).round().clamp(0, 255);
+          raw[i + 2] = (ob * 255.0).round().clamp(0, 255);
+        } else {
+          raw[i] = ((or * 255.0 * a + 127) ~/ 255).clamp(0, a);
+          raw[i + 1] = ((og * 255.0 * a + 127) ~/ 255).clamp(0, a);
+          raw[i + 2] = ((ob * 255.0 * a + 127) ~/ 255).clamp(0, a);
+        }
       }
       return raw;
     });
@@ -3466,6 +3510,7 @@ class _PsCustomPatternStore {
       final bytes = await File(path).readAsBytes();
       final probe = await ui.instantiateImageCodec(bytes);
       final f = await probe.getNextFrame();
+      probe.dispose();
       final img = f.image;
       if (img.width <= 512 && img.height <= 512) return img;
       final s = 512.0 / math.max(img.width, img.height);
@@ -3478,6 +3523,7 @@ class _PsCustomPatternStore {
         targetHeight: th,
       );
       final sf = await safe.getNextFrame();
+      safe.dispose();
       return sf.image;
     } catch (_) {
       return null;
@@ -3944,8 +3990,11 @@ class _PsContentAwareHealingEngine {
     final maxSide = math.max(maskW, maskH);
 
     // Choose crisp patch half-size based on region size (keeps textures & edges razor-sharp!)
-    final int halfP = maxSide > 140 ? 6 : (maxSide > 50 ? 5 : 4);
-    final int tileStep = math.max(3, halfP);
+    final int minDim = math.min(w, h);
+    if (minDim < 5) return;
+    final int rawHalfP = maxSide > 140 ? 6 : (maxSide > 50 ? 5 : 4);
+    final int halfP = math.min(rawHalfP, (minDim - 3) ~/ 2).clamp(1, 6);
+    final int tileStep = math.max(2, halfP);
 
     // Working validity map: 1 = clean/filled valid pixel, 0 = still unfilled
     final valid = Uint8List(w * h);

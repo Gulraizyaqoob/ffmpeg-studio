@@ -551,6 +551,7 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
       );
       final codec = await ui.instantiateImageCodec(bgPng);
       final bgFrame = await codec.getNextFrame();
+      codec.dispose();
       final harmonized = await _PsProStudioFxEngine.applyColorHarmonize(
         foreground: fg.decodedImage!,
         backgroundSample: bgFrame.image,
@@ -558,20 +559,26 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
       );
       bgFrame.image.dispose();
       final bd = await harmonized.toByteData(format: ui.ImageByteFormat.png);
-      if (bd != null && mounted) {
-        final outPath = p.join(
-          Directory.systemTemp.path,
-          'ps_harm_${DateTime.now().microsecondsSinceEpoch}.png',
-        );
-        await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
-        _pushUndo('Color Harmonize');
-        _set(() {
-          fg.imagePath = outPath;
-          fg.decodedImage = harmonized;
-          _statusText = 'Harmonized "${fg.name}" to match background lighting & color tone!';
-        });
-        _scheduleCanvasTick();
+      if (bd == null || !mounted) {
+        if (!identical(harmonized, fg.decodedImage)) harmonized.dispose();
+        return;
       }
+      final outPath = p.join(
+        Directory.systemTemp.path,
+        'ps_harm_${DateTime.now().microsecondsSinceEpoch}.png',
+      );
+      await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+      if (!mounted) {
+        if (!identical(harmonized, fg.decodedImage)) harmonized.dispose();
+        return;
+      }
+      _pushUndo('Color Harmonize');
+      _set(() {
+        fg.imagePath = outPath;
+        fg.decodedImage = harmonized;
+        _statusText = 'Harmonized "${fg.name}" to match background lighting & color tone!';
+      });
+      _scheduleCanvasTick();
     } catch (e) {
       _setStatus('Harmonize Error: $e');
     } finally {
@@ -665,20 +672,26 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
         strength: chosen.strength,
       );
       final bd = await outImg.toByteData(format: ui.ImageByteFormat.png);
-      if (bd != null && mounted) {
-        final outPath = p.join(
-          Directory.systemTemp.path,
-          'ps_fx_${chosen.kind}_${DateTime.now().microsecondsSinceEpoch}.png',
-        );
-        await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
-        _pushUndo('FX Filter: ${chosen.kind}');
-        _set(() {
-          target.imagePath = outPath;
-          target.decodedImage = outImg;
-          _statusText = 'Applied ${chosen.kind} FX Filter (Ctrl+Z Undo)!';
-        });
-        _scheduleCanvasTick();
+      if (bd == null || !mounted) {
+        if (!identical(outImg, target.decodedImage)) outImg.dispose();
+        return;
       }
+      final outPath = p.join(
+        Directory.systemTemp.path,
+        'ps_fx_${chosen.kind}_${DateTime.now().microsecondsSinceEpoch}.png',
+      );
+      await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+      if (!mounted) {
+        if (!identical(outImg, target.decodedImage)) outImg.dispose();
+        return;
+      }
+      _pushUndo('FX Filter: ${chosen.kind}');
+      _set(() {
+        target.imagePath = outPath;
+        target.decodedImage = outImg;
+        _statusText = 'Applied ${chosen.kind} FX Filter (Ctrl+Z Undo)!';
+      });
+      _scheduleCanvasTick();
     } catch (e) {
       _setStatus('FX Filter Error: $e');
     } finally {
@@ -781,20 +794,26 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
         lightShift: res.lit,
       );
       final bd = await outImg.toByteData(format: ui.ImageByteFormat.png);
-      if (bd != null && mounted) {
-        final outPath = p.join(
-          Directory.systemTemp.path,
-          'ps_selcol_${DateTime.now().microsecondsSinceEpoch}.png',
-        );
-        await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
-        _pushUndo('Selective Color Replace');
-        _set(() {
-          target.imagePath = outPath;
-          target.decodedImage = outImg;
-          _statusText = 'Selective Color Replaced cleanly (Ctrl+Z Undo)!';
-        });
-        _scheduleCanvasTick();
+      if (bd == null || !mounted) {
+        if (!identical(outImg, target.decodedImage)) outImg.dispose();
+        return;
       }
+      final outPath = p.join(
+        Directory.systemTemp.path,
+        'ps_selcol_${DateTime.now().microsecondsSinceEpoch}.png',
+      );
+      await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+      if (!mounted) {
+        if (!identical(outImg, target.decodedImage)) outImg.dispose();
+        return;
+      }
+      _pushUndo('Selective Color Replace');
+      _set(() {
+        target.imagePath = outPath;
+        target.decodedImage = outImg;
+        _statusText = 'Selective Color Replaced cleanly (Ctrl+Z Undo)!';
+      });
+      _scheduleCanvasTick();
     } catch (e) {
       _setStatus('Selective Color Error: $e');
     } finally {
@@ -808,6 +827,7 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
       final png = await _renderDocumentToPngBytes(overrideW: 160, overrideH: 160);
       final codec = await ui.instantiateImageCodec(png);
       final frame = await codec.getNextFrame();
+      codec.dispose();
       final bd = await frame.image.toByteData(format: ui.ImageByteFormat.rawRgba);
       frame.image.dispose();
       if (bd == null || !mounted) return;
@@ -2290,17 +2310,25 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
       textDirection: TextDirection.ltr,
     )..layout();
     tp.paint(c, Offset((px - tp.width) * 0.5, (px - tp.height) * 0.5));
+    tp.dispose();
     final pic = rec.endRecording();
     final img = await pic.toImage(px, px);
     final bd = await img.toByteData(format: ui.ImageByteFormat.png);
     pic.dispose();
-    if (bd == null || !mounted) return;
+    if (bd == null || !mounted) {
+      img.dispose();
+      return;
+    }
 
     final outPath = p.join(
       Directory.systemTemp.path,
       'ps_icon_${DateTime.now().microsecondsSinceEpoch}.png',
     );
     await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+    if (!mounted) {
+      img.dispose();
+      return;
+    }
 
     _pushUndo('Add Icon: ${picked.name}');
     final layer = PsLayer(
@@ -3976,6 +4004,7 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDlg) {
           void moveBy(int index, int delta) {
+            if (working.isEmpty) return;
             final next = (index + delta).clamp(0, working.length - 1);
             if (next == index) return;
             setDlg(() {
@@ -5520,10 +5549,10 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                               _panOffset.dy +
                               (editLayer.y - _docHeight / 2.0) * _zoom,
                         );
-                        final boxW = (effSz.width * _zoom + 24.0)
-                            .clamp(140.0, _viewportSize.width * 0.90);
-                        final boxH = (effSz.height * _zoom + 16.0)
-                            .clamp(38.0, _viewportSize.height * 0.80);
+                        final boxW = (effSz.width * _zoom + 24.0).clamp(
+                            140.0, math.max(140.0, _viewportSize.width * 0.90));
+                        final boxH = (effSz.height * _zoom + 16.0).clamp(
+                            38.0, math.max(38.0, _viewportSize.height * 0.80));
                         final scaledFontSz =
                             (editLayer.fontSize * editLayer.scale.abs() * _zoom)
                                 .clamp(13.0, 220.0);
@@ -6222,8 +6251,11 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                               valueListenable: _splitCompareFracNotifier,
                               child: beforeLayerWidget,
                               builder: (_, frac, cachedBefore) {
-                                final divX = (frac * box.maxWidth)
-                                    .clamp(20.0, box.maxWidth - 20.0);
+                                final minSplit = math.min(20.0, box.maxWidth * 0.5);
+                                final divX = (frac * box.maxWidth).clamp(
+                                  minSplit,
+                                  math.max(minSplit, box.maxWidth - 20.0),
+                                );
                                 return Stack(
                                   children: [
                                     // Left Clipped BEFORE Snapshot (GPU-cached child!)

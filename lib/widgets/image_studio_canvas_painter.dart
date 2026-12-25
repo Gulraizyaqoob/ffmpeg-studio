@@ -637,129 +637,138 @@ class _PsDocumentPainter extends CustomPainter {
         : flat.runes.map((r) => String.fromCharCode(r)).toList();
 
     final glyphPainters = <TextPainter>[];
-    double totalChord = 0.0;
-    final extraStep = l.isRtl ? 0.0 : l.letterSpacing;
-    for (int i = 0; i < tokens.length; i++) {
-      final gp = TextPainter(
-        text: TextSpan(
-          text: tokens[i],
-          style: makeStyle(color: l.textColor).copyWith(letterSpacing: 0.0),
-        ),
-        textDirection: l.isRtl ? TextDirection.rtl : TextDirection.ltr,
-      )..layout();
-      glyphPainters.add(gp);
-      final stepW = i < tokens.length - 1
-          ? math.max(gp.width * 0.12, gp.width + extraStep)
-          : gp.width;
-      totalChord += stepW;
-    }
-    if (totalChord <= 1.0) return;
+    try {
+      double totalChord = 0.0;
+      final extraStep = l.isRtl ? 0.0 : l.letterSpacing;
+      for (int i = 0; i < tokens.length; i++) {
+        final gp = TextPainter(
+          text: TextSpan(
+            text: tokens[i],
+            style: makeStyle(color: l.textColor).copyWith(letterSpacing: 0.0),
+          ),
+          textDirection: l.isRtl ? TextDirection.rtl : TextDirection.ltr,
+        )..layout();
+        glyphPainters.add(gp);
+        final stepW = i < tokens.length - 1
+            ? math.max(gp.width * 0.12, gp.width + extraStep)
+            : gp.width;
+        totalChord += stepW;
+      }
+      if (totalChord <= 1.0) return;
 
-    final isUpward = l.textCurveBend > 0;
-    final sweep =
-        ((l.textCurveBend.abs().clamp(1.0, 100.0)) / 100.0) * 2.0 * math.pi;
-    final effSize =
-        l.textCase == 'small_caps' ? (l.fontSize * 0.84) : l.fontSize;
-    final radius = math.max(effSize * 0.85, totalChord / sweep);
-    final maxH = glyphPainters.fold<double>(
-        effSize, (m, p) => p.height > m ? p.height : m);
-    final fullHalf = math.min(math.pi, sweep / 2.0);
-    final sagitta = radius * (1.0 - math.cos(fullHalf));
-    final yCenterShift = isUpward ? (sagitta * 0.5) : (-sagitta * 0.5);
+      final isUpward = l.textCurveBend > 0;
+      final sweep =
+          ((l.textCurveBend.abs().clamp(1.0, 100.0)) / 100.0) * 2.0 * math.pi;
+      final effSize =
+          l.textCase == 'small_caps' ? (l.fontSize * 0.84) : l.fontSize;
+      final radius = math.max(effSize * 0.85, totalChord / sweep);
+      final maxH = glyphPainters.fold<double>(
+          effSize, (m, p) => p.height > m ? p.height : m);
+      final fullHalf = math.min(math.pi, sweep / 2.0);
+      final sagitta = radius * (1.0 - math.cos(fullHalf));
+      final yCenterShift = isUpward ? (sagitta * 0.5) : (-sagitta * 0.5);
 
-    double cursorArc = -totalChord / 2.0;
-    for (int i = 0; i < tokens.length; i++) {
-      final gp = glyphPainters[i];
-      final midArc = cursorArc + gp.width / 2.0;
-      final theta = midArc / radius;
-      final gx = radius * math.sin(theta);
-      final gy = isUpward
-          ? (-radius * (1.0 - math.cos(theta)) + yCenterShift)
-          : (radius * (1.0 - math.cos(theta)) + yCenterShift);
-      final rot = isUpward ? theta : -theta;
-      final charOff = Offset(-gp.width / 2.0, -maxH / 2.0);
+      double cursorArc = -totalChord / 2.0;
+      for (int i = 0; i < tokens.length; i++) {
+        final gp = glyphPainters[i];
+        final midArc = cursorArc + gp.width / 2.0;
+        final theta = midArc / radius;
+        final gx = radius * math.sin(theta);
+        final gy = isUpward
+            ? (-radius * (1.0 - math.cos(theta)) + yCenterShift)
+            : (radius * (1.0 - math.cos(theta)) + yCenterShift);
+        final rot = isUpward ? theta : -theta;
+        final charOff = Offset(-gp.width / 2.0, -maxH / 2.0);
 
-      canvas.save();
-      canvas.translate(gx, gy);
-      canvas.rotate(rot);
+        canvas.save();
+        canvas.translate(gx, gy);
+        canvas.rotate(rot);
 
-      // 1. Outer Glow per glyph
-      if (l.textGlowEnabled &&
-          l.textGlowBlur > 0.3 &&
-          l.textGlowOpacity > 0.02) {
-        final passes = l.textGlowPasses.clamp(1, 3);
-        for (int pIdx = passes; pIdx >= 1; pIdx--) {
-          final sigma =
-              (l.textGlowBlur * (0.45 + 0.35 * pIdx)).clamp(1.0, 90.0);
-          final alpha = (l.textGlowOpacity / (0.85 + 0.25 * (pIdx - 1)))
-              .clamp(0.05, 1.0);
-          final glowTp = TextPainter(
+        // 1. Outer Glow per glyph
+        if (l.textGlowEnabled &&
+            l.textGlowBlur > 0.3 &&
+            l.textGlowOpacity > 0.02) {
+          final passes = l.textGlowPasses.clamp(1, 3);
+          for (int pIdx = passes; pIdx >= 1; pIdx--) {
+            final sigma =
+                (l.textGlowBlur * (0.45 + 0.35 * pIdx)).clamp(1.0, 90.0);
+            final alpha = (l.textGlowOpacity / (0.85 + 0.25 * (pIdx - 1)))
+                .clamp(0.05, 1.0);
+            final glowTp = TextPainter(
+              text: TextSpan(
+                text: tokens[i],
+                style: makeStyle(
+                  foreground: Paint()
+                    ..color = l.textGlowColor.withOpacity(alpha)
+                    ..maskFilter = MaskFilter.blur(BlurStyle.normal, sigma),
+                ).copyWith(letterSpacing: 0.0),
+              ),
+              textDirection: l.isRtl ? TextDirection.rtl : TextDirection.ltr,
+            )..layout();
+            glowTp.paint(canvas, charOff);
+            glowTp.dispose();
+          }
+        }
+
+        // 2. Stroke / Outline per glyph
+        if (l.strokeWidth > 0.2) {
+          final stTp = TextPainter(
             text: TextSpan(
               text: tokens[i],
               style: makeStyle(
                 foreground: Paint()
-                  ..color = l.textGlowColor.withOpacity(alpha)
-                  ..maskFilter = MaskFilter.blur(BlurStyle.normal, sigma),
+                  ..style = PaintingStyle.stroke
+                  ..strokeWidth = l.strokeWidth * 2
+                  ..strokeJoin = StrokeJoin.round
+                  ..color = l.strokeColor,
               ).copyWith(letterSpacing: 0.0),
             ),
             textDirection: l.isRtl ? TextDirection.rtl : TextDirection.ltr,
           )..layout();
-          glowTp.paint(canvas, charOff);
+          stTp.paint(canvas, charOff);
+          stTp.dispose();
         }
-      }
 
-      // 2. Stroke / Outline per glyph
-      if (l.strokeWidth > 0.2) {
-        final stTp = TextPainter(
-          text: TextSpan(
-            text: tokens[i],
-            style: makeStyle(
-              foreground: Paint()
-                ..style = PaintingStyle.stroke
-                ..strokeWidth = l.strokeWidth * 2
-                ..strokeJoin = StrokeJoin.round
-                ..color = l.strokeColor,
-            ).copyWith(letterSpacing: 0.0),
-          ),
-          textDirection: l.isRtl ? TextDirection.rtl : TextDirection.ltr,
-        )..layout();
-        stTp.paint(canvas, charOff);
-      }
+        // 3. Solid or Gradient Fill per glyph
+        if (l.textHasGradient) {
+          final resG = _resolveMultiStopGradient(
+            rawColors: l.textGradColors,
+            rawStops: l.textGradStops,
+            fallback1: l.textGradColor1,
+            fallback2: l.textGradColor2,
+            reverse: l.textGradReverse,
+          );
+          final span = math.max(12.0, math.max(gp.width, maxH) * 0.55);
+          final gradTp = TextPainter(
+            text: TextSpan(
+              text: tokens[i],
+              style: makeStyle(
+                foreground: Paint()
+                  ..shader = buildMultiStopShaderStatic(
+                    center: Offset(gp.width / 2.0, maxH / 2.0),
+                    radiusSpan: span,
+                    angleDeg: l.textGradAngleDeg,
+                    style: l.textGradStyle,
+                    colors: resG.colors,
+                    stops: resG.stops,
+                  ),
+              ).copyWith(letterSpacing: 0.0),
+            ),
+            textDirection: l.isRtl ? TextDirection.rtl : TextDirection.ltr,
+          )..layout();
+          gradTp.paint(canvas, charOff);
+          gradTp.dispose();
+        } else {
+          gp.paint(canvas, charOff);
+        }
 
-      // 3. Solid or Gradient Fill per glyph
-      if (l.textHasGradient) {
-        final resG = _resolveMultiStopGradient(
-          rawColors: l.textGradColors,
-          rawStops: l.textGradStops,
-          fallback1: l.textGradColor1,
-          fallback2: l.textGradColor2,
-          reverse: l.textGradReverse,
-        );
-        final span = math.max(12.0, math.max(gp.width, maxH) * 0.55);
-        final gradTp = TextPainter(
-          text: TextSpan(
-            text: tokens[i],
-            style: makeStyle(
-              foreground: Paint()
-                ..shader = buildMultiStopShaderStatic(
-                  center: Offset(gp.width / 2.0, maxH / 2.0),
-                  radiusSpan: span,
-                  angleDeg: l.textGradAngleDeg,
-                  style: l.textGradStyle,
-                  colors: resG.colors,
-                  stops: resG.stops,
-                ),
-            ).copyWith(letterSpacing: 0.0),
-          ),
-          textDirection: l.isRtl ? TextDirection.rtl : TextDirection.ltr,
-        )..layout();
-        gradTp.paint(canvas, charOff);
-      } else {
-        gp.paint(canvas, charOff);
+        canvas.restore();
+        cursorArc += math.max(gp.width * 0.12, gp.width + extraStep);
       }
-
-      canvas.restore();
-      cursorArc += math.max(gp.width * 0.12, gp.width + extraStep);
+    } finally {
+      for (final gp in glyphPainters) {
+        gp.dispose();
+      }
     }
   }
 
@@ -1407,17 +1416,42 @@ class _PsDocumentPainter extends CustomPainter {
     return out;
   }
 
-  double _effectiveLayerOpacity(PsLayer l) {
-    if (l.type == 'group' || !l.visible || l.opacity <= 0.005) return 0.0;
-    double groupOpac = 1.0;
-    if (l.groupId != null) {
+  bool _isLayerEffectivelyVisible(PsLayer l) {
+    if (!l.visible) return false;
+    String? curGroupId = l.groupId;
+    int guard = 0;
+    while (curGroupId != null && guard++ < 16) {
+      PsLayer? found;
       for (final g in layers) {
-        if (g.id == l.groupId && g.type == 'group') {
-          if (!g.visible || g.opacity <= 0.005) return 0.0;
-          groupOpac = g.opacity;
+        if (g.id == curGroupId && g.type == 'group') {
+          found = g;
           break;
         }
       }
+      if (found == null) break;
+      if (!found.visible) return false;
+      curGroupId = found.groupId;
+    }
+    return true;
+  }
+
+  double _effectiveLayerOpacity(PsLayer l) {
+    if (l.type == 'group' || !l.visible || l.opacity <= 0.005) return 0.0;
+    double groupOpac = 1.0;
+    String? curGroupId = l.groupId;
+    int guard = 0;
+    while (curGroupId != null && guard++ < 16) {
+      PsLayer? found;
+      for (final g in layers) {
+        if (g.id == curGroupId && g.type == 'group') {
+          found = g;
+          break;
+        }
+      }
+      if (found == null) break;
+      if (!found.visible || found.opacity <= 0.005) return 0.0;
+      groupOpac *= found.opacity;
+      curGroupId = found.groupId;
     }
     return (l.opacity * groupOpac).clamp(0.0, 1.0);
   }
@@ -1435,9 +1469,10 @@ class _PsDocumentPainter extends CustomPainter {
       Canvas canvas, PsLayer l, Rect docRect, double effOpacity) {
     // 1. Contact Ground Shadow
     if (l.contactShadowEnabled) {
+      final minSw = math.min(40.0, math.max(1.0, docRect.width));
       final sw = (l.width * l.scale * l.contactShadowSpread)
           .abs()
-          .clamp(40.0, docRect.width);
+          .clamp(minSw, math.max(minSw, docRect.width));
       final sh = (sw * 0.14).clamp(16.0, 90.0);
       final cy = l.y + (l.height * l.scale).abs() * 0.5 + l.contactShadowOffsetY;
       final shadowRect =
@@ -2058,19 +2093,24 @@ class _PsDocumentPainter extends CustomPainter {
     if (l.smartMotionBlurEnabled && l.smartMotionBlurRadius > 0.3) {
       final rad = l.smartMotionBlurAngleDeg * math.pi / 180.0;
       final mb = l.smartMotionBlurRadius.clamp(0.3, 32.0);
+      final pivot = layerBounds.center;
+      final cosA = math.cos(rad).abs();
+      final sinA = math.sin(rad).abs();
+      final rotW = layerBounds.width * cosA + layerBounds.height * sinA + mb * 3.0;
+      final rotH = layerBounds.width * sinA + layerBounds.height * cosA + 16.0;
       canvas.save();
-      canvas.translate(l.x, l.y);
+      canvas.translate(pivot.dx, pivot.dy);
       canvas.rotate(rad);
       canvas.saveLayer(
         Rect.fromCenter(
           center: Offset.zero,
-          width: layerBounds.longestSide * 1.6,
-          height: layerBounds.longestSide * 1.6,
+          width: rotW,
+          height: rotH,
         ),
         Paint()..imageFilter = ui.ImageFilter.blur(sigmaX: mb, sigmaY: 0.25),
       );
       canvas.rotate(-rad);
-      canvas.translate(-l.x, -l.y);
+      canvas.translate(-pivot.dx, -pivot.dy);
       _drawRawLayerPixels(canvas, l, docRect);
       _applyLayerMaskIfAny(canvas, l, docRect);
       _drawLayerFxInnerStyles(canvas, l, docRect);
@@ -2092,7 +2132,8 @@ class _PsDocumentPainter extends CustomPainter {
     canvas.clipRect(docRect);
 
     // ULTRA-FAST 0.15ms IDLE GPU TEXTURE PATH (used during hover, ruler tracking, pan & zoom!)
-    final ui.Image? cachedArt = artworkOnlyMode ? null : getBakedArtworkImage?.call();
+    final ui.Image? cachedArt =
+        (artworkOnlyMode || showBeforeOriginal) ? null : getBakedArtworkImage?.call();
     if (cachedArt != null) {
       canvas.drawImageRect(
         cachedArt,
@@ -2150,7 +2191,9 @@ class _PsDocumentPainter extends CustomPainter {
     } else if (canvasBgMode == 'blur') {
       PsLayer? firstImg;
       for (final l in layers) {
-        if (l.type == 'image' && l.decodedImage != null) {
+        if (l.type == 'image' &&
+            l.decodedImage != null &&
+            _isLayerEffectivelyVisible(l)) {
           firstImg = l;
           break;
         }
@@ -2421,7 +2464,7 @@ class _PsDocumentPainter extends CustomPainter {
     }
 
     // 5B. Film Grain Overlay (Camera RAW — strictly inside docRect)
-    if (filmGrain > 0.01) {
+    if (filmGrain > 0.01 && !showBeforeOriginal) {
       final rng = math.Random(42);
       final int dots = (filmGrain * 2200).round().clamp(100, 2600);
       final lightPts = <Offset>[];
@@ -2455,7 +2498,7 @@ class _PsDocumentPainter extends CustomPainter {
     }
 
     // 5C. Interactive Studio Relight Spotlight (Photoshop 2026 Relight — strictly inside docRect)
-    if (relightEnabled && relightIntensity > 0.01) {
+    if (relightEnabled && relightIntensity > 0.01 && !showBeforeOriginal) {
       final center = Offset(
         relightPosFrac.dx * docRect.width,
         relightPosFrac.dy * docRect.height,
@@ -2481,7 +2524,9 @@ class _PsDocumentPainter extends CustomPainter {
     // 5D. Optional Photoshop Red Rubylith Mask Overlay (`\`) for Selected Layer
     if (showMaskOverlay && selectedLayerId != null) {
       for (final l in layers) {
-        if (l.id == selectedLayerId && l.hasMask && l.visible) {
+        if (l.id == selectedLayerId &&
+            l.hasMask &&
+            _isLayerEffectivelyVisible(l)) {
           _drawMaskRubylithOverlay(canvas, l, docRect);
           break;
         }
@@ -2530,7 +2575,7 @@ class _PsDocumentPainter extends CustomPainter {
       for (final l in layers) {
         if (!selectedLayerIds.contains(l.id) ||
             l.id == selectedLayerId ||
-            !l.visible ||
+            !_isLayerEffectivelyVisible(l) ||
             (l.type == 'paint' && l.paintStrokes.isEmpty) ||
             l.type == 'gradient' ||
             l.type == 'group' ||
@@ -2562,7 +2607,7 @@ class _PsDocumentPainter extends CustomPainter {
         selectedLayerId != inlineEditingTextLayerId) {
       for (final l in layers) {
         if (l.id == selectedLayerId &&
-            l.visible &&
+            _isLayerEffectivelyVisible(l) &&
             (l.type != 'paint' || l.paintStrokes.isNotEmpty) &&
             l.type != 'gradient' &&
             l.type != 'group' &&
@@ -2960,6 +3005,7 @@ class _PsDocumentPainter extends CustomPainter {
           canvas,
           Offset(bgR.left + 5 * invZ, bgR.top + 3 * invZ),
         );
+        tp.dispose();
       }
     }
 
@@ -3763,14 +3809,15 @@ class _PsRulerPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     if (size.width <= 0 || size.height <= 0) return;
-    final majorStep = _chooseStep(zoom);
+    final safeZoom = (zoom.isFinite && zoom > 0) ? math.max(0.05, zoom) : 1.0;
+    final majorStep = _chooseStep(safeZoom);
     final minorStep = majorStep / 5.0;
 
     // Document origin in viewport coordinates:
     final span = isHorizontal ? size.width : size.height;
     final effSpan = viewportSpan > 10 ? viewportSpan : span;
-    final origin = (effSpan / 2.0) + panOffset - (docSize * zoom / 2.0);
-    final docEnd = origin + docSize * zoom;
+    final origin = (effSpan / 2.0) + panOffset - (docSize * safeZoom / 2.0);
+    final docEnd = origin + docSize * safeZoom;
 
     // Highlight active document span (0 .. docSize) like Adobe Photoshop!
     final activeBg = Paint()..color = const Color(0xFF262F42);
@@ -3806,11 +3853,11 @@ class _PsRulerPainter extends CustomPainter {
       ..color = Colors.white24
       ..strokeWidth = 0.75;
 
-    final minDoc = ((-origin) / zoom / majorStep).floor() * majorStep;
-    final maxDoc = ((span - origin) / zoom / majorStep).ceil() * majorStep;
+    final minDoc = ((-origin) / safeZoom / majorStep).floor() * majorStep;
+    final maxDoc = ((span - origin) / safeZoom / majorStep).ceil() * majorStep;
 
     for (double d = minDoc; d <= maxDoc; d += minorStep) {
-      final pos = origin + d * zoom;
+      final pos = origin + d * safeZoom;
       if (pos < -2 || pos > span + 2) continue;
       final isMajor = ((d / majorStep).round() * majorStep - d).abs() < 0.01;
       final isHalf = !isMajor &&
@@ -3845,6 +3892,7 @@ class _PsRulerPainter extends CustomPainter {
               textDirection: TextDirection.ltr,
             )..layout();
             tp.paint(canvas, Offset(pos + 1.5, 0.2));
+            tp.dispose();
           }
         }
       } else {
@@ -3871,6 +3919,7 @@ class _PsRulerPainter extends CustomPainter {
           canvas.rotate(-math.pi / 2);
           tp.paint(canvas, Offset.zero);
           canvas.restore();
+          tp.dispose();
         }
       }
     }
@@ -3941,12 +3990,24 @@ class _PsMaskThumbPainter extends CustomPainter {
   final PsLayer layer;
   final int docWidth;
   final int docHeight;
+  final String _layerId;
+  final bool _maskInverted;
+  final ui.Image? _baseMaskImage;
+  final int _strokeCount;
+  final int _lastStrokePts;
+  final int _maskRevision;
 
-  const _PsMaskThumbPainter({
+  _PsMaskThumbPainter({
     required this.layer,
     required this.docWidth,
     required this.docHeight,
-  });
+  })  : _layerId = layer.id,
+        _maskInverted = layer.maskInverted,
+        _baseMaskImage = layer.baseMaskImage,
+        _strokeCount = layer.maskStrokes.length,
+        _lastStrokePts =
+            layer.maskStrokes.isEmpty ? 0 : layer.maskStrokes.last.points.length,
+        _maskRevision = layer.maskRevision;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -3954,16 +4015,14 @@ class _PsMaskThumbPainter extends CustomPainter {
     final sx = size.width / math.max(1.0, docWidth.toDouble());
     final sy = size.height / math.max(1.0, docHeight.toDouble());
 
+    canvas.save();
+    canvas.clipRect(rect);
     // Black background = Hidden/Masked-out pixels; White = Revealed Subject (exact Photoshop mask thumbnail!)
     canvas.drawRect(rect, Paint()..color = Colors.black);
-    canvas.save();
+    canvas.saveLayer(rect, Paint());
     canvas.scale(sx, sy);
     final docRect = Rect.fromLTWH(0, 0, docWidth.toDouble(), docHeight.toDouble());
     _PsDocumentPainter.drawBaseMaskLayerStatic(canvas, layer, docRect);
-    if (layer.maskStrokes.isEmpty) {
-      canvas.restore();
-      return;
-    }
     for (final st in layer.maskStrokes) {
       if (st.points.isEmpty) continue;
       final col = st.isReveal ? Colors.white : Colors.black;
@@ -4001,14 +4060,17 @@ class _PsMaskThumbPainter extends CustomPainter {
       }
     }
     canvas.restore();
+    canvas.restore();
   }
 
   @override
   bool shouldRepaint(covariant _PsMaskThumbPainter old) =>
-      old.layer.id != layer.id ||
-      old.layer.maskInverted != layer.maskInverted ||
-      old.layer.baseMaskImage != layer.baseMaskImage ||
-      old.layer.maskStrokes.length != layer.maskStrokes.length ||
+      old._layerId != _layerId ||
+      old._maskRevision != _maskRevision ||
+      old._maskInverted != _maskInverted ||
+      old._baseMaskImage != _baseMaskImage ||
+      old._strokeCount != _strokeCount ||
+      old._lastStrokePts != _lastStrokePts ||
       old.docWidth != docWidth ||
       old.docHeight != docHeight;
 }

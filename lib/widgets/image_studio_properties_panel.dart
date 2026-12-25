@@ -190,6 +190,40 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
             .toList()
         : sortedPreview.map((e) => e.s).toList();
 
+    final bool canDeleteStop = gCols.length > 2;
+
+    void deleteStopAt(int idx) {
+      if (gCols.length <= 2 || idx < 0 || idx >= gCols.length) return;
+      final nc = List<Color>.from(gCols)..removeAt(idx);
+      final ns = List<double>.from(gStps)..removeAt(idx);
+      final nextSel = (idx >= nc.length ? nc.length - 1 : idx)
+          .clamp(0, nc.length - 1);
+      onSelectStop(nextSel);
+      onStopsChanged(nc, ns);
+    }
+
+    void duplicateStopAt(int idx) {
+      if (idx < 0 || idx >= gCols.length) return;
+      final pos = (gStps[idx] + 0.08).clamp(0.02, 0.98);
+      final nc = List<Color>.from(gCols)..add(gCols[idx]);
+      final ns = List<double>.from(gStps)..add(pos);
+      onSelectStop(nc.length - 1);
+      onStopsChanged(nc, ns);
+    }
+
+    void pickColorForStop(int idx) {
+      if (idx < 0 || idx >= gCols.length) return;
+      onSelectStop(idx);
+      _showPsColorPickerDialog(
+        title: 'Pin #${idx + 1} Color (${(gStps[idx] * 100).round()}%)',
+        initialColor: gCols[idx],
+        onPicked: (c) {
+          final nc = List<Color>.from(gCols)..[idx] = c;
+          onStopsChanged(nc, List<double>.from(gStps));
+        },
+      );
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -246,23 +280,25 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
         ),
         const SizedBox(height: 6),
 
-        // 2. MULTI-STOP GRADIENT BAR HEADER + COUNT + REVERSE + ADD + RESET
+        // 2. MULTI-STOP GRADIENT BAR HEADER + COUNT + REVERSE + ADD + DELETE + RESET
         Row(
           children: [
             Expanded(
               child: Text(
-                'STOPS (${gCols.length}) • Click bar to add • Drag',
+                canDeleteStop
+                    ? 'STOPS (${gCols.length}) • Drag pin down or click × to remove'
+                    : 'STOPS (${gCols.length}) • Click bar to add color pin',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
-                  fontSize: 8.4,
+                  fontSize: 8.3,
                   fontWeight: FontWeight.w700,
                   color: _proTextMuted,
                 ),
               ),
             ),
             Tooltip(
-              message: 'Add Color Stop (+)',
+              message: 'Add Color Pin (+)',
               child: InkWell(
                 onTap: () {
                   final pos = ((gStps[selStop] + 0.15) % 0.90).clamp(0.05, 0.95);
@@ -282,7 +318,7 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                     borderRadius: BorderRadius.circular(4),
                     border: Border.all(color: _proBorder),
                   ),
-                  child: const Text('+ Stop',
+                  child: const Text('+ Pin',
                       style: TextStyle(
                           fontSize: 8.5,
                           fontWeight: FontWeight.w600,
@@ -290,6 +326,38 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                 ),
               ),
             ),
+            if (canDeleteStop) ...[
+              const SizedBox(width: 4),
+              Tooltip(
+                message: 'Delete Selected Pin #${selStop + 1} (or drag pin down)',
+                child: InkWell(
+                  onTap: () => deleteStopAt(selStop),
+                  borderRadius: BorderRadius.circular(4),
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: _proDanger.withAlpha(36),
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: _proDanger.withAlpha(170)),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.delete_outline_rounded,
+                            size: 11.5, color: _proDanger),
+                        SizedBox(width: 2),
+                        Text('Del',
+                            style: TextStyle(
+                                fontSize: 8.4,
+                                fontWeight: FontWeight.w700,
+                                color: _proDanger)),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
             const SizedBox(width: 4),
             Tooltip(
               message: 'Reverse Gradient Direction',
@@ -347,88 +415,44 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
         const SizedBox(height: 4),
 
         // 3. INTERACTIVE UNLIMITED MULTI-STOP GRADIENT BAR
-        SizedBox(
-          height: 38,
-          child: LayoutBuilder(builder: (_, box) {
-            final barW = math.max(40.0, box.maxWidth);
-            return GestureDetector(
-              onTapUp: (d) {
-                final pos = (d.localPosition.dx / barW).clamp(0.0, 1.0);
-                final sampled =
-                    _PsMultiStopGradHelper.sampleColorAt(gCols, gStps, pos);
-                final nc = List<Color>.from(gCols)..add(sampled);
-                final ns = List<double>.from(gStps)..add(pos);
-                onSelectStop(nc.length - 1);
-                onStopsChanged(nc, ns);
-              },
-              child: Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  Positioned(
-                    left: 0,
-                    right: 0,
-                    top: 2,
-                    height: 20,
-                    child: Container(
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(4),
-                        border: Border.all(color: Colors.white38),
-                        gradient: LinearGradient(
-                          colors: previewColors,
-                          stops: previewStops,
-                        ),
-                      ),
-                    ),
-                  ),
-                  for (int i = 0; i < gCols.length; i++)
-                    Positioned(
-                      left: ((reverse ? (1.0 - gStps[i]) : gStps[i]) * barW - 7)
-                          .clamp(0.0, math.max(0.0, barW - 14)),
-                      top: 19,
-                      child: GestureDetector(
-                        onTap: () => onSelectStop(i),
-                        onHorizontalDragUpdate: (d) {
-                          final deltaFrac = d.delta.dx / barW;
-                          final nextPos = (gStps[i] +
-                                  (reverse ? -deltaFrac : deltaFrac))
-                              .clamp(0.0, 1.0);
-                          final ns = List<double>.from(gStps)..[i] = nextPos;
-                          onSelectStop(i);
-                          onStopsChanged(List<Color>.from(gCols), ns);
-                        },
-                        child: Container(
-                          width: 15,
-                          height: 15,
-                          decoration: BoxDecoration(
-                            color: gCols[i],
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: selStop == i
-                                  ? _proAccentLight
-                                  : Colors.white,
-                              width: selStop == i ? 2.4 : 1.3,
-                            ),
-                            boxShadow: const [
-                              BoxShadow(color: Colors.black87, blurRadius: 3),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            );
-          }),
+        //    - Click gradient bar to add pin
+        //    - Drag pin Left/Right to reposition
+        //    - Drag pin Downward off the bar (Photoshop style!) to delete pin
+        //    - Click × badge on pin OR Click/Right-Click pin for menu -> Delete / Recolor / Duplicate
+        _PsInteractiveGradientStopsBar(
+          colors: gCols,
+          stops: gStps,
+          previewColors: previewColors,
+          previewStops: previewStops,
+          reverse: reverse,
+          selectedStopIdx: selStop,
+          onSelectStop: onSelectStop,
+          onAddStopAt: (pos) {
+            final sampled =
+                _PsMultiStopGradHelper.sampleColorAt(gCols, gStps, pos);
+            final nc = List<Color>.from(gCols)..add(sampled);
+            final ns = List<double>.from(gStps)..add(pos);
+            onSelectStop(nc.length - 1);
+            onStopsChanged(nc, ns);
+          },
+          onMoveStop: (idx, nextPos) {
+            final ns = List<double>.from(gStps)..[idx] = nextPos;
+            onSelectStop(idx);
+            onStopsChanged(List<Color>.from(gCols), ns);
+          },
+          onDeleteStop: deleteStopAt,
+          onDuplicateStop: duplicateStopAt,
+          onPickStopColor: pickColorForStop,
         ),
         const SizedBox(height: 4),
 
-        // 4. SELECTED STOP COLOR PICKER + POSITION % + DELETE STOP
+        // 4. SELECTED STOP COLOR PICKER + POSITION % + DELETE PIN BUTTON
         Row(
           children: [
             Expanded(
               child: StudioColorSwatchButton(
                 label:
-                    'Stop #${selStop + 1} (${(gStps[selStop] * 100).round()}%)',
+                    'Pin #${selStop + 1} (${(gStps[selStop] * 100).round()}%)',
                 color: gCols[selStop],
                 onColorPicked: (c) {
                   final nc = List<Color>.from(gCols)..[selStop] = c;
@@ -437,20 +461,50 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
               ),
             ),
             const SizedBox(width: 5),
-            OutlinedButton(
-              onPressed: gCols.length <= 2
-                  ? null
-                  : () {
-                      final nc = List<Color>.from(gCols)..removeAt(selStop);
-                      final ns = List<double>.from(gStps)..removeAt(selStop);
-                      onSelectStop((selStop - 1).clamp(0, nc.length - 1));
-                      onStopsChanged(nc, ns);
-                    },
-              style: OutlinedButton.styleFrom(
-                minimumSize: const Size(0, 28),
-                padding: const EdgeInsets.symmetric(horizontal: 7),
+            Tooltip(
+              message: canDeleteStop
+                  ? 'Delete Pin #${selStop + 1} (or drag pin downward off bar)'
+                  : 'A gradient needs at least 2 color pins',
+              child: InkWell(
+                onTap: canDeleteStop ? () => deleteStopAt(selStop) : null,
+                borderRadius: BorderRadius.circular(5),
+                child: Container(
+                  height: 28,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  decoration: BoxDecoration(
+                    color: canDeleteStop
+                        ? _proDanger.withAlpha(38)
+                        : _proBgControl.withAlpha(120),
+                    borderRadius: BorderRadius.circular(5),
+                    border: Border.all(
+                      color: canDeleteStop
+                          ? _proDanger.withAlpha(190)
+                          : _proBorder,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.delete_outline_rounded,
+                        size: 13.5,
+                        color: canDeleteStop ? _proDanger : _proTextDim,
+                      ),
+                      const SizedBox(width: 3),
+                      Text(
+                        canDeleteStop
+                            ? 'Delete #${selStop + 1}'
+                            : 'Min 2',
+                        style: TextStyle(
+                          fontSize: 9.2,
+                          fontWeight: FontWeight.w700,
+                          color: canDeleteStop ? _proDanger : _proTextDim,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
-              child: const Text('Del Stop', style: TextStyle(fontSize: 9.2)),
             ),
           ],
         ),
@@ -7468,18 +7522,19 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
               final previewShadows = <Shadow>[
                 if (st.glowEnabled)
                   Shadow(
-                    color: st.glowColor.withOpacity(st.glowOpacity),
+                    color: st.glowColor.withOpacity(st.glowOpacity.clamp(0.0, 1.0)),
                     blurRadius: (st.glowBlur * 0.55).clamp(4.0, 20.0),
                   ),
                 if (st.glowEnabled && st.glowPasses >= 2)
                   Shadow(
-                    color: st.glowColor.withOpacity(st.glowOpacity * 0.85),
+                    color: st.glowColor
+                        .withOpacity((st.glowOpacity * 0.85).clamp(0.0, 1.0)),
                     blurRadius: (st.glowBlur * 0.30).clamp(2.0, 12.0),
                   ),
                 if (st.dropShadowEnabled)
                   Shadow(
                     color: st.dropShadowColor
-                        .withOpacity(st.dropShadowOpacity * 0.9),
+                        .withOpacity((st.dropShadowOpacity * 0.9).clamp(0.0, 1.0)),
                     offset: Offset(
                       (st.dropShadowOffsetX * 0.25).clamp(-3.0, 3.0),
                       (st.dropShadowOffsetY * 0.25).clamp(-3.0, 4.0),
@@ -7977,4 +8032,464 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
     );
   }
 
+}
+
+/// Photoshop-Style Interactive Multi-Stop Gradient Bar:
+/// - Click the gradient strip to add a new color pin
+/// - Drag any pin Left / Right to adjust position (0%..100%)
+/// - Drag any pin Downward (or far Upward) off the bar to delete it (Photoshop style!)
+/// - Click a pin to select & reveal an instant red `×` delete badge; click again or right-click for pin menu
+class _PsInteractiveGradientStopsBar extends StatefulWidget {
+  final List<Color> colors;
+  final List<double> stops;
+  final List<Color> previewColors;
+  final List<double> previewStops;
+  final bool reverse;
+  final int selectedStopIdx;
+  final ValueChanged<int> onSelectStop;
+  final ValueChanged<double> onAddStopAt;
+  final void Function(int index, double nextStop) onMoveStop;
+  final ValueChanged<int> onDeleteStop;
+  final ValueChanged<int> onDuplicateStop;
+  final ValueChanged<int> onPickStopColor;
+
+  const _PsInteractiveGradientStopsBar({
+    required this.colors,
+    required this.stops,
+    required this.previewColors,
+    required this.previewStops,
+    required this.reverse,
+    required this.selectedStopIdx,
+    required this.onSelectStop,
+    required this.onAddStopAt,
+    required this.onMoveStop,
+    required this.onDeleteStop,
+    required this.onDuplicateStop,
+    required this.onPickStopColor,
+  });
+
+  @override
+  State<_PsInteractiveGradientStopsBar> createState() =>
+      _PsInteractiveGradientStopsBarState();
+}
+
+class _PsInteractiveGradientStopsBarState
+    extends State<_PsInteractiveGradientStopsBar> {
+  static const double _deletePullDownPx = 18.0;
+  static const double _deletePullUpPx = -24.0;
+
+  int? _draggingIdx;
+  double _dragDy = 0.0;
+  int? _hoveredIdx;
+
+  bool get _canDelete => widget.colors.length > 2;
+
+  bool _isInDeleteZone(double dy) =>
+      _canDelete && (dy >= _deletePullDownPx || dy <= _deletePullUpPx);
+
+  Future<void> _openPinContextMenu(
+    BuildContext context,
+    Offset globalPos,
+    int idx,
+  ) async {
+    if (idx < 0 || idx >= widget.colors.length) return;
+    widget.onSelectStop(idx);
+    final overlay =
+        Overlay.maybeOf(context)?.context.findRenderObject() as RenderBox?;
+    if (overlay == null) return;
+    final pct = (widget.stops[idx] * 100).round();
+    final action = await showMenu<String>(
+      context: context,
+      color: _proBgCard,
+      elevation: 10,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(7),
+        side: const BorderSide(color: _proBorder),
+      ),
+      position: RelativeRect.fromRect(
+        Rect.fromLTWH(globalPos.dx, globalPos.dy, 1, 1),
+        Offset.zero & overlay.size,
+      ),
+      items: <PopupMenuEntry<String>>[
+        PopupMenuItem<String>(
+          value: 'color',
+          height: 30,
+          child: Row(
+            children: [
+              Container(
+                width: 12,
+                height: 12,
+                decoration: BoxDecoration(
+                  color: widget.colors[idx],
+                  shape: BoxShape.circle,
+                  border: Border.all(color: Colors.white70),
+                ),
+              ),
+              const SizedBox(width: 7),
+              Text(
+                'Change Pin #${idx + 1} Color ($pct%)...',
+                style: const TextStyle(fontSize: 10.5, color: _proText),
+              ),
+            ],
+          ),
+        ),
+        PopupMenuItem<String>(
+          value: 'duplicate',
+          height: 30,
+          child: Row(
+            children: [
+              const Icon(Icons.copy_rounded, size: 13, color: _proAccentLight),
+              const SizedBox(width: 7),
+              Text(
+                'Duplicate Pin #${idx + 1}',
+                style: const TextStyle(fontSize: 10.5, color: _proText),
+              ),
+            ],
+          ),
+        ),
+        if (_canDelete) ...[
+          const PopupMenuDivider(height: 6),
+          PopupMenuItem<String>(
+            value: 'delete',
+            height: 30,
+            child: Row(
+              children: [
+                const Icon(Icons.delete_outline_rounded,
+                    size: 14, color: _proDanger),
+                const SizedBox(width: 7),
+                Text(
+                  'Delete Pin #${idx + 1}',
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    color: _proDanger,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+    if (!mounted || action == null) return;
+    if (action == 'delete' && _canDelete) {
+      widget.onDeleteStop(idx);
+    } else if (action == 'color') {
+      widget.onPickStopColor(idx);
+    } else if (action == 'duplicate') {
+      widget.onDuplicateStop(idx);
+    }
+  }
+
+  ({List<Color> colors, List<double> stops}) _activeBarGradient() {
+    final dIdx = _draggingIdx;
+    if (dIdx != null &&
+        dIdx >= 0 &&
+        dIdx < widget.colors.length &&
+        _isInDeleteZone(_dragDy) &&
+        widget.colors.length > 2) {
+      final rem = <({Color c, double s})>[];
+      for (int i = 0; i < widget.colors.length; i++) {
+        if (i == dIdx) continue;
+        rem.add((c: widget.colors[i], s: widget.stops[i].clamp(0.0, 1.0)));
+      }
+      rem.sort((a, b) => a.s.compareTo(b.s));
+      if (rem.length >= 2) {
+        final cols = widget.reverse
+            ? rem.map((e) => e.c).toList().reversed.toList()
+            : rem.map((e) => e.c).toList();
+        final stps = widget.reverse
+            ? rem
+                .map((e) => (1.0 - e.s).clamp(0.0, 1.0))
+                .toList()
+                .reversed
+                .toList()
+            : rem.map((e) => e.s).toList();
+        return (colors: cols, stops: stps);
+      }
+    }
+    return (colors: widget.previewColors, stops: widget.previewStops);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final activeDrag = _draggingIdx;
+    final deletingNow = activeDrag != null && _isInDeleteZone(_dragDy);
+    final grad = _activeBarGradient();
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(
+          height: 46,
+          child: LayoutBuilder(
+            builder: (barCtx, box) {
+              final barW = math.max(40.0, box.maxWidth);
+              return Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  // 1. Clickable Gradient Strip ONLY (top 20px) — clicking pins below never spawns accidental stops!
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    top: 2,
+                    height: 20,
+                    child: Tooltip(
+                      message: 'Click anywhere on bar to add a new color pin',
+                      waitDuration: const Duration(milliseconds: 500),
+                      child: MouseRegion(
+                        cursor: SystemMouseCursors.copy,
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTapUp: (d) {
+                            final rawFrac =
+                                (d.localPosition.dx / barW).clamp(0.0, 1.0);
+                            final pos =
+                                widget.reverse ? (1.0 - rawFrac) : rawFrac;
+                            widget.onAddStopAt(pos.clamp(0.0, 1.0));
+                          },
+                          child: Container(
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(
+                                color: deletingNow
+                                    ? _proDanger.withAlpha(200)
+                                    : Colors.white38,
+                              ),
+                              gradient: LinearGradient(
+                                colors: grad.colors,
+                                stops: grad.stops,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+
+                  // 2. Draggable & Deletable Photoshop Color Pins
+                  for (int i = 0; i < widget.colors.length; i++)
+                    Builder(
+                      builder: (pinCtx) {
+                        final isSelected = widget.selectedStopIdx == i;
+                        final isHovered = _hoveredIdx == i;
+                        final isDraggingThis = _draggingIdx == i;
+                        final willDeleteThis =
+                            isDraggingThis && _isInDeleteZone(_dragDy);
+                        final visFrac = widget.reverse
+                            ? (1.0 - widget.stops[i])
+                            : widget.stops[i];
+                        final leftPx = (visFrac * barW - 13)
+                            .clamp(0.0, math.max(0.0, barW - 26));
+                        final topPx = 19.0 +
+                            (isDraggingThis
+                                ? _dragDy.clamp(-16.0, 22.0)
+                                : 0.0);
+                        final showQuickDeleteBadge = _canDelete &&
+                            !isDraggingThis &&
+                            (isSelected || isHovered);
+
+                        return Positioned(
+                          left: leftPx,
+                          top: topPx,
+                          child: MouseRegion(
+                            cursor: willDeleteThis
+                                ? SystemMouseCursors.forbidden
+                                : SystemMouseCursors.grab,
+                            onEnter: (_) => setState(() => _hoveredIdx = i),
+                            onExit: (_) {
+                              if (_hoveredIdx == i) {
+                                setState(() => _hoveredIdx = null);
+                              }
+                            },
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTapUp: (d) {
+                                if (isSelected) {
+                                  _openPinContextMenu(
+                                      pinCtx, d.globalPosition, i);
+                                } else {
+                                  widget.onSelectStop(i);
+                                }
+                              },
+                              onSecondaryTapUp: (d) => _openPinContextMenu(
+                                  pinCtx, d.globalPosition, i),
+                              onPanStart: (_) {
+                                widget.onSelectStop(i);
+                                setState(() {
+                                  _draggingIdx = i;
+                                  _dragDy = 0.0;
+                                });
+                              },
+                              onPanUpdate: (d) {
+                                setState(() {
+                                  _draggingIdx = i;
+                                  _dragDy += d.delta.dy;
+                                });
+                                if (!_isInDeleteZone(_dragDy) &&
+                                    d.delta.dx.abs() > 0.01 &&
+                                    i < widget.stops.length) {
+                                  final deltaFrac = d.delta.dx / barW;
+                                  final nextPos = (widget.stops[i] +
+                                          (widget.reverse
+                                              ? -deltaFrac
+                                              : deltaFrac))
+                                      .clamp(0.0, 1.0);
+                                  widget.onMoveStop(i, nextPos);
+                                }
+                              },
+                              onPanEnd: (_) {
+                                final shouldRemove = _isInDeleteZone(_dragDy);
+                                setState(() {
+                                  _draggingIdx = null;
+                                  _dragDy = 0.0;
+                                });
+                                if (shouldRemove) {
+                                  widget.onDeleteStop(i);
+                                }
+                              },
+                              onPanCancel: () {
+                                setState(() {
+                                  _draggingIdx = null;
+                                  _dragDy = 0.0;
+                                });
+                              },
+                              child: SizedBox(
+                                width: 26,
+                                height: 26,
+                                child: Stack(
+                                  clipBehavior: Clip.none,
+                                  alignment: Alignment.topCenter,
+                                  children: [
+                                    // Top pointer indicator triangle/stem pointing to exact gradient stop
+                                    Positioned(
+                                      top: 0,
+                                      child: Container(
+                                        width: 5,
+                                        height: 5,
+                                        transformAlignment: Alignment.center,
+                                        transform: Matrix4.rotationZ(
+                                            math.pi / 4.0),
+                                        decoration: BoxDecoration(
+                                          color: willDeleteThis
+                                              ? _proDanger
+                                              : (isSelected
+                                                  ? _proAccentLight
+                                                  : Colors.white),
+                                        ),
+                                      ),
+                                    ),
+                                    // Main Circular Color Pin Swatch
+                                    Positioned(
+                                      top: 3,
+                                      child: Opacity(
+                                        opacity: willDeleteThis ? 0.85 : 1.0,
+                                        child: Container(
+                                          width: 17,
+                                          height: 17,
+                                          alignment: Alignment.center,
+                                          decoration: BoxDecoration(
+                                            color: willDeleteThis
+                                                ? _proDanger
+                                                : widget.colors[i],
+                                            shape: BoxShape.circle,
+                                            border: Border.all(
+                                              color: willDeleteThis
+                                                  ? Colors.white
+                                                  : (isSelected
+                                                      ? _proAccentLight
+                                                      : Colors.white),
+                                              width: isSelected ? 2.4 : 1.4,
+                                            ),
+                                            boxShadow: const [
+                                              BoxShadow(
+                                                color: Colors.black87,
+                                                blurRadius: 3.5,
+                                              ),
+                                            ],
+                                          ),
+                                          child: willDeleteThis
+                                              ? const Icon(
+                                                  Icons.close_rounded,
+                                                  size: 11,
+                                                  color: Colors.white,
+                                                )
+                                              : null,
+                                        ),
+                                      ),
+                                    ),
+                                    // Instant 1-Click `×` Delete Badge directly on Selected / Hovered Pin!
+                                    if (showQuickDeleteBadge)
+                                      Positioned(
+                                        right: -1,
+                                        top: -2,
+                                        child: Tooltip(
+                                          message:
+                                              'Delete Pin #${i + 1} (or drag down)',
+                                          child: GestureDetector(
+                                            behavior: HitTestBehavior.opaque,
+                                            onTap: () => widget.onDeleteStop(i),
+                                            child: Container(
+                                              width: 13,
+                                              height: 13,
+                                              alignment: Alignment.center,
+                                              decoration: BoxDecoration(
+                                                color: _proDanger,
+                                                shape: BoxShape.circle,
+                                                border: Border.all(
+                                                  color: Colors.white,
+                                                  width: 1.0,
+                                                ),
+                                                boxShadow: const [
+                                                  BoxShadow(
+                                                    color: Colors.black87,
+                                                    blurRadius: 2,
+                                                  ),
+                                                ],
+                                              ),
+                                              child: const Icon(
+                                                Icons.close_rounded,
+                                                size: 8.5,
+                                                color: Colors.white,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                ],
+              );
+            },
+          ),
+        ),
+        if (deletingNow)
+          Container(
+            margin: const EdgeInsets.only(top: 2),
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+            decoration: BoxDecoration(
+              color: _proDanger.withAlpha(38),
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: _proDanger.withAlpha(160)),
+            ),
+            child: Text(
+              'Release mouse to delete Pin #${activeDrag + 1}',
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 8.5,
+                fontWeight: FontWeight.w700,
+                color: _proDanger,
+              ),
+            ),
+          ),
+      ],
+    );
+  }
 }

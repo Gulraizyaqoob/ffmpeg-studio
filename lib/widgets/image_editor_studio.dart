@@ -1589,17 +1589,19 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   // ===========================================================================
   Future<ui.Image?> _decodeFileToUiImage(String path, {int maxDimension = 4096}) async {
     try {
+      final safeMax = math.max(64, maxDimension);
       final bytes = await File(path).readAsBytes();
       final probeCodec = await ui.instantiateImageCodec(bytes);
       final probeFrame = await probeCodec.getNextFrame();
+      probeCodec.dispose();
       final img = probeFrame.image;
-      if (img.width <= maxDimension && img.height <= maxDimension) {
+      if (img.width <= safeMax && img.height <= safeMax) {
         return img;
       }
       // Memory Guard: Downscale ultra-large 20MP-50MP images safely to <= 4096px to prevent OOM crashes!
-      final scale = maxDimension / math.max(img.width, img.height);
-      final tw = (img.width * scale).round().clamp(64, maxDimension);
-      final th = (img.height * scale).round().clamp(64, maxDimension);
+      final scale = safeMax / math.max(img.width, img.height);
+      final tw = (img.width * scale).round().clamp(64, safeMax);
+      final th = (img.height * scale).round().clamp(64, safeMax);
       img.dispose();
       final safeCodec = await ui.instantiateImageCodec(
         bytes,
@@ -1607,6 +1609,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         targetHeight: th,
       );
       final safeFrame = await safeCodec.getNextFrame();
+      safeCodec.dispose();
       return safeFrame.image;
     } catch (_) {
       return null;
@@ -1637,7 +1640,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   }) async {
     if (!File(path).existsSync()) return;
     final img = await _decodeFileToUiImage(path);
-    if (img == null || !mounted) {
+    if (!mounted) {
+      img?.dispose();
+      return;
+    }
+    if (img == null) {
       _setStatus('Could not decode image: ${p.basename(path)}');
       return;
     }
@@ -1661,8 +1668,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _docWidth / math.max(1, img.width),
         _docHeight / math.max(1, img.height),
       );
-      final w = (img.width * fitScale).clamp(64.0, _docWidth.toDouble());
-      final h = (img.height * fitScale).clamp(64.0, _docHeight.toDouble());
+      final minW = math.min(64.0, _docWidth.toDouble());
+      final minH = math.min(64.0, _docHeight.toDouble());
+      final w = (img.width * fitScale).clamp(minW, _docWidth.toDouble());
+      final h = (img.height * fitScale).clamp(minH, _docHeight.toDouble());
       final layer = PsLayer(
         id: 'img_${DateTime.now().microsecondsSinceEpoch}',
         name: p.basenameWithoutExtension(path),
@@ -1809,7 +1818,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       if (!File(nextPath).existsSync()) continue;
 
       final img = await _decodeFileToUiImage(nextPath);
-      if (!mounted) return;
+      if (!mounted) {
+        img?.dispose();
+        return;
+      }
       if (img == null) {
         _setStatus('Skipped unreadable image: ${p.basename(nextPath)}');
         continue;
@@ -3197,9 +3209,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       if (st.customPath != null) {
         st.customPath = st.customPath!.shift(Offset(dx, dy));
       }
-      st._cachedDabs.clear();
-      st._sampledPointCount = 0;
-      st._dabCarry = 0.0;
+      st.invalidateDabs();
     }
     if (shiftBaseMaskOffset && layer.baseMaskImage != null) {
       layer.baseMaskOffsetX += dx;
@@ -3218,9 +3228,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       if (st.customPath != null) {
         st.customPath = st.customPath!.shift(Offset(dx, dy));
       }
-      st._cachedDabs.clear();
-      st._sampledPointCount = 0;
-      st._dabCarry = 0.0;
+      st.invalidateDabs();
     }
   }
 
@@ -4114,13 +4122,16 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     final txt = initialText ?? 'NEW TEXT';
     final isRtl = _defaultTextRtl || RegExp(r'[\u0600-\u06FF]').hasMatch(txt);
     final vert = forceVertical ?? (_activeTool == PsTool.verticalText);
+    final padX = math.min(60.0, _docWidth * 0.5);
+    final padY = math.min(60.0, _docHeight * 0.5);
+    final minTxtW = math.min(240.0, _docWidth.toDouble());
     final layer = PsLayer(
       id: 'txt_${DateTime.now().microsecondsSinceEpoch}',
       name: txt.length > 20 ? '${txt.substring(0, 19)}…' : txt,
       type: 'text',
-      x: docPos.dx.clamp(60.0, _docWidth - 60.0),
-      y: docPos.dy.clamp(60.0, _docHeight - 60.0),
-      width: (_docWidth * 0.65).clamp(240.0, _docWidth.toDouble()),
+      x: docPos.dx.clamp(padX, math.max(padX, _docWidth - padX)),
+      y: docPos.dy.clamp(padY, math.max(padY, _docHeight - padY)),
+      width: (_docWidth * 0.65).clamp(minTxtW, _docWidth.toDouble()),
       height: 160.0,
       text: txt,
       fontSize: _defaultFontSize.clamp(8.0, 4000.0),
@@ -4333,7 +4344,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         },
       );
       final cutoutImg = await _decodeFileToUiImage(outPath);
-      if (cutoutImg != null && mounted) {
+      if (cutoutImg == null || !mounted) {
+        cutoutImg?.dispose();
+        if (origImg != null && !identical(origImg, layer.decodedImage)) {
+          origImg.dispose();
+        }
+        return;
+      }
+      {
         // Extract true Photoshop B&W Alpha Mask (White = Revealed Subject, Black = Hidden Background!)
         final mw = cutoutImg.width;
         final mh = cutoutImg.height;
@@ -4365,11 +4383,21 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           }
         } catch (_) {}
 
+        if (!mounted) {
+          baseMaskUiImg.dispose();
+          cutoutImg.dispose();
+          if (origImg != null && !identical(origImg, layer.decodedImage)) {
+            origImg.dispose();
+          }
+          return;
+        }
+
         _pushUndo('Remove Background (Mask)');
         setState(() {
           if (origImg != null) {
             layer.imagePath = sourcePath;
             layer.decodedImage = origImg;
+            cutoutImg.dispose();
           } else {
             layer.imagePath = outPath;
             layer.decodedImage = cutoutImg;
@@ -5665,8 +5693,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       canvasBgBlur: _canvasBgBlur,
       showCheckerboard: false,
       colorMatrix: includeGlobalColorGrade ? _buildGlobalColorMatrix() : null,
-      vignette: (includeGlobalColorGrade && !_showBeforeOriginal) ? _vignette : 0.0,
-      showBeforeOriginal: _showBeforeOriginal,
+      vignette: includeGlobalColorGrade ? _vignette : 0.0,
+      showBeforeOriginal: false,
       selectedLayerId: null,
       selectionRect: null,
       marqueeIsEllipse: false,
@@ -5676,10 +5704,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       getPenHoverPt: () => null,
       penHoverClosesPath: false,
       showGuides: false,
-      filmGrain: (includeGlobalColorGrade && !_showBeforeOriginal) ? _filmGrain : 0.0,
-      bloomStrength: (includeGlobalColorGrade && !_showBeforeOriginal) ? _bloomStrength : 0.0,
-      halationStrength: (includeGlobalColorGrade && !_showBeforeOriginal) ? _halationStrength : 0.0,
-      relightEnabled: includeGlobalColorGrade && !_showBeforeOriginal && _relightEnabled,
+      filmGrain: includeGlobalColorGrade ? _filmGrain : 0.0,
+      bloomStrength: includeGlobalColorGrade ? _bloomStrength : 0.0,
+      halationStrength: includeGlobalColorGrade ? _halationStrength : 0.0,
+      relightEnabled: includeGlobalColorGrade && _relightEnabled,
       relightPosFrac: Offset(_relightX, _relightY),
       relightColor: _relightColor,
       relightIntensity: _relightIntensity,
@@ -5722,9 +5750,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     List<PsLayer>? overrideLayers,
     String? overrideBgMode,
     bool includeGlobalColorGrade = true,
+    bool forceBeforeOriginal = false,
   }) async {
-    final w = overrideW ?? _docWidth;
-    final h = overrideH ?? _docHeight;
+    final w = math.max(1, overrideW ?? _docWidth);
+    final h = math.max(1, overrideH ?? _docHeight);
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(
       recorder,
@@ -5734,6 +5763,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       canvas.scale(w / _docWidth, h / _docHeight);
     }
 
+    final useGrade = includeGlobalColorGrade && !forceBeforeOriginal;
     final painter = _PsDocumentPainter(
       docWidth: _docWidth,
       docHeight: _docHeight,
@@ -5752,9 +5782,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       canvasBgGradReverse: _canvasBgGradReverse,
       canvasBgBlur: _canvasBgBlur,
       showCheckerboard: false, // NEVER bake checkerboard into exported image!
-      colorMatrix: includeGlobalColorGrade ? _buildGlobalColorMatrix() : null,
-      vignette: (includeGlobalColorGrade && !_showBeforeOriginal) ? _vignette : 0.0,
-      showBeforeOriginal: _showBeforeOriginal,
+      colorMatrix: useGrade ? _buildGlobalColorMatrix() : null,
+      vignette: useGrade ? _vignette : 0.0,
+      showBeforeOriginal: forceBeforeOriginal,
       selectedLayerId: null,
       selectionRect: null,
       marqueeIsEllipse: false,
@@ -5764,10 +5794,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       getPenHoverPt: () => null,
       penHoverClosesPath: false,
       showGuides: false,
-      filmGrain: (includeGlobalColorGrade && !_showBeforeOriginal) ? _filmGrain : 0.0,
-      bloomStrength: (includeGlobalColorGrade && !_showBeforeOriginal) ? _bloomStrength : 0.0,
-      halationStrength: (includeGlobalColorGrade && !_showBeforeOriginal) ? _halationStrength : 0.0,
-      relightEnabled: includeGlobalColorGrade && !_showBeforeOriginal && _relightEnabled,
+      filmGrain: useGrade ? _filmGrain : 0.0,
+      bloomStrength: useGrade ? _bloomStrength : 0.0,
+      halationStrength: useGrade ? _halationStrength : 0.0,
+      relightEnabled: useGrade && _relightEnabled,
       relightPosFrac: Offset(_relightX, _relightY),
       relightColor: _relightColor,
       relightIntensity: _relightIntensity,
@@ -6027,7 +6057,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     final outDir = await FilePicker.platform.getDirectoryPath(
       dialogTitle: 'Select Output Folder for Batch Enhanced Images',
     );
-    if (outDir == null) return;
+    if (outDir == null || !mounted) return;
 
     setState(() {
       _isBusy = true;
@@ -6045,6 +6075,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         sharedLogoImg = await _decodeFileToUiImage(_batchWatermarkLogoPath!);
       }
       for (int i = 0; i < _batchImagePaths.length; i++) {
+        if (!mounted) break;
         final src = _batchImagePaths[i];
         if (!File(src).existsSync()) continue;
         setState(() {
@@ -6459,7 +6490,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   /// Serializes the complete Image Studio project (layers, masks, fonts, guides, grades, LUTs) to [targetPath].
   Future<void> _writeProjectFileToPath(String targetPath) async {
-    final snapshotLayers = List<PsLayer>.from(_layers);
+    final snapshotLayers = _layers.map((l) => l.copy()).toList();
     final layersJson = <Map<String, dynamic>>[];
     for (final l in snapshotLayers) {
       layersJson.add(await PsProjectCodec.layerToJson(l));
@@ -6974,7 +7005,18 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         loadedLutPath = null;
       }
 
-      if (!mounted) return;
+      if (!mounted) {
+        for (final l in loadedLayers) {
+          l.invalidateMaskCache();
+          try {
+            l.decodedImage?.dispose();
+          } catch (_) {}
+          try {
+            l.baseMaskImage?.dispose();
+          } catch (_) {}
+        }
+        return;
+      }
       _pushUndo(isRecovery ? 'Recover Auto-Save' : 'Load Project');
       setState(() {
         _docWidth = ((raw['docWidth'] as num?)?.toInt() ?? 1920).clamp(64, 4096);
@@ -6988,19 +7030,22 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _canvasBgMode = (raw['canvasBgMode'] ?? 'transparent').toString();
         _canvasBgColor1 = Color((raw['canvasBgColor1'] as num?)?.toInt() ?? 0xFF0F172A);
         _canvasBgColor2 = Color((raw['canvasBgColor2'] as num?)?.toInt() ?? 0xFF1E1B4B);
-        if (raw['canvasBgGradColors'] is List &&
-            (raw['canvasBgGradColors'] as List).length >= 2) {
-          _canvasBgGradColors = (raw['canvasBgGradColors'] as List)
-              .whereType<num>()
-              .map((v) => Color(v.toInt()))
-              .toList();
-          if (raw['canvasBgGradStops'] is List &&
-              (raw['canvasBgGradStops'] as List).length ==
-                  _canvasBgGradColors.length) {
-            _canvasBgGradStops = (raw['canvasBgGradStops'] as List)
+        final parsedGradColors = (raw['canvasBgGradColors'] is List)
+            ? (raw['canvasBgGradColors'] as List)
                 .whereType<num>()
-                .map((v) => v.toDouble().clamp(0.0, 1.0))
-                .toList();
+                .map((v) => Color(v.toInt()))
+                .toList()
+            : <Color>[];
+        if (parsedGradColors.length >= 2) {
+          _canvasBgGradColors = parsedGradColors;
+          final parsedStops = (raw['canvasBgGradStops'] is List)
+              ? (raw['canvasBgGradStops'] as List)
+                  .whereType<num>()
+                  .map((v) => v.toDouble().clamp(0.0, 1.0))
+                  .toList()
+              : <double>[];
+          if (parsedStops.length == _canvasBgGradColors.length) {
+            _canvasBgGradStops = parsedStops;
           } else {
             _canvasBgGradStops = List.generate(
               _canvasBgGradColors.length,
@@ -7059,6 +7104,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           ..addAll(((raw['vGuides'] as List?) ?? const [])
               .whereType<num>()
               .map((n) => n.toDouble()));
+        for (final oldL in _layers) {
+          oldL.invalidateMaskCache();
+        }
         _layers
           ..clear()
           ..addAll(loadedLayers);
@@ -7825,17 +7873,22 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       final pic = rec.endRecording();
       final baked = await pic.toImage(w, h);
       pic.dispose();
-      final bd = await baked.toByteData(format: ui.ImageByteFormat.png);
-      if (bd == null) return;
 
-      // Apply directly onto the layer's raster image so it stays 100% crisp even across Undo/Export!
+      // Render raw unstyled layer geometry + mask so live Opacity, Blend Mode, FX & Smart Filters stay non-destructive!
+      final cleanLayer = layer.copy()
+        ..opacity = 1.0
+        ..blendModeId = 'normal'
+        ..groupId = null
+        ..clearAllFx()
+        ..clearSmartFilters();
       final renderedBytes = await _renderDocumentToPngBytes(
-        overrideLayers: [layer],
+        overrideLayers: [cleanLayer],
         overrideBgMode: 'transparent',
         includeGlobalColorGrade: false,
       );
       final codec = await ui.instantiateImageCodec(renderedBytes);
       final baseFrame = await codec.getNextFrame();
+      codec.dispose();
 
       final compRec = ui.PictureRecorder();
       final compC = Canvas(compRec, docRect);
@@ -7852,32 +7905,47 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       baked.dispose();
       compPic.dispose();
 
-      if (finalBd != null && mounted) {
-        final outPath = p.join(
-          Directory.systemTemp.path,
-          'ps_wand_${DateTime.now().microsecondsSinceEpoch}.png',
-        );
-        await File(outPath).writeAsBytes(finalBd.buffer.asUint8List(), flush: true);
-        setState(() {
-          layer.type = 'image';
-          layer.imagePath = outPath;
-          layer.decodedImage = finalImg;
-          layer.x = _docWidth / 2.0;
-          layer.y = _docHeight / 2.0;
-          layer.width = _docWidth.toDouble();
-          layer.height = _docHeight.toDouble();
-          layer.scale = 1.0;
-          layer.rotationDeg = 0.0;
-          layer.maskStrokes.clear();
-          layer.invalidateMaskCache();
-          _wandResult = null;
-          _selectionRect = null;
-          _statusText = keepInside
-              ? 'Magic Wand Kept Selected Area!'
-              : 'Magic Wand Cut Out Selected Area!';
-        });
-        _scheduleCanvasTick();
+      if (finalBd == null || !mounted) {
+        finalImg.dispose();
+        return;
       }
+      final outPath = p.join(
+        Directory.systemTemp.path,
+        'ps_wand_${DateTime.now().microsecondsSinceEpoch}.png',
+      );
+      await File(outPath).writeAsBytes(finalBd.buffer.asUint8List(), flush: true);
+      if (!mounted) {
+        finalImg.dispose();
+        return;
+      }
+      setState(() {
+        layer.type = 'image';
+        layer.imagePath = outPath;
+        layer.decodedImage = finalImg;
+        layer.x = _docWidth / 2.0;
+        layer.y = _docHeight / 2.0;
+        layer.width = _docWidth.toDouble();
+        layer.height = _docHeight.toDouble();
+        layer.scale = 1.0;
+        layer.rotationDeg = 0.0;
+        layer.flipH = false;
+        layer.flipV = false;
+        layer.anchorX = 0.0;
+        layer.anchorY = 0.0;
+        layer.perspectiveCorners = null;
+        layer.hasMask = false;
+        layer.maskInverted = false;
+        layer.baseMaskImage = null;
+        layer.baseMaskPath = null;
+        layer.maskStrokes.clear();
+        layer.invalidateMaskCache();
+        _disposeWandResult();
+        _selectionRect = null;
+        _statusText = keepInside
+            ? 'Magic Wand Kept Selected Area!'
+            : 'Magic Wand Cut Out Selected Area!';
+      });
+      _scheduleCanvasTick();
     } catch (e) {
       _setStatus('Magic Wand Apply Error: $e');
     }
@@ -8004,7 +8072,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
     final target = _targetImageLayer;
     if (target == null || target.decodedImage == null) {
-      _pushUndo('Paint Bucket Fill Canvas');
       final rec = ui.PictureRecorder();
       final r = Rect.fromLTWH(0, 0, _docWidth.toDouble(), _docHeight.toDouble());
       Canvas(rec, r).drawRect(
@@ -8015,31 +8082,38 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       final img = await pic.toImage(_docWidth, _docHeight);
       final bd = await img.toByteData(format: ui.ImageByteFormat.png);
       pic.dispose();
-      if (bd != null && mounted) {
-        final outPath = p.join(
-          Directory.systemTemp.path,
-          'ps_fill_${DateTime.now().microsecondsSinceEpoch}.png',
-        );
-        await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
-        final layer = PsLayer(
-          id: 'fill_${DateTime.now().microsecondsSinceEpoch}',
-          name: 'Color Fill (${ColorUtils.toHex(_activeColor)})',
-          type: 'image',
-          x: _docWidth / 2.0,
-          y: _docHeight / 2.0,
-          width: _docWidth.toDouble(),
-          height: _docHeight.toDouble(),
-          imagePath: outPath,
-          originalImagePath: outPath,
-          decodedImage: img,
-        );
-        setState(() {
-          _layers.add(layer);
-          _setSingleLayerSelection(layer.id);
-          _statusText = 'Filled new layer with ${ColorUtils.toHex(_activeColor)}!';
-        });
-        _scheduleCanvasTick();
+      if (bd == null || !mounted) {
+        img.dispose();
+        return;
       }
+      final outPath = p.join(
+        Directory.systemTemp.path,
+        'ps_fill_${DateTime.now().microsecondsSinceEpoch}.png',
+      );
+      await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+      if (!mounted) {
+        img.dispose();
+        return;
+      }
+      _pushUndo('Paint Bucket Fill Canvas');
+      final layer = PsLayer(
+        id: 'fill_${DateTime.now().microsecondsSinceEpoch}',
+        name: 'Color Fill (${ColorUtils.toHex(_activeColor)})',
+        type: 'image',
+        x: _docWidth / 2.0,
+        y: _docHeight / 2.0,
+        width: _docWidth.toDouble(),
+        height: _docHeight.toDouble(),
+        imagePath: outPath,
+        originalImagePath: outPath,
+        decodedImage: img,
+      );
+      setState(() {
+        _layers.add(layer);
+        _setSingleLayerSelection(layer.id);
+        _statusText = 'Filled new layer with ${ColorUtils.toHex(_activeColor)}!';
+      });
+      _scheduleCanvasTick();
       return;
     }
 
@@ -8069,21 +8143,27 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         opacity: _brushOpacity,
       );
       final bd = await updated.toByteData(format: ui.ImageByteFormat.png);
-      if (bd != null && mounted) {
-        final outPath = p.join(
-          Directory.systemTemp.path,
-          'ps_bucket_${DateTime.now().microsecondsSinceEpoch}.png',
-        );
-        await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
-        _pushUndo('Paint Bucket Fill');
-        setState(() {
-          target.imagePath = outPath;
-          target.decodedImage = updated;
-          _statusText =
-              'Paint Bucket filled with ${ColorUtils.toHex(_activeColor)} (Ctrl+Z Undo)';
-        });
-        _scheduleCanvasTick();
+      if (bd == null || !mounted) {
+        if (!identical(updated, srcImg)) updated.dispose();
+        return;
       }
+      final outPath = p.join(
+        Directory.systemTemp.path,
+        'ps_bucket_${DateTime.now().microsecondsSinceEpoch}.png',
+      );
+      await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+      if (!mounted) {
+        if (!identical(updated, srcImg)) updated.dispose();
+        return;
+      }
+      _pushUndo('Paint Bucket Fill');
+      setState(() {
+        target.imagePath = outPath;
+        target.decodedImage = updated;
+        _statusText =
+            'Paint Bucket filled with ${ColorUtils.toHex(_activeColor)} (Ctrl+Z Undo)';
+      });
+      _scheduleCanvasTick();
     } catch (e) {
       _setStatus('Paint Bucket Error: $e');
     } finally {
@@ -8186,20 +8266,26 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       }
 
       final bd = await updated.toByteData(format: ui.ImageByteFormat.png);
-      if (bd != null && mounted) {
-        final outPath = p.join(
-          Directory.systemTemp.path,
-          'ps_pxtool_${DateTime.now().microsecondsSinceEpoch}.png',
-        );
-        await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
-        _pushUndo(toolLabel);
-        setState(() {
-          target.imagePath = outPath;
-          target.decodedImage = updated;
-          _statusText = '$toolLabel applied! (Ctrl+Z Undo)';
-        });
-        _scheduleCanvasTick();
+      if (bd == null || !mounted) {
+        if (!identical(updated, srcImg)) updated.dispose();
+        return;
       }
+      final outPath = p.join(
+        Directory.systemTemp.path,
+        'ps_pxtool_${DateTime.now().microsecondsSinceEpoch}.png',
+      );
+      await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+      if (!mounted) {
+        if (!identical(updated, srcImg)) updated.dispose();
+        return;
+      }
+      _pushUndo(toolLabel);
+      setState(() {
+        target.imagePath = outPath;
+        target.decodedImage = updated;
+        _statusText = '$toolLabel applied! (Ctrl+Z Undo)';
+      });
+      _scheduleCanvasTick();
     } catch (e) {
       _setStatus('$toolLabel Error: $e');
     } finally {
@@ -8697,6 +8783,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     VoidCallback? onAfterStateUpdate,
   }) async {
     ui.Image finalImg = processedImage;
+    bool assignedToLayer = false;
     try {
       if (ctx.isDocSpaceComposite) {
         finalImg = await _PsContentAwareHealingEngine.compositeRetouchDeltaOntoLayer(
@@ -8714,12 +8801,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         'ps_retouch_${DateTime.now().microsecondsSinceEpoch}.png',
       );
       await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+      if (!mounted) return;
 
       _pushUndo('$opName (${ctx.modeLabel})');
       setState(() {
         if (!ctx.isDocSpaceComposite && ctx.directTargetLayer != null) {
           ctx.directTargetLayer!.imagePath = outPath;
           ctx.directTargetLayer!.decodedImage = finalImg;
+          assignedToLayer = true;
         } else if (ctx.createNewLayer || ctx.activeTargetLayer == null) {
           final newLayer = PsLayer(
             id: 'rt_${DateTime.now().microsecondsSinceEpoch}',
@@ -8737,6 +8826,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           _layers.insert(idx, newLayer);
           _sanitizeClippingMasks();
           _setSingleLayerSelection(newLayer.id);
+          assignedToLayer = true;
         } else {
           final t = ctx.activeTargetLayer!;
           t.type = 'image';
@@ -8753,6 +8843,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           t.flipV = false;
           t.paintStrokes.clear();
           t.invalidateMaskCache();
+          assignedToLayer = true;
         }
         onAfterStateUpdate?.call();
         _statusText = '$statusMessage [Sample: ${ctx.modeLabel}]';
@@ -8765,6 +8856,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         if (!identical(processedImage, finalImg)) {
           try { processedImage.dispose(); } catch (_) {}
         }
+      }
+      if (!assignedToLayer && !identical(finalImg, ctx.sampleImage)) {
+        try { finalImg.dispose(); } catch (_) {}
       }
     }
   }
@@ -8988,6 +9082,13 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         (_removeEngineMode == 'auto' && hasGeminiKey);
 
     await _captureBeforeCompareSnapshot();
+    if (!mounted) {
+      if (ctx.isDocSpaceComposite) {
+        try { ctx.sampleImage.dispose(); } catch (_) {}
+        try { ctx.existingLayerCanvasImg?.dispose(); } catch (_) {}
+      }
+      return;
+    }
     setState(() {
       _isBusy = true;
       _busyProgress = 0.25;
@@ -13616,7 +13717,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                 ),
                               ),
                               Positioned(
-                                left: (hx - 6).clamp(0.0, box.maxWidth - 12),
+                                left: (hx - 6).clamp(
+                                    0.0, math.max(0.0, box.maxWidth - 12)),
                                 child: Container(
                                   width: 12,
                                   height: 18,
@@ -14407,8 +14509,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
         final int cLeft = clampedBounds.left.floor().clamp(0, _docWidth - 1);
         final int cTop = clampedBounds.top.floor().clamp(0, _docHeight - 1);
-        final int cW = clampedBounds.width.ceil().clamp(2, _docWidth - cLeft);
-        final int cH = clampedBounds.height.ceil().clamp(2, _docHeight - cTop);
+        final int maxRemW = math.max(1, _docWidth - cLeft);
+        final int maxRemH = math.max(1, _docHeight - cTop);
+        final int cW = clampedBounds.width.ceil().clamp(math.min(2, maxRemW), maxRemW);
+        final int cH = clampedBounds.height.ceil().clamp(math.min(2, maxRemH), maxRemH);
 
         final layerPng = await _renderDocumentToPngBytes(
           overrideLayers: [sel],
@@ -14465,6 +14569,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           'ps_layer_via_copy_${DateTime.now().microsecondsSinceEpoch}.png',
         );
         await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+        if (!mounted) {
+          croppedImg.dispose();
+          return;
+        }
 
         _pushUndo('Layer via Copy (Selection)');
         final newLayer = PsLayer(
@@ -15076,14 +15184,13 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   // ===========================================================================
   Future<void> _captureBeforeCompareSnapshot({bool uneditedOriginal = false}) async {
     try {
-      final prevBefore = _showBeforeOriginal;
-      if (uneditedOriginal) _showBeforeOriginal = true;
       final pngBytes = await _renderDocumentToPngBytes(
         includeGlobalColorGrade: !uneditedOriginal,
+        forceBeforeOriginal: uneditedOriginal,
       );
-      if (uneditedOriginal) _showBeforeOriginal = prevBefore;
       final codec = await ui.instantiateImageCodec(pngBytes);
       final frame = await codec.getNextFrame();
+      codec.dispose();
       if (mounted) {
         final oldImg = _beforeCompareImage;
         setState(() {
@@ -15205,6 +15312,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
 
     await _captureBeforeCompareSnapshot();
+    if (!mounted) return;
     setState(() {
       _isBusy = true;
       _busyProgress = 0.15;
@@ -15212,9 +15320,15 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     });
 
     try {
-      // Render ONLY the target image layer (never flatten text/shapes/other layers into imgLayer!)
+      // Render ONLY the target image layer without baking live Opacity/BlendMode/FX/SmartFilters twice!
+      final cleanTarget = imgLayer.copy()
+        ..opacity = 1.0
+        ..blendModeId = 'normal'
+        ..groupId = null
+        ..clearAllFx()
+        ..clearSmartFilters();
       final singleLayerBytes = await _renderDocumentToPngBytes(
-        overrideLayers: [imgLayer],
+        overrideLayers: [cleanTarget],
         overrideBgMode: 'transparent',
         includeGlobalColorGrade: false,
       );
@@ -15231,7 +15345,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         },
       );
       final newImg = await _decodeFileToUiImage(res.outputPath);
-      if (newImg != null && mounted) {
+      if (!mounted) {
+        newImg?.dispose();
+        return;
+      }
+      if (newImg != null) {
         _pushUndo('AI Magic Eraser');
         setState(() {
           imgLayer.imagePath = res.outputPath;
@@ -15242,6 +15360,15 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           imgLayer.height = _docHeight.toDouble();
           imgLayer.scale = 1.0;
           imgLayer.rotationDeg = 0.0;
+          imgLayer.flipH = false;
+          imgLayer.flipV = false;
+          imgLayer.anchorX = 0.0;
+          imgLayer.anchorY = 0.0;
+          imgLayer.perspectiveCorners = null;
+          imgLayer.hasMask = false;
+          imgLayer.maskInverted = false;
+          imgLayer.baseMaskImage = null;
+          imgLayer.baseMaskPath = null;
           imgLayer.maskStrokes.clear();
           imgLayer.invalidateMaskCache();
           _clearAllSelectionStates();
@@ -15265,6 +15392,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return;
     }
     await _captureBeforeCompareSnapshot();
+    if (!mounted) return;
     setState(() {
       _isBusy = true;
       _busyProgress = 0.15;
@@ -15278,7 +15406,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         },
       );
       final newImg = await _decodeFileToUiImage(outPath);
-      if (newImg != null && mounted) {
+      if (!mounted) {
+        newImg?.dispose();
+        return;
+      }
+      if (newImg != null) {
         _pushUndo('AI Smart Select');
         final subjectLayer = PsLayer(
           id: 'subj_${DateTime.now().microsecondsSinceEpoch}',
@@ -15321,6 +15453,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return;
     }
     await _captureBeforeCompareSnapshot();
+    if (!mounted) return;
     setState(() {
       _isBusy = true;
       _busyProgress = 0.12;
@@ -15336,7 +15469,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       );
       final bgImg = await _decodeFileToUiImage(split.blurredBgPath);
       final fgImg = await _decodeFileToUiImage(split.foregroundSubjectPath);
-      if (bgImg != null && fgImg != null && mounted) {
+      if (!mounted || bgImg == null || fgImg == null) {
+        bgImg?.dispose();
+        fgImg?.dispose();
+        return;
+      }
+      {
         _pushUndo('Text Behind Subject + Bokeh');
         final existingText =
             _layers.where((l) => l.type == 'text').lastOrNull;
@@ -15414,6 +15552,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return;
     }
     await _captureBeforeCompareSnapshot();
+    if (!mounted) return;
     setState(() {
       _isBusy = true;
       _busyProgress = 0.15;
@@ -15428,7 +15567,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         },
       );
       final upImg = await _decodeFileToUiImage(res.outputPath);
-      if (upImg != null && mounted) {
+      if (!mounted) {
+        upImg?.dispose();
+        return;
+      }
+      if (upImg != null) {
         _pushUndo('AI Upscale ${scale}x');
         setState(() {
           imgLayer.imagePath = res.outputPath;
@@ -15454,6 +15597,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return;
     }
     await _captureBeforeCompareSnapshot();
+    if (!mounted) return;
     setState(() {
       _isBusy = true;
       _busyProgress = 0.18;
@@ -15467,7 +15611,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         },
       );
       final newImg = await _decodeFileToUiImage(outPath);
-      if (newImg != null && mounted) {
+      if (!mounted) {
+        newImg?.dispose();
+        return;
+      }
+      if (newImg != null) {
         _pushUndo('AI Studio Relight');
         setState(() {
           imgLayer.imagePath = outPath;
@@ -15526,13 +15674,18 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           ],
         ),
       );
-      ctrl.dispose();
+      if (!mounted) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => ctrl.dispose());
+        return;
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) => ctrl.dispose());
       if (entered == null || entered.trim().isEmpty) return;
       prompt = entered.trim();
       _genFillPromptCtrl.text = prompt;
     }
 
     await _captureBeforeCompareSnapshot();
+    if (!mounted) return;
     setState(() {
       _isBusy = true;
       _busyProgress = 0.22;
@@ -15549,7 +15702,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         },
       );
       final newImg = await _decodeFileToUiImage(outPath);
-      if (newImg != null && mounted) {
+      if (!mounted) {
+        newImg?.dispose();
+        return;
+      }
+      if (newImg != null) {
         _pushUndo('AI Generative Fill');
         final genLayer = PsLayer(
           id: 'genfill_${DateTime.now().microsecondsSinceEpoch}',
@@ -15587,6 +15744,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return;
     }
     await _captureBeforeCompareSnapshot();
+    if (!mounted) return;
     setState(() {
       _isBusy = true;
       _busyProgress = 0.16;
@@ -15603,7 +15761,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         },
       );
       final expImg = await _decodeFileToUiImage(res.outputPath);
-      if (expImg != null && mounted) {
+      if (!mounted) {
+        expImg?.dispose();
+        return;
+      }
+      if (expImg != null) {
         _pushUndo('AI Expand ${tw}×$th');
         setState(() {
           _docWidth = tw;
@@ -15638,6 +15800,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     if (_isBusy) return;
     final prompt = (customPrompt ?? _studioBgPromptCtrl.text).trim();
     await _captureBeforeCompareSnapshot();
+    if (!mounted) return;
     setState(() {
       _isBusy = true;
       _busyProgress = 0.18;
@@ -15653,7 +15816,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         },
       );
       final bgImg = await _decodeFileToUiImage(res.outputPath);
-      if (bgImg != null && mounted) {
+      if (!mounted) {
+        bgImg?.dispose();
+        return;
+      }
+      if (bgImg != null) {
         _pushUndo('AI Studio Background');
         final bgLayer = PsLayer(
           id: 'stbg_${DateTime.now().microsecondsSinceEpoch}',
@@ -15878,6 +16045,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     final providerTitle = FreeImageGenSettings.labelFor(activeProvider);
 
     await _captureBeforeCompareSnapshot();
+    if (!mounted) return;
     setState(() {
       _isBusy = true;
       _busyProgress = 0.14;
@@ -15929,14 +16097,20 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       }
 
       final uiImg = await _decodeFileToUiImage(outPath);
-      if (uiImg != null && mounted) {
+      if (!mounted) {
+        uiImg?.dispose();
+        return;
+      }
+      if (uiImg != null) {
         _pushUndo(doGenerateNew ? 'AI Generate ($engineLabel)' : 'Gemini AI Edit');
         final fitScale = math.min(
           _docWidth / math.max(1, uiImg.width),
           _docHeight / math.max(1, uiImg.height),
         );
-        final lw = (uiImg.width * fitScale).clamp(64.0, _docWidth.toDouble());
-        final lh = (uiImg.height * fitScale).clamp(64.0, _docHeight.toDouble());
+        final minW = math.min(64.0, _docWidth.toDouble());
+        final minH = math.min(64.0, _docHeight.toDouble());
+        final lw = (uiImg.width * fitScale).clamp(minW, _docWidth.toDouble());
+        final lh = (uiImg.height * fitScale).clamp(minH, _docHeight.toDouble());
         final shortName = raw.length > 18 ? '${raw.substring(0, 17)}…' : raw;
         final newLayer = PsLayer(
           id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
@@ -15990,6 +16164,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _studioFocusNode.requestFocus();
 
     await _captureBeforeCompareSnapshot();
+    if (!mounted) return;
     setState(() {
       _isBusy = true;
       _busyProgress = 0.25;

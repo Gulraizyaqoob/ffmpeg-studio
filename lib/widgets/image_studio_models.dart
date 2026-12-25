@@ -220,6 +220,16 @@ class PsPenPathHelper {
     return pts;
   }
 
+  static double _distToSegment(Offset p, Offset a, Offset b) {
+    final ab = b - a;
+    final len2 = ab.dx * ab.dx + ab.dy * ab.dy;
+    if (len2 <= 1e-6) return (p - a).distance;
+    final t = (((p.dx - a.dx) * ab.dx + (p.dy - a.dy) * ab.dy) / len2)
+        .clamp(0.0, 1.0);
+    final proj = Offset(a.dx + ab.dx * t, a.dy + ab.dy * t);
+    return (p - proj).distance;
+  }
+
   /// Finds the closest curve segment index to [pt] (for Curvature Tool drag-to-bend!).
   static ({int insertAfterIndex, double distance})? hitTestSegment(
     List<PsPenNode> nodes,
@@ -235,14 +245,18 @@ class PsPenPathHelper {
       final a = nodes[i];
       final b = nodes[j];
       final ctrl = segmentControls(nodes, i, j, closed);
-      const samples = 20;
-      for (int s = 1; s < samples; s++) {
-        final samplePt = evalCubic(a.pos, ctrl.c1, ctrl.c2, b.pos, s / samples);
-        final d = (samplePt - pt).distance;
+      const samples = 24;
+      Offset prev = a.pos;
+      for (int s = 1; s <= samples; s++) {
+        final samplePt = s == samples
+            ? b.pos
+            : evalCubic(a.pos, ctrl.c1, ctrl.c2, b.pos, s / samples);
+        final d = _distToSegment(pt, prev, samplePt);
         if (d < bestDist) {
           bestDist = d;
           bestSeg = i;
         }
+        prev = samplePt;
       }
     }
     if (bestSeg == -1) return null;
@@ -254,7 +268,7 @@ class PsPenPathHelper {
 class _PsBrushSpriteCache {
   static const int spriteSize = 128;
   static final Map<int, ui.Image> _tips = {};
-  static final Set<int> _building = {};
+  static final Map<int, List<VoidCallback>> _pendingWaiters = {};
 
   static int bucketForHardness(double h) => (h.clamp(0.0, 1.0) * 20).round();
 
@@ -262,9 +276,13 @@ class _PsBrushSpriteCache {
     final b = bucketForHardness(hardness);
     final existing = _tips[b];
     if (existing != null) return existing;
-    if (_building.add(b)) {
-      _buildTipAsync(b, b / 20.0, onReady);
+    final waiters = _pendingWaiters[b];
+    if (waiters != null) {
+      if (onReady != null) waiters.add(onReady);
+      return null;
     }
+    _pendingWaiters[b] = <VoidCallback>[if (onReady != null) onReady];
+    _buildTipAsync(b, b / 20.0);
     return null;
   }
 
@@ -272,8 +290,9 @@ class _PsBrushSpriteCache {
     getTip(hardness, onReady: onReady);
   }
 
-  static Future<void> _buildTipAsync(
-      int bucket, double hardness, VoidCallback? onReady) async {
+  static Future<void> _buildTipAsync(int bucket, double hardness) async {
+    ui.Picture? pic;
+    List<VoidCallback>? callbacks;
     try {
       const double sz = 128.0;
       const double r = sz / 2.0;
@@ -298,13 +317,23 @@ class _PsBrushSpriteCache {
           );
         c.drawCircle(center, r, p);
       }
-      final pic = rec.endRecording();
+      pic = rec.endRecording();
       final img = await pic.toImage(spriteSize, spriteSize);
-      pic.dispose();
       _tips[bucket] = img;
-      onReady?.call();
+      callbacks = _pendingWaiters.remove(bucket);
     } catch (_) {
-      _building.remove(bucket);
+      _pendingWaiters.remove(bucket);
+    } finally {
+      try {
+        pic?.dispose();
+      } catch (_) {}
+    }
+    if (callbacks != null) {
+      for (final cb in callbacks) {
+        try {
+          cb();
+        } catch (_) {}
+      }
     }
   }
 }
@@ -410,8 +439,21 @@ class PsStroke {
     return true;
   }
 
+  void invalidateDabs() {
+    _cachedDabs.clear();
+    _sampledPointCount = 0;
+    _dabCarry = 0.0;
+    _emaPt = null;
+  }
+
   void _sampleNewPointsIntoDabs() {
-    if (points.isEmpty) return;
+    if (points.isEmpty) {
+      invalidateDabs();
+      return;
+    }
+    if (points.length < _sampledPointCount) {
+      invalidateDabs();
+    }
     if (_sampledPointCount == 0) {
       _cachedDabs.add(points.first);
       _sampledPointCount = 1;
@@ -530,8 +572,10 @@ class PsLayer {
   bool cachedMaskInverted = false;
   int cachedMaskW = 0;
   int cachedMaskH = 0;
+  int maskRevision = 0;
 
   void invalidateMaskCache() {
+    maskRevision++;
     try {
       cachedMaskImage?.dispose();
     } catch (_) {}
@@ -1222,7 +1266,28 @@ class PsLayer {
         perspectiveCorners: perspectiveCorners == null
             ? null
             : List<Offset>.from(perspectiveCorners!),
-        smartChildren: smartChildren.map((c) => c.copy()).toList(),
+        smartChildren: newId == null
+            ? smartChildren.map((c) => c.copy()).toList()
+            : () {
+                final groupRemap = <String, String>{};
+                int seq = 0;
+                for (final c in smartChildren) {
+                  if (c.type == 'group') {
+                    groupRemap[c.id] = '${newId}_grp_${seq++}';
+                  }
+                }
+                return smartChildren.map((c) {
+                  final freshId = c.type == 'group'
+                      ? groupRemap[c.id]!
+                      : '${newId}_ch_${seq++}';
+                  final cloned = c.copy(newId: freshId);
+                  if (cloned.groupId != null &&
+                      groupRemap.containsKey(cloned.groupId)) {
+                    cloned.groupId = groupRemap[cloned.groupId];
+                  }
+                  return cloned;
+                }).toList();
+              }(),
       );
 
   static const Map<String, ({String label, BlendMode mode})> blendModes = {
@@ -1378,21 +1443,23 @@ class PsShortcutBinding {
     // Allow Ctrl++ (which sends Ctrl+Shift+= on standard US/UK keyboards!) & Numpad +/-/0 cleanly!
     final bool isZoomPlusKey = keyId == LogicalKeyboardKey.equal.keyId &&
         ctrl &&
+        !shift &&
         !alt &&
         isCtrl &&
         !isAlt &&
         (pressedKey == LogicalKeyboardKey.equal ||
             pressedKey == LogicalKeyboardKey.add ||
-            pressedKey == LogicalKeyboardKey.numpadAdd);
+            (pressedKey == LogicalKeyboardKey.numpadAdd && !isShift));
     if (isZoomPlusKey) return true;
 
     final bool isZoomMinusKey = keyId == LogicalKeyboardKey.minus.keyId &&
         ctrl &&
+        !shift &&
         !alt &&
         isCtrl &&
+        !isShift &&
         !isAlt &&
         (pressedKey == LogicalKeyboardKey.minus ||
-            pressedKey == LogicalKeyboardKey.underscore ||
             pressedKey == LogicalKeyboardKey.numpadSubtract);
     if (isZoomMinusKey) return true;
 
