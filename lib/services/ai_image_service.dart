@@ -757,6 +757,221 @@ class AiImageService {
   static int get installedModelCount =>
       allModels.where((m) => isModelInstalled(m.id)).length;
 
+  static bool _onnxRuntimeProbed = false;
+  static String? _cachedOnnxPythonExe;
+
+  /// Human-readable active execution engine note for Offline AI Models UI.
+  static String runtimeStatusLabel(String modelId) {
+    switch (modelId) {
+      case 'realesrgan_ncnn':
+        return isModelInstalled(modelId)
+            ? 'Native NCNN Engine Active (.exe)'
+            : 'Pro Lanczos Fallback Active';
+      case 'local_sd_cpp':
+        return isModelInstalled(modelId)
+            ? 'Native C++ AVX2 CPU Active (sd.exe)'
+            : 'Download for Offline Text-to-Image';
+      case 'zero_dce_onnx':
+        return 'Built-In Studio Relight Engine Ready';
+      case 'lama_onnx':
+      case 'depth_anything_v2':
+      case 'mobilesam_onnx':
+        if (!isModelInstalled(modelId)) {
+          return 'Smart Offline Engine Active (ONNX Optional)';
+        }
+        if (_onnxRuntimeProbed) {
+          return _cachedOnnxPythonExe != null
+              ? 'ONNX Neural Accelerator Active'
+              : 'Installed (Smart Offline Engine Ready)';
+        }
+        return 'Installed (ONNX Bridge / Smart Fallback)';
+      default:
+        return 'Ready';
+    }
+  }
+
+  /// Detects a local Python interpreter with `onnxruntime`, `numpy`, and `PIL` installed (cached).
+  static Future<String?> detectOnnxPythonExecutable() async {
+    if (_onnxRuntimeProbed) return _cachedOnnxPythonExe;
+    _onnxRuntimeProbed = true;
+
+    final appData = Platform.environment['LOCALAPPDATA'] ?? '';
+    final userProfile = Platform.environment['USERPROFILE'] ?? '';
+    final candidates = <String>[
+      if (appData.isNotEmpty)
+        p.join(appData, 'FFmpegStudioPro', 'onnx_env', 'Scripts', 'python.exe'),
+      if (appData.isNotEmpty)
+        p.join(appData, 'Programs', 'Python', 'Python312', 'python.exe'),
+      if (appData.isNotEmpty)
+        p.join(appData, 'Programs', 'Python', 'Python311', 'python.exe'),
+      if (appData.isNotEmpty)
+        p.join(appData, 'Programs', 'Python', 'Python310', 'python.exe'),
+      if (userProfile.isNotEmpty)
+        p.join(userProfile, 'miniconda3', 'python.exe'),
+      if (userProfile.isNotEmpty)
+        p.join(userProfile, 'anaconda3', 'python.exe'),
+      'python',
+    ];
+
+    for (final exe in candidates) {
+      if (exe.contains(p.separator) && !File(exe).existsSync()) continue;
+      try {
+        final res = await _runProcess(exe, [
+          '-c',
+          'import onnxruntime, numpy, PIL; print("STUDIO_ONNX_OK")',
+        ]).timeout(const Duration(seconds: 5));
+        if (res.exitCode == 0 &&
+            res.stdout.toString().contains('STUDIO_ONNX_OK')) {
+          _cachedOnnxPythonExe = exe;
+          return exe;
+        }
+      } catch (_) {}
+    }
+    _cachedOnnxPythonExe = null;
+    return null;
+  }
+
+  static const String _onnxBridgePySource = r'''
+import sys
+import numpy as np
+from PIL import Image, ImageFilter
+import onnxruntime as ort
+
+def run_lama(model_path, img_path, mask_path, out_path):
+    orig = Image.open(img_path)
+    has_alpha = orig.mode == 'RGBA'
+    alpha_ch = orig.split()[3] if has_alpha else None
+    rgb = orig.convert('RGB')
+    w, h = rgb.size
+    mask_l = Image.open(mask_path).convert('L').resize((w, h), Image.BILINEAR)
+    mask_bin = mask_l.point(lambda p: 255 if p > 24 else 0).filter(ImageFilter.MaxFilter(5))
+
+    sess = ort.InferenceSession(model_path, providers=['CPUExecutionProvider'])
+    inputs = sess.get_inputs()
+    in_shape = inputs[0].shape
+    th = int(in_shape[2]) if len(in_shape) >= 4 and isinstance(in_shape[2], int) and in_shape[2] > 0 else 512
+    tw = int(in_shape[3]) if len(in_shape) >= 4 and isinstance(in_shape[3], int) and in_shape[3] > 0 else 512
+
+    img_r = np.array(rgb.resize((tw, th), Image.BICUBIC), dtype=np.float32) / 255.0
+    img_t = np.transpose(img_r, (2, 0, 1))[None, ...]
+    m_r = (np.array(mask_bin.resize((tw, th), Image.NEAREST), dtype=np.float32) > 127).astype(np.float32)
+    m_t = m_r[None, None, ...]
+
+    feed = {inputs[0].name: img_t}
+    if len(inputs) >= 2:
+        feed[inputs[1].name] = m_t
+    out = sess.run(None, feed)[0]
+    if out.ndim == 4:
+        out = out[0]
+    if out.shape[0] == 3:
+        out = np.transpose(out, (1, 2, 0))
+    if out.max() <= 1.5:
+        out = out * 255.0
+    out_img = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), 'RGB').resize((w, h), Image.LANCZOS)
+    soft_mask = mask_bin.filter(ImageFilter.GaussianBlur(3))
+    comp = Image.composite(out_img, rgb, soft_mask)
+    if has_alpha and alpha_ch is not None:
+        comp = comp.convert('RGBA')
+        comp.putalpha(alpha_ch)
+    comp.save(out_path, 'PNG')
+
+def run_depth(model_path, img_path, out_depth_path):
+    rgb = Image.open(img_path).convert('RGB')
+    w, h = rgb.size
+    sess = ort.InferenceSession(model_path, providers=['CPUExecutionProvider'])
+    inp = sess.get_inputs()[0]
+    in_shape = inp.shape
+    th = int(in_shape[2]) if len(in_shape) >= 4 and isinstance(in_shape[2], int) and in_shape[2] > 0 else 518
+    tw = int(in_shape[3]) if len(in_shape) >= 4 and isinstance(in_shape[3], int) and in_shape[3] > 0 else 518
+
+    arr = np.array(rgb.resize((tw, th), Image.BICUBIC), dtype=np.float32) / 255.0
+    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    arr = (arr - mean) / std
+    tensor = np.transpose(arr, (2, 0, 1))[None, ...]
+    pred = sess.run(None, {inp.name: tensor})[0]
+    d = np.squeeze(pred).astype(np.float32)
+    d_min, d_max = float(d.min()), float(d.max())
+    if d_max - d_min > 1e-6:
+        d = (d - d_min) / (d_max - d_min)
+    else:
+        d = np.zeros_like(d)
+    depth_img = Image.fromarray(np.clip(d * 255.0, 0, 255).astype(np.uint8), 'L').resize((w, h), Image.LANCZOS)
+    depth_img.save(out_depth_path, 'PNG')
+
+def run_mobilesam_saliency(encoder_path, img_path, out_cutout_path):
+    orig = Image.open(img_path).convert('RGBA')
+    rgb = orig.convert('RGB')
+    w, h = rgb.size
+    sess = ort.InferenceSession(encoder_path, providers=['CPUExecutionProvider'])
+    inp = sess.get_inputs()[0]
+    in_shape = inp.shape
+    if len(in_shape) == 4 and isinstance(in_shape[2], int) and in_shape[2] > 0:
+        th, tw = int(in_shape[2]), int(in_shape[3])
+    else:
+        th, tw = 1024, 1024
+    arr = np.array(rgb.resize((tw, th), Image.BICUBIC), dtype=np.float32)
+    mean = np.array([123.675, 116.28, 103.53], dtype=np.float32)
+    std = np.array([58.395, 57.12, 57.375], dtype=np.float32)
+    norm = (arr - mean) / std
+    if len(in_shape) == 4 and in_shape[1] == 3:
+        tensor = np.transpose(norm, (2, 0, 1))[None, ...]
+    else:
+        tensor = norm
+    emb = sess.run(None, {inp.name: tensor})[0]
+    feat = np.squeeze(emb)
+    if feat.ndim == 3:
+        fh, fw = feat.shape[1], feat.shape[2]
+        cy0, cy1 = max(0, int(fh * 0.32)), min(fh, int(fh * 0.68))
+        cx0, cx1 = max(0, int(fw * 0.32)), min(fw, int(fw * 0.68))
+        proto = feat[:, cy0:cy1, cx0:cx1].mean(axis=(1, 2), keepdims=True)
+        border = np.concatenate([feat[:, 0, :], feat[:, -1, :], feat[:, :, 0], feat[:, :, -1]], axis=1).mean(axis=1, keepdims=True)[:, :, None]
+        fg_sim = (feat * proto).sum(axis=0) / (np.linalg.norm(feat, axis=0) * (np.linalg.norm(proto) + 1e-6) + 1e-6)
+        bg_sim = (feat * border).sum(axis=0) / (np.linalg.norm(feat, axis=0) * (np.linalg.norm(border) + 1e-6) + 1e-6)
+        sal = fg_sim - bg_sim * 0.85
+        s_min, s_max = float(sal.min()), float(sal.max())
+        sal = (sal - s_min) / max(1e-6, s_max - s_min)
+        thr = float(np.percentile(sal, 48))
+        alpha_small = np.clip((sal - thr) / max(0.12, 1.0 - thr), 0.0, 1.0) * 255.0
+        alpha_img = Image.fromarray(alpha_small.astype(np.uint8), 'L').resize((w, h), Image.BICUBIC).filter(ImageFilter.GaussianBlur(1.5))
+        orig_a = np.array(orig.split()[3], dtype=np.float32) / 255.0
+        comb_a = np.clip(np.array(alpha_img, dtype=np.float32) * orig_a, 0, 255).astype(np.uint8)
+        if float((comb_a > 128).mean()) < 0.03 or float((comb_a > 128).mean()) > 0.96:
+            sys.exit(2)
+        orig.putalpha(Image.fromarray(comb_a, 'L'))
+        orig.save(out_cutout_path, 'PNG')
+        return
+    sys.exit(2)
+
+if __name__ == '__main__':
+    mode = sys.argv[1]
+    if mode == 'lama':
+        run_lama(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
+    elif mode == 'depth':
+        run_depth(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif mode == 'mobilesam':
+        run_mobilesam_saliency(sys.argv[2], sys.argv[3], sys.argv[4])
+''';
+
+  static Future<bool> _tryRunOnnxBridge(
+    String mode,
+    List<String> extraArgs,
+  ) async {
+    final pyExe = await detectOnnxPythonExecutable();
+    if (pyExe == null) return false;
+    try {
+      final scriptFile = File(p.join(_workTmpDir.path, 'studio_onnx_bridge_v2.py'));
+      if (!scriptFile.existsSync() ||
+          scriptFile.lengthSync() != _onnxBridgePySource.length) {
+        await scriptFile.writeAsString(_onnxBridgePySource, flush: true);
+      }
+      final res = await _runProcess(pyExe, [scriptFile.path, mode, ...extraArgs]);
+      return res.exitCode == 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Downloads an On-Demand Offline AI Model with redirect following, mirror fallback & cancel support
   static Future<String> downloadModel(
     String modelId, {
@@ -2133,7 +2348,23 @@ class AiImageService {
 
     if (_cancelRequested) throw Exception('Magic Eraser cancelled.');
 
-    // Priority 2: Instant Offline Content-Aware Masked Fill via FFmpeg `removelogo`
+    // Priority 2: Offline LaMa Neural ONNX Inpainting (when lama_onnx + local ONNX Runtime available!)
+    final lamaOnnxPath = resolveInstalledFile('lama_onnx');
+    if (lamaOnnxPath != null) {
+      onProgress?.call('Running Offline LaMa Neural ONNX Inpainter...', 0.42);
+      final lamaOut = _newOutPng('magic_erase_lama');
+      final ok = await _tryRunOnnxBridge(
+        'lama',
+        [lamaOnnxPath, inputPath, maskPngPath, lamaOut],
+      );
+      if (_cancelRequested) throw Exception('Magic Eraser cancelled.');
+      if (ok && File(lamaOut).existsSync() && File(lamaOut).lengthSync() > 256) {
+        onProgress?.call('Magic Eraser complete (LaMa Neural ONNX)!', 1.0);
+        return (outputPath: lamaOut, engineLabel: 'LaMa Neural ONNX');
+      }
+    }
+
+    // Priority 3: Instant Offline Content-Aware Masked Fill via FFmpeg `removelogo`
     onProgress?.call('Running Local Content-Aware Magic Eraser...', 0.45);
     final outPath = _newOutPng('magic_erase_local');
     final escapedMask = maskPngPath
@@ -2191,6 +2422,15 @@ class AiImageService {
   }) async {
     resetCancelFlag();
     onProgress?.call('AI Smart Select: Detecting subject silhouette...', 0.18);
+    final samPath = resolveInstalledFile('mobilesam_onnx');
+    if (samPath != null) {
+      final samOut = _newOutPng('mobilesam_cutout');
+      final ok = await _tryRunOnnxBridge('mobilesam', [samPath, inputPath, samOut]);
+      if (ok && File(samOut).existsSync() && File(samOut).lengthSync() > 512) {
+        onProgress?.call('MobileSAM ONNX Subject Cutout ready!', 1.0);
+        return samOut;
+      }
+    }
     return AiToolsService.removeImageBackground(
       inputPath,
       onProgress: (msg, prog) => onProgress?.call(msg, prog),
@@ -2205,14 +2445,55 @@ class AiImageService {
   }) async {
     resetCancelFlag();
     onProgress?.call('Step 1/2: Separating foreground subject...', 0.15);
-    final subjectPath = await AiToolsService.removeImageBackground(
+    final subjectPath = await smartSelectSubjectCutout(
       inputPath,
-      onProgress: (msg, prog) => onProgress?.call(msg, 0.15 + prog * 0.55),
+      onProgress: (msg, prog) => onProgress?.call(msg, 0.15 + prog * 0.50),
     );
 
-    onProgress?.call('Step 2/2: Rendering DSLR Depth Bokeh background...', 0.78);
+    onProgress?.call('Step 2/2: Rendering DSLR Depth Bokeh background...', 0.72);
     final bgOut = _newOutPng('depth_bokeh_bg');
     final sig = bokehSigma.clamp(4.0, 45.0).toStringAsFixed(1);
+
+    // True Depth-Map Variable DSLR Bokeh if Depth Anything V2 ONNX is installed & ONNX Runtime available!
+    final depthOnnx = resolveInstalledFile('depth_anything_v2');
+    if (depthOnnx != null) {
+      final depthMapPng = _newOutPng('depth_v2_map');
+      final depthOk = await _tryRunOnnxBridge(
+        'depth',
+        [depthOnnx, inputPath, depthMapPng],
+      );
+      if (depthOk && File(depthMapPng).existsSync()) {
+        // Near plane stays sharper, far plane gets full DSLR bokeh sigma!
+        final depthRes = await _runProcess(
+          FFmpegService.ffmpegPath,
+          [
+            '-y',
+            '-i',
+            inputPath,
+            '-i',
+            depthMapPng,
+            '-filter_complex',
+            '[0:v]split[sharp][for_blur];'
+                '[for_blur]gblur=sigma=$sig,eq=brightness=-0.04:contrast=1.06:saturation=1.08[blurred];'
+                '[1:v][0:v]scale2ref[d_raw][sharp_ref];'
+                '[d_raw]format=gray,negate,curves=all=\'0/0 0.35/0.55 1/1\'[far_mask];'
+                '[blurred][far_mask]alphamerge[far_bokeh];'
+                '[sharp_ref][far_bokeh]overlay=0:0',
+            '-frames:v',
+            '1',
+            bgOut,
+          ],
+        );
+        try {
+          if (File(depthMapPng).existsSync()) File(depthMapPng).deleteSync();
+        } catch (_) {}
+        if (depthRes.exitCode == 0 && File(bgOut).existsSync()) {
+          onProgress?.call('Depth Anything V2 DSLR Bokeh + Subject ready!', 1.0);
+          return (blurredBgPath: bgOut, foregroundSubjectPath: subjectPath);
+        }
+      }
+    }
+
     final res = await _runProcess(
       FFmpegService.ffmpegPath,
       [
