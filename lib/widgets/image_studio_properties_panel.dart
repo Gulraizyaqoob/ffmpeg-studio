@@ -1404,6 +1404,27 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                   }),
                   suffix: 'px',
                 ),
+                if (sel != null && sel.type == 'shape' && !sel.locked)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 5),
+                    child: OutlinedButton.icon(
+                      onPressed: () => _enterVectorShapeAnchorEditMode(sel),
+                      style: OutlinedButton.styleFrom(
+                        side: const BorderSide(color: Color(0xFF22D3EE)),
+                        foregroundColor: const Color(0xFF67E8F9),
+                        minimumSize: const Size(0, 27),
+                      ),
+                      icon: const Icon(Icons.timeline_rounded,
+                          size: 14, color: Color(0xFF22D3EE)),
+                      label: Text(
+                        sel.vectorPenNodes.isNotEmpty
+                            ? 'Edit Vector Path Anchors (${sel.vectorPenNodes.length} pts)'
+                            : 'Edit Vector Path Anchors (Double-Click Shape)',
+                        style: const TextStyle(
+                            fontSize: 9.5, fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                  ),
                 if (_activeTool == PsTool.shape)
                   ElevatedButton.icon(
                     onPressed: () => _addShapeLayer(),
@@ -6614,6 +6635,18 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                                       color: Colors.white54,
                                     ),
                                   ),
+                                  Text(
+                                    AiImageService.runtimeStatusLabel(m.id),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 8.2,
+                                      fontWeight: FontWeight.w600,
+                                      color: installed
+                                          ? const Color(0xFF34D399)
+                                          : const Color(0xFF67E8F9),
+                                    ),
+                                  ),
                                 ],
                               ),
                             ),
@@ -6692,6 +6725,162 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        // 1-Click Urdu Nastaliq & Viral YouTube Thumbnail Quick Style Pills!
+        Container(
+          margin: const EdgeInsets.only(bottom: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+          decoration: BoxDecoration(
+            color: th.bgSurface,
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(color: const Color(0xFFFACC15).withAlpha(90)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Row(
+                children: [
+                  Icon(Icons.auto_awesome_rounded,
+                      size: 11.5, color: Color(0xFFFACC15)),
+                  SizedBox(width: 4),
+                  Text(
+                    'URDU & THUMBNAIL PRO PRESETS',
+                    style: TextStyle(
+                      fontSize: 8.4,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 0.4,
+                      color: Color(0xFFFDE047),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 4,
+                runSpacing: 4,
+                children: [
+                  for (final pr in <({
+                    String label,
+                    Color bg,
+                    VoidCallback apply,
+                  })>[
+                    (
+                      label: 'اردو ڈبل بارڈر (Yellow)',
+                      bg: const Color(0xFF854D0E),
+                      apply: () {
+                        _pushUndo('Urdu Yellow Double Border');
+                        _set(() {
+                          txtL.textColor = const Color(0xFFFACC15);
+                          txtL.textHasGradient = false;
+                          txtL.strokeColor = const Color(0xFF000000);
+                          txtL.strokeWidth = 7.0;
+                          txtL.textOuterStrokeEnabled = true;
+                          txtL.textOuterStrokeColor = const Color(0xFFFFFFFF);
+                          txtL.textOuterStrokeWidth = 6.0;
+                          txtL.dropShadowEnabled = true;
+                          txtL.dropShadowColor = const Color(0xFF000000);
+                          txtL.dropShadowBlur = 18.0;
+                          txtL.dropShadowOffsetY = 10.0;
+                          txtL.dropShadowOpacity = 0.85;
+                          if (RegExp(r'[\u0600-\u06FF]').hasMatch(txtL.text)) {
+                            txtL.isRtl = true;
+                            if (txtL.lineHeight < 1.45) txtL.lineHeight = 1.52;
+                          }
+                          _statusText =
+                              'Applied Urdu Yellow + Black/White Double Border Preset!';
+                        });
+                        _scheduleCanvasTick();
+                      },
+                    ),
+                    (
+                      label: 'Breaking Ribbon (Slant)',
+                      bg: const Color(0xFF991B1B),
+                      apply: () {
+                        _pushUndo('Breaking Slanted Ribbon');
+                        _set(() {
+                          txtL.textColor = const Color(0xFFFFFFFF);
+                          txtL.textHasGradient = false;
+                          txtL.strokeColor = const Color(0xFF000000);
+                          txtL.strokeWidth = 3.5;
+                          txtL.textOuterStrokeEnabled = false;
+                          txtL.textHasBg = true;
+                          txtL.textBgColor = const Color(0xFFDC2626);
+                          txtL.textBgOpacity = 0.96;
+                          txtL.textBgRadius = 6.0;
+                          txtL.textBgSkew = 0.22;
+                          txtL.textBgPadX = 28.0;
+                          txtL.textBgPadY = 12.0;
+                          txtL.dropShadowEnabled = true;
+                          txtL.dropShadowOpacity = 0.70;
+                          _statusText =
+                              'Applied Slanted Breaking News Ribbon Highlight!';
+                        });
+                        _scheduleCanvasTick();
+                      },
+                    ),
+                    (
+                      label: 'White + Red/Black 2x',
+                      bg: const Color(0xFF1E3A8A),
+                      apply: () {
+                        _pushUndo('White + Black/Red Double Outline');
+                        _set(() {
+                          txtL.textColor = const Color(0xFFFFFFFF);
+                          txtL.textHasGradient = false;
+                          txtL.strokeColor = const Color(0xFF000000);
+                          txtL.strokeWidth = 6.0;
+                          txtL.textOuterStrokeEnabled = true;
+                          txtL.textOuterStrokeColor = const Color(0xFFEF4444);
+                          txtL.textOuterStrokeWidth = 7.0;
+                          txtL.dropShadowEnabled = true;
+                          txtL.dropShadowOpacity = 0.80;
+                          _statusText =
+                              'Applied Viral White + Black/Red Double Outline!';
+                        });
+                        _scheduleCanvasTick();
+                      },
+                    ),
+                    (
+                      label: 'نستعلیق Line Fix',
+                      bg: const Color(0xFF065F46),
+                      apply: () {
+                        _pushUndo('Nastaliq RTL & Leading Comfort');
+                        _set(() {
+                          txtL.isRtl = true;
+                          txtL.lineHeight = 1.58;
+                          txtL.wordSpacing = 4.0;
+                          _statusText =
+                              'Applied Urdu Nastaliq RTL + 1.58x Anti-Clip Line Spacing!';
+                        });
+                        _scheduleCanvasTick();
+                      },
+                    ),
+                  ])
+                    InkWell(
+                      onTap: pr.apply,
+                      borderRadius: BorderRadius.circular(4),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6.5, vertical: 3.5),
+                        decoration: BoxDecoration(
+                          color: pr.bg.withAlpha(155),
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(color: Colors.white24),
+                        ),
+                        child: Text(
+                          pr.label,
+                          style: const TextStyle(
+                            fontSize: 8.8,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+
         // Layer Opacity
         _miniSlider(
           'Opacity',
@@ -6912,6 +7101,60 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
           (v) => _set(() => txtL.strokeWidth = v),
           suffix: 'px',
         ),
+
+        // DOUBLE OUTLINE (2nd Outer Stroke for Urdu & YouTube Thumbnails!)
+        StudioCompactToggle(
+          label: '2nd Outer Outline (Double Border)',
+          value: txtL.textOuterStrokeEnabled,
+          activeColor: const Color(0xFFFACC15),
+          onChanged: (v) {
+            _pushUndo('Toggle 2nd Outer Outline');
+            _set(() {
+              txtL.textOuterStrokeEnabled = v;
+              if (v && txtL.strokeWidth < 1.0) {
+                txtL.strokeWidth = 5.0;
+              }
+            });
+            _scheduleCanvasTick();
+          },
+        ),
+        if (txtL.textOuterStrokeEnabled)
+          Container(
+            padding: const EdgeInsets.all(6),
+            margin: const EdgeInsets.only(bottom: 5),
+            decoration: BoxDecoration(
+              color: th.bgSurface,
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: const Color(0xFFFACC15).withAlpha(110)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                StudioColorSwatchButton(
+                  label: '2nd Outer Color',
+                  color: txtL.textOuterStrokeColor,
+                  onColorPicked: (c) {
+                    _pushUndo('2nd Outer Outline Color');
+                    _set(() => txtL.textOuterStrokeColor = c);
+                    _scheduleCanvasTick();
+                  },
+                ),
+                const SizedBox(height: 4),
+                _miniSlider(
+                  'Outer Size',
+                  txtL.textOuterStrokeWidth,
+                  0.5,
+                  32,
+                  (v) {
+                    _set(() => txtL.textOuterStrokeWidth = v);
+                    _scheduleCanvasTick();
+                  },
+                  suffix: 'px',
+                  activeColor: const Color(0xFFFACC15),
+                ),
+              ],
+            ),
+          ),
 
         // Gradient Text Fill (Toggle + 2 Colors + Angle)
         StudioCompactToggle(
@@ -7192,6 +7435,41 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                   0,
                   48,
                   (v) => _set(() => txtL.textBgRadius = v),
+                  suffix: 'px',
+                  activeColor: const Color(0xFF10B981),
+                ),
+                _miniSlider(
+                  'Ribbon Slant',
+                  txtL.textBgSkew,
+                  -0.45,
+                  0.45,
+                  (v) {
+                    _set(() => txtL.textBgSkew = v);
+                    _scheduleCanvasTick();
+                  },
+                  activeColor: const Color(0xFF10B981),
+                ),
+                _miniSlider(
+                  'Pad X',
+                  txtL.textBgPadX,
+                  4,
+                  80,
+                  (v) {
+                    _set(() => txtL.textBgPadX = v);
+                    _scheduleCanvasTick();
+                  },
+                  suffix: 'px',
+                  activeColor: const Color(0xFF10B981),
+                ),
+                _miniSlider(
+                  'Pad Y',
+                  txtL.textBgPadY,
+                  2,
+                  56,
+                  (v) {
+                    _set(() => txtL.textBgPadY = v);
+                    _scheduleCanvasTick();
+                  },
                   suffix: 'px',
                   activeColor: const Color(0xFF10B981),
                 ),
@@ -8277,14 +8555,15 @@ class _PsInteractiveGradientStopsBarState
                         final isDraggingThis = _draggingIdx == i;
                         final willDeleteThis =
                             isDraggingThis && _isInDeleteZone(_dragDy);
-                        final visFrac = widget.reverse
+                        final double visFrac = widget.reverse
                             ? (1.0 - widget.stops[i])
                             : widget.stops[i];
-                        final leftPx = (visFrac * barW - 13)
-                            .clamp(0.0, math.max(0.0, barW - 26)).toDouble();
-                        final topPx = 19.0 +
+                        final double leftPx = (visFrac * barW - 13.0)
+                            .clamp(0.0, math.max<double>(0.0, barW - 26.0))
+                            .toDouble();
+                        final double topPx = 19.0 +
                             (isDraggingThis
-                                ? _dragDy.clamp(-16.0, 22.0)
+                                ? _dragDy.clamp(-16.0, 22.0).toDouble()
                                 : 0.0);
                         final showQuickDeleteBadge = _canDelete &&
                             !isDraggingThis &&

@@ -85,12 +85,22 @@ class _PsDocumentPainter extends CustomPainter {
   final double marchingAntsPhase;
   final ui.Image? Function()? getBakedArtworkImage;
   final bool artworkOnlyMode;
+  final bool overlayOnlyMode;
+  final String safeZoneMode;
+  final bool isGradientToolActive;
+  final int selectedGradStopIdx;
+  final bool gradStopDeleteHover;
   final VoidCallback? onPatternTileReady;
 
   _PsDocumentPainter({
     super.repaint,
     this.getBakedArtworkImage,
     this.artworkOnlyMode = false,
+    this.overlayOnlyMode = false,
+    this.safeZoneMode = 'off',
+    this.isGradientToolActive = false,
+    this.selectedGradStopIdx = 0,
+    this.gradStopDeleteHover = false,
     this.onPatternTileReady,
     required this.docWidth,
     required this.docHeight,
@@ -505,7 +515,7 @@ class _PsDocumentPainter extends CustomPainter {
   /// Shared O(1)-cached visual size calculation for Text Layers (Zero TextPainter layout on hover!)
   static Size measureTextVisualSize(PsLayer l) {
     final key =
-        '${l.text}|${l.textCase}|${l.fontSize.toStringAsFixed(1)}|${l.fontFamily}|${l.fontWeightVal}|${l.isItalic}|${l.lineHeight.toStringAsFixed(2)}|${l.letterSpacing.toStringAsFixed(1)}|${l.wordSpacing.toStringAsFixed(1)}|${l.isRtl}|${l.isVertical}|${l.textCurveBend.toStringAsFixed(1)}|${l.width.toStringAsFixed(1)}|${l.scale.toStringAsFixed(3)}|${l.textHasBg}|${l.strokeWidth.toStringAsFixed(1)}|${l.fxStrokeEnabled}|${l.fxStrokeWidth.toStringAsFixed(1)}|${l.fxStrokePosition}|${l.textAlign.index}';
+        '${l.text}|${l.textCase}|${l.fontSize.toStringAsFixed(1)}|${l.fontFamily}|${l.fontWeightVal}|${l.isItalic}|${l.lineHeight.toStringAsFixed(2)}|${l.letterSpacing.toStringAsFixed(1)}|${l.wordSpacing.toStringAsFixed(1)}|${l.isRtl}|${l.isVertical}|${l.textCurveBend.toStringAsFixed(1)}|${l.width.toStringAsFixed(1)}|${l.scale.toStringAsFixed(3)}|${l.textHasBg}|${l.textBgSkew.toStringAsFixed(2)}|${l.textBgPadX.toStringAsFixed(1)}|${l.textBgPadY.toStringAsFixed(1)}|${l.strokeWidth.toStringAsFixed(1)}|${l.textOuterStrokeEnabled}|${l.textOuterStrokeWidth.toStringAsFixed(1)}|${l.fxStrokeEnabled}|${l.fxStrokeWidth.toStringAsFixed(1)}|${l.fxStrokePosition}|${l.textAlign.index}';
     if (l.cachedTextMeasureKey == key && l.cachedTextMeasureSize != null) {
       return l.cachedTextMeasureSize!;
     }
@@ -548,8 +558,17 @@ class _PsDocumentPainter extends CustomPainter {
     final double fxSwPad = (l.fxStrokeEnabled && l.fxStrokePosition != 'inside')
         ? (l.fxStrokePosition == 'center' ? l.fxStrokeWidth : l.fxStrokeWidth * 2.0)
         : 0.0;
-    final padX = (l.textHasBg ? 48.0 : math.max(16.0, l.strokeWidth * 2.5 + 10.0)) + fxSwPad;
-    final padY = (l.textHasBg ? 28.0 : math.max(10.0, l.strokeWidth * 2.5 + 6.0)) + fxSwPad;
+    final double totalStroke = l.strokeWidth +
+        (l.textOuterStrokeEnabled ? l.textOuterStrokeWidth : 0.0);
+    final double skewExtraX = l.textHasBg ? (l.textBgSkew.abs() * l.fontSize * 1.35) : 0.0;
+    final padX = (l.textHasBg
+            ? (l.textBgPadX * 2.0 + skewExtraX)
+            : math.max(16.0, totalStroke * 2.5 + 10.0)) +
+        fxSwPad;
+    final padY = (l.textHasBg
+            ? (l.textBgPadY * 2.0)
+            : math.max(10.0, totalStroke * 2.5 + 6.0)) +
+        fxSwPad;
 
     // Curved / Round Text Bounding Box
     if (!l.isVertical && l.textCurveBend.abs() > 0.5) {
@@ -710,6 +729,27 @@ class _PsDocumentPainter extends CustomPainter {
           }
         }
 
+        // 1B. Second Outer Stroke per glyph (Double Outline for Urdu & Viral Thumbnails!)
+        if (l.textOuterStrokeEnabled && l.textOuterStrokeWidth > 0.2) {
+          final outSw = (l.strokeWidth + l.textOuterStrokeWidth) * 2.0;
+          final outTp = TextPainter(
+            text: TextSpan(
+              text: tokens[i],
+              style: makeStyle(
+                foreground: Paint()
+                  ..style = PaintingStyle.stroke
+                  ..strokeWidth = outSw
+                  ..strokeJoin = StrokeJoin.round
+                  ..strokeCap = StrokeCap.round
+                  ..color = l.textOuterStrokeColor,
+              ).copyWith(letterSpacing: 0.0),
+            ),
+            textDirection: l.isRtl ? TextDirection.rtl : TextDirection.ltr,
+          )..layout();
+          outTp.paint(canvas, charOff);
+          outTp.dispose();
+        }
+
         // 2. Stroke / Outline per glyph
         if (l.strokeWidth > 0.2) {
           final stTp = TextPainter(
@@ -828,20 +868,30 @@ class _PsDocumentPainter extends CustomPainter {
     final vBounds = _computeTextVisualVerticalBounds(measureTp, effSize, l.isRtl);
     final off = Offset(-measureTp.width / 2, -vBounds.centerY);
 
-    // 1. Background Pill / Box (Centered strictly around visual glyph ink!)
+    // 1. Background Pill / Slanted Ribbon Box (Centered strictly around visual glyph ink!)
     if (l.textHasBg) {
       final bgRect = RRect.fromRectAndRadius(
         Rect.fromCenter(
           center: Offset.zero,
-          width: measureTp.width + 48,
-          height: vBounds.height + 28,
+          width: measureTp.width + l.textBgPadX * 2.0,
+          height: vBounds.height + l.textBgPadY * 2.0,
         ),
         Radius.circular(l.textBgRadius),
       );
-      canvas.drawRRect(
-        bgRect,
-        Paint()..color = l.textBgColor.withOpacity(l.textBgOpacity),
-      );
+      if (l.textBgSkew.abs() > 0.005) {
+        canvas.save();
+        canvas.transform(Matrix4.skewX(-l.textBgSkew).storage);
+        canvas.drawRRect(
+          bgRect,
+          Paint()..color = l.textBgColor.withOpacity(l.textBgOpacity),
+        );
+        canvas.restore();
+      } else {
+        canvas.drawRRect(
+          bgRect,
+          Paint()..color = l.textBgColor.withOpacity(l.textBgOpacity),
+        );
+      }
     }
 
     // 2. Photoshop-Style OUTER GLOW (1..3 soft glow passes behind stroke & fill!)
@@ -868,6 +918,30 @@ class _PsDocumentPainter extends CustomPainter {
         glowTp.paint(canvas, off);
         glowTp.dispose();
       }
+    }
+
+    // 2B. Pro Second Outer Outline (Double Border for Urdu Nastaliq & YouTube Thumbnails!)
+    if (l.textOuterStrokeEnabled && l.textOuterStrokeWidth > 0.2) {
+      final outerStrokeTp = TextPainter(
+        text: TextSpan(
+          text: orientedText,
+          style: makeStyle(
+            foreground: Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = (l.strokeWidth + l.textOuterStrokeWidth) * 2.0
+              ..strokeJoin = StrokeJoin.round
+              ..strokeCap = StrokeCap.round
+              ..color = l.textOuterStrokeColor,
+          ),
+        ),
+        textAlign: effAlign,
+        textDirection: l.isRtl ? TextDirection.rtl : TextDirection.ltr,
+      )..layout(
+          minWidth: (!l.isVertical && effAlign == TextAlign.justify) ? l.width : 0,
+          maxWidth: math.max(effSize * 1.45, math.max(40.0, l.width)),
+        );
+      outerStrokeTp.paint(canvas, off);
+      outerStrokeTp.dispose();
     }
 
     // 3. Crisp Stroke / Outline
@@ -948,8 +1022,21 @@ class _PsDocumentPainter extends CustomPainter {
         canvas.scale(l.flipH ? -l.scale : l.scale, l.flipV ? -l.scale : l.scale);
         canvas.translate(-l.x, -l.y);
       }
-      for (final st in l.paintStrokes) {
-        _drawStroke(canvas, st, isMaskMode: false);
+      final canUsePaintCheckpoint = showCheckerboard &&
+          l.cachedPaintImage != null &&
+          l.cachedPaintStrokeCount > 0 &&
+          l.cachedPaintStrokeCount <= l.paintStrokes.length &&
+          l.cachedPaintW == docWidth &&
+          l.cachedPaintH == docHeight;
+      if (canUsePaintCheckpoint) {
+        canvas.drawImage(l.cachedPaintImage!, Offset.zero, Paint());
+        for (int si = l.cachedPaintStrokeCount; si < l.paintStrokes.length; si++) {
+          _drawStroke(canvas, l.paintStrokes[si], isMaskMode: false);
+        }
+      } else {
+        for (final st in l.paintStrokes) {
+          _drawStroke(canvas, st, isMaskMode: false);
+        }
       }
       final actSt = getActiveStroke();
       if (actSt != null &&
@@ -1469,11 +1556,13 @@ class _PsDocumentPainter extends CustomPainter {
       Canvas canvas, PsLayer l, Rect docRect, double effOpacity) {
     // 1. Contact Ground Shadow
     if (l.contactShadowEnabled) {
-      final minSw = math.min(40.0, math.max(1.0, docRect.width));
-      final sw = (l.width * l.scale * l.contactShadowSpread)
+      final double minSw =
+          math.min<double>(40.0, math.max<double>(1.0, docRect.width));
+      final double sw = (l.width * l.scale * l.contactShadowSpread)
           .abs()
-          .clamp(minSw, math.max(minSw, docRect.width)).toDouble();
-      final sh = (sw * 0.14).clamp(16.0, 90.0);
+          .clamp(minSw, math.max<double>(minSw, docRect.width))
+          .toDouble();
+      final double sh = (sw * 0.14).clamp(16.0, 90.0).toDouble();
       final cy = l.y + (l.height * l.scale).abs() * 0.5 + l.contactShadowOffsetY;
       final shadowRect =
           Rect.fromCenter(center: Offset(l.x, cy), width: sw, height: sh);
@@ -2127,13 +2216,14 @@ class _PsDocumentPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final docRect = Rect.fromLTWH(0, 0, docWidth.toDouble(), docHeight.toDouble());
+    if (!overlayOnlyMode) {
     // Clip ONLY the document artwork to docRect — Editor Overlays & Transform Handles render UNCLIPPED outside canvas like Photoshop!
     canvas.save();
     canvas.clipRect(docRect);
 
     // ULTRA-FAST 0.15ms IDLE GPU TEXTURE PATH (used during hover, ruler tracking, pan & zoom!)
     final ui.Image? cachedArt =
-        (artworkOnlyMode || showBeforeOriginal) ? null : getBakedArtworkImage?.call();
+        showBeforeOriginal ? null : getBakedArtworkImage?.call();
     if (cachedArt != null) {
       canvas.drawImageRect(
         cachedArt,
@@ -2539,6 +2629,7 @@ class _PsDocumentPainter extends CustomPainter {
     canvas.restore();
 
     if (artworkOnlyMode) return;
+    } // End !overlayOnlyMode artwork pass
 
     // Subtle crisp border framing the actual document canvas edge (preview only)
     if (showCheckerboard) {
@@ -2552,14 +2643,51 @@ class _PsDocumentPainter extends CustomPainter {
       );
     }
 
-    // 6. Live Gradient Tool Drag Line Preview
+    // 6. Live Gradient Tool Drag Line Preview & Interactive On-Canvas Multi-Stop Color Pins!
     if (gradPreviewStart != null && gradPreviewEnd != null) {
-      final gp = Paint()
-        ..color = Colors.white
-        ..strokeWidth = 3.0;
-      canvas.drawLine(gradPreviewStart!, gradPreviewEnd!, gp);
-      canvas.drawCircle(gradPreviewStart!, 8, Paint()..color = gradPreviewC1);
-      canvas.drawCircle(gradPreviewEnd!, 8, Paint()..color = gradPreviewC2);
+      final invZ = (1.0 / math.max(0.10, viewZoom));
+      canvas.drawLine(
+        gradPreviewStart!,
+        gradPreviewEnd!,
+        Paint()
+          ..color = Colors.black.withAlpha(190)
+          ..strokeWidth = (4.2 * invZ).clamp(2.0, 10.0),
+      );
+      canvas.drawLine(
+        gradPreviewStart!,
+        gradPreviewEnd!,
+        Paint()
+          ..color = Colors.white
+          ..strokeWidth = (2.2 * invZ).clamp(1.2, 6.0),
+      );
+      final r = (8.0 * invZ).clamp(4.5, 22.0);
+      canvas.drawCircle(gradPreviewStart!, r, Paint()..color = gradPreviewC1);
+      canvas.drawCircle(
+        gradPreviewStart!,
+        r,
+        Paint()
+          ..color = Colors.white
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = (1.8 * invZ).clamp(1.0, 4.5),
+      );
+      canvas.drawCircle(gradPreviewEnd!, r, Paint()..color = gradPreviewC2);
+      canvas.drawCircle(
+        gradPreviewEnd!,
+        r,
+        Paint()
+          ..color = Colors.white
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = (1.8 * invZ).clamp(1.0, 4.5),
+      );
+    } else if (isGradientToolActive && selectedLayerId != null) {
+      for (final gl in layers) {
+        if (gl.id == selectedLayerId &&
+            gl.type == 'gradient' &&
+            _isLayerEffectivelyVisible(gl)) {
+          _drawOnCanvasGradientAnnotator(canvas, gl, docRect);
+          break;
+        }
+      }
     }
 
     // 6B. Multi-Selected Secondary Layer Highlight Outlines (from Canvas Rubber-Band Drag or Shift+Click!)
@@ -3077,6 +3205,11 @@ class _PsDocumentPainter extends CustomPainter {
       );
     }
 
+    // 8E. Video Editor & Social Media Safe-Zone Overlays (YouTube Timestamp | Reels/Shorts/TikTok UI | Broadcast 80%/90%)
+    if (safeZoneMode != 'off') {
+      _drawVideoSafeZonesOverlay(canvas, docRect);
+    }
+
     // 8B. Photoshop Guides (Zoom-Invariant Crisp Cyan Horizontal & Vertical Guide Lines)
     if (showGuides && (hGuides.isNotEmpty || vGuides.isNotEmpty)) {
       final invZ = 1.0 / math.max(0.10, viewZoom);
@@ -3243,6 +3376,277 @@ class _PsDocumentPainter extends CustomPainter {
           ..style = PaintingStyle.stroke
           ..strokeWidth = 3.5,
       );
+    }
+  }
+
+  /// Draws interactive Photoshop-style On-Canvas Gradient Control Line + Draggable Multi-Stop Color Pins!
+  void _drawOnCanvasGradientAnnotator(
+      Canvas canvas, PsLayer gl, Rect docRect) {
+    final invZ = 1.0 / math.max(0.10, viewZoom);
+    final p1 = Offset(
+      gl.gradStartFrac.dx * docRect.width,
+      gl.gradStartFrac.dy * docRect.height,
+    );
+    final p2 = Offset(
+      gl.gradEndFrac.dx * docRect.width,
+      gl.gradEndFrac.dy * docRect.height,
+    );
+
+    canvas.drawLine(
+      p1,
+      p2,
+      Paint()
+        ..color = Colors.black.withAlpha(200)
+        ..strokeWidth = (4.0 * invZ).clamp(2.0, 10.0)
+        ..strokeCap = StrokeCap.round,
+    );
+    canvas.drawLine(
+      p1,
+      p2,
+      Paint()
+        ..color = Colors.white
+        ..strokeWidth = (2.0 * invZ).clamp(1.1, 5.5)
+        ..strokeCap = StrokeCap.round,
+    );
+
+    final List<Color> cols;
+    final List<double> stps;
+    if (gl.gradColors.length >= 2 && gl.gradStops.length == gl.gradColors.length) {
+      cols = gl.gradColors;
+      stps = gl.gradStops;
+    } else if (gl.gradHasMidColor) {
+      cols = [gl.gradColor1, gl.gradMidColor, gl.gradColor2];
+      stps = const [0.0, 0.5, 1.0];
+    } else {
+      cols = [gl.gradColor1, gl.gradColor2];
+      stps = const [0.0, 1.0];
+    }
+
+    // End-point diamond handles (for moving start/end gradient anchor points independently)
+    final endHalf = (6.5 * invZ).clamp(3.8, 18.0);
+    for (final ep in [p1, p2]) {
+      final dPath = Path()
+        ..moveTo(ep.dx, ep.dy - endHalf)
+        ..lineTo(ep.dx + endHalf, ep.dy)
+        ..lineTo(ep.dx, ep.dy + endHalf)
+        ..lineTo(ep.dx - endHalf, ep.dy)
+        ..close();
+      canvas.drawPath(dPath, Paint()..color = const Color(0xFF0F172A));
+      canvas.drawPath(
+        dPath,
+        Paint()
+          ..color = const Color(0xFF38BDF8)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = (1.6 * invZ).clamp(1.0, 4.5),
+      );
+    }
+
+    // Draw each color stop pin along p1 -> p2
+    for (int i = 0; i < cols.length; i++) {
+      final double t = (gl.gradReverse ? (1.0 - stps[i]) : stps[i]).clamp(0.0, 1.0);
+      final pt = Offset.lerp(p1, p2, t)!;
+      final bool isSel = i == selectedGradStopIdx;
+      final bool isDeleting = isSel && gradStopDeleteHover && cols.length > 2;
+      final double r = ((isSel ? 8.8 : 7.0) * invZ).clamp(4.5, 25.0);
+
+      if (isSel) {
+        canvas.drawCircle(
+          pt,
+          r + 3.5 * invZ,
+          Paint()
+            ..color = (isDeleting
+                    ? const Color(0xFFEF4444)
+                    : const Color(0xFF22D3EE))
+                .withAlpha(110),
+        );
+      }
+      canvas.drawCircle(
+        pt,
+        r + 1.4 * invZ,
+        Paint()..color = Colors.black.withAlpha(215),
+      );
+      canvas.drawCircle(pt, r, Paint()..color = cols[i]);
+      canvas.drawCircle(
+        pt,
+        r,
+        Paint()
+          ..color = isDeleting
+              ? const Color(0xFFEF4444)
+              : (isSel ? const Color(0xFFFACC15) : Colors.white)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = ((isSel ? 2.4 : 1.6) * invZ).clamp(1.0, 6.0),
+      );
+
+      if (isDeleting) {
+        final xr = r * 0.55;
+        final xp = Paint()
+          ..color = Colors.white
+          ..strokeWidth = (2.0 * invZ).clamp(1.1, 5.0)
+          ..strokeCap = StrokeCap.round;
+        canvas.drawLine(pt + Offset(-xr, -xr), pt + Offset(xr, xr), xp);
+        canvas.drawLine(pt + Offset(xr, -xr), pt + Offset(-xr, xr), xp);
+      }
+    }
+  }
+
+  /// Non-destructive Video & Social Platform Safe-Zone Guides (Preview Only — never rendered into exports!)
+  void _drawVideoSafeZonesOverlay(Canvas canvas, Rect docRect) {
+    final invZ = 1.0 / math.max(0.10, viewZoom);
+    final w = docRect.width;
+    final h = docRect.height;
+
+    void drawTag(Offset pos, String label, Color bg, {bool alignRight = false}) {
+      final tp = TextPainter(
+        text: TextSpan(
+          text: ' $label ',
+          style: TextStyle(
+            fontSize: (10.0 * invZ).clamp(7.0, 26.0),
+            fontWeight: FontWeight.w700,
+            fontFamily: 'Consolas',
+            color: Colors.white,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      final dx = alignRight ? (pos.dx - tp.width - 8 * invZ) : pos.dx;
+      final r = RRect.fromRectAndRadius(
+        Rect.fromLTWH(dx, pos.dy, tp.width + 6 * invZ, tp.height + 4 * invZ),
+        Radius.circular(4 * invZ),
+      );
+      canvas.drawRRect(r, Paint()..color = bg.withAlpha(220));
+      tp.paint(canvas, Offset(dx + 3 * invZ, pos.dy + 2 * invZ));
+      tp.dispose();
+    }
+
+    if (safeZoneMode == 'youtube') {
+      final safeBox = Rect.fromLTRB(w * 0.045, h * 0.055, w * 0.955, h * 0.94);
+      canvas.drawRect(
+        safeBox,
+        Paint()
+          ..color = const Color(0xFF22D3EE).withAlpha(200)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = (1.5 * invZ).clamp(1.0, 4.5),
+      );
+      drawTag(
+        Offset(safeBox.left + 6 * invZ, safeBox.top + 6 * invZ),
+        'YOUTUBE SAFE TEXT ZONE',
+        const Color(0xFF0E7490),
+      );
+
+      // Bottom-right YouTube Duration Timestamp Dead-Zone (12:45 badge)
+      final tsRect = RRect.fromRectAndRadius(
+        Rect.fromLTWH(w * 0.785, h * 0.815, w * 0.19, h * 0.145),
+        Radius.circular(8 * invZ),
+      );
+      canvas.drawRRect(
+        tsRect,
+        Paint()..color = const Color(0xFFEF4444).withAlpha(115),
+      );
+      canvas.drawRRect(
+        tsRect,
+        Paint()
+          ..color = const Color(0xFFFCA5A5)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = (1.8 * invZ).clamp(1.0, 5.0),
+      );
+      drawTag(
+        Offset(tsRect.left + 6 * invZ, tsRect.top + 6 * invZ),
+        '12:45 YT TIMESTAMP',
+        const Color(0xFFB91C1C),
+      );
+
+      // Bottom Red Watch-Progress Bar Strip
+      canvas.drawRect(
+        Rect.fromLTWH(0, h * 0.972, w, h * 0.028),
+        Paint()..color = const Color(0xFFEF4444).withAlpha(155),
+      );
+    } else if (safeZoneMode == 'reels_shorts') {
+      final deadPaint = Paint()..color = const Color(0xFFEF4444).withAlpha(88);
+      final deadBorder = Paint()
+        ..color = const Color(0xFFF87171).withAlpha(195)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = (1.4 * invZ).clamp(0.9, 4.0);
+
+      // Top Status / Search / Camera UI Dead-Zone
+      final topDead = Rect.fromLTWH(0, 0, w, h * 0.11);
+      canvas.drawRect(topDead, deadPaint);
+      canvas.drawRect(topDead, deadBorder);
+      drawTag(
+        Offset(10 * invZ, 10 * invZ),
+        'TOP STATUS / UI BAR',
+        const Color(0xFFB91C1C),
+      );
+
+      // Right-Side Like / Comment / Share / Audio Icons Column
+      final rightDead = Rect.fromLTWH(w * 0.80, h * 0.38, w * 0.20, h * 0.40);
+      canvas.drawRect(rightDead, deadPaint);
+      canvas.drawRect(rightDead, deadBorder);
+      drawTag(
+        Offset(w - 8 * invZ, rightDead.top + 8 * invZ),
+        'ICONS',
+        const Color(0xFFB91C1C),
+        alignRight: true,
+      );
+
+      // Bottom Username / Caption / Sound Marquee Dead-Zone
+      final botDead = Rect.fromLTWH(0, h * 0.78, w, h * 0.22);
+      canvas.drawRect(botDead, deadPaint);
+      canvas.drawRect(botDead, deadBorder);
+      drawTag(
+        Offset(10 * invZ, botDead.top + 8 * invZ),
+        'REELS / SHORTS / TIKTOK CAPTION DEAD-ZONE',
+        const Color(0xFFB91C1C),
+      );
+
+      // Clean Unobstructed Safe Content Area
+      final cleanBox = Rect.fromLTRB(w * 0.05, h * 0.12, w * 0.785, h * 0.765);
+      canvas.drawRect(
+        cleanBox,
+        Paint()
+          ..color = const Color(0xFF4ADE80).withAlpha(215)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = (1.7 * invZ).clamp(1.0, 4.8),
+      );
+      drawTag(
+        Offset(cleanBox.left + 6 * invZ, cleanBox.top + 6 * invZ),
+        'SAFE CONTENT ZONE (9:16)',
+        const Color(0xFF15803D),
+      );
+    } else if (safeZoneMode == 'broadcast') {
+      // 90% Action Safe & 80% Title Safe + Center Crosshair
+      final actionRect = Rect.fromLTRB(w * 0.05, h * 0.05, w * 0.95, h * 0.95);
+      final titleRect = Rect.fromLTRB(w * 0.10, h * 0.10, w * 0.90, h * 0.90);
+      canvas.drawRect(
+        actionRect,
+        Paint()
+          ..color = const Color(0xFFFBBF24).withAlpha(205)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = (1.5 * invZ).clamp(1.0, 4.2),
+      );
+      drawTag(
+        Offset(actionRect.left + 6 * invZ, actionRect.top + 6 * invZ),
+        '90% ACTION SAFE',
+        const Color(0xFFB45309),
+      );
+      canvas.drawRect(
+        titleRect,
+        Paint()
+          ..color = const Color(0xFF22D3EE).withAlpha(215)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = (1.5 * invZ).clamp(1.0, 4.2),
+      );
+      drawTag(
+        Offset(titleRect.left + 6 * invZ, titleRect.top + 6 * invZ),
+        '80% TITLE SAFE',
+        const Color(0xFF0E7490),
+      );
+      final cx = w * 0.5, cy = h * 0.5;
+      final arm = (18.0 * invZ).clamp(10.0, 52.0);
+      final cp = Paint()
+        ..color = const Color(0xFF22D3EE).withAlpha(190)
+        ..strokeWidth = (1.4 * invZ).clamp(0.9, 4.0);
+      canvas.drawLine(Offset(cx - arm, cy), Offset(cx + arm, cy), cp);
+      canvas.drawLine(Offset(cx, cy - arm), Offset(cx, cy + arm), cp);
     }
   }
 

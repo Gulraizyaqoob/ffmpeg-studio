@@ -507,8 +507,90 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                     'History Snapshots', _openSnapshotsDialog, iconColor: _proTextMuted),
                 toolPill(Icons.crop_free_rounded, 'Bleed', 'Toggle Print Bleed & Safe Margins', () {
                   _set(() => _showPrintBleed = !_showPrintBleed);
-                  _scheduleCanvasTick();
+                  _scheduleCanvasTick(invalidateArtwork: false);
                 }, iconColor: const Color(0xFFFB7185), danger: _showPrintBleed),
+                PopupMenuButton<String>(
+                  tooltip: 'YouTube, Reels/Shorts & Broadcast Video Safe-Zone Guides',
+                  color: _proBgPanel,
+                  onSelected: (mode) {
+                    _set(() {
+                      _safeZoneOverlayMode = mode;
+                      _statusText = mode == 'off'
+                          ? 'Safe-Zone Guides: OFF'
+                          : 'Safe-Zone Guides: ${mode.toUpperCase()} (Preview only — never baked into export)';
+                    });
+                    _scheduleCanvasTick(invalidateArtwork: false);
+                  },
+                  itemBuilder: (_) => [
+                    CheckedPopupMenuItem<String>(
+                      value: 'off',
+                      checked: _safeZoneOverlayMode == 'off',
+                      child: const Text('Off (Hide Safe Zones)',
+                          style: TextStyle(fontSize: 11, color: _proText)),
+                    ),
+                    CheckedPopupMenuItem<String>(
+                      value: 'youtube',
+                      checked: _safeZoneOverlayMode == 'youtube',
+                      child: const Text('YouTube Thumbnail (12:45 Timestamp Guard)',
+                          style: TextStyle(fontSize: 11, color: _proText)),
+                    ),
+                    CheckedPopupMenuItem<String>(
+                      value: 'reels_shorts',
+                      checked: _safeZoneOverlayMode == 'reels_shorts',
+                      child: const Text('Reels / TikTok / Shorts (9:16 UI Dead-Zones)',
+                          style: TextStyle(fontSize: 11, color: _proText)),
+                    ),
+                    CheckedPopupMenuItem<String>(
+                      value: 'broadcast',
+                      checked: _safeZoneOverlayMode == 'broadcast',
+                      child: const Text('Video Broadcast (80% Title / 90% Action Safe)',
+                          style: TextStyle(fontSize: 11, color: _proText)),
+                    ),
+                  ],
+                  child: Container(
+                    height: 22,
+                    margin: const EdgeInsets.only(right: 4),
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    decoration: BoxDecoration(
+                      color: _safeZoneOverlayMode != 'off'
+                          ? const Color(0xFF0E7490).withAlpha(90)
+                          : _proBgControl,
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(
+                        color: _safeZoneOverlayMode != 'off'
+                            ? const Color(0xFF22D3EE)
+                            : _proBorder,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.tv_rounded,
+                          size: 12,
+                          color: _safeZoneOverlayMode != 'off'
+                              ? const Color(0xFF22D3EE)
+                              : _proTextMuted,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          _safeZoneOverlayMode == 'off'
+                              ? 'Safe Zone'
+                              : (_safeZoneOverlayMode == 'youtube'
+                                  ? 'Safe: YT'
+                                  : (_safeZoneOverlayMode == 'reels_shorts'
+                                      ? 'Safe: 9:16'
+                                      : 'Safe: TV')),
+                          style: const TextStyle(
+                            fontSize: 9.4,
+                            fontWeight: FontWeight.w600,
+                            color: _proText,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
                 toolPill(Icons.picture_as_pdf_rounded, 'PDF', 'Export / Edit PDF',
                     _openPdfStudioDialog, iconColor: const Color(0xFFF87171), danger: true),
                 toolPill(Icons.qr_code_2_rounded, 'QR', 'Generate QR Code Layer',
@@ -3876,7 +3958,33 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
 
           const Spacer(),
 
-          // Send to Timeline (Clean Secondary Button)
+          // Live Editable .fspimg Timeline Sync Indicator (if linked to a Timeline PNG!)
+          if (_linkedTimelinePngPath != null) ...[
+            barChip(
+              onTap: _isBusy ? null : () => _saveEditableProject(),
+              active: true,
+              tip:
+                  'Live Linked to Video Timeline (${p.basename(_linkedTimelinePngPath!)}) — Click or press Ctrl+Shift+S to live-update Timeline!',
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.link_rounded, size: 13.5, color: Color(0xFF4ADE80)),
+                  SizedBox(width: 4),
+                  Text(
+                    'Live Sync ✓',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF4ADE80),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 5),
+          ],
+
+          // Send to Timeline + Video Editor Deep-Link Workflows Menu (Live .fspimg, 2.5D Parallax, Freeze-Frame Callout!)
           barChip(
             onTap: _isBusy
                 ? null
@@ -3898,6 +4006,121 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                       color: _proText),
                 ),
               ],
+            ),
+          ),
+          const SizedBox(width: 3),
+          PopupMenuButton<String>(
+            enabled: !_isBusy,
+            tooltip: 'Video Timeline Pro Workflows (Live .fspimg Link • 2.5D Parallax • Freeze-Frame Callout)',
+            color: _proBgPanel,
+            onSelected: (cmd) async {
+              switch (cmd) {
+                case 'live_fspimg':
+                  await _sendLiveEditableGraphicToTimeline();
+                  break;
+                case 'parallax_25d':
+                  await _exportAndSend25DParallaxToTimeline();
+                  break;
+                case 'freeze_callout':
+                  await _runOneClickFreezeFrameCalloutKit();
+                  break;
+                case 'flat_overlay':
+                  final out = await _exportDocument(sendToTimeline: true);
+                  if (out != null && mounted) widget.onClose();
+                  break;
+              }
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem<String>(
+                value: 'live_fspimg',
+                height: 36,
+                child: Row(
+                  children: [
+                    Icon(Icons.link_rounded, size: 15, color: Color(0xFF4ADE80)),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Send Live Editable Graphic (.fspimg Sidecar Link)',
+                        style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: _proText),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              PopupMenuItem<String>(
+                value: 'parallax_25d',
+                height: 36,
+                child: Row(
+                  children: [
+                    Icon(Icons.view_in_ar_rounded,
+                        size: 15, color: Color(0xFF22D3EE)),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Send 2.5D Parallax Scene (3D Camera Motion / 3 Tracks)',
+                        style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: _proText),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              PopupMenuItem<String>(
+                value: 'freeze_callout',
+                height: 36,
+                child: Row(
+                  children: [
+                    Icon(Icons.auto_awesome_motion_rounded,
+                        size: 15, color: Color(0xFFFACC15)),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '1-Click Freeze-Frame Callout / Thumbnail Pop Kit',
+                        style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: _proText),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              PopupMenuDivider(height: 6),
+              PopupMenuItem<String>(
+                value: 'flat_overlay',
+                height: 32,
+                child: Row(
+                  children: [
+                    Icon(Icons.send_rounded, size: 14, color: _proAccentLight),
+                    SizedBox(width: 8),
+                    Text('Quick Send Flat PNG Overlay & Close',
+                        style: TextStyle(fontSize: 11, color: _proTextMuted)),
+                  ],
+                ),
+              ),
+            ],
+            child: Container(
+              height: 28,
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              decoration: BoxDecoration(
+                color: _proBgControl,
+                borderRadius: BorderRadius.circular(5),
+                border: Border.all(color: _proBorder),
+              ),
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.movie_filter_rounded,
+                      size: 13.5, color: Color(0xFF22D3EE)),
+                  Icon(Icons.arrow_drop_down_rounded,
+                      size: 15, color: _proTextMuted),
+                ],
+              ),
             ),
           ),
           const SizedBox(width: 6),
@@ -5360,11 +5583,17 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
               },
               onDoubleTapDown: (d) {
                 final docPt = _screenToDoc(d.localPosition);
+                if (_activeTool == PsTool.gradient &&
+                    _handleOnCanvasGradientDoubleTap(docPt)) {
+                  return;
+                }
                 final hit = _hitTestLayer(docPt);
                 if (hit != null && hit.type == 'text' && !hit.locked) {
                   _openInlineCanvasTextEditor(hit, selectAll: true);
                 } else if (_isFrameLayer(hit) && !hit!.locked) {
                   _placePhotoIntoSelectedFrame(hit);
+                } else if (hit != null && hit.type == 'shape' && !hit.locked) {
+                  _enterVectorShapeAnchorEditMode(hit);
                 }
               },
               onPanStart: _onCanvasPanStart,
@@ -5404,123 +5633,253 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                                 child: SizedBox(
                                   width: _docWidth.toDouble(),
                                   height: _docHeight.toDouble(),
-                                  child: CustomPaint(
-                                    isComplex: true,
-                                    size: Size(_docWidth.toDouble(),
-                                        _docHeight.toDouble()),
-                                    painter: _PsDocumentPainter(
-                                      repaint: _canvasTickNotifier,
-                                      getBakedArtworkImage: () =>
-                                          (_isDirectBrushing ||
-                                                  _dragStartDoc != null ||
-                                                  _activeTransformHandle != null ||
-                                                  _activeStroke != null ||
-                                                  _inlineEditingTextLayerId != null)
-                                              ? null
-                                              : _bakedArtworkImage,
-                                      onPatternTileReady: () =>
-                                          _scheduleCanvasTick(invalidateArtwork: true),
-                                      docWidth: _docWidth,
-                                      docHeight: _docHeight,
-                                      layers: _layers,
-                                      getActiveStroke: () => _activeStroke,
-                                      getActiveStrokeLayerId: () =>
-                                          _activeStrokeTargetLayerId ??
-                                          _selectedLayerId,
-                                      getActiveStrokeOnMask: () =>
-                                          _activeStrokeTargetsMask ||
-                                          _editingMask ||
-                                          (_activeTool == PsTool.eraser &&
-                                              (_selectedLayer?.type != 'paint')),
-                                      showMaskOverlay: _showMaskOverlay,
-                                      canvasBgMode: _canvasBgMode,
-                                      canvasBgColor1: _canvasBgColor1,
-                                      canvasBgColor2: _canvasBgColor2,
-                                      canvasBgGradColors: _canvasBgGradColors,
-                                      canvasBgGradStops: _canvasBgGradStops,
-                                      canvasBgGradStyle: _canvasBgGradStyle,
-                                      canvasBgGradAngleDeg: _canvasBgGradAngleDeg,
-                                      canvasBgGradReverse: _canvasBgGradReverse,
-                                      canvasBgBlur: _canvasBgBlur,
-                                      showCheckerboard: _showCheckerboard,
-                                      colorMatrix: _buildGlobalColorMatrix(),
-                                      curveMaster: _showBeforeOriginal ? null : _curveMaster,
-                                      curveR: _showBeforeOriginal ? null : _curveR,
-                                      curveG: _showBeforeOriginal ? null : _curveG,
-                                      curveB: _showBeforeOriginal ? null : _curveB,
-                                      vignette:
-                                          _showBeforeOriginal ? 0.0 : _vignette,
-                                      showBeforeOriginal: _showBeforeOriginal,
-                                      selectedLayerId: _selectedLayerId,
-                                      selectedLayerIds: _selectedLayerIds,
-                                      inlineEditingTextLayerId:
-                                          _inlineEditingTextLayerId,
-                                      selectionRect: _marqueeAnchor != null ? _selectionRect : null,
-                                      selectionPath: _selectionPath,
-                                      marqueeIsEllipse: _marqueeIsEllipse,
-                                      selectionInverted: _selectionInverted,
-                                      penNodes: _penNodes,
-                                      penPathClosed: _penPathClosed,
-                                      penSelectedNodeIdx: _penSelectedNodeIdx,
-                                      getPenHoverPt: () => _penPathClosed
-                                          ? null
-                                          : _penHoverDocPt,
-                                      penHoverClosesPath: _penHoverClosesPath,
-                                      showGuides: _showGuides,
-                                      showPrintBleed: _showPrintBleed,
-                                      filmGrain: _showBeforeOriginal ? 0.0 : _filmGrain,
-                                      bloomStrength: _showBeforeOriginal ? 0.0 : _bloomStrength,
-                                      halationStrength: _showBeforeOriginal ? 0.0 : _halationStrength,
-                                      relightEnabled: !_showBeforeOriginal && _relightEnabled,
-                                      relightPosFrac: Offset(_relightX, _relightY),
-                                      relightColor: _relightColor,
-                                      relightIntensity: _relightIntensity,
-                                      relightSpread: _relightSpread,
-                                      symmetryMode: _activeTool == PsTool.brush ? _brushSymmetryMode : 'off',
-                                      hGuides: _hGuides,
-                                      vGuides: _vGuides,
-                                      showCropOverlay:
-                                          _activeTool == PsTool.crop ||
-                                              _cropTop > 0 ||
-                                              _cropBottom > 0 ||
-                                              _cropLeft > 0 ||
-                                              _cropRight > 0,
-                                      cropTop: _cropTop,
-                                      cropBottom: _cropBottom,
-                                      cropLeft: _cropLeft,
-                                      cropRight: _cropRight,
-                                      gradPreviewStart: _gradDragStart,
-                                      gradPreviewEnd: _gradDragEnd,
-                                      gradPreviewC1: _activeColor,
-                                      gradPreviewC2: _secondaryColor,
-                                      viewZoom: _zoom,
-                                      showTransformControls: _areTransformHandlesVisible,
-                                      showAnchorPoint: _showAnchorPoint,
-                                      perspectiveEditMode: _perspectiveEditMode,
-                                      wandOverlayImage: _wandResult?.overlayImage,
-                                      cloneSourceDocPt: (_activeTool == PsTool.cloneStamp ||
-                                              _activeTool == PsTool.healingBrush)
-                                          ? _cloneSourceDocPt
-                                          : null,
-                                      retouchLivePoints: _retouchLivePoints,
-                                      retouchBrushRadius: _brushSize * 0.5,
-                                      retouchIsRemoveTool: _activeTool == PsTool.removeTool,
-                                      removeToolStrokes: _removeToolStrokes,
-                                      smartSnapX: _smartSnapX,
-                                      smartSnapY: _smartSnapY,
-                                      lassoPoints: _patchPolyPoints.isNotEmpty
-                                          ? _patchPolyPoints
-                                          : _lassoPoints,
-                                      lassoClosed: _patchPolyPoints.isNotEmpty
-                                          ? _patchPolyClosed
-                                          : _lassoClosed,
-                                      patchDragOffsetDoc: _isDraggingPatch
-                                          ? _patchDragOffsetDoc
-                                          : Offset.zero,
-                                      measureStartDoc: _measureStartDoc,
-                                      measureEndDoc: _measureEndDoc,
-                                      marchingAntsPhase: _marchingAntsPhase,
-                                    ),
+                                  child: Stack(
+                                    fit: StackFit.expand,
+                                    clipBehavior: Clip.none,
+                                    children: [
+                                      // LAYER 1: Isolated Artwork RepaintBoundary (0ms GPU blit on 120Hz cursor/ants/handle overlays!)
+                                      RepaintBoundary(
+                                        child: CustomPaint(
+                                          isComplex: true,
+                                          size: Size(_docWidth.toDouble(),
+                                              _docHeight.toDouble()),
+                                          painter: _PsDocumentPainter(
+                                            repaint: _artworkTickNotifier,
+                                            artworkOnlyMode: true,
+                                            getBakedArtworkImage: () =>
+                                                (_isDirectBrushing ||
+                                                        _dragStartDoc != null ||
+                                                        _activeTransformHandle !=
+                                                            null ||
+                                                        _activeStroke != null ||
+                                                        _inlineEditingTextLayerId !=
+                                                            null)
+                                                    ? null
+                                                    : _bakedArtworkImage,
+                                            onPatternTileReady: () =>
+                                                _scheduleCanvasTick(
+                                                    invalidateArtwork: true),
+                                            docWidth: _docWidth,
+                                            docHeight: _docHeight,
+                                            layers: _layers,
+                                            getActiveStroke: () => _activeStroke,
+                                            getActiveStrokeLayerId: () =>
+                                                _activeStrokeTargetLayerId ??
+                                                _selectedLayerId,
+                                            getActiveStrokeOnMask: () =>
+                                                _activeStrokeTargetsMask ||
+                                                _editingMask ||
+                                                (_activeTool == PsTool.eraser &&
+                                                    (_selectedLayer?.type !=
+                                                        'paint')),
+                                            showMaskOverlay: _showMaskOverlay,
+                                            canvasBgMode: _canvasBgMode,
+                                            canvasBgColor1: _canvasBgColor1,
+                                            canvasBgColor2: _canvasBgColor2,
+                                            canvasBgGradColors:
+                                                _canvasBgGradColors,
+                                            canvasBgGradStops:
+                                                _canvasBgGradStops,
+                                            canvasBgGradStyle:
+                                                _canvasBgGradStyle,
+                                            canvasBgGradAngleDeg:
+                                                _canvasBgGradAngleDeg,
+                                            canvasBgGradReverse:
+                                                _canvasBgGradReverse,
+                                            canvasBgBlur: _canvasBgBlur,
+                                            showCheckerboard: _showCheckerboard,
+                                            colorMatrix:
+                                                _buildGlobalColorMatrix(),
+                                            curveMaster: _showBeforeOriginal
+                                                ? null
+                                                : _curveMaster,
+                                            curveR: _showBeforeOriginal
+                                                ? null
+                                                : _curveR,
+                                            curveG: _showBeforeOriginal
+                                                ? null
+                                                : _curveG,
+                                            curveB: _showBeforeOriginal
+                                                ? null
+                                                : _curveB,
+                                            vignette: _showBeforeOriginal
+                                                ? 0.0
+                                                : _vignette,
+                                            showBeforeOriginal:
+                                                _showBeforeOriginal,
+                                            selectedLayerId: _selectedLayerId,
+                                            selectedLayerIds: _selectedLayerIds,
+                                            inlineEditingTextLayerId:
+                                                _inlineEditingTextLayerId,
+                                            selectionRect: null,
+                                            marqueeIsEllipse: false,
+                                            penNodes: const [],
+                                            penPathClosed: false,
+                                            penSelectedNodeIdx: null,
+                                            getPenHoverPt: () => null,
+                                            penHoverClosesPath: false,
+                                            showGuides: false,
+                                            filmGrain: _showBeforeOriginal
+                                                ? 0.0
+                                                : _filmGrain,
+                                            bloomStrength: _showBeforeOriginal
+                                                ? 0.0
+                                                : _bloomStrength,
+                                            halationStrength:
+                                                _showBeforeOriginal
+                                                    ? 0.0
+                                                    : _halationStrength,
+                                            relightEnabled:
+                                                !_showBeforeOriginal &&
+                                                    _relightEnabled,
+                                            relightPosFrac:
+                                                Offset(_relightX, _relightY),
+                                            relightColor: _relightColor,
+                                            relightIntensity: _relightIntensity,
+                                            relightSpread: _relightSpread,
+                                            hGuides: const [],
+                                            vGuides: const [],
+                                            showCropOverlay: false,
+                                            cropTop: 0,
+                                            cropBottom: 0,
+                                            cropLeft: 0,
+                                            cropRight: 0,
+                                            gradPreviewStart: null,
+                                            gradPreviewEnd: null,
+                                            gradPreviewC1: _activeColor,
+                                            gradPreviewC2: _secondaryColor,
+                                          ),
+                                        ),
+                                      ),
+                                      // LAYER 2: Lightweight 120Hz Interactive Overlays RepaintBoundary (Unclipped handles, ants, pins, safe zones!)
+                                      IgnorePointer(
+                                        child: RepaintBoundary(
+                                          child: CustomPaint(
+                                            size: Size(_docWidth.toDouble(),
+                                                _docHeight.toDouble()),
+                                            painter: _PsDocumentPainter(
+                                              repaint: _canvasTickNotifier,
+                                              overlayOnlyMode: true,
+                                              safeZoneMode:
+                                                  _safeZoneOverlayMode,
+                                              isGradientToolActive:
+                                                  _activeTool ==
+                                                      PsTool.gradient,
+                                              selectedGradStopIdx:
+                                                  _selectedGradStopIdx,
+                                              gradStopDeleteHover:
+                                                  _gradCanvasStopDeleteHover,
+                                              docWidth: _docWidth,
+                                              docHeight: _docHeight,
+                                              layers: _layers,
+                                              getActiveStroke: () => null,
+                                              getActiveStrokeLayerId: () =>
+                                                  null,
+                                              getActiveStrokeOnMask: () =>
+                                                  false,
+                                              showMaskOverlay: false,
+                                              canvasBgMode: _canvasBgMode,
+                                              canvasBgColor1: _canvasBgColor1,
+                                              canvasBgColor2: _canvasBgColor2,
+                                              canvasBgBlur: _canvasBgBlur,
+                                              showCheckerboard:
+                                                  _showCheckerboard,
+                                              colorMatrix: null,
+                                              vignette: 0.0,
+                                              showBeforeOriginal:
+                                                  _showBeforeOriginal,
+                                              selectedLayerId: _selectedLayerId,
+                                              selectedLayerIds:
+                                                  _selectedLayerIds,
+                                              inlineEditingTextLayerId:
+                                                  _inlineEditingTextLayerId,
+                                              selectionRect:
+                                                  _marqueeAnchor != null
+                                                      ? _selectionRect
+                                                      : null,
+                                              selectionPath: _selectionPath,
+                                              marqueeIsEllipse:
+                                                  _marqueeIsEllipse,
+                                              selectionInverted:
+                                                  _selectionInverted,
+                                              penNodes: _penNodes,
+                                              penPathClosed: _penPathClosed,
+                                              penSelectedNodeIdx:
+                                                  _penSelectedNodeIdx,
+                                              getPenHoverPt: () =>
+                                                  _penPathClosed
+                                                      ? null
+                                                      : _penHoverDocPt,
+                                              penHoverClosesPath:
+                                                  _penHoverClosesPath,
+                                              showGuides: _showGuides,
+                                              showPrintBleed: _showPrintBleed,
+                                              symmetryMode:
+                                                  _activeTool == PsTool.brush
+                                                      ? _brushSymmetryMode
+                                                      : 'off',
+                                              hGuides: _hGuides,
+                                              vGuides: _vGuides,
+                                              showCropOverlay:
+                                                  _activeTool == PsTool.crop ||
+                                                      _cropTop > 0 ||
+                                                      _cropBottom > 0 ||
+                                                      _cropLeft > 0 ||
+                                                      _cropRight > 0,
+                                              cropTop: _cropTop,
+                                              cropBottom: _cropBottom,
+                                              cropLeft: _cropLeft,
+                                              cropRight: _cropRight,
+                                              gradPreviewStart: _gradDragStart,
+                                              gradPreviewEnd: _gradDragEnd,
+                                              gradPreviewC1: _activeColor,
+                                              gradPreviewC2: _secondaryColor,
+                                              viewZoom: _zoom,
+                                              showTransformControls:
+                                                  _areTransformHandlesVisible,
+                                              showAnchorPoint: _showAnchorPoint,
+                                              perspectiveEditMode:
+                                                  _perspectiveEditMode,
+                                              wandOverlayImage:
+                                                  _wandResult?.overlayImage,
+                                              cloneSourceDocPt: (_activeTool ==
+                                                          PsTool.cloneStamp ||
+                                                      _activeTool ==
+                                                          PsTool.healingBrush)
+                                                  ? _cloneSourceDocPt
+                                                  : null,
+                                              retouchLivePoints:
+                                                  _retouchLivePoints,
+                                              retouchBrushRadius:
+                                                  _brushSize * 0.5,
+                                              retouchIsRemoveTool:
+                                                  _activeTool ==
+                                                      PsTool.removeTool,
+                                              removeToolStrokes:
+                                                  _removeToolStrokes,
+                                              smartSnapX: _smartSnapX,
+                                              smartSnapY: _smartSnapY,
+                                              lassoPoints:
+                                                  _patchPolyPoints.isNotEmpty
+                                                      ? _patchPolyPoints
+                                                      : _lassoPoints,
+                                              lassoClosed:
+                                                  _patchPolyPoints.isNotEmpty
+                                                      ? _patchPolyClosed
+                                                      : _lassoClosed,
+                                              patchDragOffsetDoc:
+                                                  _isDraggingPatch
+                                                      ? _patchDragOffsetDoc
+                                                      : Offset.zero,
+                                              measureStartDoc: _measureStartDoc,
+                                              measureEndDoc: _measureEndDoc,
+                                              marchingAntsPhase:
+                                                  _marchingAntsPhase,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
                               ),
@@ -5549,20 +5908,29 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                               _panOffset.dy +
                               (editLayer.y - _docHeight / 2.0) * _zoom,
                         );
-                        final boxW = (effSz.width * _zoom + 24.0).clamp(
-                            140.0, math.max(140.0, _viewportSize.width * 0.90)).toDouble();
-                        final boxH = (effSz.height * _zoom + 16.0).clamp(
-                            38.0, math.max(38.0, _viewportSize.height * 0.80)).toDouble();
-                        final scaledFontSz =
+                        final double boxW = (effSz.width * _zoom + 24.0)
+                            .clamp(140.0,
+                                math.max<double>(140.0, _viewportSize.width * 0.90))
+                            .toDouble();
+                        final double boxH = (effSz.height * _zoom + 16.0)
+                            .clamp(38.0,
+                                math.max<double>(38.0, _viewportSize.height * 0.80))
+                            .toDouble();
+                        final double scaledFontSz =
                             (editLayer.fontSize * editLayer.scale.abs() * _zoom)
-                                .clamp(13.0, 220.0);
+                                .clamp(13.0, 220.0)
+                                .toDouble();
 
                         // Toolbar sits independently above the text box & is clamped inside viewport so it NEVER clips!
                         const double barW = 246.0;
                         final double barLeft = (screenCenter.dx - barW / 2.0)
-                            .clamp(8.0, math.max(8.0, _viewportSize.width - barW - 8.0));
+                            .clamp(8.0,
+                                math.max<double>(8.0, _viewportSize.width - barW - 8.0))
+                            .toDouble();
                         final double barTop = (screenCenter.dy - boxH / 2.0 - 38.0)
-                            .clamp(8.0, math.max(8.0, _viewportSize.height - 80.0));
+                            .clamp(8.0,
+                                math.max<double>(8.0, _viewportSize.height - 80.0))
+                            .toDouble();
 
                         Widget txtBarBtn(String label, VoidCallback onTap,
                             {bool primary = false, bool danger = false}) {
@@ -6251,11 +6619,15 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                               valueListenable: _splitCompareFracNotifier,
                               child: beforeLayerWidget,
                               builder: (_, frac, cachedBefore) {
-                                final minSplit = math.min(20.0, box.maxWidth * 0.5);
-                                final divX = (frac * box.maxWidth).clamp(
-                                  minSplit,
-                                  math.max(minSplit, box.maxWidth - 20.0),
-                                ).toDouble();
+                                final double minSplit =
+                                    math.min<double>(20.0, box.maxWidth * 0.5);
+                                final double divX = (frac * box.maxWidth)
+                                    .clamp(
+                                      minSplit,
+                                      math.max<double>(
+                                          minSplit, box.maxWidth - 20.0),
+                                    )
+                                    .toDouble();
                                 return Stack(
                                   children: [
                                     // Left Clipped BEFORE Snapshot (GPU-cached child!)

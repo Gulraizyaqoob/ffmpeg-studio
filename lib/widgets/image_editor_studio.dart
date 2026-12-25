@@ -38,19 +38,24 @@ part 'image_studio_engines.dart';
 /// Full-Window Photoshop-Style Image Editor Studio built directly inside the Video Editor!
 class ImageEditorStudio extends StatefulWidget {
   final String? initialImagePath;
+  final String? linkedTimelineProjectPath;
   final List<String> projectImagePaths;
   final VoidCallback onClose;
   final Future<void> Function(String imagePath, {bool addAsOverlay})
       onSendToTimeline;
+  final Future<void> Function(String pngPath, String fspimgPath)?
+      onSendLiveProjectToTimeline;
   final void Function(String savedPath) onImageExported;
   final void Function(String message)? onStatusMessage;
 
   const ImageEditorStudio({
     super.key,
     this.initialImagePath,
+    this.linkedTimelineProjectPath,
     this.projectImagePaths = const [],
     required this.onClose,
     required this.onSendToTimeline,
+    this.onSendLiveProjectToTimeline,
     required this.onImageExported,
     this.onStatusMessage,
   });
@@ -128,10 +133,13 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   // High-FPS Repaint Notifiers (Zero full-tree rebuilds while moving mouse, hovering handles, or dragging layers!)
   final ValueNotifier<Offset?> _cursorPosNotifier = ValueNotifier<Offset?>(null);
+  final ValueNotifier<int> _artworkTickNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> _canvasTickNotifier = ValueNotifier<int>(0);
   final ValueNotifier<String?> _hoverHandleNotifier = ValueNotifier<String?>(null);
   bool _canvasTickScheduled = false;
+  bool _pendingArtworkTick = false;
   bool _isBakingMask = false;
+  bool _isBakingPaint = false;
 
   // Photoshop-Grade Idle GPU Artwork Backing Texture Cache (0.15ms canvas hover even with 50 layers + 52 patterns + fx!)
   ui.Image? _bakedArtworkImage;
@@ -373,8 +381,15 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   List<double> _histB = List<double>.filled(24, 0.0);
   List<Color> _extractedPalette = const [];
 
-  // Print Bleed & Safe Margins Overlay Toggle
+  // Print Bleed & Video Safe-Zone Margins Overlay State
   bool _showPrintBleed = false;
+  /// 'off' | 'youtube' | 'reels_shorts' | 'broadcast'
+  String _safeZoneOverlayMode = 'off';
+  /// Active Video Timeline PNG path linked to an editable `.fspimg` sidecar project!
+  String? _linkedTimelinePngPath;
+  /// On-Canvas Gradient Pin / Handle Interaction State ('start' | 'end' | 'stop' | null)
+  String? _gradCanvasDragKind;
+  bool _gradCanvasStopDeleteHover = false;
 
   // History Snapshots (Save named milestones & restore anytime!)
   final List<_PsHistorySnapshot> _savedSnapshots = [];
@@ -623,7 +638,19 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         File(widget.initialImagePath!).existsSync()) {
       _lastAutoLoadedInitialPath = widget.initialImagePath;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _importImageFileAsLayer(widget.initialImagePath!, matchCanvasIfEmpty: true);
+        if (mounted) {
+          _openInitialPathWithSidecarCheck(widget.initialImagePath!);
+        }
+      });
+    } else if (widget.linkedTimelineProjectPath != null &&
+        File(widget.linkedTimelineProjectPath!).existsSync()) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _loadEditableProjectFromPath(
+            widget.linkedTimelineProjectPath!,
+            isRecovery: false,
+          );
+        }
       });
     } else if (_hasImageAutosaveRecovery) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -634,6 +661,41 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
   }
 
+  String? _resolveSidecarProjectForImage(String imgPath) {
+    if (widget.linkedTimelineProjectPath != null &&
+        File(widget.linkedTimelineProjectPath!).existsSync()) {
+      return widget.linkedTimelineProjectPath;
+    }
+    if (imgPath.toLowerCase().endsWith('.fspimg') && File(imgPath).existsSync()) {
+      return imgPath;
+    }
+    final sibling = '${p.withoutExtension(imgPath)}.fspimg';
+    if (File(sibling).existsSync()) return sibling;
+    final suffixed = '$imgPath.fspimg';
+    if (File(suffixed).existsSync()) return suffixed;
+    return null;
+  }
+
+  Future<void> _openInitialPathWithSidecarCheck(String path) async {
+    final sidecar = _resolveSidecarProjectForImage(path);
+    if (sidecar != null) {
+      final isPngLink = !path.toLowerCase().endsWith('.fspimg');
+      if (isPngLink) {
+        _linkedTimelinePngPath = path;
+      }
+      await _loadEditableProjectFromPath(sidecar, isRecovery: false);
+      if (mounted && isPngLink) {
+        setState(() {
+          _linkedTimelinePngPath = path;
+          _statusText =
+              'Live Timeline Link Active: Opened editable layers from "${p.basename(sidecar)}" (Save updates Timeline automatically!)';
+        });
+      }
+      return;
+    }
+    await _importImageFileAsLayer(path, matchCanvasIfEmpty: true);
+  }
+
   @override
   void didUpdateWidget(covariant ImageEditorStudio oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -642,28 +704,81 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _layers.isEmpty &&
         File(widget.initialImagePath!).existsSync()) {
       _lastAutoLoadedInitialPath = widget.initialImagePath;
-      _importImageFileAsLayer(widget.initialImagePath!, matchCanvasIfEmpty: true);
+      _openInitialPathWithSidecarCheck(widget.initialImagePath!);
     }
+  }
+
+  Set<String> _collectProtectedReferencedPaths() {
+    final protected = <String>{};
+    void addPath(String? raw) {
+      if (raw != null && raw.isNotEmpty) {
+        protected.add(p.normalize(raw).toLowerCase());
+      }
+    }
+
+    addPath(widget.initialImagePath);
+    addPath(widget.linkedTimelineProjectPath);
+    addPath(_linkedTimelinePngPath);
+    addPath(_currentProjectPath);
+    addPath(_customLutPath);
+
+    void scanLayers(Iterable<PsLayer> list) {
+      for (final l in list) {
+        addPath(l.imagePath);
+        addPath(l.originalImagePath);
+        addPath(l.baseMaskPath);
+        addPath(l.fontPath);
+        if (l.smartChildren.isNotEmpty) scanLayers(l.smartChildren);
+      }
+    }
+
+    scanLayers(_layers);
+    for (final s in _undoStack) {
+      scanLayers(s.layers);
+    }
+    for (final s in _redoStack) {
+      scanLayers(s.layers);
+    }
+    for (final s in _savedSnapshots) {
+      scanLayers(s.layers);
+    }
+    return protected;
   }
 
   Future<void> _pruneStaleTempFiles() async {
     try {
-      final cutoff = DateTime.now().subtract(const Duration(hours: 24));
+      final protected = _collectProtectedReferencedPaths();
+      final cutoff = DateTime.now().subtract(const Duration(hours: 12));
       final sysTmp = Directory.systemTemp;
       for (final ent in sysTmp.listSync(followLinks: false)) {
         if (ent is File) {
+          final norm = p.normalize(ent.path).toLowerCase();
+          if (protected.contains(norm)) continue;
           final name = p.basename(ent.path);
           if (name.startsWith('ps_') && ent.lastModifiedSync().isBefore(cutoff)) {
-            try { ent.deleteSync(); } catch (_) {}
+            try {
+              ent.deleteSync();
+            } catch (_) {}
           }
         }
       }
-      for (final sub in const ['studio_stock_downloads', 'studio_ai_img', 'studio_psd_imports']) {
+      for (final sub in const [
+        'studio_stock_downloads',
+        'studio_ai_img',
+        'studio_psd_imports',
+        'studio_parallax_tmp',
+      ]) {
         final d = Directory(p.join(sysTmp.path, sub));
         if (!d.existsSync()) continue;
-        for (final ent in d.listSync(followLinks: false)) {
-          if (ent is File && ent.lastModifiedSync().isBefore(cutoff)) {
-            try { ent.deleteSync(); } catch (_) {}
+        for (final ent in d.listSync(recursive: true, followLinks: false)) {
+          if (ent is File) {
+            final norm = p.normalize(ent.path).toLowerCase();
+            if (protected.contains(norm)) continue;
+            if (ent.lastModifiedSync().isBefore(cutoff)) {
+              try {
+                ent.deleteSync();
+              } catch (_) {}
+            }
           }
         }
       }
@@ -714,7 +829,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _beforeCompareImage = null;
     for (final l in _layers) {
       l.invalidateMaskCache();
+      l.invalidatePaintCache();
     }
+    _undoStack.clear();
+    _redoStack.clear();
+    _savedSnapshots.clear();
     _lifecycleListener.dispose();
     HardwareKeyboard.instance.removeHandler(_onGlobalHardwareKey);
     _textEditCtrl.dispose();
@@ -747,6 +866,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _layerSearchCtrl.dispose();
     _layerSearchFocusNode.dispose();
     _cursorPosNotifier.dispose();
+    _artworkTickNotifier.dispose();
     _canvasTickNotifier.dispose();
     _hoverHandleNotifier.dispose();
     _splitCompareFracNotifier.dispose();
@@ -766,7 +886,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         timestamp: DateTime.now(),
         docWidth: _docWidth,
         docHeight: _docHeight,
-        layers: _layers.map((l) => l.copy()).toList(),
+        // Copy-on-Write (CoW) snapshot: unchanged layers share 1 immutable clone (~80-90% RAM reduction!)
+        layers: _layers.map((l) => l.cowSnapshot()).toList(),
         selectedLayerId: _selectedLayerId,
         selectedLayerIds: Set<String>.from(_selectedLayerIds),
         editingMask: _editingMask,
@@ -841,6 +962,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _docHeight = snap.docHeight;
     for (final oldL in _layers) {
       oldL.invalidateMaskCache();
+      oldL.invalidatePaintCache();
     }
     _layers
       ..clear()
@@ -914,6 +1036,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         _textEditCtrl.text = sel.text;
       }
     });
+    _invalidateArtworkCache(scheduleBake: true);
+    _artworkTickNotifier.value++;
     _canvasTickNotifier.value++;
     final sel = _selectedLayer;
     if (sel != null && sel.hasMask) {
@@ -1082,6 +1206,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         l.textHasBg,
         l.textBgColor.value,
         l.textBgOpacity.toStringAsFixed(2),
+        l.textBgSkew.toStringAsFixed(2),
+        l.textBgPadX.round(),
+        l.textBgPadY.round(),
+        l.textOuterStrokeEnabled,
+        l.textOuterStrokeColor.value,
+        l.textOuterStrokeWidth.toStringAsFixed(1),
+        identityHashCode(l.cachedPaintImage),
+        l.cachedPaintStrokeCount,
         l.gradColor1.value,
         l.gradColor2.value,
         l.gradStyle,
@@ -1305,6 +1437,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           _bakedArtworkImage?.dispose();
         } catch (_) {}
         _bakedArtworkImage = baked;
+        _artworkTickNotifier.value++;
         _canvasTickNotifier.value++;
       } else {
         baked.dispose();
@@ -1315,16 +1448,22 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
   }
 
-  /// VSync Frame-Coalesced Repaint Scheduler (silky 120-240Hz trackpad/mouse brush!)
+  /// VSync Frame-Coalesced Repaint Scheduler (silky 120-240Hz dual RepaintBoundary split!)
   void _scheduleCanvasTick({bool invalidateArtwork = true}) {
     if (invalidateArtwork) {
+      _pendingArtworkTick = true;
       _invalidateArtworkCache(scheduleBake: true);
     }
     if (_canvasTickScheduled) return;
     _canvasTickScheduled = true;
     SchedulerBinding.instance.scheduleFrameCallback((_) {
       _canvasTickScheduled = false;
-      if (mounted) _canvasTickNotifier.value++;
+      if (!mounted) return;
+      if (_pendingArtworkTick) {
+        _pendingArtworkTick = false;
+        _artworkTickNotifier.value++;
+      }
+      _canvasTickNotifier.value++;
     });
   }
 
@@ -1378,6 +1517,54 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     } catch (_) {
     } finally {
       _isBakingMask = false;
+    }
+  }
+
+  /// Checkpointed Paint Layer Rasterizer: bakes committed brush strokes in chunks into ONE GPU `ui.Image`
+  /// so painting 200+ strokes on a Paint layer stays O(1) fast without replaying old strokes every frame!
+  Future<void> _bakeLayerPaintCheckpoint(PsLayer layer) async {
+    if (layer.type != 'paint' || _isBakingPaint) return;
+    final total = layer.paintStrokes.length;
+    if (total < 20 || (total - layer.cachedPaintStrokeCount) < 12) return;
+
+    final w = _docWidth.clamp(64, 4096);
+    final h = _docHeight.clamp(64, 4096);
+    final snapshotStrokes = List<PsStroke>.from(layer.paintStrokes);
+    final targetCount = snapshotStrokes.length;
+
+    _isBakingPaint = true;
+    try {
+      final rec = ui.PictureRecorder();
+      final docRect = Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble());
+      final c = Canvas(rec, docRect);
+      for (int i = 0; i < targetCount; i++) {
+        _PsDocumentPainter.drawStrokeStatic(c, snapshotStrokes[i], isMaskMode: false);
+      }
+      final pic = rec.endRecording();
+      final baked = await pic.toImage(w, h);
+      pic.dispose();
+      if (!mounted) {
+        baked.dispose();
+        return;
+      }
+      if (_layers.contains(layer) &&
+          layer.paintStrokes.length >= targetCount &&
+          _docWidth == w &&
+          _docHeight == h) {
+        try {
+          layer.cachedPaintImage?.dispose();
+        } catch (_) {}
+        layer.cachedPaintImage = baked;
+        layer.cachedPaintStrokeCount = targetCount;
+        layer.cachedPaintW = w;
+        layer.cachedPaintH = h;
+        _scheduleCanvasTick();
+      } else {
+        baked.dispose();
+      }
+    } catch (_) {
+    } finally {
+      _isBakingPaint = false;
     }
   }
 
@@ -3221,6 +3408,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   /// Shifts all strokes & compound filled paths of a Paint / Selection Fill layer by (dx, dy)
   void _shiftLayerPaintStrokes(PsLayer layer, double dx, double dy) {
     if (layer.type != 'paint' || (dx.abs() < 0.001 && dy.abs() < 0.001)) return;
+    layer.invalidatePaintCache();
     for (final st in layer.paintStrokes) {
       for (int i = 0; i < st.points.length; i++) {
         st.points[i] = Offset(st.points[i].dx + dx, st.points[i].dy + dy);
@@ -4129,9 +4317,13 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       id: 'txt_${DateTime.now().microsecondsSinceEpoch}',
       name: txt.length > 20 ? '${txt.substring(0, 19)}…' : txt,
       type: 'text',
-      x: docPos.dx.clamp(padX, math.max(padX, _docWidth - padX)),
-      y: docPos.dy.clamp(padY, math.max(padY, _docHeight - padY)),
-      width: (_docWidth * 0.65).clamp(minTxtW, _docWidth.toDouble()),
+      x: docPos.dx
+          .clamp(padX, math.max<double>(padX, _docWidth - padX))
+          .toDouble(),
+      y: docPos.dy
+          .clamp(padY, math.max<double>(padY, _docHeight - padY))
+          .toDouble(),
+      width: (_docWidth * 0.65).clamp(minTxtW, _docWidth.toDouble()).toDouble(),
       height: 160.0,
       text: txt,
       fontSize: _defaultFontSize.clamp(8.0, 4000.0),
@@ -4797,45 +4989,111 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
   }
 
-  /// Loads an existing Vector Shape Layer into live editable Curvature Pen anchor nodes!
+  /// Enters live Bezier / Curvature anchor editing on any Vector Shape Layer (via Double-Click or Inspector button!).
+  void _enterVectorShapeAnchorEditMode(PsLayer shapeLayer) {
+    if (shapeLayer.type != 'shape' || shapeLayer.locked) return;
+    _pushUndo('Edit Vector Path "${shapeLayer.name}"');
+    if (_loadShapeLayerIntoCurvatureNodes(shapeLayer)) {
+      setState(() {
+        _setSingleLayerSelection(shapeLayer.id);
+        _editingMask = false;
+        if (_activeTool != PsTool.directSelect &&
+            _activeTool != PsTool.pen &&
+            _activeTool != PsTool.curvature) {
+          _activeTool = PsTool.curvature;
+        }
+        _penSelectedNodeIdx = 0;
+        _penSelectedNodeIndices
+          ..clear()
+          ..add(0);
+        _statusText =
+            'Vector Path Edit "${shapeLayer.name}" (${_penNodes.length} anchors): Drag points/handles or click any edge to bend • Esc when done!';
+      });
+      _scheduleCanvasTick(invalidateArtwork: false);
+    }
+  }
+
+  /// Transforms a layer-local delta vector (e.g. Bezier handle) into document space (scale + flip + rotation).
+  Offset _layerLocalDeltaToDoc(PsLayer l, Offset localVec) {
+    final sx = l.scale * (l.flipH ? -1.0 : 1.0);
+    final sy = l.scale * (l.flipV ? -1.0 : 1.0);
+    final vx = localVec.dx * sx;
+    final vy = localVec.dy * sy;
+    if (l.rotationDeg.abs() <= 0.01) return Offset(vx, vy);
+    final rad = l.rotationDeg * math.pi / 180.0;
+    final c = math.cos(rad);
+    final s = math.sin(rad);
+    return Offset(vx * c - vy * s, vx * s + vy * c);
+  }
+
+  /// Loads an existing Vector Shape Layer into live editable Curvature / Bezier Pen anchor nodes!
   bool _loadShapeLayerIntoCurvatureNodes(PsLayer shapeLayer) {
     if (shapeLayer.type != 'shape' || shapeLayer.locked) return false;
     final nodes = <PsPenNode>[];
+
+    // 1. Lossless Bezier / Curvature Pen Path Restoration!
+    if (shapeLayer.vectorPenNodes.length >= 2) {
+      for (final vn in shapeLayer.vectorPenNodes) {
+        nodes.add(PsPenNode(
+          pos: _layerLocalToDoc(shapeLayer, vn.pos),
+          handleIn: vn.handleIn == null
+              ? null
+              : _layerLocalDeltaToDoc(shapeLayer, vn.handleIn!),
+          handleOut: vn.handleOut == null
+              ? null
+              : _layerLocalDeltaToDoc(shapeLayer, vn.handleOut!),
+          isSmooth: vn.isSmooth,
+        ));
+      }
+      _penNodes
+        ..clear()
+        ..addAll(nodes);
+      _penPathClosed = shapeLayer.vectorPenClosed;
+      _penEditingShapeLayerId = shapeLayer.id;
+      return true;
+    }
+
+    // 2. Legacy Polygon or Geometric Parametric Shape -> Convert to Crisp Editable Anchors!
     if (shapeLayer.shapeKind == 'polygon' &&
         shapeLayer.customPolygonPts.length >= 3) {
       final raw = shapeLayer.customPolygonPts;
-      final int stride = math.max(1, (raw.length / 10).floor());
+      final int stride = math.max(1, (raw.length / 12).floor());
       for (int i = 0; i < raw.length; i += stride) {
-        final local = Offset(
-          raw[i].dx * shapeLayer.scale,
-          raw[i].dy * shapeLayer.scale,
-        );
         nodes.add(PsPenNode(
-          pos: _layerLocalToDoc(shapeLayer, local),
+          pos: _layerLocalToDoc(shapeLayer, raw[i]),
+          isSmooth: true,
+        ));
+      }
+    } else if (shapeLayer.shapeKind == 'circle') {
+      final hw = shapeLayer.width.abs() * 0.5;
+      final hh = shapeLayer.height.abs() * 0.5;
+      const k = 0.55228475;
+      final circleLocal = <({Offset p, Offset hIn, Offset hOut})>[
+        (p: Offset(0, -hh), hIn: Offset(-hw * k, 0), hOut: Offset(hw * k, 0)),
+        (p: Offset(hw, 0), hIn: Offset(0, -hh * k), hOut: Offset(0, hh * k)),
+        (p: Offset(0, hh), hIn: Offset(hw * k, 0), hOut: Offset(-hw * k, 0)),
+        (p: Offset(-hw, 0), hIn: Offset(0, hh * k), hOut: Offset(0, -hh * k)),
+      ];
+      for (final cn in circleLocal) {
+        nodes.add(PsPenNode(
+          pos: _layerLocalToDoc(shapeLayer, cn.p),
+          handleIn: _layerLocalDeltaToDoc(shapeLayer, cn.hIn),
+          handleOut: _layerLocalDeltaToDoc(shapeLayer, cn.hOut),
           isSmooth: true,
         ));
       }
     } else {
-      final hw = (shapeLayer.width * shapeLayer.scale).abs() * 0.5;
-      final hh = (shapeLayer.height * shapeLayer.scale).abs() * 0.5;
-      final isRound = shapeLayer.shapeKind == 'circle';
-      final corners = isRound
-          ? [
-              Offset(0, -hh),
-              Offset(hw, 0),
-              Offset(0, hh),
-              Offset(-hw, 0),
-            ]
-          : [
-              Offset(-hw, -hh),
-              Offset(hw, -hh),
-              Offset(hw, hh),
-              Offset(-hw, hh),
-            ];
-      for (final c in corners) {
+      final hw = shapeLayer.width.abs() * 0.5;
+      final hh = shapeLayer.height.abs() * 0.5;
+      for (final c in [
+        Offset(-hw, -hh),
+        Offset(hw, -hh),
+        Offset(hw, hh),
+        Offset(-hw, hh),
+      ]) {
         nodes.add(PsPenNode(
           pos: _layerLocalToDoc(shapeLayer, c),
-          isSmooth: isRound,
+          isSmooth: false,
         ));
       }
     }
@@ -4848,14 +5106,17 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     return true;
   }
 
-  /// Syncs live Curvature/Pen anchor edits directly back to the bound Shape Layer!
+  /// Syncs live Curvature/Pen anchor edits directly back to the bound Shape Layer (preserving exact Bezier handles)!
   void _syncPenNodesToEditingShapeLayer() {
     final targetId = _penEditingShapeLayerId;
-    if (targetId == null || _penNodes.length < 3) return;
+    if (targetId == null || _penNodes.length < 2) return;
     final layer = _layers.where((l) => l.id == targetId).firstOrNull;
     if (layer == null || layer.type != 'shape') return;
-    final sampled = PsPenPathHelper.sampleSmoothPoints(_penNodes, closed: true);
-    if (sampled.length < 3) return;
+    final sampled = PsPenPathHelper.sampleSmoothPoints(
+      _penNodes,
+      closed: _penPathClosed,
+    );
+    if (sampled.length < 2) return;
     double minX = sampled.first.dx, maxX = minX;
     double minY = sampled.first.dy, maxY = minY;
     for (final pt in sampled) {
@@ -4873,8 +5134,19 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     layer.height = math.max(20.0, maxY - minY);
     layer.scale = 1.0;
     layer.rotationDeg = 0.0;
+    layer.flipH = false;
+    layer.flipV = false;
     layer.customPolygonPts =
         sampled.map((pt) => Offset(pt.dx - cx, pt.dy - cy)).toList();
+    layer.vectorPenClosed = _penPathClosed;
+    layer.vectorPenNodes = _penNodes
+        .map((n) => PsPenNode(
+              pos: Offset(n.pos.dx - cx, n.pos.dy - cy),
+              handleIn: n.handleIn,
+              handleOut: n.handleOut,
+              isSmooth: n.isSmooth,
+            ))
+        .toList();
   }
 
   void _applyPathOrSelectionAsMask({required bool keepInside}) {
@@ -4969,6 +5241,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     final cx = (minX + maxX) / 2.0;
     final cy = (minY + maxY) / 2.0;
     final relPts = sampled.map((pt) => Offset(pt.dx - cx, pt.dy - cy)).toList();
+    final localPenNodes = _penNodes
+        .map((n) => PsPenNode(
+              pos: Offset(n.pos.dx - cx, n.pos.dy - cy),
+              handleIn: n.handleIn,
+              handleOut: n.handleOut,
+              isSmooth: n.isSmooth,
+            ))
+        .toList();
 
     final layer = PsLayer(
       id: 'pen_${DateTime.now().microsecondsSinceEpoch}',
@@ -4986,6 +5266,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       strokeColor: _secondaryColor,
       strokeWidth: _newShapeStrokeWidth,
       customPolygonPts: relPts,
+      vectorPenNodes: localPenNodes,
+      vectorPenClosed: true,
     );
     setState(() {
       _layers.add(layer);
@@ -4993,10 +5275,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _editingMask = false;
       _penNodes.clear();
       _penPathClosed = false;
+      _penEditingShapeLayerId = null;
       _penSelectedNodeIdx = null;
       _penHoverClosesPath = false;
       _activeTool = PsTool.move;
-      _statusText = 'Created Smooth Vector Shape from Closed Path!';
+      _statusText =
+          'Created Re-Editable Vector Shape (${localPenNodes.length} Bezier anchors saved — Double-Click shape anytime to re-edit curves)!';
     });
   }
 
@@ -6490,14 +6774,29 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   /// Serializes the complete Image Studio project (layers, masks, fonts, guides, grades, LUTs) to [targetPath].
   Future<void> _writeProjectFileToPath(String targetPath) async {
-    final snapshotLayers = _layers.map((l) => l.copy()).toList();
+    final snapshotLayers = _layers.map((l) => l.cowSnapshot()).toList();
     final layersJson = <Map<String, dynamic>>[];
+    final layerExtras = <String, Map<String, dynamic>>{};
     for (final l in snapshotLayers) {
       layersJson.add(await PsProjectCodec.layerToJson(l));
+      layerExtras[l.id] = {
+        'textOuterStrokeEnabled': l.textOuterStrokeEnabled,
+        'textOuterStrokeColor': l.textOuterStrokeColor.value,
+        'textOuterStrokeWidth': l.textOuterStrokeWidth,
+        'textBgSkew': l.textBgSkew,
+        'textBgPadX': l.textBgPadX,
+        'textBgPadY': l.textBgPadY,
+        'vectorPenClosed': l.vectorPenClosed,
+        if (l.vectorPenNodes.isNotEmpty)
+          'vectorPenNodes': l.vectorPenNodes.map((n) => n.toJson()).toList(),
+      };
     }
     final payload = {
-      'version': 2,
+      'version': 3,
       'savedAt': DateTime.now().toIso8601String(),
+      if (_linkedTimelinePngPath != null)
+        'linkedTimelinePngPath': _linkedTimelinePngPath,
+      'layerExtras': layerExtras,
       'docWidth': _docWidth,
       'docHeight': _docHeight,
       'canvasBgMode': _canvasBgMode,
@@ -6600,20 +6899,530 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     try {
       await _writeProjectFileToPath(outPath);
       ProjectRecoveryService.clearImageAutosave();
+
+      // LIVE TIMELINE HOT-SYNC: If this `.fspimg` is linked to a rendered Timeline PNG, re-render in-place!
+      String? syncedTimelinePng;
+      final candidatePng = _linkedTimelinePngPath ??
+          (() {
+            final sib = '${p.withoutExtension(outPath)}.png';
+            return File(sib).existsSync() ? sib : null;
+          })();
+      if (candidatePng != null) {
+        final pngBytes = await _renderDocumentToPngBytes();
+        await File(candidatePng).writeAsBytes(pngBytes, flush: true);
+        widget.onImageExported(candidatePng);
+        syncedTimelinePng = candidatePng;
+      }
+
       if (mounted) {
         setState(() {
           _currentProjectPath = outPath;
+          if (syncedTimelinePng != null) {
+            _linkedTimelinePngPath = syncedTimelinePng;
+          }
           _hasUnsavedChanges = false;
           _hasImageAutosaveRecovery = false;
           _lastAutosaveAt = DateTime.now();
-          _statusText =
-              'Saved Editable Project: ${p.basename(outPath)} (${_layers.length} layers)';
+          _statusText = syncedTimelinePng != null
+              ? 'Live-Synced Project & Updated Video Timeline PNG: ${p.basename(syncedTimelinePng)} (${_layers.length} layers)!'
+              : 'Saved Editable Project: ${p.basename(outPath)} (${_layers.length} layers)';
         });
       }
       return true;
     } catch (e) {
       _setStatus('Project Save Error: $e');
       return false;
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  /// FEATURE 1: Sends a Live-Linked Editable Graphic (`<name>.png` + `<name>.fspimg` sidecar) directly to Video Timeline!
+  /// Re-opening the PNG from Timeline automatically restores all layers, and pressing Save updates Timeline in-place!
+  Future<void> _sendLiveEditableGraphicToTimeline() async {
+    if (_isBusy) return;
+    if (_transformSessionActive) {
+      _commitTransformSession(hideHandles: false, updateStatus: false);
+    }
+    if (_layers.isEmpty && _canvasBgMode == 'transparent') {
+      _setStatus('Add at least one layer before sending a Live Graphic to Timeline.');
+      return;
+    }
+
+    setState(() {
+      _isBusy = true;
+      _busyProgress = 0.20;
+      _statusText = 'Saving Live Editable Graphic (.png + .fspimg sidecar) for Video Timeline...';
+    });
+
+    try {
+      String pngPath;
+      String fspimgPath;
+      if (_linkedTimelinePngPath != null && _currentProjectPath != null) {
+        pngPath = _linkedTimelinePngPath!;
+        fspimgPath = _currentProjectPath!;
+      } else {
+        final baseDir = FFmpegService.customOutputDir ??
+            (_layers.where((l) => l.imagePath != null).firstOrNull?.imagePath !=
+                    null
+                ? p.dirname(
+                    _layers.where((l) => l.imagePath != null).first.imagePath!)
+                : Directory.systemTemp.path);
+        pngPath = FFmpegService.uniqueOutputPath(
+          p.join(
+            baseDir,
+            'live_graphic_${DateTime.now().millisecondsSinceEpoch % 100000}.png',
+          ),
+        );
+        fspimgPath = '${p.withoutExtension(pngPath)}.fspimg';
+      }
+
+      setState(() => _busyProgress = 0.50);
+      final pngBytes = await _renderDocumentToPngBytes();
+      await File(pngPath).writeAsBytes(pngBytes, flush: true);
+
+      _linkedTimelinePngPath = pngPath;
+      _currentProjectPath = fspimgPath;
+      setState(() => _busyProgress = 0.80);
+      await _writeProjectFileToPath(fspimgPath);
+      ProjectRecoveryService.clearImageAutosave();
+
+      widget.onImageExported(pngPath);
+      if (widget.onSendLiveProjectToTimeline != null) {
+        await widget.onSendLiveProjectToTimeline!(pngPath, fspimgPath);
+      } else {
+        await widget.onSendToTimeline(pngPath, addAsOverlay: true);
+      }
+
+      if (mounted) {
+        setState(() {
+          _hasUnsavedChanges = false;
+          _statusText =
+              'Sent Live Editable Graphic "${p.basename(pngPath)}" (+ .fspimg link) to Video Timeline! Click "Live Sync ✓" anytime to hot-update.';
+        });
+      }
+    } catch (e) {
+      _setStatus('Live Timeline Link Error: $e');
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  /// FEATURE 2: 1-Click "Send 2.5D Parallax Scene to Video Timeline"
+  /// Separates Background Plate + Middle Text + Foreground Subject Cutout and renders a 5s 3D Ken Burns `.mp4` OR 3 PNG Tracks!
+  Future<void> _exportAndSend25DParallaxToTimeline() async {
+    if (_isBusy) return;
+    if (_layers.isEmpty) {
+      _setStatus('Open an image or create layers first to build a 2.5D Parallax Scene.');
+      return;
+    }
+
+    final mode = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _proBgPanel,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: const BorderSide(color: _proBorder),
+        ),
+        title: const Row(
+          children: [
+            Icon(Icons.view_in_ar_rounded, size: 19, color: Color(0xFF22D3EE)),
+            SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                '2.5D Parallax Scene → Video Timeline',
+                style: TextStyle(fontSize: 13.5, color: _proText),
+              ),
+            ),
+          ],
+        ),
+        content: const SizedBox(
+          width: 410,
+          child: Text(
+            'Automatically separates your canvas into Depth Planes (Background Plate • Middle Text • Foreground Subject Cutout):\n\n'
+            '• 5s 2.5D Parallax Video (.mp4): Renders smooth 30fps multi-plane 3D camera motion & sends straight to Timeline.\n'
+            '• 3 Separated PNG Overlay Tracks: Sends Background, Text & Subject Cutout as 3 independent transparent layers to animate manually.',
+            style: TextStyle(fontSize: 11.2, color: _proTextMuted, height: 1.45),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, null),
+            child: const Text('Cancel', style: TextStyle(color: _proTextMuted)),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => Navigator.pop(ctx, 'three_tracks'),
+            icon: const Icon(Icons.layers_rounded, size: 14),
+            label: const Text('Send 3 PNG Tracks', style: TextStyle(fontSize: 11)),
+          ),
+          ElevatedButton.icon(
+            onPressed: () => Navigator.pop(ctx, 'video_mp4'),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF06B6D4),
+              foregroundColor: Colors.black,
+            ),
+            icon: const Icon(Icons.movie_creation_rounded, size: 15),
+            label: const Text('Render 5s 2.5D Video',
+                style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+    if (mode == null || !mounted) return;
+
+    setState(() {
+      _isBusy = true;
+      _busyProgress = 0.12;
+      _statusText = '2.5D Parallax: Separating Background, Text & Subject depth planes...';
+    });
+
+    try {
+      final workDir = Directory(
+        p.join(Directory.systemTemp.path, 'studio_parallax_tmp'),
+      );
+      if (!workDir.existsSync()) workDir.createSync(recursive: true);
+      final ts = DateTime.now().millisecondsSinceEpoch % 1000000;
+
+      // Ensure even dimensions for H.264 yuv420p encoding
+      final outW = (_docWidth ~/ 2) * 2;
+      final outH = (_docHeight ~/ 2) * 2;
+
+      final visibleDrawable =
+          _layers.where((l) => l.visible && l.type != 'group').toList();
+      final textLayers =
+          visibleDrawable.where((l) => l.type == 'text').toList();
+      final nonTextLayers =
+          visibleDrawable.where((l) => l.type != 'text').toList();
+
+      String bgPngPath = p.join(workDir.path, 'parallax_bg_$ts.png');
+      String? midTextPngPath;
+      String fgPngPath = p.join(workDir.path, 'parallax_fg_$ts.png');
+
+      if (nonTextLayers.length >= 2) {
+        // Top non-text layer = Foreground Subject; lower non-text layers = Background Plate!
+        final fgLayer = nonTextLayers.last;
+        final bgLayers =
+            nonTextLayers.sublist(0, nonTextLayers.length - 1);
+        final bgBytes = await _renderDocumentToPngBytes(
+          overrideW: outW,
+          overrideH: outH,
+          overrideLayers: bgLayers,
+          overrideBgMode:
+              _canvasBgMode == 'transparent' ? 'solid' : _canvasBgMode,
+        );
+        await File(bgPngPath).writeAsBytes(bgBytes, flush: true);
+
+        final fgBytes = await _renderDocumentToPngBytes(
+          overrideW: outW,
+          overrideH: outH,
+          overrideLayers: [fgLayer],
+          overrideBgMode: 'transparent',
+        );
+        await File(fgPngPath).writeAsBytes(fgBytes, flush: true);
+      } else {
+        // Single image/composite: auto-split into DSLR Bokeh Background + AI Subject Cutout!
+        final flatSrc = p.join(workDir.path, 'parallax_src_$ts.png');
+        final srcBytes = await _renderDocumentToPngBytes(
+          overrideW: outW,
+          overrideH: outH,
+          overrideLayers: nonTextLayers,
+          overrideBgMode:
+              _canvasBgMode == 'transparent' ? 'solid' : _canvasBgMode,
+        );
+        await File(flatSrc).writeAsBytes(srcBytes, flush: true);
+        setState(() {
+          _busyProgress = 0.28;
+          _statusText = '2.5D Parallax: Extracting foreground subject & clean depth plate...';
+        });
+        final split = await AiImageService.buildDepthBokehAndSubjectSplit(
+          flatSrc,
+          bokehSigma: 14.0,
+          onProgress: (m, pr) {
+            if (mounted) {
+              setState(() {
+                _statusText = m;
+                _busyProgress = 0.28 + pr * 0.30;
+              });
+            }
+          },
+        );
+        bgPngPath = split.blurredBgPath;
+        fgPngPath = split.foregroundSubjectPath;
+      }
+
+      if (textLayers.isNotEmpty) {
+        midTextPngPath = p.join(workDir.path, 'parallax_txt_$ts.png');
+        final txtBytes = await _renderDocumentToPngBytes(
+          overrideW: outW,
+          overrideH: outH,
+          overrideLayers: textLayers,
+          overrideBgMode: 'transparent',
+          includeGlobalColorGrade: false,
+        );
+        await File(midTextPngPath).writeAsBytes(txtBytes, flush: true);
+      }
+
+      final outDir = FFmpegService.customOutputDir ?? workDir.path;
+
+      if (mode == 'three_tracks') {
+        final savedBg = FFmpegService.uniqueOutputPath(
+            p.join(outDir, 'parallax_1_bg_$ts.png'));
+        final savedFg = FFmpegService.uniqueOutputPath(
+            p.join(outDir, 'parallax_3_subject_$ts.png'));
+        await File(bgPngPath).copy(savedBg);
+        await File(fgPngPath).copy(savedFg);
+        await widget.onSendToTimeline(savedBg, addAsOverlay: true);
+        if (midTextPngPath != null && File(midTextPngPath).existsSync()) {
+          final savedTxt = FFmpegService.uniqueOutputPath(
+              p.join(outDir, 'parallax_2_text_$ts.png'));
+          await File(midTextPngPath).copy(savedTxt);
+          await widget.onSendToTimeline(savedTxt, addAsOverlay: true);
+        }
+        await widget.onSendToTimeline(savedFg, addAsOverlay: true);
+        if (mounted) {
+          setState(() {
+            _statusText =
+                'Sent 2.5D Parallax Depth Planes (BG + Text + Subject) to Video Timeline!';
+          });
+        }
+        return;
+      }
+
+      // Render 5-Second 30fps H.264 2.5D Multi-Plane Camera Parallax MP4 via FFmpeg!
+      setState(() {
+        _busyProgress = 0.68;
+        _statusText = 'Rendering 5s 30fps 2.5D Multi-Plane Parallax Video (.mp4)...';
+      });
+      final mp4Out = FFmpegService.uniqueOutputPath(
+        p.join(outDir, 'parallax_25d_$ts.mp4'),
+      );
+
+      final inputs = <String>[
+        '-y',
+        '-loop',
+        '1',
+        '-t',
+        '5',
+        '-i',
+        bgPngPath,
+        if (midTextPngPath != null) ...[
+          '-loop',
+          '1',
+          '-t',
+          '5',
+          '-i',
+          midTextPngPath,
+        ],
+        '-loop',
+        '1',
+        '-t',
+        '5',
+        '-i',
+        fgPngPath,
+      ];
+
+      final String fc;
+      if (midTextPngPath != null) {
+        fc =
+            "[0:v]scale=${(outW * 1.06).round()}:${(outH * 1.06).round()},crop=$outW:$outH:'(iw-ow)/2':'(ih-oh)/2'[bg];"
+            "[1:v]format=rgba,scale='trunc($outW*(1+0.014*t)/2)*2':'trunc($outH*(1+0.014*t)/2)*2':eval=frame[txt];"
+            "[2:v]format=rgba,scale='trunc($outW*(1+0.028*t)/2)*2':'trunc($outH*(1+0.028*t)/2)*2':eval=frame[fg];"
+            "[bg][txt]overlay='(W-w)/2':'(H-h)/2':format=auto[bgt];"
+            "[bgt][fg]overlay='(W-w)/2':'(H-h)/2':format=auto,format=yuv420p[v]";
+      } else {
+        fc =
+            "[0:v]scale=${(outW * 1.06).round()}:${(outH * 1.06).round()},crop=$outW:$outH:'(iw-ow)/2':'(ih-oh)/2'[bg];"
+            "[1:v]format=rgba,scale='trunc($outW*(1+0.028*t)/2)*2':'trunc($outH*(1+0.028*t)/2)*2':eval=frame[fg];"
+            "[bg][fg]overlay='(W-w)/2':'(H-h)/2':format=auto,format=yuv420p[v]";
+      }
+
+      final res = await Process.run(FFmpegService.ffmpegPath, [
+        ...inputs,
+        '-filter_complex',
+        fc,
+        '-map',
+        '[v]',
+        '-r',
+        '30',
+        '-t',
+        '5',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '18',
+        '-movflags',
+        '+faststart',
+        mp4Out,
+      ]);
+
+      if (res.exitCode != 0 || !File(mp4Out).existsSync()) {
+        throw Exception('FFmpeg 2.5D render failed: ${res.stderr}');
+      }
+
+      widget.onImageExported(mp4Out);
+      await widget.onSendToTimeline(mp4Out, addAsOverlay: false);
+      if (mounted) {
+        setState(() {
+          _busyProgress = 1.0;
+          _statusText =
+              'Sent 5s 2.5D Parallax Video "${p.basename(mp4Out)}" directly to Video Timeline!';
+        });
+      }
+    } catch (e) {
+      _setStatus('2.5D Parallax Error: $e');
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  /// FEATURE 4: 1-Click Freeze-Frame Callout / Thumbnail Subject Pop Kit!
+  /// Cuts out foreground subject, applies white outer pop stroke + shadow, blurs/dims background, and adds Callout Arrow + Double-Border Headline!
+  Future<void> _runOneClickFreezeFrameCalloutKit() async {
+    final baseImg = (_selectedLayer != null &&
+            _selectedLayer!.type == 'image' &&
+            _selectedLayer!.decodedImage != null)
+        ? _selectedLayer!
+        : _targetImageLayer;
+    if (_isBusy || baseImg == null || baseImg.imagePath == null || !File(baseImg.imagePath!).existsSync()) {
+      _setStatus('Open or select a video frame / photo layer first to run 1-Click Freeze-Frame Callout!');
+      return;
+    }
+
+    setState(() {
+      _isBusy = true;
+      _busyProgress = 0.18;
+      _statusText = 'Freeze-Frame Callout: Cutting out subject & building pop outline...';
+    });
+
+    try {
+      final cutoutPath = await AiImageService.smartSelectSubjectCutout(
+        baseImg.imagePath!,
+        onProgress: (m, pr) {
+          if (mounted) {
+            setState(() {
+              _statusText = m;
+              _busyProgress = 0.18 + pr * 0.62;
+            });
+          }
+        },
+      );
+      final cutoutUi = await _decodeFileToUiImage(cutoutPath);
+      if (!mounted) {
+        cutoutUi?.dispose();
+        return;
+      }
+      if (cutoutUi == null) {
+        throw Exception('Could not decode subject cutout PNG.');
+      }
+
+      _pushUndo('1-Click Freeze-Frame Callout Kit');
+      final ts = DateTime.now().microsecondsSinceEpoch;
+      final baseIdx = _layers.indexOf(baseImg);
+
+      // 1. Dim & softly blur original background frame so cutout subject & callout text pop!
+      baseImg.smartBlurEnabled = true;
+      baseImg.smartBlurSigma = 5.5;
+
+      final dimLayer = PsLayer(
+        id: 'ff_dim_$ts',
+        name: 'Freeze-Frame Contrast Dim',
+        type: 'adjustment',
+        adjKind: 'brightness_contrast',
+        adjBrightness: -0.18,
+        adjContrast: 0.12,
+        opacity: 0.85,
+        x: _docWidth / 2.0,
+        y: _docHeight / 2.0,
+        width: _docWidth.toDouble(),
+        height: _docHeight.toDouble(),
+      );
+
+      // 2. Foreground Subject Pop Layer (Crisp White Outer Stroke + Deep Shadow)
+      final subjLayer = baseImg.copy(
+        newId: 'ff_subj_$ts',
+        newName: '${baseImg.name} (Subject Pop)',
+      )
+        ..imagePath = cutoutPath
+        ..originalImagePath = cutoutPath
+        ..decodedImage = cutoutUi
+        ..smartBlurEnabled = false
+        ..hasMask = false
+        ..maskStrokes.clear()
+        ..fxStrokeEnabled = true
+        ..fxStrokeColor = const Color(0xFFFFFFFF)
+        ..fxStrokeWidth = (_docWidth / 190.0).clamp(5.0, 14.0)
+        ..fxStrokePosition = 'outside'
+        ..dropShadowEnabled = true
+        ..dropShadowColor = const Color(0xFF000000)
+        ..dropShadowBlur = 28.0
+        ..dropShadowOffsetY = 12.0
+        ..dropShadowOpacity = 0.82;
+
+      // 3. Callout Pointer Arrow Shape
+      final arrowLayer = PsLayer(
+        id: 'ff_arr_$ts',
+        name: 'Callout Arrow',
+        type: 'shape',
+        shapeKind: 'arrow',
+        x: _docWidth * 0.34,
+        y: _docHeight * 0.42,
+        width: (_docWidth * 0.13).clamp(110.0, 320.0),
+        height: 54.0,
+        rotationDeg: 18.0,
+        fillColor: const Color(0xFFFACC15),
+        hasFill: true,
+        strokeColor: const Color(0xFF000000),
+        strokeWidth: 6.0,
+        dropShadowEnabled: true,
+        dropShadowBlur: 14.0,
+        dropShadowOpacity: 0.75,
+      );
+
+      // 4. Bold Double-Border Callout Title (Ready for Urdu or English!)
+      final titleLayer = PsLayer(
+        id: 'ff_txt_$ts',
+        name: 'Callout Headline',
+        type: 'text',
+        x: _docWidth * 0.27,
+        y: _docHeight * 0.26,
+        width: (_docWidth * 0.44).clamp(240.0, 960.0),
+        height: 140.0,
+        text: 'LOOK HERE!',
+        fontSize: (_docHeight * 0.082).clamp(38.0, 128.0),
+        fontFamily: _defaultFontFamily,
+        fontDisplayName: _defaultFontDisplayName,
+        fontPath: _defaultFontPath,
+        fontWeightVal: 900,
+        isBold: true,
+        textColor: const Color(0xFFFACC15),
+        strokeColor: const Color(0xFF000000),
+        strokeWidth: 7.0,
+        textOuterStrokeEnabled: true,
+        textOuterStrokeColor: const Color(0xFFFFFFFF),
+        textOuterStrokeWidth: 5.0,
+        dropShadowEnabled: true,
+        dropShadowBlur: 20.0,
+        dropShadowOffsetY: 10.0,
+        dropShadowOpacity: 0.85,
+      );
+
+      setState(() {
+        final insertAt = (baseIdx >= 0 ? baseIdx + 1 : _layers.length)
+            .clamp(0, _layers.length);
+        _layers.insertAll(
+            insertAt, [dimLayer, subjLayer, arrowLayer, titleLayer]);
+        _sanitizeClippingMasks();
+        _setSingleLayerSelection(titleLayer.id);
+        _textEditCtrl.text = titleLayer.text;
+        _statusText =
+            'Freeze-Frame Callout Ready! Double-click headline to type Urdu/English or send straight to Timeline!';
+      });
+      _scheduleCanvasTick();
+    } catch (e) {
+      _setStatus('Freeze-Frame Callout Error: $e');
     } finally {
       if (mounted) setState(() => _isBusy = false);
     }
@@ -6983,6 +7792,39 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               final fam = await _loadFontFamilyFromFile(l.fontPath!);
               if (fam != null) l.fontFamily = fam;
             }
+            if (raw['layerExtras'] is Map) {
+              final ex = (raw['layerExtras'] as Map)[l.id];
+              if (ex is Map) {
+                l.textOuterStrokeEnabled = ex['textOuterStrokeEnabled'] == true;
+                if (ex['textOuterStrokeColor'] is num) {
+                  l.textOuterStrokeColor =
+                      Color((ex['textOuterStrokeColor'] as num).toInt());
+                }
+                if (ex['textOuterStrokeWidth'] is num) {
+                  l.textOuterStrokeWidth =
+                      (ex['textOuterStrokeWidth'] as num).toDouble();
+                }
+                if (ex['textBgSkew'] is num) {
+                  l.textBgSkew = (ex['textBgSkew'] as num).toDouble();
+                }
+                if (ex['textBgPadX'] is num) {
+                  l.textBgPadX = (ex['textBgPadX'] as num).toDouble();
+                }
+                if (ex['textBgPadY'] is num) {
+                  l.textBgPadY = (ex['textBgPadY'] as num).toDouble();
+                }
+                if (ex['vectorPenClosed'] is bool) {
+                  l.vectorPenClosed = ex['vectorPenClosed'] == true;
+                }
+                if (ex['vectorPenNodes'] is List) {
+                  l.vectorPenNodes = (ex['vectorPenNodes'] as List)
+                      .whereType<Map>()
+                      .map((m) =>
+                          PsPenNode.fromJson(Map<String, dynamic>.from(m)))
+                      .toList();
+                }
+              }
+            }
             loadedLayers.add(l);
           }
         }
@@ -7120,6 +7962,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               'Recovered auto-saved session (${_layers.length} layer(s)) — Save Project (.fspimg) to keep permanently!';
         } else {
           _currentProjectPath = pth;
+          if (_linkedTimelinePngPath == null &&
+              raw['linkedTimelinePngPath'] is String &&
+              File(raw['linkedTimelinePngPath'] as String).existsSync()) {
+            _linkedTimelinePngPath = raw['linkedTimelinePngPath'] as String;
+          }
           _hasUnsavedChanges = false;
           _statusText =
               'Opened Project "${p.basename(pth)}" (${_layers.length} layers)!';
@@ -11967,11 +12814,162 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             }
           }
           _recomputePaintLayerTightBounds(target);
+          _bakeLayerPaintCheckpoint(target);
         }
       }
     }
     _scheduleCanvasTick();
     if (mounted) setState(() {});
+  }
+
+  // ===========================================================================
+  // FEATURE 5: ON-CANVAS INTERACTIVE MULTI-STOP GRADIENT LINE & COLOR PINS
+  // ===========================================================================
+  void _ensureGradientLayerStopsNormalized(PsLayer gl) {
+    if (gl.gradColors.length >= 2 && gl.gradStops.length == gl.gradColors.length) {
+      return;
+    }
+    if (gl.gradHasMidColor) {
+      gl.gradColors = [gl.gradColor1, gl.gradMidColor, gl.gradColor2];
+      gl.gradStops = [0.0, 0.5, 1.0];
+    } else {
+      gl.gradColors = [gl.gradColor1, gl.gradColor2];
+      gl.gradStops = [0.0, 1.0];
+    }
+  }
+
+  Color _sampleGradientLayerAt(PsLayer gl, double rawStop) {
+    _ensureGradientLayerStopsNormalized(gl);
+    final pairs = List.generate(
+      gl.gradColors.length,
+      (i) => (c: gl.gradColors[i], s: gl.gradStops[i].clamp(0.0, 1.0)),
+    )..sort((a, b) => a.s.compareTo(b.s));
+    final t = rawStop.clamp(0.0, 1.0);
+    if (t <= pairs.first.s) return pairs.first.c;
+    if (t >= pairs.last.s) return pairs.last.c;
+    for (int i = 0; i < pairs.length - 1; i++) {
+      if (t >= pairs[i].s && t <= pairs[i + 1].s) {
+        final span = math.max(0.0001, pairs[i + 1].s - pairs[i].s);
+        return Color.lerp(pairs[i].c, pairs[i + 1].c, (t - pairs[i].s) / span)!;
+      }
+    }
+    return pairs.last.c;
+  }
+
+  ({String kind, int stopIdx, double projT})? _hitTestOnCanvasGradient(
+    PsLayer gl,
+    Offset docPt,
+  ) {
+    final p1 = Offset(
+      gl.gradStartFrac.dx * _docWidth,
+      gl.gradStartFrac.dy * _docHeight,
+    );
+    final p2 = Offset(
+      gl.gradEndFrac.dx * _docWidth,
+      gl.gradEndFrac.dy * _docHeight,
+    );
+    final hitR = (15.0 / _zoom).clamp(8.0, 38.0);
+    _ensureGradientLayerStopsNormalized(gl);
+    final isAlt = HardwareKeyboard.instance.isAltPressed;
+
+    // 1. Interior Color Stop Pins (or any stop pin when Alt is held!)
+    int bestPin = -1;
+    double bestPinDist = hitR;
+    for (int i = 0; i < gl.gradColors.length; i++) {
+      final visT = (gl.gradReverse ? (1.0 - gl.gradStops[i]) : gl.gradStops[i])
+          .clamp(0.0, 1.0);
+      final nearEndpoint = visT <= 0.035 || visT >= 0.965;
+      if (nearEndpoint && !isAlt) continue;
+      final pt = Offset.lerp(p1, p2, visT)!;
+      final d = (docPt - pt).distance;
+      if (d <= bestPinDist) {
+        bestPinDist = d;
+        bestPin = i;
+      }
+    }
+    if (bestPin != -1) {
+      return (kind: 'stop', stopIdx: bestPin, projT: gl.gradStops[bestPin]);
+    }
+
+    // 2. Start / End Diamond Handles (reposition gradient angle/span live on canvas!)
+    if ((docPt - p1).distance <= hitR * 1.15) {
+      return (kind: 'start', stopIdx: 0, projT: 0.0);
+    }
+    if ((docPt - p2).distance <= hitR * 1.15) {
+      return (kind: 'end', stopIdx: gl.gradColors.length - 1, projT: 1.0);
+    }
+
+    // 3. Any remaining pin near endpoints
+    for (int i = 0; i < gl.gradColors.length; i++) {
+      final visT = (gl.gradReverse ? (1.0 - gl.gradStops[i]) : gl.gradStops[i])
+          .clamp(0.0, 1.0);
+      final pt = Offset.lerp(p1, p2, visT)!;
+      if ((docPt - pt).distance <= hitR) {
+        return (kind: 'stop', stopIdx: i, projT: gl.gradStops[i]);
+      }
+    }
+
+    // 4. Point directly along the gradient line segment (click to insert a new color pin!)
+    final seg = p2 - p1;
+    final len2 = seg.dx * seg.dx + seg.dy * seg.dy;
+    if (len2 > 16.0) {
+      final visT = (((docPt.dx - p1.dx) * seg.dx + (docPt.dy - p1.dy) * seg.dy) /
+              len2)
+          .clamp(0.0, 1.0);
+      final proj = Offset(p1.dx + seg.dx * visT, p1.dy + seg.dy * visT);
+      if (visT > 0.04 && visT < 0.96 && (docPt - proj).distance <= hitR * 0.85) {
+        final rawStop = gl.gradReverse ? (1.0 - visT) : visT;
+        return (kind: 'line', stopIdx: -1, projT: rawStop.clamp(0.0, 1.0));
+      }
+    }
+    return null;
+  }
+
+  /// Double-Click any Gradient Pin directly on Canvas to open the Color Picker!
+  bool _handleOnCanvasGradientDoubleTap(Offset docPt) {
+    final sel = _selectedLayer;
+    if (sel == null || sel.type != 'gradient' || sel.locked) return false;
+    _ensureGradientLayerStopsNormalized(sel);
+    final p1 = Offset(
+      sel.gradStartFrac.dx * _docWidth,
+      sel.gradStartFrac.dy * _docHeight,
+    );
+    final p2 = Offset(
+      sel.gradEndFrac.dx * _docWidth,
+      sel.gradEndFrac.dy * _docHeight,
+    );
+    final hitR = (18.0 / _zoom).clamp(9.0, 42.0);
+    int hitIdx = -1;
+    double bestD = hitR;
+    for (int i = 0; i < sel.gradColors.length; i++) {
+      final visT = (sel.gradReverse ? (1.0 - sel.gradStops[i]) : sel.gradStops[i])
+          .clamp(0.0, 1.0);
+      final d = (docPt - Offset.lerp(p1, p2, visT)!).distance;
+      if (d <= bestD) {
+        bestD = d;
+        hitIdx = i;
+      }
+    }
+    if (hitIdx == -1) return false;
+    setState(() => _selectedGradStopIdx = hitIdx);
+    _showPsColorPickerDialog(
+      title: 'Gradient Stop #${hitIdx + 1}',
+      initialColor: sel.gradColors[hitIdx],
+      onPicked: (c) {
+        _pushUndo('Gradient Pin Color');
+        setState(() {
+          sel.gradColors[hitIdx] = c;
+          sel.gradColor1 = sel.gradColors.first;
+          sel.gradColor2 = sel.gradColors.last;
+          _newGradColors = List<Color>.from(sel.gradColors);
+          _newGradStops = List<double>.from(sel.gradStops);
+          _statusText =
+              'Updated Gradient Stop #${hitIdx + 1} to ${ColorUtils.toHex(c)}';
+        });
+        _scheduleCanvasTick();
+      },
+    );
+    return true;
   }
 
   void _onCanvasPanStart(DragStartDetails d) {
@@ -12605,10 +13603,54 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
 
     if (_activeTool == PsTool.gradient) {
+      final sel = _selectedLayer;
+      if (sel != null && sel.type == 'gradient' && !sel.locked && sel.visible) {
+        final hit = _hitTestOnCanvasGradient(sel, docPt);
+        if (hit != null &&
+            (hit.kind == 'stop' || hit.kind == 'start' || hit.kind == 'end')) {
+          _pushUndo(hit.kind == 'stop'
+              ? 'Move/Edit On-Canvas Gradient Pin'
+              : 'Adjust Gradient Handle');
+          setState(() {
+            _gradCanvasDragKind = hit.kind;
+            _selectedGradStopIdx =
+                hit.stopIdx.clamp(0, sel.gradColors.length - 1);
+            _gradCanvasStopDeleteHover = false;
+            _gradDragStart = null;
+            _gradDragEnd = null;
+            _statusText = hit.kind == 'stop'
+                ? 'Gradient Pin #${_selectedGradStopIdx + 1}: Drag along line to move • Pull off line to delete • Double-click for color!'
+                : 'Dragging Gradient ${hit.kind == "start" ? "Start" : "End"} Handle (Hold Shift for 45° snap)';
+          });
+          _scheduleCanvasTick(invalidateArtwork: false);
+          return;
+        }
+        if (hit != null && hit.kind == 'line') {
+          // Click & drag on the gradient line itself -> insert a brand-new color pin right there & drag it live!
+          _pushUndo('Add On-Canvas Gradient Pin');
+          final sampled = _sampleGradientLayerAt(sel, hit.projT);
+          setState(() {
+            sel.gradColors.add(sampled);
+            sel.gradStops.add(hit.projT);
+            _selectedGradStopIdx = sel.gradColors.length - 1;
+            _newGradColors = List<Color>.from(sel.gradColors);
+            _newGradStops = List<double>.from(sel.gradStops);
+            _gradCanvasDragKind = 'stop';
+            _gradCanvasStopDeleteHover = false;
+            _statusText =
+                'Added Gradient Pin #${sel.gradColors.length} on canvas (${(hit.projT * 100).round()}%) — drag to adjust or double-click for color!';
+          });
+          _scheduleCanvasTick();
+          return;
+        }
+      }
       setState(() {
+        _gradCanvasDragKind = null;
+        _gradCanvasStopDeleteHover = false;
         _gradDragStart = docPt;
         _gradDragEnd = docPt;
       });
+      _scheduleCanvasTick(invalidateArtwork: false);
       return;
     }
 
@@ -13164,11 +14206,74 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return;
     }
 
+    if (_activeTool == PsTool.gradient && _gradCanvasDragKind != null) {
+      final sel = _selectedLayer;
+      if (sel != null && sel.type == 'gradient' && !sel.locked) {
+        _ensureGradientLayerStopsNormalized(sel);
+        final p1 = Offset(
+          sel.gradStartFrac.dx * _docWidth,
+          sel.gradStartFrac.dy * _docHeight,
+        );
+        final p2 = Offset(
+          sel.gradEndFrac.dx * _docWidth,
+          sel.gradEndFrac.dy * _docHeight,
+        );
+        if (_gradCanvasDragKind == 'start') {
+          final eff = HardwareKeyboard.instance.isShiftPressed
+              ? _snapPointTo45Deg(p2, docPt)
+              : docPt;
+          sel.gradStartFrac = Offset(
+            (eff.dx / _docWidth).clamp(-0.5, 1.5),
+            (eff.dy / _docHeight).clamp(-0.5, 1.5),
+          );
+          _scheduleCanvasTick();
+          return;
+        }
+        if (_gradCanvasDragKind == 'end') {
+          final eff = HardwareKeyboard.instance.isShiftPressed
+              ? _snapPointTo45Deg(p1, docPt)
+              : docPt;
+          sel.gradEndFrac = Offset(
+            (eff.dx / _docWidth).clamp(-0.5, 1.5),
+            (eff.dy / _docHeight).clamp(-0.5, 1.5),
+          );
+          _scheduleCanvasTick();
+          return;
+        }
+        if (_gradCanvasDragKind == 'stop' &&
+            _selectedGradStopIdx >= 0 &&
+            _selectedGradStopIdx < sel.gradStops.length) {
+          final seg = p2 - p1;
+          final len2 = math.max(1.0, seg.dx * seg.dx + seg.dy * seg.dy);
+          final visT =
+              (((docPt.dx - p1.dx) * seg.dx + (docPt.dy - p1.dy) * seg.dy) /
+                      len2)
+                  .clamp(0.0, 1.0);
+          final proj = Offset(p1.dx + seg.dx * visT, p1.dy + seg.dy * visT);
+          final perpDistScreen = (docPt - proj).distance * _zoom;
+          final shouldDelete =
+              sel.gradColors.length > 2 && perpDistScreen > 30.0;
+          final rawStop = (sel.gradReverse ? (1.0 - visT) : visT).clamp(0.0, 1.0);
+          setState(() {
+            sel.gradStops[_selectedGradStopIdx] = rawStop;
+            _newGradStops = List<double>.from(sel.gradStops);
+            _gradCanvasStopDeleteHover = shouldDelete;
+            _statusText = shouldDelete
+                ? 'Release mouse to delete Gradient Pin #${_selectedGradStopIdx + 1} (or move back onto line to keep)'
+                : 'Gradient Pin #${_selectedGradStopIdx + 1}: ${(rawStop * 100).round()}% (Pull away from line to delete)';
+          });
+          _scheduleCanvasTick();
+          return;
+        }
+      }
+    }
+
     if (_activeTool == PsTool.gradient && _gradDragStart != null) {
       final effEnd = HardwareKeyboard.instance.isShiftPressed
           ? _snapPointTo45Deg(_gradDragStart!, docPt)
           : docPt;
       setState(() => _gradDragEnd = effEnd);
+      _scheduleCanvasTick(invalidateArtwork: false);
       return;
     }
 
@@ -13424,6 +14529,41 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return;
     }
 
+    if (_activeTool == PsTool.gradient && _gradCanvasDragKind != null) {
+      final sel = _selectedLayer;
+      if (_gradCanvasDragKind == 'stop' &&
+          _gradCanvasStopDeleteHover &&
+          sel != null &&
+          sel.type == 'gradient' &&
+          sel.gradColors.length > 2 &&
+          _selectedGradStopIdx >= 0 &&
+          _selectedGradStopIdx < sel.gradColors.length) {
+        final removedIdx = _selectedGradStopIdx + 1;
+        setState(() {
+          sel.gradColors.removeAt(_selectedGradStopIdx);
+          sel.gradStops.removeAt(_selectedGradStopIdx);
+          sel.gradColor1 = sel.gradColors.first;
+          sel.gradColor2 = sel.gradColors.last;
+          _newGradColors = List<Color>.from(sel.gradColors);
+          _newGradStops = List<double>.from(sel.gradStops);
+          _selectedGradStopIdx =
+              (_selectedGradStopIdx - 1).clamp(0, sel.gradColors.length - 1);
+          _gradCanvasDragKind = null;
+          _gradCanvasStopDeleteHover = false;
+          _statusText =
+              'Deleted Gradient Pin #$removedIdx on canvas (${sel.gradColors.length} stops remaining)';
+        });
+        _scheduleCanvasTick();
+      } else {
+        setState(() {
+          _gradCanvasDragKind = null;
+          _gradCanvasStopDeleteHover = false;
+        });
+        _scheduleCanvasTick(invalidateArtwork: false);
+      }
+      return;
+    }
+
     if (_activeTool == PsTool.gradient &&
         _gradDragStart != null &&
         _gradDragEnd != null) {
@@ -13474,6 +14614,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             sel.maskStrokes.add(_activeStroke!);
           } else {
             sel.paintStrokes.add(_activeStroke!);
+            _bakeLayerPaintCheckpoint(sel);
           }
           _activeStroke = null;
         });
@@ -13717,8 +14858,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                 ),
                               ),
                               Positioned(
-                                left: (hx - 6).clamp(
-                                    0.0, math.max(0.0, box.maxWidth - 12)),
+                                left: (hx - 6.0)
+                                    .clamp(0.0,
+                                        math.max<double>(0.0, box.maxWidth - 12.0))
+                                    .toDouble(),
                                 child: Container(
                                   width: 12,
                                   height: 18,
@@ -13946,6 +15089,39 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             : 'Hold Alt + Click on canvas first to sample a Clone Stamp source point!');
       }
       return;
+    }
+
+    if (_activeTool == PsTool.gradient) {
+      _studioFocusNode.requestFocus();
+      final sel = _selectedLayer;
+      if (sel != null && sel.type == 'gradient' && !sel.locked && sel.visible) {
+        final hit = _hitTestOnCanvasGradient(sel, docPt);
+        if (hit != null && hit.kind == 'stop') {
+          setState(() {
+            _selectedGradStopIdx =
+                hit.stopIdx.clamp(0, sel.gradColors.length - 1);
+            _statusText =
+                'Selected Gradient Pin #${_selectedGradStopIdx + 1} (Double-click pin to pick color • Drag off line to delete)';
+          });
+          _scheduleCanvasTick(invalidateArtwork: false);
+          return;
+        }
+        if (hit != null && hit.kind == 'line') {
+          _pushUndo('Add On-Canvas Gradient Pin');
+          final sampled = _sampleGradientLayerAt(sel, hit.projT);
+          setState(() {
+            sel.gradColors.add(sampled);
+            sel.gradStops.add(hit.projT);
+            _selectedGradStopIdx = sel.gradColors.length - 1;
+            _newGradColors = List<Color>.from(sel.gradColors);
+            _newGradStops = List<double>.from(sel.gradStops);
+            _statusText =
+                'Added Gradient Pin #${sel.gradColors.length} on canvas (${(hit.projT * 100).round()}%) — Double-click to change color!';
+          });
+          _scheduleCanvasTick();
+          return;
+        }
+      }
     }
 
     if (_activeTool == PsTool.removeTool) {
@@ -14372,6 +15548,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       setState(() {
         if (!hasSelection) {
           sel.paintStrokes.clear();
+          sel.invalidatePaintCache();
         }
         sel.paintStrokes.add(PsStroke(
           points: fillPts,
@@ -14511,8 +15688,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         final int cTop = clampedBounds.top.floor().clamp(0, _docHeight - 1);
         final int maxRemW = math.max(1, _docWidth - cLeft);
         final int maxRemH = math.max(1, _docHeight - cTop);
-        final int cW = clampedBounds.width.ceil().clamp(math.min(2, maxRemW), maxRemW);
-        final int cH = clampedBounds.height.ceil().clamp(math.min(2, maxRemH), maxRemH);
+        final int cW = clampedBounds.width
+            .ceil()
+            .clamp(math.min<int>(2, maxRemW), maxRemW)
+            .toInt();
+        final int cH = clampedBounds.height
+            .ceil()
+            .clamp(math.min<int>(2, maxRemH), maxRemH)
+            .toInt();
 
         final layerPng = await _renderDocumentToPngBytes(
           overrideLayers: [sel],
