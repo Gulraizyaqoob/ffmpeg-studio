@@ -1472,7 +1472,7 @@ class _PsDocumentPainter extends CustomPainter {
       final minSw = math.min(40.0, math.max(1.0, docRect.width));
       final sw = (l.width * l.scale * l.contactShadowSpread)
           .abs()
-          .clamp(minSw, math.max(minSw, docRect.width));
+          .clamp(minSw, math.max(minSw, docRect.width)).toDouble();
       final sh = (sw * 0.14).clamp(16.0, 90.0);
       final cy = l.y + (l.height * l.scale).abs() * 0.5 + l.contactShadowOffsetY;
       final shadowRect =

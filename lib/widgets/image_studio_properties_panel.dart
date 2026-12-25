@@ -8281,7 +8281,7 @@ class _PsInteractiveGradientStopsBarState
                             ? (1.0 - widget.stops[i])
                             : widget.stops[i];
                         final leftPx = (visFrac * barW - 13)
-                            .clamp(0.0, math.max(0.0, barW - 26));
+                            .clamp(0.0, math.max(0.0, barW - 26)).toDouble();
                         final topPx = 19.0 +
                             (isDraggingThis
                                 ? _dragDy.clamp(-16.0, 22.0)

@@ -5550,9 +5550,9 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                               (editLayer.y - _docHeight / 2.0) * _zoom,
                         );
                         final boxW = (effSz.width * _zoom + 24.0).clamp(
-                            140.0, math.max(140.0, _viewportSize.width * 0.90));
+                            140.0, math.max(140.0, _viewportSize.width * 0.90)).toDouble();
                         final boxH = (effSz.height * _zoom + 16.0).clamp(
-                            38.0, math.max(38.0, _viewportSize.height * 0.80));
+                            38.0, math.max(38.0, _viewportSize.height * 0.80)).toDouble();
                         final scaledFontSz =
                             (editLayer.fontSize * editLayer.scale.abs() * _zoom)
                                 .clamp(13.0, 220.0);
@@ -6255,7 +6255,7 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                                 final divX = (frac * box.maxWidth).clamp(
                                   minSplit,
                                   math.max(minSplit, box.maxWidth - 20.0),
-                                );
+                                ).toDouble();
                                 return Stack(
                                   children: [
                                     // Left Clipped BEFORE Snapshot (GPU-cached child!)
