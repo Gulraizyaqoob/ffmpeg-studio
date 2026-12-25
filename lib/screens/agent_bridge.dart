@@ -2,7 +2,8 @@
 part of 'home_screen.dart';
 
 extension AgentBridge on _HomeScreenState {
-  /// Compact, rich snapshot of the entire editor state so Gemini replies fast & accurately.
+  /// Compact, rich snapshot of the entire editor state (including Media Pool assets)
+  /// so Gemini plans edits fast and accurately.
   String _agentState() {
     final b = StringBuffer();
     b.writeln(
@@ -11,25 +12,32 @@ extension AgentBridge on _HomeScreenState {
       b.writeln(
           'All Sequences: ${[for (var i = 0; i < _sequences.length; i++) '$i:${_sequences[i].name}'].join(', ')}');
     }
-    b.writeln('Clips (${_clips.length}):');
+    b.writeln('V1 Clips (${_clips.length}):');
     for (var i = 0; i < _clips.length; i++) {
       final c = _clips[i];
       final sel = c.id == _selectedClipId ? ' [SELECTED]' : '';
       final mute = c.isAudioMuted ? ' [MUTED]' : '';
-      final spd = (c.speed - 1.0).abs() > 0.01 ? ' [${c.speed.toStringAsFixed(2)}x]' : '';
+      final img = _isImageClip(c) ? ' [IMAGE]' : '';
+      final spd =
+          (c.speed - 1.0).abs() > 0.01 ? ' [${c.speed.toStringAsFixed(2)}x]' : '';
       b.writeln(
-          '  #$i ${c.name}: ${c.startSec.toStringAsFixed(2)}s..${c.endSec.toStringAsFixed(2)}s (len ${c.durationSec.toStringAsFixed(2)}s)$spd$mute$sel');
+          '  #$i ${c.name}: ${c.startSec.toStringAsFixed(2)}s..${c.endSec.toStringAsFixed(2)}s (len ${c.durationSec.toStringAsFixed(2)}s)$img$spd$mute$sel');
     }
     final realLayers = _layers
         .where((l) => l.type != 'empty_video' && l.type != 'empty_audio')
         .toList();
     if (realLayers.isNotEmpty) {
-      b.writeln('Layers (${realLayers.length}):');
-      for (final l in realLayers.take(25)) {
+      b.writeln('V2+/A2+ Layers (${realLayers.length}):');
+      for (var i = 0; i < realLayers.length && i < 30; i++) {
+        final l = realLayers[i];
         final sel = l.id == _selectedLayerId ? ' [SELECTED]' : '';
         b.writeln(
-            '  [${l.type}] "${l.name}": ${l.startSec.toStringAsFixed(1)}s..${l.endSec.toStringAsFixed(1)}s$sel');
+            '  #$i [${l.type}] "${l.name}" (${l.position}, size=${l.size}): ${l.startSec.toStringAsFixed(1)}s..${l.endSec.toStringAsFixed(1)}s$sel');
       }
+    }
+    if (_mediaPool.isNotEmpty) {
+      b.writeln(
+          'Media Pool Assets (${_mediaPool.length}): ${_mediaPool.take(20).map((m) => '[${m.kind}] ${m.name} -> ${m.path}').join(' | ')}');
     }
     if (_markers.isNotEmpty) {
       b.writeln(
@@ -49,7 +57,6 @@ extension AgentBridge on _HomeScreenState {
               '#$i [${c.startSec.toStringAsFixed(1)}-${c.endSec.toStringAsFixed(1)}] ${c.text.replaceAll('\n', ' / ')}');
         }
       } else {
-        // Group dense captions into ~10s blocks so Gemini reads long videos quickly with exact timestamps.
         var blockStart = _captions.first.startSec;
         var blockEnd = _captions.first.endSec;
         final buf = StringBuffer();
@@ -61,7 +68,7 @@ extension AgentBridge on _HomeScreenState {
             buf.clear();
             blockStart = c.startSec;
             count++;
-            if (count >= 280) {
+            if (count >= 260) {
               b.writeln('... (${_captions.length} total captions)');
               break;
             }
@@ -69,13 +76,26 @@ extension AgentBridge on _HomeScreenState {
           blockEnd = c.endSec;
           buf.write('${c.text.replaceAll('\n', ' ')} ');
         }
-        if (buf.isNotEmpty && count < 280) {
+        if (buf.isNotEmpty && count < 260) {
           b.writeln(
               '[${blockStart.toStringAsFixed(1)}-${blockEnd.toStringAsFixed(1)}] ${buf.toString().trim()}');
         }
       }
     }
     return b.toString();
+  }
+
+  String _secToTimestamp(double sec) {
+    final s = sec.clamp(0.0, 359999.0);
+    final h = s ~/ 3600;
+    final m = (s % 3600) ~/ 60;
+    final rem = s - h * 3600 - m * 60;
+    String two(int v) => v.toString().padLeft(2, '0');
+    final secWhole = rem.floor();
+    final ms = ((rem - secWhole) * 100).round();
+    return ms > 0
+        ? '${two(h)}:${two(m)}:${two(secWhole)}.${two(ms)}'
+        : '${two(h)}:${two(m)}:${two(secWhole)}';
   }
 
   List<AgentTool> _agentTools() {
@@ -102,18 +122,38 @@ extension AgentBridge on _HomeScreenState {
         v == null ? fallback : '$v'.trim();
 
     Future<String> done(Future<void> Function() job) async {
-      if (_isAnyBusy) throw Exception('ایڈیٹر ابھی کسی اور کام میں مصروف ہے');
+      if (_isAnyBusy) throw Exception('Editor is currently busy with another task.');
       await job();
       return _statusMessage;
     }
 
     VideoClipItem targetClip(Map<String, dynamic> a) {
-      if (_clips.isEmpty) throw Exception('ٹائم لائن پر کوئی ویڈیو کلپ موجود نہیں');
+      if (_clips.isEmpty) throw Exception('No video clip on V1 timeline.');
       if (a['clip_index'] != null) {
         final idx = ni(a['clip_index'], 0);
         if (idx >= 0 && idx < _clips.length) return _clips[idx];
       }
       return _selectedClip ?? _activePreviewClip ?? _clips.first;
+    }
+
+    TimelineLayer? targetImageLayer(Map<String, dynamic> a) {
+      final imgLayers = _layers
+          .where((l) => l.type == 'image' && File(l.content).existsSync())
+          .toList();
+      if (a['layer_index'] != null) {
+        final real = _layers
+            .where((l) => l.type != 'empty_video' && l.type != 'empty_audio')
+            .toList();
+        final idx = ni(a['layer_index'], -1);
+        if (idx >= 0 && idx < real.length && real[idx].type == 'image') {
+          return real[idx];
+        }
+      }
+      final sel = _selectedLayer;
+      if (sel != null && sel.type == 'image' && File(sel.content).existsSync()) {
+        return sel;
+      }
+      return imgLayers.isNotEmpty ? imgLayers.last : null;
     }
 
     return [
@@ -135,7 +175,7 @@ extension AgentBridge on _HomeScreenState {
                     if (r is List && r.length >= 2 && n(r[1]) > n(r[0]))
                       (start: n(r[0]), end: n(r[1]))
                 ];
-                if (ranges.isEmpty) throw Exception('کوئی درست رینج نہیں دی گئی');
+                if (ranges.isEmpty) throw Exception('No valid time ranges provided.');
                 _applyTextBasedRippleCuts(ranges);
               })),
       AgentTool('remove_silence', 'auto jump-cut silent pauses. optional args {noise_db:-35, min_sec:0.6}',
@@ -196,7 +236,7 @@ extension AgentBridge on _HomeScreenState {
       AgentTool('undo', 'undo last edit. no args', (a) => done(() async => _undo())),
       AgentTool('redo', 'redo undone edit. no args', (a) => done(() async => _redo())),
 
-      // ==================== FORMAT, ZOOM & TRANSITIONS ====================
+      // ==================== FORMAT, AUTO-REFRAME, ZOOM & TRANSITIONS ====================
       AgentTool('set_aspect_ratio', 'change aspect ratio & fit. args {ratio: 16:9|9:16|1:1|auto, fit?: fit|crop|blur}',
           (a) => done(() async {
                 final ratio = ns(a['ratio'], '16:9');
@@ -221,6 +261,27 @@ extension AgentBridge on _HomeScreenState {
               })),
       AgentTool('reels_format', '9:16 vertical crop for reels/shorts. no args',
           (a) => done(() async => _applyReelsShortsTemplate())),
+      AgentTool('auto_reframe', 'AI subject-tracking auto-reframe on active clip. args {ratio?: 9:16|1:1|16:9, height?: 1080}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final ratio = ns(a['ratio'], '9:16');
+                final height = ni(a['height'], 1080);
+                _setStatus('AI Auto-Reframing to $ratio...');
+                final res = await FFmpegService.autoReframeVideo(
+                  ProjectRecoveryService.resolveOriginalForExport(clip.path),
+                  targetRatio: ratio,
+                  targetHeight: height,
+                  onProgress: (v) =>
+                      _setStatus('Auto-Reframing $ratio (${(v * 100).round()}%)...'),
+                );
+                _addFileToMediaPool(res.outputPath);
+                await _replaceClipInTimeline(clip, res.outputPath, autoPlay: false);
+                setState(() {
+                  _aspectRatioMode = ratio;
+                  if (ratio == '9:16') _safeZoneMode = 'reels';
+                  _statusMessage = 'Auto-Reframed to $ratio: ${p.basename(res.outputPath)}';
+                });
+              })),
       AgentTool('punch_zoom', 'apply retention punch-in zoom on active clip. args {interval_sec?:8, percent?:12, smooth?:false}',
           (a) => done(() async {
                 if (a['interval_sec'] != null) {
@@ -243,9 +304,10 @@ extension AgentBridge on _HomeScreenState {
       AgentTool('add_transition', 'apply transition between clips. args {type?: dissolve|fade|fadeblack|fadewhite|wipeleft|wiperight|slideleft|slideright|circleopen|pixelize, duration?:1.0, all_cuts?:true}',
           (a) => done(() async {
                 if (_clips.length < 2) {
-                  throw Exception('ٹرانزیشن کے لیے ٹائم لائن پر کم از کم 2 کلپس ہونے چاہئیں');
+                  throw Exception('Add at least 2 clips on V1 timeline to apply transitions.');
                 }
-                final trType = ns(a['type'], _defaultTransitionId.isEmpty ? 'dissolve' : _defaultTransitionId);
+                final trType = ns(
+                    a['type'], _defaultTransitionId.isEmpty ? 'dissolve' : _defaultTransitionId);
                 final dur = n(a['duration'], 1.0).clamp(0.3, 3.0);
                 final allCuts = nb(a['all_cuts'], true);
                 if (!allCuts) {
@@ -262,9 +324,489 @@ extension AgentBridge on _HomeScreenState {
                     _cutTransitionsByClipId[sorted[i].id] = trType;
                     _cutDurationsByClipId[sorted[i].id] = dur;
                   }
-                  _statusMessage = 'Applied "$trType" (${dur.toStringAsFixed(1)}s) to ${sorted.length - 1} cut(s)';
+                  _statusMessage =
+                      'Applied "$trType" (${dur.toStringAsFixed(1)}s) to ${sorted.length - 1} cut(s)';
                   _showStatusCard = true;
                 });
+              })),
+
+      // ==================== SMART AUTO B-ROLL + IMAGE ADD & IMAGE EDIT ====================
+      AgentTool(
+          'auto_broll',
+          'Smart AI Auto B-Roll Director! Transcribes video onto C1 (if needed), reads what is being talked about, downloads matching Stock photos (applies Ken Burns zoom/pan!), downloads/cuts out Transparent PNG illustrations, OR renders HyperFrames animated motion templates, and places all B-Rolls onto V2 at exact timestamps! args {mode?: mix|stock|png|hyperframes, count?: 5, ken_burns?: true, topic_hint?: ""}',
+          (a) => done(() async {
+                if (_clips.isEmpty) {
+                  throw Exception('Add a video on V1 timeline first.');
+                }
+                final mode = ns(a['mode'], 'mix').toLowerCase();
+                final count = ni(a['count'], 5).clamp(1, 12);
+                final applyKb = nb(a['ken_burns'], true);
+                final hint = ns(a['topic_hint']);
+                final isPortrait = _aspectRatioMode == '9:16' ||
+                    (_aspectRatioMode == 'auto' && _videoAspectRatio < 0.8);
+
+                _setStatus('Auto B-Roll: preparing transcript on C1...');
+                final caps = await _ensureTranscriptForAutoBRoll();
+                if (caps.isEmpty) {
+                  throw Exception('Could not generate transcript for Auto B-Roll.');
+                }
+
+                final transcriptLines = caps
+                    .take(240)
+                    .map((c) =>
+                        '[${c.startSec.toStringAsFixed(1)}-${c.endSec.toStringAsFixed(1)}] ${c.text.replaceAll('\n', ' ')}')
+                    .join('\n');
+
+                final allowedKinds = switch (mode) {
+                  'stock' => 'ONLY "stock"',
+                  'png' => 'ONLY "png"',
+                  'hyperframes' => 'ONLY "hyperframes"',
+                  _ => 'a smart mix of "stock", "png", and "hyperframes"',
+                };
+
+                _setStatus('Auto B-Roll: AI selecting $count visual moments...');
+                final planJson = await AiToolsService.agentGemini({
+                  'contents': [
+                    {
+                      'parts': [
+                        {
+                          'text': '''
+You are a professional B-Roll Director. Pick up to $count well-spaced, high-impact visual B-roll moments (each 3.0 to 5.5 seconds long, non-overlapping) from this video transcript.
+${hint.isNotEmpty ? 'User hint: $hint' : ''}
+Allowed B-roll kinds: $allowedKinds.
+- "stock": full-frame photographic B-roll cutaway (provide clear 2-4 word English visual photo `query`, e.g. "mountain sunrise landscape", "person typing laptop", "stock market screen", and `kb_mode` from zoom_in|zoom_out|pan_left|pan_right).
+- "png": floating transparent cutout/sticker/object overlay while speaker stays visible (provide simple 1-3 word English object `query`, e.g. "golden trophy", "microphone", "rocket icon", and `position` from top_right|top_left|bottom_right|center).
+- "hyperframes": animated motion graphic card using `template` from stat_counter|callout_card|bullet_list|quote_box|comparison|step_badge|growth_chart|lower_third, with crisp English `title`, `subtitle`, optional `stat` (like "95%" or "STEP 1"), and optional `bullets` (2-3 short strings).
+
+Return ONLY JSON:
+{"items":[{"start":4.0,"end":8.0,"kind":"stock","query":"coffee morning desk","kb_mode":"zoom_in","position":"top_right","template":"callout_card","title":"Key Point","subtitle":"","stat":"95%","bullets":[]}]}
+
+TRANSCRIPT:
+$transcriptLines'''
+                        }
+                      ]
+                    }
+                  ],
+                  'generationConfig': {
+                    'responseMimeType': 'application/json',
+                    'temperature': 0.3,
+                  },
+                });
+
+                var cleanRaw = planJson.trim();
+                if (cleanRaw.startsWith('```')) {
+                  cleanRaw = cleanRaw
+                      .replaceFirst(RegExp(r'^```(?:json)?\s*'), '')
+                      .replaceFirst(RegExp(r'\s*```$'), '');
+                }
+                final parsed = jsonDecode(cleanRaw) as Map<String, dynamic>;
+                final items = ((parsed['items'] as List?) ?? const []).take(count).toList();
+                if (items.isEmpty) {
+                  throw Exception('No B-roll moments could be planned from transcript.');
+                }
+
+                final canvas = FFmpegService.resolveTargetCanvas(
+                  1080,
+                  isPortrait ? '9:16' : '16:9',
+                );
+                final outW = canvas?.width ?? (isPortrait ? 1080 : 1920);
+                final outH = canvas?.height ?? (isPortrait ? 1920 : 1080);
+
+                final createdVideoOverlays =
+                    <({TimelineLayer layer, AdvancedEffectsData fx})>[];
+                final stamp = DateTime.now().microsecondsSinceEpoch;
+                var addedCount = 0;
+                const kbModes = ['zoom_in', 'zoom_out', 'pan_left', 'pan_right'];
+
+                _pushHistory();
+                for (var i = 0; i < items.length; i++) {
+                  if (!mounted || FFmpegService.isCancelRequested) break;
+                  final it = items[i] as Map;
+                  final start = n(it['start']).clamp(0.0, _playableTimelineEndSec);
+                  final dur = (n(it['end'], start + 4.0) - start).clamp(2.2, 8.0);
+                  var kind = ns(it['kind'], mode == 'mix' ? 'stock' : mode).toLowerCase();
+                  if (mode != 'mix') kind = mode;
+                  final query = ns(it['query'], ns(it['title'], 'cinematic visual'));
+                  final title = ns(it['title'], query);
+
+                  _setStatus(
+                      'Auto B-Roll (${i + 1}/${items.length}): building [$kind] "$title"...');
+
+                  try {
+                    if (kind == 'hyperframes') {
+                      final tpl = ns(it['template'], 'callout_card');
+                      final bullets = [
+                        for (final b in ((it['bullets'] as List?) ?? const [])) '$b'
+                      ];
+                      final html = BrollStockService.buildHyperFramesBrollHtml(
+                        template: tpl,
+                        title: title,
+                        subtitle: ns(it['subtitle']),
+                        stat: ns(it['stat'], '100%'),
+                        bullets: bullets,
+                        durationSec: dur,
+                        greenScreen: true,
+                        portrait: isPortrait,
+                        colorIndex: i,
+                      );
+                      final vidPath = await HyperFramesService.renderHtmlToVideo(
+                        htmlContent: html,
+                        durationSec: dur,
+                        width: outW,
+                        height: outH,
+                        fps: 30,
+                        namePrefix: 'broll_${i + 1}_$tpl',
+                        onProgress: (msg, _) => _setStatus(msg),
+                      );
+                      _addFileToMediaPool(vidPath);
+                      final lowerP = vidPath.toLowerCase();
+                      final isAlpha = lowerP.endsWith('.webm') || lowerP.endsWith('.mov');
+                      final lid = 'broll_hf_${stamp}_$i';
+                      final layer = TimelineLayer(
+                        id: lid,
+                        type: 'video',
+                        name: 'B-Roll: $title',
+                        content: vidPath,
+                        startSec: start,
+                        endSec: start + dur,
+                        position: 'center',
+                        size: 500,
+                        trackLane: 0,
+                      )..sourceDurationSec = dur;
+                      final fx = EffectsStore.of(lid)
+                        ..chromaKeyEnabled = !isAlpha
+                        ..chromaKeyColor = 'green'
+                        ..chromaSimilarity = 0.30
+                        ..chromaBlend = 0.08
+                        ..chromaDespill = true;
+                      setState(() {
+                        _layers.add(layer);
+                        _layerStyles[lid] = LayerStyle();
+                      });
+                      createdVideoOverlays.add((layer: layer, fx: fx));
+                      addedCount++;
+                    } else if (kind == 'png') {
+                      final pngPath = await BrollStockService.fetchTransparentPng(
+                        query,
+                        autoCutoutFallback: true,
+                        onStatus: _setStatus,
+                      );
+                      _addFileToMediaPool(pngPath);
+                      final pos = ns(it['position'], isPortrait ? 'top' : 'top_right');
+                      final lid = 'broll_png_${stamp}_$i';
+                      final layer = TimelineLayer(
+                        id: lid,
+                        type: 'image',
+                        name: 'PNG B-Roll: $query',
+                        content: pngPath,
+                        startSec: start,
+                        endSec: start + dur,
+                        position: pos,
+                        size: isPortrait ? 440 : 420,
+                        trackLane: 0,
+                      );
+                      setState(() {
+                        _layers.add(layer);
+                        _layerStyles[lid] = LayerStyle();
+                      });
+                      addedCount++;
+                    } else {
+                      // Stock image + Ken Burns animated B-Roll cutaway on V2!
+                      final imgPath = await BrollStockService.fetchStockImage(
+                        query,
+                        portrait: isPortrait,
+                      );
+                      _addFileToMediaPool(imgPath);
+                      if (applyKb) {
+                        final kbMode = ns(it['kb_mode'], kbModes[i % kbModes.length]);
+                        _setStatus(
+                            'Auto B-Roll (${i + 1}/${items.length}): applying Ken Burns ($kbMode) to "$query"...');
+                        final kbMp4 = await FFmpegService.applyKenBurnsToImage(
+                          imgPath,
+                          durationSec: dur,
+                          mode: kbMode,
+                          zoomPercent: 15.0,
+                          width: outW,
+                          height: outH,
+                          fps: 30,
+                        );
+                        _addFileToMediaPool(kbMp4);
+                        final lid = 'broll_stock_${stamp}_$i';
+                        final layer = TimelineLayer(
+                          id: lid,
+                          type: 'video',
+                          name: 'B-Roll: $query',
+                          content: kbMp4,
+                          startSec: start,
+                          endSec: start + dur,
+                          position: 'center',
+                          size: 500,
+                          trackLane: 0,
+                        )..sourceDurationSec = dur;
+                        final fx = EffectsStore.of(lid)..chromaKeyEnabled = false;
+                        setState(() {
+                          _layers.add(layer);
+                          _layerStyles[lid] = LayerStyle();
+                        });
+                        createdVideoOverlays.add((layer: layer, fx: fx));
+                      } else {
+                        final lid = 'broll_img_${stamp}_$i';
+                        final layer = TimelineLayer(
+                          id: lid,
+                          type: 'image',
+                          name: 'B-Roll: $query',
+                          content: imgPath,
+                          startSec: start,
+                          endSec: start + dur,
+                          position: 'center',
+                          size: 1080,
+                          trackLane: 0,
+                        );
+                        setState(() {
+                          _layers.add(layer);
+                          _layerStyles[lid] = LayerStyle();
+                        });
+                      }
+                      addedCount++;
+                    }
+                  } catch (e) {
+                    _setStatus('Skipped B-Roll ${i + 1}: $e');
+                  }
+                }
+
+                for (final ov in createdVideoOverlays) {
+                  _ensureV2OverlayPreviewFrames(ov.layer, ov.fx);
+                }
+                _setStatus(
+                    'Auto B-Roll complete! Added $addedCount/${items.length} B-Roll(s) onto V2 timeline (Ctrl+Z Undo).');
+              })),
+
+      AgentTool(
+          'add_image',
+          'Add an image (Stock photo, Transparent PNG cutout, URL, local path, or file picker) onto V2 overlay or V1 main track, with optional AI background removal & Ken Burns animation! args {source?: stock|png|url|file|picker, query?, url?, path?, track?: v2|v1, start?, duration?: 5, position?: center|top|bottom|top_left|top_right|bottom_left|bottom_right, size?: 540, remove_bg?: false, ken_burns?: false, ken_burns_mode?: zoom_in|zoom_out|pan_left|pan_right}',
+          (a) => done(() async {
+                final src = ns(a['source'],
+                        a['query'] != null ? 'stock' : (a['url'] != null ? 'url' : (a['path'] != null ? 'file' : 'picker')))
+                    .toLowerCase();
+                final isPortrait = _aspectRatioMode == '9:16' ||
+                    (_aspectRatioMode == 'auto' && _videoAspectRatio < 0.8);
+                String imgPath;
+                if (src == 'png') {
+                  final q = ns(a['query'], 'icon illustration');
+                  _setStatus('Searching & downloading transparent PNG "$q"...');
+                  imgPath = await BrollStockService.fetchTransparentPng(
+                    q,
+                    autoCutoutFallback: true,
+                    onStatus: _setStatus,
+                  );
+                } else if (src == 'stock') {
+                  final q = ns(a['query'], 'cinematic landscape');
+                  _setStatus('Searching & downloading stock photo "$q"...');
+                  imgPath = await BrollStockService.fetchStockImage(
+                    q,
+                    portrait: isPortrait,
+                  );
+                } else if (src == 'url') {
+                  final u = ns(a['url']);
+                  if (u.isEmpty) throw Exception('Image URL is empty.');
+                  _setStatus('Downloading image from URL...');
+                  imgPath = await BrollStockService.downloadImageUrl(u);
+                } else if (src == 'file' && ns(a['path']).isNotEmpty) {
+                  imgPath = ns(a['path']);
+                  if (!File(imgPath).existsSync()) {
+                    throw Exception('Image file not found: $imgPath');
+                  }
+                } else {
+                  final picked = await FilePicker.platform.pickFiles(
+                    dialogTitle: 'Select Image to Add',
+                    type: FileType.image,
+                  );
+                  if (picked == null || picked.files.single.path == null) {
+                    throw Exception('No image selected.');
+                  }
+                  imgPath = picked.files.single.path!;
+                }
+
+                if (nb(a['remove_bg']) && src != 'png') {
+                  _setStatus('Removing image background (AI HD cutout)...');
+                  imgPath = await AiToolsService.removeImageBackground(imgPath);
+                }
+                _addFileToMediaPool(imgPath);
+
+                final start = n(a['start'], _currentSec).clamp(0.0, 99999.0);
+                final dur = n(a['duration'], 5.0).clamp(1.0, 120.0);
+                final wantV1 = ns(a['track'], _clips.isEmpty ? 'v1' : 'v2').toLowerCase() == 'v1';
+                final wantKb = nb(a['ken_burns']);
+
+                if (wantKb) {
+                  final kbMode = ns(a['ken_burns_mode'], 'zoom_in');
+                  final canvas = FFmpegService.resolveTargetCanvas(
+                    1080,
+                    isPortrait ? '9:16' : '16:9',
+                  );
+                  _setStatus('Applying Ken Burns ($kbMode) to image...');
+                  final kbMp4 = await FFmpegService.applyKenBurnsToImage(
+                    imgPath,
+                    durationSec: dur,
+                    mode: kbMode,
+                    zoomPercent: 15.0,
+                    width: canvas?.width ?? (isPortrait ? 1080 : 1920),
+                    height: canvas?.height ?? (isPortrait ? 1920 : 1080),
+                    fps: 30,
+                  );
+                  _addFileToMediaPool(kbMp4);
+                  if (wantV1 || _clips.isEmpty) {
+                    await _addMediaToTimeline(kbMp4, autoPlay: true);
+                    _setStatus('Added Ken Burns animated image onto V1: ${p.basename(kbMp4)}');
+                  } else {
+                    _pushHistory();
+                    final lid = 'img_kb_${DateTime.now().microsecondsSinceEpoch}';
+                    final layer = TimelineLayer(
+                      id: lid,
+                      type: 'video',
+                      name: 'Image B-Roll: ${p.basename(imgPath)}',
+                      content: kbMp4,
+                      startSec: start,
+                      endSec: start + dur,
+                      position: 'center',
+                      size: 500,
+                      trackLane: 0,
+                    )..sourceDurationSec = dur;
+                    final fx = EffectsStore.of(lid)..chromaKeyEnabled = false;
+                    setState(() {
+                      _layers.add(layer);
+                      _layerStyles[lid] = LayerStyle();
+                      _selectedLayerId = lid;
+                    });
+                    _ensureV2OverlayPreviewFrames(layer, fx);
+                    _setStatus('Added Ken Burns image B-Roll onto V2 at ${start.toStringAsFixed(1)}s');
+                  }
+                  return;
+                }
+
+                if (wantV1 || _clips.isEmpty) {
+                  await _addMediaToTimeline(imgPath, autoPlay: false);
+                  _setStatus('Added image onto V1: ${p.basename(imgPath)}');
+                } else {
+                  _pushHistory();
+                  final lid = 'img_v2_${DateTime.now().microsecondsSinceEpoch}';
+                  final pos = ns(a['position'], 'center');
+                  final sz = ni(a['size'], src == 'png' ? 460 : 620).clamp(60, 2200);
+                  final layer = TimelineLayer(
+                    id: lid,
+                    type: 'image',
+                    name: p.basename(imgPath),
+                    content: imgPath,
+                    startSec: start,
+                    endSec: start + dur,
+                    position: pos,
+                    size: sz,
+                    trackLane: 0,
+                  );
+                  setState(() {
+                    _layers.add(layer);
+                    _layerStyles[lid] = LayerStyle();
+                    _selectedLayerId = lid;
+                    _selectedClipId = null;
+                    _selectedCaptionId = null;
+                  });
+                  _setStatus(
+                      'Added image overlay "${p.basename(imgPath)}" on V2 (${start.toStringAsFixed(1)}s..${(start + dur).toStringAsFixed(1)}s)');
+                }
+              })),
+
+      AgentTool(
+          'edit_image',
+          'Edit an image layer on V2 (or image clip on V1): AI remove background, Ken Burns animation, resize/scale, position, timing, crop, color filter (grayscale|sepia|vintage|warm|cool|vibrant|sharpen), brightness/contrast/saturation, blur, rotate (90|-90|180), flip (hflip|vflip), colored border, or mask! args {layer_index?, position?, size?, start?, duration?, remove_bg?:bool, ken_burns?:bool, ken_burns_mode?, filter?, brightness?, contrast?, saturation?, blur?, rotate?, hflip?:bool, vflip?:bool, crop_aspect?, resize_width?, resize_height?, border_width?, border_color?, crop_left?, crop_right?, crop_top?, crop_bottom?, mask_type?: none|circle|rounded}',
+          (a) => done(() async {
+                final layer = targetImageLayer(a);
+                final v1ImgClip = (layer == null && _clips.isNotEmpty)
+                    ? _clips.where(_isImageClip).lastOrNull
+                    : null;
+                if (layer == null && v1ImgClip == null) {
+                  throw Exception('No image layer or V1 image clip found to edit.');
+                }
+
+                final needPixelEdit = nb(a['remove_bg']) ||
+                    a['filter'] != null ||
+                    a['brightness'] != null ||
+                    a['contrast'] != null ||
+                    a['saturation'] != null ||
+                    a['blur'] != null ||
+                    a['rotate'] != null ||
+                    nb(a['hflip']) ||
+                    nb(a['vflip']) ||
+                    a['crop_aspect'] != null ||
+                    a['resize_width'] != null ||
+                    a['resize_height'] != null ||
+                    a['border_width'] != null;
+
+                var currentPath = layer != null ? layer.content : v1ImgClip!.path;
+                if (needPixelEdit) {
+                  _setStatus('Editing image "${p.basename(currentPath)}"...');
+                  currentPath = await BrollStockService.editImageFile(
+                    currentPath,
+                    removeBg: nb(a['remove_bg']),
+                    filter: a['filter'] != null ? ns(a['filter']) : null,
+                    brightness: a['brightness'] != null ? n(a['brightness']) : null,
+                    contrast: a['contrast'] != null ? n(a['contrast'], 1.0) : null,
+                    saturation: a['saturation'] != null ? n(a['saturation'], 1.0) : null,
+                    blurSigma: a['blur'] != null ? n(a['blur']) : null,
+                    rotateDeg: a['rotate'] != null ? ni(a['rotate']) : null,
+                    hflip: nb(a['hflip']),
+                    vflip: nb(a['vflip']),
+                    cropAspect: a['crop_aspect'] != null ? ns(a['crop_aspect']) : null,
+                    resizeWidth: a['resize_width'] != null ? ni(a['resize_width']) : null,
+                    resizeHeight: a['resize_height'] != null ? ni(a['resize_height']) : null,
+                    borderWidth: a['border_width'] != null ? ni(a['border_width']) : null,
+                    borderColorHex:
+                        a['border_color'] != null ? ns(a['border_color']) : null,
+                  );
+                  _addFileToMediaPool(currentPath);
+                }
+
+                if (layer != null) {
+                  _pushHistory();
+                  final fx = EffectsStore.of(layer.id);
+                  setState(() {
+                    layer.content = currentPath;
+                    layer.name = p.basename(currentPath);
+                    if (a['position'] != null) layer.position = ns(a['position'], layer.position);
+                    if (a['size'] != null) {
+                      layer.size = ni(a['size'], layer.size).clamp(40, 2400);
+                    }
+                    if (a['start'] != null) {
+                      final dur = layer.endSec - layer.startSec;
+                      layer.startSec = n(a['start']).clamp(0.0, 99999.0);
+                      layer.endSec = layer.startSec + dur;
+                    }
+                    if (a['duration'] != null) {
+                      layer.endSec =
+                          layer.startSec + n(a['duration'], 5.0).clamp(0.5, 600.0);
+                    }
+                    if (a['crop_left'] != null) fx.cropLeft = n(a['crop_left']).clamp(0.0, 0.8);
+                    if (a['crop_right'] != null) fx.cropRight = n(a['crop_right']).clamp(0.0, 0.8);
+                    if (a['crop_top'] != null) fx.cropTop = n(a['crop_top']).clamp(0.0, 0.8);
+                    if (a['crop_bottom'] != null) {
+                      fx.cropBottom = n(a['crop_bottom']).clamp(0.0, 0.8);
+                    }
+                    if (a['mask_type'] != null) fx.maskType = ns(a['mask_type'], 'none');
+                    _selectedLayerId = layer.id;
+                    _statusMessage = 'Edited image layer "${layer.name}"';
+                    _showStatusCard = true;
+                  });
+                  if (nb(a['ken_burns'])) {
+                    _kenBurnsMode = ns(a['ken_burns_mode'], 'zoom_in');
+                    await _handleApplyKenBurnsZoom();
+                  }
+                } else if (v1ImgClip != null) {
+                  await _replaceClipInTimeline(v1ImgClip, currentPath, autoPlay: false);
+                  if (nb(a['ken_burns'])) {
+                    _kenBurnsMode = ns(a['ken_burns_mode'], 'zoom_in');
+                    await _handleApplyKenBurnsZoom();
+                  }
+                  _setStatus('Edited V1 image "${p.basename(currentPath)}"');
+                }
               })),
 
       // ==================== COLOR, LUTS, FADES & FILM FX ====================
@@ -376,7 +918,8 @@ extension AgentBridge on _HomeScreenState {
                   if (a['color'] != null) {
                     _fadeColor = ns(a['color'], 'black') == 'white' ? 'white' : 'black';
                   }
-                  _statusMessage = 'Fades set: in=${_fadeInSec}s, out=${_fadeOutSec}s ($_fadeColor)';
+                  _statusMessage =
+                      'Fades set: in=${_fadeInSec}s, out=${_fadeOutSec}s ($_fadeColor)';
                 });
               })),
       AgentTool('set_cinematic_bars', 'toggle cinematic black bars (letterbox). args {enabled:bool, ratio?:0.10}',
@@ -424,13 +967,19 @@ extension AgentBridge on _HomeScreenState {
                   if (a['size'] != null) st.fontSize = n(a['size'], st.fontSize).clamp(16.0, 96.0);
                   if (a['color'] != null) st.textColorHex = ns(a['color'], st.textColorHex);
                   if (a['highlight_color'] != null) {
-                    st.karaokeHighlightColorHex = ns(a['highlight_color'], st.karaokeHighlightColorHex);
+                    st.karaokeHighlightColorHex =
+                        ns(a['highlight_color'], st.karaokeHighlightColorHex);
                   }
-                  if (a['y_pos'] != null) st.yPosition = n(a['y_pos'], st.yPosition).clamp(0.08, 0.94);
+                  if (a['y_pos'] != null) {
+                    st.yPosition = n(a['y_pos'], st.yPosition).clamp(0.08, 0.94);
+                  }
                   if (a['bg_box'] != null) st.hasBackgroundBox = nb(a['bg_box']);
-                  if (a['bg_opacity'] != null) st.bgOpacity = n(a['bg_opacity'], 0.7).clamp(0.0, 1.0);
+                  if (a['bg_opacity'] != null) {
+                    st.bgOpacity = n(a['bg_opacity'], 0.7).clamp(0.0, 1.0);
+                  }
                   if (a['rtl'] != null) st.isRtl = nb(a['rtl']);
-                  _statusMessage = 'Caption style updated (${st.fontPresetName}, ${st.fontSize.round()}px)';
+                  _statusMessage =
+                      'Caption style updated (${st.fontPresetName}, ${st.fontSize.round()}px)';
                   _showStatusCard = true;
                 });
                 if (a['words_per_line'] != null) {
@@ -446,7 +995,7 @@ extension AgentBridge on _HomeScreenState {
                   if (act == 'update') {
                     final idx = ni(a['index'], -1);
                     if (idx < 0 || idx >= _captions.length) {
-                      throw Exception('غلط کیپشن نمبر: $idx');
+                      throw Exception('Invalid caption index: $idx');
                     }
                     final old = _captions[idx];
                     _captions[idx] = CaptionItem(
@@ -459,7 +1008,7 @@ extension AgentBridge on _HomeScreenState {
                   } else if (act == 'replace_all') {
                     final find = ns(a['find']);
                     final rep = ns(a['replace']);
-                    if (find.isEmpty) throw Exception('تلاش کرنے والا لفظ خالی ہے');
+                    if (find.isEmpty) throw Exception('Search text is empty.');
                     var count = 0;
                     for (var i = 0; i < _captions.length; i++) {
                       if (_captions[i].text.contains(find)) {
@@ -477,7 +1026,7 @@ extension AgentBridge on _HomeScreenState {
                     final s = n(a['start'], _currentSec);
                     final e = n(a['end'], s + 4.0);
                     final txt = ns(a['text']);
-                    if (txt.isEmpty) throw Exception('کیپشن متن خالی ہے');
+                    if (txt.isEmpty) throw Exception('Caption text is empty.');
                     _captions.add(CaptionItem(
                       id: 'cap_agent_${DateTime.now().microsecondsSinceEpoch}',
                       startSec: s,
@@ -489,7 +1038,7 @@ extension AgentBridge on _HomeScreenState {
                   } else if (act == 'delete') {
                     final idx = ni(a['index'], -1);
                     if (idx < 0 || idx >= _captions.length) {
-                      throw Exception('غلط کیپشن نمبر: $idx');
+                      throw Exception('Invalid caption index: $idx');
                     }
                     _captions.removeAt(idx);
                     _statusMessage = 'Deleted C1 caption #$idx';
@@ -504,7 +1053,7 @@ extension AgentBridge on _HomeScreenState {
           (a) => done(_handleFixC1WithGemini)),
       AgentTool('translate_captions', 'translate C1 captions into another language on C2/C3 track. args {target_lang: ur|en|ar|fr|es|tr|ps, track_id?: C2|C3}',
           (a) => done(() async {
-                if (_captions.isEmpty) throw Exception('پہلے C1 پر کیپشنز بنائیں');
+                if (_captions.isEmpty) throw Exception('Generate C1 captions first.');
                 final targetLang = ns(a['target_lang'], 'en');
                 final destId = ns(a['track_id'], 'C2');
                 _setStatus('Translating C1 -> $destId ($targetLang)...');
@@ -559,11 +1108,11 @@ extension AgentBridge on _HomeScreenState {
       AgentTool('burn_captions', 'directly burn C1 captions into exported video. no args',
           (a) => done(_handleDirectBurnC1Captions)),
 
-      // ==================== TEXT, SHAPES, IMAGES & BG REMOVAL ====================
+      // ==================== TEXT, SHAPES, IMAGE STUDIO & BG REMOVAL ====================
       AgentTool('add_text_layer', 'add an editable Text Layer on timeline. args {text, start?, duration?:5, position?: top|center|bottom, size?:56, color?:#FFFFFF, font?}',
           (a) => done(() async {
                 final txt = ns(a['text']);
-                if (txt.isEmpty) throw Exception('ٹیکسٹ خالی ہے');
+                if (txt.isEmpty) throw Exception('Text is empty.');
                 final start = n(a['start'], _currentSec).clamp(0.0, 99999.0);
                 final dur = n(a['duration'], 5.0).clamp(0.5, 3600.0);
                 final pos = ns(a['position'], 'top');
@@ -618,20 +1167,22 @@ extension AgentBridge on _HomeScreenState {
               })),
       AgentTool('add_shape_layer', 'add a shape layer at playhead. args {shape: rectangle|circle|rounded_box|line|fullscreen}',
           (a) => done(() async => _addShapeLayer(ns(a['shape'], 'rounded_box')))),
-      AgentTool('open_image_studio', 'open the built-in Image Editor Studio tab. no args',
+      AgentTool('open_image_studio', 'open the built-in Photoshop-style Image Editor Studio workspace. no args',
           (a) => done(() async {
                 _openImageEditorStudio();
                 _setStatus('Image Editor Studio opened');
               })),
-      AgentTool('remove_background', 'remove background from selected image layer or active video clip. args {target?: auto|video|image}',
+      AgentTool('remove_background', 'remove background from selected image layer or active video clip (AI cutout / green screen). args {target?: auto|video|image}',
           (a) => done(() async {
                 final target = ns(a['target'], 'auto');
                 final selLayer = _selectedLayer;
-                if (target == 'image' || (target == 'auto' && selLayer != null && selLayer.type == 'image')) {
-                  if (selLayer == null || selLayer.type != 'image') {
-                    throw Exception('پہلے ٹائم لائن پر کوئی تصویر لیئر منتخب کریں');
+                if (target == 'image' ||
+                    (target == 'auto' && selLayer != null && selLayer.type == 'image')) {
+                  final imgLayer = targetImageLayer(a);
+                  if (imgLayer == null) {
+                    throw Exception('Select an image layer on timeline first.');
                   }
-                  await _handleRemoveImageBackground(selLayer.content, targetLayer: selLayer);
+                  await _handleRemoveImageBackground(imgLayer.content, targetLayer: imgLayer);
                 } else {
                   final clip = targetClip(a);
                   await _handleRemoveVideoGreenScreen(clip.path, targetClip: clip);
@@ -682,20 +1233,191 @@ extension AgentBridge on _HomeScreenState {
                 final dir = await Directory('$home/Downloads/agent_sfx').create(recursive: true);
                 final out = '${dir.path}/sfx_${kind}_$stamp.wav';
                 final filter = switch (kind) {
-                  'pop' => 'sine=frequency=520:duration=0.14,asetrate=44100*1.3,aresample=44100,afade=t=in:d=0.01,afade=t=out:st=0.05:d=0.09',
-                  'click' => 'anoisesrc=d=0.04:c=white,highpass=f=1800,afade=t=out:st=0.01:d=0.03',
-                  'ding' || 'chime' => 'sine=frequency=1046.5:duration=0.9,afade=t=in:d=0.01,afade=t=out:st=0.1:d=0.8',
-                  'bass_drop' => 'aevalsrc=sin(2*PI*(160*exp(-2.8*t))*t):d=1.2:s=44100,afade=t=out:st=0.7:d=0.5',
-                  'riser' => 'aevalsrc=0.45*sin(2*PI*(140+650*t)*t):d=1.8:s=44100,afade=t=in:d=1.4,afade=t=out:st=1.65:d=0.15',
-                  _ => 'anoisesrc=d=0.75:c=pink,bandpass=f=700:width_type=h:w=900,afade=t=in:d=0.25,afade=t=out:st=0.4:d=0.35',
+                  'pop' =>
+                    'sine=frequency=520:duration=0.14,asetrate=44100*1.3,aresample=44100,afade=t=in:d=0.01,afade=t=out:st=0.05:d=0.09',
+                  'click' =>
+                    'anoisesrc=d=0.04:c=white,highpass=f=1800,afade=t=out:st=0.01:d=0.03',
+                  'ding' || 'chime' =>
+                    'sine=frequency=1046.5:duration=0.9,afade=t=in:d=0.01,afade=t=out:st=0.1:d=0.8',
+                  'bass_drop' =>
+                    'aevalsrc=sin(2*PI*(160*exp(-2.8*t))*t):d=1.2:s=44100,afade=t=out:st=0.7:d=0.5',
+                  'riser' =>
+                    'aevalsrc=0.45*sin(2*PI*(140+650*t)*t):d=1.8:s=44100,afade=t=in:d=1.4,afade=t=out:st=1.65:d=0.15',
+                  _ =>
+                    'anoisesrc=d=0.75:c=pink,bandpass=f=700:width_type=h:w=900,afade=t=in:d=0.25,afade=t=out:st=0.4:d=0.35',
                 };
                 final r = await Process.run(
                   FFmpegService.ffmpegPath,
                   ['-y', '-f', 'lavfi', '-i', filter, '-ac', '2', '-ar', '44100', out],
                 );
-                if (r.exitCode != 0) throw Exception('SFX بن نہ سکا');
+                if (r.exitCode != 0) throw Exception('Could not synthesize SFX.');
                 await _addMediaToTimeline(out, autoPlay: false, switchToPropertiesTab: false);
                 _setStatus('Added SFX ($kind) to timeline');
+              })),
+      AgentTool('extract_audio', 'extract MP3 or WAV audio file from active video clip. args {format?: mp3|wav, add_to_timeline?: false}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final fmt = ns(a['format'], 'mp3').toLowerCase() == 'wav' ? 'wav' : 'mp3';
+                final out = await FFmpegService.extractAudio(
+                  clip.path,
+                  format: fmt,
+                  onProgress: (v) => _setStatus('Extracting $fmt (${(v * 100).round()}%)...'),
+                );
+                _addFileToMediaPool(out);
+                if (nb(a['add_to_timeline'])) {
+                  await _addMediaToTimeline(out, autoPlay: false, switchToPropertiesTab: false);
+                }
+                _setStatus('Extracted audio saved: ${p.basename(out)}');
+              })),
+      AgentTool('replace_audio', 'replace active video clip audio with another audio file. args {audio_path?}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                var audPath = ns(a['audio_path']);
+                if (audPath.isEmpty || !File(audPath).existsSync()) {
+                  final picked = await FilePicker.platform.pickFiles(
+                    dialogTitle: 'Select Replacement Audio',
+                    type: FileType.audio,
+                  );
+                  if (picked == null || picked.files.single.path == null) {
+                    throw Exception('No replacement audio selected.');
+                  }
+                  audPath = picked.files.single.path!;
+                }
+                final out = await FFmpegService.replaceAudio(
+                  clip.path,
+                  audPath,
+                  onProgress: (v) => _setStatus('Replacing audio (${(v * 100).round()}%)...'),
+                );
+                _addFileToMediaPool(out);
+                await _replaceClipInTimeline(clip, out, autoPlay: false);
+                _setStatus('Replaced clip audio: ${p.basename(out)}');
+              })),
+
+      // ==================== PRO / VIDEO TAB TOOLS (TRIM, ROTATE, MERGE, WATERMARK, FRAME, COMPRESS/GIF, BLACK CANVAS) ====================
+      AgentTool('trim_clip', 'trim active video clip between start and end seconds. args {start, end, clip_index?}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final s = _secToTimestamp(n(a['start'], 0.0));
+                final e = _secToTimestamp(n(a['end'], clip.durationSec));
+                final out = await FFmpegService.trimVideo(
+                  clip.path,
+                  s,
+                  e,
+                  onProgress: (v) => _setStatus('Trimming clip (${(v * 100).round()}%)...'),
+                );
+                _addFileToMediaPool(out);
+                await _replaceClipInTimeline(clip, out, autoPlay: false);
+                _setStatus('Trimmed clip ($s -> $e): ${p.basename(out)}');
+              })),
+      AgentTool('rotate_flip', 'rotate or mirror/flip active video clip. args {mode: 90_cw|90_ccw|180|hflip|vflip, clip_index?}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final mode = ns(a['mode'], '90_cw');
+                final out = await FFmpegService.rotateFlipVideo(
+                  clip.path,
+                  mode,
+                  onProgress: (v) => _setStatus('Transforming clip ($mode • ${(v * 100).round()}%)...'),
+                );
+                _addFileToMediaPool(out);
+                await _replaceClipInTimeline(clip, out, autoPlay: false);
+                _setStatus('Applied $mode to clip: ${p.basename(out)}');
+              })),
+      AgentTool('merge_clips', 'merge all V1 clips into one output file. args {with_transition?: true}',
+          (a) => done(() => _runMerge(withTransition: nb(a['with_transition'], true)))),
+      AgentTool('add_watermark', 'burn a text or image logo watermark onto active clip. args {text?, logo_path?, position?: bottom_right|bottom_left|top_right|top_left|center, size?: 36, color?: #FFFFFF, opacity?: 0.65}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final pos = ns(a['position'], 'bottom_right');
+                final txt = ns(a['text']);
+                String out;
+                if (txt.isNotEmpty) {
+                  out = await FFmpegService.addTextWatermark(
+                    clip.path,
+                    txt,
+                    fontPath: _activeFontPath,
+                    fontSize: ni(a['size'], 36).clamp(14, 120),
+                    fontColor: ns(a['color'], '#FFFFFF'),
+                    opacity: n(a['opacity'], 0.65).clamp(0.1, 1.0),
+                    position: pos,
+                    onProgress: (v) => _setStatus('Applying text watermark (${(v * 100).round()}%)...'),
+                  );
+                } else {
+                  var logo = ns(a['logo_path']);
+                  if (logo.isEmpty || !File(logo).existsSync()) {
+                    final picked = await FilePicker.platform.pickFiles(
+                      dialogTitle: 'Select Watermark Logo Image',
+                      type: FileType.image,
+                    );
+                    if (picked == null || picked.files.single.path == null) {
+                      throw Exception('Provide watermark text or select a logo image.');
+                    }
+                    logo = picked.files.single.path!;
+                  }
+                  out = await FFmpegService.addWatermark(
+                    clip.path,
+                    logo,
+                    position: pos,
+                    logoWidth: ni(a['size'], 150).clamp(40, 600),
+                    onProgress: (v) => _setStatus('Applying logo watermark (${(v * 100).round()}%)...'),
+                  );
+                }
+                _addFileToMediaPool(out);
+                await _replaceClipInTimeline(clip, out, autoPlay: false);
+                _setStatus('Watermark applied: ${p.basename(out)}');
+              })),
+      AgentTool('extract_frame', 'save a high-resolution JPG snapshot frame from active video at time. args {sec?}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final ts = _secToTimestamp(n(a['sec'], _currentSec));
+                final out = await FFmpegService.extractFrame(
+                  clip.path,
+                  ts,
+                  onProgress: (_) {},
+                );
+                _addFileToMediaPool(out);
+                _setStatus('Saved frame snapshot at $ts: $out');
+              })),
+      AgentTool('convert_or_compress', 'compress video (CRF 18-35), convert format (mp4|mkv|mov|webm|avi), or create animated GIF. args {mode: compress|convert|gif, crf?: 26, format?: mp4}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final mode = ns(a['mode'], 'compress').toLowerCase();
+                String out;
+                if (mode == 'gif') {
+                  out = await FFmpegService.videoToGif(
+                    clip.path,
+                    onProgress: (v) => _setStatus('Creating GIF (${(v * 100).round()}%)...'),
+                  );
+                } else if (mode == 'convert') {
+                  final fmt = ns(a['format'], 'mp4').toLowerCase();
+                  out = await FFmpegService.convertFormat(
+                    clip.path,
+                    fmt,
+                    onProgress: (v) => _setStatus('Converting to $fmt (${(v * 100).round()}%)...'),
+                  );
+                } else {
+                  final crf = ni(a['crf'], 26).clamp(18, 35);
+                  out = await FFmpegService.compressVideo(
+                    clip.path,
+                    crf: crf,
+                    onProgress: (v) => _setStatus('Compressing CRF $crf (${(v * 100).round()}%)...'),
+                  );
+                }
+                _addFileToMediaPool(out);
+                _setStatus('Saved output: $out');
+              })),
+      AgentTool('add_black_video', 'create and insert a solid color / black canvas video on timeline. args {duration?: 5, color?: black, portrait?: false}',
+          (a) => done(() async {
+                final portrait = nb(a['portrait'], _aspectRatioMode == '9:16');
+                final col = ns(a['color'], 'black');
+                await _generateAndAddBlackVideo(
+                  width: portrait ? 1080 : 1920,
+                  height: portrait ? 1920 : 1080,
+                  fps: 30,
+                  initialDurationSec: n(a['duration'], 5.0).clamp(1.0, 300.0),
+                  colorHex: col,
+                  displayName: col == 'black' ? 'Black Video' : 'Color Matte ($col)',
+                  addToTimelineImmediately: true,
+                );
               })),
 
       // ==================== QURAN (50 THEMES + 12 QARIS + 10 TRANSLATIONS + EDITABLE C1) ====================
@@ -707,19 +1429,19 @@ extension AgentBridge on _HomeScreenState {
                 final surah = ni(a['surah'], 1);
                 final from = ni(a['from'], 1);
                 final to = ni(a['to'], from);
-                if (to < from) throw Exception('آیات کی رینج غلط ہے');
+                if (to < from) throw Exception('Invalid ayah range.');
                 final len = n(a['secondsEach'], 6.0).clamp(2.0, 60.0);
                 final transEd = resolveQuranTranslation(a['translation']);
                 final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
                 final added = <CaptionItem>[];
                 try {
                   for (var i = from; i <= to; i++) {
-                    _setStatus('قرآنی آیت $surah:$i لوڈ ہو رہی ہے...');
+                    _setStatus('Loading Quran ayah $surah:$i...');
                     final req = await client.getUrl(Uri.parse(
                         'https://api.alquran.cloud/v1/ayah/$surah:$i/editions/quran-uthmani,$transEd'));
                     final res = await req.close().timeout(const Duration(seconds: 25));
                     final body = await res.transform(utf8.decoder).join();
-                    if (res.statusCode != 200) throw Exception('آیت $surah:$i نہیں ملی');
+                    if (res.statusCode != 200) throw Exception('Ayah $surah:$i not found.');
                     final d = jsonDecode(body)['data'] as List;
                     final start = _currentSec + (i - from) * len;
                     added.add(CaptionItem(
@@ -744,23 +1466,31 @@ extension AgentBridge on _HomeScreenState {
                   _applySmartFontForLanguage(_captionStyle, 'ur');
                   _captionListRev++;
                   _statusMessage =
-                      '${added.length} قرآنی آیات C1 پر شامل ہو گئیں (سورۃ $surah) — آپ C1 میں ایڈٹ کر سکتے ہیں';
+                      '${added.length} ayat added on editable C1 track (Surah $surah)';
                 });
                 await _syncCaptionFontPreview(trackId: 'C1');
               })),
+      AgentTool('quran_topic_search',
+          'find authentic Surah & Ayah numbers for any Islamic topic (e.g. Sabr, Rizq, Parents, Hope, Dua) and preview verified api.alquran.cloud text. args {topic, count?: 4}',
+          (a) async => AgentBrandService.searchQuranByTopic(
+                ns(a['topic']),
+                maxResults: ni(a['count'], 4),
+              )),
       AgentTool('quran_video',
-          'build 9:16 Quran video with 50 Islamic themes, choice of 12 Qaris, 10 translations, optional spoken translation, and EDITABLE C1 captions by default! args {surah, from, to?, theme?: 1..50|name|random, reciter?: ar.alafasy|name, translation?: ur.jalandhry|name, spoken?: none|ur|en, editable_captions?: true, dual_tracks?: false}',
+          'build 9:16 Quran video with 50 Islamic themes, 12 Qaris, 10 translations, optional spoken translation, word-by-word golden highlight, and EDITABLE C1 captions by default! args {surah, from, to?, theme?: 1..50|name|random, reciter?: ar.alafasy|name, translation?: ur.jalandhry|name, spoken?: none|ur|en, editable_captions?: true, dual_tracks?: false, word_highlight?: true, split_phrases?: true}',
           (a) => done(() async {
                 final surah = ni(a['surah'], 1);
                 final from = ni(a['from'], 1);
                 final to = ni(a['to'], from);
-                if (to < from) throw Exception('آیات کی رینج غلط ہے');
+                if (to < from) throw Exception('Invalid ayah range.');
                 final theme = resolveQuranTheme(a['theme']);
                 final reciterEd = resolveQuranReciter(a['reciter']);
                 final transEd = resolveQuranTranslation(a['translation']);
                 final spoken = ns(a['spoken'], 'none').toLowerCase();
                 final editableC1 = nb(a['editable_captions'], true);
                 final dualTracks = nb(a['dual_tracks'], false);
+                final wordHighlight = nb(a['word_highlight'], true);
+                final splitPhrases = nb(a['split_phrases'], true);
                 final voiceEdition = spoken == 'en' ? 'en.walk' : 'ur.khan';
 
                 final stamp = DateTime.now().millisecondsSinceEpoch;
@@ -775,20 +1505,21 @@ extension AgentBridge on _HomeScreenState {
                 try {
                   for (var i = from; i <= to; i++) {
                     final ref = '$surah:$i';
-                    _setStatus('قرآن ویڈیو: آیت $ref (${i - from + 1}/${to - from + 1}) • تھیم: ${theme.urduName}');
+                    _setStatus(
+                        'Quran Video: Ayah $ref (${i - from + 1}/${to - from + 1}) • Theme: ${theme.urduName}');
                     final editions =
                         'quran-uthmani,$transEd,$reciterEd${spoken == 'none' ? '' : ',$voiceEdition'}';
                     final req = await client.getUrl(
                         Uri.parse('https://api.alquran.cloud/v1/ayah/$ref/editions/$editions'));
                     final res = await req.close().timeout(const Duration(seconds: 30));
-                    if (res.statusCode != 200) throw Exception('آیت $ref نہیں ملی');
+                    if (res.statusCode != 200) throw Exception('Ayah $ref not found.');
                     final d = jsonDecode(await res.transform(utf8.decoder).join())['data'] as List;
 
                     final arText = '${d[0]['text'] ?? ''}'.trim();
                     final trText = '${d[1]['text'] ?? ''}'.trim();
                     final audioUrl = '${d[2]['audio'] ?? ''}'.trim();
                     if (audioUrl.isEmpty) {
-                      throw Exception('قاری ($reciterEd) کی تلاوت آیت $ref کے لیے دستیاب نہیں');
+                      throw Exception('Audio for reciter ($reciterEd) not available on ayah $ref.');
                     }
 
                     final audio = File('${tempDir.path}/ayah_${surah}_$i.mp3');
@@ -826,7 +1557,7 @@ extension AgentBridge on _HomeScreenState {
 
                     final probe = await Process.run(FFmpegService.ffmpegPath, ['-i', audio.path]);
                     final m = RegExp(r'Duration: (\d+):(\d+):([\d.]+)').firstMatch('${probe.stderr}');
-                    if (m == null) throw Exception('تلاوت کی آڈیو پڑھی نہ جا سکی');
+                    if (m == null) throw Exception('Could not read recitation audio duration.');
                     final len = int.parse(m[1]!) * 3600 +
                         int.parse(m[2]!) * 60 +
                         double.parse(m[3]!) +
@@ -875,30 +1606,50 @@ extension AgentBridge on _HomeScreenState {
                       '-shortest',
                       video,
                     ]);
-                    if (mux.exitCode != 0) throw Exception('ویڈیو میں تلاوت شامل نہ ہو سکی');
+                    if (mux.exitCode != 0) throw Exception('Could not mux recitation into video.');
                     parts.add(video);
 
                     if (editableC1) {
-                      if (dualTracks) {
-                        c1Caps.add(CaptionItem(
-                          id: 'quran_ar_${surah}_${i}_$stamp',
-                          startSec: timelineCursor,
-                          endSec: timelineCursor + len,
-                          text: arText,
-                        ));
-                        c2Caps.add(CaptionItem(
-                          id: 'quran_tr_${surah}_${i}_$stamp',
-                          startSec: timelineCursor,
-                          endSec: timelineCursor + len,
-                          text: trText,
-                        ));
-                      } else {
-                        c1Caps.add(CaptionItem(
-                          id: 'quran_c1_${surah}_${i}_$stamp',
-                          startSec: timelineCursor,
-                          endSec: timelineCursor + len,
-                          text: '$arText\n$trText',
-                        ));
+                      final chunks = splitPhrases
+                          ? AgentBrandService.splitAyahIntoTimedPhrases(
+                              arabic: arText,
+                              translation: trText,
+                              startSec: timelineCursor,
+                              durationSec: len,
+                            )
+                          : [
+                              (
+                                start: timelineCursor,
+                                end: timelineCursor + len,
+                                ar: arText,
+                                tr: trText,
+                              )
+                            ];
+                      for (var ci = 0; ci < chunks.length; ci++) {
+                        final ch = chunks[ci];
+                        if (dualTracks) {
+                          c1Caps.add(CaptionItem(
+                            id: 'quran_ar_${surah}_${i}_${ci}_$stamp',
+                            startSec: ch.start,
+                            endSec: ch.end,
+                            text: ch.ar,
+                          ));
+                          if (ch.tr.isNotEmpty) {
+                            c2Caps.add(CaptionItem(
+                              id: 'quran_tr_${surah}_${i}_${ci}_$stamp',
+                              startSec: ch.start,
+                              endSec: ch.end,
+                              text: ch.tr,
+                            ));
+                          }
+                        } else {
+                          c1Caps.add(CaptionItem(
+                            id: 'quran_c1_${surah}_${i}_${ci}_$stamp',
+                            startSec: ch.start,
+                            endSec: ch.end,
+                            text: ch.tr.isEmpty ? ch.ar : '${ch.ar}\n${ch.tr}',
+                          ));
+                        }
                       }
                     }
                     timelineCursor += len;
@@ -930,7 +1681,7 @@ extension AgentBridge on _HomeScreenState {
                     'aac',
                     result,
                   ]);
-                  if (join.exitCode != 0) throw Exception('آیات کو جوڑنے میں مسئلہ آیا');
+                  if (join.exitCode != 0) throw Exception('Could not join ayat clips.');
                 }
 
                 try {
@@ -964,6 +1715,11 @@ extension AgentBridge on _HomeScreenState {
                     _captionStyle.yPosition = dualTracks ? 0.44 : 0.50;
                     _captionStyle.fontSize = dualTracks ? 40.0 : 34.0;
                     _captionStyle.textColorHex = theme.textColor;
+                    if (wordHighlight) {
+                      _captionStyle.animationTemplate = 'word_glow';
+                      _captionStyle.karaokeHighlightColorHex = '#FACC15';
+                      _karaokeHighlightColor = '#FACC15';
+                    }
                     _captionStyle.hasBackgroundBox = false;
                     _captionStyle.hasStroke = !theme.isLight;
                     _captionStyle.strokeColorHex = '#000000';
@@ -1010,14 +1766,14 @@ extension AgentBridge on _HomeScreenState {
                 final recName = kQuranReciters[reciterEd]?.urduName ?? reciterEd;
                 final trName = kQuranTranslations[transEd]?.urduName ?? transEd;
                 _setStatus(
-                    'قرآن ویڈیو تیار ہے! تھیم #${theme.index} (${theme.urduName}) • قاری: $recName • ترجمہ: $trName${editableC1 ? ' • کیپشنز C1 پر ایڈیٹ ایبل ہیں' : ''}');
+                    'Quran video ready! Theme #${theme.index} (${theme.urduName}) • Qari: $recName • Translation: $trName${editableC1 ? ' • Editable on C1' : ''}');
               })),
 
       // ==================== YOUTUBE, REELS, SEQUENCES & EXPORT ====================
       AgentTool('youtube_search', 'search YouTube videos by topic and return top 5 titles + URLs. args {query, count?:5}',
           (a) async {
             final q = ns(a['query']);
-            if (q.isEmpty) throw Exception('تلاش کا موضوع خالی ہے');
+            if (q.isEmpty) throw Exception('Search query is empty.');
             final count = ni(a['count'], 5).clamp(1, 8);
             final r = await Process.run(
               AiToolsService.ytDlpPath,
@@ -1032,14 +1788,14 @@ extension AgentBridge on _HomeScreenState {
               stderrEncoding: utf8,
             ).timeout(const Duration(seconds: 25));
             if (r.exitCode != 0) {
-              throw Exception('YouTube تلاش ناکام ہوئی: ${r.stderr}');
+              throw Exception('YouTube search failed: ${r.stderr}');
             }
             final lines = '${r.stdout}'
                 .split('\n')
                 .map((l) => l.trim())
                 .where((l) => l.isNotEmpty)
                 .toList();
-            if (lines.isEmpty) return 'کوئی ویڈیو نہیں ملی۔';
+            if (lines.isEmpty) return 'No videos found.';
             return [
               for (var i = 0; i < lines.length; i++) '${i + 1}. ${lines[i]}'
             ].join('\n');
@@ -1064,9 +1820,9 @@ extension AgentBridge on _HomeScreenState {
           'create up to 5 new 9:16 sequences: original voice, animated background, EDITABLE title on Text Layer, EDITABLE captions on C1. args {reels:[{title,start,end}]}',
           (a) => done(() async {
                 if (_clips.length != 1) {
-                  throw Exception('ٹائم لائن پر صرف ایک اصل ویڈیو کلپ رکھیں');
+                  throw Exception('Keep only the single uncut source video on V1 timeline.');
                 }
-                if (_captions.isEmpty) throw Exception('پہلے C1 کیپشنز بنائیں');
+                if (_captions.isEmpty) throw Exception('Generate C1 captions first.');
                 final clip = _clips.first;
                 final source = List<CaptionItem>.of(_captions);
                 final style = _captionStyle.copy()
@@ -1077,7 +1833,7 @@ extension AgentBridge on _HomeScreenState {
                 final out = await Directory('$home/Downloads/agent_reels').create(recursive: true);
                 final stamp = DateTime.now().millisecondsSinceEpoch;
                 final reels = ((a['reels'] as List?) ?? const []).take(5).toList();
-                if (reels.isEmpty) throw Exception('ریلز کی فہرست خالی ہے');
+                if (reels.isEmpty) throw Exception('Reels list is empty.');
 
                 final titleFontPath = StudioFontManager.resolvePath('Noto Nastaliq Urdu') ??
                     StudioFontManager.resolvePath('Amiri Bold (Urdu/Arabic)') ??
@@ -1091,10 +1847,10 @@ extension AgentBridge on _HomeScreenState {
                   final to = n(reels[i]['end']);
                   final len = to - from;
                   if (len < 5 || len > 95) {
-                    throw Exception('ریل ${i + 1} کی مدت 5 سے 95 سیکنڈ کے درمیان ہونی چاہیے');
+                    throw Exception('Reel ${i + 1} length must be between 5 and 95 seconds.');
                   }
                   final titleText = ns(reels[i]['title'], 'Reel ${i + 1}');
-                  _setStatus('ریل ${i + 1}/${reels.length} تیار ہو رہی ہے...');
+                  _setStatus('Building Reel ${i + 1}/${reels.length}...');
                   final caps = <CaptionItem>[
                     for (final c in source)
                       if (c.endSec > from && c.startSec < to)
@@ -1105,7 +1861,6 @@ extension AgentBridge on _HomeScreenState {
                           text: c.text,
                         )
                   ];
-                  // showTitle: false so title stays 100% EDITABLE as a Text Layer!
                   final visual = await HyperFramesService.renderHtmlToVideo(
                     htmlContent: buildReelHtml(titleText, const [], len, i, showTitle: false),
                     durationSec: len,
@@ -1140,7 +1895,7 @@ extension AgentBridge on _HomeScreenState {
                     '-shortest',
                     file,
                   ]);
-                  if (mux.exitCode != 0) throw Exception('ریل ${i + 1} میں آواز شامل نہ ہو سکی');
+                  if (mux.exitCode != 0) throw Exception('Reel ${i + 1}: could not mux voice.');
                   final reelClip = VideoClipItem(
                     id: 'reel_v1_${stamp}_$i',
                     path: file,
@@ -1202,7 +1957,7 @@ extension AgentBridge on _HomeScreenState {
                 }
                 await _switchToSequence(_sequences.length - reels.length);
                 _setStatus(
-                    '${reels.length} ریل سیکوئنسز تیار ہیں! ٹائٹل اور C1 کیپشنز دونوں ایڈیٹ ایبل ہیں۔ ریویو کے بعد export_all_reels کہہ دیں۔');
+                    '${reels.length} reel sequences ready! Both Title and C1 Captions are editable.');
               })),
       AgentTool('switch_sequence', 'switch to another sequence by index (0-based) or name. args {index?, name?}',
           (a) => done(() async {
@@ -1211,10 +1966,11 @@ extension AgentBridge on _HomeScreenState {
                   target = ni(a['index'], -1);
                 } else {
                   final name = ns(a['name']).toLowerCase();
-                  target = _sequences.indexWhere((s) => s.name.toLowerCase().contains(name));
+                  target =
+                      _sequences.indexWhere((s) => s.name.toLowerCase().contains(name));
                 }
                 if (target < 0 || target >= _sequences.length) {
-                  throw Exception('یہ سیکوئنس نہیں ملا');
+                  throw Exception('Sequence not found.');
                 }
                 await _switchToSequence(target);
                 _setStatus('Switched to ${_sequences[target].name}');
@@ -1244,7 +2000,7 @@ extension AgentBridge on _HomeScreenState {
                       i
                 ];
                 if (reelIndices.isEmpty) {
-                  throw Exception('کوئی ریل سیکوئنس موجود نہیں');
+                  throw Exception('No 9:16 Reel sequences found to export.');
                 }
                 var exported = 0;
                 for (var k = 0; k < reelIndices.length; k++) {
@@ -1261,15 +2017,121 @@ extension AgentBridge on _HomeScreenState {
                   if (out != null) exported++;
                 }
                 _setStatus(
-                    'بیچ ایکسپورٹ مکمل: $exported/${reelIndices.length} ریلز محفوظ ہو گئیں!');
+                    'Batch export complete: $exported/${reelIndices.length} reels saved!');
               })),
 
-      // ==================== MULTICAM PODCAST ====================
-      AgentTool('podcast_edit', 'full host+guest multicam edit with audio sync, two-person wide shots & silence removal. args {remove_silence?:true, min_hold_sec?:2.5}',
+      // ==================== MULTICAM SHOOT & PODCAST ====================
+      AgentTool(
+          'multicam_edit',
+          'Full 2–4 camera video shoot / podcast editor: audio-syncs cameras (from given video_paths, Media Pool project videos, or file pickers), mixes audio, builds wide shot, auto-cuts active speakers (or creates stacked V1–V4 layers), and removes silence! args {video_paths?: [path1,path2,...], master_audio?, camera_count?: 2, use_project_videos?: true, mode?: v1_cuts|stacked_layers, remove_silence?: true, min_hold_sec?: 2.5}',
+          (a) => done(() => _agentPodcast(
+                cameraPaths: (a['video_paths'] as List?)?.map((e) => '$e').toList(),
+                masterAudioOverride:
+                    ns(a['master_audio']).isEmpty ? null : ns(a['master_audio']),
+                cameraCount: ni(a['camera_count'], 2),
+                useProjectVideos: nb(a['use_project_videos'], true),
+                mode: ns(a['mode'], 'v1_cuts'),
+                removeSilence: nb(a['remove_silence'], true),
+                minHoldSec: n(a['min_hold_sec'], 2.5),
+              ))),
+      AgentTool('podcast_edit', 'host+guest 2-cam podcast edit with audio sync, wide shots & silence removal. args {remove_silence?:true, min_hold_sec?:2.5}',
           (a) => done(() => _agentPodcast(
                 removeSilence: nb(a['remove_silence'], true),
                 minHoldSec: n(a['min_hold_sec'], 2.5),
               ))),
+
+      // ==================== NEXT-GEN AI POWER TOOLS (RETAKES, VISION, FULL POLISH, TOPIC-TO-VIDEO, THUMBNAIL, SEO, BRAND KIT, BGM/BEATS) ====================
+      AgentTool(
+          'remove_retakes',
+          'Smart AI Retake & Filler-Word Cutter! Transcribes video (if needed), detects repeated/stumbled takes & filler words ("um/uh/اُم"), keeps only the final clean take, and ripple-cuts mistakes. args {remove_fillers?: true}',
+          (a) => _agentRemoveRetakes(removeFillers: nb(a['remove_fillers'], true))),
+      AgentTool(
+          'analyze_video_vision',
+          'Multimodal Gemini Vision Scene Analyzer! Visually inspects keyframes (even on 100% silent videos), scores shots, detects blurry/bad ranges, picks best thumbnail timestamp, and optionally auto-cuts bad shots & fixes color! args {auto_cut_bad?: false, auto_color?: false, sample_count?: 8, lang?: ur|en}',
+          (a) => _agentAnalyzeVision(
+                autoCutBad: nb(a['auto_cut_bad'], false),
+                autoColor: nb(a['auto_color'], false),
+                sampleCount: ni(a['sample_count'], 8),
+                lang: ns(a['lang'], 'ur'),
+              )),
+      AgentTool(
+          'full_video_polish',
+          '1-Prompt Autonomous Full Video Edit! Runs Voice Noise Cleanup -> Silence Jump-Cut -> C1 Captions -> Smart Retake Cutter -> Viral Caption Preset + Auto Color -> Smart V2 B-Rolls + Synced Whoosh SFX! args {clean_audio?: true, remove_silence?: true, remove_retakes?: true, caption_preset?: urdu_nastaleeq|hormozi|capcut_neon, broll_count?: 4, add_sfx?: true}',
+          (a) => _agentFullVideoPolish(
+                cleanAudio: nb(a['clean_audio'], true),
+                removeSilence: nb(a['remove_silence'], true),
+                removeRetakes: nb(a['remove_retakes'], true),
+                captionPreset: ns(a['caption_preset'], 'urdu_nastaleeq'),
+                brollCount: ni(a['broll_count'], 4).clamp(0, 10),
+                addSfx: nb(a['add_sfx'], true),
+              )),
+      AgentTool(
+          'topic_to_video',
+          'Zero-Footage Topic-to-Full-Video Documentary / Reel Maker! Writes script -> records AI neural voiceover -> fetches HD Stock (with Ken Burns) & HyperFrames cards -> joins scenes with Dissolve transitions, SFX & editable C1 captions! args {topic, scene_count?: 5, lang?: ur|en, gender?: male|female, ratio?: 9:16|16:9}',
+          (a) => _agentTopicToVideo(
+                topic: ns(a['topic']),
+                sceneCount: ni(a['scene_count'], 5),
+                lang: ns(a['lang'], 'ur'),
+                gender: ns(a['gender'], 'male'),
+                ratio: ns(a['ratio'], '9:16'),
+              )),
+      AgentTool(
+          'generate_thumbnail',
+          'AI Viral YouTube Thumbnail / Reels Cover Maker! Picks sharpest expressive frame with Gemini Vision, creates AI subject cutout with rim glow, adds bold Urdu/English hook text, saves PNG & opens in Image Studio. args {headline?, subtitle?, sec?, cutout_subject?: true, portrait?: false, style?: viral_yellow|crimson_alert|neon_cyber|islamic_gold|clean_pro, open_in_studio?: true}',
+          (a) => _agentGenerateThumbnail(
+                headline: a['headline'] != null ? ns(a['headline']) : null,
+                subtitle: ns(a['subtitle']),
+                atSec: a['sec'] != null ? n(a['sec']) : null,
+                cutoutSubject: nb(a['cutout_subject'], true),
+                portrait: nb(a['portrait'], false),
+                style: ns(a['style'], 'viral_yellow'),
+                openInStudio: nb(a['open_in_studio'], true),
+              )),
+      AgentTool(
+          'youtube_seo_package',
+          'Generate YouTube Chapters (also added as timeline markers!), 5 Viral Titles, SEO Description & Tags. args {lang?: ur|en}',
+          (a) => _agentYouTubeSeoPackage(lang: ns(a['lang'], 'ur'))),
+      AgentTool(
+          'list_brand_kits',
+          'list saved Channel Brand Kits. no args',
+          (a) async {
+            final kits = AgentBrandService.loadAllKits();
+            if (kits.isEmpty) return 'No saved Brand Kits yet.';
+            return kits
+                .map((k) =>
+                    '• ${k.name}: font=${k.captionFont}, preset=${k.captionPreset}, lut=${k.lutId ?? 'none'}, logo=${k.logoPath ?? k.watermarkText ?? 'none'}')
+                .join('\n');
+          }),
+      AgentTool(
+          'save_brand_kit',
+          'save current font, caption preset, colors, LUT, aspect ratio, logo/watermark & optional intro/outro as a reusable Channel Brand Kit. args {name?: "My Channel", logo_path?, watermark_text?, intro_video_path?, outro_video_path?}',
+          (a) => _agentSaveBrandKit(
+                name: ns(a['name'], 'My Channel'),
+                logoPath: a['logo_path'] != null ? ns(a['logo_path']) : null,
+                watermarkText:
+                    a['watermark_text'] != null ? ns(a['watermark_text']) : null,
+                introVideoPath:
+                    a['intro_video_path'] != null ? ns(a['intro_video_path']) : null,
+                outroVideoPath:
+                    a['outro_video_path'] != null ? ns(a['outro_video_path']) : null,
+              )),
+      AgentTool(
+          'apply_brand_kit',
+          'apply a saved Channel Brand Kit (font, caption style, LUT, logo/watermark, cinematic bars, outro) in 1 click! args {name?}',
+          (a) => _agentApplyBrandKit(
+                name: a['name'] != null ? ns(a['name']) : null,
+              )),
+      AgentTool(
+          'add_bgm_and_beats',
+          'add background audio / Islamic vocal hum / ambient pad on A2 with Auto-Ducking under speech, plus optional Beat-Sync V1 cuts! args {audio_path?, style?: islamic_hum|ambient_pad|cinematic_pulse|lofi_beat|picker, auto_duck?: true, beat_sync_cuts?: false, beats_per_cut?: 4, bpm?: 90}',
+          (a) => _agentAddBgmAndBeats(
+                audioPath: a['audio_path'] != null ? ns(a['audio_path']) : null,
+                style: ns(a['style'], 'islamic_hum'),
+                autoDuck: nb(a['auto_duck'], true),
+                beatSyncCuts: nb(a['beat_sync_cuts'], false),
+                beatsPerCut: ni(a['beats_per_cut'], 4),
+                bpm: n(a['bpm'], 90.0),
+              )),
     ];
   }
 

@@ -10,7 +10,7 @@ extension AgentPodcast on _HomeScreenState {
     if (r.exitCode != 0) {
       final err = '${r.stderr}'.trim();
       final tail = err.length > 220 ? err.substring(err.length - 220) : err;
-      throw Exception('FFmpeg مرحلہ ناکام ہو گیا: $tail');
+      throw Exception('FFmpeg step failed: $tail');
     }
     return '${r.stderr}';
   }
@@ -21,36 +21,68 @@ extension AgentPodcast on _HomeScreenState {
       type: FileType.video,
     );
     final path = res?.files.single.path;
-    if (path == null) throw Exception('کوئی ویڈیو منتخب نہیں کی گئی');
+    if (path == null) throw Exception('No video selected ($title)');
     return path;
   }
 
-  /// Host + guest (each with its own sound) to a finished multicam edit
-  /// with audio sync, loudness-safe mix, optional side-by-side two-person shots,
-  /// AI speaker switching, and automatic silence removal.
+  /// Full 2–4 camera multicam / podcast shoot editor:
+  /// - Accepts explicit [cameraPaths], OR uses project Media Pool videos if [useProjectVideos] is true,
+  ///   OR opens file pickers for [cameraCount] cameras!
+  /// - Audio-syncs all cameras to Camera 1, mixes clean loudness-safe master audio,
+  ///   builds 2-person wide shot (when 2 cams overlap), runs AI speaker switching
+  ///   (or stacked V1–V4 mode), and optionally removes silent pauses.
   Future<void> _agentPodcast({
-    String? hostPath,
-    String? guestPath,
+    List<String>? cameraPaths,
+    String? masterAudioOverride,
+    int cameraCount = 2,
+    bool useProjectVideos = false,
+    String mode = 'v1_cuts', // 'v1_cuts' | 'stacked_layers'
     bool removeSilence = true,
     double minHoldSec = 2.5,
   }) async {
-    final p0 = (hostPath != null && File(hostPath).existsSync())
-        ? hostPath
-        : await _agentPick('HOST ویڈیو منتخب کریں');
-    final p1 = (guestPath != null && File(guestPath).existsSync())
-        ? guestPath
-        : await _agentPick('GUEST ویڈیو منتخب کریں');
-    final paths = [p0, p1];
-
-    _setStatus('پوڈکاسٹ: دونوں کیمروں کی آواز سنک کی جا رہی ہے...');
-    final sync = await FFmpegService.findAudioSyncOffsetSec(paths[0], paths[1]);
-    if (sync.confidence < 0.14) {
-      throw Exception(
-          'دونوں ویڈیوز کی آواز خودکار سنک نہ ہو سکی (confidence کم ہے)۔ براہ کرم Multi-Cam Studio استعمال کریں۔');
+    final paths = <String>[];
+    if (cameraPaths != null && cameraPaths.isNotEmpty) {
+      for (final pth in cameraPaths) {
+        if (File(pth).existsSync()) paths.add(pth);
+      }
     }
-    final raw = [0.0, sync.offsetSec];
-    final shift = -math.min(0.0, sync.offsetSec);
-    final offsets = [for (final o in raw) o + shift];
+    if (paths.length < 2 && useProjectVideos) {
+      final poolVids = <String>{
+        for (final c in _clips)
+          if (!_isImageClip(c) && !_isBlackVideoClip(c) && File(c.path).existsSync())
+            c.path,
+        for (final m in _mediaPool)
+          if (m.kind == 'video' && File(m.path).existsSync()) m.path,
+      };
+      for (final v in poolVids.take(4)) {
+        if (!paths.contains(v)) paths.add(v);
+      }
+    }
+    final targetCount = cameraCount.clamp(2, 4);
+    while (paths.length < targetCount) {
+      final idx = paths.length + 1;
+      final role = idx == 1
+          ? 'Camera 1 (Host)'
+          : idx == 2
+              ? 'Camera 2 (Guest)'
+              : 'Camera $idx';
+      paths.add(await _agentPick('Select $role video'));
+    }
+
+    _setStatus('Multi-Cam: syncing ${paths.length} cameras by audio...');
+    final rawOffsets = <double>[0.0];
+    for (var i = 1; i < paths.length; i++) {
+      final sync = await FFmpegService.findAudioSyncOffsetSec(paths[0], paths[i]);
+      if (sync.confidence < 0.12) {
+        throw Exception(
+          'Could not auto-sync Camera ${i + 1} by sound (low audio match). Use Multi-Cam Studio dialog for manual sync.',
+        );
+      }
+      rawOffsets.add(sync.offsetSec);
+    }
+    final minRaw = rawOffsets.reduce(math.min);
+    final shift = -math.min(0.0, minRaw);
+    final offsets = [for (final o in rawOffsets) o + shift];
 
     final lengths = <double>[];
     double targetFps = 30.0;
@@ -63,7 +95,7 @@ extension AgentPodcast on _HomeScreenState {
       final stderrStr = '${info.stderr}';
       final m = RegExp(r'Duration: (\d+):(\d+):([\d.]+)').firstMatch(stderrStr);
       if (m == null) {
-        throw Exception('ویڈیو کی مدت پڑھی نہ جا سکی: ${p.basename(paths[i])}');
+        throw Exception('Could not read video length: ${p.basename(paths[i])}');
       }
       lengths.add(
         int.parse(m[1]!) * 3600 + int.parse(m[2]!) * 60 + double.parse(m[3]!),
@@ -79,35 +111,74 @@ extension AgentPodcast on _HomeScreenState {
       }
     }
 
-    final total = math.max(offsets[0] + lengths[0], offsets[1] + lengths[1]);
-    // Both people are on screen only while both recordings overlap.
-    final bothStart = math.max(offsets[0], offsets[1]);
-    final bothEnd = math.min(offsets[0] + lengths[0], offsets[1] + lengths[1]);
-    final overlapDur = bothEnd - bothStart;
-    final hasWide = overlapDur >= 2.0;
+    var total = 0.0;
+    for (var i = 0; i < paths.length; i++) {
+      total = math.max(total, offsets[i] + lengths[i]);
+    }
 
     final stamp = DateTime.now().millisecondsSinceEpoch;
     final dir = File(paths[0]).parent.path;
 
-    _setStatus('پوڈکاسٹ: آڈیو مکس کی جا رہی ہے...');
-    final audio = '$dir/podcast_audio_$stamp.wav';
-    // normalize=0 preserves natural voice volume instead of halving it; alimiter prevents clipping.
-    await _agentFfmpeg([
-      '-y',
-      '-i',
-      paths[0],
-      '-i',
-      paths[1],
-      '-filter_complex',
-      '[0:a]adelay=${(offsets[0] * 1000).round()}:all=1[a];'
-          '[1:a]adelay=${(offsets[1] * 1000).round()}:all=1[b];'
-          '[a][b]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95',
-      audio,
-    ]);
+    String audio;
+    if (masterAudioOverride != null && File(masterAudioOverride).existsSync()) {
+      audio = masterAudioOverride;
+    } else {
+      _setStatus('Multi-Cam: mixing clean master audio...');
+      audio = '$dir/multicam_audio_$stamp.wav';
+      final inputs = <String>[];
+      final delays = <String>[];
+      final tags = <String>[];
+      for (var i = 0; i < paths.length; i++) {
+        inputs.addAll(['-i', paths[i]]);
+        delays.add('[${i}:a]adelay=${(offsets[i] * 1000).round()}:all=1[a$i]');
+        tags.add('[a$i]');
+      }
+      final filter =
+          '${delays.join(';')};${tags.join()}amix=inputs=${paths.length}:duration=longest:normalize=0,alimiter=limit=0.95';
+      await _agentFfmpeg(['-y', ...inputs, '-filter_complex', filter, audio]);
+    }
+
+    const camColors = [Colors.blue, Colors.orange, Colors.purple, Colors.teal];
+
+    // Stacked synced V1–V4 multi-track mode
+    if (mode == 'stacked_layers' || mode == 'stacked') {
+      final cameras = <MultiCamCameraSource>[
+        for (var i = 0; i < paths.length; i++)
+          MultiCamCameraSource(
+            id: 'agent_cam_$i',
+            label: i == 0
+                ? 'Host'
+                : i == 1
+                    ? 'Guest'
+                    : 'Cam ${i + 1}',
+            videoPath: paths[i],
+            offsetSec: offsets[i],
+            durationSec: lengths[i],
+            accentColor: camColors[i % camColors.length],
+          ),
+      ];
+      await _applyMultiCamResultToTimeline(
+        MultiCamApplyResult(
+          applyMode: 'stacked_layers',
+          cameras: cameras,
+          cuts: const [],
+          masterAudioPath: audio,
+          totalDurationSec: total,
+        ),
+      );
+      _setStatus('Multi-Cam Stacked Ready: ${paths.length} synced cameras on V1–V${paths.length}!');
+      return;
+    }
+
+    // Two-person side-by-side wide shot when editing a 2-camera podcast
+    final bothStart = math.max(offsets[0], offsets[1]);
+    final bothEnd = math.min(offsets[0] + lengths[0], offsets[1] + lengths[1]);
+    final overlapDur = bothEnd - bothStart;
+    final hasWide = paths.length == 2 && overlapDur >= 2.0;
 
     String? wide;
     if (hasWide) {
-      _setStatus('پوڈکاسٹ: دو افراد کا وائیڈ شاٹ بنایا جا رہا ہے...');
+      _setStatus('Multi-Cam: building two-person wide shot...');
       wide = '$dir/podcast_wide_$stamp.mp4';
       final fpsStr = targetFps.toStringAsFixed(targetFps % 1 == 0 ? 0 : 2);
       final half =
@@ -140,12 +211,12 @@ extension AgentPodcast on _HomeScreenState {
       ]);
     }
 
-    _setStatus('پوڈکاسٹ: اسپیکر کے مطابق کیمرہ اینگل منتخب کیے جا رہے ہیں...');
+    _setStatus('Multi-Cam: choosing active speaker camera angles...');
     final found = await FFmpegService.analyzeMultiCamAiSpeakerCuts(
       cameraPaths: paths,
       cameraOffsetsSec: offsets,
-      cameraMicPaths: const [null, null],
-      cameraMicOffsetsSec: const [0.0, 0.0],
+      cameraMicPaths: List<String?>.filled(paths.length, null),
+      cameraMicOffsetsSec: List<double>.filled(paths.length, 0.0),
       gridProxyPath: null,
       useVisualMotion: false,
       lipSyncOnly: false,
@@ -156,7 +227,6 @@ extension AgentPodcast on _HomeScreenState {
       onProgress: (_) {},
     );
 
-    // Insert a 4-second two-person wide shot inside long turns when overlap exists.
     final cuts = <MultiCamCutSegment>[];
     void addCut(double a, double b, int cam) {
       if (b - a > 0.05) {
@@ -164,6 +234,7 @@ extension AgentPodcast on _HomeScreenState {
       }
     }
 
+    final wideCamIdx = paths.length;
     for (final c in found) {
       var at = c.startSec;
       if (hasWide) {
@@ -171,25 +242,29 @@ extension AgentPodcast on _HomeScreenState {
           final w = at + 10;
           if (w < bothStart || w + 4 > bothEnd) break;
           addCut(at, w, c.camIndex);
-          addCut(w, w + 4, 2);
+          addCut(w, w + 4, wideCamIdx);
           at = w + 4;
         }
       }
       addCut(at, c.endSec, c.camIndex);
     }
     if (cuts.isEmpty) {
-      throw Exception('کوئی اسپیکر سوئچ نہیں مل سکا');
+      throw Exception('No speaker camera switches could be detected.');
     }
 
     final cameras = <MultiCamCameraSource>[
-      for (var i = 0; i < 2; i++)
+      for (var i = 0; i < paths.length; i++)
         MultiCamCameraSource(
           id: 'agent_cam_$i',
-          label: i == 0 ? 'Host' : 'Guest',
+          label: i == 0
+              ? 'Host'
+              : i == 1
+                  ? 'Guest'
+                  : 'Cam ${i + 1}',
           videoPath: paths[i],
           offsetSec: offsets[i],
           durationSec: lengths[i],
-          accentColor: i == 0 ? Colors.blue : Colors.orange,
+          accentColor: camColors[i % camColors.length],
         ),
       if (wide != null)
         MultiCamCameraSource(
@@ -215,7 +290,7 @@ extension AgentPodcast on _HomeScreenState {
 
     var gapsCount = 0;
     if (removeSilence) {
-      _setStatus('پوڈکاسٹ: فالتو خاموشی ہٹائی جا رہی ہے...');
+      _setStatus('Multi-Cam: removing silent pauses...');
       final log = await _agentFfmpeg([
         '-i',
         audio,
@@ -233,7 +308,6 @@ extension AgentPodcast on _HomeScreenState {
           .allMatches(log)
           .map((m) => double.parse(m[1]!))
           .toList();
-      // Handle trailing silence where silence_start has no matching silence_end.
       if (starts.length > ends.length) {
         ends.add(total);
       }
@@ -252,7 +326,7 @@ extension AgentPodcast on _HomeScreenState {
       }
     }
     _setStatus(
-      'پوڈکاسٹ تیار ہے: ${cuts.length} کیمرہ شاٹس، $gapsCount خاموشیاں ہٹائی گئیں۔',
+      'Multi-Cam ready: ${paths.length} cameras, ${cuts.length} shots, $gapsCount silences removed.',
     );
   }
 }
