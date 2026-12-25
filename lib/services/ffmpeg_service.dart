@@ -6944,6 +6944,7 @@ class FFmpegService {
     required int camCount,
     required int totalBins,
     required double stepSec,
+    bool lipSyncOnly = false,
   }) async {
     final envelopes = List<Float64List>.generate(
       camCount,
@@ -6953,9 +6954,9 @@ class FFmpegService {
       return envelopes;
     }
 
-    const int w = 64;
-    const int h = 36;
-    const double fps = 2.0;
+    final int w = lipSyncOnly ? 96 : 64;
+    final int h = lipSyncOnly ? 54 : 36;
+    final double fps = lipSyncOnly ? 4.0 : 2.0;
 
     try {
       final res = await Process.run(
@@ -6997,11 +6998,11 @@ class FFmpegService {
           final int tileW = w ~/ 2;
           final int tileH = isTwoCam ? h : (h ~/ 2);
 
-          // Upper-center face/mouth/shoulders region (15%..85% X, 12%..82% Y)
-          final int rx0 = tileX0 + (tileW * 0.15).floor();
-          final int rx1 = tileX0 + (tileW * 0.85).ceil();
-          final int ry0 = tileY0 + (tileH * 0.12).floor();
-          final int ry1 = tileY0 + (tileH * 0.82).ceil();
+          // Lip-Sync mode tightens ROI onto central face/mouth area; default covers upper face/shoulders
+          final int rx0 = tileX0 + (tileW * (lipSyncOnly ? 0.22 : 0.15)).floor();
+          final int rx1 = tileX0 + (tileW * (lipSyncOnly ? 0.78 : 0.85)).ceil();
+          final int ry0 = tileY0 + (tileH * (lipSyncOnly ? 0.18 : 0.12)).floor();
+          final int ry1 = tileY0 + (tileH * (lipSyncOnly ? 0.62 : 0.82)).ceil();
 
           double diffSum = 0.0;
           int pxCount = 0;
@@ -7050,6 +7051,7 @@ class FFmpegService {
     List<double>? cameraMicOffsetsSec,
     String? gridProxyPath,
     bool useVisualMotion = true,
+    bool lipSyncOnly = false,
     double minHoldSec = 2.5,
     double sensitivity = 0.55,
     int? wideCameraIndex,
@@ -7074,57 +7076,62 @@ class FFmpegService {
     );
     final hasUsableAudio = List<bool>.filled(camCount, false);
 
+    final hasGridProxy =
+        gridProxyPath != null && File(gridProxyPath).existsSync();
+
     // 1. Extract 20Hz normalized voice loudness from linked Mic (if set) or Camera Audio
-    for (int i = 0; i < camCount; i++) {
-      onProgress?.call((0.08 + (i / camCount) * 0.48).clamp(0.08, 0.56));
-      final linkedMic = (cameraMicPaths != null && i < cameraMicPaths.length)
-          ? cameraMicPaths[i]
-          : null;
-      final hasLinkedMic = linkedMic != null &&
-          linkedMic.isNotEmpty &&
-          File(linkedMic).existsSync();
-      final srcPath = hasLinkedMic ? linkedMic : cameraPaths[i];
-      final srcOffset = hasLinkedMic
-          ? ((cameraMicOffsetsSec != null && i < cameraMicOffsetsSec.length)
-              ? cameraMicOffsetsSec[i]
-              : (i < cameraOffsetsSec.length ? cameraOffsetsSec[i] : 0.0))
-          : (i < cameraOffsetsSec.length ? cameraOffsetsSec[i] : 0.0);
+    if (!lipSyncOnly || !hasGridProxy) {
+      for (int i = 0; i < camCount; i++) {
+        onProgress?.call((0.08 + (i / camCount) * 0.48).clamp(0.08, 0.56));
+        final linkedMic = (cameraMicPaths != null && i < cameraMicPaths.length)
+            ? cameraMicPaths[i]
+            : null;
+        final hasLinkedMic = linkedMic != null &&
+            linkedMic.isNotEmpty &&
+            File(linkedMic).existsSync();
+        final srcPath = hasLinkedMic ? linkedMic : cameraPaths[i];
+        final srcOffset = hasLinkedMic
+            ? ((cameraMicOffsetsSec != null && i < cameraMicOffsetsSec.length)
+                ? cameraMicOffsetsSec[i]
+                : (i < cameraOffsetsSec.length ? cameraOffsetsSec[i] : 0.0))
+            : (i < cameraOffsetsSec.length ? cameraOffsetsSec[i] : 0.0);
 
-      final pcm = await _extractMonoPcmSamples(
-        srcPath,
-        sampleRate: sr,
-        maxSec: safeTotal + 10.0,
-      );
-      if (pcm.length < winSamples * 4) continue;
+        final pcm = await _extractMonoPcmSamples(
+          srcPath,
+          sampleRate: sr,
+          maxSec: safeTotal + 10.0,
+        );
+        if (pcm.length < winSamples * 4) continue;
 
-      final nBins = pcm.length ~/ winSamples;
-      final rms = Float64List(nBins);
-      final nonZero = <double>[];
-      for (int b = 0; b < nBins; b++) {
-        double acc = 0.0;
-        final base = b * winSamples;
-        for (int j = 0; j < winSamples; j++) {
-          final v = pcm[base + j];
-          acc += v * v;
+        final nBins = pcm.length ~/ winSamples;
+        final rms = Float64List(nBins);
+        final nonZero = <double>[];
+        for (int b = 0; b < nBins; b++) {
+          double acc = 0.0;
+          final base = b * winSamples;
+          for (int j = 0; j < winSamples; j++) {
+            final v = pcm[base + j];
+            acc += v * v;
+          }
+          final val = math.sqrt(acc / winSamples);
+          rms[b] = val;
+          if (val > 0.003) nonZero.add(val);
         }
-        final val = math.sqrt(acc / winSamples);
-        rms[b] = val;
-        if (val > 0.003) nonZero.add(val);
-      }
 
-      if (nonZero.length < 5) continue;
-      hasUsableAudio[i] = true;
-      nonZero.sort();
-      final p90 = nonZero[(nonZero.length * 0.90)
-              .floor()
-              .clamp(0, nonZero.length - 1)]
-          .clamp(0.01, 1.0);
-      final offBins = (srcOffset / stepSec).round();
+        if (nonZero.length < 5) continue;
+        hasUsableAudio[i] = true;
+        nonZero.sort();
+        final p90 = nonZero[(nonZero.length * 0.90)
+                .floor()
+                .clamp(0, nonZero.length - 1)]
+            .clamp(0.01, 1.0);
+        final offBins = (srcOffset / stepSec).round();
 
-      for (int b = 0; b < nBins; b++) {
-        final dst = b + offBins;
-        if (dst >= 0 && dst < totalBins) {
-          audioEnvs[i][dst] = (rms[b] / p90).clamp(0.0, 2.0);
+        for (int b = 0; b < nBins; b++) {
+          final dst = b + offBins;
+          if (dst >= 0 && dst < totalBins) {
+            audioEnvs[i][dst] = (rms[b] / p90).clamp(0.0, 2.0);
+          }
         }
       }
     }
@@ -7146,18 +7153,21 @@ class FFmpegService {
       }
     }
 
-    // 3. Extract Offline Visual Face/Mouth/Gesture Motion if Hybrid mode is ON (or audio missing)
+    // 3. Extract Offline Visual Face/Mouth/Gesture Motion if Lip-Sync / Hybrid mode is ON (or audio missing)
     List<Float64List>? visualEnvs;
     bool hasUsableVisual = false;
-    if ((useVisualMotion || audibleCount < 2 || audioIsIdenticalRoomBleed) &&
-        gridProxyPath != null &&
-        File(gridProxyPath).existsSync()) {
+    if ((lipSyncOnly ||
+            useVisualMotion ||
+            audibleCount < 2 ||
+            audioIsIdenticalRoomBleed) &&
+        hasGridProxy) {
       onProgress?.call(0.64);
       visualEnvs = await _extractMultiCamVisualMotionEnvelopes(
         gridProxyPath: gridProxyPath,
         camCount: camCount,
         totalBins: totalBins,
         stepSec: stepSec,
+        lipSyncOnly: lipSyncOnly,
       );
       for (final env in visualEnvs) {
         if (env.any((v) => v > 0.25)) {
@@ -7191,9 +7201,11 @@ class FFmpegService {
     }
 
     // 4. Fuse Audio + Visual Motion Intelligently!
-    final double audioWeight = (audibleCount >= 2 && !audioIsIdenticalRoomBleed)
-        ? (hasUsableVisual && useVisualMotion ? 0.75 : 1.0)
-        : (hasUsableVisual ? 0.20 : 1.0);
+    final double audioWeight = (lipSyncOnly && hasUsableVisual)
+        ? 0.0
+        : (audibleCount >= 2 && !audioIsIdenticalRoomBleed)
+            ? (hasUsableVisual && useVisualMotion ? 0.75 : 1.0)
+            : (hasUsableVisual ? 0.20 : 1.0);
     final double visualWeight = hasUsableVisual ? (1.0 - audioWeight) : 0.0;
 
     final fusedEnvs = List<Float64List>.generate(camCount, (ci) {
@@ -7232,7 +7244,7 @@ class FFmpegService {
         <({double startSec, double endSec, int camIndex, String reason})>[];
     int activeCam = 0;
     String activeReason = visualWeight > 0.5
-        ? 'Face/Motion Speaker'
+        ? (lipSyncOnly ? 'Lip-Sync Speaker' : 'Face/Motion Speaker')
         : (visualWeight > 0.0 ? 'Hybrid Mic+Face' : 'Active Mic');
     int segStartBin = 0;
     int candidateCam = 0;
@@ -7266,7 +7278,7 @@ class FFmpegService {
             (activeCam == wideCameraIndex || bestLvl >= curLvl * switchRatio)) {
           desiredCam = loudestCam;
           desiredReason = visualWeight > 0.5
-              ? 'Visual Speaker Motion'
+              ? (lipSyncOnly ? 'Lip-Sync Speaker' : 'Visual Speaker Motion')
               : (visualWeight > 0.0 ? 'Hybrid Mic + Face' : 'Active Speaker Mic');
         }
       }
