@@ -18,6 +18,7 @@ import '../models/audio_spectrum_presets.dart';
 import '../models/video_effect_presets.dart';
 import '../services/ffmpeg_service.dart';
 import '../services/stock_video_service.dart';
+import '../services/pro_studio_service.dart';
 import '../services/text_motion_engine.dart';
 import '../services/sticker_renderer.dart';
 import '../services/audio_spectrum_service.dart';
@@ -38,6 +39,7 @@ import '../widgets/text_motion_browser.dart';
 import '../widgets/stickers_studio_card.dart';
 import '../widgets/audio_spectrum_card.dart';
 import '../widgets/video_effects_card.dart';
+import '../widgets/pro_studio_panel.dart';
 import '../widgets/online_ai_video_card.dart';
 import '../widgets/hyperframes_card.dart';
 import '../widgets/sfx_studio_card.dart';
@@ -930,6 +932,9 @@ class _HomeScreenState extends State<HomeScreen>
 
   String? _replaceAudioPath;
   final Set<String> _spectrumAnalysisRequested = {};
+  bool _proxyModeEnabled = false;
+  final Map<String, String> _proxyOriginalByClipId = {};
+  final Map<String, String> _proxyPathByClipId = {};
 
   bool get _isAnyBusy => _isProcessing || _isCaptioning || _isDownloadingFonts;
 
@@ -3960,6 +3965,7 @@ class _HomeScreenState extends State<HomeScreen>
     SfxService.cancelActiveTask();
     OfflineAiService.cancelActiveTask();
     StockVideoService.cancelDownload();
+    ProStudioService.cancelActiveTask();
     OnlineAiVideoService.cancelActiveGeneration();
     _autosaveTimer?.cancel();
     _statusAutoHideTimer?.cancel();
@@ -13445,6 +13451,17 @@ class _HomeScreenState extends State<HomeScreen>
     if (_isProcessing || activeClip == null) return null;
     final ioRange = exportInOutOnly ? _resolvedInOutRange() : null;
 
+    // Pro Proxy Workflow Guarantee: ALWAYS export from original full-resolution 4K/HD source files!
+    final bool swappedFromProxies = _proxyModeEnabled;
+    if (swappedFromProxies) {
+      for (final c in _clips) {
+        final orig = _proxyOriginalByClipId[c.id];
+        if (orig != null && File(orig).existsSync()) {
+          c.path = orig;
+        }
+      }
+    }
+
     if (ioRange != null && _clips.length == 1) {
       final ovStart = math.max(activeClip.startSec, ioRange.start);
       final ovEnd = math.min(activeClip.endSec, ioRange.end);
@@ -13810,6 +13827,14 @@ class _HomeScreenState extends State<HomeScreen>
           tempStitchDir.deleteSync(recursive: true);
         }
       } catch (_) {}
+      if (swappedFromProxies && _proxyModeEnabled) {
+        for (final c in _clips) {
+          final prx = _proxyPathByClipId[c.id];
+          if (prx != null && File(prx).existsSync()) {
+            c.path = prx;
+          }
+        }
+      }
       if (mounted && myTaskToken == _activeTaskToken) {
         setState(() {
           _isProcessing = false;
@@ -14789,6 +14814,7 @@ class _HomeScreenState extends State<HomeScreen>
     SfxService.cancelActiveTask();
     OfflineAiService.cancelActiveTask();
     StockVideoService.cancelDownload();
+    ProStudioService.cancelActiveTask();
     OnlineAiVideoService.cancelActiveGeneration();
     StudioFontManager.cancelFontDownload();
     if (_isCancellingTask) {
@@ -23917,10 +23943,304 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
+  void _applyMotionTrackToSelectedLayer(
+    List<({double timeSec, double x, double y})> trackPoints,
+  ) {
+    final layer = _selectedLayer;
+    if (layer == null || trackPoints.isEmpty) return;
+    _pushHistory();
+    final fx = EffectsStore.of(layer.id);
+    final st = _layerStyles.putIfAbsent(layer.id, () => LayerStyle());
+    final clipOffset = (_selectedClip ?? _activePreviewClip)?.startSec ?? 0.0;
+    fx.keyframes.clear();
+    fx.easing = 'linear';
+    for (final pt in trackPoints) {
+      final globalT = double.parse((clipOffset + pt.timeSec).toStringAsFixed(2));
+      if (globalT < layer.startSec - 0.1 || globalT > layer.endSec + 0.1) continue;
+      fx.keyframes.add(KeyframePoint(
+        timeSec: globalT,
+        scale: st.scale,
+        rotation: st.rotation,
+        xPos: pt.x,
+        yPos: pt.y,
+        opacity: st.opacity,
+        blur: fx.blurStrength,
+        maskSize: fx.maskSize,
+        maskX: fx.maskX,
+        maskY: fx.maskY,
+        maskRadius: fx.maskRadius,
+      ));
+    }
+    if (fx.keyframes.isNotEmpty) {
+      layer.xPos = fx.keyframes.first.xPos;
+      layer.yPos = fx.keyframes.first.yPos;
+      layer.position = 'custom';
+    }
+    setState(() {
+      _statusMessage =
+          'Attached ${fx.keyframes.length} Motion Track keyframes to "${layer.name}"!';
+      _showStatusCard = true;
+    });
+  }
+
+  void _applyDetectedScenes(
+    List<double> sceneSecs, {
+    required bool splitClips,
+  }) {
+    final activeClip = _selectedClip ?? _activePreviewClip;
+    if (activeClip == null || sceneSecs.isEmpty) return;
+    _pushHistory();
+
+    if (!splitClips) {
+      setState(() {
+        for (int i = 0; i < sceneSecs.length; i++) {
+          final tGlobal = activeClip.startSec + sceneSecs[i];
+          if (tGlobal >= activeClip.endSec - 0.1) continue;
+          _markers.add(TimelineMarker(
+            id: 'scn_${DateTime.now().microsecondsSinceEpoch}_$i',
+            timeSec: tGlobal,
+            label: 'Scene ${i + 2}',
+            note: 'Auto-detected scene cut',
+            colorHex: '#06B6D4',
+          ));
+        }
+        _markers.sort((a, b) => a.timeSec.compareTo(b.timeSec));
+        _statusMessage = 'Added ${sceneSecs.length} Scene Markers on Timeline!';
+        _showStatusCard = true;
+      });
+      return;
+    }
+
+    // Non-destructive Auto-Split V1 Clip at every detected scene timestamp!
+    final clipIdx = _clips.indexWhere((c) => c.id == activeClip.id);
+    if (clipIdx == -1) return;
+    final sp = activeClip.speed > 0.05 ? activeClip.speed : 1.0;
+    final validLocalCuts = sceneSecs
+        .where((s) => s > 0.3 && s < activeClip.durationSec - 0.3)
+        .toList()
+      ..sort();
+    if (validLocalCuts.isEmpty) {
+      _setStatus('No scene cuts inside the active clip duration.');
+      return;
+    }
+
+    final boundaries = <double>[0.0, ...validLocalCuts, activeClip.durationSec];
+    final newClips = <VideoClipItem>[];
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    for (int i = 0; i < boundaries.length - 1; i++) {
+      final segStart = boundaries[i];
+      final segDur = boundaries[i + 1] - segStart;
+      if (segDur < 0.15) continue;
+      newClips.add(VideoClipItem(
+        id: i == 0 ? activeClip.id : 'scn_${stamp}_$i',
+        path: activeClip.path,
+        name: '${p.basenameWithoutExtension(activeClip.name)}_S${i + 1}',
+        startSec: activeClip.startSec + segStart,
+        trimStartSec: activeClip.trimStartSec + (segStart * sp),
+        durationSec: segDur,
+        sourceDurationSec: activeClip.sourceDurationSec,
+        hasAudio: activeClip.hasAudio,
+        isAudioLinked: activeClip.isAudioLinked,
+        isAudioMuted: activeClip.isAudioMuted,
+        scale: activeClip.scale,
+        rotation: activeClip.rotation,
+        xPos: activeClip.xPos,
+        yPos: activeClip.yPos,
+        opacity: activeClip.opacity,
+        volume: activeClip.volume,
+        speed: activeClip.speed,
+        fadeInSec: i == 0 ? activeClip.fadeInSec : 0.0,
+        fadeOutSec: i == boundaries.length - 2 ? activeClip.fadeOutSec : 0.0,
+      ));
+    }
+
+    setState(() {
+      _clips.removeAt(clipIdx);
+      _clips.insertAll(clipIdx, newClips);
+      _statusMessage =
+          'Auto-Split "${activeClip.name}" into ${newClips.length} Scene Clips! (Ctrl+Z Undo)';
+      _showStatusCard = true;
+    });
+  }
+
+  Future<void> _generateProxiesForTimeline({required int proxyHeight}) async {
+    if (_isAnyBusy || _clips.isEmpty) return;
+    final videoClips = _clips.where((c) => !_isImageClip(c)).toList();
+    if (videoClips.isEmpty) {
+      _setStatus('No video clips on V1 to generate proxies for.');
+      return;
+    }
+    setState(() {
+      _isProcessing = true;
+      _progress = 0.05;
+      _statusMessage = 'Generating fast ${proxyHeight}p proxies for ${videoClips.length} clip(s)...';
+      _showStatusCard = true;
+    });
+    _syncSpinner();
+
+    try {
+      for (int i = 0; i < videoClips.length; i++) {
+        final c = videoClips[i];
+        final origPath = _proxyOriginalByClipId[c.id] ?? c.path;
+        if (!File(origPath).existsSync()) continue;
+        _proxyOriginalByClipId[c.id] = origPath;
+        final prxPath = await ProStudioService.generateProxyVideo(
+          origPath,
+          proxyHeight: proxyHeight,
+          onStatus: (m) {
+            if (mounted) {
+              setState(() => _statusMessage = '[${i + 1}/${videoClips.length}] $m');
+            }
+          },
+          onProgress: (v) {
+            if (mounted) {
+              final total = ((i + v) / videoClips.length).clamp(0.05, 0.99).toDouble();
+              setState(() => _progress = total);
+            }
+          },
+        );
+        _proxyPathByClipId[c.id] = prxPath;
+      }
+      if (!mounted) return;
+      setState(() => _isProcessing = false);
+      _syncSpinner();
+      await _toggleProxyMode(true);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _isProcessing = false;
+          _statusMessage = ProStudioService.isCancelRequested
+              ? 'Proxy build cancelled.'
+              : 'Proxy Error: $e';
+        });
+        _syncSpinner();
+      }
+    }
+  }
+
+  Future<void> _toggleProxyMode(bool enabled) async {
+    if (_clips.isEmpty) return;
+    int swapped = 0;
+    for (final c in _clips) {
+      final target = enabled
+          ? _proxyPathByClipId[c.id]
+          : _proxyOriginalByClipId[c.id];
+      if (target != null && File(target).existsSync()) {
+        c.path = target;
+        swapped++;
+      }
+    }
+    setState(() {
+      _proxyModeEnabled = enabled && swapped > 0;
+      _statusMessage = _proxyModeEnabled
+          ? 'Proxy Mode ON ($swapped clips lag-free • Export always uses ORIGINAL 4K!)'
+          : 'Proxy Mode OFF (Viewing original full-resolution clips)';
+      _showStatusCard = true;
+    });
+    final cur = _activePreviewClip;
+    if (cur != null && File(cur.path).existsSync()) {
+      await _loadPreview(cur.path, autoPlay: false, clipId: cur.id);
+    }
+  }
+
+  void _clearProxyCache() {
+    if (_proxyModeEnabled) {
+      _toggleProxyMode(false);
+    }
+    final count = ProStudioService.clearProxyCache();
+    setState(() {
+      _proxyPathByClipId.clear();
+      _proxyOriginalByClipId.clear();
+      _proxyModeEnabled = false;
+      _statusMessage = 'Cleared $count cached proxy file(s).';
+      _showStatusCard = true;
+    });
+  }
+
+  Future<void> _runBatchMultiRatioExport({
+    required List<String> ratios,
+    required int targetHeight,
+  }) async {
+    if (_isProcessing || _clips.isEmpty || ratios.isEmpty) return;
+    final origRatio = _aspectRatioMode;
+    final origFit = _aspectFitMode;
+    final exported = <String>[];
+    for (int i = 0; i < ratios.length; i++) {
+      final r = ratios[i];
+      final fitMode = r == '9:16' ? 'blur' : 'fit';
+      final out = await _executeSingleExportJob(
+        targetHeight: targetHeight,
+        chosenRatio: r,
+        chosenFit: fitMode,
+        exportInOutOnly: false,
+        queuePrefix: '[${i + 1}/${ratios.length} $r] ',
+      );
+      if (out != null) exported.add(p.basename(out));
+      if (FFmpegService.isCancelRequested || !mounted) break;
+    }
+    if (mounted) {
+      setState(() {
+        _aspectRatioMode = origRatio;
+        _aspectFitMode = origFit;
+        _statusMessage = exported.isEmpty
+            ? 'Multi-Ratio Batch Export cancelled.'
+            : 'Batch Exported ${exported.length} formats: ${exported.join(" • ")}';
+        _showStatusCard = true;
+      });
+    }
+  }
+
   Widget _buildProTab(bool hasVideos) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        ProStudioPanel(
+          isProcessing: _isAnyBusy,
+          hasVideos: hasVideos,
+          activeVideoPath: _activePreviewClip?.path,
+          activeVideoName: _activePreviewClip?.name ?? _activeSequenceName,
+          currentSec: _currentSec,
+          aspectRatioMode: _aspectRatioMode,
+          clips: _clips,
+          markers: _markers,
+          captions: _captions,
+          selectedLayer: _selectedLayer,
+          proxyModeEnabled: _proxyModeEnabled,
+          proxiedClipsCount: _proxyPathByClipId.length,
+          onStatusUpdate: (busy, status, prog) {
+            setState(() {
+              _isProcessing = busy;
+              _statusMessage = status;
+              _progress = prog;
+              _showStatusCard = true;
+            });
+            _syncSpinner();
+          },
+          onVideoOutputReady: (outPath, {required replaceActiveClip}) async {
+            final cur = _selectedClip ?? _activePreviewClip;
+            if (replaceActiveClip && cur != null) {
+              await _replaceClipInTimeline(cur, outPath, autoPlay: true);
+            } else {
+              await _addMediaToTimeline(outPath, autoPlay: true);
+            }
+          },
+          onThumbnailSaved: (imgPath) {
+            _addFileToMediaPool(imgPath);
+            setState(() {
+              _lastOutputPath = imgPath;
+              _statusMessage =
+                  'HD Thumbnail Saved: ${p.basename(imgPath)} (Added to Media Pool!)';
+              _showStatusCard = true;
+            });
+          },
+          onApplyMotionTrackToSelectedLayer: _applyMotionTrackToSelectedLayer,
+          onApplyDetectedScenes: _applyDetectedScenes,
+          onGenerateProxies: _generateProxiesForTimeline,
+          onToggleProxyMode: _toggleProxyMode,
+          onClearProxyCache: _clearProxyCache,
+          onBatchMultiRatioExport: _runBatchMultiRatioExport,
+        ),
+        const SizedBox(height: 6),
         _buildToolCard(
           'Export Presets & Compress',
           Column(

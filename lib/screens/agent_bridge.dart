@@ -2409,6 +2409,126 @@ $transcriptLines'''
                 );
               })),
       AgentTool(
+          'pro_speed_ramp',
+          'Apply Pro Velocity Speed Ramping to active video clip! args {preset?: hero|bullet|montage|jump_in|slow_out|flash_burst, keep_audio?: true, replace?: true}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final out = await ProStudioService.applySpeedRamp(
+                  clip.path,
+                  presetId: ns(a['preset'], 'hero'),
+                  keepAudio: nb(a['keep_audio'], true),
+                  onStatus: _setStatus,
+                );
+                if (nb(a['replace'], true)) {
+                  await _replaceClipInTimeline(clip, out, autoPlay: true);
+                } else {
+                  await _addMediaToTimeline(out, autoPlay: true);
+                }
+              })),
+      AgentTool(
+          'pro_optical_flow_slowmo',
+          'Render smooth 60fps Optical Flow / AI Slow-Motion on active video clip! args {speed?: 0.5|0.25|1.0, fps?: 60|120, optical_flow?: true}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final out = await ProStudioService.applyOpticalFlowSlowMo(
+                  clip.path,
+                  speed: n(a['speed'], 0.5).clamp(0.25, 1.0),
+                  targetFps: ni(a['fps'], 60).clamp(30, 120),
+                  opticalFlow: nb(a['optical_flow'], true),
+                  onStatus: _setStatus,
+                );
+                await _replaceClipInTimeline(clip, out, autoPlay: true);
+              })),
+      AgentTool(
+          'pro_upscale_denoise',
+          'Upscale & denoise low-light/soft video to crisp 1080p, 2K, or 4K! args {height?: 1080|1440|2160, denoise?: off|light|medium|strong, sharpen?: 0.65}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final out = await ProStudioService.upscaleAndDenoise(
+                  clip.path,
+                  targetHeight: ni(a['height'], 1080).clamp(720, 2160),
+                  denoiseLevel: ns(a['denoise'], 'medium'),
+                  sharpenStrength: n(a['sharpen'], 0.65).clamp(0.0, 1.5),
+                  onStatus: _setStatus,
+                );
+                await _replaceClipInTimeline(clip, out, autoPlay: true);
+              })),
+      AgentTool(
+          'pro_censor_blur',
+          'Blur, pixel-mosaic, or black-bar a face, license plate, or logo region on active clip! args {mode?: blur|mosaic|black_bar, x?: 0.5, y?: 0.36, w?: 0.22, h?: 0.22, start?, end?}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final out = await ProStudioService.applyCensorRegion(
+                  clip.path,
+                  mode: ns(a['mode'], 'blur'),
+                  xNorm: n(a['x'], 0.5).clamp(0.05, 0.95),
+                  yNorm: n(a['y'], 0.36).clamp(0.05, 0.95),
+                  wNorm: n(a['w'], 0.22).clamp(0.05, 0.85),
+                  hNorm: n(a['h'], 0.22).clamp(0.05, 0.85),
+                  startSec: a['start'] != null ? n(a['start']) : null,
+                  endSec: a['end'] != null ? n(a['end']) : null,
+                  onStatus: _setStatus,
+                );
+                await _replaceClipInTimeline(clip, out, autoPlay: true);
+              })),
+      AgentTool(
+          'pro_master_audio',
+          'Master clip audio with 10-Band EQ, Compressor, De-Esser & YouTube -14 LUFS Loudness Normalization (lossless video copy)! args {preset?: youtube_podcast|radio_deep|vocal_presence|music_master|bass_boost, lufs?: -14}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final out = await ProStudioService.masterVideoAudio(
+                  clip.path,
+                  presetId: ns(a['preset'], 'youtube_podcast'),
+                  targetLufs: n(a['lufs'], -14.0).clamp(-24.0, -8.0),
+                  onStatus: _setStatus,
+                );
+                await _replaceClipInTimeline(clip, out, autoPlay: true);
+              })),
+      AgentTool(
+          'pro_detect_scenes',
+          'Auto-detect scene cuts in active video clip and either add Timeline Markers or Auto-Split V1! args {threshold?: 0.35, split_clips?: false}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final cuts = await ProStudioService.detectScenes(
+                  clip.path,
+                  threshold: n(a['threshold'], 0.35).clamp(0.10, 0.80),
+                  onStatus: _setStatus,
+                );
+                if (cuts.isEmpty) {
+                  _setStatus('No major scene cuts detected.');
+                  return;
+                }
+                _applyDetectedScenes(cuts, splitClips: nb(a['split_clips'], false));
+              })),
+      AgentTool(
+          'pro_reverse_or_loop',
+          'Reverse video, create a Boomerang bounce, or Seamless Crossfade Loop! args {mode?: reverse|boomerang|seamless_loop, cycles?: 2, reverse_audio?: true}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final out = await ProStudioService.createReverseOrLoop(
+                  clip.path,
+                  mode: ns(a['mode'], 'reverse'),
+                  includeAudio: nb(a['reverse_audio'], true),
+                  loopCount: ni(a['cycles'], 2).clamp(1, 6),
+                  onStatus: _setStatus,
+                );
+                await _replaceClipInTimeline(clip, out, autoPlay: true);
+              })),
+      AgentTool(
+          'pro_generate_chapters',
+          'Generate YouTube Timestamp Chapters & Description from Markers, Clips, or Captions!',
+          (a) async {
+            final txt = ProStudioService.generateYoutubeChaptersAndDescription(
+              markers: _markers,
+              captions: _captions,
+              clips: _clips,
+              projectTitle: _activePreviewClip?.name ?? _activeSequenceName,
+            );
+            await Clipboard.setData(ClipboardData(text: txt));
+            _setStatus('Generated & copied YouTube Chapters to Clipboard!');
+            return txt;
+          }),
+      AgentTool(
           'generate_ai_video',
           'Generate an AI Video ONLINE using free open-source cloud models (Wan 2.1, LTX-Video, CogVideoX, HunyuanVideo, or Instant Online AI Cinema — ZERO local PC GPU load!) and add to V1 or V2! args {prompt, model?: auto|ltx_video|wan21|cogvideox|hunyuan|hf_router|online_cinema, ratio?: 16:9|9:16|1:1, duration?: 5, target?: v1|v2, motion?: zoom_in|zoom_out|pan_left|pan_right|drone_rise}',
           (a) => done(() async {
