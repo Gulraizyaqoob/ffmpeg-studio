@@ -283,7 +283,7 @@ const List<({String label, String prompt, IconData icon})> _kQuickChipsUr = [
   ),
   (
     label: 'قرآن ویڈیو (50 تھیمز)',
-    prompt: 'صبر کے موضوع پر قرآنی آیات تلاش کرو اور مدینہ تھیم کے ساتھ لفظ بہ لفظ سنہری ہائی لائٹ والی ویڈیو بناؤ',
+    prompt: 'صبر کے موضوع پر مدینہ تھیم کے ساتھ لفظ بہ لفظ سنہری ہائی لائٹ والی قرآنی ویڈیو بنا دو',
     icon: Icons.auto_awesome,
   ),
   (
@@ -1144,9 +1144,9 @@ class _AgentPanelState extends State<AgentPanel> {
                         final nw =
                             (w - d.delta.dx).clamp(320.0, x + w).toDouble();
                         _pos = Offset(x + w - nw, y);
-                        _size = Size(
+                          _size = Size(
                           nw,
-                          (h + d.delta.dy).clamp(320.0, screen.height - 24),
+                          (h + d.delta.dy).clamp(320.0, screen.height - 24).toDouble(),
                         );
                       }),
                       child: const Padding(
