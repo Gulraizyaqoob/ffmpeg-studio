@@ -30,7 +30,7 @@ Analyze this chronological video transcript to find mistakes to cut out:
 ${removeFillers ? '2. FILLERS: Mark standalone filler-only segments (like "um", "uh", "اُم", "آہ", false throat-clearing starts) that carry no real meaning.' : ''}
 Be conservative: NEVER delete unique meaningful content. If there are no retakes/fillers, return empty [].
 
-Return ONLY JSON:
+Return ONLY a JSON object:
 {"cuts":[{"start":12.40,"end":15.10,"reason":"repeated take"}]}
 
 TRANSCRIPT:
@@ -45,19 +45,12 @@ $numbered'''
       },
     });
 
-    var s = raw.trim();
-    if (s.startsWith('```')) {
-      s = s
-          .replaceFirst(RegExp(r'^```(?:json)?\s*'), '')
-          .replaceFirst(RegExp(r'\s*```$'), '');
-    }
-    final decoded = jsonDecode(s) as Map<String, dynamic>;
-    final list = (decoded['cuts'] as List?) ?? const [];
+    final list = AgentJson.decodeList(raw, const ['cuts', 'ranges', 'retakes', 'items']);
     final ranges = <({double start, double end})>[];
     for (final item in list) {
       if (item is Map) {
-        final a = (item['start'] as num?)?.toDouble() ?? -1;
-        final b = (item['end'] as num?)?.toDouble() ?? -1;
+        final a = double.tryParse('${item['start'] ?? -1}') ?? -1.0;
+        final b = double.tryParse('${item['end'] ?? -1}') ?? -1.0;
         if (a >= 0 && b - a >= 0.25) {
           ranges.add((start: a, end: b));
         }
@@ -84,7 +77,9 @@ $numbered'''
     int sampleCount = 8,
     String lang = 'ur',
   }) async {
-    final clip = _selectedClip ?? _activePreviewClip ?? (_clips.isNotEmpty ? _clips.first : null);
+    final clip = _selectedClip ??
+        _activePreviewClip ??
+        (_clips.isNotEmpty ? _clips.first : null);
     if (clip == null) throw Exception('Add a video clip on V1 timeline first.');
 
     final res = await AgentVisionThumbService.analyzeVideoScenes(
@@ -118,7 +113,8 @@ $numbered'''
 
     final sb = StringBuffer();
     sb.writeln(res.summary);
-    sb.writeln('Best thumbnail frame: ${(clip.startSec + res.bestThumbSec).toStringAsFixed(1)}s');
+    sb.writeln(
+        'Best thumbnail frame: ${(clip.startSec + res.bestThumbSec).toStringAsFixed(1)}s');
     for (final sc in res.scenes) {
       sb.writeln('• ${sc.sec.toStringAsFixed(1)}s [${sc.score}/10]: ${sc.desc}');
     }
@@ -131,15 +127,18 @@ $numbered'''
       sb.writeln(
           'Detected ${res.badRanges.length} weak/blurry range(s): ${res.badRanges.map((r) => '${r.start.toStringAsFixed(1)}-${r.end.toStringAsFixed(1)}s').join(', ')}');
     }
-    _setStatus('Vision analysis complete (${res.scenes.length} keyframes inspected).');
+    _setStatus(
+        'Vision analysis complete (${res.scenes.length} keyframes inspected).');
     return sb.toString().trim();
   }
 
   /// Helper that drops a subtle synthesized transition whoosh SFX at [atSec] on A2.
   Future<void> _dropSubtleTransitionSfx(double atSec, int idx) async {
     final home = Platform.environment['USERPROFILE'] ?? Directory.systemTemp.path;
-    final dir = await Directory('$home/Downloads/agent_sfx').create(recursive: true);
-    final out = '${dir.path}/polish_whoosh_${DateTime.now().millisecondsSinceEpoch}_$idx.wav';
+    final dir =
+        await Directory('$home/Downloads/agent_sfx').create(recursive: true);
+    final out =
+        '${dir.path}/polish_whoosh_${DateTime.now().millisecondsSinceEpoch}_$idx.wav';
     final r = await Process.run(FFmpegService.ffmpegPath, [
       '-y',
       '-f',
@@ -155,13 +154,14 @@ $numbered'''
     if (r.exitCode != 0 || !File(out).existsSync()) return;
     _addFileToMediaPool(out, silent: true);
     final lid = 'sfx_polish_${DateTime.now().microsecondsSinceEpoch}_$idx';
+    final start = atSec.clamp(0.0, 99999.0).toDouble();
     final layer = TimelineLayer(
       id: lid,
       type: 'audio',
       name: 'Whoosh SFX',
       content: out,
-      startSec: atSec.clamp(0.0, 99999.0),
-      endSec: atSec.clamp(0.0, 99999.0) + 0.55,
+      startSec: start,
+      endSec: start + 0.55,
       position: 'a2',
       trackLane: 1,
     )..sourceDurationSec = 0.55;
@@ -172,8 +172,6 @@ $numbered'''
   }
 
   /// Feature #3: 1-Prompt Autonomous Full Video Polish!
-  /// Runs Noise Cleanup -> Silence Jump-Cut -> C1 Captions -> Retake Removal ->
-  /// Caption Preset + Auto Color -> Smart B-Rolls on V2 + Synced Transition SFX!
   Future<String> _agentFullVideoPolish({
     bool cleanAudio = true,
     bool removeSilence = true,
@@ -185,7 +183,6 @@ $numbered'''
     if (_clips.isEmpty) throw Exception('Add a video on V1 timeline first.');
     final stepsDone = <String>[];
 
-    // 1. Clean voice noise
     if (cleanAudio && !FFmpegService.isCancelRequested) {
       final clip = _selectedClip ?? _activePreviewClip ?? _clips.first;
       _setStatus('Full Polish (1/6): Cleaning background voice noise...');
@@ -200,14 +197,12 @@ $numbered'''
       } catch (_) {}
     }
 
-    // 2. Silence Jump-Cut
     if (removeSilence && !FFmpegService.isCancelRequested) {
       _setStatus('Full Polish (2/6): Removing silent pauses...');
       await _handleAutoRemoveSilence();
       stepsDone.add('Silent pauses cut');
     }
 
-    // 3. Generate C1 Captions + Retake Cutter
     if (!FFmpegService.isCancelRequested) {
       _setStatus('Full Polish (3/6): Generating C1 captions...');
       await _ensureTranscriptForAutoBRoll();
@@ -223,7 +218,6 @@ $numbered'''
       }
     }
 
-    // 4. Caption Preset + Auto Color Enhance
     if (!FFmpegService.isCancelRequested) {
       _setStatus('Full Polish (5/6): Enhancing color & styling captions...');
       if (_captions.isNotEmpty) {
@@ -233,12 +227,12 @@ $numbered'''
       stepsDone.add('Color & "$captionPreset" captions styled');
     }
 
-    // 5. Smart B-Rolls + Synced Whoosh SFX
-    if (brollCount > 0 && _captions.isNotEmpty && !FFmpegService.isCancelRequested) {
+    if (brollCount > 0 &&
+        _captions.isNotEmpty &&
+        !FFmpegService.isCancelRequested) {
       _setStatus('Full Polish (6/6): Building $brollCount Smart B-Rolls & SFX...');
       final beforeLayers = _layers.length;
-      final brollTool =
-          _agentTools().firstWhere((t) => t.name == 'auto_broll');
+      final brollTool = _agentTools().firstWhere((t) => t.name == 'auto_broll');
       await brollTool.run({'mode': 'mix', 'count': brollCount, 'ken_burns': true});
       final newBrolls = _layers
           .skip(beforeLayers)
@@ -258,9 +252,50 @@ $numbered'''
     return summary;
   }
 
+  Future<String> _generateSceneVoiceoverResilient({
+    required String text,
+    required String voiceId,
+    required String workDirPath,
+    required int sceneIndex,
+  }) async {
+    final cleanText = text
+        .replaceAll(RegExp(r'[*_#`~<>]'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        final pth = await AiToolsService.generateEdgeVoiceover(
+          text: cleanText,
+          voiceId: voiceId,
+        );
+        if (File(pth).existsSync() && File(pth).lengthSync() > 400) {
+          return pth;
+        }
+      } catch (_) {
+        if (attempt == 0) {
+          await Future<void>.delayed(const Duration(milliseconds: 800));
+        }
+      }
+    }
+    // Offline fallback: generate silent audio matching natural reading duration
+    final estDur =
+        (cleanText.split(' ').length * 0.48).clamp(3.0, 14.0).toDouble();
+    final silentWav = '$workDirPath/vo_fallback_$sceneIndex.wav';
+    await Process.run(FFmpegService.ffmpegPath, [
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'anullsrc=r=44100:cl=stereo',
+      '-t',
+      estDur.toStringAsFixed(2),
+      silentWav,
+    ]);
+    return silentWav;
+  }
+
   /// Feature #4: Zero-Footage Topic-to-Full-Video Documentary / Reel Maker!
-  /// Writes script -> generates neural voiceover per scene -> fetches HD Stock (with Ken Burns)
-  /// & HyperFrames motion cards -> builds V1 scenes with Dissolve transitions + editable C1 captions + SFX!
+  /// Fault-tolerant across JSON shapes, Edge TTS hiccups, and stock image downloads!
   Future<String> _agentTopicToVideo({
     required String topic,
     int sceneCount = 5,
@@ -288,10 +323,10 @@ $numbered'''
 Write a captivating $count-scene short documentary / viral video script on: "$cleanTopic".
 $langRule
 Each scene `narration` should be 1-2 punchy sentences (8-18 words).
-For visuals, set most scenes to `kind`: "stock" with a clear 2-4 word English photographic `query` (e.g. "ancient islamic library", "honeybee macro flower"), and 1-2 key fact scenes to `kind`: "hyperframes" with English `title`, `subtitle`, `stat` (e.g. "100%"), and `template` (callout_card|stat_counter|quote_box).
+For visuals, set `kind`: "stock" with a simple 1-3 word English noun photographic `query` (e.g. "honeybee flower", "beehive honeycomb", "ancient library"), and 1 key fact scene to `kind`: "hyperframes" with crisp English `title`, `subtitle`, `stat` (e.g. "100%"), and `template` (callout_card|stat_counter|quote_box).
 
-Return ONLY JSON:
-{"scenes":[{"narration":"...","kind":"stock","query":"cinematic mountain sunrise","template":"callout_card","title":"Key Fact","subtitle":"","stat":"99%"}]}'''
+Return ONLY a JSON object:
+{"scenes":[{"narration":"...","kind":"stock","query":"honeybee flower","template":"callout_card","title":"Amazing Fact","subtitle":"","stat":"99%"}]}'''
             }
           ]
         }
@@ -302,15 +337,13 @@ Return ONLY JSON:
       },
     });
 
-    var s = scriptRaw.trim();
-    if (s.startsWith('```')) {
-      s = s
-          .replaceFirst(RegExp(r'^```(?:json)?\s*'), '')
-          .replaceFirst(RegExp(r'\s*```$'), '');
+    final scenes = AgentJson.decodeList(
+      scriptRaw,
+      const ['scenes', 'script', 'items', 'parts'],
+    ).take(count).toList();
+    if (scenes.isEmpty) {
+      throw Exception('Could not generate video script for "$cleanTopic".');
     }
-    final decoded = jsonDecode(s) as Map<String, dynamic>;
-    final scenes = ((decoded['scenes'] as List?) ?? const []).take(count).toList();
-    if (scenes.isEmpty) throw Exception('Could not generate video script.');
 
     final female = gender.toLowerCase() == 'female';
     final voiceId = isUr
@@ -325,31 +358,68 @@ Return ONLY JSON:
     ).create(recursive: true);
 
     final sceneVideos = <String>[];
-    final sceneCaptions = <({double dur, String text})>[];
+    final sceneNarrations = <String>[];
     const kbModes = ['zoom_in', 'zoom_out', 'pan_left', 'pan_right'];
 
     for (var i = 0; i < scenes.length; i++) {
       if (!mounted || FFmpegService.isCancelRequested) break;
-      final sc = scenes[i] as Map;
-      final narration = '${sc['narration'] ?? ''}'.trim();
+      final sc = scenes[i];
+      if (sc is! Map) continue;
+      final narration = '${sc['narration'] ?? sc['text'] ?? ''}'.trim();
       if (narration.isEmpty) continue;
 
-      _setStatus('Topic-to-Video: recording AI voiceover (${i + 1}/${scenes.length})...');
-      final voPath = await AiToolsService.generateEdgeVoiceover(
+      _setStatus(
+          'Topic-to-Video: recording AI voiceover (${i + 1}/${scenes.length})...');
+      final voPath = await _generateSceneVoiceoverResilient(
         text: narration,
         voiceId: voiceId,
+        workDirPath: workDir.path,
+        sceneIndex: i + 1,
       );
-      final voDur = (await AgentVisionThumbService.probeVideoDuration(voPath) + 0.35)
-          .clamp(2.5, 25.0);
+      final voDur =
+          (await AgentVisionThumbService.probeVideoDuration(voPath) + 0.35)
+              .clamp(2.5, 25.0)
+              .toDouble();
 
       final kind = '${sc['kind'] ?? 'stock'}'.toLowerCase();
-      String silentVisual;
-      if (kind == 'hyperframes') {
-        _setStatus('Topic-to-Video: rendering HyperFrames scene ${i + 1}/${scenes.length}...');
+      String? silentVisual;
+
+      if (kind != 'hyperframes') {
+        final query = '${sc['query'] ?? cleanTopic}'.trim();
+        _setStatus(
+            'Topic-to-Video: fetching & animating "$query" (${i + 1}/${scenes.length})...');
+        try {
+          final img = await BrollStockService.fetchStockImage(
+            query.isEmpty ? cleanTopic : query,
+            portrait: isPortrait,
+            seed: i + 1,
+          );
+          // If it's a real photograph (not the blank fallback canvas), animate with Ken Burns!
+          if (!p.basename(img).startsWith('fallback_canvas_')) {
+            silentVisual = await FFmpegService.applyKenBurnsToImage(
+              img,
+              durationSec: voDur,
+              mode: kbModes[i % kbModes.length],
+              zoomPercent: 16.0,
+              width: outW,
+              height: outH,
+              fps: 30,
+              onProgress: (_) {},
+            );
+          }
+        } catch (_) {
+          silentVisual = null;
+        }
+      }
+
+      // Render HyperFrames motion card whenever kind == 'hyperframes' OR if stock visual fell back!
+      if (silentVisual == null || !File(silentVisual).existsSync()) {
+        _setStatus(
+            'Topic-to-Video: rendering animated scene card ${i + 1}/${scenes.length}...');
         final html = BrollStockService.buildHyperFramesBrollHtml(
           template: '${sc['template'] ?? 'callout_card'}',
-          title: '${sc['title'] ?? cleanTopic}',
-          subtitle: '${sc['subtitle'] ?? ''}',
+          title: '${sc['title'] ?? narration}',
+          subtitle: '${sc['subtitle'] ?? cleanTopic}',
           stat: '${sc['stat'] ?? '#${i + 1}'}',
           durationSec: voDur,
           greenScreen: false,
@@ -365,22 +435,6 @@ Return ONLY JSON:
           namePrefix: 'doc_hf_$i',
           onProgress: (msg, _) => _setStatus(msg),
         );
-      } else {
-        final query = '${sc['query'] ?? cleanTopic}';
-        _setStatus('Topic-to-Video: downloading & animating "$query" (${i + 1}/${scenes.length})...');
-        final img = await BrollStockService.fetchStockImage(
-          query,
-          portrait: isPortrait,
-        );
-        silentVisual = await FFmpegService.applyKenBurnsToImage(
-          img,
-          durationSec: voDur,
-          mode: kbModes[i % kbModes.length],
-          zoomPercent: 16.0,
-          width: outW,
-          height: outH,
-          fps: 30,
-        );
       }
 
       final muxed = '${workDir.path}/scene_${i + 1}.mp4';
@@ -394,6 +448,10 @@ Return ONLY JSON:
         '0:v',
         '-map',
         '1:a',
+        '-vf',
+        'scale=$outW:$outH:force_original_aspect_ratio=decrease,pad=$outW:$outH:(ow-iw)/2:(oh-ih)/2,setsar=1',
+        '-r',
+        '30',
         '-c:v',
         'libx264',
         '-pix_fmt',
@@ -413,10 +471,12 @@ Return ONLY JSON:
         throw Exception('Could not combine scene ${i + 1} audio and video.');
       }
       sceneVideos.add(muxed);
-      sceneCaptions.add((dur: voDur, text: narration));
+      sceneNarrations.add(narration);
     }
 
-    if (sceneVideos.isEmpty) throw Exception('No scenes could be generated.');
+    if (sceneVideos.isEmpty) {
+      throw Exception('No scenes could be generated.');
+    }
 
     if (isPortrait) {
       _applyReelsShortsTemplate();
@@ -428,26 +488,28 @@ Return ONLY JSON:
       });
     }
 
-    final insertBase = _clips.isEmpty ? 0.0 : _playableTimelineEndSec;
-    await _addHyperFramesCartoonScenesToTimeline(sceneVideos, autoTransitions: true);
+    final beforeClipCount = _clips.length;
+    await _addHyperFramesCartoonScenesToTimeline(
+      sceneVideos,
+      autoTransitions: true,
+    );
+    final addedClips = _clips.sublist(beforeClipCount);
 
-    // Populate synced editable C1 captions for every scene
+    // Populate synced editable C1 captions matched to each added V1 scene clip's exact timestamps!
     _pushHistory();
-    var cursor = insertBase;
     final addedCaps = <CaptionItem>[];
     final stamp = DateTime.now().microsecondsSinceEpoch;
-    for (var i = 0; i < sceneCaptions.length; i++) {
-      final sc = sceneCaptions[i];
+    for (var i = 0; i < addedClips.length && i < sceneNarrations.length; i++) {
+      final clip = addedClips[i];
       addedCaps.add(CaptionItem(
         id: 'doc_cap_${stamp}_$i',
-        startSec: cursor,
-        endSec: cursor + sc.dur,
-        text: sc.text,
+        startSec: clip.startSec,
+        endSec: clip.endSec,
+        text: sceneNarrations[i],
       ));
       if (i > 0) {
-        await _dropSubtleTransitionSfx(cursor, i);
+        await _dropSubtleTransitionSfx(clip.startSec, i);
       }
-      cursor += sc.dur;
     }
 
     setState(() {
@@ -462,12 +524,12 @@ Return ONLY JSON:
     await _applyViralCaptionPreset(isUr ? 'urdu_nastaleeq' : 'hormozi');
 
     final msg =
-        'Created ${sceneVideos.length}-scene video on "$cleanTopic" with AI voiceover, Ken Burns visuals, Dissolve transitions & editable C1 captions!';
+        'Created ${sceneVideos.length}-scene documentary on "$cleanTopic" with AI voiceover, visuals, Dissolve transitions & editable C1 captions!';
     _setStatus(msg);
     return msg;
   }
 
-  /// Feature #5a: AI Viral Thumbnail Maker (auto best frame + AI subject cutout + bold Urdu/English hook).
+  /// Feature #5a: AI Viral Thumbnail Maker.
   Future<String> _agentGenerateThumbnail({
     String? headline,
     String subtitle = '',
@@ -477,16 +539,15 @@ Return ONLY JSON:
     String style = 'viral_yellow',
     bool openInStudio = true,
   }) async {
-    final clip = _selectedClip ?? _activePreviewClip ?? (_clips.isNotEmpty ? _clips.first : null);
+    final clip = _selectedClip ??
+        _activePreviewClip ??
+        (_clips.isNotEmpty ? _clips.first : null);
     if (clip == null) throw Exception('Add a video on V1 timeline first.');
 
     var hook = (headline ?? '').trim();
     if (hook.isEmpty) {
-      final sampleText = _captions
-          .take(40)
-          .map((c) => c.text)
-          .join(' ')
-          .trim();
+      final sampleText =
+          _captions.take(40).map((c) => c.text).join(' ').trim();
       final raw = await AiToolsService.agentGemini({
         'contents': [
           {
@@ -516,7 +577,8 @@ Return ONLY JSON:
     if (openInStudio) {
       _openImageEditorStudio();
     }
-    final msg = 'Viral Thumbnail saved: $pngPath${openInStudio ? ' (opened in Image Studio)' : ''}';
+    final msg =
+        'Viral Thumbnail saved: $pngPath${openInStudio ? ' (opened in Image Studio)' : ''}';
     _setStatus(msg);
     return msg;
   }
@@ -542,7 +604,8 @@ Return ONLY JSON:
           '${vis.summary}\n${vis.scenes.map((s) => '[${s.sec.toStringAsFixed(1)}s] ${s.desc}').join('\n')}';
     }
 
-    _setStatus('Generating YouTube Chapters, Viral Titles & SEO Description...');
+    _setStatus(
+        'Generating YouTube Chapters, Viral Titles & SEO Description...');
     final pkg = await AgentVisionThumbService.createYouTubeSeoPackage(
       transcriptOrSummary: content,
       totalDurationSec: _playableTimelineEndSec,
@@ -607,7 +670,8 @@ Return ONLY JSON:
       outroVideoPath: outroVideoPath,
     );
     AgentBrandService.saveKit(kit);
-    final msg = 'Saved Brand Kit "${kit.name}" (Font: ${kit.captionFont}, Preset: ${kit.captionPreset}, LUT: ${kit.lutId ?? 'none'}).';
+    final msg =
+        'Saved Brand Kit "${kit.name}" (Font: ${kit.captionFont}, Preset: ${kit.captionPreset}, LUT: ${kit.lutId ?? 'none'}).';
     _setStatus(msg);
     return msg;
   }
@@ -616,7 +680,8 @@ Return ONLY JSON:
   Future<String> _agentApplyBrandKit({String? name}) async {
     final kit = AgentBrandService.findKit(name);
     if (kit == null) {
-      throw Exception('No saved Brand Kit found. Ask me to save your Brand Kit first!');
+      throw Exception(
+          'No saved Brand Kit found. Ask me to save your Brand Kit first!');
     }
 
     await _applyViralCaptionPreset(kit.captionPreset);
@@ -703,14 +768,15 @@ Return ONLY JSON:
   /// Feature #8: Smart Background Hum / Ambient Pad / BGM + Auto-Ducking + Beat-Sync Cuts!
   Future<String> _agentAddBgmAndBeats({
     String? audioPath,
-    String style = 'islamic_hum', // islamic_hum|ambient_pad|cinematic_pulse|lofi_beat|picker
+    String style = 'islamic_hum',
     bool autoDuck = true,
     bool beatSyncCuts = false,
     int beatsPerCut = 4,
     double bpm = 90.0,
   }) async {
-    final totalDur =
-        (_clips.isNotEmpty ? _playableTimelineEndSec : 15.0).clamp(3.0, 3600.0);
+    final totalDur = (_clips.isNotEmpty ? _playableTimelineEndSec : 15.0)
+        .clamp(3.0, 3600.0)
+        .toDouble();
     String finalAudio = (audioPath ?? '').trim();
 
     if (finalAudio.isEmpty && style.toLowerCase() == 'picker') {
@@ -726,23 +792,24 @@ Return ONLY JSON:
 
     if (finalAudio.isEmpty || !File(finalAudio).existsSync()) {
       final home = Platform.environment['USERPROFILE'] ?? Directory.systemTemp.path;
-      final dir = await Directory('$home/Downloads/agent_bgm').create(recursive: true);
+      final dir =
+          await Directory('$home/Downloads/agent_bgm').create(recursive: true);
       final stamp = DateTime.now().millisecondsSinceEpoch;
       final st = style.trim().toLowerCase();
       finalAudio = '${dir.path}/bgm_${st}_$stamp.wav';
-      _setStatus('Synthesizing "$st" background audio (${totalDur.toStringAsFixed(0)}s)...');
+      _setStatus(
+          'Synthesizing "$st" background audio (${totalDur.toStringAsFixed(0)}s)...');
 
-      // Warm, soothing harmonic vocal-hum / ambient pad beds with gentle fade-in & fade-out
       final fadeOutStart = math.max(0.5, totalDur - 2.0).toStringAsFixed(2);
       final durStr = totalDur.toStringAsFixed(2);
-      final beatHz = (bpm.clamp(50.0, 160.0) / 60.0).toStringAsFixed(3);
+      final beatHz =
+          (bpm.clamp(50.0, 160.0).toDouble() / 60.0).toStringAsFixed(3);
       final expr = switch (st) {
         'cinematic_pulse' =>
           "aevalsrc='0.09*(sin(2*PI*110*t)+0.6*sin(2*PI*164.81*t)+0.4*sin(2*PI*220*t))*(0.65+0.35*sin(2*PI*$beatHz*t))':s=44100:d=$durStr",
         'lofi_beat' =>
           "aevalsrc='0.08*(sin(2*PI*130.81*t)+0.55*sin(2*PI*196*t)+0.45*sin(2*PI*246.94*t))*(0.55+0.45*abs(sin(PI*$beatHz*t)))':s=44100:d=$durStr",
         _ =>
-          // Pure warm vocal-register harmonic hum (no percussion, gentle breathing swell)
           "aevalsrc='0.08*(sin(2*PI*146.83*t)+0.65*sin(2*PI*220*t)+0.4*sin(2*PI*293.66*t))*(0.78+0.22*sin(2*PI*0.18*t))':s=44100:d=$durStr",
       };
 
@@ -786,7 +853,7 @@ Return ONLY JSON:
     });
 
     if (beatSyncCuts && _clips.isNotEmpty) {
-      final stepSec = 60.0 / bpm.clamp(50.0, 160.0);
+      final stepSec = 60.0 / bpm.clamp(50.0, 160.0).toDouble();
       final beats = <double>[
         for (var t = stepSec; t < totalDur - 0.3; t += stepSec) t
       ];

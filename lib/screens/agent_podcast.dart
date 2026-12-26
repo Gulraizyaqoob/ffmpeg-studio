@@ -58,7 +58,7 @@ extension AgentPodcast on _HomeScreenState {
         if (!paths.contains(v)) paths.add(v);
       }
     }
-    final targetCount = cameraCount.clamp(2, 4);
+    final targetCount = cameraCount.clamp(2, 4).toInt();
     while (paths.length < targetCount) {
       final idx = paths.length + 1;
       final role = idx == 1
@@ -221,7 +221,7 @@ extension AgentPodcast on _HomeScreenState {
       useVisualMotion: false,
       lipSyncOnly: false,
       totalDurationSec: total,
-      minHoldSec: minHoldSec.clamp(1.0, 8.0),
+      minHoldSec: minHoldSec.clamp(1.0, 8.0).toDouble(),
       sensitivity: 0.5,
       wideCameraIndex: null,
       onProgress: (_) {},
@@ -315,8 +315,8 @@ extension AgentPodcast on _HomeScreenState {
         for (var i = 0; i < math.min(starts.length, ends.length); i++)
           if (ends[i] - starts[i] > 1.0)
             (
-              start: (starts[i] + 0.3).clamp(0.0, total),
-              end: (ends[i] - 0.3).clamp(0.0, total),
+              start: (starts[i] + 0.3).clamp(0.0, total).toDouble(),
+              end: (ends[i] - 0.3).clamp(0.0, total).toDouble(),
             ),
       ]..removeWhere((g) => g.end <= g.start + 0.2);
 

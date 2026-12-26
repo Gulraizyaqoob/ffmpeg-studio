@@ -86,7 +86,7 @@ extension AgentBridge on _HomeScreenState {
   }
 
   String _secToTimestamp(double sec) {
-    final s = sec.clamp(0.0, 359999.0);
+    final s = sec.clamp(0.0, 359999.0).toDouble();
     final h = s ~/ 3600;
     final m = (s % 3600) ~/ 60;
     final rem = s - h * 3600 - m * 60;
@@ -159,7 +159,7 @@ extension AgentBridge on _HomeScreenState {
     return [
       // ==================== TIMELINE & CUTS ====================
       AgentTool('seek', 'move playhead to time. args {sec}', (a) => done(() async {
-            await _seekToSeconds(n(a['sec']).clamp(0.0, 99999.0));
+            await _seekToSeconds(n(a['sec']).clamp(0.0, 99999.0).toDouble());
             _setStatus('Playhead moved to ${n(a['sec']).toStringAsFixed(2)}s');
           })),
       AgentTool('split', 'split/cut clip at time. args {sec}', (a) => done(() async {
@@ -181,17 +181,17 @@ extension AgentBridge on _HomeScreenState {
       AgentTool('remove_silence', 'auto jump-cut silent pauses. optional args {noise_db:-35, min_sec:0.6}',
           (a) => done(() async {
                 if (a['noise_db'] != null) {
-                  _silenceThresholdDb = n(a['noise_db'], -35.0).clamp(-60.0, -15.0);
+                  _silenceThresholdDb = n(a['noise_db'], -35.0).clamp(-60.0, -15.0).toDouble();
                 }
                 if (a['min_sec'] != null) {
-                  _silenceMinDurSec = n(a['min_sec'], 0.6).clamp(0.2, 5.0);
+                  _silenceMinDurSec = n(a['min_sec'], 0.6).clamp(0.2, 5.0).toDouble();
                 }
                 await _handleAutoRemoveSilence();
               })),
       AgentTool('set_clip_speed', 'change clip playback speed (0.25..4.0). args {speed, clip_index?}',
           (a) => done(() async {
                 final clip = targetClip(a);
-                final sp = n(a['speed'], 1.0).clamp(0.25, 4.0);
+                final sp = n(a['speed'], 1.0).clamp(0.25, 4.0).toDouble();
                 _changeClipSpeed(clip, sp);
               })),
       AgentTool('toggle_clip_mute', 'mute or unmute clip audio. args {clip_index?, mute?:bool}',
@@ -212,13 +212,13 @@ extension AgentBridge on _HomeScreenState {
           (a) => done(() async {
                 if (a['sec'] != null) await _seekToSeconds(n(a['sec']));
                 if (a['duration'] != null) {
-                  _freezeHoldSec = n(a['duration'], 2.0).clamp(0.5, 15.0);
+                  _freezeHoldSec = n(a['duration'], 2.0).clamp(0.5, 15.0).toDouble();
                 }
                 await _handleInsertFreezeFrame();
               })),
       AgentTool('add_marker', 'add timeline marker. args {sec?, label, note?, color?}',
           (a) => done(() async {
-                final t = n(a['sec'], _currentSec).clamp(0.0, 99999.0);
+                final t = n(a['sec'], _currentSec).clamp(0.0, 99999.0).toDouble();
                 final label = ns(a['label'], 'Marker');
                 _pushHistory();
                 setState(() {
@@ -285,10 +285,10 @@ extension AgentBridge on _HomeScreenState {
       AgentTool('punch_zoom', 'apply retention punch-in zoom on active clip. args {interval_sec?:8, percent?:12, smooth?:false}',
           (a) => done(() async {
                 if (a['interval_sec'] != null) {
-                  _punchZoomIntervalSec = n(a['interval_sec'], 8.0).clamp(2.0, 30.0);
+                  _punchZoomIntervalSec = n(a['interval_sec'], 8.0).clamp(2.0, 30.0).toDouble();
                 }
                 if (a['percent'] != null) {
-                  _punchZoomPercent = n(a['percent'], 12.0).clamp(4.0, 40.0);
+                  _punchZoomPercent = n(a['percent'], 12.0).clamp(4.0, 40.0).toDouble();
                 }
                 if (a['smooth'] != null) _punchZoomSmooth = nb(a['smooth']);
                 await _handleApplyRetentionPunchZoom();
@@ -297,7 +297,7 @@ extension AgentBridge on _HomeScreenState {
           (a) => done(() async {
                 if (a['mode'] != null) _kenBurnsMode = ns(a['mode'], 'zoom_in');
                 if (a['amount'] != null) {
-                  _kenBurnsAmount = n(a['amount'], 15.0).clamp(5.0, 40.0);
+                  _kenBurnsAmount = n(a['amount'], 15.0).clamp(5.0, 40.0).toDouble();
                 }
                 await _handleApplyKenBurnsZoom();
               })),
@@ -308,7 +308,7 @@ extension AgentBridge on _HomeScreenState {
                 }
                 final trType = ns(
                     a['type'], _defaultTransitionId.isEmpty ? 'dissolve' : _defaultTransitionId);
-                final dur = n(a['duration'], 1.0).clamp(0.3, 3.0);
+                final dur = n(a['duration'], 1.0).clamp(0.3, 3.0).toDouble();
                 final allCuts = nb(a['all_cuts'], true);
                 if (!allCuts) {
                   _defaultTransitionId = trType;
@@ -393,14 +393,10 @@ $transcriptLines'''
                   },
                 });
 
-                var cleanRaw = planJson.trim();
-                if (cleanRaw.startsWith('```')) {
-                  cleanRaw = cleanRaw
-                      .replaceFirst(RegExp(r'^```(?:json)?\s*'), '')
-                      .replaceFirst(RegExp(r'\s*```$'), '');
-                }
-                final parsed = jsonDecode(cleanRaw) as Map<String, dynamic>;
-                final items = ((parsed['items'] as List?) ?? const []).take(count).toList();
+                final items = AgentJson.decodeList(
+                  planJson,
+                  const ['items', 'brolls', 'scenes'],
+                ).take(count).toList();
                 if (items.isEmpty) {
                   throw Exception('No B-roll moments could be planned from transcript.');
                 }
@@ -421,9 +417,10 @@ $transcriptLines'''
                 _pushHistory();
                 for (var i = 0; i < items.length; i++) {
                   if (!mounted || FFmpegService.isCancelRequested) break;
-                  final it = items[i] as Map;
-                  final start = n(it['start']).clamp(0.0, _playableTimelineEndSec);
-                  final dur = (n(it['end'], start + 4.0) - start).clamp(2.2, 8.0);
+                  final it = items[i];
+                  if (it is! Map) continue;
+                  final start = n(it['start']).clamp(0.0, _playableTimelineEndSec).toDouble();
+                  final dur = (n(it['end'], start + 4.0) - start).clamp(2.2, 8.0).toDouble();
                   var kind = ns(it['kind'], mode == 'mix' ? 'stock' : mode).toLowerCase();
                   if (mode != 'mix') kind = mode;
                   final query = ns(it['query'], ns(it['title'], 'cinematic visual'));
@@ -523,12 +520,13 @@ $transcriptLines'''
                             'Auto B-Roll (${i + 1}/${items.length}): applying Ken Burns ($kbMode) to "$query"...');
                         final kbMp4 = await FFmpegService.applyKenBurnsToImage(
                           imgPath,
-                          durationSec: dur,
+                          durationSec: dur.toDouble(),
                           mode: kbMode,
                           zoomPercent: 15.0,
                           width: outW,
                           height: outH,
                           fps: 30,
+                          onProgress: (_) {},
                         );
                         _addFileToMediaPool(kbMp4);
                         final lid = 'broll_stock_${stamp}_$i';
@@ -633,8 +631,8 @@ $transcriptLines'''
                 }
                 _addFileToMediaPool(imgPath);
 
-                final start = n(a['start'], _currentSec).clamp(0.0, 99999.0);
-                final dur = n(a['duration'], 5.0).clamp(1.0, 120.0);
+                final start = n(a['start'], _currentSec).clamp(0.0, 99999.0).toDouble();
+                final dur = n(a['duration'], 5.0).clamp(1.0, 120.0).toDouble();
                 final wantV1 = ns(a['track'], _clips.isEmpty ? 'v1' : 'v2').toLowerCase() == 'v1';
                 final wantKb = nb(a['ken_burns']);
 
@@ -647,12 +645,13 @@ $transcriptLines'''
                   _setStatus('Applying Ken Burns ($kbMode) to image...');
                   final kbMp4 = await FFmpegService.applyKenBurnsToImage(
                     imgPath,
-                    durationSec: dur,
+                    durationSec: dur.toDouble(),
                     mode: kbMode,
                     zoomPercent: 15.0,
                     width: canvas?.width ?? (isPortrait ? 1080 : 1920),
                     height: canvas?.height ?? (isPortrait ? 1920 : 1080),
                     fps: 30,
+                    onProgress: (_) {},
                   );
                   _addFileToMediaPool(kbMp4);
                   if (wantV1 || _clips.isEmpty) {
@@ -691,7 +690,7 @@ $transcriptLines'''
                   _pushHistory();
                   final lid = 'img_v2_${DateTime.now().microsecondsSinceEpoch}';
                   final pos = ns(a['position'], 'center');
-                  final sz = ni(a['size'], src == 'png' ? 460 : 620).clamp(60, 2200);
+                  final sz = ni(a['size'], src == 'png' ? 460 : 620).clamp(60, 2200).toInt();
                   final layer = TimelineLayer(
                     id: lid,
                     type: 'image',
@@ -773,22 +772,22 @@ $transcriptLines'''
                     layer.name = p.basename(currentPath);
                     if (a['position'] != null) layer.position = ns(a['position'], layer.position);
                     if (a['size'] != null) {
-                      layer.size = ni(a['size'], layer.size).clamp(40, 2400);
+                      layer.size = ni(a['size'], layer.size).clamp(40, 2400).toInt();
                     }
                     if (a['start'] != null) {
                       final dur = layer.endSec - layer.startSec;
-                      layer.startSec = n(a['start']).clamp(0.0, 99999.0);
+                      layer.startSec = n(a['start']).clamp(0.0, 99999.0).toDouble();
                       layer.endSec = layer.startSec + dur;
                     }
                     if (a['duration'] != null) {
                       layer.endSec =
-                          layer.startSec + n(a['duration'], 5.0).clamp(0.5, 600.0);
+                          layer.startSec + n(a['duration'], 5.0).clamp(0.5, 600.0).toDouble();
                     }
-                    if (a['crop_left'] != null) fx.cropLeft = n(a['crop_left']).clamp(0.0, 0.8);
-                    if (a['crop_right'] != null) fx.cropRight = n(a['crop_right']).clamp(0.0, 0.8);
-                    if (a['crop_top'] != null) fx.cropTop = n(a['crop_top']).clamp(0.0, 0.8);
+                    if (a['crop_left'] != null) fx.cropLeft = n(a['crop_left']).clamp(0.0, 0.8).toDouble();
+                    if (a['crop_right'] != null) fx.cropRight = n(a['crop_right']).clamp(0.0, 0.8).toDouble();
+                    if (a['crop_top'] != null) fx.cropTop = n(a['crop_top']).clamp(0.0, 0.8).toDouble();
                     if (a['crop_bottom'] != null) {
-                      fx.cropBottom = n(a['crop_bottom']).clamp(0.0, 0.8);
+                      fx.cropBottom = n(a['crop_bottom']).clamp(0.0, 0.8).toDouble();
                     }
                     if (a['mask_type'] != null) fx.maskType = ns(a['mask_type'], 'none');
                     _selectedLayerId = layer.id;
@@ -869,14 +868,14 @@ $transcriptLines'''
                     _saturation = 0.0;
                     _contrast = 1.22;
                   }
-                  if (a['brightness'] != null) _brightness = n(a['brightness']).clamp(-0.5, 0.5);
-                  if (a['contrast'] != null) _contrast = n(a['contrast'], 1.0).clamp(0.5, 2.0);
-                  if (a['saturation'] != null) _saturation = n(a['saturation'], 1.0).clamp(0.0, 2.5);
-                  if (a['warmth'] != null) _colorWarmth = n(a['warmth']).clamp(-1.0, 1.0);
-                  if (a['vignette'] != null) _colorVignette = n(a['vignette']).clamp(0.0, 1.0);
-                  if (a['sharpen'] != null) _colorSharpen = n(a['sharpen']).clamp(0.0, 1.5);
-                  if (a['film_grain'] != null) _filmGrain = n(a['film_grain']).clamp(0.0, 1.0);
-                  if (a['soft_glow'] != null) _softGlow = n(a['soft_glow']).clamp(0.0, 1.0);
+                  if (a['brightness'] != null) _brightness = n(a['brightness']).clamp(-0.5, 0.5).toDouble();
+                  if (a['contrast'] != null) _contrast = n(a['contrast'], 1.0).clamp(0.5, 2.0).toDouble();
+                  if (a['saturation'] != null) _saturation = n(a['saturation'], 1.0).clamp(0.0, 2.5).toDouble();
+                  if (a['warmth'] != null) _colorWarmth = n(a['warmth']).clamp(-1.0, 1.0).toDouble();
+                  if (a['vignette'] != null) _colorVignette = n(a['vignette']).clamp(0.0, 1.0).toDouble();
+                  if (a['sharpen'] != null) _colorSharpen = n(a['sharpen']).clamp(0.0, 1.5).toDouble();
+                  if (a['film_grain'] != null) _filmGrain = n(a['film_grain']).clamp(0.0, 1.0).toDouble();
+                  if (a['soft_glow'] != null) _softGlow = n(a['soft_glow']).clamp(0.0, 1.0).toDouble();
                   _statusMessage = 'Color grading updated live';
                   _showStatusCard = true;
                 });
@@ -905,7 +904,7 @@ $transcriptLines'''
                   orElse: () => FFmpegService.builtInLutPack.first,
                 );
                 if (a['intensity'] != null) {
-                  _lutIntensity = n(a['intensity'], 1.0).clamp(0.1, 1.0);
+                  _lutIntensity = n(a['intensity'], 1.0).clamp(0.1, 1.0).toDouble();
                 }
                 await _handleSelectBuiltInLut(match.id, match.name);
               })),
@@ -913,8 +912,8 @@ $transcriptLines'''
           (a) => done(() async {
                 _pushHistory();
                 setState(() {
-                  if (a['fade_in'] != null) _fadeInSec = n(a['fade_in']).clamp(0.0, 10.0);
-                  if (a['fade_out'] != null) _fadeOutSec = n(a['fade_out']).clamp(0.0, 10.0);
+                  if (a['fade_in'] != null) _fadeInSec = n(a['fade_in']).clamp(0.0, 10.0).toDouble();
+                  if (a['fade_out'] != null) _fadeOutSec = n(a['fade_out']).clamp(0.0, 10.0).toDouble();
                   if (a['color'] != null) {
                     _fadeColor = ns(a['color'], 'black') == 'white' ? 'white' : 'black';
                   }
@@ -928,7 +927,7 @@ $transcriptLines'''
                 setState(() {
                   _cinematicBarsEnabled = nb(a['enabled'], true);
                   if (a['ratio'] != null) {
-                    _cinematicBarsRatio = n(a['ratio'], 0.10).clamp(0.04, 0.25);
+                    _cinematicBarsRatio = n(a['ratio'], 0.10).clamp(0.04, 0.25).toDouble();
                   }
                   _statusMessage = _cinematicBarsEnabled
                       ? 'Cinematic bars enabled (${(_cinematicBarsRatio * 100).round()}%)'
@@ -964,18 +963,18 @@ $transcriptLines'''
                       st.fontPresetName = fontName;
                     }
                   }
-                  if (a['size'] != null) st.fontSize = n(a['size'], st.fontSize).clamp(16.0, 96.0);
+                  if (a['size'] != null) st.fontSize = n(a['size'], st.fontSize).clamp(16.0, 96.0).toDouble();
                   if (a['color'] != null) st.textColorHex = ns(a['color'], st.textColorHex);
                   if (a['highlight_color'] != null) {
                     st.karaokeHighlightColorHex =
                         ns(a['highlight_color'], st.karaokeHighlightColorHex);
                   }
                   if (a['y_pos'] != null) {
-                    st.yPosition = n(a['y_pos'], st.yPosition).clamp(0.08, 0.94);
+                    st.yPosition = n(a['y_pos'], st.yPosition).clamp(0.08, 0.94).toDouble();
                   }
                   if (a['bg_box'] != null) st.hasBackgroundBox = nb(a['bg_box']);
                   if (a['bg_opacity'] != null) {
-                    st.bgOpacity = n(a['bg_opacity'], 0.7).clamp(0.0, 1.0);
+                    st.bgOpacity = n(a['bg_opacity'], 0.7).clamp(0.0, 1.0).toDouble();
                   }
                   if (a['rtl'] != null) st.isRtl = nb(a['rtl']);
                   _statusMessage =
@@ -1113,10 +1112,10 @@ $transcriptLines'''
           (a) => done(() async {
                 final txt = ns(a['text']);
                 if (txt.isEmpty) throw Exception('Text is empty.');
-                final start = n(a['start'], _currentSec).clamp(0.0, 99999.0);
-                final dur = n(a['duration'], 5.0).clamp(0.5, 3600.0);
+                final start = n(a['start'], _currentSec).clamp(0.0, 99999.0).toDouble();
+                final dur = n(a['duration'], 5.0).clamp(0.5, 3600.0).toDouble();
                 final pos = ns(a['position'], 'top');
-                final size = ni(a['size'], 56).clamp(18, 140);
+                final size = ni(a['size'], 56).clamp(18, 140).toInt();
                 final color = ns(a['color'], '#FFFFFF');
                 String? fontPath = _activeFontPath;
                 final fontName = ns(a['font']);
@@ -1219,7 +1218,7 @@ $transcriptLines'''
       AgentTool('set_volume', 'set master preview/output volume (0..200). args {volume}',
           (a) => done(() async {
                 setState(() {
-                  _volume = n(a['volume'], 100.0).clamp(0.0, 200.0);
+                  _volume = n(a['volume'], 100.0).clamp(0.0, 200.0).toDouble();
                   _statusMessage = 'Volume set to ${_volume.round()}%';
                 });
                 _syncActivePlayerVolume();
@@ -1335,9 +1334,9 @@ $transcriptLines'''
                     clip.path,
                     txt,
                     fontPath: _activeFontPath,
-                    fontSize: ni(a['size'], 36).clamp(14, 120),
+                    fontSize: ni(a['size'], 36).clamp(14, 120).toInt(),
                     fontColor: ns(a['color'], '#FFFFFF'),
-                    opacity: n(a['opacity'], 0.65).clamp(0.1, 1.0),
+                    opacity: n(a['opacity'], 0.65).clamp(0.1, 1.0).toDouble(),
                     position: pos,
                     onProgress: (v) => _setStatus('Applying text watermark (${(v * 100).round()}%)...'),
                   );
@@ -1357,7 +1356,7 @@ $transcriptLines'''
                     clip.path,
                     logo,
                     position: pos,
-                    logoWidth: ni(a['size'], 150).clamp(40, 600),
+                    logoWidth: ni(a['size'], 150).clamp(40, 600).toInt(),
                     onProgress: (v) => _setStatus('Applying logo watermark (${(v * 100).round()}%)...'),
                   );
                 }
@@ -1413,7 +1412,7 @@ $transcriptLines'''
                   width: portrait ? 1080 : 1920,
                   height: portrait ? 1920 : 1080,
                   fps: 30,
-                  initialDurationSec: n(a['duration'], 5.0).clamp(1.0, 300.0),
+                  initialDurationSec: n(a['duration'], 5.0).clamp(1.0, 300.0).toDouble(),
                   colorHex: col,
                   displayName: col == 'black' ? 'Black Video' : 'Color Matte ($col)',
                   addToTimelineImmediately: true,
@@ -1424,13 +1423,22 @@ $transcriptLines'''
       AgentTool('list_quran_options', 'show all 50 Islamic themes, 12 Qaris (reciters), and 10 translations. no args',
           (a) async => formatQuranOptionsCatalog()),
       AgentTool('quran_captions',
-          'add verified Arabic ayat + chosen Urdu/English translation directly onto editable C1 track at playhead. args {surah, from, to?, translation?: ur.jalandhry, secondsEach?: 6}',
+          'add verified Arabic ayat + chosen Urdu/English translation directly onto editable C1 track at playhead. Accepts either {surah, from, to?} OR {topic}! args {surah?, from?, to?, topic?, translation?: ur.jalandhry, secondsEach?: 6}',
           (a) => done(() async {
-                final surah = ni(a['surah'], 1);
-                final from = ni(a['from'], 1);
-                final to = ni(a['to'], from);
+                int surah = ni(a['surah'], 0);
+                int from = ni(a['from'], 1);
+                int to = ni(a['to'], from);
+                final topicStr = ns(a['topic']);
+                if (surah <= 0 && topicStr.isNotEmpty) {
+                  _setStatus('Finding authentic Quran reference for "$topicStr"...');
+                  final ref = await AgentBrandService.resolveTopicToSurahAyah(topicStr);
+                  surah = ref.surah;
+                  from = ref.from;
+                  to = ref.to;
+                }
+                if (surah <= 0) surah = 1;
                 if (to < from) throw Exception('Invalid ayah range.');
-                final len = n(a['secondsEach'], 6.0).clamp(2.0, 60.0);
+                final len = n(a['secondsEach'], 6.0).clamp(2.0, 60.0).toDouble();
                 final transEd = resolveQuranTranslation(a['translation']);
                 final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
                 final added = <CaptionItem>[];
@@ -1477,11 +1485,20 @@ $transcriptLines'''
                 maxResults: ni(a['count'], 4),
               )),
       AgentTool('quran_video',
-          'build 9:16 Quran video with 50 Islamic themes, 12 Qaris, 10 translations, optional spoken translation, word-by-word golden highlight, and EDITABLE C1 captions by default! args {surah, from, to?, theme?: 1..50|name|random, reciter?: ar.alafasy|name, translation?: ur.jalandhry|name, spoken?: none|ur|en, editable_captions?: true, dual_tracks?: false, word_highlight?: true, split_phrases?: true}',
+          'build 9:16 Quran video with 50 Islamic themes, 12 Qaris, 10 translations, optional spoken translation, word-by-word golden highlight, and EDITABLE C1 captions! Accepts either {surah, from, to?} OR {topic} (e.g. topic:"صبر")! args {surah?, from?, to?, topic?, theme?: 1..50|name|random, reciter?: ar.alafasy|name, translation?: ur.jalandhry|name, spoken?: none|ur|en, editable_captions?: true, dual_tracks?: false, word_highlight?: true, split_phrases?: true}',
           (a) => done(() async {
-                final surah = ni(a['surah'], 1);
-                final from = ni(a['from'], 1);
-                final to = ni(a['to'], from);
+                int surah = ni(a['surah'], 0);
+                int from = ni(a['from'], 1);
+                int to = ni(a['to'], from);
+                final topicStr = ns(a['topic']);
+                if (surah <= 0 && topicStr.isNotEmpty) {
+                  _setStatus('Finding authentic Quran reference for "$topicStr"...');
+                  final ref = await AgentBrandService.resolveTopicToSurahAyah(topicStr);
+                  surah = ref.surah;
+                  from = ref.from;
+                  to = ref.to;
+                }
+                if (surah <= 0) surah = 1;
                 if (to < from) throw Exception('Invalid ayah range.');
                 final theme = resolveQuranTheme(a['theme']);
                 final reciterEd = resolveQuranReciter(a['reciter']);
