@@ -19,6 +19,7 @@ import '../models/video_effect_presets.dart';
 import '../services/ffmpeg_service.dart';
 import '../services/stock_video_service.dart';
 import '../services/pro_studio_service.dart';
+import '../services/audio_studio_service.dart';
 import '../services/text_motion_engine.dart';
 import '../services/sticker_renderer.dart';
 import '../services/audio_spectrum_service.dart';
@@ -40,6 +41,7 @@ import '../widgets/stickers_studio_card.dart';
 import '../widgets/audio_spectrum_card.dart';
 import '../widgets/video_effects_card.dart';
 import '../widgets/pro_studio_panel.dart';
+import '../widgets/audio_studio_panel.dart';
 import '../widgets/online_ai_video_card.dart';
 import '../widgets/hyperframes_card.dart';
 import '../widgets/sfx_studio_card.dart';
@@ -3966,6 +3968,8 @@ class _HomeScreenState extends State<HomeScreen>
     OfflineAiService.cancelActiveTask();
     StockVideoService.cancelDownload();
     ProStudioService.cancelActiveTask();
+    AudioStudioService.cancelActiveTask();
+    AudioStudioService.stopMicRecording();
     OnlineAiVideoService.cancelActiveGeneration();
     _autosaveTimer?.cancel();
     _statusAutoHideTimer?.cancel();
@@ -14815,6 +14819,8 @@ class _HomeScreenState extends State<HomeScreen>
     OfflineAiService.cancelActiveTask();
     StockVideoService.cancelDownload();
     ProStudioService.cancelActiveTask();
+    AudioStudioService.cancelActiveTask();
+    AudioStudioService.stopMicRecording();
     OnlineAiVideoService.cancelActiveGeneration();
     StudioFontManager.cancelFontDownload();
     if (_isCancellingTask) {
@@ -23765,6 +23771,130 @@ class _HomeScreenState extends State<HomeScreen>
           },
           onVideoReady: (path) async =>
               await _addMediaToTimeline(path, autoPlay: true),
+          onOutputReady: (path) => setState(() {
+            _lastOutputPath = path;
+            _showStatusCard = true;
+          }),
+        ),
+        const SizedBox(height: 8),
+        AudioStudioPanel(
+          isProcessing: _isAnyBusy,
+          activeVideoPath: _activePreviewClip?.path,
+          selectedAudioLayer:
+              (_selectedLayer != null && _selectedLayer!.type == 'audio')
+                  ? _selectedLayer
+                  : null,
+          timelineDurationSec: _playableTimelineEndSec,
+          currentPlayheadSec: _currentSec,
+          isPlaying: _isPlaying,
+          onStatusUpdate: (busy, status, prog) {
+            setState(() {
+              _isProcessing = busy;
+              _statusMessage = status;
+              _progress = prog;
+              _showStatusCard = true;
+            });
+            _syncSpinner();
+          },
+          onMediaProcessed: (
+            outPath, {
+            required bool isAudioOnly,
+            required bool replaceTarget,
+            bool removeActiveVideoClip = false,
+          }) async {
+            if (isAudioOnly) {
+              if (removeActiveVideoClip) {
+                final cur = _activePreviewClip;
+                if (cur != null) {
+                  _pushHistory();
+                  setState(() {
+                    _clips.removeWhere((c) => c.id == cur.id);
+                    _pruneOrphanedTransitions();
+                    if (_selectedClipId == cur.id) {
+                      _selectedClipId =
+                          _clips.isNotEmpty ? _clips.first.id : null;
+                    }
+                  });
+                  _syncPreviewAfterTimelineEdit();
+                }
+              }
+              final sel = _selectedLayer;
+              if (replaceTarget && sel != null && sel.type == 'audio') {
+                final dur = await ClipService.probeDurationSec(outPath);
+                if (!mounted) return;
+                _pushHistory();
+                _addFileToMediaPool(outPath);
+                setState(() {
+                  sel.content = outPath;
+                  sel.name = p.basename(outPath);
+                  sel.sourceDurationSec = dur;
+                  sel.endSec = sel.startSec + dur;
+                  _hasUnsavedChanges = true;
+                });
+                _syncAudioLayerPlayers(_currentSec, forceSeek: true);
+              } else {
+                await _addMediaToTimeline(
+                  outPath,
+                  autoPlay: false,
+                  switchToPropertiesTab: false,
+                  forceA2: true,
+                );
+              }
+            } else {
+              final cur = _activePreviewClip;
+              if (replaceTarget && cur != null) {
+                await _replaceClipInTimeline(cur, outPath, autoPlay: true);
+              } else {
+                await _addMediaToTimeline(outPath, autoPlay: true);
+              }
+            }
+          },
+          onBgmOrMicReady: (
+            audioPath, {
+            double? placeAtSec,
+            bool enableAutoDucking = false,
+          }) async {
+            if (!File(audioPath).existsSync()) return;
+            _addFileToMediaPool(audioPath);
+            final dur = await ClipService.probeDurationSec(audioPath);
+            if (!mounted) return;
+            _pushHistory();
+            final startAt = (placeAtSec ?? _currentSec)
+                .clamp(0.0, 36000.0)
+                .toDouble();
+            final newLayer = TimelineLayer(
+              id: DateTime.now().microsecondsSinceEpoch.toString(),
+              type: 'audio',
+              name: p.basename(audioPath),
+              content: audioPath,
+              startSec: startAt,
+              endSec: startAt + dur,
+              position: 'a2',
+              trackLane: 0,
+            )..sourceDurationSec = dur;
+            setState(() {
+              _layers.add(newLayer);
+              _layerStyles.putIfAbsent(newLayer.id, () => LayerStyle());
+              _selectedLayerId = newLayer.id;
+              _selectedClipId = null;
+              _selectedCaptionId = null;
+              if (enableAutoDucking) _autoDucking = true;
+              _hasUnsavedChanges = true;
+              _statusMessage =
+                  'Added to A2: ${p.basename(audioPath)}${enableAutoDucking ? " (Auto-Ducking ON)" : ""}';
+            });
+            _syncAudioLayerPlayers(_currentSec, forceSeek: true);
+          },
+          onTogglePlaybackForMic: (shouldPlay) {
+            if (shouldPlay && !_isPlaying) {
+              _togglePlayPause();
+            } else if (!shouldPlay && _isPlaying) {
+              _togglePlayPause();
+            }
+          },
+          onAddTimelineMarkers: _addOfflineAiMarkers,
+          onAutoCutVideoOnBeats: _autoCutV1OnBeats,
+          onAutoBeatSyncV1Clips: _autoBeatSyncV1Clips,
           onOutputReady: (path) => setState(() {
             _lastOutputPath = path;
             _showStatusCard = true;

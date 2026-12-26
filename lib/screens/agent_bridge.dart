@@ -1291,6 +1291,135 @@ $transcriptLines'''
                 await _replaceClipInTimeline(clip, out, autoPlay: false);
                 _setStatus('Replaced clip audio: ${p.basename(out)}');
               })),
+      AgentTool('audio_voice_changer', 'apply Voice Changer FX (deep_narrator|male_to_female|female_to_male|chipmunk|robot|demon|telephone|walkie_talkie|megaphone|anonymous) to active clip/audio. args {preset?, clip_index?}',
+          (a) => done(() async {
+                final preset = ns(a['preset'], 'deep_narrator');
+                final clip = targetClip(a);
+                final out = await AudioStudioService.applyVoiceChanger(
+                  clip.path,
+                  presetId: preset,
+                  onProgress: (v) => _setStatus('Voice FX (${(v * 100).round()}%)...'),
+                );
+                _addFileToMediaPool(out);
+                await _replaceClipInTimeline(clip, out, autoPlay: false);
+                _setStatus('Applied Voice Changer ($preset): ${p.basename(out)}');
+              })),
+      AgentTool('audio_reverb_echo', 'apply Room Acoustics / Reverb / Echo (mosque_hall|concert_hall|studio_room|canyon_echo|slapback|dreamy_cave). args {preset?, wet_mix?: 0.55, clip_index?}',
+          (a) => done(() async {
+                final preset = ns(a['preset'], 'mosque_hall');
+                final wet = n(a['wet_mix'], 0.55);
+                final clip = targetClip(a);
+                final out = await AudioStudioService.applyReverbOrEcho(
+                  clip.path,
+                  presetId: preset,
+                  wetMix: wet,
+                  onProgress: (v) => _setStatus('Reverb (${(v * 100).round()}%)...'),
+                );
+                _addFileToMediaPool(out);
+                await _replaceClipInTimeline(clip, out, autoPlay: false);
+                _setStatus('Applied Reverb ($preset): ${p.basename(out)}');
+              })),
+      AgentTool('audio_stem_split', 'separate Vocals Only (remove music) OR Music Only (remove vocals) using Offline UVR MDX-Net AI plugin. args {mode: vocals|instrumental, apply_to_video?: true, clip_index?}',
+          (a) => done(() async {
+                final mode = ns(a['mode'], 'vocals') == 'instrumental' ? 'instrumental' : 'vocals';
+                final applyToVid = a['apply_to_video'] == null ? true : nb(a['apply_to_video']);
+                final clip = targetClip(a);
+                final res = await OfflineAiService.separateMusicStem(
+                  clip.path,
+                  stemMode: mode,
+                  onProgress: (msg, _) => _setStatus(msg),
+                );
+                if (applyToVid) {
+                  final muxed = await OfflineAiService.muxStemIntoVideo(
+                    clip.path,
+                    res.outputPath,
+                    suffixTag: mode == 'vocals' ? 'no_music' : 'no_vocals',
+                    onProgress: (msg, _) => _setStatus(msg),
+                  );
+                  _addFileToMediaPool(muxed);
+                  await _replaceClipInTimeline(clip, muxed, autoPlay: false);
+                  _setStatus('Stem applied to video ($mode, ${res.engineUsed})');
+                } else {
+                  await _addMediaToTimeline(res.outputPath, autoPlay: false, switchToPropertiesTab: false, forceA2: true);
+                  _setStatus('Stem audio added to A2 ($mode, ${res.engineUsed})');
+                }
+              })),
+      AgentTool('audio_generate_bgm', 'generate copyright-free BGM/ambient bed on A2 (islamic_pad|cinematic_drone|lofi_chill|corporate_tech|news_bed|rain_ambience|ocean_waves|night_wind). args {preset?, duration_sec?: 30, auto_duck?: true}',
+          (a) => done(() async {
+                final preset = ns(a['preset'], 'islamic_pad');
+                final dur = n(a['duration_sec'], _playableTimelineEndSec > 5 ? _playableTimelineEndSec : 30.0);
+                final out = await AudioStudioService.generateBuiltInBgm(
+                  presetId: preset,
+                  durationSec: dur,
+                  onProgress: (v) => _setStatus('Generating BGM (${(v * 100).round()}%)...'),
+                );
+                if (a['auto_duck'] == null || nb(a['auto_duck'])) {
+                  setState(() => _autoDucking = true);
+                }
+                await _addMediaToTimeline(out, autoPlay: false, switchToPropertiesTab: false, forceA2: true);
+                _setStatus('Generated BGM ($preset) on A2');
+              })),
+      AgentTool('audio_pitch_tempo', 'independently shift Pitch (-12..+12 semitones) and Tempo (0.5..2.0x). args {semitones?: 0, tempo?: 1.0, clip_index?}',
+          (a) => done(() async {
+                final st = n(a['semitones'], 0.0);
+                final sp = n(a['tempo'], 1.0);
+                final clip = targetClip(a);
+                final out = await AudioStudioService.applyPitchAndTempo(
+                  clip.path,
+                  semitones: st,
+                  tempo: sp,
+                  onProgress: (v) => _setStatus('Pitch/Tempo (${(v * 100).round()}%)...'),
+                );
+                _addFileToMediaPool(out);
+                await _replaceClipInTimeline(clip, out, autoPlay: false);
+                _setStatus('Applied Pitch (${st.toStringAsFixed(1)} st) & Tempo (${sp.toStringAsFixed(2)}x)');
+              })),
+      AgentTool('audio_fade', 'apply smooth audio Fade-In & Fade-Out to active clip. args {fade_in?: 1.0, fade_out?: 1.5, curve?: qsin|tri|exp, clip_index?}',
+          (a) => done(() async {
+                final fi = n(a['fade_in'], 1.0);
+                final fo = n(a['fade_out'], 1.5);
+                final curve = ns(a['curve'], 'qsin');
+                final clip = targetClip(a);
+                final out = await AudioStudioService.applyAudioFades(
+                  clip.path,
+                  fadeInSec: fi,
+                  fadeOutSec: fo,
+                  curve: curve,
+                  onProgress: (v) => _setStatus('Audio Fade (${(v * 100).round()}%)...'),
+                );
+                _addFileToMediaPool(out);
+                await _replaceClipInTimeline(clip, out, autoPlay: false);
+                _setStatus('Applied Audio Fades (${fi}s in / ${fo}s out)');
+              })),
+      AgentTool('audio_podcast_leveler', 'run Broadcast Podcast Auto-Leveler (dynaudnorm + de-breath gate + -14 LUFS). args {auto_level?: true, de_breath?: true, clip_index?}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final out = await AudioStudioService.applyPodcastAutoLeveler(
+                  clip.path,
+                  autoLevel: a['auto_level'] == null ? true : nb(a['auto_level']),
+                  deBreathGate: a['de_breath'] == null ? true : nb(a['de_breath']),
+                  onProgress: (v) => _setStatus('Podcast Leveler (${(v * 100).round()}%)...'),
+                );
+                _addFileToMediaPool(out);
+                await _replaceClipInTimeline(clip, out, autoPlay: false);
+                _setStatus('Podcast Broadcast Auto-Leveler applied');
+              })),
+      AgentTool('audio_8d_stereo', 'apply Viral 8D Rotating Headphone Audio, Stereo Pan, or Wide 3D Surround. args {mode: 8d_rotate|pan|wide_3d, pan?: 0.0, rotate_hz?: 0.18, width?: 1.8, clip_index?}',
+          (a) => done(() async {
+                final mode = ns(a['mode'], '8d_rotate');
+                final clip = targetClip(a);
+                final out = await AudioStudioService.applyStereoAnd8dAudio(
+                  clip.path,
+                  mode: mode,
+                  panValue: n(a['pan'], 0.0),
+                  rotateSpeedHz: n(a['rotate_hz'], 0.18),
+                  stereoWidth: n(a['width'], 1.8),
+                  onProgress: (v) => _setStatus('Spatial Audio (${(v * 100).round()}%)...'),
+                );
+                _addFileToMediaPool(out);
+                await _replaceClipInTimeline(clip, out, autoPlay: false);
+                _setStatus('Applied Spatial Audio ($mode)');
+              })),
 
       // ==================== PRO / VIDEO TAB TOOLS (TRIM, ROTATE, MERGE, WATERMARK, FRAME, COMPRESS/GIF, BLACK CANVAS) ====================
       AgentTool('trim_clip', 'trim active video clip between start and end seconds. args {start, end, clip_index?}',
