@@ -20283,7 +20283,9 @@ class _HomeScreenState extends State<HomeScreen>
                   final fam = await StudioFontManager.loadFontFamily(asset.path);
                   if (mounted) {
                     setState(() {
-                      _activeFontPath = asset.path;
+                      _customFontPath = asset.path;
+                      _selectedFontName =
+                          StudioFontManager.displayNameForPath(asset.path);
                       if (fam != null) _loadedTextFontFamily = fam;
                       _statusMessage = 'Loaded Local Font: ${asset.name}';
                       _showStatusCard = true;

@@ -570,13 +570,13 @@ ${jsonEncode([for (final s in samples) s.toJson()])}''';
     return (
       ruleBook: heuristicBook,
       backend: 'offline_acoustic_trainer',
-      patterns: [
+      patterns: <String>[
         'Target Voice Loudness: ${targetVoiceDb.toStringAsFixed(1)} dB',
         'Optimal Max Pause Threshold: ${maxPause.toStringAsFixed(2)}s',
       ],
-      avoidedMistakes: poorSamples.isNotEmpty
-          ? ['Trim dead-air silences observed in poor-performing uploads']
-          : const [],
+      mistakes: poorSamples.isNotEmpty
+          ? <String>['Trim dead-air silences observed in poor-performing uploads']
+          : const <String>[],
       summary:
           'Compiled Rule Book "${heuristicBook.profileName}" offline from ${samples.length} source(s).',
     );

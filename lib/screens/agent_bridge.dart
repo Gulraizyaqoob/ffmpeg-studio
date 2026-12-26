@@ -1071,7 +1071,9 @@ $transcriptLines'''
                 if (kind == LocalAssetKind.font) {
                   final fam = await StudioFontManager.loadFontFamily(picked.path);
                   setState(() {
-                    _activeFontPath = picked.path;
+                    _customFontPath = picked.path;
+                    _selectedFontName =
+                        StudioFontManager.displayNameForPath(picked.path);
                     if (fam != null) _loadedTextFontFamily = fam;
                   });
                   _setStatus('Loaded copyright-safe local font: ${picked.name}');
