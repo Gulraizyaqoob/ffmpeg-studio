@@ -2181,7 +2181,7 @@ $transcriptLines'''
           }),
       AgentTool(
           'add_stock_video',
-          'Search & download a real HD free stock video (Mixkit/Pexels/Pixabay/Coverr/Wikimedia/Archive/NASA) and add it directly onto V1 Timeline or V2 B-Roll Overlay! args {query, target?: v1|v2, start?, duration?, source?: all|mixkit|pexels|pixabay|coverr|wikimedia|archive|nasa, orientation?: all|landscape|portrait, quality?: hd|sd}',
+          'Search & download a real HD/4K free stock video (Mixkit/Pexels/Pixabay/Coverr/Wikimedia/Archive/NASA) and add it directly onto V1 Timeline or V2 B-Roll Overlay! args {query, target?: v1|v2, start?, duration?, source?: all|mixkit|pexels|pixabay|coverr|wikimedia|archive|nasa, orientation?: all|landscape|portrait, quality?: 480p|720p|1080p|2k|4k}',
           (a) => done(() async {
                 final q = ns(a['query']);
                 if (q.isEmpty) throw Exception('Stock video query is required.');
@@ -2191,7 +2191,7 @@ $transcriptLines'''
                   a['orientation'],
                   _aspectRatioMode == '9:16' ? 'portrait' : 'all',
                 );
-                final qual = ns(a['quality'], 'hd');
+                final qual = ns(a['quality'], '1080p');
                 _setStatus('Searching stock videos for "$q"...');
                 final items = await StockVideoService.searchVideos(
                   query: q,

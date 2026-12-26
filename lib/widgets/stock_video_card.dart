@@ -3,8 +3,9 @@ import 'package:path/path.dart' as p;
 import '../services/stock_video_service.dart';
 import 'color_picker_dialog.dart';
 
-/// In-App Multi-Site Free Stock Video Browser & Downloader for the Video Tab.
+/// In-App Unlimited Multi-Site Free Stock Video Browser & Quality-Controlled Downloader.
 /// Supports Mixkit, Wikimedia, Archive.org, NASA (Zero API Key) + Pexels, Pixabay, Coverr (Optional Free Keys).
+/// Features Infinite Scroll Pagination + Explicit Quality Picker (Ask / 480p / 720p / 1080p / 2K / 4K).
 class StockVideoCard extends StatefulWidget {
   final bool isProcessing;
   final void Function(bool busy, String status, double progress) onStatusUpdate;
@@ -24,10 +25,14 @@ class StockVideoCard extends StatefulWidget {
 
 class _StockVideoCardState extends State<StockVideoCard> {
   final TextEditingController _searchCtrl = TextEditingController();
+  final ScrollController _inlineScrollCtrl = ScrollController();
+
   String _selectedSource = 'all';
   String _orientation = 'all'; // all | landscape | portrait
-  String _quality = 'hd'; // hd | sd
+  String _qualityMode = 'ask'; // 'ask' | '480p' | '720p' | '1080p' | '2k' | '4k'
+  String _lastPickedQuality = '1080p';
   bool _isSearching = false;
+  bool _isLoadingMore = false;
   bool _isDownloading = false;
   String? _downloadingId;
   int _page = 1;
@@ -52,12 +57,26 @@ class _StockVideoCardState extends State<StockVideoCard> {
   void initState() {
     super.initState();
     StockVideoKeys.ensureLoaded();
+    _inlineScrollCtrl.addListener(_onInlineScroll);
   }
 
   @override
   void dispose() {
+    _inlineScrollCtrl.removeListener(_onInlineScroll);
+    _inlineScrollCtrl.dispose();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  void _onInlineScroll() {
+    if (_isSearching || _isLoadingMore || _results.isEmpty || _lastQuery.isEmpty) {
+      return;
+    }
+    if (_inlineScrollCtrl.hasClients &&
+        _inlineScrollCtrl.position.pixels >=
+            _inlineScrollCtrl.position.maxScrollExtent - 160) {
+      _runSearch(loadMore: true);
+    }
   }
 
   Future<void> _runSearch({bool loadMore = false, String? overrideQuery}) async {
@@ -66,33 +85,41 @@ class _StockVideoCardState extends State<StockVideoCard> {
       setState(() => _infoText = 'Enter a keyword (e.g. nature, city, business)...');
       return;
     }
+    if (loadMore && (_isSearching || _isLoadingMore)) return;
     if (overrideQuery != null) {
       _searchCtrl.text = overrideQuery;
     }
 
     final nextPage = loadMore ? (_page + 1) : 1;
     setState(() {
-      _isSearching = true;
-      _infoText = loadMore
-          ? 'Loading page $nextPage...'
-          : 'Searching free stock videos for "$q"...';
-      if (!loadMore) {
+      if (loadMore) {
+        _isLoadingMore = true;
+        _infoText = 'Loading more videos (page $nextPage)...';
+      } else {
+        _isSearching = true;
         _results = [];
         _page = 1;
         _lastQuery = q;
+        _infoText = 'Searching free stock videos for "$q"...';
       }
     });
 
     try {
+      final existingUrls = loadMore
+          ? _results.map((e) => e.downloadUrl).toSet()
+          : const <String>{};
       final items = await StockVideoService.searchVideos(
         query: q,
         source: _selectedSource,
         orientation: _orientation,
         page: nextPage,
+        limitPerSource: 28,
+        excludeUrls: existingUrls,
       );
       if (!mounted) return;
       setState(() {
         _isSearching = false;
+        _isLoadingMore = false;
         _page = nextPage;
         if (loadMore) {
           final seen = _results.map((e) => e.downloadUrl).toSet();
@@ -104,51 +131,246 @@ class _StockVideoCardState extends State<StockVideoCard> {
         }
         _infoText = _results.isEmpty
             ? 'No clips found. Try simpler English words or add free Pexels/Pixabay keys.'
-            : '${_results.length} free stock videos ready';
+            : '${_results.length} videos loaded • Scroll down for unlimited more!';
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _isSearching = false;
+        _isLoadingMore = false;
         _infoText = 'Search error: $e';
       });
     }
   }
 
-  Future<void> _downloadAndAdd(
+  /// Opens a crisp Quality Picker Dialog (480p / 720p / 1080p / 2K / 4K) before downloading!
+  Future<String?> _askDownloadQualityDialog(
     StockVideoItem item, {
     required bool asOverlayV2,
   }) async {
-    if (widget.isProcessing || _isDownloading) return;
+    String selected = _lastPickedQuality;
+    bool rememberChoice = false;
+
+    final chosen = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: StudioTheme.current.bgPanel,
+          title: Row(
+            children: [
+              const Icon(Icons.high_quality_rounded,
+                  size: 18, color: Color(0xFF22D3EE)),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Choose Video Quality (${asOverlayV2 ? "V2 B-Roll" : "V1 Timeline"})',
+                  style: const TextStyle(
+                      fontSize: 13.5, fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: 390,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  '${item.title}  •  ${item.source} (${item.durationLabel})',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11, color: Colors.white70),
+                ),
+                const SizedBox(height: 10),
+                for (final opt in StockVideoService.downloadQualityChoices)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 5),
+                    child: InkWell(
+                      onTap: () => setDlg(() => selected = opt.id),
+                      borderRadius: BorderRadius.circular(7),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 7.5),
+                        decoration: BoxDecoration(
+                          color: selected == opt.id
+                              ? const Color(0xFF06B6D4).withAlpha(38)
+                              : StudioTheme.current.bgInput,
+                          borderRadius: BorderRadius.circular(7),
+                          border: Border.all(
+                            color: selected == opt.id
+                                ? const Color(0xFF22D3EE)
+                                : Colors.white12,
+                            width: selected == opt.id ? 1.5 : 1,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              selected == opt.id
+                                  ? Icons.radio_button_checked_rounded
+                                  : Icons.radio_button_off_rounded,
+                              size: 16,
+                              color: selected == opt.id
+                                  ? const Color(0xFF22D3EE)
+                                  : Colors.white54,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    opt.label,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.bold,
+                                      color: selected == opt.id
+                                          ? Colors.white
+                                          : Colors.white70,
+                                    ),
+                                  ),
+                                  Text(
+                                    opt.subtitle,
+                                    style: const TextStyle(
+                                        fontSize: 9.8, color: Colors.white54),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: item.hasNativeQuality(opt.id)
+                                    ? const Color(0xFF22C55E).withAlpha(34)
+                                    : Colors.white10,
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(
+                                item.hasNativeQuality(opt.id)
+                                    ? 'NATIVE'
+                                    : 'EXACT',
+                                style: TextStyle(
+                                  fontSize: 8.8,
+                                  fontWeight: FontWeight.bold,
+                                  color: item.hasNativeQuality(opt.id)
+                                      ? const Color(0xFF4ADE80)
+                                      : Colors.white60,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                const SizedBox(height: 4),
+                InkWell(
+                  onTap: () =>
+                      setDlg(() => rememberChoice = !rememberChoice),
+                  borderRadius: BorderRadius.circular(5),
+                  child: Row(
+                    children: [
+                      Checkbox(
+                        value: rememberChoice,
+                        visualDensity: VisualDensity.compact,
+                        activeColor: const Color(0xFF06B6D4),
+                        onChanged: (v) =>
+                            setDlg(() => rememberChoice = v ?? false),
+                      ),
+                      const Expanded(
+                        child: Text(
+                          'Set as default quality (change anytime in dropdown)',
+                          style: TextStyle(fontSize: 10.5, color: Colors.white70),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF06B6D4),
+                foregroundColor: Colors.black,
+              ),
+              onPressed: () => Navigator.pop(ctx, selected),
+              icon: const Icon(Icons.download_rounded, size: 15),
+              label: Text(
+                'Download ${selected.toUpperCase()}',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (chosen != null && mounted) {
+      setState(() {
+        _lastPickedQuality = chosen;
+        if (rememberChoice) {
+          _qualityMode = chosen;
+        }
+      });
+    }
+    return chosen;
+  }
+
+  Future<bool> _downloadAndAdd(
+    StockVideoItem item, {
+    required bool asOverlayV2,
+  }) async {
+    if (widget.isProcessing || _isDownloading) return false;
+
+    String targetQuality = _qualityMode;
+    if (targetQuality == 'ask') {
+      final picked = await _askDownloadQualityDialog(
+        item,
+        asOverlayV2: asOverlayV2,
+      );
+      if (picked == null || !mounted) return false;
+      targetQuality = picked;
+    }
+
     setState(() {
       _isDownloading = true;
       _downloadingId = item.id;
     });
     widget.onStatusUpdate(
       true,
-      'Downloading ${item.source} video: ${item.title}...',
+      'Downloading ${item.source} [${targetQuality.toUpperCase()}]: ${item.title}...',
       0.06,
     );
 
     try {
       final localPath = await StockVideoService.downloadStockVideo(
         item,
-        quality: _quality,
+        quality: targetQuality,
         onProgress: (msg, prog) {
           widget.onStatusUpdate(true, msg, prog);
         },
       );
-      if (!mounted) return;
+      if (!mounted) return false;
       await widget.onStockVideoReady(localPath, asOverlayV2: asOverlayV2);
       widget.onStatusUpdate(
         false,
-        'Added Stock Video (${asOverlayV2 ? "V2 B-Roll" : "V1 Timeline"}): ${p.basename(localPath)}',
+        'Added ${targetQuality.toUpperCase()} Stock Video (${asOverlayV2 ? "V2 B-Roll" : "V1 Timeline"}): ${p.basename(localPath)}',
         1.0,
       );
+      return true;
     } catch (e) {
       if (mounted) {
         widget.onStatusUpdate(false, 'Stock Video Error: $e', 0.0);
       }
+      return false;
     } finally {
       if (mounted) {
         setState(() {
@@ -198,7 +420,7 @@ class _StockVideoCardState extends State<StockVideoCard> {
                   ),
                   child: const Text(
                     'Active right now with ZERO keys: Mixkit, Wikimedia Commons, Archive.org & NASA HD.\n'
-                    'Add free API keys below to unlock millions of HD/4K clips from Pexels, Pixabay & Coverr!',
+                    'Add free API keys below to unlock millions of native 1080p/2K/4K clips from Pexels, Pixabay & Coverr!',
                     style: TextStyle(fontSize: 11, color: Colors.white70, height: 1.35),
                   ),
                 ),
@@ -264,14 +486,15 @@ class _StockVideoCardState extends State<StockVideoCard> {
   }
 
   void _openFullScreenBrowser() {
+    final dlgScrollCtrl = ScrollController();
     showDialog<void>(
       context: context,
       builder: (ctx) => Dialog(
         backgroundColor: StudioTheme.current.bgPanel,
         insetPadding: const EdgeInsets.all(24),
         child: SizedBox(
-          width: 980,
-          height: 680,
+          width: 1020,
+          height: 700,
           child: StatefulBuilder(
             builder: (ctx, setDlg) {
               Future<void> dlgSearch({bool more = false, String? q}) async {
@@ -289,12 +512,46 @@ class _StockVideoCardState extends State<StockVideoCard> {
                         const Icon(Icons.video_library_rounded,
                             size: 18, color: Color(0xFF22D3EE)),
                         const SizedBox(width: 8),
-                        const Text(
-                          'Stock Video Browser (Mixkit • Pexels • Pixabay • Coverr • Wikimedia • Archive • NASA)',
-                          style: TextStyle(
-                              fontSize: 13.5, fontWeight: FontWeight.bold),
+                        const Expanded(
+                          child: Text(
+                            'Unlimited Stock Video Browser (480p • 720p • 1080p • 2K • 4K)',
+                            style: TextStyle(
+                                fontSize: 13.5, fontWeight: FontWeight.bold),
+                          ),
                         ),
-                        const Spacer(),
+                        SizedBox(
+                          width: 145,
+                          child: DropdownButtonFormField<String>(
+                            value: _qualityMode,
+                            isDense: true,
+                            style: const TextStyle(
+                                fontSize: 11, color: Colors.white),
+                            dropdownColor: StudioTheme.current.bgPanel,
+                            decoration: const InputDecoration(
+                              contentPadding: EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 5),
+                            ),
+                            items: const [
+                              DropdownMenuItem(
+                                  value: 'ask', child: Text('Ask Quality')),
+                              DropdownMenuItem(
+                                  value: '480p', child: Text('480p SD')),
+                              DropdownMenuItem(
+                                  value: '720p', child: Text('720p HD')),
+                              DropdownMenuItem(
+                                  value: '1080p', child: Text('1080p Full HD')),
+                              DropdownMenuItem(
+                                  value: '2k', child: Text('2K (1440p)')),
+                              DropdownMenuItem(
+                                  value: '4k', child: Text('4K UHD')),
+                            ],
+                            onChanged: (v) {
+                              setState(() => _qualityMode = v ?? 'ask');
+                              setDlg(() {});
+                            },
+                          ),
+                        ),
+                        const SizedBox(width: 6),
                         IconButton(
                           onPressed: () => Navigator.pop(ctx),
                           icon: const Icon(Icons.close_rounded, size: 18),
@@ -310,7 +567,7 @@ class _StockVideoCardState extends State<StockVideoCard> {
                             style: const TextStyle(fontSize: 12.5),
                             decoration: const InputDecoration(
                               hintText:
-                                  'Search stock videos (e.g. sunset beach, drone city, business laptop)...',
+                                  'Search unlimited stock videos (e.g. sunset beach, drone city, business)...',
                               prefixIcon: Icon(Icons.search_rounded, size: 16),
                             ),
                             onSubmitted: (_) => dlgSearch(),
@@ -346,26 +603,38 @@ class _StockVideoCardState extends State<StockVideoCard> {
                                 _isSearching
                                     ? 'Searching stock video libraries...'
                                     : (_infoText.isEmpty
-                                        ? 'Search any topic to browse royalty-free HD stock videos.'
+                                        ? 'Search any topic to browse unlimited HD/4K stock videos.'
                                         : _infoText),
                                 style: const TextStyle(
                                     fontSize: 12.5, color: Colors.white60),
                               ),
                             )
-                          : GridView.builder(
-                              gridDelegate:
-                                  const SliverGridDelegateWithFixedCrossAxisCount(
-                                crossAxisCount: 4,
-                                crossAxisSpacing: 10,
-                                mainAxisSpacing: 10,
-                                childAspectRatio: 1.18,
-                              ),
-                              itemCount: _results.length,
-                              itemBuilder: (_, idx) => _buildVideoTile(
-                                _results[idx],
-                                onAfterAdd: () {
-                                  if (ctx.mounted) Navigator.pop(ctx);
-                                },
+                          : NotificationListener<ScrollNotification>(
+                              onNotification: (n) {
+                                if (!_isSearching &&
+                                    !_isLoadingMore &&
+                                    n.metrics.pixels >=
+                                        n.metrics.maxScrollExtent - 220) {
+                                  dlgSearch(more: true);
+                                }
+                                return false;
+                              },
+                              child: GridView.builder(
+                                controller: dlgScrollCtrl,
+                                gridDelegate:
+                                    const SliverGridDelegateWithFixedCrossAxisCount(
+                                  crossAxisCount: 4,
+                                  crossAxisSpacing: 10,
+                                  mainAxisSpacing: 10,
+                                  childAspectRatio: 1.18,
+                                ),
+                                itemCount: _results.length,
+                                itemBuilder: (_, idx) => _buildVideoTile(
+                                  _results[idx],
+                                  onAfterAdd: () {
+                                    if (ctx.mounted) Navigator.pop(ctx);
+                                  },
+                                ),
                               ),
                             ),
                     ),
@@ -373,17 +642,29 @@ class _StockVideoCardState extends State<StockVideoCard> {
                       const SizedBox(height: 8),
                       Row(
                         children: [
-                          Text(_infoText,
-                              style: const TextStyle(
-                                  fontSize: 11, color: Colors.white60)),
+                          Text(
+                            _isLoadingMore
+                                ? 'Loading next batch of videos...'
+                                : _infoText,
+                            style: const TextStyle(
+                                fontSize: 11, color: Colors.white60),
+                          ),
                           const Spacer(),
                           OutlinedButton.icon(
-                            onPressed: _isSearching
+                            onPressed: (_isSearching || _isLoadingMore)
                                 ? null
                                 : () => dlgSearch(more: true),
-                            icon: const Icon(Icons.add_circle_outline_rounded,
-                                size: 14),
-                            label: const Text('Load More Videos'),
+                            icon: _isLoadingMore
+                                ? const SizedBox(
+                                    width: 12,
+                                    height: 12,
+                                    child: CircularProgressIndicator(
+                                        strokeWidth: 2),
+                                  )
+                                : const Icon(Icons.add_circle_outline_rounded,
+                                    size: 14),
+                            label: Text(
+                                'Load More (${_results.length} loaded)'),
                           ),
                         ],
                       ),
@@ -395,7 +676,7 @@ class _StockVideoCardState extends State<StockVideoCard> {
           ),
         ),
       ),
-    );
+    ).whenComplete(dlgScrollCtrl.dispose);
   }
 
   Widget _buildSourceFilterBar({VoidCallback? onChanged}) {
@@ -502,8 +783,8 @@ class _StockVideoCardState extends State<StockVideoCard> {
                   left: 4,
                   top: 4,
                   child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 4.5, vertical: 1.5),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 4.5, vertical: 1.5),
                     decoration: BoxDecoration(
                       color: Colors.black.withAlpha(190),
                       borderRadius: BorderRadius.circular(4),
@@ -522,8 +803,8 @@ class _StockVideoCardState extends State<StockVideoCard> {
                   right: 4,
                   top: 4,
                   child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 4, vertical: 1.5),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 4, vertical: 1.5),
                     decoration: BoxDecoration(
                       color: Colors.black.withAlpha(190),
                       borderRadius: BorderRadius.circular(4),
@@ -574,8 +855,9 @@ class _StockVideoCardState extends State<StockVideoCard> {
                         onTap: (widget.isProcessing || _isDownloading)
                             ? null
                             : () async {
-                                await _downloadAndAdd(item, asOverlayV2: false);
-                                onAfterAdd?.call();
+                                final ok = await _downloadAndAdd(item,
+                                    asOverlayV2: false);
+                                if (ok) onAfterAdd?.call();
                               },
                         borderRadius: BorderRadius.circular(4),
                         child: Container(
@@ -605,8 +887,9 @@ class _StockVideoCardState extends State<StockVideoCard> {
                         onTap: (widget.isProcessing || _isDownloading)
                             ? null
                             : () async {
-                                await _downloadAndAdd(item, asOverlayV2: true);
-                                onAfterAdd?.call();
+                                final ok = await _downloadAndAdd(item,
+                                    asOverlayV2: true);
+                                if (ok) onAfterAdd?.call();
                               },
                         borderRadius: BorderRadius.circular(4),
                         child: Container(
@@ -652,7 +935,7 @@ class _StockVideoCardState extends State<StockVideoCard> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Top Search Bar + Expand + Keys
+        // Top Search Bar
         Row(
           children: [
             Expanded(
@@ -661,7 +944,7 @@ class _StockVideoCardState extends State<StockVideoCard> {
                 style: const TextStyle(fontSize: 11.5),
                 decoration: InputDecoration(
                   isDense: true,
-                  hintText: 'Search stock videos (nature, tech, city...)',
+                  hintText: 'Search unlimited stock videos (nature, tech, city...)',
                   prefixIcon: const Icon(Icons.search_rounded, size: 14),
                   prefixIconConstraints:
                       const BoxConstraints(minWidth: 28, minHeight: 28),
@@ -714,18 +997,19 @@ class _StockVideoCardState extends State<StockVideoCard> {
         ),
         const SizedBox(height: 6),
 
-        // Orientation + Quality + API Keys + Full Browser Row
+        // Orientation + Quality (Ask / 480p / 720p / 1080p / 2K / 4K) + Keys + Full Browser
         Row(
           children: [
             Expanded(
               child: DropdownButtonFormField<String>(
                 value: _orientation,
                 isDense: true,
-                style: const TextStyle(fontSize: 10.5, color: Colors.white),
+                isExpanded: true,
+                style: const TextStyle(fontSize: 10.2, color: Colors.white),
                 dropdownColor: th.bgPanel,
                 decoration: const InputDecoration(
                   contentPadding:
-                      EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+                      EdgeInsets.symmetric(horizontal: 6, vertical: 4),
                 ),
                 items: const [
                   DropdownMenuItem(value: 'all', child: Text('Any Ratio')),
@@ -741,24 +1025,30 @@ class _StockVideoCardState extends State<StockVideoCard> {
             const SizedBox(width: 4),
             Expanded(
               child: DropdownButtonFormField<String>(
-                value: _quality,
+                value: _qualityMode,
                 isDense: true,
-                style: const TextStyle(fontSize: 10.5, color: Colors.white),
+                isExpanded: true,
+                style: const TextStyle(fontSize: 10.2, color: Colors.white),
                 dropdownColor: th.bgPanel,
                 decoration: const InputDecoration(
                   contentPadding:
-                      EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+                      EdgeInsets.symmetric(horizontal: 6, vertical: 4),
                 ),
                 items: const [
-                  DropdownMenuItem(value: 'hd', child: Text('HD 1080p')),
-                  DropdownMenuItem(value: 'sd', child: Text('Fast 720p')),
+                  DropdownMenuItem(value: 'ask', child: Text('Ask Quality')),
+                  DropdownMenuItem(value: '480p', child: Text('480p SD')),
+                  DropdownMenuItem(value: '720p', child: Text('720p HD')),
+                  DropdownMenuItem(value: '1080p', child: Text('1080p FHD')),
+                  DropdownMenuItem(value: '2k', child: Text('2K (1440p)')),
+                  DropdownMenuItem(value: '4k', child: Text('4K UHD')),
                 ],
-                onChanged: (v) => setState(() => _quality = v ?? 'hd'),
+                onChanged: (v) => setState(() => _qualityMode = v ?? 'ask'),
               ),
             ),
             const SizedBox(width: 4),
             Tooltip(
-              message: 'Add Free Pexels / Pixabay / Coverr API Keys ($activeKeyCount/3 linked)',
+              message:
+                  'Add Free Pexels / Pixabay / Coverr API Keys ($activeKeyCount/3 linked)',
               child: InkWell(
                 onTap: _openApiKeysDialog,
                 borderRadius: BorderRadius.circular(5),
@@ -803,7 +1093,7 @@ class _StockVideoCardState extends State<StockVideoCard> {
             ),
             const SizedBox(width: 4),
             Tooltip(
-              message: 'Open Full-Screen Stock Video Browser',
+              message: 'Open Full-Screen Unlimited Stock Video Browser',
               child: InkWell(
                 onTap: _openFullScreenBrowser,
                 borderRadius: BorderRadius.circular(5),
@@ -862,8 +1152,9 @@ class _StockVideoCardState extends State<StockVideoCard> {
         if (_results.isNotEmpty) ...[
           const SizedBox(height: 6),
           SizedBox(
-            height: 295,
+            height: 330,
             child: GridView.builder(
+              controller: _inlineScrollCtrl,
               gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: 2,
                 crossAxisSpacing: 6,
@@ -879,10 +1170,22 @@ class _StockVideoCardState extends State<StockVideoCard> {
             children: [
               Expanded(
                 child: OutlinedButton.icon(
-                  onPressed:
-                      _isSearching ? null : () => _runSearch(loadMore: true),
-                  icon: const Icon(Icons.expand_more_rounded, size: 14),
-                  label: const Text('Load More', style: TextStyle(fontSize: 10.5)),
+                  onPressed: (_isSearching || _isLoadingMore)
+                      ? null
+                      : () => _runSearch(loadMore: true),
+                  icon: _isLoadingMore
+                      ? const SizedBox(
+                          width: 12,
+                          height: 12,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.expand_more_rounded, size: 14),
+                  label: Text(
+                    _isLoadingMore
+                        ? 'Loading...'
+                        : 'Load More (${_results.length})',
+                    style: const TextStyle(fontSize: 10.5),
+                  ),
                 ),
               ),
               const SizedBox(width: 6),
