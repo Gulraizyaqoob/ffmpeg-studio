@@ -649,6 +649,17 @@ class PsLayer {
   List<PsPenNode> vectorPenNodes;
   bool vectorPenClosed;
 
+  // Live-Editable Seal / Stamp Layer Properties (non-null sealStyle => live editable in Properties Panel!)
+  String? sealStyle; // 'classic_ring' | 'wax_scallop' | 'vintage_distressed' | 'rect_office' | 'royal_ribbon' | 'shield_crest'
+  String sealTopText;
+  String sealBottomText;
+  String sealCenterText;
+  Color sealColor;
+  double sealCenterTextScale; // 0.40..1.80
+  double sealArcTextScale; // 0.50..1.60
+
+  bool get isSealLayer => sealStyle != null && sealStyle!.isNotEmpty;
+
   // Text Layer Properties (Full Photoshop Character + Type Options + Paragraph)
   String text;
   double fontSize;
@@ -994,6 +1005,13 @@ class PsLayer {
     List<Offset>? customPolygonPts,
     List<PsPenNode>? vectorPenNodes,
     this.vectorPenClosed = true,
+    this.sealStyle,
+    this.sealTopText = 'OFFICIAL STUDIO SEAL',
+    this.sealBottomText = 'EST. 2026 • PAKISTAN',
+    this.sealCenterText = 'APPROVED',
+    this.sealColor = const Color(0xFFDC2626),
+    this.sealCenterTextScale = 1.0,
+    this.sealArcTextScale = 1.0,
     this.text = 'Your Heading',
     this.fontSize = 86.0,
     this.fontFamily = 'Segoe UI',
@@ -1202,6 +1220,13 @@ class PsLayer {
         customPolygonPts: List<Offset>.from(customPolygonPts),
         vectorPenNodes: vectorPenNodes.map((n) => n.copy()).toList(),
         vectorPenClosed: vectorPenClosed,
+        sealStyle: sealStyle,
+        sealTopText: sealTopText,
+        sealBottomText: sealBottomText,
+        sealCenterText: sealCenterText,
+        sealColor: sealColor,
+        sealCenterTextScale: sealCenterTextScale,
+        sealArcTextScale: sealArcTextScale,
         text: text,
         fontSize: fontSize,
         fontFamily: fontFamily,
@@ -1488,6 +1513,13 @@ class PsLayer {
       strokeWidth,
       cornerRadius,
       vecRoll,
+      sealStyle,
+      sealTopText,
+      sealBottomText,
+      sealCenterText,
+      sealColor.value,
+      sealCenterTextScale,
+      sealArcTextScale,
       text,
       fontSize,
       fontFamily,

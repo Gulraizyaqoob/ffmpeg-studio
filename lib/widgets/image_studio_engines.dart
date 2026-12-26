@@ -1926,6 +1926,8 @@ class _PsCircularSealRenderer {
     required String centerText,
     required Color color,
     required int sizePx,
+    double centerTextScale = 1.0,
+    double arcTextScale = 1.0,
   }) async {
     final rec = ui.PictureRecorder();
     final sz = sizePx.toDouble();
@@ -1933,11 +1935,16 @@ class _PsCircularSealRenderer {
     final center = Offset(sz * 0.5, sz * 0.5);
     final outerR = sz * 0.44;
     final innerR = sz * 0.30;
+    final safeCenterScale = centerTextScale.clamp(0.4, 1.8).toDouble();
+    final safeArcScale = arcTextScale.clamp(0.5, 1.6).toDouble();
 
     void drawArcText(String txt, double radius, double startCenterAngle,
         bool flipBottom, {Color? col, double fontRatio = 0.068}) {
       if (txt.isEmpty) return;
       final chars = txt.split('');
+      final lengthShrink = chars.length > 22
+          ? (22.0 / chars.length).clamp(0.62, 1.0).toDouble()
+          : 1.0;
       final double step = (math.pi * 0.80) / math.max(chars.length, 6);
       final double totalSpan = step * (chars.length - 1);
       final double startAngle = flipBottom
@@ -1954,7 +1961,7 @@ class _PsCircularSealRenderer {
           text: TextSpan(
             text: chars[i],
             style: TextStyle(
-              fontSize: sz * fontRatio,
+              fontSize: sz * fontRatio * safeArcScale * lengthShrink,
               fontWeight: FontWeight.w900,
               color: col ?? color,
             ),
@@ -1967,23 +1974,47 @@ class _PsCircularSealRenderer {
       }
     }
 
-    void drawCenterLabel(String txt,
-        {Offset? pos, Color? col, double ratio = 0.13, double maxW = 0}) {
+    void drawCenterLabel(
+      String txt, {
+      Offset? pos,
+      Color? col,
+      double ratio = 0.13,
+      double maxW = 0,
+      bool isMainCenter = false,
+    }) {
       if (txt.isEmpty) return;
       final p = pos ?? center;
-      final tp = TextPainter(
-        text: TextSpan(
-          text: txt,
-          style: TextStyle(
-            fontSize: sz * ratio,
-            fontWeight: FontWeight.w900,
-            letterSpacing: 1.4,
-            color: col ?? color,
-          ),
-        ),
-        textAlign: TextAlign.center,
-        textDirection: TextDirection.ltr,
-      )..layout(maxWidth: maxW > 0 ? maxW : innerR * 1.8);
+      final isRtl = RegExp(r'[\u0600-\u06FF]').hasMatch(txt);
+      final scaleMult = isMainCenter ? safeCenterScale : safeArcScale;
+      final allowedMaxW = maxW > 0 ? maxW : innerR * 1.78;
+      double fontSize = sz * ratio * scaleMult;
+      double letterSp = isRtl ? 0.0 : (isMainCenter ? 1.2 : 0.8);
+
+      TextPainter buildPainter(double fs, double ls) => TextPainter(
+            text: TextSpan(
+              text: txt,
+              style: TextStyle(
+                fontSize: fs,
+                fontWeight: FontWeight.w900,
+                letterSpacing: ls,
+                color: col ?? color,
+              ),
+            ),
+            textAlign: TextAlign.center,
+            maxLines: 1,
+            textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
+          )..layout();
+
+      // Always fit cleanly on ONE single line inside allowedMaxW (never wraps "APPROVED"!)
+      var tp = buildPainter(fontSize, letterSp);
+      if (tp.width > allowedMaxW && tp.width > 1.0) {
+        final fitRatio = (allowedMaxW / tp.width) * 0.95;
+        tp.dispose();
+        fontSize = math.max<double>(8.0, fontSize * fitRatio);
+        letterSp = letterSp * fitRatio;
+        tp = buildPainter(fontSize, letterSp);
+      }
+
       tp.paint(c, Offset(p.dx - tp.width * 0.5, p.dy - tp.height * 0.5));
       tp.dispose();
     }
@@ -2031,13 +2062,16 @@ class _PsCircularSealRenderer {
             ..strokeWidth = sz * 0.008);
       if (topText.isNotEmpty) {
         drawCenterLabel(topText.toUpperCase(),
-            pos: Offset(0, -rh * 0.28), ratio: 0.052, maxW: rw * 0.86);
+            pos: Offset(0, -rh * 0.28), ratio: 0.052, maxW: rw * 0.84);
       }
       drawCenterLabel(centerText.toUpperCase(),
-          pos: Offset.zero, ratio: 0.135, maxW: rw * 0.88);
+          pos: Offset.zero,
+          ratio: 0.135,
+          maxW: rw * 0.86,
+          isMainCenter: true);
       if (bottomText.isNotEmpty) {
         drawCenterLabel(bottomText.toUpperCase(),
-            pos: Offset(0, rh * 0.29), ratio: 0.048, maxW: rw * 0.86);
+            pos: Offset(0, rh * 0.29), ratio: 0.048, maxW: rw * 0.84);
       }
       c.restore();
     } else if (style == 'wax_scallop') {
@@ -2076,7 +2110,10 @@ class _PsCircularSealRenderer {
       drawArcText(bottomText.toUpperCase(), sz * 0.31, math.pi * 0.5, true,
           col: Colors.white, fontRatio: 0.056);
       drawCenterLabel(centerText.toUpperCase(),
-          col: Colors.white, ratio: 0.12, maxW: sz * 0.44);
+          col: Colors.white,
+          ratio: 0.115,
+          maxW: sz * 0.44,
+          isMainCenter: true);
     } else if (style == 'royal_ribbon') {
       final ribCenter = Offset(center.dx, sz * 0.40);
       final leftRib = Path()
@@ -2114,14 +2151,18 @@ class _PsCircularSealRenderer {
           pos: Offset(ribCenter.dx, ribCenter.dy - sz * 0.11),
           col: Colors.white,
           ratio: 0.044,
-          maxW: sz * 0.42);
+          maxW: sz * 0.40);
       drawCenterLabel(centerText.toUpperCase(),
-          pos: ribCenter, col: Colors.white, ratio: 0.105, maxW: sz * 0.38);
+          pos: ribCenter,
+          col: Colors.white,
+          ratio: 0.105,
+          maxW: sz * 0.36,
+          isMainCenter: true);
       drawCenterLabel(bottomText.toUpperCase(),
           pos: Offset(ribCenter.dx, ribCenter.dy + sz * 0.11),
           col: Colors.white,
           ratio: 0.042,
-          maxW: sz * 0.42);
+          maxW: sz * 0.40);
     } else if (style == 'shield_crest') {
       final sh = Path()
         ..moveTo(sz * 0.14, sz * 0.14)
@@ -2148,11 +2189,14 @@ class _PsCircularSealRenderer {
       );
       drawMiniStar(Offset(sz * 0.50, sz * 0.24), sz * 0.045, color);
       drawCenterLabel(topText.toUpperCase(),
-          pos: Offset(sz * 0.50, sz * 0.42), ratio: 0.048, maxW: sz * 0.58);
+          pos: Offset(sz * 0.50, sz * 0.42), ratio: 0.048, maxW: sz * 0.56);
       drawCenterLabel(centerText.toUpperCase(),
-          pos: Offset(sz * 0.50, sz * 0.56), ratio: 0.115, maxW: sz * 0.56);
+          pos: Offset(sz * 0.50, sz * 0.56),
+          ratio: 0.115,
+          maxW: sz * 0.56,
+          isMainCenter: true);
       drawCenterLabel(bottomText.toUpperCase(),
-          pos: Offset(sz * 0.50, sz * 0.72), ratio: 0.045, maxW: sz * 0.46);
+          pos: Offset(sz * 0.50, sz * 0.72), ratio: 0.045, maxW: sz * 0.44);
     } else {
       final isVintage = style == 'vintage_distressed';
       c.saveLayer(Rect.fromLTWH(0, 0, sz, sz), Paint());
@@ -2185,7 +2229,12 @@ class _PsCircularSealRenderer {
       drawArcText(bottomText.toUpperCase(), textR, math.pi * 0.5, true);
       drawMiniStar(Offset(center.dx - textR, center.dy), sz * 0.024, color);
       drawMiniStar(Offset(center.dx + textR, center.dy), sz * 0.024, color);
-      drawCenterLabel(centerText.toUpperCase(), ratio: 0.125);
+      drawCenterLabel(
+        centerText.toUpperCase(),
+        ratio: 0.118,
+        maxW: innerR * 1.76,
+        isMainCenter: true,
+      );
       if (isVintage) {
         final rng = math.Random(77);
         final clearP = Paint()..blendMode = BlendMode.clear;

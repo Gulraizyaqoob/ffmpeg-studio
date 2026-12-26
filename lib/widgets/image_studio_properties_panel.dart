@@ -571,9 +571,11 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
     final imgTarget = _targetImageLayer;
     final maskTarget = sel ?? imgTarget;
 
-    final activeHeaderLabel = (_activeTool == PsTool.text || sel?.type == 'text')
-        ? 'TYPE LAYER PROPERTIES'
-        : 'PROPERTIES • ${_activeTool.name.toUpperCase()} TOOL';
+    final activeHeaderLabel = (sel?.isSealLayer == true)
+        ? 'SEAL / STAMP PROPERTIES'
+        : (_activeTool == PsTool.text || sel?.type == 'text')
+            ? 'TYPE LAYER PROPERTIES'
+            : 'PROPERTIES • ${_activeTool.name.toUpperCase()} TOOL';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -592,11 +594,15 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
               Row(
                 children: [
                   Icon(
-                    (_activeTool == PsTool.text || sel?.type == 'text')
-                        ? Icons.title_rounded
-                        : Icons.tune_rounded,
+                    (sel?.isSealLayer == true)
+                        ? Icons.verified_outlined
+                        : (_activeTool == PsTool.text || sel?.type == 'text')
+                            ? Icons.title_rounded
+                            : Icons.tune_rounded,
                     size: 14,
-                    color: const Color(0xFF22D3EE),
+                    color: (sel?.isSealLayer == true)
+                        ? const Color(0xFFF472B6)
+                        : const Color(0xFF22D3EE),
                   ),
                   const SizedBox(width: 5),
                   Expanded(
@@ -613,6 +619,20 @@ extension _ImageEditorStudioPropertiesPanel on _ImageEditorStudioState {
                 ],
               ),
               const SizedBox(height: 6),
+
+              // LIVE-EDITABLE SEAL / STAMP PROPERTIES PANEL (Full Text, Style, Color & Size Editing!)
+              if (sel != null && sel.isSealLayer) ...[
+                _PsSealPropertiesEditor(
+                  key: ValueKey('seal_props_${sel.id}'),
+                  layer: sel,
+                  onApplyLive: ({bool recordUndo = false}) {
+                    _rerenderSealLayer(sel, recordUndo: recordUndo);
+                  },
+                ),
+                const SizedBox(height: 8),
+                const Divider(height: 1, color: _proBorder),
+                const SizedBox(height: 6),
+              ],
 
               // BRUSH, ERASER & NON-DESTRUCTIVE MASK CONTROLS (Unlimited Size + Hardness + Flow!)
               if (_activeTool == PsTool.brush || _activeTool == PsTool.eraser) ...[
@@ -8768,6 +8788,259 @@ class _PsInteractiveGradientStopsBarState
               ),
             ),
           ),
+      ],
+    );
+  }
+}
+
+/// Live-editable Seal / Stamp Properties Editor displayed in the Image Studio
+/// Properties Panel whenever a Seal layer is selected on canvas.
+class _PsSealPropertiesEditor extends StatefulWidget {
+  final PsLayer layer;
+  final void Function({bool recordUndo}) onApplyLive;
+
+  const _PsSealPropertiesEditor({
+    super.key,
+    required this.layer,
+    required this.onApplyLive,
+  });
+
+  @override
+  State<_PsSealPropertiesEditor> createState() =>
+      _PsSealPropertiesEditorState();
+}
+
+class _PsSealPropertiesEditorState extends State<_PsSealPropertiesEditor> {
+  static const List<({String id, String label})> _styles = [
+    (id: 'classic_ring', label: 'Classic Official Double Ring'),
+    (id: 'wax_scallop', label: 'Scalloped Wax / Starburst Badge'),
+    (id: 'vintage_distressed', label: 'Vintage Distressed Rubber Stamp'),
+    (id: 'rect_office', label: 'Rectangular Approved Office Stamp'),
+    (id: 'royal_ribbon', label: 'Royal Award Seal with Dual Ribbons'),
+    (id: 'shield_crest', label: 'Heraldic Emblem Shield Crest'),
+  ];
+
+  late final TextEditingController _centerCtrl;
+  late final TextEditingController _topCtrl;
+  late final TextEditingController _bottomCtrl;
+  Timer? _debounce;
+
+  @override
+  void initState() {
+    super.initState();
+    _centerCtrl = TextEditingController(text: widget.layer.sealCenterText);
+    _topCtrl = TextEditingController(text: widget.layer.sealTopText);
+    _bottomCtrl = TextEditingController(text: widget.layer.sealBottomText);
+  }
+
+  @override
+  void didUpdateWidget(covariant _PsSealPropertiesEditor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_centerCtrl.text != widget.layer.sealCenterText) {
+      _centerCtrl.text = widget.layer.sealCenterText;
+    }
+    if (_topCtrl.text != widget.layer.sealTopText) {
+      _topCtrl.text = widget.layer.sealTopText;
+    }
+    if (_bottomCtrl.text != widget.layer.sealBottomText) {
+      _bottomCtrl.text = widget.layer.sealBottomText;
+    }
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    _centerCtrl.dispose();
+    _topCtrl.dispose();
+    _bottomCtrl.dispose();
+    super.dispose();
+  }
+
+  void _scheduleRerender({bool recordUndo = false, int delayMs = 70}) {
+    _debounce?.cancel();
+    if (delayMs <= 0) {
+      widget.onApplyLive(recordUndo: recordUndo);
+      return;
+    }
+    _debounce = Timer(Duration(milliseconds: delayMs), () {
+      if (mounted) widget.onApplyLive(recordUndo: recordUndo);
+    });
+  }
+
+  Widget _sealSlider({
+    required String label,
+    required double value,
+    required double min,
+    required double max,
+    required String display,
+    required void Function(double) onChanged,
+  }) {
+    return Row(
+      children: [
+        SizedBox(
+          width: 78,
+          child: Text(
+            label,
+            style: const TextStyle(fontSize: 10, color: _proTextMuted),
+          ),
+        ),
+        Expanded(
+          child: SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              trackHeight: 2.5,
+              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5),
+              overlayShape: const RoundSliderOverlayShape(overlayRadius: 10),
+            ),
+            child: Slider(
+              value: value.clamp(min, max).toDouble(),
+              min: min,
+              max: max,
+              activeColor: const Color(0xFFF472B6),
+              inactiveColor: Colors.white12,
+              onChanged: onChanged,
+            ),
+          ),
+        ),
+        SizedBox(
+          width: 42,
+          child: Text(
+            display,
+            textAlign: TextAlign.right,
+            style: const TextStyle(
+              fontSize: 9.8,
+              fontWeight: FontWeight.w700,
+              color: Color(0xFFF9A8D4),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = widget.layer;
+    final activeStyle = _styles.any((s) => s.id == l.sealStyle)
+        ? l.sealStyle!
+        : 'classic_ring';
+    final sealPx =
+        math.max<double>(l.width, l.height).clamp(160.0, 1400.0).toDouble();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        DropdownButtonFormField<String>(
+          value: activeStyle,
+          isDense: true,
+          isExpanded: true,
+          dropdownColor: _proBgCard,
+          style: const TextStyle(fontSize: 10.8, color: _proText),
+          decoration: const InputDecoration(
+            labelText: 'Seal / Stamp Style',
+            isDense: true,
+          ),
+          items: [
+            for (final st in _styles)
+              DropdownMenuItem<String>(
+                value: st.id,
+                child: Text(
+                  st.label,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 10.5, color: _proText),
+                ),
+              ),
+          ],
+          onChanged: (v) {
+            if (v == null) return;
+            setState(() => l.sealStyle = v);
+            _scheduleRerender(recordUndo: true, delayMs: 0);
+          },
+        ),
+        const SizedBox(height: 6),
+        TextField(
+          controller: _centerCtrl,
+          style: const TextStyle(fontSize: 11, color: Colors.white),
+          decoration: const InputDecoration(
+            labelText: 'Center Text (1-Line Auto-Fit)',
+            isDense: true,
+          ),
+          onChanged: (v) {
+            l.sealCenterText = v;
+            _scheduleRerender(recordUndo: false, delayMs: 80);
+          },
+        ),
+        const SizedBox(height: 6),
+        TextField(
+          controller: _topCtrl,
+          style: const TextStyle(fontSize: 11, color: Colors.white),
+          decoration: const InputDecoration(
+            labelText: 'Top Curved / Header Text',
+            isDense: true,
+          ),
+          onChanged: (v) {
+            l.sealTopText = v;
+            _scheduleRerender(recordUndo: false, delayMs: 80);
+          },
+        ),
+        const SizedBox(height: 6),
+        TextField(
+          controller: _bottomCtrl,
+          style: const TextStyle(fontSize: 11, color: Colors.white),
+          decoration: const InputDecoration(
+            labelText: 'Bottom Curved / Footer Text',
+            isDense: true,
+          ),
+          onChanged: (v) {
+            l.sealBottomText = v;
+            _scheduleRerender(recordUndo: false, delayMs: 80);
+          },
+        ),
+        const SizedBox(height: 8),
+        StudioColorSwatchButton(
+          label: 'Seal / Ink Color',
+          color: l.sealColor,
+          onColorPicked: (c) {
+            setState(() => l.sealColor = c);
+            _scheduleRerender(recordUndo: true, delayMs: 0);
+          },
+        ),
+        const SizedBox(height: 6),
+        _sealSlider(
+          label: 'Center Text',
+          value: l.sealCenterTextScale,
+          min: 0.4,
+          max: 1.6,
+          display: '${(l.sealCenterTextScale * 100).round()}%',
+          onChanged: (v) {
+            setState(() => l.sealCenterTextScale = v);
+            _scheduleRerender(recordUndo: false, delayMs: 45);
+          },
+        ),
+        _sealSlider(
+          label: 'Arc Text',
+          value: l.sealArcTextScale,
+          min: 0.5,
+          max: 1.5,
+          display: '${(l.sealArcTextScale * 100).round()}%',
+          onChanged: (v) {
+            setState(() => l.sealArcTextScale = v);
+            _scheduleRerender(recordUndo: false, delayMs: 45);
+          },
+        ),
+        _sealSlider(
+          label: 'Seal Size',
+          value: sealPx,
+          min: 160.0,
+          max: 1400.0,
+          display: '${sealPx.round()}px',
+          onChanged: (v) {
+            setState(() {
+              l.width = v;
+              l.height = v;
+            });
+            _scheduleRerender(recordUndo: false, delayMs: 65);
+          },
+        ),
       ],
     );
   }

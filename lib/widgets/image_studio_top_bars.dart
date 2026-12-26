@@ -1967,12 +1967,63 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
       imagePath: outPath,
       originalImagePath: outPath,
       decodedImage: img,
+      sealStyle: res.style,
+      sealTopText: res.top,
+      sealBottomText: res.bot,
+      sealCenterText: res.mid,
+      sealColor: res.col,
+      sealCenterTextScale: 1.0,
+      sealArcTextScale: 1.0,
     );
     _set(() {
       _layers.add(layer);
       _setSingleLayerSelection(layer.id);
       _activeTool = PsTool.move;
-      _statusText = 'Added Stamp / Seal Layer (${res.style})!';
+      _statusText =
+          'Added Live-Editable Seal Layer (${res.style}) — edit text, color & size anytime in Properties!';
+    });
+    _scheduleCanvasTick();
+  }
+
+  /// Live re-renders an existing Seal/Stamp layer on canvas whenever its text,
+  /// style, color, text scale, or size is edited in the Properties Panel!
+  Future<void> _rerenderSealLayer(
+    PsLayer layer, {
+    bool recordUndo = false,
+  }) async {
+    if (!layer.isSealLayer) return;
+    if (recordUndo) {
+      _pushUndo('Edit Seal (${layer.sealCenterText})');
+    }
+    final renderPx = math
+        .max<double>(layer.width, layer.height)
+        .round()
+        .clamp(240, 1400)
+        .toInt();
+    final img = await _PsCircularSealRenderer.renderSeal(
+      style: layer.sealStyle ?? 'classic_ring',
+      topText: layer.sealTopText,
+      bottomText: layer.sealBottomText,
+      centerText: layer.sealCenterText,
+      color: layer.sealColor,
+      sizePx: renderPx,
+      centerTextScale: layer.sealCenterTextScale,
+      arcTextScale: layer.sealArcTextScale,
+    );
+    final bd = await img.toByteData(format: ui.ImageByteFormat.png);
+    if (bd == null || !mounted) return;
+    final outPath = p.join(
+      Directory.systemTemp.path,
+      'ps_seal_${layer.sealStyle}_${DateTime.now().microsecondsSinceEpoch}.png',
+    );
+    await File(outPath).writeAsBytes(bd.buffer.asUint8List(), flush: true);
+    if (!mounted) return;
+    _set(() {
+      layer.decodedImage = img;
+      layer.imagePath = outPath;
+      layer.originalImagePath = outPath;
+      layer.name =
+          'Seal: ${layer.sealCenterText.trim().isEmpty ? "Stamp" : layer.sealCenterText.trim()}';
     });
     _scheduleCanvasTick();
   }
