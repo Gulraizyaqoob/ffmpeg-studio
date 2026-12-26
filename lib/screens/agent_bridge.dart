@@ -48,6 +48,10 @@ extension AgentBridge on _HomeScreenState {
     b.writeln(
         'Color: preset=$_selectedColorPreset b=${_brightness.toStringAsFixed(2)} c=${_contrast.toStringAsFixed(2)} s=${_saturation.toStringAsFixed(2)} w=${_colorWarmth.toStringAsFixed(2)} grain=${_filmGrain.toStringAsFixed(2)} vfx=$_activeVideoEffect(${(_videoEffectIntensity * 100).round()}%) lut=${_selectedBuiltInLutId ?? 'none'} | Fades: in=${_fadeInSec}s out=${_fadeOutSec}s | Bars=$_cinematicBarsEnabled | Vol=${_volume.round()}%');
     b.writeln(RuleBookService.getActiveRuleBook().toPromptBlock());
+    final libSummary = AssetLibraryService.toAgentSummaryBlock();
+    if (libSummary.isNotEmpty) {
+      b.writeln(libSummary);
+    }
 
     final enriched = AudioCueAnalyzerService.lastEnrichedTranscript;
     final activePath = _activePreviewClip?.path ?? '';
@@ -1001,6 +1005,88 @@ $transcriptLines'''
                 RuleBookService.setActiveRuleBook(found.id);
                 setState(() {});
                 _setStatus('Switched active Rule Book -> "${found.profileName}"');
+              })),
+      AgentTool('add_self_frame_overlay', 'extract crisp rounded PIP overlay cards directly from key moments of the source video itself (zero external scraping). args {mode?: pip_video|v2_card, count?: 3, preset?: rounded_pip_top_right|rounded_pip_top_left|floating_showcase|recap_bottom_right, extract_sec?}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final mode = ns(a['mode'], 'pip_video');
+                final preset = ns(a['preset'], 'rounded_pip_top_right');
+                if (mode == 'v2_card') {
+                  final atSec = a['extract_sec'] != null
+                      ? n(a['extract_sec'], 0.0)
+                      : (_currentSec - clip.startSec).clamp(0.0, clip.durationSec).toDouble();
+                  final png = await SelfFrameOverlayService.generateRoundedCardPng(
+                    videoPath: clip.path,
+                    extractAtSec: atSec,
+                    presetId: preset,
+                    onProgress: (m, _) => _setStatus(m),
+                  );
+                  _addFileToMediaPool(png);
+                  final newLayer = TimelineLayer(
+                    id: 'sf_ai_${DateTime.now().microsecondsSinceEpoch}',
+                    type: 'image',
+                    name: p.basename(png),
+                    content: png,
+                    startSec: _currentSec,
+                    endSec: _currentSec + 3.5,
+                    position: 'top_right',
+                    size: 38,
+                  );
+                  _pushHistory();
+                  setState(() {
+                    _layers.add(newLayer);
+                    _layerStyles[newLayer.id] = LayerStyle(scale: 0.42);
+                    _selectedLayerId = newLayer.id;
+                    _selectedClipId = null;
+                  });
+                  _setStatus('Added Rounded Self-Frame Card to V2: ${p.basename(png)}');
+                } else {
+                  final out = await SelfFrameOverlayService.renderSelfFramePipVideo(
+                    videoPath: clip.path,
+                    autoCardCount: ni(a['count'], 3).clamp(1, 6).toInt(),
+                    presetId: preset,
+                    onProgress: (m, _) => _setStatus(m),
+                  );
+                  _addFileToMediaPool(out);
+                  await _replaceClipInTimeline(clip, out, autoPlay: true);
+                  _setStatus('Rendered Animated Self-Frame PIP Cards: ${p.basename(out)}');
+                }
+              })),
+      AgentTool('pick_local_asset', 'pick a varied, copyright-safe (licenseSafe=true) asset from the user\'s Tagged Local Asset Library (sfx|broll|music|font) and apply/add it to timeline. args {kind: sfx|broll|music|font, mood?, category?, query?}',
+          (a) => done(() async {
+                final kindStr = ns(a['kind'], 'sfx').toLowerCase();
+                final kind = LocalAssetKindMeta.fromName(kindStr);
+                final picked = AssetLibraryService.pickVariedAssetForAi(
+                  kind: kind,
+                  mood: ns(a['mood']),
+                  category: ns(a['category']),
+                  query: ns(a['query']),
+                  requireLicenseSafe: true,
+                );
+                if (picked == null) {
+                  throw Exception(
+                    'No license-safe local ${kind.label} asset found in Tagged Local Asset Library.',
+                  );
+                }
+                if (kind == LocalAssetKind.font) {
+                  final fam = await StudioFontManager.loadFontFamily(picked.path);
+                  setState(() {
+                    _activeFontPath = picked.path;
+                    if (fam != null) _loadedTextFontFamily = fam;
+                  });
+                  _setStatus('Loaded copyright-safe local font: ${picked.name}');
+                } else {
+                  await _addMediaToTimeline(
+                    picked.path,
+                    autoPlay: false,
+                    switchToPropertiesTab: false,
+                    forceA2: kind == LocalAssetKind.sfx ||
+                        kind == LocalAssetKind.music,
+                  );
+                  _setStatus(
+                    'Added varied license-safe local ${kind.label} (${picked.mood}/${picked.category}): ${picked.name}',
+                  );
+                }
               })),
       AgentTool('run_specialist_edl', 'run 2-Tier Manager Agent -> Specialist Skill (TalkingHeadSkill|EmotionalReelSkill|PodcastMultiCamSkill|TextStorySkill) + active Rule Book to plan JSON EDL and execute via fast local FFmpeg (-c copy preferred). args {goal?, skill?: auto, audio_master?: false, execute?: true}',
           (a) => done(() async {

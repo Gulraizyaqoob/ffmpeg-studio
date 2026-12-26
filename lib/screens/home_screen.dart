@@ -24,6 +24,9 @@ import '../services/audio_cue_analyzer_service.dart';
 import '../services/rule_book_service.dart';
 import '../services/agent_router_service.dart';
 import '../services/style_trainer_service.dart';
+import '../services/self_frame_overlay_service.dart';
+import '../services/asset_library_service.dart';
+import '../services/batch_guard_service.dart';
 import '../services/text_motion_engine.dart';
 import '../services/sticker_renderer.dart';
 import '../services/audio_spectrum_service.dart';
@@ -50,6 +53,9 @@ import '../widgets/transcription_engine_settings_card.dart';
 import '../widgets/rule_book_skills_card.dart';
 import '../widgets/learning_mode_panel.dart';
 import '../widgets/flag_frame_dialog.dart';
+import '../widgets/asset_library_panel.dart';
+import '../widgets/self_frame_overlay_card.dart';
+import '../widgets/batch_guard_settings_dialog.dart';
 import '../widgets/online_ai_video_card.dart';
 import '../widgets/hyperframes_card.dart';
 import '../widgets/sfx_studio_card.dart';
@@ -3856,6 +3862,8 @@ class _HomeScreenState extends State<HomeScreen>
     });
     AiToolsService.loadGeminiSettings();
     RuleBookService.ensureInitialized();
+    AssetLibraryService.ensureLoaded();
+    BatchGuardService.loadSettings();
     _geminiProofread = AiToolsService.enableGeminiProofread;
     _autoEmojis = AiToolsService.enableAutoEmojis;
     _autoEmojiDensity = AiToolsService.autoEmojiDensity;
@@ -3982,6 +3990,8 @@ class _HomeScreenState extends State<HomeScreen>
     AudioCueAnalyzerService.cancelActiveTask();
     AgentRouterService.cancelActiveTask();
     StyleTrainerService.cancelActiveTask();
+    SelfFrameOverlayService.cancelActiveTask();
+    BatchGuardService.cancelGuardWait();
     OnlineAiVideoService.cancelActiveGeneration();
     _autosaveTimer?.cancel();
     _statusAutoHideTimer?.cancel();
@@ -12999,6 +13009,28 @@ class _HomeScreenState extends State<HomeScreen>
               ),
             ),
             actions: [
+              TextButton.icon(
+                onPressed: () {
+                  final outDir = _outputFolder ??
+                      (_activePreviewClip != null
+                          ? p.dirname(_activePreviewClip!.path)
+                          : (Platform.environment['USERPROFILE'] ??
+                              Directory.systemTemp.path));
+                  BatchGuardSettingsDialog.show(
+                    context,
+                    activeOutputDirectory: outDir,
+                    protectedSourcePaths: {
+                      for (final c in _clips) c.path,
+                      for (final l in _layers)
+                        if (l.content.isNotEmpty) l.content,
+                      for (final m in _mediaPool) m.path,
+                    },
+                  );
+                },
+                icon: const Icon(Icons.shield_rounded,
+                    size: 14, color: Color(0xFF22D3EE)),
+                label: const Text('Guard Settings'),
+              ),
               TextButton(
                 onPressed: () => Navigator.pop(ctx),
                 child: const Text('Close'),
@@ -13031,15 +13063,44 @@ class _HomeScreenState extends State<HomeScreen>
     if (pending.isEmpty) return;
 
     setState(() => _isRunningExportQueue = true);
+    BatchGuardService.resetSessionFlags();
     int completedCount = 0;
+    final completedOutputs = <String>{};
+    final protectedSources = <String>{
+      for (final c in _clips) c.path,
+      for (final l in _layers)
+        if (l.content.isNotEmpty) l.content,
+      for (final m in _mediaPool) m.path,
+    };
+    final outDir = _outputFolder ??
+        (_activePreviewClip != null
+            ? p.dirname(_activePreviewClip!.path)
+            : (Platform.environment['USERPROFILE'] ?? Directory.systemTemp.path));
+
     try {
       for (int i = 0; i < pending.length; i++) {
         if (!mounted) break;
         final job = pending[i];
+
+        // Batch Render Guard: Storage Auto-Cleanup + Thermal Cooldown check before each item
+        final okToContinue = await BatchGuardService.guardBeforeBatchItem(
+          outputDirectory: outDir,
+          protectedSourcePaths: protectedSources,
+          completedOutputPaths: completedOutputs,
+          onStatus: (msg) {
+            if (mounted) _setStatus(msg);
+          },
+        );
+        if (!okToContinue || !mounted) {
+          setState(() => job.status = 'cancelled');
+          break;
+        }
+
         setState(() {
           job.status = 'running';
           job.progress = 0.0;
         });
+        final jobWatch = Stopwatch()..start();
         final out = await _executeSingleExportJob(
           targetHeight: job.targetHeight,
           chosenRatio: job.ratioMode,
@@ -13048,8 +13109,12 @@ class _HomeScreenState extends State<HomeScreen>
           queuePrefix: '[Queue ${i + 1}/${pending.length}] ',
           onJobProgress: (pVal) => job.progress = pVal,
         );
+        jobWatch.stop();
+        BatchGuardService.recordJobRenderDuration(jobWatch.elapsed);
+
         if (!mounted) break;
         if (out != null) {
+          completedOutputs.add(out);
           setState(() {
             job.status = 'done';
             job.progress = 1.0;
@@ -14844,6 +14909,8 @@ class _HomeScreenState extends State<HomeScreen>
     AudioCueAnalyzerService.cancelActiveTask();
     AgentRouterService.cancelActiveTask();
     StyleTrainerService.cancelActiveTask();
+    SelfFrameOverlayService.cancelActiveTask();
+    BatchGuardService.cancelGuardWait();
     OnlineAiVideoService.cancelActiveGeneration();
     StudioFontManager.cancelFontDownload();
     if (_isCancellingTask) {
@@ -15823,6 +15890,28 @@ class _HomeScreenState extends State<HomeScreen>
               ),
             ),
             actions: [
+              TextButton.icon(
+                onPressed: () {
+                  final outDir = _outputFolder ??
+                      (_activePreviewClip != null
+                          ? p.dirname(_activePreviewClip!.path)
+                          : (Platform.environment['USERPROFILE'] ??
+                              Directory.systemTemp.path));
+                  BatchGuardSettingsDialog.show(
+                    context,
+                    activeOutputDirectory: outDir,
+                    protectedSourcePaths: {
+                      for (final c in _clips) c.path,
+                      for (final l in _layers)
+                        if (l.content.isNotEmpty) l.content,
+                      for (final m in _mediaPool) m.path,
+                    },
+                  );
+                },
+                icon: const Icon(Icons.shield_rounded,
+                    size: 14, color: Color(0xFF22D3EE)),
+                label: const Text('Guard Settings'),
+              ),
               TextButton(
                 onPressed: () => Navigator.pop(ctx),
                 child: const Text('Close'),
@@ -18756,6 +18845,22 @@ class _HomeScreenState extends State<HomeScreen>
                             await _showCommandPaletteDialog();
                           } else if (action == 'open_queue') {
                             await _showExportQueueDialog();
+                          } else if (action == 'batch_guard_settings') {
+                            final guardDir = _outputFolder ??
+                                (_activePreviewClip != null
+                                    ? p.dirname(_activePreviewClip!.path)
+                                    : (Platform.environment['USERPROFILE'] ??
+                                        Directory.systemTemp.path));
+                            await BatchGuardSettingsDialog.show(
+                              context,
+                              activeOutputDirectory: guardDir,
+                              protectedSourcePaths: {
+                                for (final c in _clips) c.path,
+                                for (final l in _layers)
+                                  if (l.content.isNotEmpty) l.content,
+                                for (final m in _mediaPool) m.path,
+                              },
+                            );
                           } else if (action == 'auto_reframe') {
                             await _showAutoReframeDialog();
                           } else if (action == 'relink_media') {
@@ -18889,6 +18994,16 @@ class _HomeScreenState extends State<HomeScreen>
                                   size: 14, color: Color(0xFF22D3EE)),
                               SizedBox(width: 8),
                               Text('Export Queue (16:9 + 9:16)',
+                                  style: TextStyle(fontSize: 11.5)),
+                            ]),
+                          ),
+                          const PopupMenuItem(
+                            value: 'batch_guard_settings',
+                            child: Row(children: [
+                              Icon(Icons.shield_rounded,
+                                  size: 14, color: Color(0xFFFBBF24)),
+                              SizedBox(width: 8),
+                              Text('Batch Render Guard (Disk & Thermal)',
                                   style: TextStyle(fontSize: 11.5)),
                             ]),
                           ),
@@ -19104,6 +19219,7 @@ class _HomeScreenState extends State<HomeScreen>
 
                   return Column(
                     children: [
+                      const BatchCooldownBanner(),
                       Expanded(
                         flex: _isFullScreen ? 1000 : topFlex,
                         child: Row(
@@ -20100,6 +20216,89 @@ class _HomeScreenState extends State<HomeScreen>
                 _syncSpinner();
               },
               onRuleBookTrained: () => setState(() {}),
+            ),
+            const SizedBox(height: 8),
+            SelfFrameOverlayCard(
+              isProcessing: _isAnyBusy,
+              activeVideoPath: _activePreviewClip?.path,
+              currentLocalSec: _activePreviewClip != null
+                  ? (_currentSec - _activePreviewClip!.startSec)
+                      .clamp(0.0, _activePreviewClip!.durationSec)
+                      .toDouble()
+                  : _currentSec,
+              onStatusUpdate: (busy, status, prog) {
+                setState(() {
+                  _isProcessing = busy;
+                  _statusMessage = status;
+                  _progress = prog;
+                  _showStatusCard = true;
+                });
+                _syncSpinner();
+              },
+              onCardPngReady: (pngPath) async {
+                _addFileToMediaPool(pngPath);
+                final startAt = _currentSec;
+                final newLayer = TimelineLayer(
+                  id: 'sf_card_${DateTime.now().microsecondsSinceEpoch}',
+                  type: 'image',
+                  name: p.basename(pngPath),
+                  content: pngPath,
+                  startSec: startAt,
+                  endSec: startAt + 3.5,
+                  position: 'top_right',
+                  size: 38,
+                );
+                _pushHistory();
+                setState(() {
+                  _layers.add(newLayer);
+                  _layerStyles[newLayer.id] = LayerStyle(scale: 0.42);
+                  _selectedLayerId = newLayer.id;
+                  _selectedClipId = null;
+                  _hasUnsavedChanges = true;
+                });
+              },
+              onPipVideoReady: (path, {required replaceInPlace}) async {
+                final cur = _activePreviewClip;
+                if (replaceInPlace && cur != null) {
+                  await _replaceClipInTimeline(cur, path, autoPlay: true);
+                } else {
+                  await _addMediaToTimeline(path, autoPlay: true);
+                }
+              },
+              onOutputReady: (path) => setState(() {
+                _lastOutputPath = path;
+                _showStatusCard = true;
+              }),
+            ),
+            const SizedBox(height: 8),
+            AssetLibraryPanel(
+              isProcessing: _isAnyBusy,
+              onStatus: _setStatus,
+              onUseAsset: (asset) async {
+                if (!File(asset.path).existsSync()) {
+                  _setStatus('Asset file not found on disk: ${asset.name}');
+                  return;
+                }
+                if (asset.kind == LocalAssetKind.font) {
+                  final fam = await StudioFontManager.loadFontFamily(asset.path);
+                  if (mounted) {
+                    setState(() {
+                      _activeFontPath = asset.path;
+                      if (fam != null) _loadedTextFontFamily = fam;
+                      _statusMessage = 'Loaded Local Font: ${asset.name}';
+                      _showStatusCard = true;
+                    });
+                  }
+                  return;
+                }
+                await _addMediaToTimeline(
+                  asset.path,
+                  autoPlay: false,
+                  switchToPropertiesTab: false,
+                  forceA2: asset.kind == LocalAssetKind.sfx ||
+                      asset.kind == LocalAssetKind.music,
+                );
+              },
             ),
             const SizedBox(height: 8),
             HyperFramesCard(
