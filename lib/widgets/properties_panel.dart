@@ -3335,6 +3335,104 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
           opacity: style.opacity,
         );
 
+    void applyLayerTransform({
+      double? newX,
+      double? newY,
+      double? newScale,
+      double? newRotation,
+      double? newOpacity,
+      bool isReset = false,
+    }) {
+      final oldX = layer.xPos;
+      final oldY = layer.yPos;
+      final oldScale = style.scale;
+      final oldRot = style.rotation;
+      final oldOp = style.opacity;
+
+      if (newX != null) {
+        layer.xPos = newX;
+        layer.position = 'custom';
+      }
+      if (newY != null) {
+        layer.yPos = newY;
+        layer.position = 'custom';
+      }
+      if (newScale != null) style.scale = newScale;
+      if (newRotation != null) style.rotation = newRotation;
+      if (newOpacity != null) style.opacity = newOpacity;
+      if (isReset) {
+        layer.position = 'center';
+        style.anchorX = 0.0;
+        style.anchorY = 0.0;
+      }
+
+      if (fx.keyframes.isNotEmpty) {
+        final t = double.parse(widget.currentSec.toStringAsFixed(2));
+        final idx =
+            fx.keyframes.indexWhere((k) => (k.timeSec - t).abs() < 0.08);
+        if (idx != -1 && !isReset) {
+          fx.keyframes[idx] = KeyframePoint(
+            timeSec: fx.keyframes[idx].timeSec,
+            scale: style.scale,
+            rotation: style.rotation,
+            xPos: layer.xPos,
+            yPos: layer.yPos,
+            opacity: style.opacity,
+            blur: fx.blurStrength,
+            maskSize: fx.maskSize,
+            maskX: fx.maskX,
+            maskY: fx.maskY,
+            maskRadius: fx.maskRadius,
+          );
+        } else {
+          // Propagate transform delta cleanly across all animation keyframes (e.g. Pop/Pulse/Slide stickers!)
+          final dx = (newX != null) ? (newX - oldX) : 0.0;
+          final dy = (newY != null) ? (newY - oldY) : 0.0;
+          final safeOldScale = oldScale.abs() > 0.01 ? oldScale : 1.0;
+          final scaleMult =
+              (newScale != null) ? (newScale / safeOldScale) : 1.0;
+          final dRot = (newRotation != null) ? (newRotation - oldRot) : 0.0;
+
+          for (int i = 0; i < fx.keyframes.length; i++) {
+            final k = fx.keyframes[i];
+            double nextOp = k.opacity;
+            if (newOpacity != null) {
+              if (isReset) {
+                final isEdgeFade = fx.keyframes.length >= 3 &&
+                    (i == 0 || i == fx.keyframes.length - 1) &&
+                    k.opacity <= 0.02;
+                nextOp = isEdgeFade ? 0.0 : 1.0;
+              } else if (oldOp > 0.01) {
+                nextOp = (k.opacity * (newOpacity / oldOp))
+                    .clamp(0.0, 1.0)
+                    .toDouble();
+              } else {
+                final isEdgeFade = fx.keyframes.length >= 3 &&
+                    (i == 0 || i == fx.keyframes.length - 1);
+                nextOp = isEdgeFade ? 0.0 : newOpacity.clamp(0.0, 1.0).toDouble();
+              }
+            }
+            fx.keyframes[i] = KeyframePoint(
+              timeSec: k.timeSec,
+              scale: isReset
+                  ? (k.scale / safeOldScale).clamp(0.05, 10.0).toDouble()
+                  : (k.scale * scaleMult).clamp(0.05, 10.0).toDouble(),
+              rotation: isReset ? (k.rotation - oldRot) : (k.rotation + dRot),
+              xPos: isReset ? (k.xPos + (0.5 - oldX)) : (k.xPos + dx),
+              yPos: isReset ? (k.yPos + (0.5 - oldY)) : (k.yPos + dy),
+              opacity: nextOp,
+              blur: k.blur,
+              maskSize: k.maskSize,
+              maskX: k.maskX,
+              maskY: k.maskY,
+              maskRadius: k.maskRadius,
+            );
+          }
+        }
+      }
+      widget.onChanged();
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -4496,16 +4594,14 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
               badgeText:
                   fx.keyframes.isNotEmpty ? '◆ ${fx.keyframes.length}' : null,
               onResetCard: () {
-                layer.xPos = 0.5;
-                layer.yPos = 0.5;
-                layer.position = 'center';
-                style.scale = 1.0;
-                style.rotation = 0.0;
-                style.opacity = 1.0;
-                style.anchorX = 0.0;
-                style.anchorY = 0.0;
-                layerSyncKf();
-                widget.onChanged();
+                applyLayerTransform(
+                  newX: 0.5,
+                  newY: 0.5,
+                  newScale: 1.0,
+                  newRotation: 0.0,
+                  newOpacity: 1.0,
+                  isReset: true,
+                );
               },
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -4535,12 +4631,8 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                                   tooltip: 'Align Left Edge',
                                   active: (layer.xPos - 0.12).abs() < 0.02,
                                   icon: Icons.align_horizontal_left_rounded,
-                                  onTap: () {
-                                    layer.xPos = 0.12;
-                                    layer.position = 'custom';
-                                    layerSyncKf();
-                                    widget.onChanged();
-                                  },
+                                  onTap: () =>
+                                      applyLayerTransform(newX: 0.12),
                                 ),
                               ),
                               const SizedBox(width: 2.5),
@@ -4549,12 +4641,8 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                                   tooltip: 'Center Horizontally (X = 50%)',
                                   active: (layer.xPos - 0.5).abs() < 0.02,
                                   icon: Icons.align_horizontal_center_rounded,
-                                  onTap: () {
-                                    layer.xPos = 0.5;
-                                    layer.position = 'custom';
-                                    layerSyncKf();
-                                    widget.onChanged();
-                                  },
+                                  onTap: () =>
+                                      applyLayerTransform(newX: 0.5),
                                 ),
                               ),
                               const SizedBox(width: 2.5),
@@ -4563,12 +4651,8 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                                   tooltip: 'Align Right Edge',
                                   active: (layer.xPos - 0.88).abs() < 0.02,
                                   icon: Icons.align_horizontal_right_rounded,
-                                  onTap: () {
-                                    layer.xPos = 0.88;
-                                    layer.position = 'custom';
-                                    layerSyncKf();
-                                    widget.onChanged();
-                                  },
+                                  onTap: () =>
+                                      applyLayerTransform(newX: 0.88),
                                 ),
                               ),
                               Container(
@@ -4583,12 +4667,8 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                                   tooltip: 'Align Top Edge',
                                   active: (layer.yPos - 0.14).abs() < 0.02,
                                   icon: Icons.align_vertical_top_rounded,
-                                  onTap: () {
-                                    layer.yPos = 0.14;
-                                    layer.position = 'custom';
-                                    layerSyncKf();
-                                    widget.onChanged();
-                                  },
+                                  onTap: () =>
+                                      applyLayerTransform(newY: 0.14),
                                 ),
                               ),
                               const SizedBox(width: 2.5),
@@ -4597,12 +4677,8 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                                   tooltip: 'Center Vertically (Y = 50%)',
                                   active: (layer.yPos - 0.5).abs() < 0.02,
                                   icon: Icons.align_vertical_center_rounded,
-                                  onTap: () {
-                                    layer.yPos = 0.5;
-                                    layer.position = 'custom';
-                                    layerSyncKf();
-                                    widget.onChanged();
-                                  },
+                                  onTap: () =>
+                                      applyLayerTransform(newY: 0.5),
                                 ),
                               ),
                               const SizedBox(width: 2.5),
@@ -4611,12 +4687,8 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                                   tooltip: 'Align Bottom Edge',
                                   active: (layer.yPos - 0.86).abs() < 0.02,
                                   icon: Icons.align_vertical_bottom_rounded,
-                                  onTap: () {
-                                    layer.yPos = 0.86;
-                                    layer.position = 'custom';
-                                    layerSyncKf();
-                                    widget.onChanged();
-                                  },
+                                  onTap: () =>
+                                      applyLayerTransform(newY: 0.86),
                                 ),
                               ),
                             ],
@@ -4645,12 +4717,8 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                                 active: layer.xPos < 0.0,
                                 text: '← L',
                                 textStyle: const TextStyle(fontSize: 9.5),
-                                onTap: () {
-                                  layer.xPos = -0.35;
-                                  layer.position = 'custom';
-                                  layerSyncKf();
-                                  widget.onChanged();
-                                },
+                                onTap: () =>
+                                    applyLayerTransform(newX: -0.35),
                               ),
                             ),
                             const SizedBox(width: 3),
@@ -4660,12 +4728,8 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                                 active: layer.xPos > 1.0,
                                 text: 'R →',
                                 textStyle: const TextStyle(fontSize: 9.5),
-                                onTap: () {
-                                  layer.xPos = 1.35;
-                                  layer.position = 'custom';
-                                  layerSyncKf();
-                                  widget.onChanged();
-                                },
+                                onTap: () =>
+                                    applyLayerTransform(newX: 1.35),
                               ),
                             ),
                             const SizedBox(width: 3),
@@ -4675,12 +4739,8 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                                 active: layer.yPos < 0.0,
                                 text: '↑ T',
                                 textStyle: const TextStyle(fontSize: 9.5),
-                                onTap: () {
-                                  layer.yPos = -0.35;
-                                  layer.position = 'custom';
-                                  layerSyncKf();
-                                  widget.onChanged();
-                                },
+                                onTap: () =>
+                                    applyLayerTransform(newY: -0.35),
                               ),
                             ),
                             const SizedBox(width: 3),
@@ -4690,12 +4750,8 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                                 active: layer.yPos > 1.0,
                                 text: '↓ B',
                                 textStyle: const TextStyle(fontSize: 9.5),
-                                onTap: () {
-                                  layer.yPos = 1.35;
-                                  layer.position = 'custom';
-                                  layerSyncKf();
-                                  widget.onChanged();
-                                },
+                                onTap: () =>
+                                    applyLayerTransform(newY: 1.35),
                               ),
                             ),
                           ],
@@ -4717,12 +4773,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                     editMax: 3.0,
                     keyframeActive: hasKfNow,
                     onKeyframeTap: layerKfToggle,
-                    onChangedVal: (v) {
-                      layer.xPos = v;
-                      layer.position = 'custom';
-                      layerSyncKf();
-                      widget.onChanged();
-                    },
+                    onChangedVal: (v) => applyLayerTransform(newX: v),
                   ),
                   // Position Y (-50% to +150% slider, type up to -200%..300%!)
                   _sliderRow(
@@ -4736,12 +4787,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                     editMax: 3.0,
                     keyframeActive: hasKfNow,
                     onKeyframeTap: layerKfToggle,
-                    onChangedVal: (v) {
-                      layer.yPos = v;
-                      layer.position = 'custom';
-                      layerSyncKf();
-                      widget.onChanged();
-                    },
+                    onChangedVal: (v) => applyLayerTransform(newY: v),
                   ),
                   // Scale (10% to 400% slider, type up to 5%..1000%)
                   _sliderRow(
@@ -4756,11 +4802,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                     keyframeActive: hasKfNow,
                     onKeyframeTap: layerKfToggle,
                     activeColor: const Color(0xFF22C55E),
-                    onChangedVal: (v) {
-                      style.scale = v;
-                      layerSyncKf();
-                      widget.onChanged();
-                    },
+                    onChangedVal: (v) => applyLayerTransform(newScale: v),
                   ),
                   // Rotation (-360° to +360°)
                   _sliderRow(
@@ -4773,11 +4815,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                     keyframeActive: hasKfNow,
                     onKeyframeTap: layerKfToggle,
                     activeColor: const Color(0xFFA855F7),
-                    onChangedVal: (v) {
-                      style.rotation = v;
-                      layerSyncKf();
-                      widget.onChanged();
-                    },
+                    onChangedVal: (v) => applyLayerTransform(newRotation: v),
                   ),
                   // Opacity (0% to 100%)
                   _sliderRow(
@@ -4790,11 +4828,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                     divisions: 20,
                     keyframeActive: hasKfNow,
                     onKeyframeTap: layerKfToggle,
-                    onChangedVal: (v) {
-                      style.opacity = v;
-                      layerSyncKf();
-                      widget.onChanged();
-                    },
+                    onChangedVal: (v) => applyLayerTransform(newOpacity: v),
                   ),
 
                   // Inline Keyframes Quick Bar right inside Align & Transform!

@@ -1299,11 +1299,15 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                   onPanStart: (_) => _selectLayer(layer),
                                                                                   onPanUpdate: (details) {
                                                                                     setState(() {
+                                                                                      final oldX = layer.xPos;
+                                                                                      final oldY = layer.yPos;
                                                                                       final panGain = effectiveLayerScale.clamp(0.05, 15.0).toDouble();
                                                                                       layer.xPos = (layer.xPos + (details.delta.dx * panGain) / canvasW).clamp(-2.5, 3.5).toDouble();
                                                                                       layer.yPos = (layer.yPos + (details.delta.dy * panGain) / canvasH).clamp(-2.5, 3.5).toDouble();
                                                                                       layer.position = 'custom';
-                                                                                      // If parked on an active keyframe, update it live!
+                                                                                      final dX = layer.xPos - oldX;
+                                                                                      final dY = layer.yPos - oldY;
+                                                                                      // If parked on an active keyframe, update it live; otherwise shift all keyframes (e.g. Pop/Pulse/Slide stickers!)
                                                                                       final kfIdx = lFx.keyframes.indexWhere((k) => (k.timeSec - _currentSec).abs() < 0.08);
                                                                                       if (kfIdx != -1) {
                                                                                         lFx.keyframes[kfIdx] = KeyframePoint(
@@ -1317,7 +1321,25 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                           maskSize: lFx.maskSize,
                                                                                           maskX: lFx.maskX,
                                                                                           maskY: lFx.maskY,
+                                                                                          maskRadius: lFx.maskRadius,
                                                                                         );
+                                                                                      } else if (lFx.keyframes.isNotEmpty) {
+                                                                                        for (int ki = 0; ki < lFx.keyframes.length; ki++) {
+                                                                                          final kk = lFx.keyframes[ki];
+                                                                                          lFx.keyframes[ki] = KeyframePoint(
+                                                                                            timeSec: kk.timeSec,
+                                                                                            scale: kk.scale,
+                                                                                            rotation: kk.rotation,
+                                                                                            xPos: kk.xPos + dX,
+                                                                                            yPos: kk.yPos + dY,
+                                                                                            opacity: kk.opacity,
+                                                                                            blur: kk.blur,
+                                                                                            maskSize: kk.maskSize,
+                                                                                            maskX: kk.maskX,
+                                                                                            maskY: kk.maskY,
+                                                                                            maskRadius: kk.maskRadius,
+                                                                                          );
+                                                                                        }
                                                                                       }
                                                                                     });
                                                                                     _markHistoryDirty();

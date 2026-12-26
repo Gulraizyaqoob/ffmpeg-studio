@@ -20070,29 +20070,6 @@ class _HomeScreenState extends State<HomeScreen>
               accent: const Color(0xFFA855F7),
             ),
             const SizedBox(height: 10),
-            SfxStudioCard(
-              isProcessing: _isAnyBusy,
-              onStatusUpdate: (busy, status, prog) {
-                setState(() {
-                  _isProcessing = busy;
-                  _statusMessage = status;
-                  _progress = prog;
-                  _showStatusCard = true;
-                });
-                _syncSpinner();
-              },
-              onAudioReady: (audioPath) async => await _addMediaToTimeline(
-                audioPath,
-                autoPlay: false,
-                switchToPropertiesTab: false,
-                forceA2: true,
-              ),
-              onOutputReady: (path) => setState(() {
-                _lastOutputPath = path;
-                _showStatusCard = true;
-              }),
-            ),
-            const SizedBox(height: 10),
             OfflineAiStudioCard(
               isProcessing: _isAnyBusy,
               activeVideoPath: _activePreviewClip?.path,
@@ -20171,6 +20148,7 @@ class _HomeScreenState extends State<HomeScreen>
               isProcessing: _isAnyBusy,
               activeVideoPath: _activePreviewClip?.path,
               activeFontPath: _activeFontPath,
+              hideAudioTools: true,
               onStatusUpdate: (busy, status, prog) {
                 setState(() {
                   _isProcessing = busy;
@@ -23746,6 +23724,51 @@ class _HomeScreenState extends State<HomeScreen>
             },
           ),
           accent: const Color(0xFF06B6D4),
+        ),
+        SfxStudioCard(
+          isProcessing: _isAnyBusy,
+          onStatusUpdate: (busy, status, prog) {
+            setState(() {
+              _isProcessing = busy;
+              _statusMessage = status;
+              _progress = prog;
+              _showStatusCard = true;
+            });
+            _syncSpinner();
+          },
+          onAudioReady: (audioPath) async => await _addMediaToTimeline(
+            audioPath,
+            autoPlay: false,
+            switchToPropertiesTab: false,
+            forceA2: true,
+          ),
+          onOutputReady: (path) => setState(() {
+            _lastOutputPath = path;
+            _showStatusCard = true;
+          }),
+        ),
+        const SizedBox(height: 8),
+        AiToolsTab(
+          hasVideos: hasVideos,
+          isProcessing: _isAnyBusy,
+          activeVideoPath: _activePreviewClip?.path,
+          activeFontPath: _activeFontPath,
+          audioToolsOnly: true,
+          onStatusUpdate: (busy, status, prog) {
+            setState(() {
+              _isProcessing = busy;
+              _statusMessage = status;
+              _progress = prog;
+              _showStatusCard = true;
+            });
+            _syncSpinner();
+          },
+          onVideoReady: (path) async =>
+              await _addMediaToTimeline(path, autoPlay: true),
+          onOutputReady: (path) => setState(() {
+            _lastOutputPath = path;
+            _showStatusCard = true;
+          }),
         ),
         _buildToolCard(
           'Audio Tools',

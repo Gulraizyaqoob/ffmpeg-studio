@@ -11,6 +11,8 @@ class AiToolsTab extends StatefulWidget {
   final void Function(bool busy, String status, double progress) onStatusUpdate;
   final Future<void> Function(String path) onVideoReady;
   final void Function(String path) onOutputReady;
+  final bool audioToolsOnly;
+  final bool hideAudioTools;
 
   const AiToolsTab({
     super.key,
@@ -21,6 +23,8 @@ class AiToolsTab extends StatefulWidget {
     required this.onStatusUpdate,
     required this.onVideoReady,
     required this.onOutputReady,
+    this.audioToolsOnly = false,
+    this.hideAudioTools = false,
   });
 
   @override
@@ -303,7 +307,8 @@ class _AiToolsTabState extends State<AiToolsTab> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         // 0. AI VIDEO BACKGROUND REMOVAL (Robust Video Matting — Universal Fast Offline AI)
-        _card(
+        if (!widget.audioToolsOnly)
+          _card(
           'AI Video Background Removal (RVM • Offline)',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -429,7 +434,8 @@ class _AiToolsTabState extends State<AiToolsTab> {
         ),
 
         // 1. AI VOICEOVER STUDIO (Edge-TTS Urdu/Hindi + Kokoro-TTS Offline English)
-        _card(
+        if (!widget.hideAudioTools)
+          _card(
           'AI Voiceover Studio (Urdu / Hindi & Kokoro English)',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -607,7 +613,8 @@ class _AiToolsTabState extends State<AiToolsTab> {
         ),
 
         // 2. AI VOICE NOISE REMOVAL (RNNoise)
-        _card(
+        if (!widget.hideAudioTools)
+          _card(
           'AI Voice Noise Removal (Offline RNNoise)',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -638,7 +645,8 @@ class _AiToolsTabState extends State<AiToolsTab> {
         ),
 
         // 3. VIDEO DOWNLOADER (yt-dlp)
-        _card(
+        if (!widget.audioToolsOnly)
+          _card(
           'Video Downloader (YouTube / Social URL)',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,

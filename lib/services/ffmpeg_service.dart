@@ -3669,9 +3669,9 @@ class FFmpegService {
             final imgFx = EffectsStore.of(img.id);
             final scaledTag = 'img_s$i';
             final nextV = 'v_img$i';
-            final effScaleVal = imgFx.keyframes.isNotEmpty
-                ? imgFx.keyframes.last.scale
-                : st.scale;
+            final effScaleVal = (st.isEditableSticker || imgFx.keyframes.isEmpty)
+                ? st.scale
+                : imgFx.keyframes.last.scale;
             final effZoom = (img.size / 500.0).clamp(0.05, 12.0).toDouble() *
                 effScaleVal.clamp(0.05, 12.0).toDouble();
             final fitBoxW =
