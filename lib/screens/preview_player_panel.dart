@@ -1056,6 +1056,99 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                         .clamp(0.25, 12.0)
                                                                         .toDouble();
 
+                                                                if (layer.type == 'text' && lStyle.hasMotionPreset) {
+                                                                  final motionSpec = MotionTextSpec(
+                                                                    text: layer.formattedText,
+                                                                    xPos: effX,
+                                                                    yPos: effY,
+                                                                    fontSize: layer.size,
+                                                                    colorHex: layer.color,
+                                                                    align: layer.align,
+                                                                    letterSpacing: layer.letterSpacing,
+                                                                    lineSpacing: layer.lineSpacing,
+                                                                    bgOpacity: layer.bgOpacity,
+                                                                    isBold: layer.isBold,
+                                                                    fontFamily: layerFontFam,
+                                                                    fontPath: layer.fontPath,
+                                                                    style: lStyle.copy()
+                                                                      ..scale = effScale
+                                                                      ..rotation = effRot
+                                                                      ..opacity = effOpacity,
+                                                                  );
+                                                                  final localT = (_currentSec - layer.startSec).clamp(0.0, 99999.0);
+                                                                  final durT = (layer.endSec - layer.startSec).clamp(0.2, 99999.0);
+                                                                  return Positioned.fill(
+                                                                    child: GestureDetector(
+                                                                      behavior: HitTestBehavior.translucent,
+                                                                      onTap: () => _selectLayer(layer),
+                                                                      onPanStart: (_) => _selectLayer(layer),
+                                                                      onPanUpdate: (details) {
+                                                                        setState(() {
+                                                                          layer.xPos = (layer.xPos + details.delta.dx / canvasW).clamp(-1.5, 2.5).toDouble();
+                                                                          layer.yPos = (layer.yPos + details.delta.dy / canvasH).clamp(-1.5, 2.5).toDouble();
+                                                                          layer.position = 'custom';
+                                                                          if (lStyle.tickerEnabled && details.delta.dy.abs() > 0.5) {
+                                                                            lStyle.tickerPosition = 'custom';
+                                                                          }
+                                                                          final kfIdx = lFx.keyframes.indexWhere((k) => (k.timeSec - _currentSec).abs() < 0.08);
+                                                                          if (kfIdx != -1) {
+                                                                            lFx.keyframes[kfIdx] = KeyframePoint(
+                                                                              timeSec: lFx.keyframes[kfIdx].timeSec,
+                                                                              scale: lStyle.scale,
+                                                                              rotation: lStyle.rotation,
+                                                                              xPos: layer.xPos,
+                                                                              yPos: layer.yPos,
+                                                                              opacity: lStyle.opacity,
+                                                                              blur: lFx.blurStrength,
+                                                                              maskSize: lFx.maskSize,
+                                                                              maskX: lFx.maskX,
+                                                                              maskY: lFx.maskY,
+                                                                            );
+                                                                          }
+                                                                        });
+                                                                        _markHistoryDirty();
+                                                                      },
+                                                                      onPanEnd: (_) => _flushPendingHistory(),
+                                                                      child: Stack(
+                                                                        fit: StackFit.expand,
+                                                                        children: [
+                                                                          CustomPaint(
+                                                                            painter: MotionTextPainter(
+                                                                              spec: motionSpec,
+                                                                              localSec: localT,
+                                                                              durationSec: durT,
+                                                                            ),
+                                                                          ),
+                                                                          if (isSel)
+                                                                            Positioned(
+                                                                              left: 8,
+                                                                              top: 8,
+                                                                              child: IgnorePointer(
+                                                                                child: Container(
+                                                                                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                                                                                  decoration: BoxDecoration(
+                                                                                    color: const Color(0xFF06B6D4).withAlpha(210),
+                                                                                    borderRadius: BorderRadius.circular(5),
+                                                                                  ),
+                                                                                  child: Text(
+                                                                                    lStyle.tickerEnabled
+                                                                                        ? 'TICKER (پٹی) • Drag to Move'
+                                                                                        : 'MOTION TEXT • Drag to Move',
+                                                                                    style: const TextStyle(
+                                                                                      fontSize: 9.5,
+                                                                                      fontWeight: FontWeight.bold,
+                                                                                      color: Colors.black,
+                                                                                    ),
+                                                                                  ),
+                                                                                ),
+                                                                              ),
+                                                                            ),
+                                                                        ],
+                                                                      ),
+                                                                    ),
+                                                                  );
+                                                                }
+
                                                                 return Center(
                                                                   child: OverflowBox(
                                                                     minWidth: 0,

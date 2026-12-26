@@ -3272,6 +3272,43 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
         }(),
         _buildYouTubeChaptersCard(),
         _buildToolCard(
+          'Motion Text (276+) & News Ticker (پٹی)',
+          TextMotionBrowserPanel(
+            isProcessing: _isAnyBusy,
+            hasSelectedTextLayer: isEditingTextLayer,
+            selectedAnimId: isEditingTextLayer
+                ? _layerStyles[selLayer.id]?.textAnimId
+                : null,
+            onPickPreset: (preset, {required applyToSelected}) {
+              _applyOrAddMotionTextPreset(
+                preset,
+                applyToSelected: applyToSelected,
+              );
+            },
+            onAddQuickTicker: ({
+              required text,
+              required badge,
+              required direction,
+              required position,
+              required speed,
+              required presetId,
+            }) {
+              final pr = TextMotionLibrary.byId(presetId) ??
+                  TextMotionLibrary.byId('tk_urdu_breaking')!;
+              _applyOrAddMotionTextPreset(
+                pr,
+                applyToSelected: false,
+                textOverride: text,
+                badgeOverride: badge,
+                directionOverride: direction,
+                positionOverride: position,
+                speedOverride: speed,
+              );
+            },
+          ),
+          accent: const Color(0xFFA855F7),
+        ),
+        _buildToolCard(
           isEditingTextLayer
               ? 'Edit Text (${selLayer.name})'
               : 'Add Text Layer',

@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
 import '../widgets/color_picker_dialog.dart';
+import 'text_motion_engine.dart';
 
 class TimelineLayer {
   final String id;
@@ -2916,8 +2917,14 @@ class FFmpegService {
     final shapeLayers = visibleLayers
         .where((l) => l.type == 'shape' && !consumedMaskLayerIds.contains(l.id))
         .toList();
-    final textLayers = visibleLayers
+    final allTextLayers = visibleLayers
         .where((l) => l.type == 'text' && !consumedMaskLayerIds.contains(l.id))
+        .toList();
+    final textLayers = allTextLayers
+        .where((l) => !(layerStyles?[l.id]?.hasMotionPreset ?? false))
+        .toList();
+    final motionTextLayers = allTextLayers
+        .where((l) => layerStyles?[l.id]?.hasMotionPreset ?? false)
         .toList();
     final rawAudioLayers = visibleLayers
         .where((l) =>
@@ -3010,6 +3017,7 @@ class FFmpegService {
     }
 
     final bool needsOutPx = imageLayers.isNotEmpty ||
+        motionTextLayers.isNotEmpty ||
         hasLeadingGap ||
         baseClipMaskLayer != null ||
         layerClipMaskMap.isNotEmpty ||
@@ -3020,6 +3028,60 @@ class FFmpegService {
         targetHeight: targetHeight,
         aspectRatioMode: aspectRatioMode,
       );
+    }
+
+    Directory? tempMotionTextDir;
+    final tickerExportAssets = <TickerExportAssets>[];
+    final motionTextConcatAssets = <MotionTextConcatAsset>[];
+    if (motionTextLayers.isNotEmpty) {
+      tempMotionTextDir = await Directory.systemTemp.createTemp('ff_motion_txt_');
+      final mtW = outPxSize?.width ?? 1920;
+      final mtH = outPxSize?.height ?? 1080;
+      for (int mIdx = 0; mIdx < motionTextLayers.length; mIdx++) {
+        if (_cancelRequested) throw Exception('Cancelled');
+        final mt = motionTextLayers[mIdx];
+        final st = layerStyles?[mt.id] ?? LayerStyle();
+        onStatus?.call('Preparing Motion Text ${mIdx + 1}/${motionTextLayers.length}: ${mt.name}...');
+        final spec = MotionTextSpec(
+          text: mt.formattedText,
+          xPos: mt.xPos,
+          yPos: mt.yPos,
+          fontSize: mt.size,
+          colorHex: mt.color,
+          align: mt.align,
+          letterSpacing: mt.letterSpacing,
+          lineSpacing: mt.lineSpacing,
+          bgOpacity: mt.bgOpacity,
+          isBold: mt.isBold,
+          fontPath: mt.fontPath,
+          style: st,
+        );
+        if (st.tickerEnabled) {
+          tickerExportAssets.add(
+            await TextMotionExportHelper.prepareTickerExportAssets(
+              spec: spec,
+              tempDirPath: tempMotionTextDir.path,
+              prefix: 'tk_$mIdx',
+              outW: mtW,
+              outH: mtH,
+              startSec: mt.startSec,
+              endSec: mt.endSec,
+            ),
+          );
+        } else {
+          motionTextConcatAssets.add(
+            await TextMotionExportHelper.prepareAnimatedTextConcat(
+              spec: spec,
+              tempDirPath: tempMotionTextDir.path,
+              prefix: 'mt_$mIdx',
+              outW: mtW,
+              outH: mtH,
+              startSec: mt.startSec,
+              endSec: mt.endSec,
+            ),
+          );
+        }
+      }
     }
 
     Directory? tempClipMaskDir;
@@ -3156,6 +3218,33 @@ class FFmpegService {
               layerClipMaskInputIdx[img.id] = nextExtraInputIdx++;
               args.addAll(['-loop', '1', '-i', pth]);
             }
+          }
+          final motionConcatInputIndices = <int>[];
+          for (final mtAsset in motionTextConcatAssets) {
+            motionConcatInputIndices.add(nextExtraInputIdx++);
+            args.addAll([
+              '-f',
+              'concat',
+              '-safe',
+              '0',
+              '-i',
+              mtAsset.concatFilePath,
+            ]);
+          }
+          final tickerInputIndices =
+              <({int barIdx, int stripIdx, int? badgeIdx})>[];
+          for (final tk in tickerExportAssets) {
+            final bIdx = nextExtraInputIdx++;
+            args.addAll(['-loop', '1', '-i', tk.barPngPath]);
+            final sIdx = nextExtraInputIdx++;
+            args.addAll(['-loop', '1', '-i', tk.stripPngPath]);
+            int? bgIdx;
+            if (tk.badgePngPath != null) {
+              bgIdx = nextExtraInputIdx++;
+              args.addAll(['-loop', '1', '-i', tk.badgePngPath!]);
+            }
+            tickerInputIndices
+                .add((barIdx: bIdx, stripIdx: sIdx, badgeIdx: bgIdx));
           }
 
           final filters = <String>[];
@@ -3821,6 +3910,55 @@ class FFmpegService {
             vLabel = nextV;
           }
 
+          // 3b. Animated Motion Text Overlays (Lower Thirds, Chapters, Intros, Outros, Kinetic, Neon, Glitch)
+          for (int i = 0; i < motionTextConcatAssets.length; i++) {
+            final mtAsset = motionTextConcatAssets[i];
+            final mtInIdx = motionConcatInputIndices[i];
+            final mtTag = 'mt_seq$i';
+            final nextV = 'v_mt$i';
+            filters.add(
+              '[$mtInIdx:v]setpts=PTS-STARTPTS+${mtAsset.startSec.toStringAsFixed(3)}/TB,format=rgba[$mtTag]',
+            );
+            filters.add(
+              "[$vLabel][$mtTag]overlay=0:0:eof_action=pass:shortest=0:format=auto:"
+              "enable='between(t,${mtAsset.startSec.toStringAsFixed(3)},${mtAsset.endSec.toStringAsFixed(3)})'[$nextV]",
+            );
+            vLabel = nextV;
+          }
+
+          // 3c. Scrolling News Ticker Strips (پٹی — 60fps Infinite Scroll, Urdu RTL & English LTR!)
+          for (int i = 0; i < tickerExportAssets.length; i++) {
+            final tk = tickerExportAssets[i];
+            final idx = tickerInputIndices[i];
+            final en =
+                "between(t,${tk.startSec.toStringAsFixed(3)},${tk.endSec.toStringAsFixed(3)})";
+            final afterBar = 'v_tkb$i';
+            filters.add(
+              "[$vLabel][${idx.barIdx}:v]overlay=0:${tk.barY}:shortest=1:format=auto:enable='$en'[$afterBar]",
+            );
+            vLabel = afterBar;
+
+            final tLocal = 'max(0,t-${tk.startSec.toStringAsFixed(3)})';
+            final spd = tk.speedPxPerSec.toStringAsFixed(2);
+            final cyc = tk.cycleWidthPx;
+            final xScrollExpr = tk.scrollRightToLeft
+                ? '-mod($tLocal*$spd,$cyc)'
+                : 'mod($tLocal*$spd,$cyc)-$cyc';
+            final afterStrip = 'v_tks$i';
+            filters.add(
+              "[$vLabel][${idx.stripIdx}:v]overlay=x='$xScrollExpr':y=${tk.barY}:shortest=1:format=auto:enable='$en'[$afterStrip]",
+            );
+            vLabel = afterStrip;
+
+            if (idx.badgeIdx != null) {
+              final afterBadge = 'v_tkd$i';
+              filters.add(
+                "[$vLabel][${idx.badgeIdx}:v]overlay=${tk.badgeX}:${tk.barY}:shortest=1:format=auto:enable='$en'[$afterBadge]",
+              );
+              vLabel = afterBadge;
+            }
+          }
+
           // 4. Non-Destructive Multi-Track Animated Captions (ASS + 100% Full-Color Emoji PNG Overlay)
           if (hasCaptions && tempAssPath != null) {
             final safeAss =
@@ -4104,6 +4242,12 @@ class FFmpegService {
       if (cmDir != null && await cmDir.exists()) {
         try {
           await cmDir.delete(recursive: true);
+        } catch (_) {}
+      }
+      final mtDir = tempMotionTextDir;
+      if (mtDir != null && await mtDir.exists()) {
+        try {
+          await mtDir.delete(recursive: true);
         } catch (_) {}
       }
     }

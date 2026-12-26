@@ -26,7 +26,7 @@ Built-in FFmpeg Studio modules:
 - Captions (C1/C2/C3): Auto Captions (Whisper/Gemini), Viral Presets (Hormozi, CapCut Neon, Urdu Nastaleeq, Cinematic Dual, MrBeast Pop, Highlight Pill, Glitch Tech, Minimal Clean), Pro Font Pack & Custom Fonts, AI Proofread/Fix, Translate to C2/C3, Auto Emojis, Timing Shift, Overlap Cleanup, Export SRT/VTT/TXT, Direct Burn.
 - Color & FX: Auto Color Enhance, Brightness/Contrast/Saturation/Warmth/Vignette/Sharpen, Film Grain/Soft Glow/RGB Split, Built-in LUT Pack & Custom .cube LUTs, Fade In/Out, Cinematic Bars, Retention Punch Zoom, Ken Burns Zoom, Green Screen / Chroma Key, Transitions between cuts.
 - Audio & SFX: Voice Noise Removal, Edge/Kokoro Voiceover TTS, Auto Ducking, SFX Studio, Beat Sync Cuts, Auto Silence Jump-Cut.
-- Media & Creation: Image Editor Studio (open_image_studio), Video/Image Background Removal, YouTube Video Search & Download, HyperFrames Motion Graphics, Quran Video (50 Islamic Themes + Reciters + Urdu Translations + Editable C1), Viral Reels & Batch Export Queue.
+- Media & Creation: Stock Video Search & Download Hub (Mixkit, Pexels, Pixabay, Coverr, Wikimedia, Archive.org, NASA), Stickers Studio (72+ Subscribe/Sale/Buy Now/New Arrival/Social/Arrows/Islamic HD Stickers + 200k+ Iconify Icons), 276+ Animated Motion Text Presets & Urdu/English Scrolling News Ticker Strips (پٹی), Free Online Open-Source AI Video Generator (Wan 2.1, LTX-Video, CogVideoX, HunyuanVideo, Online AI Cinema — zero local GPU load), Image Editor Studio (open_image_studio), Video/Image Background Removal, YouTube Video Search & Download, HyperFrames Motion Graphics, Quran Video (50 Islamic Themes + Reciters + Urdu Translations + Editable C1), Viral Reels & Batch Export Queue.
 ''';
 
   static String? _memCache;

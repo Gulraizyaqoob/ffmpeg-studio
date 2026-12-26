@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
+import '../models/text_motion_presets.dart';
 import '../services/ffmpeg_service.dart';
 import 'color_picker_dialog.dart';
 
@@ -270,6 +271,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     'mask': true,
     'blend': false,
     'blur': false,
+    'text_motion': true,
     'text_typography': true,
     'text_appearance': true,
     'layer_style': true,
@@ -2345,9 +2347,322 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     final currentLayerFontFam = widget.getLayerFontFamily?.call(layer.id) ??
         StudioFontManager.cachedFamilyForPath(layer.fontPath);
 
+    final currentPreset = TextMotionLibrary.byId(style.textAnimId);
+    final hasMotion = style.hasMotionPreset;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        // 0. MOTION ANIMATION, LOWER THIRD & NEWS TICKER (پٹی) CONTROLS
+        _collapsibleCard(
+          cardKey: 'text_motion',
+          title: style.tickerEnabled
+              ? 'News Ticker Strip (پٹی)'
+              : 'Motion Animation & Lower Third',
+          icon: style.tickerEnabled
+              ? Icons.subtitles_rounded
+              : Icons.animation_rounded,
+          accent: style.tickerEnabled
+              ? const Color(0xFFFACC15)
+              : const Color(0xFFA855F7),
+          isActive: hasMotion,
+          badgeText: style.tickerEnabled
+              ? 'TICKER'
+              : (currentPreset != null ? currentPreset.category.toUpperCase() : null),
+          onResetCard: hasMotion
+              ? () {
+                  style.textAnimId = 'none';
+                  style.tickerEnabled = false;
+                  style.textSubtitle = '';
+                  style.textBadge = '';
+                  style.animSpeed = 1.0;
+                  widget.onChanged();
+                }
+              : null,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Active Animation Preset Selector (276+ Presets + None)
+              DropdownButtonFormField<String>(
+                value: (style.textAnimId == 'none' ||
+                        TextMotionLibrary.byId(style.textAnimId) != null)
+                    ? style.textAnimId
+                    : 'none',
+                isDense: true,
+                isExpanded: true,
+                dropdownColor: const Color(0xFF0F172A),
+                style: const TextStyle(fontSize: 11, color: Colors.white),
+                decoration: const InputDecoration(
+                  labelText: 'Animation Preset (276+ Styles)',
+                  isDense: true,
+                ),
+                items: [
+                  const DropdownMenuItem(
+                    value: 'none',
+                    child: Text('None (Static Plain Text)'),
+                  ),
+                  for (final pr in TextMotionLibrary.allPresets)
+                    DropdownMenuItem(
+                      value: pr.id,
+                      child: Text(
+                        '${pr.name} (${pr.category})',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                ],
+                onChanged: widget.isProcessing
+                    ? null
+                    : (val) {
+                        if (val == null) return;
+                        if (val == 'none') {
+                          style.textAnimId = 'none';
+                          style.tickerEnabled = false;
+                        } else {
+                          final pr = TextMotionLibrary.byId(val);
+                          if (pr != null) {
+                            style.textAnimId = pr.id;
+                            style.tickerEnabled = pr.isTicker;
+                            style.accentColor = pr.accentColor;
+                            style.accentColor2 = pr.accentColor2;
+                            style.bgColor = pr.bgColor;
+                            style.hasBackground = pr.hasBg;
+                            layer.bgOpacity = pr.bgOpacity;
+                            style.bgCornerRadius = pr.cornerRadius;
+                            if (pr.isTicker) {
+                              style.tickerDirection = pr.tickerDirection;
+                              style.tickerSpeed = pr.tickerSpeed;
+                              style.tickerHeight = pr.tickerHeight;
+                              style.tickerPosition = pr.tickerPosition;
+                            }
+                            if (style.textBadge.isEmpty &&
+                                pr.sampleBadge.isNotEmpty) {
+                              style.textBadge = pr.sampleBadge;
+                            }
+                            if (style.textSubtitle.isEmpty &&
+                                pr.sampleSubtitle.isNotEmpty) {
+                              style.textSubtitle = pr.sampleSubtitle;
+                            }
+                          }
+                        }
+                        widget.onChanged();
+                      },
+              ),
+              const SizedBox(height: 6),
+              // Ticker Strip Mode Toggle
+              Row(
+                children: [
+                  Expanded(
+                    child: SwitchListTile.adaptive(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      activeColor: const Color(0xFFFACC15),
+                      title: const Text(
+                        'Scrolling News Ticker Strip (پٹی)',
+                        style: TextStyle(fontSize: 11, color: Colors.white),
+                      ),
+                      value: style.tickerEnabled,
+                      onChanged: widget.isProcessing
+                          ? null
+                          : (v) {
+                              style.tickerEnabled = v;
+                              if (v &&
+                                  (style.textAnimId == 'none' ||
+                                      !(TextMotionLibrary.byId(style.textAnimId)
+                                              ?.isTicker ??
+                                          false))) {
+                                style.textAnimId = 'tk_urdu_breaking';
+                              }
+                              widget.onChanged();
+                            },
+                    ),
+                  ),
+                ],
+              ),
+              if (hasMotion) ...[
+                const SizedBox(height: 4),
+                // Badge & Subtitle inputs
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextFormField(
+                        key: ValueKey('badge_${layer.id}_${style.textAnimId}'),
+                        initialValue: style.textBadge,
+                        enabled: !widget.isProcessing,
+                        style: const TextStyle(fontSize: 11, color: Colors.white),
+                        decoration: const InputDecoration(
+                          labelText: 'Badge (LIVE / تازہ ترین / CH 01)',
+                          isDense: true,
+                        ),
+                        onChanged: (v) {
+                          style.textBadge = v;
+                          widget.onChanged();
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+                if (!style.tickerEnabled) ...[
+                  const SizedBox(height: 6),
+                  TextFormField(
+                    key: ValueKey('sub_${layer.id}_${style.textAnimId}'),
+                    initialValue: style.textSubtitle,
+                    enabled: !widget.isProcessing,
+                    textDirection:
+                        style.isRtl ? TextDirection.rtl : TextDirection.ltr,
+                    style: const TextStyle(fontSize: 11, color: Colors.white),
+                    decoration: const InputDecoration(
+                      labelText: 'Subtitle / 2nd Line (Lower Third / Chapter)',
+                      isDense: true,
+                    ),
+                    onChanged: (v) {
+                      style.textSubtitle = v;
+                      widget.onChanged();
+                    },
+                  ),
+                ],
+                const SizedBox(height: 6),
+                // Accent Colors
+                Row(
+                  children: [
+                    Expanded(
+                      child: StudioColorSwatchButton(
+                        label: 'Accent 1',
+                        color: ColorUtils.parseColor(style.accentColor),
+                        enabled: !widget.isProcessing,
+                        onColorPicked: (c) {
+                          style.accentColor = ColorUtils.toHex(c);
+                          widget.onChanged();
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: StudioColorSwatchButton(
+                        label: 'Accent 2',
+                        color: ColorUtils.parseColor(style.accentColor2),
+                        enabled: !widget.isProcessing,
+                        onColorPicked: (c) {
+                          style.accentColor2 = ColorUtils.toHex(c);
+                          widget.onChanged();
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                if (style.tickerEnabled) ...[
+                  // Ticker Direction & Edge
+                  Row(
+                    children: [
+                      Expanded(
+                        child: DropdownButtonFormField<String>(
+                          value: const {'auto', 'rtl', 'ltr'}
+                                  .contains(style.tickerDirection)
+                              ? style.tickerDirection
+                              : 'auto',
+                          isDense: true,
+                          dropdownColor: const Color(0xFF0F172A),
+                          style: const TextStyle(
+                              fontSize: 10.5, color: Colors.white),
+                          decoration: const InputDecoration(
+                            labelText: 'Scroll Direction',
+                            isDense: true,
+                          ),
+                          items: const [
+                            DropdownMenuItem(
+                                value: 'auto', child: Text('Auto (UR← / EN→)')),
+                            DropdownMenuItem(
+                                value: 'rtl', child: Text('Right → Left (←)')),
+                            DropdownMenuItem(
+                                value: 'ltr', child: Text('Left → Right (→)')),
+                          ],
+                          onChanged: widget.isProcessing
+                              ? null
+                              : (v) {
+                                  style.tickerDirection = v ?? 'auto';
+                                  widget.onChanged();
+                                },
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: DropdownButtonFormField<String>(
+                          value: const {'bottom', 'top', 'custom'}
+                                  .contains(style.tickerPosition)
+                              ? style.tickerPosition
+                              : 'bottom',
+                          isDense: true,
+                          dropdownColor: const Color(0xFF0F172A),
+                          style: const TextStyle(
+                              fontSize: 10.5, color: Colors.white),
+                          decoration: const InputDecoration(
+                            labelText: 'Strip Edge',
+                            isDense: true,
+                          ),
+                          items: const [
+                            DropdownMenuItem(
+                                value: 'bottom', child: Text('Bottom')),
+                            DropdownMenuItem(value: 'top', child: Text('Top')),
+                            DropdownMenuItem(
+                                value: 'custom', child: Text('Custom Drag')),
+                          ],
+                          onChanged: widget.isProcessing
+                              ? null
+                              : (v) {
+                                  style.tickerPosition = v ?? 'bottom';
+                                  widget.onChanged();
+                                },
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  _sliderRow(
+                    label: 'Ticker Scroll Speed',
+                    valueText: '${style.tickerSpeed.round()} px/s',
+                    value: style.tickerSpeed,
+                    min: 40,
+                    max: 420,
+                    defaultValue: 165,
+                    activeColor: const Color(0xFFFACC15),
+                    onChangedVal: (v) {
+                      style.tickerSpeed = v;
+                      widget.onChanged();
+                    },
+                  ),
+                  _sliderRow(
+                    label: 'Strip Height',
+                    valueText: '${style.tickerHeight.round()} px',
+                    value: style.tickerHeight,
+                    min: 42,
+                    max: 160,
+                    defaultValue: 74,
+                    activeColor: const Color(0xFFFACC15),
+                    onChangedVal: (v) {
+                      style.tickerHeight = v;
+                      widget.onChanged();
+                    },
+                  ),
+                ] else ...[
+                  _sliderRow(
+                    label: 'Animation Speed',
+                    valueText: '${style.animSpeed.toStringAsFixed(2)}x',
+                    value: style.animSpeed,
+                    min: 0.4,
+                    max: 2.5,
+                    defaultValue: 1.0,
+                    activeColor: const Color(0xFFA855F7),
+                    onChangedVal: (v) {
+                      style.animSpeed = v;
+                      widget.onChanged();
+                    },
+                  ),
+                ],
+              ],
+            ],
+          ),
+        ),
+
         // 1. PREMIERE PRO "TEXT" SECTION (Font, Weight, Style Toggles, Size, Alignment, RTL, Spacing)
         _collapsibleCard(
           cardKey: 'text_typography',

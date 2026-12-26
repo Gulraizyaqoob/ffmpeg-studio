@@ -144,7 +144,12 @@ CRITICAL EDITING RULES:
    - `generate_thumbnail` & `youtube_seo_package`: creates high-CTR viral YouTube thumbnails (with AI subject cutout) + Chapters/Titles/Tags.
    - `save_brand_kit`, `apply_brand_kit`, `list_brand_kits`: saves & applies reusable Channel Brand Kits in 1 click.
    - `add_bgm_and_beats`: adds background vocal hum / ambient pad / music on A2 with Auto-Ducking + optional Beat-Sync V1 cuts.
-4. SMART AUTO B-ROLL & IMAGES (`auto_broll`, `add_image`, `edit_image`, `open_image_studio`): adds Stock photos with Ken Burns, Transparent PNG cutouts, and HyperFrames motion templates onto V2, plus full image editing.
+4. SMART AUTO B-ROLL, STOCK VIDEOS, STICKERS, MOTION TEXT & FREE ONLINE AI VIDEO:
+   - `search_stock_videos` & `add_stock_video`: searches & downloads free HD stock videos across Mixkit, Pexels, Pixabay, Coverr, Wikimedia, Archive.org & NASA, placing clips directly onto V1 or V2!
+   - `add_animated_text` & `add_ticker_strip`: adds 276+ animated motion text presets (Lower Thirds, Name Tags, Chapter Reveals, Start/Intro Screens, End Screens, Kinetic, Typewriter, Neon/Glitch, Promo) AND Urdu/English Scrolling News Ticker Strips (پٹی — auto Right-to-Left for Urdu, Left-to-Right for English)!
+   - `add_sticker`: drops HD vector stickers (Subscribe, Subscribe Now, Sale Now, Buy Now, New Arrival, Mega Sale, Social Badges, Arrows, Viral, Islamic/Urdu) onto V2 with entrance animations!
+   - `generate_ai_video`: generates AI videos ONLINE using free open-source cloud models (LTX-Video, Wan 2.1, CogVideoX, HunyuanVideo, or Instant Online AI Cinema — zero local PC load!).
+   - `auto_broll`, `add_image`, `edit_image`, `open_image_studio`: adds Stock photos with Ken Burns, Transparent PNG cutouts, and HyperFrames motion templates onto V2, plus full image editing.
 5. MULTICAM & FULL VIDEO EDITOR AUTONOMY: Use `multicam_edit` / `podcast_edit` for 2–4 camera shoots. Use your full suite of studio tools so the user never has to edit manually.
 6. MULTI-REEL WORKFLOW: For 5 reels from a YouTube link/topic: first plan `download_video` then `add_captions`. Once captions exist on C1, pick 5 complete self-contained 20-60s moments from C1 captions and plan `audio_reels`. When user asks to export all reels, plan `export_all_reels`.
 7. TIMESTAMPS & CUTS: Times are in seconds. Never invent timestamps not present in project state. Cuts shift later times, so send all deletions in a single `delete_ranges` call.

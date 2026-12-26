@@ -12,7 +12,13 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
+import '../models/text_motion_presets.dart';
+import '../models/sticker_presets.dart';
 import '../services/ffmpeg_service.dart';
+import '../services/stock_video_service.dart';
+import '../services/text_motion_engine.dart';
+import '../services/sticker_renderer.dart';
+import '../services/online_ai_video_service.dart';
 import '../services/ai_tools_service.dart';
 import '../services/hyperframes_service.dart';
 import '../services/sfx_service.dart';
@@ -24,6 +30,10 @@ import '../widgets/properties_panel.dart';
 import '../widgets/timeline_panel.dart';
 import '../widgets/multicam_studio_dialog.dart';
 import '../widgets/ai_tools_tab.dart';
+import '../widgets/stock_video_card.dart';
+import '../widgets/text_motion_browser.dart';
+import '../widgets/stickers_studio_card.dart';
+import '../widgets/online_ai_video_card.dart';
 import '../widgets/hyperframes_card.dart';
 import '../widgets/sfx_studio_card.dart';
 import '../widgets/offline_ai_studio_card.dart';
@@ -3881,6 +3891,8 @@ class _HomeScreenState extends State<HomeScreen>
     HyperFramesService.cancelActiveTask();
     SfxService.cancelActiveTask();
     OfflineAiService.cancelActiveTask();
+    StockVideoService.cancelDownload();
+    OnlineAiVideoService.cancelActiveGeneration();
     _autosaveTimer?.cancel();
     _statusAutoHideTimer?.cancel();
     _playheadPosNotifier.dispose();
@@ -14352,6 +14364,8 @@ class _HomeScreenState extends State<HomeScreen>
     HyperFramesService.cancelActiveTask();
     SfxService.cancelActiveTask();
     OfflineAiService.cancelActiveTask();
+    StockVideoService.cancelDownload();
+    OnlineAiVideoService.cancelActiveGeneration();
     StudioFontManager.cancelFontDownload();
     if (_isCancellingTask) {
       // Force-clear UI only if user clicks Cancel a second time
@@ -19474,6 +19488,29 @@ class _HomeScreenState extends State<HomeScreen>
               }),
             ),
             const SizedBox(height: 10),
+            _buildToolCard(
+              'Free Online Open-Source AI Video Generator',
+              OnlineAiVideoCard(
+                isProcessing: _isAnyBusy,
+                onStatusUpdate: (busy, status, prog) {
+                  setState(() {
+                    _isProcessing = busy;
+                    _statusMessage = status;
+                    _progress = prog;
+                    _showStatusCard = true;
+                  });
+                  _syncSpinner();
+                },
+                onVideoGenerated: (path, {required asOverlayV2}) async {
+                  await _addVideoToTimelineTarget(
+                    path,
+                    asOverlayV2: asOverlayV2,
+                  );
+                },
+              ),
+              accent: const Color(0xFFA855F7),
+            ),
+            const SizedBox(height: 10),
             SfxStudioCard(
               isProcessing: _isAnyBusy,
               onStatusUpdate: (busy, status, prog) {
@@ -22171,10 +22208,439 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
+  /// Adds any downloaded stock video or generated AI video to V1 Timeline or V2 B-Roll Overlay.
+  Future<void> _addVideoToTimelineTarget(
+    String path, {
+    required bool asOverlayV2,
+    double? startAtSec,
+    double? maxDurationSec,
+  }) async {
+    if (!File(path).existsSync()) return;
+    _addFileToMediaPool(path);
+
+    if (!asOverlayV2 || _clips.isEmpty) {
+      await _addMediaToTimeline(path, autoPlay: true);
+      if (mounted) {
+        setState(() {
+          _lastOutputPath = path;
+          _showStatusCard = true;
+        });
+      }
+      return;
+    }
+
+    final probedDur = await ClipService.probeDurationSec(path);
+    if (!mounted) return;
+    final dur = (maxDurationSec != null && maxDurationSec > 0.3)
+        ? math.min(probedDur, maxDurationSec)
+        : probedDur;
+    final startAt = (startAtSec ?? _currentSec).clamp(0.0, 99999.0).toDouble();
+    final layerId = 'v2_vid_${DateTime.now().microsecondsSinceEpoch}';
+
+    _pushHistory();
+    final newLayer = TimelineLayer(
+      id: layerId,
+      type: 'video',
+      name: p.basename(path),
+      content: path,
+      startSec: startAt,
+      endSec: startAt + dur,
+      position: 'center',
+      size: 500,
+      trackLane: 0,
+    )..sourceDurationSec = probedDur;
+
+    final fx = EffectsStore.of(layerId);
+    setState(() {
+      _layers.add(newLayer);
+      _layerStyles[layerId] = LayerStyle();
+      _selectedLayerId = layerId;
+      _selectedClipId = null;
+      _selectedCaptionId = null;
+      _lastOutputPath = path;
+      _statusMessage =
+          'Added "${newLayer.name}" on V2 (${startAt.toStringAsFixed(1)}s–${(startAt + dur).toStringAsFixed(1)}s)';
+      _showStatusCard = true;
+    });
+    _ensureV2OverlayPreviewFrames(newLayer, fx);
+  }
+
+  /// Adds an HD Transparent PNG Sticker onto V2 Timeline with optional Pop/Pulse/Slide animation keyframes!
+  Future<void> _addStickerPngToTimeline(
+    String pngPath, {
+    required String label,
+    String animMode = 'pop',
+    double? startAtSec,
+    double durationSec = 4.0,
+    double xPos = 0.78,
+    double yPos = 0.22,
+    int size = 230,
+  }) async {
+    if (!File(pngPath).existsSync()) return;
+    _addFileToMediaPool(pngPath, silent: true);
+
+    final startAt = (startAtSec ?? _currentSec).clamp(0.0, 99999.0).toDouble();
+    final dur = durationSec.clamp(0.8, 3600.0).toDouble();
+    final endAt = startAt + dur;
+    final layerId = 'stk_${DateTime.now().microsecondsSinceEpoch}';
+
+    _pushHistory();
+    final newLayer = TimelineLayer(
+      id: layerId,
+      type: 'image',
+      name: label,
+      content: pngPath,
+      startSec: startAt,
+      endSec: endAt,
+      position: 'custom',
+      xPos: xPos,
+      yPos: yPos,
+      size: size,
+      trackLane: 0,
+    );
+
+    final fx = EffectsStore.of(layerId);
+    fx.keyframes.clear();
+    if (animMode == 'pop') {
+      fx.easing = 'ease_out';
+      fx.keyframes.addAll([
+        KeyframePoint(
+          timeSec: startAt,
+          scale: 0.25,
+          rotation: -8,
+          xPos: xPos,
+          yPos: yPos,
+          opacity: 0.0,
+          blur: 0,
+        ),
+        KeyframePoint(
+          timeSec: startAt + 0.24,
+          scale: 1.12,
+          rotation: 2,
+          xPos: xPos,
+          yPos: yPos,
+          opacity: 1.0,
+          blur: 0,
+        ),
+        KeyframePoint(
+          timeSec: startAt + 0.40,
+          scale: 1.0,
+          rotation: 0,
+          xPos: xPos,
+          yPos: yPos,
+          opacity: 1.0,
+          blur: 0,
+        ),
+        if (dur > 0.9)
+          KeyframePoint(
+            timeSec: endAt - 0.25,
+            scale: 1.0,
+            rotation: 0,
+            xPos: xPos,
+            yPos: yPos,
+            opacity: 1.0,
+            blur: 0,
+          ),
+        if (dur > 0.9)
+          KeyframePoint(
+            timeSec: endAt,
+            scale: 0.65,
+            rotation: 0,
+            xPos: xPos,
+            yPos: yPos,
+            opacity: 0.0,
+            blur: 0,
+          ),
+      ]);
+    } else if (animMode == 'pulse') {
+      fx.easing = 'ease_in_out';
+      fx.keyframes.add(KeyframePoint(
+        timeSec: startAt,
+        scale: 0.65,
+        rotation: 0,
+        xPos: xPos,
+        yPos: yPos,
+        opacity: 0.0,
+        blur: 0,
+      ));
+      double t = startAt + 0.30;
+      bool up = true;
+      while (t < endAt - 0.35) {
+        fx.keyframes.add(KeyframePoint(
+          timeSec: t,
+          scale: up ? 1.09 : 0.96,
+          rotation: 0,
+          xPos: xPos,
+          yPos: yPos,
+          opacity: 1.0,
+          blur: 0,
+        ));
+        up = !up;
+        t += 0.45;
+      }
+      fx.keyframes.add(KeyframePoint(
+        timeSec: endAt,
+        scale: 0.92,
+        rotation: 0,
+        xPos: xPos,
+        yPos: yPos,
+        opacity: 0.0,
+        blur: 0,
+      ));
+    } else if (animMode == 'slide') {
+      fx.easing = 'ease_out';
+      fx.keyframes.addAll([
+        KeyframePoint(
+          timeSec: startAt,
+          scale: 1.0,
+          rotation: 0,
+          xPos: xPos,
+          yPos: (yPos + 0.14).clamp(0.05, 1.15),
+          opacity: 0.0,
+          blur: 0,
+        ),
+        KeyframePoint(
+          timeSec: startAt + 0.32,
+          scale: 1.0,
+          rotation: 0,
+          xPos: xPos,
+          yPos: yPos,
+          opacity: 1.0,
+          blur: 0,
+        ),
+      ]);
+    }
+
+    setState(() {
+      _layers.add(newLayer);
+      _layerStyles[layerId] = LayerStyle();
+      _selectedLayerId = layerId;
+      _selectedClipId = null;
+      _selectedCaptionId = null;
+      _statusMessage = 'Added Sticker "$label" on V2 (drag/resize on Preview!)';
+      _showStatusCard = true;
+    });
+  }
+
+  /// Adds OR applies any of the 276+ Motion Text Presets & News Tickers (پٹی) onto the Timeline!
+  Future<void> _applyOrAddMotionTextPreset(
+    TextMotionPreset preset, {
+    required bool applyToSelected,
+    String? textOverride,
+    String? subtitleOverride,
+    String? badgeOverride,
+    String? directionOverride,
+    String? positionOverride,
+    double? speedOverride,
+    double? startAtSec,
+    double? durationSec,
+  }) async {
+    final effectiveText = (textOverride != null && textOverride.trim().isNotEmpty)
+        ? textOverride.trim()
+        : preset.sampleTitle;
+    final effectiveSub =
+        subtitleOverride != null ? subtitleOverride.trim() : preset.sampleSubtitle;
+    final effectiveBadge =
+        badgeOverride != null ? badgeOverride.trim() : preset.sampleBadge;
+    final isRtl = preset.isRtl || TextMotionRenderer.hasRtlChars(effectiveText);
+
+    String fontPath = _activeFontPath;
+    if (isRtl) {
+      fontPath = StudioFontManager.resolvePath('Jameel Noori Nastaleeq') ??
+          StudioFontManager.resolvePath('Noto Nastaliq Urdu') ??
+          StudioFontManager.resolvePath('Tahoma (Urdu/Arabic)') ??
+          fontPath;
+    }
+    final fam = await StudioFontManager.loadFontFamily(fontPath) ??
+        _loadedTextFontFamily;
+    if (!mounted) return;
+
+    final sel = _selectedLayer;
+    if (applyToSelected && sel != null && sel.type == 'text') {
+      _pushHistory();
+      final st = _layerStyles.putIfAbsent(sel.id, () => LayerStyle());
+      setState(() {
+        st.textAnimId = preset.id;
+        st.tickerEnabled = preset.isTicker;
+        st.accentColor = preset.accentColor;
+        st.accentColor2 = preset.accentColor2;
+        st.bgColor = preset.bgColor;
+        st.hasBackground = preset.hasBg;
+        st.bgCornerRadius = preset.cornerRadius;
+        st.hasStroke = preset.hasStroke;
+        st.strokeColor = preset.strokeColor;
+        st.strokeWidth = preset.strokeWidth;
+        st.hasShadow = preset.hasShadow;
+        st.isItalic = preset.isItalic;
+        st.isRtl = isRtl;
+        if (effectiveSub.isNotEmpty || subtitleOverride != null) {
+          st.textSubtitle = effectiveSub;
+        }
+        if (effectiveBadge.isNotEmpty || badgeOverride != null) {
+          st.textBadge = effectiveBadge;
+        }
+        if (preset.isTicker) {
+          st.tickerDirection = directionOverride ?? preset.tickerDirection;
+          st.tickerPosition = positionOverride ?? preset.tickerPosition;
+          st.tickerSpeed = speedOverride ?? preset.tickerSpeed;
+          st.tickerHeight = preset.tickerHeight;
+        }
+        sel.color = preset.textColor;
+        sel.bgOpacity = preset.bgOpacity;
+        sel.isBold = preset.isBold;
+        sel.letterSpacing = preset.letterSpacing;
+        if (isRtl) sel.fontPath = fontPath;
+        if (fam != null) _layerFontFamilies[sel.id] = fam;
+        _statusMessage = 'Applied "${preset.name}" to "${sel.name}"';
+        _showStatusCard = true;
+      });
+      return;
+    }
+
+    _pushHistory();
+    final startAt = (startAtSec ?? _currentSec).clamp(0.0, 99999.0).toDouble();
+    final defaultDur = preset.isTicker
+        ? math.max(8.0, (_playableTimelineEndSec - startAt).clamp(8.0, 60.0))
+        : 5.0;
+    final dur = (durationSec ?? defaultDur).clamp(0.8, 3600.0).toDouble();
+    final layerId = 'mtxt_${DateTime.now().microsecondsSinceEpoch}';
+    final shortName = effectiveText.length > 26
+        ? '${effectiveText.substring(0, 26)}…'
+        : effectiveText;
+
+    final newLayer = TimelineLayer(
+      id: layerId,
+      type: 'text',
+      name: preset.isTicker ? 'Ticker: $shortName' : shortName,
+      content: effectiveText,
+      startSec: startAt,
+      endSec: startAt + dur,
+      position: 'custom',
+      xPos: preset.xPos,
+      yPos: (positionOverride == 'top')
+          ? 0.05
+          : (positionOverride == 'bottom' ? 0.94 : preset.yPos),
+      size: preset.fontSize,
+      color: preset.textColor,
+      fontPath: fontPath,
+      align: preset.align,
+      textCase: 'normal',
+      letterSpacing: preset.letterSpacing,
+      lineSpacing: isRtl ? 1.45 : 1.2,
+      bgOpacity: preset.bgOpacity,
+      isBold: preset.isBold,
+    );
+
+    final newStyle = LayerStyle(
+      hasBackground: preset.hasBg,
+      bgColor: preset.bgColor,
+      bgCornerRadius: preset.cornerRadius,
+      hasStroke: preset.hasStroke,
+      strokeColor: preset.strokeColor,
+      strokeWidth: preset.strokeWidth,
+      hasShadow: preset.hasShadow,
+      isItalic: preset.isItalic,
+      isRtl: isRtl,
+      textAnimId: preset.id,
+      textSubtitle: effectiveSub,
+      textBadge: effectiveBadge,
+      accentColor: preset.accentColor,
+      accentColor2: preset.accentColor2,
+      tickerEnabled: preset.isTicker,
+      tickerDirection: directionOverride ?? preset.tickerDirection,
+      tickerPosition: positionOverride ?? preset.tickerPosition,
+      tickerSpeed: speedOverride ?? preset.tickerSpeed,
+      tickerHeight: preset.tickerHeight,
+    );
+
+    setState(() {
+      _layers.add(newLayer);
+      _layerStyles[layerId] = newStyle;
+      if (fam != null) _layerFontFamilies[layerId] = fam;
+      _selectedLayerId = layerId;
+      _selectedClipId = null;
+      _selectedCaptionId = null;
+      _textController.text = effectiveText;
+      _propTextController.text = effectiveText;
+      _statusMessage = preset.isTicker
+          ? 'Added Scrolling Ticker Strip (پٹی): "${preset.name}"'
+          : 'Added Motion Text "${preset.name}" on Timeline!';
+      _showStatusCard = true;
+    });
+  }
+
   Widget _buildVideoTab(bool hasVideos) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        _buildToolCard(
+          'Stock Videos (Search & Download)',
+          StockVideoCard(
+            isProcessing: _isAnyBusy,
+            onStatusUpdate: (busy, status, prog) {
+              setState(() {
+                _isProcessing = busy;
+                _statusMessage = status;
+                _progress = prog;
+                _showStatusCard = true;
+              });
+              _syncSpinner();
+            },
+            onStockVideoReady: (path, {required asOverlayV2}) async {
+              await _addVideoToTimelineTarget(
+                path,
+                asOverlayV2: asOverlayV2,
+              );
+            },
+          ),
+          accent: const Color(0xFF06B6D4),
+        ),
+        _buildToolCard(
+          'Stickers Studio (Subscribe • Sale • Buy Now)',
+          StickersStudioCard(
+            isProcessing: _isAnyBusy,
+            onStatusUpdate: (busy, status, prog) {
+              setState(() {
+                _isProcessing = busy;
+                _statusMessage = status;
+                _progress = prog;
+                _showStatusCard = true;
+              });
+              _syncSpinner();
+            },
+            onStickerReady: (pngPath,
+                {required label, required animMode}) async {
+              await _addStickerPngToTimeline(
+                pngPath,
+                label: label,
+                animMode: animMode,
+              );
+            },
+          ),
+          accent: const Color(0xFFFACC15),
+        ),
+        _buildToolCard(
+          'Free Online Open-Source AI Video Generator',
+          OnlineAiVideoCard(
+            isProcessing: _isAnyBusy,
+            onStatusUpdate: (busy, status, prog) {
+              setState(() {
+                _isProcessing = busy;
+                _statusMessage = status;
+                _progress = prog;
+                _showStatusCard = true;
+              });
+              _syncSpinner();
+            },
+            onVideoGenerated: (path, {required asOverlayV2}) async {
+              await _addVideoToTimelineTarget(
+                path,
+                asOverlayV2: asOverlayV2,
+              );
+            },
+          ),
+          accent: const Color(0xFFA855F7),
+        ),
         _buildToolCard(
           'Merge Videos',
           ElevatedButton.icon(

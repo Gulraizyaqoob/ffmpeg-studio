@@ -151,6 +151,22 @@ class LayerStyle {
   double shadowOffsetY;
   double shadowOpacity;
 
+  // Motion Text Animation & Scrolling News Ticker (پٹی) Properties
+  String textAnimId; // 'none' or preset ID from TextMotionLibrary (270+ presets)
+  String textSubtitle; // Optional 2nd line (Lower Third, Name Card, Chapter, Outro)
+  String textBadge; // Optional badge label ('BREAKING', 'تازہ ترین', 'CH 01', 'LIVE')
+  String accentColor; // Primary accent color (#RRGGBB)
+  String accentColor2; // Secondary gradient accent color (#RRGGBB)
+  double animSpeed; // 0.4 .. 2.5
+  double animInSec; // Entrance duration in seconds
+  double animOutSec; // Exit duration in seconds
+  bool tickerEnabled; // True when scrolling news ticker strip (پٹی) is active
+  String tickerDirection; // 'auto' | 'rtl' (Right->Left) | 'ltr' (Left->Right)
+  double tickerSpeed; // Scroll speed px/sec on 1080p canvas
+  double tickerHeight; // Strip height px on 1080p canvas
+  String tickerPosition; // 'bottom' | 'top' | 'custom'
+  String tickerSeparator; // Separator between repeated ticker loops
+
   LayerStyle({
     this.scale = 1.0,
     this.rotation = 0.0,
@@ -178,7 +194,24 @@ class LayerStyle {
     this.shadowOffsetX = 3.0,
     this.shadowOffsetY = 3.0,
     this.shadowOpacity = 0.75,
+    this.textAnimId = 'none',
+    this.textSubtitle = '',
+    this.textBadge = '',
+    this.accentColor = '#06B6D4',
+    this.accentColor2 = '#8B5CF6',
+    this.animSpeed = 1.0,
+    this.animInSec = 0.65,
+    this.animOutSec = 0.45,
+    this.tickerEnabled = false,
+    this.tickerDirection = 'auto',
+    this.tickerSpeed = 165.0,
+    this.tickerHeight = 74.0,
+    this.tickerPosition = 'bottom',
+    this.tickerSeparator = '   ✦   ',
   });
+
+  bool get hasMotionPreset =>
+      tickerEnabled || (textAnimId.isNotEmpty && textAnimId != 'none');
 
   LayerStyle copy() => LayerStyle(
         scale: scale,
@@ -207,6 +240,20 @@ class LayerStyle {
         shadowOffsetX: shadowOffsetX,
         shadowOffsetY: shadowOffsetY,
         shadowOpacity: shadowOpacity,
+        textAnimId: textAnimId,
+        textSubtitle: textSubtitle,
+        textBadge: textBadge,
+        accentColor: accentColor,
+        accentColor2: accentColor2,
+        animSpeed: animSpeed,
+        animInSec: animInSec,
+        animOutSec: animOutSec,
+        tickerEnabled: tickerEnabled,
+        tickerDirection: tickerDirection,
+        tickerSpeed: tickerSpeed,
+        tickerHeight: tickerHeight,
+        tickerPosition: tickerPosition,
+        tickerSeparator: tickerSeparator,
       );
 
   JsonMap toJson() => {
@@ -236,6 +283,20 @@ class LayerStyle {
         'shadowOffsetX': shadowOffsetX,
         'shadowOffsetY': shadowOffsetY,
         'shadowOpacity': shadowOpacity,
+        'textAnimId': textAnimId,
+        'textSubtitle': textSubtitle,
+        'textBadge': textBadge,
+        'accentColor': accentColor,
+        'accentColor2': accentColor2,
+        'animSpeed': animSpeed,
+        'animInSec': animInSec,
+        'animOutSec': animOutSec,
+        'tickerEnabled': tickerEnabled,
+        'tickerDirection': tickerDirection,
+        'tickerSpeed': tickerSpeed,
+        'tickerHeight': tickerHeight,
+        'tickerPosition': tickerPosition,
+        'tickerSeparator': tickerSeparator,
       };
 
   factory LayerStyle.fromJson(JsonMap j) => LayerStyle(
@@ -265,6 +326,20 @@ class LayerStyle {
         shadowOffsetX: (j['shadowOffsetX'] ?? 3.0).toDouble(),
         shadowOffsetY: (j['shadowOffsetY'] ?? 3.0).toDouble(),
         shadowOpacity: (j['shadowOpacity'] ?? 0.75).toDouble(),
+        textAnimId: (j['textAnimId'] ?? 'none').toString(),
+        textSubtitle: (j['textSubtitle'] ?? '').toString(),
+        textBadge: (j['textBadge'] ?? '').toString(),
+        accentColor: (j['accentColor'] ?? '#06B6D4').toString(),
+        accentColor2: (j['accentColor2'] ?? '#8B5CF6').toString(),
+        animSpeed: (j['animSpeed'] ?? 1.0).toDouble(),
+        animInSec: (j['animInSec'] ?? 0.65).toDouble(),
+        animOutSec: (j['animOutSec'] ?? 0.45).toDouble(),
+        tickerEnabled: j['tickerEnabled'] == true,
+        tickerDirection: (j['tickerDirection'] ?? 'auto').toString(),
+        tickerSpeed: (j['tickerSpeed'] ?? 165.0).toDouble(),
+        tickerHeight: (j['tickerHeight'] ?? 74.0).toDouble(),
+        tickerPosition: (j['tickerPosition'] ?? 'bottom').toString(),
+        tickerSeparator: (j['tickerSeparator'] ?? '   ✦   ').toString(),
       );
 }
 

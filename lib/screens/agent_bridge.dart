@@ -2149,6 +2149,202 @@ $transcriptLines'''
                 beatsPerCut: ni(a['beats_per_cut'], 4),
                 bpm: n(a['bpm'], 90.0),
               )),
+
+      // ==================== STOCK VIDEOS, MOTION TEXT (276+), TICKER STRIP (پٹی), STICKERS & ONLINE OPEN-SOURCE AI VIDEO ====================
+      AgentTool(
+          'search_stock_videos',
+          'Search free stock videos across Mixkit, Pexels, Pixabay, Coverr, Wikimedia, Archive.org & NASA! Returns matching clips with titles, sources, durations & download URLs. args {query, source?: all|mixkit|pexels|pixabay|coverr|wikimedia|archive|nasa, orientation?: all|landscape|portrait, count?: 6}',
+          (a) async {
+            final q = ns(a['query']);
+            if (q.isEmpty) throw Exception('Search query is required.');
+            final src = ns(a['source'], 'all');
+            final orient = ns(a['orientation'], 'all');
+            final cnt = ni(a['count'], 6).clamp(1, 15);
+            _setStatus('Searching stock videos for "$q"...');
+            final items = await StockVideoService.searchVideos(
+              query: q,
+              source: src,
+              orientation: orient,
+              page: 1,
+            );
+            if (items.isEmpty) {
+              return 'No stock videos found for "$q". Try simpler English keywords or add free Pexels/Pixabay keys in Video tab.';
+            }
+            final lines = <String>[];
+            for (int i = 0; i < items.length && i < cnt; i++) {
+              final it = items[i];
+              lines.add(
+                  '${i + 1}. [${it.source}] ${it.title} (${it.resolutionLabel}, ${it.durationLabel}) -> ${it.downloadUrl}');
+            }
+            _setStatus('Found ${items.length} stock videos for "$q"');
+            return lines.join('\n');
+          }),
+      AgentTool(
+          'add_stock_video',
+          'Search & download a real HD free stock video (Mixkit/Pexels/Pixabay/Coverr/Wikimedia/Archive/NASA) and add it directly onto V1 Timeline or V2 B-Roll Overlay! args {query, target?: v1|v2, start?, duration?, source?: all|mixkit|pexels|pixabay|coverr|wikimedia|archive|nasa, orientation?: all|landscape|portrait, quality?: hd|sd}',
+          (a) => done(() async {
+                final q = ns(a['query']);
+                if (q.isEmpty) throw Exception('Stock video query is required.');
+                final target = ns(a['target'], _clips.isEmpty ? 'v1' : 'v2').toLowerCase();
+                final src = ns(a['source'], 'all');
+                final orient = ns(
+                  a['orientation'],
+                  _aspectRatioMode == '9:16' ? 'portrait' : 'all',
+                );
+                final qual = ns(a['quality'], 'hd');
+                _setStatus('Searching stock videos for "$q"...');
+                final items = await StockVideoService.searchVideos(
+                  query: q,
+                  source: src,
+                  orientation: orient,
+                  page: 1,
+                );
+                if (items.isEmpty) {
+                  throw Exception('No stock videos found for "$q".');
+                }
+                final chosen = items.first;
+                final localPath = await StockVideoService.downloadStockVideo(
+                  chosen,
+                  quality: qual,
+                  onProgress: (msg, _) => _setStatus(msg),
+                );
+                await _addVideoToTimelineTarget(
+                  localPath,
+                  asOverlayV2: target == 'v2',
+                  startAtSec: a['start'] != null ? n(a['start']) : null,
+                  maxDurationSec: a['duration'] != null ? n(a['duration']) : null,
+                );
+              })),
+      AgentTool(
+          'add_animated_text',
+          'Add any of 276+ animated Motion Text titles (Lower Thirds, Name Cards, Chapter Reveals, Start/Intro Screens, End Screens, Kinetic, Typewriter, Neon/Glitch, Promo)! args {text, subtitle?, badge?, preset?: lower_third|name_tag|chapter|intro|outro|kinetic|reveal|fx|promo|preset_id, start?, duration?: 5}',
+          (a) => done(() async {
+                final txt = ns(a['text']);
+                if (txt.isEmpty) throw Exception('Text is required.');
+                final presetQuery = ns(a['preset'], 'lower_third').toLowerCase();
+                final isUrdu = TextMotionRenderer.hasRtlChars(txt);
+                TextMotionPreset? chosen = TextMotionLibrary.byId(presetQuery);
+                if (chosen == null) {
+                  final byCat = TextMotionLibrary.filter(category: presetQuery);
+                  if (byCat.isNotEmpty) {
+                    chosen = byCat.firstWhere(
+                      (p) => p.isRtl == isUrdu,
+                      orElse: () => byCat.first,
+                    );
+                  }
+                }
+                if (chosen == null) {
+                  final bySearch = TextMotionLibrary.filter(query: presetQuery);
+                  if (bySearch.isNotEmpty) {
+                    chosen = bySearch.firstWhere(
+                      (p) => p.isRtl == isUrdu,
+                      orElse: () => bySearch.first,
+                    );
+                  }
+                }
+                chosen ??= TextMotionLibrary.byId(
+                  isUrdu ? 'l3_urdu_shahi' : 'l3_corporate_cyan',
+                )!;
+                await _applyOrAddMotionTextPreset(
+                  chosen,
+                  applyToSelected: false,
+                  textOverride: txt,
+                  subtitleOverride: a['subtitle'] != null ? ns(a['subtitle']) : null,
+                  badgeOverride: a['badge'] != null ? ns(a['badge']) : null,
+                  startAtSec: a['start'] != null ? n(a['start']) : null,
+                  durationSec: a['duration'] != null ? n(a['duration']) : 5.0,
+                );
+              })),
+      AgentTool(
+          'add_ticker_strip',
+          'Add a Scrolling News Ticker Strip (پٹی) on bottom or top edge! Automatically scrolls Right-to-Left for Urdu and Left-to-Right for English (or override direction). args {text, badge?: "تازہ ترین"|"BREAKING", direction?: auto|rtl|ltr, position?: bottom|top, speed?: 165, style?: preset_id, start?, duration?}',
+          (a) => done(() async {
+                final txt = ns(a['text']);
+                if (txt.isEmpty) throw Exception('Ticker strip text is required.');
+                final isUrdu = TextMotionRenderer.hasRtlChars(txt);
+                final styleKey = ns(a['style']);
+                final pr = TextMotionLibrary.byId(styleKey) ??
+                    TextMotionLibrary.byId(
+                      isUrdu ? 'tk_urdu_breaking' : 'tk_en_breaking_red',
+                    )!;
+                await _applyOrAddMotionTextPreset(
+                  pr,
+                  applyToSelected: false,
+                  textOverride: txt,
+                  badgeOverride: a['badge'] != null
+                      ? ns(a['badge'])
+                      : (isUrdu ? 'تازہ ترین' : 'BREAKING'),
+                  directionOverride: ns(a['direction'], 'auto'),
+                  positionOverride: ns(a['position'], 'bottom'),
+                  speedOverride: n(a['speed'], 165.0).clamp(50.0, 400.0),
+                  startAtSec: a['start'] != null ? n(a['start']) : null,
+                  durationSec: a['duration'] != null ? n(a['duration']) : null,
+                );
+              })),
+      AgentTool(
+          'add_sticker',
+          'Add an HD Vector Sticker (Subscribe, Subscribe Now, Sale Now, Buy Now, New Arrival, Mega Sale, 50% Off, Social, Arrows, Viral, Islamic/Urdu) onto V2 Timeline! args {sticker, text?, animate?: pop|pulse|slide|none, position?: top_right|top_left|bottom_right|bottom_left|center, size?: 230, start?, duration?: 4}',
+          (a) => done(() async {
+                final key = ns(a['sticker'], 'subscribe').toLowerCase();
+                StudioStickerPreset? found = StudioStickerLibrary.byId(key);
+                if (found == null) {
+                  final matches = StudioStickerLibrary.filter(query: key);
+                  found = matches.isNotEmpty
+                      ? matches.first
+                      : StudioStickerLibrary.allStickers.first;
+                }
+                final customTxt = ns(a['text']);
+                final pngPath = await StickerRenderer.renderStickerToPngFile(
+                  found,
+                  customText: customTxt.isNotEmpty ? customTxt : null,
+                );
+                final pos = ns(a['position'], 'top_right').toLowerCase();
+                final (double xp, double yp) = switch (pos) {
+                  'top_left' => (0.20, 0.20),
+                  'bottom_left' => (0.22, 0.80),
+                  'bottom_right' => (0.78, 0.80),
+                  'center' => (0.50, 0.50),
+                  _ => (0.78, 0.20),
+                };
+                await _addStickerPngToTimeline(
+                  pngPath,
+                  label: customTxt.isNotEmpty ? customTxt : found.name,
+                  animMode: ns(a['animate'], found.defaultAnim),
+                  startAtSec: a['start'] != null ? n(a['start']) : null,
+                  durationSec: n(a['duration'], 4.0),
+                  xPos: xp,
+                  yPos: yp,
+                  size: ni(a['size'], 230).clamp(80, 600),
+                );
+              })),
+      AgentTool(
+          'generate_ai_video',
+          'Generate an AI Video ONLINE using free open-source cloud models (Wan 2.1, LTX-Video, CogVideoX, HunyuanVideo, or Instant Online AI Cinema — ZERO local PC GPU load!) and add to V1 or V2! args {prompt, model?: auto|ltx_video|wan21|cogvideox|hunyuan|hf_router|online_cinema, ratio?: 16:9|9:16|1:1, duration?: 5, target?: v1|v2, motion?: zoom_in|zoom_out|pan_left|pan_right|drone_rise}',
+          (a) => done(() async {
+                final prompt = ns(a['prompt']);
+                if (prompt.isEmpty) throw Exception('Video prompt is required.');
+                final res = await OnlineAiVideoService.generateVideo(
+                  prompt: prompt,
+                  modelId: ns(a['model'], 'auto'),
+                  aspectRatio: ns(
+                    a['ratio'],
+                    _aspectRatioMode == '9:16'
+                        ? '9:16'
+                        : (_aspectRatioMode == '1:1' ? '1:1' : '16:9'),
+                  ),
+                  durationSec: ni(a['duration'], 5).clamp(3, 10),
+                  cameraMotion: ns(a['motion'], 'zoom_in'),
+                  allowCinemaFallback: true,
+                  onProgress: (msg, _) => _setStatus(msg),
+                );
+                final target =
+                    ns(a['target'], _clips.isEmpty ? 'v1' : 'v2').toLowerCase();
+                await _addVideoToTimelineTarget(
+                  res.filePath,
+                  asOverlayV2: target == 'v2',
+                );
+                _setStatus('${res.detailNote} -> ${p.basename(res.filePath)}');
+              })),
     ];
   }
 
