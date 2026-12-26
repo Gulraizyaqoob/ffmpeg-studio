@@ -1711,6 +1711,12 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                   }(),
                 ],
                 const SizedBox(height: 6),
+                TranscriptionEngineSettingsCard(
+                  isBusy: _isAnyBusy,
+                  onStatus: _setStatus,
+                  onChanged: () => setState(() {}),
+                ),
+                const SizedBox(height: 4),
                 StudioCompactToggle(
                   label: 'Gemini AI Proofread & Translate',
                   subtitle: 'High-accuracy regional spelling & translation',

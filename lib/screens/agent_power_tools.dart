@@ -13,10 +13,19 @@ extension AgentPowerTools on _HomeScreenState {
       return 'Transcript is too short or has no repeated takes to remove.';
     }
 
-    final numbered = [
-      for (var i = 0; i < caps.length && i < 300; i++)
-        '#$i [${caps[i].startSec.toStringAsFixed(2)}-${caps[i].endSec.toStringAsFixed(2)}] ${caps[i].text.replaceAll('\n', ' ')}'
-    ].join('\n');
+    final enriched = await AudioCueAnalyzerService.enrichExistingCaptions(
+      captions: caps,
+      mediaPath: _activePreviewClip?.path,
+      language: _whisperLang,
+      clipOffsetSec: _activePreviewClip?.startSec ?? 0.0,
+    );
+
+    final numbered = (enriched != null && enriched.segments.isNotEmpty)
+        ? enriched.toAgentPromptText(maxSegments: 260)
+        : [
+            for (var i = 0; i < caps.length && i < 300; i++)
+              '#$i [${caps[i].startSec.toStringAsFixed(2)}-${caps[i].endSec.toStringAsFixed(2)}] ${caps[i].text.replaceAll('\n', ' ')}'
+          ].join('\n');
 
     _setStatus('Retake Cutter: scanning for repeated takes & stumbles...');
     final raw = await AiToolsService.agentGemini({
@@ -25,15 +34,16 @@ extension AgentPowerTools on _HomeScreenState {
           'parts': [
             {
               'text': '''
-Analyze this chronological video transcript to find mistakes to cut out:
+Analyze this chronological Enriched Transcript (containing inline [PAUSE Xs], [SILENCE Xs], [BREATH], [LAUGHTER] cues and {safeCut:start..end} timestamps) to find mistakes to cut out:
 1. RETAKES / FALSE STARTS: When the speaker says a sentence/phrase, stumbles or stops, and repeats the same idea right after — mark the EARLIER failed attempt(s) for removal and KEEP the final best delivery!
 ${removeFillers ? '2. FILLERS: Mark standalone filler-only segments (like "um", "uh", "اُم", "آہ", false throat-clearing starts) that carry no real meaning.' : ''}
+3. NATURAL CUT BOUNDARIES: Always align cut `start` and `end` timestamps to natural `[PAUSE]`, `[SILENCE]`, or `{safeCut}` midpoints rather than cutting mid-word or mid-`[BREATH]` to avoid harsh jump cuts.
 Be conservative: NEVER delete unique meaningful content. If there are no retakes/fillers, return empty [].
 
 Return ONLY a JSON object:
 {"cuts":[{"start":12.40,"end":15.10,"reason":"repeated take"}]}
 
-TRANSCRIPT:
+ENRICHED TRANSCRIPT:
 $numbered'''
             }
           ]

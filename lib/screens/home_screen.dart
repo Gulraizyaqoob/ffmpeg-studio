@@ -20,6 +20,7 @@ import '../services/ffmpeg_service.dart';
 import '../services/stock_video_service.dart';
 import '../services/pro_studio_service.dart';
 import '../services/audio_studio_service.dart';
+import '../services/audio_cue_analyzer_service.dart';
 import '../services/text_motion_engine.dart';
 import '../services/sticker_renderer.dart';
 import '../services/audio_spectrum_service.dart';
@@ -42,6 +43,7 @@ import '../widgets/audio_spectrum_card.dart';
 import '../widgets/video_effects_card.dart';
 import '../widgets/pro_studio_panel.dart';
 import '../widgets/audio_studio_panel.dart';
+import '../widgets/transcription_engine_settings_card.dart';
 import '../widgets/online_ai_video_card.dart';
 import '../widgets/hyperframes_card.dart';
 import '../widgets/sfx_studio_card.dart';
@@ -3970,6 +3972,7 @@ class _HomeScreenState extends State<HomeScreen>
     ProStudioService.cancelActiveTask();
     AudioStudioService.cancelActiveTask();
     AudioStudioService.stopMicRecording();
+    AudioCueAnalyzerService.cancelActiveTask();
     OnlineAiVideoService.cancelActiveGeneration();
     _autosaveTimer?.cancel();
     _statusAutoHideTimer?.cancel();
@@ -9334,6 +9337,12 @@ class _HomeScreenState extends State<HomeScreen>
   /// saves those captions onto C1, and returns them for the Auto B-Roll Director!
   Future<List<CaptionItem>> _ensureTranscriptForAutoBRoll() async {
     if (_captions.isNotEmpty) {
+      await AudioCueAnalyzerService.enrichExistingCaptions(
+        captions: _captions,
+        mediaPath: _activePreviewClip?.path,
+        language: _whisperLang,
+        clipOffsetSec: _activePreviewClip?.startSec ?? 0.0,
+      );
       return List<CaptionItem>.from(_captions);
     }
     final activeClip = _activePreviewClip;
@@ -9341,13 +9350,14 @@ class _HomeScreenState extends State<HomeScreen>
       return const [];
     }
 
-    final srtPath = await AiToolsService.generateAutoCaptions(
+    final trRes = await AudioCueAnalyzerService.transcribeWithAudioCues(
       activeClip.path,
       language: _whisperLang,
       modelSize: _whisperModel,
       burnIntoVideo: false,
       maxWordsPerCaption: 0,
       includeEmojis: false,
+      clipOffsetSec: activeClip.startSec,
       onProgress: (msg, prog) {
         if (mounted) {
           setState(() {
@@ -9358,6 +9368,7 @@ class _HomeScreenState extends State<HomeScreen>
         }
       },
     );
+    final srtPath = trRes.srtPath;
 
     final loaded = await AiToolsService.loadCaptionsFromSrt(srtPath);
     final clipStart = activeClip.startSec;
@@ -14821,6 +14832,7 @@ class _HomeScreenState extends State<HomeScreen>
     ProStudioService.cancelActiveTask();
     AudioStudioService.cancelActiveTask();
     AudioStudioService.stopMicRecording();
+    AudioCueAnalyzerService.cancelActiveTask();
     OnlineAiVideoService.cancelActiveGeneration();
     StudioFontManager.cancelFontDownload();
     if (_isCancellingTask) {
@@ -14913,13 +14925,14 @@ class _HomeScreenState extends State<HomeScreen>
     _syncSpinner();
     try {
       final deferEmojisAfterChunk = _autoEmojis && _maxWordsPerCaption > 0;
-      final srtPath = await AiToolsService.generateAutoCaptions(
+      final trRes = await AudioCueAnalyzerService.transcribeWithAudioCues(
         activeVid,
         language: _whisperLang,
         modelSize: _whisperModel,
         burnIntoVideo: false,
         maxWordsPerCaption: 0,
         includeEmojis: _autoEmojis && !deferEmojisAfterChunk,
+        clipOffsetSec: activeClip.startSec,
         onProgress: (msg, prog) {
           if (mounted) {
             setState(() {
@@ -14929,6 +14942,7 @@ class _HomeScreenState extends State<HomeScreen>
           }
         },
       );
+      final srtPath = trRes.srtPath;
       final loaded = await AiToolsService.loadCaptionsFromSrt(srtPath);
       if (mounted) {
         // Offset newly generated captions to the selected clip's timeline position
@@ -20018,6 +20032,12 @@ class _HomeScreenState extends State<HomeScreen>
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            TranscriptionEngineSettingsCard(
+              isBusy: _isAnyBusy,
+              onStatus: _setStatus,
+              onChanged: () => setState(() {}),
+            ),
+            const SizedBox(height: 8),
             HyperFramesCard(
               isProcessing: _isAnyBusy,
               projectAspectRatio: _aspectRatioMode,

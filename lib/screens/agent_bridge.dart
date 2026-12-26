@@ -48,7 +48,16 @@ extension AgentBridge on _HomeScreenState {
     b.writeln(
         'Color: preset=$_selectedColorPreset b=${_brightness.toStringAsFixed(2)} c=${_contrast.toStringAsFixed(2)} s=${_saturation.toStringAsFixed(2)} w=${_colorWarmth.toStringAsFixed(2)} grain=${_filmGrain.toStringAsFixed(2)} vfx=$_activeVideoEffect(${(_videoEffectIntensity * 100).round()}%) lut=${_selectedBuiltInLutId ?? 'none'} | Fades: in=${_fadeInSec}s out=${_fadeOutSec}s | Bars=$_cinematicBarsEnabled | Vol=${_volume.round()}%');
 
-    if (_captions.isNotEmpty) {
+    final enriched = AudioCueAnalyzerService.lastEnrichedTranscript;
+    final activePath = _activePreviewClip?.path ?? '';
+    final enrichedMatchesActive = enriched != null &&
+        enriched.segments.isNotEmpty &&
+        (activePath.isEmpty ||
+            enriched.mediaPath.isEmpty ||
+            enriched.mediaPath == activePath);
+    if (_captions.isNotEmpty && enrichedMatchesActive) {
+      b.writeln(enriched.toAgentPromptText());
+    } else if (_captions.isNotEmpty) {
       b.writeln('C1 Captions:');
       if (_captions.length <= 120) {
         for (var i = 0; i < _captions.length; i++) {
@@ -351,11 +360,16 @@ extension AgentBridge on _HomeScreenState {
                   throw Exception('Could not generate transcript for Auto B-Roll.');
                 }
 
-                final transcriptLines = caps
-                    .take(240)
-                    .map((c) =>
-                        '[${c.startSec.toStringAsFixed(1)}-${c.endSec.toStringAsFixed(1)}] ${c.text.replaceAll('\n', ' ')}')
-                    .join('\n');
+                final enrichedForBroll =
+                    AudioCueAnalyzerService.lastEnrichedTranscript;
+                final transcriptLines = (enrichedForBroll != null &&
+                        enrichedForBroll.segments.isNotEmpty)
+                    ? enrichedForBroll.toAgentPromptText(maxSegments: 220)
+                    : caps
+                        .take(240)
+                        .map((c) =>
+                            '[${c.startSec.toStringAsFixed(1)}-${c.endSec.toStringAsFixed(1)}] ${c.text.replaceAll('\n', ' ')}')
+                        .join('\n');
 
                 final allowedKinds = switch (mode) {
                   'stock' => 'ONLY "stock"',
@@ -936,12 +950,35 @@ $transcriptLines'''
               })),
 
       // ==================== CAPTIONS (C1 / C2 / C3 FULL CONTROL) ====================
-      AgentTool('add_captions', 'auto-generate editable C1 captions for active video. optional args {lang?: auto|ur|en|ar}',
+      AgentTool('add_captions', 'auto-generate editable C1 captions + EnrichedTranscript with FFmpeg audio cues ([PAUSE], [SILENCE], [BREATH]) or ElevenLabs audio events. optional args {lang?: auto|ur|en|ar}',
           (a) => done(() async {
                 if (a['lang'] != null && ns(a['lang']).isNotEmpty) {
                   _whisperLang = ns(a['lang']);
                 }
                 await _handleGenerateCaptionsToTrack();
+              })),
+      AgentTool('analyze_audio_cues', 'run FFmpeg silencedetect + RMS breath/pause analyzer on active clip and update EnrichedTranscript with inline [PAUSE], [SILENCE], [BREATH] cues. no args',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final enriched = await AudioCueAnalyzerService.enrichExistingCaptions(
+                  captions: _captions,
+                  mediaPath: clip.path,
+                  language: _whisperLang,
+                  clipOffsetSec: clip.startSec,
+                );
+                if (enriched == null) {
+                  final raw = await AudioCueAnalyzerService.analyzeAudioCues(
+                    clip.path,
+                    onProgress: (m, _) => _setStatus(m),
+                  );
+                  _setStatus(
+                    'Analyzed ${raw.cues.length} audio cues (pauses, silences, breaths) on ${clip.name}',
+                  );
+                } else {
+                  _setStatus(
+                    'EnrichedTranscript updated: ${enriched.pauseCount} pauses, ${enriched.silenceCount} silences, ${enriched.breathCount} breaths',
+                  );
+                }
               })),
       AgentTool('caption_style', 'apply viral caption preset to active caption track. args {preset: hormozi|capcut_neon|urdu_nastaleeq|cinematic_dual|mrbeast_pop|podcast_pill|glitch_tech|minimal_clean}',
           (a) => done(() => _applyViralCaptionPreset(ns(a['preset'], 'urdu_nastaleeq')))),

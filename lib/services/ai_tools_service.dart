@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
+import 'audio_cue_analyzer_service.dart';
 import 'ffmpeg_service.dart';
 
 class AiToolsService {
@@ -64,6 +65,15 @@ class AiToolsService {
                 .contains(data['autoEmojiDensity'])) {
           autoEmojiDensity = data['autoEmojiDensity'] as String;
         }
+        AudioCueAnalyzerService.activeEngine =
+            TranscriptionEngineMeta.fromId(
+          data['transcriptionEngine'] as String?,
+        );
+        if (data['elevenLabsApiKey'] is String &&
+            (data['elevenLabsApiKey'] as String).isNotEmpty) {
+          AudioCueAnalyzerService.elevenLabsApiKey =
+              (data['elevenLabsApiKey'] as String).trim();
+        }
       }
     } catch (_) {}
   }
@@ -77,6 +87,8 @@ class AiToolsService {
           'enableGeminiProofread': enableGeminiProofread,
           'enableAutoEmojis': enableAutoEmojis,
           'autoEmojiDensity': autoEmojiDensity,
+          'transcriptionEngine': AudioCueAnalyzerService.activeEngine.id,
+          'elevenLabsApiKey': AudioCueAnalyzerService.elevenLabsApiKey.trim(),
         }),
         encoding: utf8,
       );
@@ -563,6 +575,7 @@ class AiToolsService {
     final tempWavPath = p.join(tempDir.path, 'input_16k.wav');
     final tempOutPrefix = p.join(tempDir.path, 'captions');
     final tempSrtPath = '$tempOutPrefix.srt';
+    final tempJsonPath = '$tempOutPrefix.json';
 
     try {
       onProgress?.call('Step 1/2: Extracting 16kHz audio...', 0.12);
@@ -619,6 +632,7 @@ class AiToolsService {
         '0',
         '--print-progress',
         '-osrt',
+        '-ojf',
         '-of',
         tempOutPrefix,
       ];
@@ -631,8 +645,12 @@ class AiToolsService {
 
       Future<({int code, String log})> runWhisperPass({
         required bool disableGpu,
+        bool includeJsonFull = true,
       }) async {
-        final args = disableGpu ? [...baseArgs, '-ng'] : baseArgs;
+        final rawArgs = includeJsonFull
+            ? baseArgs
+            : baseArgs.where((x) => x != '-ojf').toList();
+        final args = disableGpu ? [...rawArgs, '-ng'] : rawArgs;
         final wProc = await Process.start(
           resolvedWhisper,
           args,
@@ -686,7 +704,7 @@ class AiToolsService {
       }
 
       // Pass 1: Auto GPU (Vulkan/CUDA if bundled & supported, else native multi-core CPU)
-      var wRes = await runWhisperPass(disableGpu: false);
+      var wRes = await runWhisperPass(disableGpu: false, includeJsonFull: true);
       if (_cancelRequested) throw Exception('Cancelled by user.');
 
       // Pass 2: Safe CPU-Only Fallback (-ng) if an older/incompatible GPU driver fails
@@ -695,7 +713,13 @@ class AiToolsService {
           'GPU unavailable — switching to fast $cpuThreads-core CPU mode...',
           0.22,
         );
-        wRes = await runWhisperPass(disableGpu: true);
+        wRes = await runWhisperPass(disableGpu: true, includeJsonFull: true);
+        if (_cancelRequested) throw Exception('Cancelled by user.');
+      }
+
+      // Pass 3: Compatibility fallback without `-ojf` for older whisper.cpp builds
+      if (wRes.code != 0 || !File(tempSrtPath).existsSync()) {
+        wRes = await runWhisperPass(disableGpu: true, includeJsonFull: false);
         if (_cancelRequested) throw Exception('Cancelled by user.');
       }
 
@@ -707,6 +731,14 @@ class AiToolsService {
 
       if (!File(tempSrtPath).existsSync()) {
         throw Exception('Whisper finished, but SRT file was not created.');
+      }
+
+      // Capture exact Whisper word-level millisecond timestamps if JSON was emitted
+      if (File(tempJsonPath).existsSync()) {
+        AudioCueAnalyzerService.lastWhisperWords =
+            AudioCueAnalyzerService.parseWhisperJsonWords(tempJsonPath);
+      } else {
+        AudioCueAnalyzerService.lastWhisperWords = const [];
       }
 
       await File(tempSrtPath).copy(finalSrtPath);

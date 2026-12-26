@@ -6065,6 +6065,183 @@ class FFmpegService {
     return out;
   }
 
+  /// Runs FFmpeg `silencedetect` + `volumedetect` AND fast 50ms windowed RMS
+  /// energy analysis on [inputPath], returning exact millisecond timestamps for
+  /// silences, volume statistics, and RMS curve samples.
+  static Future<({
+    List<({int startMs, int endMs, int durationMs})> silences,
+    List<({int timeMs, double rmsDb})> rmsSamples,
+    double meanVolumeDb,
+    double maxVolumeDb,
+    int durationMs,
+  })> analyzeAudioSilencesAndRms(
+    String inputPath, {
+    double silenceNoiseDb = -34.0,
+    double minSilenceDurationSec = 0.22,
+    int rmsWindowMs = 50,
+    void Function(double progress)? onProgress,
+  }) async {
+    final totalDurSec = await _probeDuration(inputPath);
+    final durationMs = (totalDurSec * 1000.0).round().clamp(0, 86400000).toInt();
+    if (durationMs <= 100) {
+      return (
+        silences: const <({int startMs, int endMs, int durationMs})>[],
+        rmsSamples: const <({int timeMs, double rmsDb})>[],
+        meanVolumeDb: -60.0,
+        maxVolumeDb: -60.0,
+        durationMs: durationMs,
+      );
+    }
+    final hasAud = await _probeHasAudio(inputPath);
+    if (!hasAud) {
+      return (
+        silences: const <({int startMs, int endMs, int durationMs})>[],
+        rmsSamples: const <({int timeMs, double rmsDb})>[],
+        meanVolumeDb: -90.0,
+        maxVolumeDb: -90.0,
+        durationMs: durationMs,
+      );
+    }
+
+    onProgress?.call(0.10);
+
+    // Pass 1: FFmpeg silencedetect + volumedetect (exact millisecond timestamps)
+    final safeNoise = silenceNoiseDb.clamp(-70.0, -10.0).toDouble();
+    final safeMinDur = minSilenceDurationSec.clamp(0.08, 10.0).toDouble();
+    final detectRes = await Process.run(ffmpegPath, [
+      '-hide_banner',
+      '-nostats',
+      '-i',
+      inputPath,
+      '-vn',
+      '-af',
+      'silencedetect=noise=${safeNoise.toStringAsFixed(1)}dB:d=${safeMinDur.toStringAsFixed(3)},volumedetect',
+      '-f',
+      'null',
+      '-',
+    ]);
+    final stderrStr = detectRes.stderr.toString();
+
+    final startRx = RegExp(r'silence_start:\s*([-0-9.]+)');
+    final endRx = RegExp(r'silence_end:\s*([-0-9.]+)');
+    final meanRx = RegExp(r'mean_volume:\s*([-0-9.]+)\s*dB');
+    final maxRx = RegExp(r'max_volume:\s*([-0-9.]+)\s*dB');
+
+    final silences = <({int startMs, int endMs, int durationMs})>[];
+    int? pendingStartMs;
+    double meanVolDb = -24.0;
+    double maxVolDb = -3.0;
+
+    for (final line in stderrStr.split('\n')) {
+      final sm = startRx.firstMatch(line);
+      if (sm != null) {
+        final sVal = double.tryParse(sm.group(1)!) ?? 0.0;
+        pendingStartMs = (sVal * 1000.0).round().clamp(0, durationMs).toInt();
+      }
+      final em = endRx.firstMatch(line);
+      if (em != null) {
+        final eVal = double.tryParse(em.group(1)!) ?? 0.0;
+        final endMs = (eVal * 1000.0).round().clamp(0, durationMs).toInt();
+        final startMs = (pendingStartMs ?? 0).clamp(0, endMs).toInt();
+        final durMs = endMs - startMs;
+        if (durMs >= 80) {
+          silences.add((startMs: startMs, endMs: endMs, durationMs: durMs));
+        }
+        pendingStartMs = null;
+      }
+      final mm = meanRx.firstMatch(line);
+      if (mm != null) {
+        meanVolDb = double.tryParse(mm.group(1)!) ?? meanVolDb;
+      }
+      final xm = maxRx.firstMatch(line);
+      if (xm != null) {
+        maxVolDb = double.tryParse(xm.group(1)!) ?? maxVolDb;
+      }
+    }
+    if (pendingStartMs != null && durationMs - pendingStartMs >= 80) {
+      silences.add((
+        startMs: pendingStartMs,
+        endMs: durationMs,
+        durationMs: durationMs - pendingStartMs,
+      ));
+    }
+
+    onProgress?.call(0.55);
+
+    // Pass 2: Fast windowed RMS dBFS envelope via FFmpeg 8kHz mono PCM pipe
+    const int sampleRate = 8000;
+    final winMs = rmsWindowMs.clamp(20, 200).toInt();
+    final samplesPerWin = ((sampleRate * winMs) / 1000.0).round().clamp(80, 4000).toInt();
+    final bytesPerWin = samplesPerWin * 2; // s16le = 2 bytes per sample
+    final rmsSamples = <({int timeMs, double rmsDb})>[];
+
+    try {
+      final proc = await Process.start(ffmpegPath, [
+        '-v',
+        'error',
+        '-i',
+        inputPath,
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        '$sampleRate',
+        '-f',
+        's16le',
+        'pipe:1',
+      ]);
+      final errDrain = proc.stderr.drain<void>().catchError((_) {});
+      final carry = BytesBuilder(copy: false);
+      int windowIndex = 0;
+
+      await for (final chunk in proc.stdout) {
+        if (isCancelRequested) {
+          try {
+            proc.kill(ProcessSignal.sigkill);
+          } catch (_) {}
+          break;
+        }
+        carry.add(chunk);
+        if (carry.length >= bytesPerWin) {
+          final allBytes = carry.takeBytes();
+          final bd = ByteData.sublistView(allBytes);
+          int offset = 0;
+          while (offset + bytesPerWin <= allBytes.length) {
+            double sumSq = 0.0;
+            for (int i = 0; i < samplesPerWin; i++) {
+              final sample = bd.getInt16(offset + i * 2, Endian.little);
+              final norm = sample / 32768.0;
+              sumSq += norm * norm;
+            }
+            final rms = math.sqrt(sumSq / samplesPerWin);
+            final db = rms > 1e-6
+                ? (20.0 * math.log(rms) / math.ln10).clamp(-96.0, 0.0).toDouble()
+                : -96.0;
+            rmsSamples.add((timeMs: windowIndex * winMs, rmsDb: db));
+            windowIndex++;
+            offset += bytesPerWin;
+          }
+          if (offset < allBytes.length) {
+            carry.add(allBytes.sublist(offset));
+          }
+        }
+      }
+      await proc.exitCode;
+      await errDrain;
+    } catch (_) {
+      // Non-fatal: silencedetect results still usable even if PCM stream fails
+    }
+
+    onProgress?.call(1.0);
+    return (
+      silences: silences,
+      rmsSamples: rmsSamples,
+      meanVolumeDb: meanVolDb,
+      maxVolumeDb: maxVolDb,
+      durationMs: durationMs,
+    );
+  }
+
   /// 1-Click Auto Remove Silence (Jump-Cut) using FFmpeg silencedetect + concat
   static Future<({String outputPath, int cutsRemoved, double secondsSaved})>
       removeSilenceJumpCut(
