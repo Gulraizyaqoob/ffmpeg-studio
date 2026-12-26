@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
+import '../services/ffmpeg_service.dart';
 import '../services/audio_studio_service.dart';
 import '../services/offline_ai_service.dart';
 import 'color_picker_dialog.dart';
@@ -499,7 +500,7 @@ class _AudioStudioPanelState extends State<AudioStudioPanel> {
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
       decoration: BoxDecoration(
-        color: StudioTheme.cardBg,
+        color: StudioTheme.current.bgSurface,
         borderRadius: BorderRadius.circular(8),
         border: Border.all(color: accent.withValues(alpha: 0.35)),
       ),
