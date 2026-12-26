@@ -74,6 +74,12 @@ class _RuleBookSkillsCardState extends State<RuleBookSkillsCard> {
   }
 
   @override
+  void didUpdateWidget(covariant RuleBookSkillsCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _reloadData();
+  }
+
+  @override
   void dispose() {
     _goalController.dispose();
     super.dispose();
@@ -117,12 +123,17 @@ class _RuleBookSkillsCardState extends State<RuleBookSkillsCard> {
       EnrichedTranscript? enriched =
           AudioCueAnalyzerService.lastEnrichedTranscript;
       if (enriched == null || enriched.mediaPath != vid) {
-        if (widget.captions.isNotEmpty) {
+        final caps = widget.captions.isNotEmpty
+            ? widget.captions
+            : await widget.onEnsureTranscript();
+        enriched = AudioCueAnalyzerService.lastEnrichedTranscript;
+        if ((enriched == null || enriched.mediaPath != vid) && caps.isNotEmpty) {
           enriched = await AudioCueAnalyzerService.enrichExistingCaptions(
-            captions: widget.captions,
+            captions: caps,
             mediaPath: vid,
           );
-        } else {
+        }
+        if (enriched == null) {
           final cues = await AudioCueAnalyzerService.analyzeAudioCues(
             vid,
             onProgress: (m, pr) => widget.onStatusUpdate(

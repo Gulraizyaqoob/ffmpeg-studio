@@ -39,6 +39,14 @@ class _TranscriptionEngineSettingsCardState
   }
 
   @override
+  void didUpdateWidget(covariant TranscriptionEngineSettingsCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_elKeyController.text != AudioCueAnalyzerService.elevenLabsApiKey) {
+      _elKeyController.text = AudioCueAnalyzerService.elevenLabsApiKey;
+    }
+  }
+
+  @override
   void dispose() {
     _elKeyController.dispose();
     super.dispose();
