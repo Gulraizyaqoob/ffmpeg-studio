@@ -4,6 +4,7 @@ import 'package:path/path.dart' as p;
 import '../models/audio_spectrum_presets.dart';
 import '../models/editor_models.dart';
 import '../services/audio_spectrum_service.dart';
+import 'color_picker_dialog.dart';
 
 /// Audio-Reactive Spectrum Visualizer Studio for the Audio Tab!
 /// Lets users browse 20 live-animated spectrum designs (Rounded Bars, Mirror, Circular Ring,

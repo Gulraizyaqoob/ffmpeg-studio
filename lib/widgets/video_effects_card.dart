@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../models/editor_models.dart';
 import '../models/video_effect_presets.dart';
+import 'color_picker_dialog.dart';
 
 /// Pro Video Effects Studio Card for the Video Tab!
 /// Features 34 instant live-preview & FFmpeg-exportable video effects (35mm Film Grain, 16mm Vintage,
@@ -250,12 +251,12 @@ class _VideoEffectsCardState extends State<VideoEffectsCard> {
               hintText: 'Search grain, VHS, glow, glitch, blur...',
               hintStyle: const TextStyle(fontSize: 10, color: Colors.white38),
               prefixIcon: const Icon(Icons.search_rounded,
-                  size: 13.5, color: Colors.white45),
+                  size: 13.5, color: Colors.white54),
               suffixIcon: _searchCtrl.text.isNotEmpty
                   ? InkWell(
                       onTap: () => setState(() => _searchCtrl.clear()),
                       child: const Icon(Icons.close_rounded,
-                          size: 13, color: Colors.white45),
+                          size: 13, color: Colors.white54),
                     )
                   : null,
               contentPadding:
@@ -465,7 +466,7 @@ class _VideoEffectsCardState extends State<VideoEffectsCard> {
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 fontSize: 8.3,
-                                color: isSel ? Colors.white70 : Colors.white45,
+                                color: isSel ? Colors.white70 : Colors.white54,
                               ),
                             ),
                           ],

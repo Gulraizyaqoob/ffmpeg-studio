@@ -577,8 +577,9 @@ class AudioSpectrumRenderer {
     final usableW = size.width - padX * 2;
     final usableH = size.height - padY * 2;
     final slotW = usableW / n;
-    final barW = (slotW * (kind == 'tall_bars' ? 0.56 : 0.66) * thick)
-        .clamp(1.2, math.max(1.5, slotW * 0.90));
+    final double barW = (slotW * (kind == 'tall_bars' ? 0.56 : 0.66) * thick)
+        .clamp(1.2, math.max<double>(1.5, slotW * 0.90))
+        .toDouble();
     final bool mirrored = style.spectrumMirror ||
         kind == 'mirror_bars' ||
         kind == 'capsule_mirror' ||
@@ -656,9 +657,11 @@ class AudioSpectrumRenderer {
       }
 
       // Standard / Mirror / Tall / Capsule / Rainbow / Gold / Fire Bars
-      final minBarH = math.min(usableH * 0.5, math.max(barW, 4.0 * unit));
-      final hBar = (val * usableH * (kind == 'mini_pill' ? 0.62 : 0.96))
-          .clamp(minBarH, math.max(minBarH, usableH));
+      final double minBarH =
+          math.min<double>(usableH * 0.5, math.max<double>(barW, 4.0 * unit));
+      final double hBar = (val * usableH * (kind == 'mini_pill' ? 0.62 : 0.96))
+          .clamp(minBarH, math.max<double>(minBarH, usableH))
+          .toDouble();
       final topY = mirrored ? (size.height * 0.5 - hBar * 0.5) : (size.height - padY - hBar);
       final barRect = Rect.fromLTWH(cx - barW * 0.5, topY, barW, hBar);
       final radius = (kind == 'tall_bars')
@@ -763,13 +766,16 @@ class AudioSpectrumExportHelper {
     final totalFrames = (dur * fps).ceil().clamp(4, 3600);
 
     final unit = (outH / 1080.0).clamp(0.18, 4.0);
-    final boxH = (layerSize * unit * style.scale.clamp(0.2, 4.0))
-        .clamp(48.0, math.max(48.0, outH * 0.96));
+    final double boxH = (layerSize * unit * style.scale.clamp(0.2, 4.0))
+        .clamp(48.0, math.max<double>(48.0, outH * 0.96))
+        .toDouble();
     final preset = AudioSpectrumLibrary.byId(style.spectrumPresetId);
     final isRound = preset?.category == 'round';
-    final boxW = isRound
+    final double boxW = isRound
         ? boxH
-        : (boxH * 2.35).clamp(120.0, math.max(120.0, outW * 0.96));
+        : (boxH * 2.35)
+            .clamp(120.0, math.max<double>(120.0, outW * 0.96))
+            .toDouble();
     final cx = xPos * outW;
     final cy = yPos * outH;
     final left = cx - boxW * 0.5;
