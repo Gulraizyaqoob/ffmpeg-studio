@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:path/path.dart' as p;
+import 'agent_service.dart';
 import 'ai_tools_service.dart';
 import 'ffmpeg_service.dart';
 import 'hyperframes_service.dart';
@@ -65,9 +66,12 @@ class AgentVisionThumbService {
       final sampledTimes = <double>[];
 
       for (var i = 0; i < count; i++) {
-        final t = (i * step + step * 0.35).clamp(0.1, math.max(0.2, dur - 0.3)).toDouble();
+        final t = (i * step + step * 0.35)
+            .clamp(0.1, math.max(0.2, dur - 0.3))
+            .toDouble();
         sampledTimes.add(t);
-        onStatus?.call('Vision AI: sampling frame ${i + 1}/$count (${t.toStringAsFixed(1)}s)...');
+        onStatus?.call(
+            'Vision AI: sampling frame ${i + 1}/$count (${t.toStringAsFixed(1)}s)...');
         final jpg = File('${tempDir.path}/f_$i.jpg');
         await Process.run(FFmpegService.ffmpegPath, [
           '-y',
@@ -84,7 +88,10 @@ class AgentVisionThumbService {
           jpg.path,
         ]);
         if (jpg.existsSync() && jpg.lengthSync() > 500) {
-          parts.add({'text': 'Frame at ${t.toStringAsFixed(1)}s (window ${(i * step).toStringAsFixed(1)}s..${math.min(dur, (i + 1) * step).toStringAsFixed(1)}s):'});
+          parts.add({
+            'text':
+                'Frame at ${t.toStringAsFixed(1)}s (window ${(i * step).toStringAsFixed(1)}s..${math.min(dur, (i + 1) * step).toStringAsFixed(1)}s):'
+          });
           parts.add({
             'inlineData': {
               'mimeType': 'image/jpeg',
@@ -110,7 +117,7 @@ Analyze these video frames visually (total length: ${dur.toStringAsFixed(1)}s).
 4. Pick `best_thumb_sec` (timestamp of the sharpest, most expressive or visually striking frame).
 5. Suggest subtle `color_fix`: {brightness (-0.15..0.15), contrast (0.9..1.35), saturation (0.85..1.4), warmth (-0.35..0.35)} to make the footage look professional.
 
-Return ONLY JSON:
+Return ONLY a JSON object:
 {"summary":"...","best_thumb_sec":4.5,"bad_ranges":[],"scenes":[{"sec":1.5,"score":8,"desc":"..."}],"color_fix":{"brightness":0.02,"contrast":1.12,"saturation":1.18,"warmth":0.08}}'''
       });
 
@@ -125,18 +132,12 @@ Return ONLY JSON:
         },
       });
 
-      var s = raw.trim();
-      if (s.startsWith('```')) {
-        s = s
-            .replaceFirst(RegExp(r'^```(?:json)?\s*'), '')
-            .replaceFirst(RegExp(r'\s*```$'), '');
-      }
-      final j = jsonDecode(s) as Map<String, dynamic>;
+      final j = AgentJson.decodeMap(raw);
       final bad = <({double start, double end})>[];
       for (final r in ((j['bad_ranges'] as List?) ?? const [])) {
         if (r is List && r.length >= 2) {
-          final a = (r[0] as num).toDouble().clamp(0.0, dur);
-          final b = (r[1] as num).toDouble().clamp(0.0, dur);
+          final a = ((r[0] as num?)?.toDouble() ?? 0.0).clamp(0.0, dur).toDouble();
+          final b = ((r[1] as num?)?.toDouble() ?? 0.0).clamp(0.0, dur).toDouble();
           if (b - a >= 0.4) bad.add((start: a, end: b));
         }
       }
@@ -155,22 +156,27 @@ Return ONLY JSON:
       final cfMap = j['color_fix'];
       if (cfMap is Map) {
         cf = (
-          brightness:
-              ((cfMap['brightness'] as num?)?.toDouble() ?? 0.0).clamp(-0.3, 0.3),
-          contrast:
-              ((cfMap['contrast'] as num?)?.toDouble() ?? 1.0).clamp(0.7, 1.6),
-          saturation:
-              ((cfMap['saturation'] as num?)?.toDouble() ?? 1.0).clamp(0.5, 1.8),
-          warmth:
-              ((cfMap['warmth'] as num?)?.toDouble() ?? 0.0).clamp(-0.6, 0.6),
+          brightness: (((cfMap['brightness'] as num?)?.toDouble() ?? 0.0)
+              .clamp(-0.3, 0.3)
+              .toDouble()),
+          contrast: (((cfMap['contrast'] as num?)?.toDouble() ?? 1.0)
+              .clamp(0.7, 1.6)
+              .toDouble()),
+          saturation: (((cfMap['saturation'] as num?)?.toDouble() ?? 1.0)
+              .clamp(0.5, 1.8)
+              .toDouble()),
+          warmth: (((cfMap['warmth'] as num?)?.toDouble() ?? 0.0)
+              .clamp(-0.6, 0.6)
+              .toDouble()),
         );
       }
 
       return VisionAnalysisResult(
         summary: '${j['summary'] ?? ''}',
-        bestThumbSec: ((j['best_thumb_sec'] as num?)?.toDouble() ??
-                (sampledTimes.isNotEmpty ? sampledTimes.first : 1.0))
-            .clamp(0.0, dur),
+        bestThumbSec: (((j['best_thumb_sec'] as num?)?.toDouble() ??
+                    (sampledTimes.isNotEmpty ? sampledTimes.first : 1.0))
+                .clamp(0.0, dur))
+            .toDouble(),
         badRanges: bad,
         scenes: scenes,
         colorFix: cf,
@@ -192,10 +198,10 @@ Return ONLY JSON:
     double? atSec,
     bool cutoutSubject = true,
     bool portrait = false,
-    String style = 'viral_yellow', // viral_yellow|crimson_alert|neon_cyber|islamic_gold|clean_pro
+    String style = 'viral_yellow',
     void Function(String msg)? onStatus,
   }) async {
-    double chosenSec = atSec ?? -1;
+    double chosenSec = atSec ?? -1.0;
     if (chosenSec < 0) {
       final vis = await analyzeVideoScenes(
         videoPath,
@@ -211,7 +217,8 @@ Return ONLY JSON:
     final stamp = DateTime.now().millisecondsSinceEpoch;
     final rawFrame = p.join(outDir.path, 'raw_frame_$stamp.png');
 
-    onStatus?.call('Thumbnail: extracting HD frame at ${chosenSec.toStringAsFixed(1)}s...');
+    onStatus?.call(
+        'Thumbnail: extracting HD frame at ${chosenSec.toStringAsFixed(1)}s...');
     final extRes = await Process.run(FFmpegService.ffmpegPath, [
       '-y',
       '-ss',
@@ -247,11 +254,41 @@ Return ONLY JSON:
     final isRtl = RegExp(r'[\u0600-\u06FF]').hasMatch(headline);
 
     final palette = switch (style.trim().toLowerCase()) {
-      'crimson_alert' => (bg1: '#2A050A', bg2: '#7F1D1D', ac: '#FACC15', badge: '#EF4444', txt: '#FFFFFF'),
-      'neon_cyber' => (bg1: '#061224', bg2: '#1E1B4B', ac: '#22D3EE', badge: '#EC4899', txt: '#FFFFFF'),
-      'islamic_gold' => (bg1: '#031A13', bg2: '#0B4635', ac: '#F4D03F', badge: '#D4AF37', txt: '#FFFFFF'),
-      'clean_pro' => (bg1: '#0F172A', bg2: '#1E293B', ac: '#38BDF8', badge: '#0EA5E9', txt: '#F8FAFC'),
-      _ => (bg1: '#111827', bg2: '#1F2937', ac: '#FACC15', badge: '#F59E0B', txt: '#FFFFFF'),
+      'crimson_alert' => (
+        bg1: '#2A050A',
+        bg2: '#7F1D1D',
+        ac: '#FACC15',
+        badge: '#EF4444',
+        txt: '#FFFFFF'
+      ),
+      'neon_cyber' => (
+        bg1: '#061224',
+        bg2: '#1E1B4B',
+        ac: '#22D3EE',
+        badge: '#EC4899',
+        txt: '#FFFFFF'
+      ),
+      'islamic_gold' => (
+        bg1: '#031A13',
+        bg2: '#0B4635',
+        ac: '#F4D03F',
+        badge: '#D4AF37',
+        txt: '#FFFFFF'
+      ),
+      'clean_pro' => (
+        bg1: '#0F172A',
+        bg2: '#1E293B',
+        ac: '#38BDF8',
+        badge: '#0EA5E9',
+        txt: '#F8FAFC'
+      ),
+      _ => (
+        bg1: '#111827',
+        bg2: '#1F2937',
+        ac: '#FACC15',
+        badge: '#F59E0B',
+        txt: '#FFFFFF'
+      ),
     };
 
     final html = '''<!doctype html><html><head><meta charset="utf-8"><style>
@@ -317,8 +354,12 @@ window.__timelines['main'] = tl;
   }
 
   /// Generates YouTube Chapters (with exact timestamps), 5 Viral Titles, SEO Description & Tags.
-  static Future<({String formattedText, String savedFilePath, List<({double sec, String title})> chapters})>
-      createYouTubeSeoPackage({
+  static Future<
+      ({
+        String formattedText,
+        String savedFilePath,
+        List<({double sec, String title})> chapters
+      })> createYouTubeSeoPackage({
     required String transcriptOrSummary,
     required double totalDurationSec,
     String lang = 'ur',
@@ -339,7 +380,7 @@ Requirements:
 3. `description`: engaging 3-paragraph YouTube description.
 4. `tags`: 15 comma-separated SEO tags.
 
-Return ONLY JSON:
+Return ONLY a JSON object:
 {"titles":["..."],"chapters":[{"sec":0.0,"title":"..."}],"description":"...","tags":"tag1, tag2"}
 
 VIDEO CONTENT:
@@ -354,26 +395,24 @@ $transcriptOrSummary'''
       },
     });
 
-    var s = raw.trim();
-    if (s.startsWith('```')) {
-      s = s
-          .replaceFirst(RegExp(r'^```(?:json)?\s*'), '')
-          .replaceFirst(RegExp(r'\s*```$'), '');
-    }
-    final j = jsonDecode(s) as Map<String, dynamic>;
-    final titles = ((j['titles'] as List?) ?? const []).map((e) => '$e').toList();
+    final j = AgentJson.decodeMap(raw);
+    final titles =
+        ((j['titles'] as List?) ?? const []).map((e) => '$e').toList();
     final chapters = <({double sec, String title})>[];
     for (final c in ((j['chapters'] as List?) ?? const [])) {
       if (c is Map) {
         chapters.add((
-          sec: ((c['sec'] as num?)?.toDouble() ?? 0.0).clamp(0.0, totalDurationSec),
+          sec: (((c['sec'] as num?)?.toDouble() ?? 0.0)
+                  .clamp(0.0, totalDurationSec))
+              .toDouble(),
           title: '${c['title'] ?? 'Chapter'}'.trim(),
         ));
       }
     }
     chapters.sort((a, b) => a.sec.compareTo(b.sec));
     if (chapters.isEmpty || chapters.first.sec > 0.5) {
-      chapters.insert(0, (sec: 0.0, title: lang == 'en' ? 'Intro' : 'تعارف'));
+      chapters.insert(
+          0, (sec: 0.0, title: lang == 'en' ? 'Intro' : 'تعارف'));
     }
 
     String fmtTime(double sec) {
@@ -402,8 +441,8 @@ $transcriptOrSummary'''
     final home = Platform.environment['USERPROFILE'] ?? Directory.systemTemp.path;
     final dir = await Directory(p.join(home, 'Downloads', 'agent_youtube'))
         .create(recursive: true);
-    final file = File(p.join(
-        dir.path, 'youtube_package_${DateTime.now().millisecondsSinceEpoch}.txt'));
+    final file = File(p.join(dir.path,
+        'youtube_package_${DateTime.now().millisecondsSinceEpoch}.txt'));
     final text = sb.toString().trim();
     await file.writeAsString(text, flush: true);
 

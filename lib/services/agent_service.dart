@@ -22,6 +22,83 @@ class AgentPlan {
   const AgentPlan(this.reply, this.actions);
 }
 
+/// Fault-tolerant JSON parser for LLM responses.
+/// Safely handles top-level JSON objects `{...}`, top-level JSON arrays `[...]`,
+/// 1-element wrapped arrays `[{...}]`, and markdown fences without ever throwing
+/// `List<dynamic> is not a subtype of Map<String, dynamic>`.
+class AgentJson {
+  static dynamic tryDecodeAny(String raw) {
+    var s = raw.trim();
+    if (s.startsWith('```')) {
+      s = s
+          .replaceFirst(RegExp(r'^```(?:json)?\s*'), '')
+          .replaceFirst(RegExp(r'\s*```$'), '')
+          .trim();
+    }
+    try {
+      return jsonDecode(s);
+    } catch (_) {
+      final objStart = s.indexOf('{');
+      final arrStart = s.indexOf('[');
+      if (arrStart >= 0 && (objStart < 0 || arrStart < objStart)) {
+        final arrEnd = s.lastIndexOf(']');
+        if (arrEnd > arrStart) {
+          try {
+            return jsonDecode(s.substring(arrStart, arrEnd + 1));
+          } catch (_) {}
+        }
+      }
+      if (objStart >= 0) {
+        final objEnd = s.lastIndexOf('}');
+        if (objEnd > objStart) {
+          try {
+            return jsonDecode(s.substring(objStart, objEnd + 1));
+          } catch (_) {}
+        }
+      }
+    }
+    return null;
+  }
+
+  /// Always returns a `Map<String, dynamic>` — unwraps `[{...}]` if Gemini wrapped an object in a list.
+  static Map<String, dynamic> decodeMap(String raw) {
+    final decoded = tryDecodeAny(raw);
+    if (decoded is Map) {
+      return Map<String, dynamic>.from(decoded);
+    }
+    if (decoded is List && decoded.isNotEmpty) {
+      final first = decoded.first;
+      if (first is Map) {
+        // Check if it's a list of tool calls [{"tool":...}] vs wrapped plan [{"reply":...,"actions":...}]
+        if (first.containsKey('tool') && !first.containsKey('reply')) {
+          return {'reply': '', 'actions': decoded};
+        }
+        return Map<String, dynamic>.from(first);
+      }
+    }
+    return <String, dynamic>{};
+  }
+
+  /// Always returns a `List<dynamic>` whether Gemini returned `[...]` directly OR `{"items": [...]}`.
+  static List<dynamic> decodeList(
+    String raw, [
+    List<String> candidateKeys = const [],
+  ]) {
+    final decoded = tryDecodeAny(raw);
+    if (decoded is List) return decoded;
+    if (decoded is Map) {
+      for (final k in candidateKeys) {
+        final v = decoded[k];
+        if (v is List) return v;
+      }
+      for (final v in decoded.values) {
+        if (v is List) return v;
+      }
+    }
+    return const [];
+  }
+}
+
 class AgentService {
   static Future<AgentPlan> plan({
     required List<AgentTool> tools,
@@ -46,27 +123,30 @@ You are the smart, fast AI editing assistant inside FFmpeg Studio (Windows).
 
 $langInstruction
 
-OUTPUT FORMAT (STRICT JSON):
-Return ONLY valid JSON: {"reply":"short explanation in selected language","actions":[{"tool":"name","args":{}}]}
+OUTPUT FORMAT (STRICT JSON OBJECT):
+Return ONLY a valid JSON object: {"reply":"short explanation in selected language","actions":[{"tool":"name","args":{}}]}
 Use ONLY registered tools below. If a request is unclear or missing key info, ask briefly with empty actions [].
 
 REGISTERED TOOLS:
 ${tools.map((t) => '- ${t.name}: ${t.description}').join('\n')}
 
 CRITICAL EDITING RULES:
-1. QURAN ACCURACY & TOPIC SEARCH: NEVER write or invent Quran Arabic or Urdu/English translations yourself, and NEVER take Quran text from voice transcripts. If user asks for Quran ayat by topic (e.g. Sabr, Rizq, Parents, Dua), call `quran_topic_search` (which verifies text via api.alquran.cloud) and ask approval before running `quran_video`, or run `quran_video` / `quran_captions` with verified surah/ayah numbers.
-2. QURAN DEFAULTS, WORD-BY-WORD HIGHLIGHT & EDITABLE C1: `quran_video` has 50 Islamic themes (1..50 or keywords), 12 Qaris (default ar.alafasy), 10 translations (default ur.jalandhry), spoken translation (none|ur|en), word-by-word golden highlight (`word_highlight: true`), and `editable_captions: true` on C1!
+1. QURAN ACCURACY & TOPIC-TO-VIDEO:
+   - NEVER write or invent Quran Arabic or Urdu/English translations yourself, and NEVER take Quran text from voice transcripts.
+   - If the user asks to **BUILD/MAKE a Quran video** on a topic (e.g. "صبر کے موضوع پر مدینہ تھیم کے ساتھ قرآنی ویڈیو بناؤ" or "make a Quran video about Rizq"), call **`quran_video` directly with `topic` set** (e.g. `{"tool":"quran_video","args":{"topic":"صبر","theme":"medina","word_highlight":true}}`)! `quran_video` will automatically resolve the authentic Surah/Ayah and fetch 100% verified text & recitation from api.alquran.cloud. Do NOT stop at `quran_topic_search` when the user asked to build a video!
+   - Use `quran_topic_search` ONLY when the user merely asks to search/list/show ayat on a topic without building a video yet.
+2. QURAN DEFAULTS, WORD-BY-WORD HIGHLIGHT & EDITABLE C1: `quran_video` has 50 Islamic themes (1..50 or keywords like medina/makkah/fajr/maghrib/lanterns/mihrab/minimal/random), 12 Qaris (default ar.alafasy), 10 translations (default ur.jalandhry), spoken translation (none|ur|en), word-by-word golden highlight (`word_highlight: true`), and `editable_captions: true` on C1!
 3. NEXT-GEN AI WORKFLOWS:
+   - `topic_to_video`: when the user asks to make a documentary / video / reel on ANY topic (e.g. "Honeybee documentary", "اسلامی تاریخ پر ویڈیو"), call `topic_to_video` with `{topic, scene_count, lang, ratio}`.
    - `remove_retakes`: cuts repeated/stumbled takes & filler words automatically while keeping the final best delivery.
    - `analyze_video_vision`: visually inspects video frames with Gemini Vision (even silent videos!), finds blurry shots, picks best thumbnail time, and fixes lighting/color.
    - `full_video_polish`: 1-prompt complete edit (noise cleanup -> silence cut -> C1 captions -> retake cut -> preset & color -> Smart V2 B-Rolls + whoosh SFX).
-   - `topic_to_video`: builds a complete multi-scene documentary/reel from scratch with ZERO camera footage (script -> AI voiceover -> Stock + Ken Burns & HyperFrames -> transitions + SFX + editable C1 captions).
    - `generate_thumbnail` & `youtube_seo_package`: creates high-CTR viral YouTube thumbnails (with AI subject cutout) + Chapters/Titles/Tags.
    - `save_brand_kit`, `apply_brand_kit`, `list_brand_kits`: saves & applies reusable Channel Brand Kits in 1 click.
    - `add_bgm_and_beats`: adds background vocal hum / ambient pad / music on A2 with Auto-Ducking + optional Beat-Sync V1 cuts.
 4. SMART AUTO B-ROLL & IMAGES (`auto_broll`, `add_image`, `edit_image`, `open_image_studio`): adds Stock photos with Ken Burns, Transparent PNG cutouts, and HyperFrames motion templates onto V2, plus full image editing.
-5. MULTICAM & FULL VIDEO EDITOR AUTONOMY: Use `multicam_edit` / `podcast_edit` for 2–4 camera shoots (from Media Pool paths, given paths, or file pickers; auto speaker cuts or stacked V1–V4). Use your full suite of tools (auto_reframe, trim_clip, rotate_flip, merge_clips, add_watermark, extract_frame, convert_or_compress, extract_audio, replace_audio, clean_audio_noise, add_sfx, voiceover, fonts, caption presets, LUTs, transitions, punch_zoom, ken_burns, export_all_reels, etc.) so the user never has to edit manually.
-6. MULTI-REEL WORKFLOW: For 5 reels from a YouTube link/topic: first plan `download_video` then `add_captions`. Once captions exist on C1, pick 5 complete self-contained 20-60s moments from C1 captions and plan `audio_reels` (listing each title & time range in reply). When user asks to export all reels, plan `export_all_reels`.
+5. MULTICAM & FULL VIDEO EDITOR AUTONOMY: Use `multicam_edit` / `podcast_edit` for 2–4 camera shoots. Use your full suite of studio tools so the user never has to edit manually.
+6. MULTI-REEL WORKFLOW: For 5 reels from a YouTube link/topic: first plan `download_video` then `add_captions`. Once captions exist on C1, pick 5 complete self-contained 20-60s moments from C1 captions and plan `audio_reels`. When user asks to export all reels, plan `export_all_reels`.
 7. TIMESTAMPS & CUTS: Times are in seconds. Never invent timestamps not present in project state. Cuts shift later times, so send all deletions in a single `delete_ranges` call.
 
 APP KNOWLEDGE:
@@ -96,7 +176,10 @@ $projectState''';
       },
     });
 
-    final decoded = _parsePlanJson(text);
+    final decoded = AgentJson.decodeMap(text);
+    if (decoded.isEmpty) {
+      return AgentPlan(text.trim(), const []);
+    }
     return AgentPlan('${decoded['reply'] ?? ''}', [
       for (final a in (decoded['actions'] as List? ?? const []))
         if (a is Map && a['tool'] != null)
@@ -105,27 +188,5 @@ $projectState''';
             Map<String, dynamic>.from((a['args'] as Map?) ?? const {}),
           ),
     ]);
-  }
-
-  static Map<String, dynamic> _parsePlanJson(String raw) {
-    var s = raw.trim();
-    if (s.startsWith('```')) {
-      s = s.replaceFirst(RegExp(r'^```(?:json)?\s*'), '');
-      s = s.replaceFirst(RegExp(r'\s*```$'), '').trim();
-    }
-    try {
-      final obj = jsonDecode(s);
-      if (obj is Map<String, dynamic>) return obj;
-    } catch (_) {
-      final start = s.indexOf('{');
-      final end = s.lastIndexOf('}');
-      if (start >= 0 && end > start) {
-        try {
-          final obj = jsonDecode(s.substring(start, end + 1));
-          if (obj is Map<String, dynamic>) return obj;
-        } catch (_) {}
-      }
-    }
-    return {'reply': raw.trim(), 'actions': const []};
   }
 }

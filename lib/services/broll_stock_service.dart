@@ -7,28 +7,42 @@ import 'ffmpeg_service.dart';
 /// Stock Photos, Transparent PNG Cutouts, HyperFrames Motion B-Roll System Templates,
 /// and File-Level Image Editing for the FFmpeg Studio AI Agent.
 class BrollStockService {
+  static const String _userAgent =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) FFmpegStudioPro/11.0 Chrome/124.0.0.0 Safari/537.36';
+
   static Future<Directory> _outDir(String sub) async {
     final home = Platform.environment['USERPROFILE'] ?? Directory.systemTemp.path;
     return Directory(p.join(home, 'Downloads', 'agent_assets', sub))
         .create(recursive: true);
   }
 
-  /// Downloads any direct image URL to local disk.
-  static Future<String> downloadImageUrl(String url, {String prefix = 'img'}) async {
+  /// Downloads any direct image URL to local disk with browser-compatible headers.
+  static Future<String> downloadImageUrl(
+    String url, {
+    String prefix = 'img',
+    Duration timeout = const Duration(seconds: 22),
+  }) async {
     final dir = await _outDir('images');
     final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 12)
-      ..userAgent = 'FFmpegStudioAgent/1.0';
+      ..connectionTimeout = const Duration(seconds: 10)
+      ..userAgent = _userAgent;
     try {
       var uri = Uri.parse(url.trim());
       HttpClientResponse? res;
-      for (var hop = 0; hop < 4; hop++) {
+      for (var hop = 0; hop < 5; hop++) {
         final req = await client.getUrl(uri);
+        req.headers.set(HttpHeaders.userAgentHeader, _userAgent);
+        req.headers.set(
+          HttpHeaders.acceptHeader,
+          'image/avif,image/webp,image/apng,image/png,image/jpeg,image/*,*/*;q=0.8',
+        );
         req.followRedirects = true;
-        req.maxRedirects = 5;
-        res = await req.close().timeout(const Duration(seconds: 25));
+        req.maxRedirects = 6;
+        res = await req.close().timeout(timeout);
         if (res.statusCode == 301 ||
             res.statusCode == 302 ||
+            res.statusCode == 303 ||
             res.statusCode == 307 ||
             res.statusCode == 308) {
           final loc = res.headers.value(HttpHeaders.locationHeader);
@@ -43,6 +57,9 @@ class BrollStockService {
         throw Exception('HTTP ${res?.statusCode ?? 0} downloading image');
       }
       final mime = (res.headers.contentType?.mimeType ?? '').toLowerCase();
+      if (mime.contains('html') || mime.contains('json') || mime.contains('text')) {
+        throw Exception('URL returned $mime instead of an image');
+      }
       final ext = mime.contains('png') || url.toLowerCase().contains('.png')
           ? '.png'
           : mime.contains('webp')
@@ -51,8 +68,8 @@ class BrollStockService {
       final file = File(p.join(
           dir.path, '${prefix}_${DateTime.now().microsecondsSinceEpoch}$ext'));
       final bytes = await res.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
-      if (bytes.length < 1500) {
-        throw Exception('Downloaded image too small');
+      if (bytes.length < 1800) {
+        throw Exception('Downloaded image too small (${bytes.length}B)');
       }
       await file.writeAsBytes(bytes, flush: true);
       return file.path;
@@ -61,51 +78,104 @@ class BrollStockService {
     }
   }
 
-  /// Searches free no-key stock image repositories (Openverse + Wikimedia Commons + keyword fallback)
-  /// and downloads a clean high-resolution photo matching [query].
+  static Future<String> _getJsonBody(HttpClient client, Uri uri) async {
+    final req = await client.getUrl(uri);
+    req.headers.set(HttpHeaders.userAgentHeader, _userAgent);
+    req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+    final res = await req.close().timeout(const Duration(seconds: 12));
+    if (res.statusCode != 200) return '';
+    return res.transform(utf8.decoder).join();
+  }
+
+  /// Extracts clean progressive search queries: e.g. "honeybee macro flower" ->
+  /// ["honeybee macro flower", "honeybee macro", "honeybee"] so searches never come back empty!
+  static List<String> _buildQueryVariants(String rawQuery) {
+    const stopWords = {
+      'the', 'and', 'for', 'with', 'into', 'from', 'over', 'under', 'shot',
+      'view', 'cinematic', 'close', 'closeup', 'macro', 'photo', 'image', 'hd',
+      '4k', 'realistic', 'beautiful', 'modern', 'scene', 'background'
+    };
+    final cleaned = rawQuery
+        .trim()
+        .replaceAll(RegExp(r'[^\w\s\u0600-\u06FF-]'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (cleaned.isEmpty) return const ['nature landscape'];
+
+    final words = cleaned.split(' ').where((w) => w.length >= 2).toList();
+    final coreWords = words
+        .where((w) => !stopWords.contains(w.toLowerCase()))
+        .toList();
+    final variants = <String>[cleaned];
+    if (coreWords.length >= 2) {
+      final two = '${coreWords[0]} ${coreWords[1]}';
+      if (!variants.contains(two)) variants.add(two);
+    }
+    if (coreWords.isNotEmpty && !variants.contains(coreWords.first)) {
+      variants.add(coreWords.first);
+    } else if (words.isNotEmpty && !variants.contains(words.first)) {
+      variants.add(words.first);
+    }
+    return variants;
+  }
+
+  /// Guaranteed local offline FFmpeg canvas image fallback so a video NEVER crashes
+  /// even if the user's internet drops mid-render!
+  static Future<String> generateLocalFallbackImage({
+    bool portrait = false,
+    int colorIndex = 0,
+  }) async {
+    final dir = await _outDir('images');
+    final w = portrait ? 1080 : 1920;
+    final h = portrait ? 1920 : 1080;
+    const colors = ['0x0F172A', '0x062C43', '0x1E1B4B', '0x064E3B', '0x3B1D38'];
+    final col = colors[colorIndex.abs() % colors.length];
+    final out = p.join(
+      dir.path,
+      'fallback_canvas_${DateTime.now().microsecondsSinceEpoch}.png',
+    );
+    await Process.run(FFmpegService.ffmpegPath, [
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=$col:s=${w}x$h:d=1',
+      '-frames:v',
+      '1',
+      out,
+    ]);
+    return out;
+  }
+
+  /// Multi-tier resilient stock image fetcher (NEVER throws — 6 fallback tiers!):
+  /// 1. Wikimedia Commons HD Photos (full query + core keyword fallback)
+  /// 2. Wikipedia REST Summary Main Photo (exact encyclopedic photo for nouns like Honeybee, Mosque, Coffee)
+  /// 3. Openverse Creative Commons API
+  /// 4. Pollinations Free AI Scene Image (`image.pollinations.ai`)
+  /// 5. Picsum Global Fastly CDN (`picsum.photos`)
+  /// 6. Local offline FFmpeg studio canvas PNG (ultimate offline safety net!)
   static Future<String> fetchStockImage(
     String query, {
     bool portrait = false,
+    int seed = 1,
   }) async {
-    final cleanQ = query.trim().isEmpty ? 'nature landscape' : query.trim();
-    final encoded = Uri.encodeQueryComponent(cleanQ);
-    final aspect = portrait ? 'tall' : 'wide';
-
-    // 1. Openverse Creative Commons Photography API (no API key required)
+    final variants = _buildQueryVariants(query);
+    final cleanQ = variants.first;
+    final mainNoun = variants.last;
     final urls = <String>[];
+
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 10)
-      ..userAgent = 'FFmpegStudioAgent/1.0';
+      ..userAgent = _userAgent;
     try {
-      try {
-        final ovUri = Uri.parse(
-            'https://api.openverse.org/v1/images/?q=$encoded&aspect_ratio=$aspect&page_size=8');
-        final req = await client.getUrl(ovUri);
-        final res = await req.close().timeout(const Duration(seconds: 12));
-        if (res.statusCode == 200) {
-          final body = await res.transform(utf8.decoder).join();
-          final results = (jsonDecode(body)['results'] as List?) ?? const [];
-          for (final item in results) {
-            final u = '${item['url'] ?? ''}'.trim();
-            final w = (item['width'] as num?)?.toInt() ?? 0;
-            if (u.startsWith('http') &&
-                !u.toLowerCase().endsWith('.svg') &&
-                (w == 0 || w >= 600)) {
-              urls.add(u);
-            }
-          }
-        }
-      } catch (_) {}
-
-      // 2. Wikimedia Commons high-res photograph search fallback
-      if (urls.length < 2) {
+      // Tier 1: Wikimedia Commons HD photographs (tries specific query, then core noun)
+      for (final qv in variants.take(3)) {
+        if (urls.length >= 4) break;
         try {
           final wmUri = Uri.parse(
-              'https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${Uri.encodeQueryComponent('$cleanQ filetype:bitmap')}&gsrlimit=8&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=1440&format=json');
-          final req = await client.getUrl(wmUri);
-          final res = await req.close().timeout(const Duration(seconds: 12));
-          if (res.statusCode == 200) {
-            final body = await res.transform(utf8.decoder).join();
+              'https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${Uri.encodeQueryComponent(qv)}&gsrlimit=8&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=1280&format=json');
+          final body = await _getJsonBody(client, wmUri);
+          if (body.isNotEmpty) {
             final pages =
                 (jsonDecode(body)['query']?['pages'] as Map?)?.values ??
                     const [];
@@ -114,12 +184,65 @@ class BrollStockService {
               if (infoList.isEmpty) continue;
               final info = infoList.first as Map;
               final mime = '${info['mime'] ?? ''}'.toLowerCase();
-              final u =
-                  '${info['thumburl'] ?? info['url'] ?? ''}'.trim();
+              final w = (info['width'] as num?)?.toInt() ?? 0;
+              final u = '${info['thumburl'] ?? info['url'] ?? ''}'.trim();
               if (u.startsWith('http') &&
+                  w >= 450 &&
                   (mime.contains('jpeg') ||
+                      mime.contains('jpg') ||
                       mime.contains('png') ||
                       mime.contains('webp'))) {
+                if (!urls.contains(u)) urls.add(u);
+              }
+            }
+          }
+        } catch (_) {}
+      }
+
+      // Tier 2: Wikipedia REST Article Hero Image (e.g. "Honeybee" / "Honey_bee")
+      if (urls.length < 3) {
+        final wikiCandidates = <String>{
+          mainNoun,
+          if (variants.length >= 2) variants[1].replaceAll(' ', '_'),
+          cleanQ.replaceAll(' ', '_'),
+        };
+        for (final title in wikiCandidates) {
+          if (title.isEmpty) continue;
+          try {
+            final wkUri = Uri.parse(
+                'https://en.wikipedia.org/api/rest_v1/page/summary/${Uri.encodeComponent(title)}');
+            final body = await _getJsonBody(client, wkUri);
+            if (body.isNotEmpty) {
+              final j = jsonDecode(body) as Map<String, dynamic>;
+              final orig = '${j['originalimage']?['source'] ?? ''}'.trim();
+              final thumb = '${j['thumbnail']?['source'] ?? ''}'.trim();
+              final chosen = (orig.isNotEmpty && !orig.toLowerCase().endsWith('.svg'))
+                  ? orig
+                  : thumb;
+              if (chosen.startsWith('http') &&
+                  !chosen.toLowerCase().endsWith('.svg') &&
+                  !urls.contains(chosen)) {
+                urls.insert(0, chosen);
+              }
+            }
+          } catch (_) {}
+        }
+      }
+
+      // Tier 3: Openverse API
+      if (urls.length < 3) {
+        try {
+          final aspect = portrait ? 'tall' : 'wide';
+          final ovUri = Uri.parse(
+              'https://api.openverse.org/v1/images/?q=${Uri.encodeQueryComponent(mainNoun)}&aspect_ratio=$aspect&page_size=6');
+          final body = await _getJsonBody(client, ovUri);
+          if (body.isNotEmpty) {
+            final results = (jsonDecode(body)['results'] as List?) ?? const [];
+            for (final item in results) {
+              final u = '${item['url'] ?? item['thumbnail'] ?? ''}'.trim();
+              if (u.startsWith('http') &&
+                  !u.toLowerCase().endsWith('.svg') &&
+                  !urls.contains(u)) {
                 urls.add(u);
               }
             }
@@ -130,31 +253,35 @@ class BrollStockService {
       client.close(force: true);
     }
 
-    // 3. Keyword photo fallback (LoremFlickr) if search endpoints yielded nothing
-    final kw = cleanQ
-        .toLowerCase()
-        .replaceAll(RegExp(r'[^a-z0-9 ]'), ' ')
-        .split(RegExp(r'\s+'))
-        .where((w) => w.length >= 3)
-        .take(2)
-        .join(',');
-    urls.add(portrait
-        ? 'https://loremflickr.com/1080/1920/${kw.isEmpty ? 'cinema' : kw}'
-        : 'https://loremflickr.com/1280/720/${kw.isEmpty ? 'cinema' : kw}');
+    // Tier 4: Pollinations Free AI Custom Scene Image (zero API key!)
+    final w = portrait ? 720 : 1280;
+    final h = portrait ? 1280 : 720;
+    final aiPrompt = Uri.encodeComponent('$cleanQ realistic photography high detail');
+    urls.add(
+        'https://image.pollinations.ai/prompt/$aiPrompt?width=$w&height=$h&nologo=true&seed=$seed');
 
+    // Tier 5: Picsum Global CDN photograph
     final safeSlug = cleanQ
         .toLowerCase()
         .replaceAll(RegExp(r'[^a-z0-9]+'), '_')
         .replaceAll(RegExp(r'^_+|_+$'), '');
-    for (final u in urls.take(5)) {
+    final slug = safeSlug.isEmpty ? 'scene_$seed' : safeSlug;
+    urls.add('https://picsum.photos/seed/${slug}_$seed/$w/$h');
+
+    for (final u in urls.take(7)) {
       try {
         return await downloadImageUrl(
           u,
-          prefix: 'stock_${safeSlug.isEmpty ? 'img' : safeSlug}',
+          prefix: 'stock_$slug',
+          timeout: u.contains('pollinations')
+              ? const Duration(seconds: 26)
+              : const Duration(seconds: 15),
         );
       } catch (_) {}
     }
-    throw Exception('Could not download stock image for "$cleanQ"');
+
+    // Tier 6: Guaranteed 100% offline local canvas PNG (never fails!)
+    return generateLocalFallbackImage(portrait: portrait, colorIndex: seed);
   }
 
   /// Searches and downloads a Transparent PNG illustration/cutout matching [query].
@@ -165,52 +292,52 @@ class BrollStockService {
     bool autoCutoutFallback = true,
     void Function(String msg)? onStatus,
   }) async {
-    final cleanQ = query.trim().isEmpty ? 'icon illustration' : query.trim();
+    final variants = _buildQueryVariants(query);
+    final cleanQ = variants.first;
     final urls = <String>[];
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 10)
-      ..userAgent = 'FFmpegStudioAgent/1.0';
+      ..userAgent = _userAgent;
     try {
-      // 1. Openverse PNG illustration/cutout search
-      try {
-        final ovUri = Uri.parse(
-            'https://api.openverse.org/v1/images/?q=${Uri.encodeQueryComponent(cleanQ)}&extension=png&page_size=10');
-        final req = await client.getUrl(ovUri);
-        final res = await req.close().timeout(const Duration(seconds: 12));
-        if (res.statusCode == 200) {
-          final body = await res.transform(utf8.decoder).join();
-          final results = (jsonDecode(body)['results'] as List?) ?? const [];
-          for (final item in results) {
-            final u = '${item['url'] ?? ''}'.trim();
-            if (u.startsWith('http') && u.toLowerCase().contains('.png')) {
-              urls.add(u);
+      for (final qv in variants.take(2)) {
+        try {
+          final wmUri = Uri.parse(
+              'https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${Uri.encodeQueryComponent('$qv png')}&gsrlimit=8&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=1024&format=json');
+          final body = await _getJsonBody(client, wmUri);
+          if (body.isNotEmpty) {
+            final pages =
+                (jsonDecode(body)['query']?['pages'] as Map?)?.values ??
+                    const [];
+            for (final pg in pages) {
+              final infoList = (pg['imageinfo'] as List?) ?? const [];
+              if (infoList.isEmpty) continue;
+              final info = infoList.first as Map;
+              final mime = '${info['mime'] ?? ''}'.toLowerCase();
+              final u = '${info['thumburl'] ?? info['url'] ?? ''}'.trim();
+              if (u.startsWith('http') && mime.contains('png') && !urls.contains(u)) {
+                urls.add(u);
+              }
             }
           }
-        }
-      } catch (_) {}
+        } catch (_) {}
+      }
 
-      // 2. Wikimedia Commons PNG search (icons, cutouts, vector renders, stickers)
-      try {
-        final wmUri = Uri.parse(
-            'https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${Uri.encodeQueryComponent('$cleanQ filemime:image/png')}&gsrlimit=10&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=1024&format=json');
-        final req = await client.getUrl(wmUri);
-        final res = await req.close().timeout(const Duration(seconds: 12));
-        if (res.statusCode == 200) {
-          final body = await res.transform(utf8.decoder).join();
-          final pages =
-              (jsonDecode(body)['query']?['pages'] as Map?)?.values ?? const [];
-          for (final pg in pages) {
-            final infoList = (pg['imageinfo'] as List?) ?? const [];
-            if (infoList.isEmpty) continue;
-            final info = infoList.first as Map;
-            final mime = '${info['mime'] ?? ''}'.toLowerCase();
-            final u = '${info['thumburl'] ?? info['url'] ?? ''}'.trim();
-            if (u.startsWith('http') && mime.contains('png')) {
-              urls.add(u);
+      if (urls.length < 3) {
+        try {
+          final ovUri = Uri.parse(
+              'https://api.openverse.org/v1/images/?q=${Uri.encodeQueryComponent(variants.last)}&extension=png&page_size=8');
+          final body = await _getJsonBody(client, ovUri);
+          if (body.isNotEmpty) {
+            final results = (jsonDecode(body)['results'] as List?) ?? const [];
+            for (final item in results) {
+              final u = '${item['url'] ?? ''}'.trim();
+              if (u.startsWith('http') && u.toLowerCase().contains('.png')) {
+                urls.add(u);
+              }
             }
           }
-        }
-      } catch (_) {}
+        } catch (_) {}
+      }
     } finally {
       client.close(force: true);
     }
@@ -231,16 +358,15 @@ class BrollStockService {
       } catch (_) {}
     }
 
-    // Fallback to stock photo + AI background cutout if no PNG found directly
-    var result = downloaded ?? await fetchStockImage(cleanQ);
+    String finalPath = downloaded ?? await fetchStockImage(cleanQ);
 
-    if (autoCutoutFallback && !_pngHasAlphaChannel(result)) {
+    if (autoCutoutFallback && !_pngHasAlphaChannel(finalPath)) {
       try {
         onStatus?.call('Removing background for transparent PNG "$cleanQ"...');
-        result = await AiToolsService.removeImageBackground(result);
+        finalPath = await AiToolsService.removeImageBackground(finalPath);
       } catch (_) {}
     }
-    return result;
+    return finalPath;
   }
 
   /// Checks PNG IHDR colorType byte (6 = RGBA, 4 = Grayscale+Alpha, or tRNS chunk) in 0ms!
@@ -252,13 +378,14 @@ class BrollStockService {
       try {
         final head = raf.readSync(64);
         if (head.length < 29) return false;
-        // PNG magic: 89 50 4E 47 0D 0A 1A 0A, IHDR color type is at byte 25
-        if (head[0] != 0x89 || head[1] != 0x50 || head[2] != 0x4E || head[3] != 0x47) {
+        if (head[0] != 0x89 ||
+            head[1] != 0x50 ||
+            head[2] != 0x4E ||
+            head[3] != 0x47) {
           return false;
         }
         final colorType = head[25];
         if (colorType == 6 || colorType == 4) return true;
-        // Palette PNG (colorType 3) may contain a tRNS transparency chunk
         final str = String.fromCharCodes(head);
         return str.contains('tRNS');
       } finally {
@@ -270,22 +397,20 @@ class BrollStockService {
   }
 
   /// File-level image editor using FFmpeg + optional AI Background Removal.
-  /// Supports crop ratio, resize, rotate/flip, color adjustments, presets (grayscale,
-  /// sepia, vintage, warm, cool, vibrant, sharpen, blur), and colored border.
   static Future<String> editImageFile(
     String inputPath, {
     bool removeBg = false,
-    String? filter, // grayscale|sepia|vintage|warm|cool|vibrant|sharpen
-    double? brightness, // -0.5..0.5
-    double? contrast, // 0.5..2.0
-    double? saturation, // 0.0..2.5
-    double? blurSigma, // 0..20
-    int? rotateDeg, // 90 | -90 | 180
+    String? filter,
+    double? brightness,
+    double? contrast,
+    double? saturation,
+    double? blurSigma,
+    int? rotateDeg,
     bool hflip = false,
     bool vflip = false,
     int? resizeWidth,
     int? resizeHeight,
-    String? cropAspect, // '1:1' | '16:9' | '9:16' | '4:5'
+    String? cropAspect,
     int? borderWidth,
     String? borderColorHex,
   }) async {
@@ -344,14 +469,14 @@ class BrollStockService {
     }
 
     if (brightness != null || contrast != null || saturation != null) {
-      final b = (brightness ?? 0.0).clamp(-0.5, 0.5).toStringAsFixed(3);
-      final c = (contrast ?? 1.0).clamp(0.4, 2.2).toStringAsFixed(3);
-      final s = (saturation ?? 1.0).clamp(0.0, 2.8).toStringAsFixed(3);
+      final b = (brightness ?? 0.0).clamp(-0.5, 0.5).toDouble().toStringAsFixed(3);
+      final c = (contrast ?? 1.0).clamp(0.4, 2.2).toDouble().toStringAsFixed(3);
+      final s = (saturation ?? 1.0).clamp(0.0, 2.8).toDouble().toStringAsFixed(3);
       vf.add('eq=brightness=$b:contrast=$c:saturation=$s');
     }
 
     if (blurSigma != null && blurSigma > 0.1) {
-      vf.add('gblur=sigma=${blurSigma.clamp(0.2, 30.0).toStringAsFixed(2)}');
+      vf.add('gblur=sigma=${blurSigma.clamp(0.2, 30.0).toDouble().toStringAsFixed(2)}');
     }
 
     if (borderWidth != null && borderWidth > 0) {
@@ -379,9 +504,8 @@ class BrollStockService {
   }
 
   /// Builds 1 of 8 modern HyperFrames animated motion-graphic B-Roll system templates.
-  /// Rendered with #00FF00 chroma-key background by default so V2 overlays sit cleanly on top of V1!
   static String buildHyperFramesBrollHtml({
-    required String template, // stat_counter|callout_card|bullet_list|quote_box|comparison|step_badge|growth_chart|lower_third
+    required String template,
     required String title,
     String subtitle = '',
     String stat = '95%',
@@ -394,7 +518,7 @@ class BrollStockService {
     const esc = HtmlEscape(HtmlEscapeMode.element);
     final w = portrait ? 1080 : 1920;
     final h = portrait ? 1920 : 1080;
-    final dur = durationSec.clamp(1.8, 25.0);
+    final dur = durationSec.clamp(1.8, 25.0).toDouble();
     const accents = [
       ['#06B6D4', '#10B981'],
       ['#F59E0B', '#EF4444'],
@@ -424,9 +548,10 @@ class BrollStockService {
         break;
 
       case 'bullet_list':
-        final items = (bullets.isEmpty ? [title, if (subtitle.isNotEmpty) subtitle] : bullets)
-            .take(4)
-            .toList();
+        final items =
+            (bullets.isEmpty ? [title, if (subtitle.isNotEmpty) subtitle] : bullets)
+                .take(4)
+                .toList();
         final listHtml = [
           for (var i = 0; i < items.length; i++)
             '<div class="item"><span class="dot">${i + 1}</span><span>${esc.convert(items[i])}</span></div>'
@@ -510,16 +635,16 @@ class BrollStockService {
         break;
     }
 
-    final holdDur = (dur - 1.0).clamp(0.4, 24.0);
+    final holdDur = (dur - 1.0).clamp(0.4, 24.0).toDouble();
     return '''<!doctype html><html><head><meta charset="utf-8"><style>
-html,body{margin:0;width:${w}px;height:${h}px;overflow:hidden;font-family:'Segoe UI','Noto Nastaliq Urdu',sans-serif}
+html,body{margin:0;width:${w}px;height:${h}px;overflow:hidden;font-family:'Segoe UI','Jameel Noori Nastaleeq','Noto Nastaliq Urdu',sans-serif}
 .stage{position:relative;width:${w}px;height:${h}px;background:$bgCss;display:flex;align-items:center;justify-content:center}
 .card{width:${portrait ? 860 : 940}px;padding:48px 56px;border-radius:34px;background:#0D1526;border:4px solid ${ac[0]};box-shadow:0 24px 60px rgba(0,0,0,.55);color:#fff;text-align:center;box-sizing:border-box}
 .card.wide{width:${portrait ? 900 : 1120}px}
 .pill{display:inline-block;padding:8px 24px;border-radius:999px;background:linear-gradient(90deg,${ac[0]},${ac[1]});color:#041019;font-weight:800;font-size:24px;letter-spacing:1.5px;margin-bottom:18px}
 .stat{font-size:116px;font-weight:900;line-height:1.05;color:${ac[0]};margin-bottom:10px}
-.h1{font-size:${portrait ? 54 : 58}px;font-weight:800;line-height:1.35;color:#F8FAFC}
-.sub{font-size:32px;color:#94A3B8;margin-top:14px;line-height:1.45}
+.h1{font-size:${portrait ? 54 : 58}px;font-weight:800;line-height:1.45;color:#F8FAFC}
+.sub{font-size:32px;color:#94A3B8;margin-top:14px;line-height:1.5}
 .quote-mark{font-size:110px;line-height:.6;color:${ac[0]};margin-bottom:12px}
 .item{display:flex;align-items:center;gap:20px;text-align:left;background:#15223B;padding:18px 24px;border-radius:18px;margin-top:14px;font-size:34px;font-weight:600}
 .dot{width:46px;height:46px;border-radius:50%;background:${ac[0]};color:#041019;display:inline-flex;align-items:center;justify-content:center;font-weight:900;flex-shrink:0}
