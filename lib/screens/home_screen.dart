@@ -21,6 +21,8 @@ import '../services/stock_video_service.dart';
 import '../services/pro_studio_service.dart';
 import '../services/audio_studio_service.dart';
 import '../services/audio_cue_analyzer_service.dart';
+import '../services/rule_book_service.dart';
+import '../services/agent_router_service.dart';
 import '../services/text_motion_engine.dart';
 import '../services/sticker_renderer.dart';
 import '../services/audio_spectrum_service.dart';
@@ -44,6 +46,7 @@ import '../widgets/video_effects_card.dart';
 import '../widgets/pro_studio_panel.dart';
 import '../widgets/audio_studio_panel.dart';
 import '../widgets/transcription_engine_settings_card.dart';
+import '../widgets/rule_book_skills_card.dart';
 import '../widgets/online_ai_video_card.dart';
 import '../widgets/hyperframes_card.dart';
 import '../widgets/sfx_studio_card.dart';
@@ -3849,6 +3852,7 @@ class _HomeScreenState extends State<HomeScreen>
       if (mounted) _syncHistoryBaseline();
     });
     AiToolsService.loadGeminiSettings();
+    RuleBookService.ensureInitialized();
     _geminiProofread = AiToolsService.enableGeminiProofread;
     _autoEmojis = AiToolsService.enableAutoEmojis;
     _autoEmojiDensity = AiToolsService.autoEmojiDensity;
@@ -3973,6 +3977,7 @@ class _HomeScreenState extends State<HomeScreen>
     AudioStudioService.cancelActiveTask();
     AudioStudioService.stopMicRecording();
     AudioCueAnalyzerService.cancelActiveTask();
+    AgentRouterService.cancelActiveTask();
     OnlineAiVideoService.cancelActiveGeneration();
     _autosaveTimer?.cancel();
     _statusAutoHideTimer?.cancel();
@@ -14833,6 +14838,7 @@ class _HomeScreenState extends State<HomeScreen>
     AudioStudioService.cancelActiveTask();
     AudioStudioService.stopMicRecording();
     AudioCueAnalyzerService.cancelActiveTask();
+    AgentRouterService.cancelActiveTask();
     OnlineAiVideoService.cancelActiveGeneration();
     StudioFontManager.cancelFontDownload();
     if (_isCancellingTask) {
@@ -20036,6 +20042,43 @@ class _HomeScreenState extends State<HomeScreen>
               isBusy: _isAnyBusy,
               onStatus: _setStatus,
               onChanged: () => setState(() {}),
+            ),
+            const SizedBox(height: 8),
+            RuleBookSkillsCard(
+              isProcessing: _isAnyBusy,
+              activeVideoPath: _activePreviewClip?.path,
+              activeClipName: _activePreviewClip?.name ?? _activeSequenceName,
+              activeDurationSec: _activePreviewClip?.durationSec ??
+                  (_playableTimelineEndSec > 0.5 ? _playableTimelineEndSec : 0.0),
+              aspectRatioMode: _aspectRatioMode,
+              cameraCount: math.max(
+                1,
+                _layers.where((l) => l.type == 'video').length + 1,
+              ),
+              captions: _captions,
+              onEnsureTranscript: _ensureTranscriptForAutoBRoll,
+              onStatusUpdate: (busy, status, prog) {
+                setState(() {
+                  _isProcessing = busy;
+                  _statusMessage = status;
+                  _progress = prog;
+                  _showStatusCard = true;
+                });
+                _syncSpinner();
+              },
+              onVideoReady: (path, {required replaceInPlace}) async {
+                final cur = _activePreviewClip;
+                if (replaceInPlace && cur != null) {
+                  await _replaceClipInTimeline(cur, path, autoPlay: true);
+                } else {
+                  await _addMediaToTimeline(path, autoPlay: true);
+                }
+              },
+              onOutputReady: (path) => setState(() {
+                _lastOutputPath = path;
+                _showStatusCard = true;
+              }),
+              onRuleBookChanged: () => setState(() {}),
             ),
             const SizedBox(height: 8),
             HyperFramesCard(

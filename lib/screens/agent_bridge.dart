@@ -47,6 +47,7 @@ extension AgentBridge on _HomeScreenState {
         'Caption Track: $_activeCaptionTrackId | C1 count: ${_captions.length} | Extra tracks: ${_extraCaptionTracks.map((t) => '${t.id}(${t.languageCode},${t.captions.length})').join(', ')} | Font: ${_captionStyle.fontPresetName} (${_captionStyle.fontSize.round()}px, y=${_captionStyle.yPosition.toStringAsFixed(2)})');
     b.writeln(
         'Color: preset=$_selectedColorPreset b=${_brightness.toStringAsFixed(2)} c=${_contrast.toStringAsFixed(2)} s=${_saturation.toStringAsFixed(2)} w=${_colorWarmth.toStringAsFixed(2)} grain=${_filmGrain.toStringAsFixed(2)} vfx=$_activeVideoEffect(${(_videoEffectIntensity * 100).round()}%) lut=${_selectedBuiltInLutId ?? 'none'} | Fades: in=${_fadeInSec}s out=${_fadeOutSec}s | Bars=$_cinematicBarsEnabled | Vol=${_volume.round()}%');
+    b.writeln(RuleBookService.getActiveRuleBook().toPromptBlock());
 
     final enriched = AudioCueAnalyzerService.lastEnrichedTranscript;
     final activePath = _activePreviewClip?.path ?? '';
@@ -979,6 +980,79 @@ $transcriptLines'''
                     'EnrichedTranscript updated: ${enriched.pauseCount} pauses, ${enriched.silenceCount} silences, ${enriched.breathCount} breaths',
                   );
                 }
+              })),
+      AgentTool('switch_rule_book', 'switch active per-channel Editing Rule Book profile by name or id. args {profile}',
+          (a) => done(() async {
+                final query = ns(a['profile']).toLowerCase();
+                final all = RuleBookService.listRuleBooks();
+                if (query.isEmpty) {
+                  final active = RuleBookService.getActiveRuleBook();
+                  _setStatus(
+                    'Active Rule Book: "${active.profileName}" | Available: ${all.map((b) => b.profileName).join(", ")}',
+                  );
+                  return;
+                }
+                final found = all.firstWhere(
+                  (b) =>
+                      b.id.toLowerCase() == query ||
+                      b.profileName.toLowerCase().contains(query),
+                  orElse: () => all.first,
+                );
+                RuleBookService.setActiveRuleBook(found.id);
+                setState(() {});
+                _setStatus('Switched active Rule Book -> "${found.profileName}"');
+              })),
+      AgentTool('run_specialist_edl', 'run 2-Tier Manager Agent -> Specialist Skill (TalkingHeadSkill|EmotionalReelSkill|PodcastMultiCamSkill|TextStorySkill) + active Rule Book to plan JSON EDL and execute via fast local FFmpeg (-c copy preferred). args {goal?, skill?: auto, audio_master?: false, execute?: true}',
+          (a) => done(() async {
+                final clip = targetClip(a);
+                final book = RuleBookService.getActiveRuleBook();
+                final enriched = await AudioCueAnalyzerService.enrichExistingCaptions(
+                  captions: _captions,
+                  mediaPath: clip.path,
+                  language: _whisperLang,
+                  clipOffsetSec: clip.startSec,
+                );
+                final skillArg = ns(a['skill'], 'auto');
+                final audioMaster = nb(a['audio_master'], false);
+                final shouldExecute = a['execute'] == null ? true : nb(a['execute'], true);
+
+                final edl = await AgentRouterService.generateEditDecisionList(
+                  metadata: VideoProjectMetadata(
+                    mediaPath: clip.path,
+                    clipName: clip.name,
+                    durationSec: clip.durationSec,
+                    aspectRatioMode: _aspectRatioMode,
+                    cameraCount: math.max(
+                      1,
+                      _layers.where((l) => l.type == 'video').length + 1,
+                    ),
+                    hasAudio: clip.hasAudio,
+                    captionCount: _captions.length,
+                    userGoal: ns(a['goal']),
+                  ),
+                  ruleBook: book,
+                  enrichedTranscript: enriched,
+                  forceSkillId: skillArg == 'auto' ? null : skillArg,
+                  applyAudioMastering: audioMaster,
+                  onProgress: (m, _) => _setStatus(m),
+                );
+                if (!shouldExecute) {
+                  _setStatus(
+                    'EDL Planned (${edl.skillId} under "${book.profileName}"): ${edl.keepSegments.length} segments, trims ${edl.secondsTrimmed.toStringAsFixed(1)}s',
+                  );
+                  return;
+                }
+                final res = await AgentRouterService.executeEdl(
+                  edl: edl,
+                  inputPath: clip.path,
+                  forceLosslessCopy: !audioMaster,
+                  onProgress: (m, _) => _setStatus(m),
+                );
+                _addFileToMediaPool(res.outputPath);
+                await _replaceClipInTimeline(clip, res.outputPath, autoPlay: true);
+                _setStatus(
+                  '${edl.skillId} EDL executed (${res.modeUsed}) under "${book.profileName}": ${p.basename(res.outputPath)}',
+                );
               })),
       AgentTool('caption_style', 'apply viral caption preset to active caption track. args {preset: hormozi|capcut_neon|urdu_nastaleeq|cinematic_dual|mrbeast_pop|podcast_pill|glitch_tech|minimal_clean}',
           (a) => done(() => _applyViralCaptionPreset(ns(a['preset'], 'urdu_nastaleeq')))),

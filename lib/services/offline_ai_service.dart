@@ -433,6 +433,30 @@ class OfflineAiService {
   static bool get isLocalLlmReady =>
       isModelInstalled('llama_cpp_win') && isModelInstalled('qwen25_3b_gguf');
 
+  /// Public ChatML wrapper for local Qwen 2.5 3B Instruct GGUF (`llama.cpp`).
+  /// Returns raw model output or `null` if local LLM isn't installed/available.
+  static Future<String?> runLocalQwenPrompt({
+    required String systemPrompt,
+    required String userPrompt,
+    int maxTokens = 900,
+    void Function(String status, double progress)? onProgress,
+  }) async {
+    if (!isLocalLlmReady) return null;
+    final chatMl = '''<|im_start|>system
+$systemPrompt
+<|im_end|>
+<|im_start|>user
+$userPrompt
+<|im_end|>
+<|im_start|>assistant
+''';
+    return _runLocalLlamaPrompt(
+      chatMl,
+      maxTokens: maxTokens,
+      onProgress: onProgress,
+    );
+  }
+
   static Future<String?> _runLocalLlamaPrompt(
     String prompt, {
     int maxTokens = 700,
