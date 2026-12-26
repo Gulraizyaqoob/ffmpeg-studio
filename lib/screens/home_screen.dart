@@ -837,6 +837,9 @@ class _HomeScreenState extends State<HomeScreen>
   final Map<String, ({Player player, VideoController controller, String path})>
       _v2VideoPlayers = {};
   final Map<String, int> _v2VideoLastSyncMs = {};
+  final Map<String, _AudioLayerPlayerEntry> _audioLayerPlayers = {};
+  final Map<String, int> _audioLayerLastSyncMs = {};
+  int _lastAudioSyncTickMs = 0;
 
   final _textController = TextEditingController(text: 'FFmpeg Studio');
   String _textPosition = 'bottom';
@@ -907,6 +910,9 @@ class _HomeScreenState extends State<HomeScreen>
   double _selectedSpeed = 2.0;
   int _selectedHeight = 720;
   String _selectedRotate = '90_cw';
+  String _stabilizeStrength = 'medium'; // 'light', 'medium', 'strong', 'tripod'
+  String _stabilizeBorders = 'zoom'; // 'zoom', 'keep'
+  bool _stabilizeReplaceClip = true;
   String _selectedAudioFormat = 'mp3';
   double _selectedVolume = 2.0;
   int _compressCrf = 28;
@@ -3577,6 +3583,7 @@ class _HomeScreenState extends State<HomeScreen>
         ? 0.0
         : (_volume * (activeClip?.volume ?? 1.0)).clamp(0.0, 100.0).toDouble();
     _player.setVolume(effVol);
+    _syncAudioLayerPlayers(_currentSec);
   }
 
   /// Prompts confirmation before discarding unsaved project edits
@@ -3647,6 +3654,7 @@ class _HomeScreenState extends State<HomeScreen>
       _playingClipId = null;
       _isPlaying = false;
       _layers.clear();
+      _disposeAllAudioLayerPlayers();
       _layerStyles.clear();
       _layerFontFamilies.clear();
       _selectedLayerId = null;
@@ -3856,6 +3864,7 @@ class _HomeScreenState extends State<HomeScreen>
           final nextDur = Duration(milliseconds: (globalSec * 1000).round());
           _currentPos = nextDur;
           _playheadPosNotifier.value = nextDur;
+          _syncAudioLayerPlayers(globalSec);
           if (globalSec >= curClip.endSec - 0.08) {
             _advancePlaybackAfterClip(curClip);
           }
@@ -3864,6 +3873,7 @@ class _HomeScreenState extends State<HomeScreen>
       }
       _currentPos = pos;
       _playheadPosNotifier.value = pos;
+      _syncAudioLayerPlayers(pos.inMilliseconds / 1000.0);
     });
     _durSub = _player.stream.duration.listen((dur) {
       if (mounted &&
@@ -3911,6 +3921,9 @@ class _HomeScreenState extends State<HomeScreen>
             }
           }
         }
+      }
+      if (!playing) {
+        _pauseAllAudioLayerPlayers();
       }
       setState(() => _isPlaying = playing);
     });
@@ -3960,6 +3973,7 @@ class _HomeScreenState extends State<HomeScreen>
     _playSub?.cancel();
     _compSub?.cancel();
     _disposeAllV2VideoPlayers();
+    _disposeAllAudioLayerPlayers();
     _player.dispose();
     _propTextController.dispose();
     _startController.dispose();
@@ -4820,6 +4834,7 @@ class _HomeScreenState extends State<HomeScreen>
       _statusMessage = 'Switched to ${next.name}';
     });
     _timelineController.clearInOut();
+    _disposeAllAudioLayerPlayers();
     _syncHistoryBaseline();
     await _syncCaptionFontPreview();
 
@@ -5587,6 +5602,7 @@ class _HomeScreenState extends State<HomeScreen>
       _selectedClipId = shortClip.id;
       _playingClipId = shortClip.id;
       _layers.clear();
+      _disposeAllAudioLayerPlayers();
       _layerStyles.clear();
       _captions
         ..clear()
@@ -6095,6 +6111,7 @@ class _HomeScreenState extends State<HomeScreen>
       _clips.clear();
       _selectedClipId = null;
       _layers.clear();
+      _disposeAllAudioLayerPlayers();
       _layerStyles.clear();
       _layerFontFamilies.clear();
       _selectedLayerId = null;
@@ -8429,7 +8446,7 @@ class _HomeScreenState extends State<HomeScreen>
     for (final path in validPaths) {
       _addFileToMediaPool(path);
       final ext = p.extension(path).toLowerCase();
-      const audioExts = {'.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'};
+      const audioExts = {'.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac', '.opus', '.wma'};
 
       if (ext == '.srt') {
         await _loadSrtIntoCaptionsTrack(path);
@@ -8517,7 +8534,12 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
-  Future<void> _addMediaToTimeline(String path, {bool autoPlay = false, bool switchToPropertiesTab = true}) async {
+  Future<void> _addMediaToTimeline(
+    String path, {
+    bool autoPlay = false,
+    bool switchToPropertiesTab = true,
+    bool forceA2 = false,
+  }) async {
     if (path.startsWith('multi:')) {
       try {
         final decoded = (jsonDecode(path.substring(6)) as List)
@@ -8532,7 +8554,7 @@ class _HomeScreenState extends State<HomeScreen>
     _addFileToMediaPool(path);
 
     final ext = p.extension(path).toLowerCase();
-    const audioExts = {'.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac'};
+    const audioExts = {'.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac', '.opus', '.wma'};
 
     if (ext == '.srt') {
       await _loadSrtIntoCaptionsTrack(path);
@@ -8543,7 +8565,9 @@ class _HomeScreenState extends State<HomeScreen>
       final dur = await ClipService.probeDurationSec(path);
       if (!mounted) return;
       _pushHistory();
-      final targetLane = _clips.isEmpty ? 'a1' : 'a2';
+      final baseLower = p.basename(path).toLowerCase();
+      final isSfxFile = forceA2 || baseLower.startsWith('sfx_');
+      final targetLane = isSfxFile ? 'a2' : (_clips.isEmpty ? 'a1' : 'a2');
       final newLayer = TimelineLayer(
         id: DateTime.now().microsecondsSinceEpoch.toString(),
         type: 'audio',
@@ -8564,9 +8588,7 @@ class _HomeScreenState extends State<HomeScreen>
         _statusMessage =
             'Added Audio to Timeline (${targetLane.toUpperCase()}): ${p.basename(path)}';
       });
-      if (_clips.isEmpty) {
-        await _loadPreview(path, autoPlay: autoPlay);
-      }
+      _syncAudioLayerPlayers(_currentSec, forceSeek: true);
       return;
     }
 
@@ -8753,6 +8775,253 @@ class _HomeScreenState extends State<HomeScreen>
     }
     _v2VideoPlayers.clear();
     _v2VideoLastSyncMs.clear();
+  }
+
+  /// Real-Time Multi-Track Audio Layer Playback Engine (Plays ALL A1, A2, A3, A4+ audio & SFX layers live!)
+  /// Supports look-ahead pre-warming (zero latency on short SFX!), V1 gaps, Mute/Solo, Layer Volume, Fades & Auto-Ducking.
+  void _syncAudioLayerPlayers(double timelineSec, {bool forceSeek = false}) {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (!forceSeek && _isPlaying && (nowMs - _lastAudioSyncTickMs) < 35) {
+      return;
+    }
+    _lastAudioSyncTickMs = nowMs;
+
+    final visibleAudio = TimelineLayer.flattenVisible(_layers)
+        .where((l) =>
+            l.type == 'audio' &&
+            l.content.isNotEmpty &&
+            File(l.content).existsSync())
+        .toList();
+
+    final visibleById = <String, TimelineLayer>{
+      for (final l in visibleAudio) l.id: l,
+    };
+
+    // 1. Dispose or pause players whose layers were removed, muted/hidden, or changed path
+    final toRemove = <String>[];
+    for (final e in _audioLayerPlayers.entries) {
+      final layer = visibleById[e.key];
+      if (layer == null || layer.content != e.value.path) {
+        try {
+          e.value.wantsPlay = false;
+          e.value.player.pause();
+          e.value.player.dispose();
+        } catch (_) {}
+        toRemove.add(e.key);
+      }
+    }
+    for (final id in toRemove) {
+      _audioLayerPlayers.remove(id);
+      _audioLayerLastSyncMs.remove(id);
+    }
+
+    if (visibleAudio.isEmpty) return;
+
+    // Check if V1 speech/audio is currently playing (for live Auto-Ducking of A2+ layers!)
+    bool v1SpeakingNow = false;
+    if (_autoDucking && _clips.isNotEmpty) {
+      final c = _clipAtTime(timelineSec);
+      if (c != null && c.hasAudio && !c.isAudioMuted && c.volume > 0.05) {
+        v1SpeakingNow = true;
+      }
+    }
+
+    // 2. Sync every visible audio layer (A1 independent, A2, A3, A4...)
+    for (final layer in visibleAudio) {
+      final isActive =
+          timelineSec >= layer.startSec - 0.03 && timelineSec < layer.endSec - 0.02;
+      final isUpcoming = _isPlaying &&
+          layer.startSec > timelineSec &&
+          layer.startSec <= timelineSec + 3.0;
+      final shouldPlayNow = _isPlaying && isActive;
+
+      final localSec = ((timelineSec - layer.startSec) + layer.sourceOffsetSec)
+          .clamp(0.0, 99999.0)
+          .toDouble();
+      final targetMs = (localSec * 1000).round();
+
+      // Compute exact live volume with Master Volume, Layer Volume, Fade-In/Out & Auto-Ducking
+      final st = _layerStyles[layer.id];
+      final layerVol = (st?.scale ?? 1.0).clamp(0.0, 2.0).toDouble();
+      double fadeGain = 1.0;
+      final elapsed = (timelineSec - layer.startSec).clamp(0.0, 99999.0).toDouble();
+      final remaining = (layer.endSec - timelineSec).clamp(0.0, 99999.0).toDouble();
+      final fi = st?.fadeInSec ?? 0.0;
+      final fo = st?.fadeOutSec ?? 0.0;
+      if (fi > 0.04 && elapsed < fi) {
+        fadeGain = math.min(fadeGain, (elapsed / fi).clamp(0.0, 1.0));
+      }
+      if (fo > 0.04 && remaining < fo) {
+        fadeGain = math.min(fadeGain, (remaining / fo).clamp(0.0, 1.0));
+      }
+      final duckGain = (v1SpeakingNow && layer.position != 'a1') ? 0.35 : 1.0;
+      final effVol = (_volume * layerVol * fadeGain * duckGain)
+          .clamp(0.0, 100.0)
+          .toDouble();
+
+      var entry = _audioLayerPlayers[layer.id];
+
+      // Only allocate players for active layers or upcoming layers within 3.0s
+      if (entry == null) {
+        if (!shouldPlayNow && !isUpcoming) continue;
+        final pAud = Player();
+        entry = _AudioLayerPlayerEntry(
+          player: pAud,
+          path: layer.content,
+          isReady: false,
+          isOpening: true,
+          wantsPlay: shouldPlayNow,
+          lastTargetSec: isActive ? localSec : layer.sourceOffsetSec,
+          lastVolume: effVol,
+        );
+        _audioLayerPlayers[layer.id] = entry;
+        _audioLayerLastSyncMs[layer.id] = nowMs;
+
+        final capturedEntry = entry;
+        final capturedId = layer.id;
+        pAud.setVolume(effVol);
+        pAud.open(Media(layer.content), play: false).then((_) async {
+          if (!mounted || _audioLayerPlayers[capturedId] != capturedEntry) {
+            return;
+          }
+          capturedEntry.isOpening = false;
+          capturedEntry.isReady = true;
+
+          // Re-check live playhead after async open finishes (~60-120ms on Windows mpv)
+          final liveLayer = TimelineLayer.flattenVisible(_layers)
+              .where((l) => l.id == capturedId && l.type == 'audio')
+              .firstOrNull;
+          if (liveLayer == null || !capturedEntry.wantsPlay || !_isPlaying) {
+            final preSeekMs =
+                ((liveLayer?.sourceOffsetSec ?? 0.0) * 1000).round();
+            if (preSeekMs > 40) {
+              try {
+                await capturedEntry.player
+                    .seek(Duration(milliseconds: preSeekMs));
+              } catch (_) {}
+            }
+            return;
+          }
+          final nowLiveSec = _currentSec;
+          if (nowLiveSec >= liveLayer.startSec - 0.05 &&
+              nowLiveSec < liveLayer.endSec - 0.02) {
+            final liveLocal =
+                ((nowLiveSec - liveLayer.startSec) + liveLayer.sourceOffsetSec)
+                    .clamp(0.0, 99999.0)
+                    .toDouble();
+            try {
+              await capturedEntry.player.setVolume(capturedEntry.lastVolume);
+              if (liveLocal > 0.06) {
+                await capturedEntry.player
+                    .seek(Duration(milliseconds: (liveLocal * 1000).round()));
+              }
+              await capturedEntry.player.play();
+              _audioLayerLastSyncMs[capturedId] =
+                  DateTime.now().millisecondsSinceEpoch;
+            } catch (_) {}
+          }
+        }).catchError((_) {
+          capturedEntry.isOpening = false;
+        });
+        continue;
+      }
+
+      // Existing player entry
+      entry.wantsPlay = shouldPlayNow;
+      entry.lastTargetSec = isActive ? localSec : layer.sourceOffsetSec;
+      if ((entry.lastVolume - effVol).abs() > 0.8) {
+        entry.lastVolume = effVol;
+        if (entry.isReady) {
+          entry.player.setVolume(effVol);
+        }
+      }
+
+      if (!entry.isReady || entry.isOpening) continue;
+
+      final lastSyncMs = _audioLayerLastSyncMs[layer.id] ?? 0;
+      if (shouldPlayNow) {
+        final playerPosMs = entry.player.state.position.inMilliseconds;
+        final driftMs = (playerPosMs - targetMs).abs();
+        final isStoppedOrDone =
+            !entry.player.state.playing || entry.player.state.completed;
+
+        if (forceSeek || isStoppedOrDone) {
+          if (forceSeek || (nowMs - lastSyncMs) >= 120) {
+            _audioLayerLastSyncMs[layer.id] = nowMs;
+            entry.player.setVolume(effVol);
+            if (forceSeek ||
+                entry.player.state.completed ||
+                driftMs > 120 ||
+                (targetMs <= 60 && playerPosMs > 80)) {
+              entry.player.seek(Duration(milliseconds: targetMs));
+            }
+            entry.player.play();
+          }
+        } else if (driftMs > 380 && (nowMs - lastSyncMs) >= 350) {
+          _audioLayerLastSyncMs[layer.id] = nowMs;
+          entry.player.seek(Duration(milliseconds: targetMs));
+        }
+      } else {
+        if (entry.player.state.playing) {
+          entry.player.pause();
+        }
+        // Keep upcoming pre-warmed SFX parked cleanly at its start offset
+        if (isUpcoming && (nowMs - lastSyncMs) >= 400) {
+          final startOffMs = (layer.sourceOffsetSec * 1000).round();
+          if ((entry.player.state.position.inMilliseconds - startOffMs).abs() >
+              90) {
+            _audioLayerLastSyncMs[layer.id] = nowMs;
+            entry.player.seek(Duration(milliseconds: startOffMs));
+          }
+        }
+      }
+    }
+
+    // 3. Keep memory lean when project has many SFX clips (>10 players)
+    if (_audioLayerPlayers.length > 10) {
+      final staleIds = <String>[];
+      for (final e in _audioLayerPlayers.entries) {
+        final l = visibleById[e.key];
+        if (l == null) continue;
+        final dist = timelineSec < l.startSec
+            ? (l.startSec - timelineSec)
+            : (timelineSec > l.endSec ? (timelineSec - l.endSec) : 0.0);
+        if (!e.value.wantsPlay && dist > 6.0) {
+          staleIds.add(e.key);
+        }
+      }
+      for (final id in staleIds) {
+        try {
+          _audioLayerPlayers[id]?.player.dispose();
+        } catch (_) {}
+        _audioLayerPlayers.remove(id);
+        _audioLayerLastSyncMs.remove(id);
+        if (_audioLayerPlayers.length <= 8) break;
+      }
+    }
+  }
+
+  void _pauseAllAudioLayerPlayers() {
+    for (final entry in _audioLayerPlayers.values) {
+      entry.wantsPlay = false;
+      try {
+        if (entry.player.state.playing) {
+          entry.player.pause();
+        }
+      } catch (_) {}
+    }
+    _audioLayerLastSyncMs.clear();
+  }
+
+  void _disposeAllAudioLayerPlayers() {
+    for (final entry in _audioLayerPlayers.values) {
+      try {
+        entry.wantsPlay = false;
+        entry.player.dispose();
+      } catch (_) {}
+    }
+    _audioLayerPlayers.clear();
+    _audioLayerLastSyncMs.clear();
   }
 
   /// Extracts a lightweight 10 FPS transparent RGBA PNG sequence for any V2 video overlay
@@ -11143,6 +11412,7 @@ class _HomeScreenState extends State<HomeScreen>
     }
 
     _stopVirtualPlayback();
+    _pauseAllAudioLayerPlayers();
     _ignorePlayerPauseUntil = DateTime.fromMillisecondsSinceEpoch(0);
     await _player.pause();
     if (mounted) {
@@ -11244,6 +11514,7 @@ class _HomeScreenState extends State<HomeScreen>
         // Explicit play() ensures mpv on Windows always unpauses after a prior clip's EOF
         await _player.play();
         setState(() => _isPlaying = true);
+        _syncAudioLayerPlayers(_currentSec, forceSeek: true);
         // Safety kick if Windows mpv decoder buffered briefly and stayed paused
         Future.delayed(const Duration(milliseconds: 200), () {
           if (!mounted || _clipSwitchGen != myGen || !_isPlaying) return;
@@ -11302,6 +11573,7 @@ class _HomeScreenState extends State<HomeScreen>
     final watch = Stopwatch()..start();
     _virtualPlayWatch = watch;
     setState(() => _isPlaying = true);
+    _syncAudioLayerPlayers(_currentSec, forceSeek: true);
 
     _virtualPlayTimer =
         Timer.periodic(const Duration(milliseconds: 16), (timer) {
@@ -11354,6 +11626,7 @@ class _HomeScreenState extends State<HomeScreen>
 
       if (nextMs >= maxMs) {
         _stopVirtualPlayback();
+        _pauseAllAudioLayerPlayers();
         _player.pause();
         final endDur = Duration(milliseconds: maxMs);
         _currentPos = endDur;
@@ -11366,6 +11639,7 @@ class _HomeScreenState extends State<HomeScreen>
         final stepDur = Duration(milliseconds: nextMs);
         _currentPos = stepDur;
         _playheadPosNotifier.value = stepDur;
+        _syncAudioLayerPlayers(nextSec);
       }
     });
   }
@@ -11373,6 +11647,7 @@ class _HomeScreenState extends State<HomeScreen>
   Future<void> _togglePlayPause() async {
     if (_isPlaying) {
       _stopVirtualPlayback();
+      _pauseAllAudioLayerPlayers();
       _ignorePlayerPauseUntil = DateTime.fromMillisecondsSinceEpoch(0);
       _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 250));
       setState(() => _isPlaying = false);
@@ -11451,6 +11726,7 @@ class _HomeScreenState extends State<HomeScreen>
           await _player.setVolume(effVol);
           await _player.setRate(clip.speed);
           setState(() => _isPlaying = true);
+          _syncAudioLayerPlayers(playAtSec, forceSeek: true);
           await _player.play();
         }
         return;
@@ -11461,7 +11737,16 @@ class _HomeScreenState extends State<HomeScreen>
       return;
     }
 
-    // 2. Fallback: Audio-only or single preview file without V1 clips
+    // 2. Audio-layer / Layer-only Timeline (A1/A2/A3 tracks play at exact timeline timestamps!)
+    final hasTimelineAudioLayers = TimelineLayer.flattenVisible(_layers)
+        .any((l) => l.type == 'audio' && File(l.content).existsSync());
+    if (hasTimelineAudioLayers) {
+      await _player.pause();
+      _startVirtualPlayback();
+      return;
+    }
+
+    // 3. Fallback: Single standalone preview file without V1 clips or audio layers
     String? targetPath = _previewPath;
     if (targetPath == null) {
       for (final l in _layers) {
@@ -11503,6 +11788,11 @@ class _HomeScreenState extends State<HomeScreen>
       setState(() {
         _currentPos = seekDur;
       });
+    }
+    if (wasPlaying) {
+      _syncAudioLayerPlayers(clamped, forceSeek: true);
+    } else {
+      _pauseAllAudioLayerPlayers();
     }
 
     if (_clips.isNotEmpty) {
@@ -19136,6 +19426,7 @@ class _HomeScreenState extends State<HomeScreen>
                               _pushHistory();
                               setState(() => _layers[idx].isVisible =
                                   !_layers[idx].isVisible);
+                              _syncAudioLayerPlayers(_currentSec);
                             },
                             onDeleteLayer: (idx) {
                               _pushHistory();
@@ -19152,6 +19443,7 @@ class _HomeScreenState extends State<HomeScreen>
                             },
                             onLayerChanged: () {
                               setState(() {});
+                              _syncAudioLayerPlayers(_currentSec);
                               _markHistoryDirty();
                             },
                             onDropResource: (path) =>
@@ -19767,6 +20059,7 @@ class _HomeScreenState extends State<HomeScreen>
                 audioPath,
                 autoPlay: false,
                 switchToPropertiesTab: false,
+                forceA2: true,
               ),
               onOutputReady: (path) => setState(() {
                 _lastOutputPath = path;
@@ -22914,6 +23207,81 @@ class _HomeScreenState extends State<HomeScreen>
     });
   }
 
+  /// Stabilizes the active/selected shaky V1 video clip (2-Pass Vidstab + Deshake fallback)
+  Future<void> _runStabilizeActiveVideo({
+    String? strengthOverride,
+    String? borderModeOverride,
+    bool? replaceClipOverride,
+  }) async {
+    final targetClip = _selectedClip ?? _activePreviewClip;
+    if (targetClip == null || !File(targetClip.path).existsSync()) {
+      _setStatus('Add or select a shaky video clip on V1 first.');
+      return;
+    }
+    if (_isImageClip(targetClip)) {
+      _setStatus('Video Stabilizer works on video clips (not static images).');
+      return;
+    }
+    if (_isAnyBusy) return;
+
+    final effStrength = strengthOverride ?? _stabilizeStrength;
+    final effBorders = borderModeOverride ?? _stabilizeBorders;
+    final effReplace = replaceClipOverride ?? _stabilizeReplaceClip;
+
+    setState(() {
+      _isProcessing = true;
+      _progress = 0.03;
+      _statusMessage = 'Stabilizing "${targetClip.name}" ($effStrength)...';
+      _showStatusCard = true;
+    });
+    _syncSpinner();
+
+    try {
+      final outPath = await FFmpegService.stabilizeVideo(
+        targetClip.path,
+        strength: effStrength,
+        borderMode: effBorders,
+        onStatus: (msg) {
+          if (mounted) setState(() => _statusMessage = msg);
+        },
+        onProgress: (v) {
+          if (mounted) {
+            setState(() {
+              _progress = v.clamp(0.02, 0.99);
+            });
+          }
+        },
+      );
+      if (!mounted) return;
+      _lastOutputPath = outPath;
+      if (effReplace) {
+        await _replaceClipInTimeline(targetClip, outPath, autoPlay: true);
+      } else {
+        await _addMediaToTimeline(outPath, autoPlay: true);
+      }
+      if (!mounted) return;
+      setState(() {
+        _progress = 1.0;
+        _statusMessage = effReplace
+            ? 'Video Stabilized ($effStrength) & replaced on V1: ${p.basename(outPath)} (Ctrl+Z Undo)'
+            : 'Video Stabilized ($effStrength): ${p.basename(outPath)}';
+        _showStatusCard = true;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      _setStatus(
+        FFmpegService.isCancelRequested
+            ? 'Stabilization cancelled.'
+            : 'Stabilize Error: $e',
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isProcessing = false);
+        _syncSpinner();
+      }
+    }
+  }
+
   Widget _buildVideoTab(bool hasVideos) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -22965,6 +23333,92 @@ class _HomeScreenState extends State<HomeScreen>
             },
           ),
           accent: const Color(0xFFEC4899),
+        ),
+        _buildToolCard(
+          'Video Stabilizer (Fix Shaky Video)',
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: _stabilizeStrength,
+                      isDense: true,
+                      isExpanded: true,
+                      style: const TextStyle(fontSize: 11, color: Colors.white),
+                      decoration: const InputDecoration(
+                        labelText: 'Smoothness',
+                        isDense: true,
+                      ),
+                      items: const [
+                        DropdownMenuItem(
+                            value: 'light', child: Text('Light (Subtle)')),
+                        DropdownMenuItem(
+                            value: 'medium', child: Text('Medium (Balanced)')),
+                        DropdownMenuItem(
+                            value: 'strong', child: Text('Strong (Heavy Shake)')),
+                        DropdownMenuItem(
+                            value: 'tripod', child: Text('Tripod Lock (Max)')),
+                      ],
+                      onChanged: _isAnyBusy
+                          ? null
+                          : (v) => setState(
+                              () => _stabilizeStrength = v ?? 'medium'),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: _stabilizeBorders,
+                      isDense: true,
+                      isExpanded: true,
+                      style: const TextStyle(fontSize: 11, color: Colors.white),
+                      decoration: const InputDecoration(
+                        labelText: 'Edges',
+                        isDense: true,
+                      ),
+                      items: const [
+                        DropdownMenuItem(
+                            value: 'zoom', child: Text('Auto Zoom (Clean)')),
+                        DropdownMenuItem(
+                            value: 'keep', child: Text('Keep Borders')),
+                      ],
+                      onChanged: _isAnyBusy
+                          ? null
+                          : (v) =>
+                              setState(() => _stabilizeBorders = v ?? 'zoom'),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              StudioCompactToggle(
+                label: 'Replace Active Clip on Timeline',
+                value: _stabilizeReplaceClip,
+                activeColor: const Color(0xFF22C55E),
+                enabled: !_isAnyBusy,
+                boxed: true,
+                onChanged: (v) => setState(() => _stabilizeReplaceClip = v),
+              ),
+              const SizedBox(height: 6),
+              ElevatedButton.icon(
+                onPressed: (_isAnyBusy || !hasVideos)
+                    ? null
+                    : () => _runStabilizeActiveVideo(),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF16A34A),
+                  foregroundColor: Colors.white,
+                ),
+                icon: const Icon(Icons.video_stable_rounded, size: 15),
+                label: const Text(
+                  'Stabilize Shaky Video',
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+          accent: const Color(0xFF22C55E),
         ),
         _buildToolCard(
           'Stock Videos (Search & Download)',
@@ -23895,6 +24349,26 @@ class _RenderBlendModeBox extends RenderProxyBox {
     super.paint(context, offset);
     context.canvas.restore();
   }
+}
+
+class _AudioLayerPlayerEntry {
+  final Player player;
+  String path;
+  bool isReady;
+  bool isOpening;
+  bool wantsPlay;
+  double lastTargetSec;
+  double lastVolume;
+
+  _AudioLayerPlayerEntry({
+    required this.player,
+    required this.path,
+    this.isReady = false,
+    this.isOpening = false,
+    this.wantsPlay = false,
+    this.lastTargetSec = 0.0,
+    this.lastVolume = 100.0,
+  });
 }
 
 class _FilmGrainPainter extends CustomPainter {

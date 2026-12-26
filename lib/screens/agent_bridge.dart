@@ -1250,8 +1250,8 @@ $transcriptLines'''
                   ['-y', '-f', 'lavfi', '-i', filter, '-ac', '2', '-ar', '44100', out],
                 );
                 if (r.exitCode != 0) throw Exception('Could not synthesize SFX.');
-                await _addMediaToTimeline(out, autoPlay: false, switchToPropertiesTab: false);
-                _setStatus('Added SFX ($kind) to timeline');
+                await _addMediaToTimeline(out, autoPlay: false, switchToPropertiesTab: false, forceA2: true);
+                _setStatus('Added SFX ($kind) to A2 timeline');
               })),
       AgentTool('extract_audio', 'extract MP3 or WAV audio file from active video clip. args {format?: mp3|wav, add_to_timeline?: false}',
           (a) => done(() async {
@@ -2391,6 +2391,22 @@ $transcriptLines'''
                       : 'Video Effect reset to Original.';
                   _showStatusCard = true;
                 });
+              })),
+      AgentTool(
+          'stabilize_video',
+          'Stabilize a shaky handheld video clip on V1 using 2-pass vidstab / deshake! args {strength?: light|medium|strong|tripod, borders?: zoom|keep, replace?: true}',
+          (a) => done(() async {
+                final strength = ns(a['strength'], 'medium').toLowerCase();
+                final borders = ns(a['borders'], 'zoom').toLowerCase();
+                final replace = nb(a['replace'], true);
+                await _runStabilizeActiveVideo(
+                  strengthOverride: const ['light', 'medium', 'strong', 'tripod']
+                          .contains(strength)
+                      ? strength
+                      : 'medium',
+                  borderModeOverride: borders == 'keep' ? 'keep' : 'zoom',
+                  replaceClipOverride: replace,
+                );
               })),
       AgentTool(
           'generate_ai_video',

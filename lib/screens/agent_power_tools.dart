@@ -163,7 +163,7 @@ $numbered'''
       startSec: start,
       endSec: start + 0.55,
       position: 'a2',
-      trackLane: 1,
+      trackLane: 0,
     )..sourceDurationSec = 0.55;
     setState(() {
       _layers.add(layer);

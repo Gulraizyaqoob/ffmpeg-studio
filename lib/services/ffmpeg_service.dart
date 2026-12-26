@@ -4160,7 +4160,10 @@ class FFmpegService {
                   'afade=t=out:st=$fSt:d=${audFo.clamp(0.05, audDur).toStringAsFixed(2)}',
                 );
               }
-              aChain.add('adelay=$delayMs|$delayMs');
+              aChain.add('aformat=sample_rates=44100:channel_layouts=stereo');
+              if (delayMs > 0) {
+                aChain.add('adelay=$delayMs:all=1');
+              }
               filters.add('[$inputIdx:a]${aChain.join(',')}[$tag]');
               delayedTags.add('[$tag]');
               inputIdx++;
@@ -6383,6 +6386,193 @@ class FFmpegService {
         '-vf',
         vf,
         ..._videoEncodeArgs(activeGpu, 20),
+        '-c:a',
+        'copy',
+        out,
+      ],
+      totalDurationSec: dur,
+      onProgress: onProgress,
+    );
+    return out;
+  }
+
+  static bool? _hasVidstabSupport;
+
+  static Future<bool> hasVidstabFilter() async {
+    if (_hasVidstabSupport != null) return _hasVidstabSupport!;
+    try {
+      final res = await Process.run(ffmpegPath, ['-hide_banner', '-filters']);
+      final txt = '${res.stdout}\n${res.stderr}';
+      _hasVidstabSupport =
+          txt.contains('vidstabdetect') && txt.contains('vidstabtransform');
+    } catch (_) {
+      _hasVidstabSupport = false;
+    }
+    return _hasVidstabSupport!;
+  }
+
+  /// Stabilizes Shaky Handheld Video using Pro 2-Pass libvidstab (with automatic built-in FFmpeg deshake fallback!).
+  /// strength: 'light' | 'medium' | 'strong' | 'tripod'
+  /// borderMode: 'zoom' (Auto Zoom - Clean Edges) | 'keep' (Keep Full Frame)
+  static Future<String> stabilizeVideo(
+    String inputPath, {
+    String strength = 'medium',
+    String borderMode = 'zoom',
+    void Function(double progress)? onProgress,
+    void Function(String status)? onStatus,
+  }) async {
+    resetCancelFlag();
+    final dur = await _probeDuration(inputPath);
+    final out = _outPath(inputPath, '_stabilized_$strength');
+    final useVidstab = await hasVidstabFilter();
+
+    if (useVidstab) {
+      final tempDir = await Directory.systemTemp.createTemp('ff_vidstab_');
+      try {
+        final trfPath = p.join(tempDir.path, 'transforms.trf');
+        final safeTrf = trfPath.replaceAll('\\', '/').replaceAll(':', '\\:');
+
+        final int shakiness;
+        final int accuracy;
+        final int smoothing;
+        final int zoomPct;
+        final bool isTripod;
+        switch (strength) {
+          case 'light':
+            shakiness = 4;
+            accuracy = 10;
+            smoothing = 10;
+            zoomPct = 2;
+            isTripod = false;
+            break;
+          case 'strong':
+            shakiness = 8;
+            accuracy = 15;
+            smoothing = 32;
+            zoomPct = 6;
+            isTripod = false;
+            break;
+          case 'tripod':
+            shakiness = 9;
+            accuracy = 15;
+            smoothing = 45;
+            zoomPct = 5;
+            isTripod = true;
+            break;
+          case 'medium':
+          default:
+            shakiness = 6;
+            accuracy = 12;
+            smoothing = 20;
+            zoomPct = 4;
+            isTripod = false;
+            break;
+        }
+
+        // Pass 1: Analyze camera shake vectors
+        onStatus?.call('Stabilizing (Pass 1/2): Analyzing camera shake...');
+        await _runWithProgress(
+          [
+            '-y',
+            '-i',
+            inputPath,
+            '-vf',
+            "vidstabdetect=shakiness=$shakiness:accuracy=$accuracy:result='$safeTrf'",
+            '-f',
+            'null',
+            '-',
+          ],
+          totalDurationSec: dur,
+          onProgress: (v) => onProgress?.call((v * 0.42).clamp(0.01, 0.42)),
+        );
+        if (_cancelRequested) throw Exception('Cancelled');
+
+        if (File(trfPath).existsSync()) {
+          // Pass 2: Smooth motion + crisp subtle unsharp restoration
+          onStatus?.call('Stabilizing (Pass 2/2): Smoothing & rendering video...');
+          final borderOpts = borderMode == 'keep'
+              ? 'optzoom=0:zoom=0:crop=keep'
+              : 'optzoom=1:zoom=$zoomPct:crop=black';
+          final tripodOpt = isTripod ? ':tripod=1' : '';
+          final vf =
+              "vidstabtransform=input='$safeTrf':smoothing=$smoothing:interpol=bicubic:$borderOpts$tripodOpt,"
+              'unsharp=5:5:0.45:3:3:0.2';
+
+          await _runWithGpuFallback(
+            (activeGpu) => [
+              '-y',
+              '-i',
+              inputPath,
+              '-vf',
+              vf,
+              ..._videoEncodeArgs(activeGpu, 19),
+              '-c:a',
+              'copy',
+              out,
+            ],
+            totalDurationSec: dur,
+            onProgress: (v) =>
+                onProgress?.call((0.42 + v * 0.58).clamp(0.42, 1.0)),
+          );
+          return out;
+        }
+      } catch (e) {
+        if (_cancelRequested) rethrow;
+        // Fall through cleanly to universal built-in FFmpeg deshake filter!
+      } finally {
+        try {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        } catch (_) {}
+      }
+    }
+
+    // Universal Built-In FFmpeg Deshake Fallback (works on 100% of Windows FFmpeg builds!)
+    onStatus?.call('Stabilizing shaky video (Deshake engine)...');
+    final int radius;
+    final double zoomFactor;
+    switch (strength) {
+      case 'light':
+        radius = 16;
+        zoomFactor = 1.04;
+        break;
+      case 'strong':
+        radius = 48;
+        zoomFactor = 1.08;
+        break;
+      case 'tripod':
+        radius = 64;
+        zoomFactor = 1.10;
+        break;
+      case 'medium':
+      default:
+        radius = 32;
+        zoomFactor = 1.06;
+        break;
+    }
+
+    final vfParts = <String>[
+      'deshake=x=-1:y=-1:w=-1:h=-1:rx=$radius:ry=$radius:edge=mirror:blocksize=8:contrast=125:search=exhaustive',
+    ];
+    if (borderMode != 'keep') {
+      final invZ = (1.0 / zoomFactor).toStringAsFixed(4);
+      final zStr = zoomFactor.toStringAsFixed(4);
+      vfParts.add(
+        'crop=trunc(iw*$invZ/2)*2:trunc(ih*$invZ/2)*2:(iw-ow)/2:(ih-oh)/2,'
+        'scale=trunc(iw*$zStr/2)*2:trunc(ih*$zStr/2)*2:flags=lanczos',
+      );
+    }
+    vfParts.add('unsharp=5:5:0.35:3:3:0.15');
+
+    await _runWithGpuFallback(
+      (activeGpu) => [
+        '-y',
+        '-i',
+        inputPath,
+        '-vf',
+        vfParts.join(','),
+        ..._videoEncodeArgs(activeGpu, 19),
         '-c:a',
         'copy',
         out,

@@ -150,6 +150,7 @@ CRITICAL EDITING RULES:
    - `add_sticker`: drops Live-Editable HD vector stickers (Subscribe, Subscribe Now, Sale Now, Buy Now, New Arrival, Mega Sale, Instagram/Social Badges, Arrows, Viral, Islamic/Urdu — with separate editable Line 1 & Line 2 text + colors in Properties!) onto V2 with entrance animations!
    - `add_audio_spectrum`: adds 20 audio-reactive Spectrum Visualizer designs (Rounded Bars, Mirror, Circular Ring, Square LED, Floating Dots, Smooth Wave, Tall/Mini Bars, Gold, Rainbow, Pulse Rings, Voice ECG) synced live to audio/video tracks!
    - `apply_video_effect`: applies 34 Pro Video Effects (35mm Film Grain, 16mm Vintage, VHS, Dreamy Halation Glow, Light Leaks, RGB Split, Cyber Glitch, CCTV, Night Vision, Scanlines, Handheld Shake, Tilt-Shift Blur, Noir B&W, Thermal, Duotones, Teal & Orange & more) + stackable Film Grain!
+   - `stabilize_video`: stabilizes shaky handheld videos (Light, Medium, Strong, Tripod Lock with Auto-Zoom clean edges) using 2-pass vidstab / deshake!
    - `generate_ai_video`: generates AI videos ONLINE using free open-source cloud models (LTX-Video, Wan 2.1, CogVideoX, HunyuanVideo, or Instant Online AI Cinema — zero local PC load!).
    - `auto_broll`, `add_image`, `edit_image`, `open_image_studio`: adds Stock photos with Ken Burns, Transparent PNG cutouts, and HyperFrames motion templates onto V2, plus full image editing.
 5. MULTICAM & FULL VIDEO EDITOR AUTONOMY: Use `multicam_edit` / `podcast_edit` for 2–4 camera shoots. Use your full suite of studio tools so the user never has to edit manually.
