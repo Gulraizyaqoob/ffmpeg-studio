@@ -510,11 +510,12 @@ class StickerRenderer {
             textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
             maxLines: 1,
           )..layout(maxWidth: bounds.width);
-      sTp = makeSub(sSize);
-      while (sTp.width > bounds.width * 0.94 && sSize > 8.0) {
+      var subTp = makeSub(sSize);
+      while (subTp.width > bounds.width * 0.94 && sSize > 8.0) {
         sSize *= 0.88;
-        sTp = makeSub(sSize);
+        subTp = makeSub(sSize);
       }
+      sTp = subTp;
     }
 
     final gap = sTp != null ? pSize * 0.12 : 0.0;
