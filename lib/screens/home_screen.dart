@@ -760,6 +760,8 @@ class _HomeScreenState extends State<HomeScreen>
   StreamSubscription<bool>? _compSub;
   String? _playingClipId;
   bool _isSwitchingClip = false;
+  int _clipSwitchGen = 0;
+  DateTime _ignorePlayerPauseUntil = DateTime.fromMillisecondsSinceEpoch(0);
 
   Duration _currentPos = Duration.zero;
   final ValueNotifier<Duration> _playheadPosNotifier = ValueNotifier<Duration>(Duration.zero);
@@ -3834,7 +3836,7 @@ class _HomeScreenState extends State<HomeScreen>
           final nextDur = Duration(milliseconds: (globalSec * 1000).round());
           _currentPos = nextDur;
           _playheadPosNotifier.value = nextDur;
-          if (globalSec >= curClip.endSec - 0.06) {
+          if (globalSec >= curClip.endSec - 0.08) {
             _advancePlaybackAfterClip(curClip);
           }
           return;
@@ -3858,10 +3860,43 @@ class _HomeScreenState extends State<HomeScreen>
           _virtualPlayTimer!.isActive) {
         return;
       }
+      // Guard against transient mpv `playing=false` events during clip switches & clip EOF handoffs!
+      if (!playing) {
+        if (DateTime.now().isBefore(_ignorePlayerPauseUntil)) return;
+        if (_isPlaying && _clips.isNotEmpty) {
+          final curClip = _currentPlayingClip();
+          if (curClip != null) {
+            final nextClip = _nextClipAfter(
+              curClip.endSec,
+              excludeId: curClip.id,
+            );
+            final nearEnd = _currentSec >= curClip.endSec - 0.55;
+            final playerCompleted = _player.state.completed;
+            final timelineContinues =
+                nextClip != null || _playableTimelineEndSec > curClip.endSec + 0.25;
+            if (playerCompleted || (nearEnd && timelineContinues)) {
+              // media_kit emits `playing=false` BEFORE `completed=true` on Windows!
+              // Hand off immediately instead of killing `_isPlaying` at the transition cut!
+              _advancePlaybackAfterClip(curClip);
+              return;
+            }
+            if (nextClip != null) {
+              // If mpv briefly stalled/ended early on a jumpcut/short clip, still advance smoothly
+              final mpvDurMs = _player.state.duration.inMilliseconds;
+              final mpvPosMs = _player.state.position.inMilliseconds;
+              if (mpvDurMs > 0 && mpvPosMs >= mpvDurMs - 350) {
+                _advancePlaybackAfterClip(curClip);
+                return;
+              }
+            }
+          }
+        }
+      }
       setState(() => _isPlaying = playing);
     });
     _compSub = _player.stream.completed.listen((completed) {
-      if (!mounted || !completed || !_isPlaying || _isSwitchingClip) return;
+      if (!mounted || !completed || _isSwitchingClip) return;
+      if (!_isPlaying && DateTime.now().isAfter(_ignorePlayerPauseUntil)) return;
       if (_clips.isNotEmpty) {
         final curClip = _currentPlayingClip();
         if (curClip != null) {
@@ -11001,9 +11036,15 @@ class _HomeScreenState extends State<HomeScreen>
   VideoClipItem? _nextClipAfter(double afterSec, {String? excludeId}) {
     final sorted = List<VideoClipItem>.from(_clips)
       ..sort((a, b) => a.startSec.compareTo(b.startSec));
+    if (excludeId != null) {
+      final idx = sorted.indexWhere((c) => c.id == excludeId);
+      if (idx != -1 && idx + 1 < sorted.length) {
+        return sorted[idx + 1];
+      }
+    }
     for (final c in sorted) {
       if (excludeId != null && c.id == excludeId) continue;
-      if (c.startSec >= afterSec - 0.08) return c;
+      if (c.startSec >= afterSec - 0.15) return c;
     }
     return null;
   }
@@ -11012,13 +11053,16 @@ class _HomeScreenState extends State<HomeScreen>
     if (_isSwitchingClip || !mounted || !_isPlaying) return;
     final nextClip = _nextClipAfter(finishedClip.endSec, excludeId: finishedClip.id);
     if (nextClip != null) {
-      // Seamless handoff if next clip sits immediately after finishedClip
-      if (nextClip.startSec <= finishedClip.endSec + 0.15) {
+      // Seamless handoff if next clip sits immediately after finishedClip (or overlaps slightly at a transition!)
+      if (nextClip.startSec <= finishedClip.endSec + 0.25) {
+        _ignorePlayerPauseUntil =
+            DateTime.now().add(const Duration(milliseconds: 1100));
         final nextDur =
             Duration(milliseconds: (nextClip.startSec * 1000).round());
         _playheadPosNotifier.value = nextDur;
         setState(() {
           _currentPos = nextDur;
+          _isPlaying = true;
         });
         await _loadPreview(
           nextClip.path,
@@ -11029,6 +11073,8 @@ class _HomeScreenState extends State<HomeScreen>
         return;
       }
       // Gap between clips -> pause video and let virtual timer cross the gap into nextClip
+      _ignorePlayerPauseUntil =
+          DateTime.now().add(const Duration(milliseconds: 600));
       await _player.pause();
       final gapDur =
           Duration(milliseconds: (finishedClip.endSec * 1000).round());
@@ -11043,12 +11089,15 @@ class _HomeScreenState extends State<HomeScreen>
     // No more clips on V1 -> if captions/layers extend further, finish with virtual timer
     final endSec = _playableTimelineEndSec;
     if (endSec > finishedClip.endSec + 0.25) {
+      _ignorePlayerPauseUntil =
+          DateTime.now().add(const Duration(milliseconds: 600));
       await _player.pause();
       _startVirtualPlayback();
       return;
     }
 
     _stopVirtualPlayback();
+    _ignorePlayerPauseUntil = DateTime.fromMillisecondsSinceEpoch(0);
     await _player.pause();
     if (mounted) {
       final endDur =
@@ -11072,8 +11121,15 @@ class _HomeScreenState extends State<HomeScreen>
       return;
     }
     final wasEmpty = _previewPath == null;
+    final myGen = ++_clipSwitchGen;
     _isSwitchingClip = true;
-    _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 450));
+    _seekLockUntil = DateTime.now().add(
+      Duration(milliseconds: seekLocalSec > 0.05 ? 380 : 180),
+    );
+    if (autoPlay) {
+      _ignorePlayerPauseUntil =
+          DateTime.now().add(const Duration(milliseconds: 1100));
+    }
     setState(() {
       _previewPath = path;
       if (clipId != null) {
@@ -11086,6 +11142,7 @@ class _HomeScreenState extends State<HomeScreen>
           }
         }
       }
+      if (autoPlay) _isPlaying = true;
     });
 
     AiToolsService.probeFps(path).then((fps) {
@@ -11106,11 +11163,11 @@ class _HomeScreenState extends State<HomeScreen>
     if (_isImagePath(path)) {
       try {
         await _player.pause();
-        if (autoPlay && mounted) {
+        if (autoPlay && mounted && _clipSwitchGen == myGen) {
           _startVirtualPlayback();
         }
       } finally {
-        _isSwitchingClip = false;
+        if (_clipSwitchGen == myGen) _isSwitchingClip = false;
       }
       return;
     }
@@ -11120,28 +11177,39 @@ class _HomeScreenState extends State<HomeScreen>
       if (wasEmpty) {
         await Future.delayed(const Duration(milliseconds: 120));
       }
-      if (!mounted || _previewPath != path) return;
+      if (!mounted || _clipSwitchGen != myGen) return;
 
       await _player.open(Media(path), play: autoPlay);
+      if (!mounted || _clipSwitchGen != myGen) return;
+
       final activeClip = _currentPlayingClip();
       final effVol = (activeClip != null &&
               (!activeClip.hasAudio || activeClip.isAudioMuted))
           ? 0.0
           : (_volume * (activeClip?.volume ?? 1.0)).clamp(0.0, 100.0).toDouble();
       await _player.setVolume(effVol);
-      if (activeClip != null && (activeClip.speed - 1.0).abs() > 0.01) {
-        await _player.setRate(activeClip.speed);
-      }
+      await _player.setRate(activeClip?.speed ?? 1.0);
       if (seekLocalSec > 0.05) {
-        await Future.delayed(const Duration(milliseconds: 60));
-        if (!mounted || _previewPath != path) return;
+        await Future.delayed(const Duration(milliseconds: 55));
+        if (!mounted || _clipSwitchGen != myGen) return;
         await _player.seek(Duration(milliseconds: (seekLocalSec * 1000).round()));
       }
-      if (autoPlay && mounted) {
+      if (autoPlay && mounted && _clipSwitchGen == myGen) {
+        // Explicit play() ensures mpv on Windows always unpauses after a prior clip's EOF
+        await _player.play();
         setState(() => _isPlaying = true);
+        // Safety kick if Windows mpv decoder buffered briefly and stayed paused
+        Future.delayed(const Duration(milliseconds: 200), () {
+          if (!mounted || _clipSwitchGen != myGen || !_isPlaying) return;
+          if (!_player.state.playing &&
+              !_player.state.completed &&
+              (_virtualPlayTimer == null || !_virtualPlayTimer!.isActive)) {
+            _player.play();
+          }
+        });
       }
     } finally {
-      _isSwitchingClip = false;
+      if (_clipSwitchGen == myGen) _isSwitchingClip = false;
     }
   }
 
@@ -11259,6 +11327,7 @@ class _HomeScreenState extends State<HomeScreen>
   Future<void> _togglePlayPause() async {
     if (_isPlaying) {
       _stopVirtualPlayback();
+      _ignorePlayerPauseUntil = DateTime.fromMillisecondsSinceEpoch(0);
       _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 250));
       setState(() => _isPlaying = false);
       for (final entry in _v2VideoPlayers.values) {
@@ -11266,6 +11335,19 @@ class _HomeScreenState extends State<HomeScreen>
       }
       await _player.pause();
       return;
+    }
+
+    // Pre-warm transition seam frames in background so cuts/transitions play smoothly without flashing black!
+    if (_clips.length >= 2 && _cutTransitionsByClipId.isNotEmpty) {
+      final sortedWarm = List<VideoClipItem>.from(_clips)
+        ..sort((a, b) => a.startSec.compareTo(b.startSec));
+      for (int i = 0; i < sortedWarm.length - 1; i++) {
+        final tr = _cutTransitionsByClipId[sortedWarm[i].id];
+        if (tr != null && tr.isNotEmpty && tr != 'none') {
+          _ensureVideoSeamFrame(sortedWarm[i], isEndFrame: true);
+          _ensureVideoSeamFrame(sortedWarm[i + 1], isEndFrame: false);
+        }
+      }
     }
 
     // 1. Multi-Clip V1 Timeline Playback (Handles 1, 2, or N sequential clips + gaps!)
@@ -11313,6 +11395,8 @@ class _HomeScreenState extends State<HomeScreen>
             seekLocalSec: localSec,
           );
         } else {
+          _ignorePlayerPauseUntil =
+              DateTime.now().add(const Duration(milliseconds: 500));
           _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 250));
           await _player.seek(Duration(milliseconds: (localSec * 1000).round()));
           final effVol = (!clip.hasAudio || clip.isAudioMuted)
