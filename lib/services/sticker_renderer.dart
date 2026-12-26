@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
+import '../models/editor_models.dart';
 import '../models/sticker_presets.dart';
 import '../widgets/color_picker_dialog.dart';
 
@@ -16,6 +17,89 @@ class StickerRenderer {
     final dir = Directory(p.join(appData, 'FFmpegStudioPro', 'stickers'));
     if (!dir.existsSync()) dir.createSync(recursive: true);
     return dir;
+  }
+
+  /// Builds a dynamic [StudioStickerPreset] from a live-edited [LayerStyle] in PropertiesPanel!
+  static StudioStickerPreset buildPresetFromStyle(LayerStyle style) {
+    final base = StudioStickerLibrary.byId(style.stickerPresetId) ??
+        StudioStickerLibrary.allStickers.first;
+    final shp = style.stickerShape.isNotEmpty ? style.stickerShape : base.shape;
+    // Pick matching aspect ratio when user switches between square/wide shapes
+    final bool isSquareShape = shp == 'starburst' ||
+        shp == 'medal' ||
+        shp == 'circle_ring' ||
+        shp == 'arrow_curved';
+    final bool isTallShape = shp == 'arrow_down' || shp == 'arrow_up';
+    final int wPx = isSquareShape
+        ? 700
+        : (isTallShape ? 440 : base.widthPx.clamp(560, 1080));
+    final int hPx = isSquareShape
+        ? 700
+        : (isTallShape ? 660 : (base.heightPx > 460 ? 340 : base.heightPx.clamp(240, 420)));
+    return StudioStickerPreset(
+      id: base.id,
+      name: base.name,
+      category: base.category,
+      shape: shp,
+      primaryText: style.stickerPrimaryText,
+      secondaryText: style.stickerSecondaryText,
+      iconKind: style.stickerIconKind,
+      bgColor1: style.stickerBgColor1,
+      bgColor2: style.stickerBgColor2,
+      textColor: style.stickerTextColor,
+      accentColor: style.stickerAccentColor,
+      borderColor: style.stickerBorderColor,
+      widthPx: wPx,
+      heightPx: hPx,
+      isRtl: style.stickerIsRtl,
+      defaultAnim: base.defaultAnim,
+    );
+  }
+
+  /// Renders a live-edited Sticker directly from its [LayerStyle] into a crisp HD transparent PNG for FFmpeg Export!
+  static Future<String> renderEditableStickerToPngFile(LayerStyle style) async {
+    final dynPreset = buildPresetFromStyle(style);
+    final hash = [
+      dynPreset.id,
+      dynPreset.shape,
+      dynPreset.primaryText,
+      dynPreset.secondaryText,
+      dynPreset.iconKind,
+      dynPreset.bgColor1,
+      dynPreset.bgColor2,
+      dynPreset.textColor,
+      dynPreset.accentColor,
+      dynPreset.borderColor,
+      dynPreset.isRtl,
+    ].join('|').hashCode.abs();
+    final outPath = p.join(_stickersDir.path, 'stk_ed_${dynPreset.id}_$hash.png');
+    final f = File(outPath);
+    if (f.existsSync() && f.lengthSync() > 1200) {
+      return outPath;
+    }
+
+    final w = dynPreset.widthPx.clamp(256, 1280);
+    final h = dynPreset.heightPx.clamp(200, 1280);
+    final rec = ui.PictureRecorder();
+    final canvas = Canvas(rec, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+    paintSticker(
+      canvas: canvas,
+      size: Size(w.toDouble(), h.toDouble()),
+      preset: dynPreset,
+      textOverride: dynPreset.primaryText,
+      subTextOverride: dynPreset.secondaryText,
+    );
+    final pic = rec.endRecording();
+    final img = await pic.toImage(w, h);
+    try {
+      final bd = await img.toByteData(format: ui.ImageByteFormat.png);
+      if (bd == null) throw Exception('Failed to encode edited sticker PNG.');
+      await f.writeAsBytes(bd.buffer.asUint8List(), flush: true);
+      return outPath;
+    } finally {
+      img.dispose();
+      pic.dispose();
+    }
   }
 
   /// Renders any [StudioStickerPreset] (with optional custom text override) to a crisp HD Transparent PNG on disk!
@@ -860,4 +944,38 @@ class StickerPreviewPainter extends CustomPainter {
   bool shouldRepaint(covariant StickerPreviewPainter oldDelegate) =>
       oldDelegate.preset.id != preset.id ||
       oldDelegate.textOverride != textOverride;
+}
+
+/// 60 FPS Live-Editable Sticker CustomPainter for Preview Player (instant WYSIWYG updates!)
+class EditableStickerPreviewPainter extends CustomPainter {
+  final LayerStyle style;
+
+  const EditableStickerPreviewPainter({required this.style});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final dynPreset = StickerRenderer.buildPresetFromStyle(style);
+    final aspect = dynPreset.widthPx / math.max(1, dynPreset.heightPx);
+    double drawW = size.width;
+    double drawH = drawW / aspect;
+    if (drawH > size.height) {
+      drawH = size.height;
+      drawW = drawH * aspect;
+    }
+    final ox = (size.width - drawW) * 0.5;
+    final oy = (size.height - drawH) * 0.5;
+    canvas.save();
+    canvas.translate(ox, oy);
+    StickerRenderer.paintSticker(
+      canvas: canvas,
+      size: Size(drawW, drawH),
+      preset: dynPreset,
+      textOverride: dynPreset.primaryText,
+      subTextOverride: dynPreset.secondaryText,
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant EditableStickerPreviewPainter oldDelegate) => true;
 }

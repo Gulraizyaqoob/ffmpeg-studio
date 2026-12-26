@@ -8,8 +8,11 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
+import '../models/video_effect_presets.dart';
 import '../widgets/color_picker_dialog.dart';
 import 'text_motion_engine.dart';
+import 'sticker_renderer.dart';
+import 'audio_spectrum_service.dart';
 
 class TimelineLayer {
   final String id;
@@ -2817,6 +2820,8 @@ class FFmpegService {
     double filmGrain = 0.0,
     double softGlow = 0.0,
     double rgbSplit = 0.0,
+    String activeVideoEffect = 'none',
+    double videoEffectIntensity = 0.80,
     double fadeInSec = 0.0,
     double fadeOutSec = 0.0,
     String fadeColor = 'black',
@@ -2910,12 +2915,19 @@ class FFmpegService {
         .where((l) =>
             !consumedMaskLayerIds.contains(l.id) &&
             (l.type == 'image' || l.type == 'video') &&
-            l.content.isNotEmpty &&
-            File(l.content).existsSync())
+            ((l.type == 'image' &&
+                    (layerStyles?[l.id]?.isEditableSticker ?? false)) ||
+                (l.content.isNotEmpty && File(l.content).existsSync())))
         .toList()
       ..sort((a, b) => a.trackLane.compareTo(b.trackLane));
-    final shapeLayers = visibleLayers
+    final allShapeLayers = visibleLayers
         .where((l) => l.type == 'shape' && !consumedMaskLayerIds.contains(l.id))
+        .toList();
+    final spectrumLayers = allShapeLayers
+        .where((l) => layerStyles?[l.id]?.isAudioSpectrum ?? false)
+        .toList();
+    final shapeLayers = allShapeLayers
+        .where((l) => !(layerStyles?[l.id]?.isAudioSpectrum ?? false))
         .toList();
     final allTextLayers = visibleLayers
         .where((l) => l.type == 'text' && !consumedMaskLayerIds.contains(l.id))
@@ -3018,6 +3030,7 @@ class FFmpegService {
 
     final bool needsOutPx = imageLayers.isNotEmpty ||
         motionTextLayers.isNotEmpty ||
+        spectrumLayers.isNotEmpty ||
         hasLeadingGap ||
         baseClipMaskLayer != null ||
         layerClipMaskMap.isNotEmpty ||
@@ -3028,6 +3041,18 @@ class FFmpegService {
         targetHeight: targetHeight,
         aspectRatioMode: aspectRatioMode,
       );
+    }
+
+    // Re-render any live-edited stickers to fresh HD RGBA PNGs matching PropertiesPanel!
+    final resolvedImagePaths = <String, String>{};
+    for (final img in imageLayers) {
+      final st = layerStyles?[img.id];
+      if (img.type == 'image' && st != null && st.isEditableSticker) {
+        resolvedImagePaths[img.id] =
+            await StickerRenderer.renderEditableStickerToPngFile(st);
+      } else {
+        resolvedImagePaths[img.id] = img.content;
+      }
     }
 
     Directory? tempMotionTextDir;
@@ -3081,6 +3106,51 @@ class FFmpegService {
             ),
           );
         }
+      }
+    }
+
+    Directory? tempSpectrumDir;
+    final spectrumConcatAssets =
+        <({String concatPath, double startSec, double endSec})>[];
+    if (spectrumLayers.isNotEmpty) {
+      tempSpectrumDir = await Directory.systemTemp.createTemp('ff_spectrum_');
+      final spW = outPxSize?.width ?? 1920;
+      final spH = outPxSize?.height ?? 1080;
+      for (int sIdx = 0; sIdx < spectrumLayers.length; sIdx++) {
+        if (_cancelRequested) throw Exception('Cancelled');
+        final sp = spectrumLayers[sIdx];
+        final st = layerStyles?[sp.id] ?? LayerStyle();
+        onStatus?.call(
+          'Rendering Audio Spectrum ${sIdx + 1}/${spectrumLayers.length}: ${sp.name}...',
+        );
+        String? resolvedAudioPath;
+        if (st.spectrumSourcePath.isNotEmpty &&
+            File(st.spectrumSourcePath).existsSync()) {
+          resolvedAudioPath = st.spectrumSourcePath;
+        } else if (audioLayers.isNotEmpty) {
+          resolvedAudioPath = audioLayers.first.content;
+        } else if (hasBaseAudio) {
+          resolvedAudioPath = baseVideo;
+        } else if (!isBaseImage && File(baseVideo).existsSync()) {
+          resolvedAudioPath = baseVideo;
+        }
+        spectrumConcatAssets.add(
+          await AudioSpectrumExportHelper.prepareSpectrumConcat(
+            style: st,
+            audioPath: resolvedAudioPath,
+            ffmpegExePath: ffmpegPath,
+            tempDirPath: tempSpectrumDir.path,
+            prefix: 'sp_$sIdx',
+            outW: spW,
+            outH: spH,
+            xPos: sp.xPos,
+            yPos: sp.yPos,
+            layerSize: sp.size,
+            startSec: sp.startSec,
+            endSec: sp.endSec,
+            onStatus: onStatus,
+          ),
+        );
       }
     }
 
@@ -3183,7 +3253,7 @@ class FFmpegService {
               final ovDur = (img.endSec - img.startSec).clamp(0.1, 99999.0).toDouble();
               args.addAll(['-t', ovDur.toStringAsFixed(3)]);
             }
-            args.addAll(['-i', img.content]);
+            args.addAll(['-i', resolvedImagePaths[img.id] ?? img.content]);
           }
           for (final aud in audioLayers) {
             final audOffset = aud.sourceOffsetSec;
@@ -3245,6 +3315,18 @@ class FFmpegService {
             }
             tickerInputIndices
                 .add((barIdx: bIdx, stripIdx: sIdx, badgeIdx: bgIdx));
+          }
+          final spectrumInputIndices = <int>[];
+          for (final spAsset in spectrumConcatAssets) {
+            spectrumInputIndices.add(nextExtraInputIdx++);
+            args.addAll([
+              '-f',
+              'concat',
+              '-safe',
+              '0',
+              '-i',
+              spAsset.concatPath,
+            ]);
           }
 
           final filters = <String>[];
@@ -3532,6 +3614,19 @@ class FFmpegService {
             final grainAmt = (filmGrain.clamp(0.0, 1.0) * 22.0).round().clamp(1, 25);
             filters.add('[$vLabel]noise=alls=$grainAmt:allf=t+u[v_grain]');
             vLabel = 'v_grain';
+          }
+
+          if (activeVideoEffect != 'none' && videoEffectIntensity > 0.02) {
+            final vfxFilters = buildVideoEffectFilters(
+              vLabel,
+              'v_vidfx',
+              effectId: activeVideoEffect,
+              intensity: videoEffectIntensity,
+            );
+            if (vfxFilters.isNotEmpty) {
+              filters.addAll(vfxFilters);
+              vLabel = 'v_vidfx';
+            }
           }
 
           if (cinematicBars && cinematicBarHeight > 0.01) {
@@ -3959,6 +4054,22 @@ class FFmpegService {
             }
           }
 
+          // 3d. Audio-Reactive Spectrum Visualizers (20 Designs synced to audio!)
+          for (int i = 0; i < spectrumConcatAssets.length; i++) {
+            final spAsset = spectrumConcatAssets[i];
+            final spInIdx = spectrumInputIndices[i];
+            final spTag = 'sp_seq$i';
+            final nextV = 'v_sp$i';
+            filters.add(
+              '[$spInIdx:v]setpts=PTS-STARTPTS+${spAsset.startSec.toStringAsFixed(3)}/TB,format=rgba[$spTag]',
+            );
+            filters.add(
+              "[$vLabel][$spTag]overlay=0:0:eof_action=pass:shortest=0:format=auto:"
+              "enable='between(t,${spAsset.startSec.toStringAsFixed(3)},${spAsset.endSec.toStringAsFixed(3)})'[$nextV]",
+            );
+            vLabel = nextV;
+          }
+
           // 4. Non-Destructive Multi-Track Animated Captions (ASS + 100% Full-Color Emoji PNG Overlay)
           if (hasCaptions && tempAssPath != null) {
             final safeAss =
@@ -4250,7 +4361,303 @@ class FFmpegService {
           await mtDir.delete(recursive: true);
         } catch (_) {}
       }
+      final spDir = tempSpectrumDir;
+      if (spDir != null && await spDir.exists()) {
+        try {
+          await spDir.delete(recursive: true);
+        } catch (_) {}
+      }
     }
+  }
+
+  /// Compiles any of the 34 Pro Video Effects into native FFmpeg filtergraph chains!
+  static List<String> buildVideoEffectFilters(
+    String inLabel,
+    String outLabel, {
+    required String effectId,
+    required double intensity,
+  }) {
+    final fx = VideoEffectLibrary.byId(effectId);
+    final k = intensity.clamp(0.0, 1.0);
+    if (fx == null || k <= 0.01) return const [];
+
+    final chain = <String>[];
+    String cur = inLabel;
+    int idx = 0;
+    String nextTag() => 'vfx_s${idx++}';
+
+    // 1. Basic Tone / Color EQ + Warmth / Green Tint
+    final bVal = (fx.brightness * k).clamp(-0.5, 0.5);
+    final cVal = (1.0 + (fx.contrast - 1.0) * k).clamp(0.4, 2.0);
+    final sVal = (1.0 + (fx.saturation - 1.0) * k).clamp(0.0, 2.5);
+    if (bVal.abs() > 0.005 ||
+        (cVal - 1.0).abs() > 0.01 ||
+        (sVal - 1.0).abs() > 0.01) {
+      final nt = nextTag();
+      chain.add(
+        '[$cur]eq=brightness=${bVal.toStringAsFixed(3)}:'
+        'contrast=${cVal.toStringAsFixed(3)}:'
+        'saturation=${sVal.toStringAsFixed(3)}[$nt]',
+      );
+      cur = nt;
+    }
+
+    final wVal = (fx.warmth * k).clamp(-0.85, 0.85);
+    final gVal = (fx.tintGreen * k).clamp(-0.65, 0.65);
+    if (wVal.abs() > 0.01 || gVal.abs() > 0.01) {
+      final rs = (wVal * 0.25).clamp(-0.5, 0.5).toStringAsFixed(3);
+      final rm = (wVal * 0.32).clamp(-0.5, 0.5).toStringAsFixed(3);
+      final rh = (wVal * 0.28).clamp(-0.5, 0.5).toStringAsFixed(3);
+      final bs = (-wVal * 0.25).clamp(-0.5, 0.5).toStringAsFixed(3);
+      final bm = (-wVal * 0.30).clamp(-0.5, 0.5).toStringAsFixed(3);
+      final bh = (-wVal * 0.22).clamp(-0.5, 0.5).toStringAsFixed(3);
+      final gm = (gVal * 0.28).clamp(-0.5, 0.5).toStringAsFixed(3);
+      final nt = nextTag();
+      chain.add(
+        '[$cur]colorbalance=rs=$rs:rm=$rm:rh=$rh:gm=$gm:bs=$bs:bm=$bm:bh=$bh[$nt]',
+      );
+      cur = nt;
+    }
+
+    // 2. Stylistic Duotone / Cinema Grade Modes
+    if (fx.duotoneMode != 'none') {
+      String? modeFilter;
+      switch (fx.duotoneMode) {
+        case 'noir':
+          modeFilter =
+              'colorchannelmixer=.32:.62:.14:0:.32:.62:.14:0:.32:.62:.14';
+          break;
+        case 'nvg':
+          modeFilter =
+              'colorchannelmixer=.08:.18:.04:0:.32:.92:.20:0:.05:.22:.08';
+          break;
+        case 'thermal':
+          modeFilter =
+              'colorchannelmixer=1.35:-.30:-.20:0:.25:.85:-.55:0:-.75:-.20:1.55';
+          break;
+        case 'cyber':
+          modeFilter =
+              'colorchannelmixer=.85:.35:.18:0:.12:.58:.42:0:.35:.28:1.15';
+          break;
+        case 'gold':
+          modeFilter =
+              'colorchannelmixer=.82:.56:.18:0:.52:.54:.14:0:.14:.16:.26';
+          break;
+        case 'teal_orange':
+          final amt = (k * 0.22).clamp(0.02, 0.26).toStringAsFixed(3);
+          final neg = (-k * 0.18).clamp(-0.24, -0.02).toStringAsFixed(3);
+          modeFilter =
+              'colorbalance=rs=$neg:gs=0.03:bs=$amt:rh=$amt:gh=0.04:bh=$neg';
+          break;
+        case 'horror':
+          final nR = (-k * 0.16).clamp(-0.22, -0.02).toStringAsFixed(3);
+          final pG = (k * 0.10).clamp(0.02, 0.16).toStringAsFixed(3);
+          modeFilter = 'colorbalance=rs=$nR:rm=$nR:gs=$pG:gm=$pG:bs=$pG';
+          break;
+      }
+      if (modeFilter != null) {
+        final nt = nextTag();
+        if (k < 0.96 &&
+            fx.duotoneMode != 'teal_orange' &&
+            fx.duotoneMode != 'horror') {
+          final aTag = '${nt}_a';
+          final bTag = '${nt}_b';
+          final cTag = '${nt}_c';
+          chain.add('[$cur]split=2[$aTag][$bTag]');
+          chain.add('[$bTag]$modeFilter[$cTag]');
+          chain.add(
+            '[$aTag][$cTag]blend=all_mode=normal:all_opacity=${k.toStringAsFixed(2)}[$nt]',
+          );
+        } else {
+          chain.add('[$cur]$modeFilter[$nt]');
+        }
+        cur = nt;
+      }
+    }
+
+    // 3. X-Ray Negative
+    if (fx.invertColors) {
+      final nt = nextTag();
+      if (k < 0.96) {
+        final aTag = '${nt}_a';
+        final bTag = '${nt}_b';
+        final cTag = '${nt}_c';
+        chain.add('[$cur]split=2[$aTag][$bTag]');
+        chain.add('[$bTag]negate[$cTag]');
+        chain.add(
+          '[$aTag][$cTag]blend=all_mode=normal:all_opacity=${k.toStringAsFixed(2)}[$nt]',
+        );
+      } else {
+        chain.add('[$cur]negate[$nt]');
+      }
+      cur = nt;
+    }
+
+    // 4. Comic Ink Sketch Edges
+    if (fx.sketchEdges) {
+      final nt = nextTag();
+      final aTag = '${nt}_a';
+      final bTag = '${nt}_b';
+      final cTag = '${nt}_c';
+      final op = (0.48 * k).clamp(0.08, 0.55).toStringAsFixed(2);
+      chain.add('[$cur]split=2[$aTag][$bTag]');
+      chain.add('[$bTag]edgedetect=low=0.10:high=0.32:mode=colormix[$cTag]');
+      chain.add('[$aTag][$cTag]blend=all_mode=screen:all_opacity=$op[$nt]');
+      cur = nt;
+    }
+
+    // 5. Soft Optical Focus Blur
+    if (fx.blurAll > 0.02) {
+      final sig = (fx.blurAll * k * 6.5).clamp(0.4, 8.0).toStringAsFixed(2);
+      final nt = nextTag();
+      chain.add('[$cur]gblur=sigma=$sig[$nt]');
+      cur = nt;
+    }
+
+    // 6. Tilt-Shift Miniature (Top & Bottom Optical Blur)
+    if (fx.tiltShift > 0.02) {
+      final sig = (fx.tiltShift * k * 12.0).clamp(1.5, 16.0).toStringAsFixed(1);
+      final nt = nextTag();
+      final mTag = '${nt}_m';
+      final tTag = '${nt}_t';
+      final bTag = '${nt}_b';
+      final tbTag = '${nt}_tb';
+      final bbTag = '${nt}_bb';
+      final midTag = '${nt}_mid';
+      chain.add('[$cur]split=3[$mTag][$tTag][$bTag]');
+      chain.add(
+        '[$tTag]crop=iw:max(4\\,trunc(ih*0.25/2)*2):0:0,gblur=sigma=$sig[$tbTag]',
+      );
+      chain.add(
+        '[$bTag]crop=iw:max(4\\,trunc(ih*0.25/2)*2):0:ih-max(4\\,trunc(ih*0.25/2)*2),gblur=sigma=$sig[$bbTag]',
+      );
+      chain.add('[$mTag][$tbTag]overlay=0:0[$midTag]');
+      chain.add('[$midTag][$bbTag]overlay=0:H-h[$nt]');
+      cur = nt;
+    }
+
+    // 7. Dreamy Edge Blur (Soft Peripheral Bokeh Diffusion)
+    if (fx.edgeBlur > 0.02) {
+      final sig = (fx.edgeBlur * k * 14.0).clamp(2.0, 18.0).toStringAsFixed(1);
+      final op = (fx.edgeBlur * k * 0.42).clamp(0.08, 0.48).toStringAsFixed(2);
+      final nt = nextTag();
+      final aTag = '${nt}_a';
+      final bTag = '${nt}_b';
+      final cTag = '${nt}_c';
+      chain.add('[$cur]split=2[$aTag][$bTag]');
+      chain.add('[$bTag]gblur=sigma=$sig[$cTag]');
+      chain.add('[$aTag][$cTag]blend=all_mode=softlight:all_opacity=$op[$nt]');
+      cur = nt;
+    }
+
+    // 8. Ultra Crisp HDR / Sharpen
+    if (fx.sharpen > 0.02) {
+      final amt = (fx.sharpen * k * 2.1).clamp(0.2, 2.4).toStringAsFixed(2);
+      final nt = nextTag();
+      chain.add('[$cur]unsharp=5:5:$amt:5:5:0.0[$nt]');
+      cur = nt;
+    }
+
+    // 9. Dreamy Halation / Neon / Angel Glow
+    if (fx.glow > 0.02) {
+      final gSig = (8.0 + fx.glow * k * 16.0).toStringAsFixed(1);
+      final gOp = (fx.glow * k * 0.48).clamp(0.05, 0.52).toStringAsFixed(2);
+      final nt = nextTag();
+      final aTag = '${nt}_a';
+      final bTag = '${nt}_b';
+      final cTag = '${nt}_c';
+      chain.add('[$cur]split=2[$aTag][$bTag]');
+      chain.add('[$bTag]gblur=sigma=$gSig[$cTag]');
+      chain.add('[$aTag][$cTag]blend=all_mode=screen:all_opacity=$gOp[$nt]');
+      cur = nt;
+    }
+
+    // 10. Warm Film Light Leak (Feathered Edge Burn)
+    if (fx.lightLeak > 0.02) {
+      final lOp =
+          (fx.lightLeak * k * 0.50).clamp(0.06, 0.55).toStringAsFixed(2);
+      final hex = ColorUtils.toFfmpegHex(fx.lightLeakColor);
+      final nt = nextTag();
+      final aTag = '${nt}_a';
+      final bTag = '${nt}_b';
+      final cTag = '${nt}_c';
+      chain.add('[$cur]split=2[$aTag][$bTag]');
+      chain.add(
+        '[$bTag]drawbox=x=0:y=0:w=iw*0.30:h=ih:color=$hex@0.75:t=fill,gblur=sigma=42[$cTag]',
+      );
+      chain.add('[$aTag][$cTag]blend=all_mode=screen:all_opacity=$lOp[$nt]');
+      cur = nt;
+    }
+
+    // 11. Anamorphic Sci-Fi Cyan Lens Flare
+    if (fx.anamorphicFlare > 0.02) {
+      final fOp =
+          (fx.anamorphicFlare * k * 0.50).clamp(0.06, 0.55).toStringAsFixed(2);
+      final nt = nextTag();
+      final aTag = '${nt}_a';
+      final bTag = '${nt}_b';
+      final cTag = '${nt}_c';
+      chain.add('[$cur]split=2[$aTag][$bTag]');
+      chain.add(
+        '[$bTag]drawbox=x=0:y=ih*0.46:w=iw:h=ih*0.08:color=0x22D3EE@0.78:t=fill,gblur=sigma=26[$cTag]',
+      );
+      chain.add('[$aTag][$cTag]blend=all_mode=screen:all_opacity=$fOp[$nt]');
+      cur = nt;
+    }
+
+    // 12. RGB Chromatic Split
+    if (fx.rgbSplit > 0.02) {
+      final pxShift = (fx.rgbSplit * k * 9.0).round().clamp(1, 12);
+      final nt = nextTag();
+      chain.add(
+        '[$cur]format=rgba,rgbashift=rh=$pxShift:bh=-$pxShift,format=yuv420p[$nt]',
+      );
+      cur = nt;
+    }
+
+    // 13. CRT / VHS / CCTV Scanlines
+    if (fx.scanlines > 0.02) {
+      final sOp =
+          (fx.scanlines * k * 0.42).clamp(0.06, 0.48).toStringAsFixed(2);
+      final nt = nextTag();
+      chain.add('[$cur]drawgrid=w=0:h=4:t=1:c=black@$sOp[$nt]');
+      cur = nt;
+    }
+
+    // 14. Dynamic Action Handheld Camera Shake (Preserves Exact Resolution!)
+    if (fx.shake > 0.02) {
+      final zoom = (1.0 + fx.shake * k * 0.06).clamp(1.01, 1.07);
+      final zStr = zoom.toStringAsFixed(4);
+      final nt = nextTag();
+      chain.add(
+        '[$cur]scale=trunc(iw*$zStr/2)*2:trunc(ih*$zStr/2)*2:flags=bilinear,'
+        "crop=trunc(iw/$zStr/2)*2:trunc(ih/$zStr/2)*2:"
+        "x='(iw-ow)/2+sin(t*13)*(iw-ow)*0.42':"
+        "y='(ih-oh)/2+cos(t*17)*(ih-oh)*0.42'[$nt]",
+      );
+      cur = nt;
+    }
+
+    // 15. Organic Film Grain Noise
+    if (fx.grain > 0.02) {
+      final gAmt = (fx.grain * k * 24.0).round().clamp(2, 28);
+      final nt = nextTag();
+      chain.add('[$cur]noise=alls=$gAmt:allf=t+u[$nt]');
+      cur = nt;
+    }
+
+    // 16. Cinema Vignette
+    if (fx.vignette > 0.02) {
+      final ang = (fx.vignette * k * 1.18).clamp(0.08, 1.35).toStringAsFixed(3);
+      final nt = nextTag();
+      chain.add('[$cur]vignette=angle=$ang[$nt]');
+      cur = nt;
+    }
+
+    if (chain.isEmpty) return const [];
+    // Ensure output pixel format is yuv420p and binds cleanly to [outLabel]
+    chain.add('[$cur]format=yuv420p[$outLabel]');
+    return chain;
   }
 
   /// Merge Videos (Lossless when contiguous/unmodified; auto-encodes seamlessly for images, trims, gaps, speed, volume, or mute)

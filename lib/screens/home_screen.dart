@@ -14,10 +14,13 @@ import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
 import '../models/text_motion_presets.dart';
 import '../models/sticker_presets.dart';
+import '../models/audio_spectrum_presets.dart';
+import '../models/video_effect_presets.dart';
 import '../services/ffmpeg_service.dart';
 import '../services/stock_video_service.dart';
 import '../services/text_motion_engine.dart';
 import '../services/sticker_renderer.dart';
+import '../services/audio_spectrum_service.dart';
 import '../services/online_ai_video_service.dart';
 import '../services/ai_tools_service.dart';
 import '../services/hyperframes_service.dart';
@@ -33,6 +36,8 @@ import '../widgets/ai_tools_tab.dart';
 import '../widgets/stock_video_card.dart';
 import '../widgets/text_motion_browser.dart';
 import '../widgets/stickers_studio_card.dart';
+import '../widgets/audio_spectrum_card.dart';
+import '../widgets/video_effects_card.dart';
 import '../widgets/online_ai_video_card.dart';
 import '../widgets/hyperframes_card.dart';
 import '../widgets/sfx_studio_card.dart';
@@ -256,6 +261,8 @@ class _SequenceData {
   double filmGrain;
   double softGlow;
   double rgbSplit;
+  String activeVideoEffect;
+  double videoEffectIntensity;
   String selectedColorPreset;
   String? customLutPath;
   String? selectedBuiltInLutId;
@@ -309,6 +316,8 @@ class _SequenceData {
     this.filmGrain = 0.0,
     this.softGlow = 0.0,
     this.rgbSplit = 0.0,
+    this.activeVideoEffect = 'none',
+    this.videoEffectIntensity = 0.80,
     this.selectedColorPreset = 'Default (Reset)',
     this.customLutPath,
     this.selectedBuiltInLutId,
@@ -370,6 +379,8 @@ class _SequenceData {
         'filmGrain': filmGrain,
         'softGlow': softGlow,
         'rgbSplit': rgbSplit,
+        'activeVideoEffect': activeVideoEffect,
+        'videoEffectIntensity': videoEffectIntensity,
         'selectedColorPreset': selectedColorPreset,
         'customLutPath': customLutPath,
         'selectedBuiltInLutId': selectedBuiltInLutId,
@@ -466,6 +477,10 @@ class _SequenceData {
       filmGrain: j['filmGrain'] is num ? (j['filmGrain'] as num).toDouble() : 0.0,
       softGlow: j['softGlow'] is num ? (j['softGlow'] as num).toDouble() : 0.0,
       rgbSplit: j['rgbSplit'] is num ? (j['rgbSplit'] as num).toDouble() : 0.0,
+      activeVideoEffect: (j['activeVideoEffect'] ?? 'none').toString(),
+      videoEffectIntensity: j['videoEffectIntensity'] is num
+          ? (j['videoEffectIntensity'] as num).toDouble()
+          : 0.80,
       selectedColorPreset:
           (j['selectedColorPreset'] ?? 'Default (Reset)').toString(),
       customLutPath: j['customLutPath']?.toString(),
@@ -867,6 +882,8 @@ class _HomeScreenState extends State<HomeScreen>
   double _filmGrain = 0.0;
   double _softGlow = 0.0;
   double _rgbSplit = 0.0;
+  String _activeVideoEffect = 'none';
+  double _videoEffectIntensity = 0.80;
   double _fadeInSec = 0.0;
   double _fadeOutSec = 0.0;
   String _fadeColor = 'black'; // 'black' or 'white'
@@ -906,6 +923,7 @@ class _HomeScreenState extends State<HomeScreen>
   String _wmTextColor = '#FFFFFF';
 
   String? _replaceAudioPath;
+  final Set<String> _spectrumAnalysisRequested = {};
 
   bool get _isAnyBusy => _isProcessing || _isCaptioning || _isDownloadingFonts;
 
@@ -3662,6 +3680,8 @@ class _HomeScreenState extends State<HomeScreen>
       _filmGrain = 0.0;
       _softGlow = 0.0;
       _rgbSplit = 0.0;
+      _activeVideoEffect = 'none';
+      _videoEffectIntensity = 0.80;
       _colorBeforeAfter = false;
       _colorSplitScreen = false;
       _customLutPath = null;
@@ -4674,6 +4694,8 @@ class _HomeScreenState extends State<HomeScreen>
       ..filmGrain = _filmGrain
       ..softGlow = _softGlow
       ..rgbSplit = _rgbSplit
+      ..activeVideoEffect = _activeVideoEffect
+      ..videoEffectIntensity = _videoEffectIntensity
       ..selectedColorPreset = _selectedColorPreset
       ..customLutPath = _customLutPath
       ..selectedBuiltInLutId = _selectedBuiltInLutId
@@ -4775,6 +4797,8 @@ class _HomeScreenState extends State<HomeScreen>
       _filmGrain = next.filmGrain;
       _softGlow = next.softGlow;
       _rgbSplit = next.rgbSplit;
+      _activeVideoEffect = next.activeVideoEffect;
+      _videoEffectIntensity = next.videoEffectIntensity;
       _selectedColorPreset = next.selectedColorPreset;
       _customLutPath = next.customLutPath;
       _selectedBuiltInLutId = next.selectedBuiltInLutId;
@@ -6102,6 +6126,8 @@ class _HomeScreenState extends State<HomeScreen>
       _filmGrain = 0.0;
       _softGlow = 0.0;
       _rgbSplit = 0.0;
+      _activeVideoEffect = 'none';
+      _videoEffectIntensity = 0.80;
       _selectedColorPreset = 'Default (Reset)';
       _customLutPath = null;
       _selectedBuiltInLutId = null;
@@ -6665,6 +6691,8 @@ class _HomeScreenState extends State<HomeScreen>
       filmGrain: _filmGrain,
       softGlow: _softGlow,
       rgbSplit: _rgbSplit,
+      activeVideoEffect: _activeVideoEffect,
+      videoEffectIntensity: _videoEffectIntensity,
       selectedColorPreset: _selectedColorPreset,
       customLutPath: _customLutPath,
       selectedBuiltInLutId: _selectedBuiltInLutId,
@@ -6808,6 +6836,8 @@ class _HomeScreenState extends State<HomeScreen>
         _filmGrain = snap.filmGrain;
         _softGlow = snap.softGlow;
         _rgbSplit = snap.rgbSplit;
+        _activeVideoEffect = snap.activeVideoEffect;
+        _videoEffectIntensity = snap.videoEffectIntensity;
         _selectedColorPreset = snap.selectedColorPreset;
         _customLutPath = snap.customLutPath;
         _selectedBuiltInLutId = snap.selectedBuiltInLutId;
@@ -6921,6 +6951,8 @@ class _HomeScreenState extends State<HomeScreen>
       filmGrain: _filmGrain,
       softGlow: _softGlow,
       rgbSplit: _rgbSplit,
+      activeVideoEffect: _activeVideoEffect,
+      videoEffectIntensity: _videoEffectIntensity,
       selectedColorPreset: _selectedColorPreset,
       customLutPath: _customLutPath,
       selectedBuiltInLutId: _selectedBuiltInLutId,
@@ -7111,6 +7143,9 @@ class _HomeScreenState extends State<HomeScreen>
         _filmGrain = loaded['filmGrain'] as double? ?? 0.0;
         _softGlow = loaded['softGlow'] as double? ?? 0.0;
         _rgbSplit = loaded['rgbSplit'] as double? ?? 0.0;
+        _activeVideoEffect = loaded['activeVideoEffect'] as String? ?? 'none';
+        _videoEffectIntensity =
+            loaded['videoEffectIntensity'] as double? ?? 0.80;
         _selectedColorPreset =
             loaded['selectedColorPreset'] as String? ?? 'Default (Reset)';
         _customLutPath = loadedLut;
@@ -10844,15 +10879,26 @@ class _HomeScreenState extends State<HomeScreen>
       0, 0, 0, 1, 0,
     ];
 
+    List<double> resultMat = baseMat;
     final lutMat = _activeLutPreviewMatrix;
-    if (lutMat == null || lutMat.length != 20) return baseMat;
+    if (lutMat != null && lutMat.length == 20) {
+      final alpha = _lutIntensity.clamp(0.0, 1.0);
+      final blendedLut = List<double>.generate(
+        20,
+        (i) => identity[i] * (1.0 - alpha) + lutMat[i] * alpha,
+      );
+      resultMat = _multiplyColorMatrices(blendedLut, resultMat);
+    }
 
-    final alpha = _lutIntensity.clamp(0.0, 1.0);
-    final blendedLut = List<double>.generate(
-      20,
-      (i) => identity[i] * (1.0 - alpha) + lutMat[i] * alpha,
-    );
-    return _multiplyColorMatrices(blendedLut, baseMat);
+    final vfxPreset = VideoEffectLibrary.byId(_activeVideoEffect);
+    if (vfxPreset != null && _videoEffectIntensity > 0.01) {
+      final vfxMat = VideoEffectLibrary.buildPreviewMatrix(
+        vfxPreset,
+        _videoEffectIntensity,
+      );
+      resultMat = _multiplyColorMatrices(vfxMat, resultMat);
+    }
+    return resultMat;
   }
 
 
@@ -12902,6 +12948,8 @@ class _HomeScreenState extends State<HomeScreen>
                       'LUT (${(_lutIntensity * 100).round()}%)',
                     if (_filmGrain > 0.02 || _softGlow > 0.02 || _rgbSplit > 0.02)
                       'Cinematic Film FX',
+                    if (_activeVideoEffect != 'none')
+                      'Video Effect (${VideoEffectLibrary.byId(_activeVideoEffect)?.name ?? _activeVideoEffect})',
                     if (_cinematicBarsEnabled)
                       'Cinematic Bars (${(_cinematicBarsRatio * 100).round()}%)',
                     if (_fadeInSec > 0.05 || _fadeOutSec > 0.05)
@@ -13417,6 +13465,8 @@ class _HomeScreenState extends State<HomeScreen>
         filmGrain: _filmGrain,
         softGlow: _softGlow,
         rgbSplit: _rgbSplit,
+        activeVideoEffect: _activeVideoEffect,
+        videoEffectIntensity: _videoEffectIntensity,
         fadeInSec: _fadeInSec,
         fadeOutSec: _fadeOutSec,
         fadeColor: _fadeColor,
@@ -15824,6 +15874,64 @@ class _HomeScreenState extends State<HomeScreen>
     return playable.contains(p.extension(_lastOutputPath!).toLowerCase());
   }
 
+  ({String? path, double sampleSec}) _resolveSpectrumAudioAt(
+    LayerStyle style,
+    double timelineSec,
+  ) {
+    if (style.spectrumSourcePath.isNotEmpty &&
+        File(style.spectrumSourcePath).existsSync()) {
+      return (
+        path: style.spectrumSourcePath,
+        sampleSec: timelineSec.clamp(0.0, 99999.0).toDouble(),
+      );
+    }
+    final audioLayers = TimelineLayer.flattenVisible(_layers)
+        .where((l) =>
+            l.type == 'audio' &&
+            l.content.isNotEmpty &&
+            File(l.content).existsSync())
+        .toList();
+    for (final aud in audioLayers) {
+      if (timelineSec >= aud.startSec && timelineSec <= aud.endSec) {
+        final s = (timelineSec - aud.startSec + aud.sourceOffsetSec)
+            .clamp(0.0, 99999.0)
+            .toDouble();
+        return (path: aud.content, sampleSec: s);
+      }
+    }
+    if (audioLayers.isNotEmpty) {
+      final aud = audioLayers.first;
+      return (
+        path: aud.content,
+        sampleSec:
+            (timelineSec - aud.startSec + aud.sourceOffsetSec).clamp(0.0, 99999.0).toDouble(),
+      );
+    }
+    final v1Clip = _clipAtTime(timelineSec) ?? _activePreviewClip ?? (_clips.isNotEmpty ? _clips.first : null);
+    if (v1Clip != null &&
+        !_isImageClip(v1Clip) &&
+        File(v1Clip.path).existsSync()) {
+      final clipLocal = ((timelineSec - v1Clip.startSec) * v1Clip.speed +
+              v1Clip.trimStartSec)
+          .clamp(0.0, 99999.0)
+          .toDouble();
+      return (path: v1Clip.path, sampleSec: clipLocal);
+    }
+    if (_previewPath != null && File(_previewPath!).existsSync()) {
+      return (
+        path: _previewPath,
+        sampleSec: timelineSec.clamp(0.0, 99999.0).toDouble(),
+      );
+    }
+    return (path: null, sampleSec: timelineSec);
+  }
+
+  String? get _activeSpectrumAudioLabel {
+    final res = _resolveSpectrumAudioAt(LayerStyle(), _currentSec);
+    if (res.path == null || res.path!.isEmpty) return null;
+    return p.basename(res.path!);
+  }
+
   Widget _buildShapePreviewWidget(
     TimelineLayer layer,
     LayerStyle style,
@@ -15831,6 +15939,55 @@ class _HomeScreenState extends State<HomeScreen>
     double canvasH,
   ) {
     final unit = (canvasH / 1080.0).clamp(0.08, 4.0);
+    if (style.isAudioSpectrum) {
+      final boxH = (layer.size * unit)
+          .clamp(28.0, math.max(28.0, canvasH * 0.96))
+          .toDouble();
+      final preset = AudioSpectrumLibrary.byId(style.spectrumPresetId);
+      final isRound = preset?.category == 'round';
+      final boxW = isRound
+          ? boxH
+          : (boxH * 2.35)
+              .clamp(64.0, math.max(64.0, canvasW * 0.98))
+              .toDouble();
+      final resolved = _resolveSpectrumAudioAt(style, _currentSec);
+      final srcPath = resolved.path;
+      final analysis = AudioSpectrumAnalyzer.cachedFor(srcPath);
+      if (analysis == null &&
+          srcPath != null &&
+          srcPath.isNotEmpty &&
+          !_spectrumAnalysisRequested.contains(srcPath)) {
+        _spectrumAnalysisRequested.add(srcPath);
+        AudioSpectrumAnalyzer.analyzeFile(
+          srcPath,
+          ffmpegExePath: FFmpegService.ffmpegPath,
+        ).then((_) {
+          if (mounted) setState(() {});
+        });
+      }
+      final bands = analysis != null
+          ? analysis.sampleAt(
+              resolved.sampleSec,
+              outBars: style.spectrumBarCount,
+              sensitivity: style.spectrumSensitivity,
+            )
+          : AudioSpectrumAnalyzer.previewBands(
+              _currentSec,
+              count: style.spectrumBarCount,
+            );
+      return SizedBox(
+        width: boxW,
+        height: boxH,
+        child: CustomPaint(
+          painter: AudioSpectrumPainter(
+            style: style,
+            bands: bands,
+            timeSec: _currentSec,
+            opacity: 1.0,
+          ),
+        ),
+      );
+    }
     final hPx = (layer.size * unit).clamp(12.0, canvasH * 4.0).toDouble();
     final aspectW = (hPx * (canvasW / canvasH)).clamp(12.0, canvasW * 4.0).toDouble();
     final fillCol = ColorUtils.parseColor(layer.color,
@@ -20756,6 +20913,8 @@ class _HomeScreenState extends State<HomeScreen>
                                 _filmGrain = 0.0;
                                 _softGlow = 0.0;
                                 _rgbSplit = 0.0;
+                                _activeVideoEffect = 'none';
+                                _videoEffectIntensity = 0.80;
                                 _colorBeforeAfter = false;
                                 _colorSplitScreen = false;
                                 _customLutPath = null;
@@ -22349,11 +22508,14 @@ class _HomeScreenState extends State<HomeScreen>
     _ensureV2OverlayPreviewFrames(newLayer, fx);
   }
 
-  /// Adds an HD Transparent PNG Sticker onto V2 Timeline with optional Pop/Pulse/Slide animation keyframes!
+  /// Adds an HD Transparent PNG Sticker onto V2 Timeline with live-editable Properties metadata + Pop/Pulse/Slide animation!
   Future<void> _addStickerPngToTimeline(
     String pngPath, {
     required String label,
     String animMode = 'pop',
+    StudioStickerPreset? stickerPreset,
+    String? customPrimaryText,
+    String? customSecondaryText,
     double? startAtSec,
     double durationSec = 4.0,
     double xPos = 0.78,
@@ -22382,6 +22544,29 @@ class _HomeScreenState extends State<HomeScreen>
       size: size,
       trackLane: 0,
     );
+
+    final newStyle = LayerStyle();
+    if (stickerPreset != null) {
+      newStyle.stickerPresetId = stickerPreset.id;
+      newStyle.stickerPrimaryText =
+          (customPrimaryText != null && customPrimaryText.trim().isNotEmpty)
+              ? customPrimaryText.trim()
+              : stickerPreset.primaryText;
+      newStyle.stickerSecondaryText =
+          (customSecondaryText != null && customSecondaryText.trim().isNotEmpty)
+              ? customSecondaryText.trim()
+              : stickerPreset.secondaryText;
+      newStyle.stickerBgColor1 = stickerPreset.bgColor1;
+      newStyle.stickerBgColor2 = stickerPreset.bgColor2;
+      newStyle.stickerTextColor = stickerPreset.textColor;
+      newStyle.stickerAccentColor = stickerPreset.accentColor;
+      newStyle.stickerBorderColor = stickerPreset.borderColor;
+      newStyle.stickerShape = stickerPreset.shape;
+      newStyle.stickerIconKind = stickerPreset.iconKind;
+      newStyle.stickerIsRtl = stickerPreset.isRtl ||
+          TextMotionRenderer.hasRtlChars(newStyle.stickerPrimaryText) ||
+          TextMotionRenderer.hasRtlChars(newStyle.stickerSecondaryText);
+    }
 
     final fx = EffectsStore.of(layerId);
     fx.keyframes.clear();
@@ -22497,13 +22682,89 @@ class _HomeScreenState extends State<HomeScreen>
 
     setState(() {
       _layers.add(newLayer);
-      _layerStyles[layerId] = LayerStyle();
+      _layerStyles[layerId] = newStyle;
       _selectedLayerId = layerId;
       _selectedClipId = null;
       _selectedCaptionId = null;
-      _statusMessage = 'Added Sticker "$label" on V2 (drag/resize on Preview!)';
+      _statusMessage = newStyle.isEditableSticker
+          ? 'Added Editable Sticker "$label" — edit Line 1/Line 2 & colors in Properties!'
+          : 'Added Sticker "$label" on V2 (drag/resize on Preview!)';
       _showStatusCard = true;
     });
+  }
+
+  /// Adds an Audio-Reactive Spectrum Visualizer Layer onto V2+ Timeline synced to the video/audio track!
+  Future<void> _addAudioSpectrumToTimeline(
+    AudioSpectrumPreset preset, {
+    String? customAudioPath,
+    String? color1Override,
+    String? color2Override,
+    double? startAtSec,
+    double? durationSec,
+    double? xPos,
+    double? yPos,
+    int? size,
+  }) async {
+    final startAt = (startAtSec ?? _currentSec).clamp(0.0, 99999.0).toDouble();
+    final remaining = (_playableTimelineEndSec - startAt).clamp(6.0, 600.0).toDouble();
+    final dur = (durationSec ?? remaining).clamp(1.0, 3600.0).toDouble();
+    final layerId = 'spec_${DateTime.now().microsecondsSinceEpoch}';
+
+    _pushHistory();
+    final newLayer = TimelineLayer(
+      id: layerId,
+      type: 'shape',
+      name: 'Spectrum: ${preset.name}',
+      content: 'audio_spectrum',
+      startSec: startAt,
+      endSec: startAt + dur,
+      position: 'custom',
+      xPos: xPos ?? preset.defaultX,
+      yPos: yPos ?? preset.defaultY,
+      size: size ?? preset.defaultSize,
+      color: color1Override ?? preset.color1,
+      bgOpacity: 1.0,
+      trackLane: 0,
+    );
+    final newStyle = LayerStyle(
+      spectrumPresetId: preset.id,
+      spectrumSourcePath: customAudioPath ?? '',
+      spectrumColor1: color1Override ?? preset.color1,
+      spectrumColor2: color2Override ?? preset.color2,
+      spectrumBarCount: preset.defaultBarCount,
+      spectrumSensitivity: preset.defaultSensitivity,
+      spectrumThickness: preset.defaultThickness,
+      spectrumGlow: preset.defaultGlow,
+      spectrumMirror: preset.defaultMirror,
+    );
+
+    setState(() {
+      _layers.add(newLayer);
+      _layerStyles[layerId] = newStyle;
+      _selectedLayerId = layerId;
+      _selectedClipId = null;
+      _selectedCaptionId = null;
+      _statusMessage =
+          'Added Audio Spectrum "${preset.name}" — syncing with audio track...';
+      _showStatusCard = true;
+    });
+
+    final resolved = _resolveSpectrumAudioAt(newStyle, startAt);
+    final srcPath = resolved.path;
+    if (srcPath != null && srcPath.isNotEmpty && File(srcPath).existsSync()) {
+      _spectrumAnalysisRequested.add(srcPath);
+      final data = await AudioSpectrumAnalyzer.analyzeFile(
+        srcPath,
+        ffmpegExePath: FFmpegService.ffmpegPath,
+      );
+      if (mounted) {
+        setState(() {
+          _statusMessage = data != null
+              ? 'Audio Spectrum "${preset.name}" synced to ${p.basename(srcPath)}!'
+              : 'Audio Spectrum "${preset.name}" ready (edit colors & bars in Properties!)';
+        });
+      }
+    }
   }
 
   /// Adds OR applies any of the 276+ Motion Text Presets & News Tickers (پٹی) onto the Timeline!
@@ -22658,6 +22919,54 @@ class _HomeScreenState extends State<HomeScreen>
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _buildToolCard(
+          'Video Effects Studio (Film Grain • 34 Pro FX)',
+          VideoEffectsCard(
+            isProcessing: _isAnyBusy,
+            activeEffectId: _activeVideoEffect,
+            effectIntensity: _videoEffectIntensity,
+            filmGrain: _filmGrain,
+            beforeAfter: _colorBeforeAfter,
+            onSelectEffect: (effectId) {
+              _pushHistory();
+              final pr = VideoEffectLibrary.byId(effectId);
+              setState(() {
+                _activeVideoEffect = effectId;
+                _colorBeforeAfter = false;
+                _statusMessage = pr != null
+                    ? 'Applied Video Effect: ${pr.name} (${(_videoEffectIntensity * 100).round()}%)'
+                    : 'Video Effect removed (Original)';
+                _showStatusCard = true;
+              });
+            },
+            onChangeIntensity: (v) {
+              setState(() => _videoEffectIntensity = v);
+              _markHistoryDirty();
+            },
+            onChangeFilmGrain: (v) {
+              setState(() {
+                _filmGrain = v;
+                _colorBeforeAfter = false;
+              });
+              _markHistoryDirty();
+            },
+            onToggleBeforeAfter: (ba) {
+              setState(() => _colorBeforeAfter = ba);
+            },
+            onResetEffects: () {
+              _pushHistory();
+              setState(() {
+                _activeVideoEffect = 'none';
+                _videoEffectIntensity = 0.80;
+                _filmGrain = 0.0;
+                _colorBeforeAfter = false;
+                _statusMessage = 'Video Effects & Film Grain reset.';
+                _showStatusCard = true;
+              });
+            },
+          ),
+          accent: const Color(0xFFEC4899),
+        ),
+        _buildToolCard(
           'Stock Videos (Search & Download)',
           StockVideoCard(
             isProcessing: _isAnyBusy,
@@ -22693,11 +23002,18 @@ class _HomeScreenState extends State<HomeScreen>
               _syncSpinner();
             },
             onStickerReady: (pngPath,
-                {required label, required animMode}) async {
+                {required label,
+                required animMode,
+                stickerPreset,
+                customPrimaryText,
+                customSecondaryText}) async {
               await _addStickerPngToTimeline(
                 pngPath,
                 label: label,
                 animMode: animMode,
+                stickerPreset: stickerPreset,
+                customPrimaryText: customPrimaryText,
+                customSecondaryText: customSecondaryText,
               );
             },
           ),
@@ -22934,6 +23250,23 @@ class _HomeScreenState extends State<HomeScreen>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        _buildToolCard(
+          'Audio Spectrum Visualizers (20 Designs)',
+          AudioSpectrumCard(
+            isProcessing: _isAnyBusy,
+            activeAudioSourceLabel: _activeSpectrumAudioLabel,
+            onAddSpectrum: (preset,
+                {customAudioPath, color1Override, color2Override}) async {
+              await _addAudioSpectrumToTimeline(
+                preset,
+                customAudioPath: customAudioPath,
+                color1Override: color1Override,
+                color2Override: color2Override,
+              );
+            },
+          ),
+          accent: const Color(0xFF06B6D4),
+        ),
         _buildToolCard(
           'Audio Tools',
           Column(
@@ -23609,6 +23942,117 @@ class _FilmGrainPainter extends CustomPainter {
   bool shouldRepaint(covariant _FilmGrainPainter oldDelegate) {
     return oldDelegate.intensity != intensity || oldDelegate.seed != seed;
   }
+}
+
+/// Real-Time Live Preview Painter for Video Effects Studio (Scanlines, VHS/Cyber Glitch Bars,
+/// Warm Film Light Leaks, Anamorphic Sci-Fi Flare & Comic Sketch Texture)
+class _VideoEffectOverlayPainter extends CustomPainter {
+  final VideoEffectPreset effect;
+  final double intensity;
+  final int seed;
+
+  const _VideoEffectOverlayPainter({
+    required this.effect,
+    required this.intensity,
+    required this.seed,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final k = intensity.clamp(0.0, 1.0);
+    if (k <= 0.01 || size.width <= 1 || size.height <= 1) return;
+    final rect = Offset.zero & size;
+
+    // 1. Warm Film Light Leak (Feathered Edge Burn)
+    if (effect.lightLeak > 0.02) {
+      final op = (effect.lightLeak * k * 0.52).clamp(0.0, 0.60);
+      canvas.drawRect(
+        rect,
+        Paint()
+          ..shader = RadialGradient(
+            center: const Alignment(-0.92, -0.25),
+            radius: 1.05,
+            colors: [
+              effect.lightLeakColor.withOpacity(op),
+              effect.lightLeakColor.withOpacity(op * 0.42),
+              Colors.transparent,
+            ],
+            stops: const [0.0, 0.45, 1.0],
+          ).createShader(rect),
+      );
+    }
+
+    // 2. Anamorphic Sci-Fi Cyan Lens Flare
+    if (effect.anamorphicFlare > 0.02) {
+      final op = (effect.anamorphicFlare * k * 0.55).clamp(0.0, 0.65);
+      final cy = size.height * 0.48;
+      final bandRect = Rect.fromCenter(
+        center: Offset(size.width * 0.5, cy),
+        width: size.width,
+        height: size.height * 0.14,
+      );
+      canvas.drawRect(
+        bandRect,
+        Paint()
+          ..shader = LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [
+              Colors.transparent,
+              const Color(0xFF22D3EE).withOpacity(op * 0.55),
+              Colors.white.withOpacity(op * 0.72),
+              const Color(0xFF22D3EE).withOpacity(op * 0.55),
+              Colors.transparent,
+            ],
+          ).createShader(bandRect),
+      );
+    }
+
+    // 3. CRT / VHS / CCTV / NVG Scanlines
+    if (effect.scanlines > 0.02) {
+      final alpha = (effect.scanlines * k * 105).round().clamp(10, 125);
+      final linePaint = Paint()
+        ..color = Colors.black.withAlpha(alpha)
+        ..strokeWidth = 1.2;
+      for (double y = 0; y < size.height; y += 3.5) {
+        canvas.drawLine(Offset(0, y), Offset(size.width, y), linePaint);
+      }
+    }
+
+    // 4. VHS / Cyber Glitch Horizontal Distortion Bars
+    if (effect.glitchBars > 0.02) {
+      final rng = math.Random(seed * 3571 + 41);
+      final bars = (effect.glitchBars * k * 7).round().clamp(1, 9);
+      for (int i = 0; i < bars; i++) {
+        final y = rng.nextDouble() * size.height;
+        final h = (2.0 + rng.nextDouble() * 8.0).clamp(1.5, 12.0);
+        final col = i.isEven
+            ? const Color(0xFF06B6D4)
+            : (i % 3 == 0 ? const Color(0xFFEC4899) : Colors.white);
+        canvas.drawRect(
+          Rect.fromLTWH(0, y, size.width, h),
+          Paint()..color = col.withOpacity((0.18 * effect.glitchBars * k).clamp(0.03, 0.28)),
+        );
+      }
+    }
+
+    // 5. Comic Ink Sketch Frame Contrast Border Accent
+    if (effect.sketchEdges) {
+      canvas.drawRect(
+        rect.deflate(2),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = (3.0 * k).clamp(1.0, 4.0)
+          ..color = Colors.black.withOpacity((0.55 * k).clamp(0.1, 0.65)),
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _VideoEffectOverlayPainter oldDelegate) =>
+      oldDelegate.effect.id != effect.id ||
+      oldDelegate.intensity != intensity ||
+      oldDelegate.seed != seed;
 }
 
 

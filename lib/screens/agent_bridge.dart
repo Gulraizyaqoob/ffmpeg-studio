@@ -46,7 +46,7 @@ extension AgentBridge on _HomeScreenState {
     b.writeln(
         'Caption Track: $_activeCaptionTrackId | C1 count: ${_captions.length} | Extra tracks: ${_extraCaptionTracks.map((t) => '${t.id}(${t.languageCode},${t.captions.length})').join(', ')} | Font: ${_captionStyle.fontPresetName} (${_captionStyle.fontSize.round()}px, y=${_captionStyle.yPosition.toStringAsFixed(2)})');
     b.writeln(
-        'Color: preset=$_selectedColorPreset b=${_brightness.toStringAsFixed(2)} c=${_contrast.toStringAsFixed(2)} s=${_saturation.toStringAsFixed(2)} w=${_colorWarmth.toStringAsFixed(2)} lut=${_selectedBuiltInLutId ?? 'none'} | Fades: in=${_fadeInSec}s out=${_fadeOutSec}s | Bars=$_cinematicBarsEnabled | Vol=${_volume.round()}%');
+        'Color: preset=$_selectedColorPreset b=${_brightness.toStringAsFixed(2)} c=${_contrast.toStringAsFixed(2)} s=${_saturation.toStringAsFixed(2)} w=${_colorWarmth.toStringAsFixed(2)} grain=${_filmGrain.toStringAsFixed(2)} vfx=$_activeVideoEffect(${(_videoEffectIntensity * 100).round()}%) lut=${_selectedBuiltInLutId ?? 'none'} | Fades: in=${_fadeInSec}s out=${_fadeOutSec}s | Bars=$_cinematicBarsEnabled | Vol=${_volume.round()}%');
 
     if (_captions.isNotEmpty) {
       b.writeln('C1 Captions:');
@@ -2283,7 +2283,7 @@ $transcriptLines'''
               })),
       AgentTool(
           'add_sticker',
-          'Add an HD Vector Sticker (Subscribe, Subscribe Now, Sale Now, Buy Now, New Arrival, Mega Sale, 50% Off, Social, Arrows, Viral, Islamic/Urdu) onto V2 Timeline! args {sticker, text?, animate?: pop|pulse|slide|none, position?: top_right|top_left|bottom_right|bottom_left|center, size?: 230, start?, duration?: 4}',
+          'Add a Live-Editable HD Vector Sticker (Subscribe, Subscribe Now, Sale Now, Buy Now, New Arrival, Mega Sale, Instagram/Social, Arrows, Viral, Islamic/Urdu) onto V2 Timeline! args {sticker, text?, subtitle?, animate?: pop|pulse|slide|none, position?: top_right|top_left|bottom_right|bottom_left|center, size?: 230, start?, duration?: 4}',
           (a) => done(() async {
                 final key = ns(a['sticker'], 'subscribe').toLowerCase();
                 StudioStickerPreset? found = StudioStickerLibrary.byId(key);
@@ -2294,9 +2294,11 @@ $transcriptLines'''
                       : StudioStickerLibrary.allStickers.first;
                 }
                 final customTxt = ns(a['text']);
+                final customSub = ns(a['subtitle']);
                 final pngPath = await StickerRenderer.renderStickerToPngFile(
                   found,
                   customText: customTxt.isNotEmpty ? customTxt : null,
+                  customSubText: customSub.isNotEmpty ? customSub : null,
                 );
                 final pos = ns(a['position'], 'top_right').toLowerCase();
                 final (double xp, double yp) = switch (pos) {
@@ -2310,12 +2312,85 @@ $transcriptLines'''
                   pngPath,
                   label: customTxt.isNotEmpty ? customTxt : found.name,
                   animMode: ns(a['animate'], found.defaultAnim),
+                  stickerPreset: found,
+                  customPrimaryText: customTxt.isNotEmpty ? customTxt : null,
+                  customSecondaryText: customSub.isNotEmpty ? customSub : null,
                   startAtSec: a['start'] != null ? n(a['start']) : null,
                   durationSec: n(a['duration'], 4.0),
                   xPos: xp,
                   yPos: yp,
                   size: ni(a['size'], 230).clamp(80, 600),
                 );
+              })),
+      AgentTool(
+          'add_audio_spectrum',
+          'Add an Audio-Reactive Spectrum Visualizer (20 designs: rounded bars, mirror bars, circle ring, square LED, floating dots, smooth wave, tall analyzer, mini pill, gold, rainbow, pulse rings, voice ECG) linked to the active audio/video track! args {style?: rounded_bars|mirror_bars|circle_bars|circle_mirror|square_led|dots_wave|dot_matrix|smooth_wave|mountain_fill|tall_bars|mini_pill|circle_dots|circle_wave|capsule_mirror|rainbow_bars|royal_gold|fire_bars|cyber_spike|pulse_rings|voice_ecg, color1?, color2?, position?: bottom|center|top, size?, start?, duration?}',
+          (a) => done(() async {
+                final q = ns(a['style'], 'rounded_bars').toLowerCase();
+                AudioSpectrumPreset? found = AudioSpectrumLibrary.byId(q) ??
+                    AudioSpectrumLibrary.byId('spec_$q');
+                if (found == null) {
+                  final matches = AudioSpectrumLibrary.allPresets.where((p) =>
+                      p.styleKind.toLowerCase().contains(q) ||
+                      p.name.toLowerCase().contains(q) ||
+                      p.category.toLowerCase().contains(q));
+                  found = matches.isNotEmpty
+                      ? matches.first
+                      : AudioSpectrumLibrary.allPresets.first;
+                }
+                final pos = ns(a['position'], '').toLowerCase();
+                final double? yp = switch (pos) {
+                  'top' => 0.18,
+                  'center' => 0.50,
+                  'bottom' => 0.80,
+                  _ => null,
+                };
+                await _addAudioSpectrumToTimeline(
+                  found,
+                  color1Override:
+                      ns(a['color1']).isNotEmpty ? ns(a['color1']) : null,
+                  color2Override:
+                      ns(a['color2']).isNotEmpty ? ns(a['color2']) : null,
+                  startAtSec: a['start'] != null ? n(a['start']) : null,
+                  durationSec: a['duration'] != null ? n(a['duration']) : null,
+                  yPos: yp,
+                  size: a['size'] != null ? ni(a['size'], found.defaultSize).clamp(120, 1080) : null,
+                );
+              })),
+      AgentTool(
+          'apply_video_effect',
+          'Apply any of the 34 Pro Video Effects (35mm Film Grain, 16mm Vintage, VHS, Super 8mm, Dreamy Halation Glow, Golden Hour, Warm Light Leak, Anamorphic Flare, RGB Split, Cyber Glitch, CCTV, Night Vision, CRT Scanlines, Action Shake, DSLR Vignette, Tilt-Shift, Dreamy Edge Blur, Ultra HDR, Noir B&W, Comic Sketch, Thermal, Negative, Duotone, Teal & Orange, Moody Rain, Horror Cold, Royal Gold) + optional stackable Film Grain! args {effect: none|fx_film_grain_35mm|fx_vhs_retro|..., intensity?: 0.80, film_grain?: 0.0..1.0}',
+          (a) => done(() async {
+                final raw = ns(a['effect'], 'none').toLowerCase();
+                String resolvedId = 'none';
+                if (raw != 'none' && raw != 'reset' && raw != 'clear') {
+                  final byId = VideoEffectLibrary.byId(raw) ??
+                      VideoEffectLibrary.byId('fx_$raw');
+                  if (byId != null) {
+                    resolvedId = byId.id;
+                  } else {
+                    final matches = VideoEffectLibrary.filter(query: raw);
+                    resolvedId = matches.isNotEmpty
+                        ? matches.first.id
+                        : 'fx_film_grain_35mm';
+                  }
+                }
+                _pushHistory();
+                setState(() {
+                  _activeVideoEffect = resolvedId;
+                  if (a['intensity'] != null) {
+                    _videoEffectIntensity = n(a['intensity'], 0.80).clamp(0.10, 1.0);
+                  }
+                  if (a['film_grain'] != null) {
+                    _filmGrain = n(a['film_grain'], 0.0).clamp(0.0, 1.0);
+                  }
+                  _colorBeforeAfter = false;
+                  final pr = VideoEffectLibrary.byId(resolvedId);
+                  _statusMessage = pr != null
+                      ? 'Applied Video Effect: ${pr.name} (${(_videoEffectIntensity * 100).round()}%)'
+                      : 'Video Effect reset to Original.';
+                  _showStatusCard = true;
+                });
               })),
       AgentTool(
           'generate_ai_video',

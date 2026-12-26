@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
 import '../models/text_motion_presets.dart';
+import '../models/sticker_presets.dart';
+import '../models/audio_spectrum_presets.dart';
 import '../services/ffmpeg_service.dart';
 import 'color_picker_dialog.dart';
 
@@ -274,12 +276,16 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     'text_motion': true,
     'text_typography': true,
     'text_appearance': true,
+    'sticker_editor': true,
+    'spectrum_editor': true,
     'layer_style': true,
     'layer_transform': true,
     'layer_timing': false,
     'cap_block': true,
     'cap_style': true,
   };
+
+  int _stickerResetCounter = 0;
 
   @override
   void initState() {
@@ -3689,7 +3695,223 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
 
           if (isText) _buildPremiereTextCards(layer, style),
 
-          if (isShape)
+          if (isShape && style.isAudioSpectrum)
+            _collapsibleCard(
+              cardKey: 'spectrum_editor',
+              title: 'Audio Spectrum Visualizer',
+              icon: Icons.graphic_eq_rounded,
+              accent: const Color(0xFF06B6D4),
+              isActive: true,
+              onResetCard: () {
+                final base =
+                    AudioSpectrumLibrary.byId(style.spectrumPresetId) ??
+                        AudioSpectrumLibrary.allPresets.first;
+                style.spectrumColor1 = base.color1;
+                style.spectrumColor2 = base.color2;
+                style.spectrumBarCount = base.defaultBarCount;
+                style.spectrumSensitivity = base.defaultSensitivity;
+                style.spectrumThickness = base.defaultThickness;
+                style.spectrumGlow = base.defaultGlow;
+                style.spectrumMirror = base.defaultMirror;
+                layer.size = base.defaultSize;
+                widget.onChanged();
+              },
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  DropdownButtonFormField<String>(
+                    value: AudioSpectrumLibrary.allPresets
+                            .any((p) => p.id == style.spectrumPresetId)
+                        ? style.spectrumPresetId
+                        : AudioSpectrumLibrary.allPresets.first.id,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Spectrum Design (20 Styles)',
+                      isDense: true,
+                    ),
+                    items: [
+                      for (final sp in AudioSpectrumLibrary.allPresets)
+                        DropdownMenuItem(
+                          value: sp.id,
+                          child: Text(
+                            sp.name,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
+                        ),
+                    ],
+                    onChanged: widget.isProcessing
+                        ? null
+                        : (v) {
+                            if (v == null) return;
+                            final pr = AudioSpectrumLibrary.byId(v);
+                            style.spectrumPresetId = v;
+                            if (pr != null) {
+                              layer.name = 'Spectrum: ${pr.name}';
+                              style.spectrumMirror = pr.defaultMirror;
+                            }
+                            widget.onChanged();
+                          },
+                  ),
+                  const SizedBox(height: 8),
+                  if (style.spectrumSourcePath.isNotEmpty) ...[
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF06B6D4).withAlpha(22),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                            color: const Color(0xFF06B6D4).withAlpha(85)),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.audiotrack_rounded,
+                              size: 13, color: Color(0xFF22D3EE)),
+                          const SizedBox(width: 5),
+                          Expanded(
+                            child: Text(
+                              'Linked: ${p.basename(style.spectrumSourcePath)}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  fontSize: 10, color: Colors.white70),
+                            ),
+                          ),
+                          InkWell(
+                            onTap: widget.isProcessing
+                                ? null
+                                : () {
+                                    style.spectrumSourcePath = '';
+                                    widget.onChanged();
+                                  },
+                            child: const Tooltip(
+                              message: 'Switch back to Auto Timeline Audio',
+                              child: Icon(Icons.close_rounded,
+                                  size: 14, color: Colors.white60),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  Row(
+                    children: [
+                      Expanded(
+                        child: StudioColorSwatchButton(
+                          label: 'Color 1',
+                          color: ColorUtils.parseColor(style.spectrumColor1,
+                              fallback: const Color(0xFF06B6D4)),
+                          enabled: !widget.isProcessing,
+                          onColorPicked: (c) {
+                            style.spectrumColor1 = ColorUtils.toHex(c);
+                            widget.onChanged();
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: StudioColorSwatchButton(
+                          label: 'Color 2',
+                          color: ColorUtils.parseColor(style.spectrumColor2,
+                              fallback: const Color(0xFFA855F7)),
+                          enabled: !widget.isProcessing,
+                          onColorPicked: (c) {
+                            style.spectrumColor2 = ColorUtils.toHex(c);
+                            widget.onChanged();
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  _sliderRow(
+                    label: 'Bars / Density',
+                    valueText: '${style.spectrumBarCount}',
+                    value: style.spectrumBarCount.toDouble(),
+                    defaultValue: 32.0,
+                    min: 12,
+                    max: 64,
+                    divisions: 52,
+                    activeColor: const Color(0xFF06B6D4),
+                    onChangedVal: (v) {
+                      style.spectrumBarCount = v.round().clamp(12, 64);
+                      widget.onChanged();
+                    },
+                  ),
+                  _sliderRow(
+                    label: 'Audio Sensitivity (Bounce)',
+                    valueText: '${(style.spectrumSensitivity * 100).round()}%',
+                    value: style.spectrumSensitivity.clamp(0.4, 2.5),
+                    defaultValue: 1.2,
+                    min: 0.4,
+                    max: 2.5,
+                    divisions: 42,
+                    activeColor: const Color(0xFF22C55E),
+                    onChangedVal: (v) {
+                      style.spectrumSensitivity = v;
+                      widget.onChanged();
+                    },
+                  ),
+                  _sliderRow(
+                    label: 'Bar / Wave Thickness',
+                    valueText: '${style.spectrumThickness.toStringAsFixed(2)}x',
+                    value: style.spectrumThickness.clamp(0.3, 2.0),
+                    defaultValue: 1.0,
+                    min: 0.3,
+                    max: 2.0,
+                    divisions: 34,
+                    activeColor: const Color(0xFFA855F7),
+                    onChangedVal: (v) {
+                      style.spectrumThickness = v;
+                      widget.onChanged();
+                    },
+                  ),
+                  _sliderRow(
+                    label: 'Neon Glow',
+                    valueText: '${(style.spectrumGlow * 100).round()}%',
+                    value: style.spectrumGlow.clamp(0.0, 1.0),
+                    defaultValue: 0.55,
+                    min: 0.0,
+                    max: 1.0,
+                    divisions: 20,
+                    activeColor: const Color(0xFFFACC15),
+                    onChangedVal: (v) {
+                      style.spectrumGlow = v;
+                      widget.onChanged();
+                    },
+                  ),
+                  _sliderRow(
+                    label: 'Visualizer Size',
+                    valueText: '${layer.size} px',
+                    value: layer.size.toDouble().clamp(120.0, 1080.0),
+                    defaultValue: 420.0,
+                    min: 120,
+                    max: 1080,
+                    activeColor: const Color(0xFF06B6D4),
+                    onChangedVal: (v) {
+                      layer.size = v.round();
+                      widget.onChanged();
+                    },
+                  ),
+                  const SizedBox(height: 4),
+                  StudioCompactToggle(
+                    label: 'Mirror / Center Symmetry',
+                    value: style.spectrumMirror,
+                    activeColor: const Color(0xFF06B6D4),
+                    enabled: !widget.isProcessing,
+                    boxed: true,
+                    onChanged: (v) {
+                      style.spectrumMirror = v;
+                      widget.onChanged();
+                    },
+                  ),
+                ],
+              ),
+            ),
+
+          if (isShape && !style.isAudioSpectrum)
             _collapsibleCard(
               cardKey: 'layer_style',
               title: 'Shape Style — Fill & Stroke',
@@ -3878,7 +4100,346 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
               ),
             ),
 
-          if (layer.type == 'image')
+          if (layer.type == 'image' && style.isEditableSticker)
+            _collapsibleCard(
+              cardKey: 'sticker_editor',
+              title: 'Edit Sticker (Live)',
+              icon: Icons.auto_awesome_rounded,
+              accent: const Color(0xFFFACC15),
+              isActive: true,
+              onResetCard: () {
+                final base = StudioStickerLibrary.byId(style.stickerPresetId);
+                if (base != null) {
+                  setState(() {
+                    style.stickerPrimaryText = base.primaryText;
+                    style.stickerSecondaryText = base.secondaryText;
+                    style.stickerBgColor1 = base.bgColor1;
+                    style.stickerBgColor2 = base.bgColor2;
+                    style.stickerTextColor = base.textColor;
+                    style.stickerAccentColor = base.accentColor;
+                    style.stickerBorderColor = base.borderColor;
+                    style.stickerShape = base.shape;
+                    style.stickerIconKind = base.iconKind;
+                    style.stickerIsRtl = base.isRtl;
+                    layer.name = base.name;
+                    layer.size = 230;
+                    _stickerResetCounter++;
+                  });
+                  widget.onChanged();
+                }
+              },
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // Separate Box 1: Big / Main Line
+                  TextFormField(
+                    key: ValueKey(
+                        'stk_p_${layer.id}_${style.stickerPresetId}_$_stickerResetCounter'),
+                    initialValue: style.stickerPrimaryText,
+                    enabled: !widget.isProcessing,
+                    textDirection: style.stickerIsRtl
+                        ? TextDirection.rtl
+                        : TextDirection.ltr,
+                    style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white),
+                    decoration: const InputDecoration(
+                      labelText: 'Line 1 — Main Text (Big)',
+                      hintText: 'e.g. SALE, SUBSCRIBE, INSTAGRAM',
+                      isDense: true,
+                    ),
+                    onChanged: (v) {
+                      style.stickerPrimaryText = v;
+                      final clean = v.trim();
+                      if (clean.isNotEmpty) {
+                        layer.name = clean;
+                      }
+                      widget.onChanged();
+                    },
+                  ),
+                  const SizedBox(height: 7),
+                  // Separate Box 2: Small / Sub Text / @Handle
+                  TextFormField(
+                    key: ValueKey(
+                        'stk_s_${layer.id}_${style.stickerPresetId}_$_stickerResetCounter'),
+                    initialValue: style.stickerSecondaryText,
+                    enabled: !widget.isProcessing,
+                    textDirection: style.stickerIsRtl
+                        ? TextDirection.rtl
+                        : TextDirection.ltr,
+                    style: const TextStyle(fontSize: 11, color: Colors.white),
+                    decoration: const InputDecoration(
+                      labelText: 'Line 2 — Sub Text / @Handle (Small)',
+                      hintText: 'e.g. @yourname, BIG SALE, 50% OFF',
+                      isDense: true,
+                    ),
+                    onChanged: (v) {
+                      style.stickerSecondaryText = v;
+                      widget.onChanged();
+                    },
+                  ),
+                  const SizedBox(height: 9),
+                  // Background Gradient Colors
+                  Row(
+                    children: [
+                      Expanded(
+                        child: StudioColorSwatchButton(
+                          label: 'BG Color 1',
+                          color: ColorUtils.parseColor(style.stickerBgColor1,
+                              fallback: const Color(0xFFEF4444)),
+                          enabled: !widget.isProcessing,
+                          onColorPicked: (c) {
+                            style.stickerBgColor1 = ColorUtils.toHex(c);
+                            widget.onChanged();
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: StudioColorSwatchButton(
+                          label: 'BG Color 2',
+                          color: ColorUtils.parseColor(style.stickerBgColor2,
+                              fallback: const Color(0xFFB91C1C)),
+                          enabled: !widget.isProcessing,
+                          onColorPicked: (c) {
+                            style.stickerBgColor2 = ColorUtils.toHex(c);
+                            widget.onChanged();
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  // Main Text & Line 2 / Accent Colors
+                  Row(
+                    children: [
+                      Expanded(
+                        child: StudioColorSwatchButton(
+                          label: 'Text Color',
+                          color: ColorUtils.parseColor(style.stickerTextColor,
+                              fallback: Colors.white),
+                          enabled: !widget.isProcessing,
+                          onColorPicked: (c) {
+                            style.stickerTextColor = ColorUtils.toHex(c);
+                            widget.onChanged();
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: StudioColorSwatchButton(
+                          label: 'Line 2 / Accent',
+                          color: ColorUtils.parseColor(style.stickerAccentColor,
+                              fallback: const Color(0xFFFACC15)),
+                          enabled: !widget.isProcessing,
+                          onColorPicked: (c) {
+                            style.stickerAccentColor = ColorUtils.toHex(c);
+                            widget.onChanged();
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  StudioColorSwatchButton(
+                    label: 'Border / Outline Color',
+                    color: ColorUtils.parseColor(style.stickerBorderColor,
+                        fallback: Colors.white),
+                    enabled: !widget.isProcessing,
+                    onColorPicked: (c) {
+                      style.stickerBorderColor = ColorUtils.toHex(c);
+                      widget.onChanged();
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  // Shape & Icon Switchers
+                  Row(
+                    children: [
+                      Expanded(
+                        child: DropdownButtonFormField<String>(
+                          value: const [
+                            'pill',
+                            'youtube_btn',
+                            'starburst',
+                            'ribbon',
+                            'ticket',
+                            'stamp',
+                            'speech',
+                            'social_badge',
+                            'islamic_arch',
+                            'medal',
+                            'arrow_right',
+                            'arrow_down',
+                            'arrow_up',
+                            'arrow_curved',
+                            'circle_ring',
+                            'focus_box',
+                          ].contains(style.stickerShape)
+                              ? style.stickerShape
+                              : 'pill',
+                          isExpanded: true,
+                          decoration: const InputDecoration(
+                            labelText: 'Shape',
+                            isDense: true,
+                          ),
+                          items: const [
+                            DropdownMenuItem(value: 'pill', child: Text('Pill Badge')),
+                            DropdownMenuItem(value: 'youtube_btn', child: Text('YouTube Btn')),
+                            DropdownMenuItem(value: 'social_badge', child: Text('Social Card')),
+                            DropdownMenuItem(value: 'starburst', child: Text('Starburst')),
+                            DropdownMenuItem(value: 'ribbon', child: Text('Ribbon')),
+                            DropdownMenuItem(value: 'ticket', child: Text('Coupon Ticket')),
+                            DropdownMenuItem(value: 'stamp', child: Text('Stamp')),
+                            DropdownMenuItem(value: 'speech', child: Text('Speech Bubble')),
+                            DropdownMenuItem(value: 'medal', child: Text('Round Medal')),
+                            DropdownMenuItem(value: 'islamic_arch', child: Text('Islamic Arch')),
+                            DropdownMenuItem(value: 'arrow_right', child: Text('Arrow Right')),
+                            DropdownMenuItem(value: 'arrow_down', child: Text('Arrow Down')),
+                            DropdownMenuItem(value: 'arrow_up', child: Text('Arrow Up')),
+                            DropdownMenuItem(value: 'arrow_curved', child: Text('Arrow Curved')),
+                            DropdownMenuItem(value: 'circle_ring', child: Text('Circle Ring')),
+                            DropdownMenuItem(value: 'focus_box', child: Text('Focus Box')),
+                          ],
+                          onChanged: widget.isProcessing
+                              ? null
+                              : (v) {
+                                  if (v == null) return;
+                                  style.stickerShape = v;
+                                  widget.onChanged();
+                                },
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: DropdownButtonFormField<String>(
+                          value: const [
+                            'none',
+                            'play',
+                            'bell',
+                            'check',
+                            'bag',
+                            'bolt',
+                            'truck',
+                            'star',
+                            'fire',
+                            'crown',
+                            'trophy',
+                            'warning',
+                            'bulb',
+                            'heart',
+                            'cursor',
+                            'crescent',
+                            'dot_live',
+                            'phone',
+                            'camera',
+                            'music',
+                            'plane',
+                          ].contains(style.stickerIconKind)
+                              ? style.stickerIconKind
+                              : 'none',
+                          isExpanded: true,
+                          decoration: const InputDecoration(
+                            labelText: 'Icon',
+                            isDense: true,
+                          ),
+                          items: const [
+                            DropdownMenuItem(value: 'none', child: Text('No Icon')),
+                            DropdownMenuItem(value: 'play', child: Text('Play ▶')),
+                            DropdownMenuItem(value: 'bell', child: Text('Bell 🔔')),
+                            DropdownMenuItem(value: 'heart', child: Text('Heart ♥')),
+                            DropdownMenuItem(value: 'check', child: Text('Verified ✓')),
+                            DropdownMenuItem(value: 'bag', child: Text('Shop Bag')),
+                            DropdownMenuItem(value: 'bolt', child: Text('Flash ⚡')),
+                            DropdownMenuItem(value: 'fire', child: Text('Fire 🔥')),
+                            DropdownMenuItem(value: 'star', child: Text('Star ★')),
+                            DropdownMenuItem(value: 'crown', child: Text('Crown 👑')),
+                            DropdownMenuItem(value: 'trophy', child: Text('Trophy 🏆')),
+                            DropdownMenuItem(value: 'truck', child: Text('Delivery')),
+                            DropdownMenuItem(value: 'camera', child: Text('Instagram')),
+                            DropdownMenuItem(value: 'music', child: Text('TikTok')),
+                            DropdownMenuItem(value: 'phone', child: Text('WhatsApp')),
+                            DropdownMenuItem(value: 'plane', child: Text('Telegram')),
+                            DropdownMenuItem(value: 'dot_live', child: Text('Live Dot')),
+                            DropdownMenuItem(value: 'warning', child: Text('Warning')),
+                            DropdownMenuItem(value: 'bulb', child: Text('Idea Tip')),
+                            DropdownMenuItem(value: 'cursor', child: Text('Click')),
+                            DropdownMenuItem(value: 'crescent', child: Text('Crescent ☪')),
+                          ],
+                          onChanged: widget.isProcessing
+                              ? null
+                              : (v) {
+                                  if (v == null) return;
+                                  style.stickerIconKind = v;
+                                  widget.onChanged();
+                                },
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  StudioCompactToggle(
+                    label: 'Urdu / Right-to-Left (RTL)',
+                    value: style.stickerIsRtl,
+                    activeColor: const Color(0xFFFACC15),
+                    enabled: !widget.isProcessing,
+                    boxed: true,
+                    onChanged: (v) {
+                      style.stickerIsRtl = v;
+                      widget.onChanged();
+                    },
+                  ),
+                  const SizedBox(height: 6),
+                  _sliderRow(
+                    label: 'Sticker Size',
+                    valueText: '${layer.size} px',
+                    value: layer.size.toDouble().clamp(60.0, 900.0),
+                    defaultValue: 230.0,
+                    min: 60,
+                    max: 900,
+                    activeColor: const Color(0xFFFACC15),
+                    onChangedVal: (v) {
+                      layer.size = v.round();
+                      widget.onChanged();
+                    },
+                  ),
+                  const SizedBox(height: 4),
+                  OutlinedButton.icon(
+                    onPressed: widget.isProcessing
+                        ? null
+                        : () {
+                            final base = StudioStickerLibrary.byId(
+                                style.stickerPresetId);
+                            if (base != null) {
+                              setState(() {
+                                style.stickerPrimaryText = base.primaryText;
+                                style.stickerSecondaryText = base.secondaryText;
+                                style.stickerBgColor1 = base.bgColor1;
+                                style.stickerBgColor2 = base.bgColor2;
+                                style.stickerTextColor = base.textColor;
+                                style.stickerAccentColor = base.accentColor;
+                                style.stickerBorderColor = base.borderColor;
+                                style.stickerShape = base.shape;
+                                style.stickerIconKind = base.iconKind;
+                                style.stickerIsRtl = base.isRtl;
+                                layer.name = base.name;
+                                layer.size = 230;
+                                _stickerResetCounter++;
+                              });
+                              widget.onChanged();
+                            }
+                          },
+                    icon: const Icon(Icons.refresh_rounded, size: 13.5),
+                    label: const Text(
+                      'Reset Sticker to Original',
+                      style: TextStyle(fontSize: 10.5),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+          if (layer.type == 'image' && !style.isEditableSticker)
             _collapsibleCard(
               cardKey: 'layer_style',
               title: 'Image / Logo (${layer.name})',

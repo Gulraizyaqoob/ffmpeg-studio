@@ -19,6 +19,9 @@ class StickersStudioCard extends StatefulWidget {
     String pngPath, {
     required String label,
     required String animMode,
+    StudioStickerPreset? stickerPreset,
+    String? customPrimaryText,
+    String? customSecondaryText,
   }) onStickerReady;
 
   const StickersStudioCard({
@@ -35,6 +38,7 @@ class StickersStudioCard extends StatefulWidget {
 class _StickersStudioCardState extends State<StickersStudioCard> {
   final TextEditingController _searchCtrl = TextEditingController();
   final TextEditingController _customTextCtrl = TextEditingController();
+  final TextEditingController _customSubTextCtrl = TextEditingController();
   String _selectedCat = 'all';
   String _animMode = 'pop'; // 'pop' | 'pulse' | 'slide' | 'none'
   bool _onlineIconsMode = false;
@@ -46,6 +50,7 @@ class _StickersStudioCardState extends State<StickersStudioCard> {
   void dispose() {
     _searchCtrl.dispose();
     _customTextCtrl.dispose();
+    _customSubTextCtrl.dispose();
     super.dispose();
   }
 
@@ -54,19 +59,24 @@ class _StickersStudioCardState extends State<StickersStudioCard> {
     widget.onStatusUpdate(true, 'Rendering HD sticker: ${preset.name}...', 0.35);
     try {
       final customTxt = _customTextCtrl.text.trim();
+      final customSub = _customSubTextCtrl.text.trim();
       final pngPath = await StickerRenderer.renderStickerToPngFile(
         preset,
         customText: customTxt.isNotEmpty ? customTxt : null,
+        customSubText: customSub.isNotEmpty ? customSub : null,
       );
       if (!mounted) return;
       await widget.onStickerReady(
         pngPath,
         label: customTxt.isNotEmpty ? customTxt : preset.name,
         animMode: _animMode,
+        stickerPreset: preset,
+        customPrimaryText: customTxt.isNotEmpty ? customTxt : null,
+        customSecondaryText: customSub.isNotEmpty ? customSub : null,
       );
       widget.onStatusUpdate(
         false,
-        'Sticker added to Timeline (V2): ${preset.name}',
+        'Editable Sticker added on V2: ${preset.name} (Edit text & colors in Props!)',
         1.0,
       );
     } catch (e) {
@@ -454,18 +464,37 @@ class _StickersStudioCardState extends State<StickersStudioCard> {
 
         if (!_onlineIconsMode) ...[
           const SizedBox(height: 5),
-          // Optional Custom Text Override
-          TextField(
-            controller: _customTextCtrl,
-            style: const TextStyle(fontSize: 10.5),
-            decoration: const InputDecoration(
-              isDense: true,
-              hintText: 'Optional custom sticker text (leave empty for default)',
-              prefixIcon: Icon(Icons.edit_rounded, size: 12.5),
-              prefixIconConstraints:
-                  BoxConstraints(minWidth: 24, minHeight: 24),
-            ),
-            onChanged: (_) => setState(() {}),
+          // Optional Custom Line 1 & Line 2 Text Overrides (also live-editable in Props!)
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _customTextCtrl,
+                  style: const TextStyle(fontSize: 10.5),
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    hintText: 'Line 1 (Main text)',
+                    contentPadding:
+                        EdgeInsets.symmetric(horizontal: 7, vertical: 6),
+                  ),
+                  onChanged: (_) => setState(() {}),
+                ),
+              ),
+              const SizedBox(width: 4),
+              Expanded(
+                child: TextField(
+                  controller: _customSubTextCtrl,
+                  style: const TextStyle(fontSize: 10.5),
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    hintText: 'Line 2 (@handle / sub)',
+                    contentPadding:
+                        EdgeInsets.symmetric(horizontal: 7, vertical: 6),
+                  ),
+                  onChanged: (_) => setState(() {}),
+                ),
+              ),
+            ],
           ),
           const SizedBox(height: 6),
 

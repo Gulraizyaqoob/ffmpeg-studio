@@ -167,6 +167,30 @@ class LayerStyle {
   String tickerPosition; // 'bottom' | 'top' | 'custom'
   String tickerSeparator; // Separator between repeated ticker loops
 
+  // Live-Editable Vector Sticker Properties (Properties Panel + Live Preview + Export)
+  String stickerPresetId; // Non-empty when image layer is a live-editable Vector Sticker
+  String stickerPrimaryText; // Line 1 (Big text, e.g. 'Instagram', 'SALE NOW')
+  String stickerSecondaryText; // Line 2 (Small sub-text, e.g. '@YourHandle', 'BIG OFFER')
+  String stickerBgColor1;
+  String stickerBgColor2;
+  String stickerTextColor;
+  String stickerAccentColor;
+  String stickerBorderColor;
+  String stickerShape;
+  String stickerIconKind;
+  bool stickerIsRtl;
+
+  // Audio-Reactive Spectrum Visualizer Properties (Audio Tab + Live Preview + Export)
+  String spectrumPresetId; // Non-empty when shape layer is a live Audio Spectrum Visualizer
+  String spectrumSourcePath; // Empty = Auto-link to V1/A1/A2 timeline audio, or specific file
+  String spectrumColor1;
+  String spectrumColor2;
+  int spectrumBarCount; // 16..64
+  double spectrumSensitivity; // 0.4..2.5
+  double spectrumThickness; // 0.3..2.0
+  double spectrumGlow; // 0.0..1.0
+  bool spectrumMirror;
+
   LayerStyle({
     this.scale = 1.0,
     this.rotation = 0.0,
@@ -208,10 +232,34 @@ class LayerStyle {
     this.tickerHeight = 74.0,
     this.tickerPosition = 'bottom',
     this.tickerSeparator = '   ✦   ',
+    this.stickerPresetId = '',
+    this.stickerPrimaryText = '',
+    this.stickerSecondaryText = '',
+    this.stickerBgColor1 = '#EF4444',
+    this.stickerBgColor2 = '#B91C1C',
+    this.stickerTextColor = '#FFFFFF',
+    this.stickerAccentColor = '#FACC15',
+    this.stickerBorderColor = '#FFFFFF',
+    this.stickerShape = 'pill',
+    this.stickerIconKind = 'none',
+    this.stickerIsRtl = false,
+    this.spectrumPresetId = '',
+    this.spectrumSourcePath = '',
+    this.spectrumColor1 = '#06B6D4',
+    this.spectrumColor2 = '#A855F7',
+    this.spectrumBarCount = 32,
+    this.spectrumSensitivity = 1.15,
+    this.spectrumThickness = 1.0,
+    this.spectrumGlow = 0.55,
+    this.spectrumMirror = true,
   });
 
   bool get hasMotionPreset =>
       tickerEnabled || (textAnimId.isNotEmpty && textAnimId != 'none');
+
+  bool get isEditableSticker => stickerPresetId.isNotEmpty;
+
+  bool get isAudioSpectrum => spectrumPresetId.isNotEmpty;
 
   LayerStyle copy() => LayerStyle(
         scale: scale,
@@ -254,6 +302,26 @@ class LayerStyle {
         tickerHeight: tickerHeight,
         tickerPosition: tickerPosition,
         tickerSeparator: tickerSeparator,
+        stickerPresetId: stickerPresetId,
+        stickerPrimaryText: stickerPrimaryText,
+        stickerSecondaryText: stickerSecondaryText,
+        stickerBgColor1: stickerBgColor1,
+        stickerBgColor2: stickerBgColor2,
+        stickerTextColor: stickerTextColor,
+        stickerAccentColor: stickerAccentColor,
+        stickerBorderColor: stickerBorderColor,
+        stickerShape: stickerShape,
+        stickerIconKind: stickerIconKind,
+        stickerIsRtl: stickerIsRtl,
+        spectrumPresetId: spectrumPresetId,
+        spectrumSourcePath: spectrumSourcePath,
+        spectrumColor1: spectrumColor1,
+        spectrumColor2: spectrumColor2,
+        spectrumBarCount: spectrumBarCount,
+        spectrumSensitivity: spectrumSensitivity,
+        spectrumThickness: spectrumThickness,
+        spectrumGlow: spectrumGlow,
+        spectrumMirror: spectrumMirror,
       );
 
   JsonMap toJson() => {
@@ -297,6 +365,26 @@ class LayerStyle {
         'tickerHeight': tickerHeight,
         'tickerPosition': tickerPosition,
         'tickerSeparator': tickerSeparator,
+        'stickerPresetId': stickerPresetId,
+        'stickerPrimaryText': stickerPrimaryText,
+        'stickerSecondaryText': stickerSecondaryText,
+        'stickerBgColor1': stickerBgColor1,
+        'stickerBgColor2': stickerBgColor2,
+        'stickerTextColor': stickerTextColor,
+        'stickerAccentColor': stickerAccentColor,
+        'stickerBorderColor': stickerBorderColor,
+        'stickerShape': stickerShape,
+        'stickerIconKind': stickerIconKind,
+        'stickerIsRtl': stickerIsRtl,
+        'spectrumPresetId': spectrumPresetId,
+        'spectrumSourcePath': spectrumSourcePath,
+        'spectrumColor1': spectrumColor1,
+        'spectrumColor2': spectrumColor2,
+        'spectrumBarCount': spectrumBarCount,
+        'spectrumSensitivity': spectrumSensitivity,
+        'spectrumThickness': spectrumThickness,
+        'spectrumGlow': spectrumGlow,
+        'spectrumMirror': spectrumMirror,
       };
 
   factory LayerStyle.fromJson(JsonMap j) => LayerStyle(
@@ -340,6 +428,28 @@ class LayerStyle {
         tickerHeight: (j['tickerHeight'] ?? 74.0).toDouble(),
         tickerPosition: (j['tickerPosition'] ?? 'bottom').toString(),
         tickerSeparator: (j['tickerSeparator'] ?? '   ✦   ').toString(),
+        stickerPresetId: (j['stickerPresetId'] ?? '').toString(),
+        stickerPrimaryText: (j['stickerPrimaryText'] ?? '').toString(),
+        stickerSecondaryText: (j['stickerSecondaryText'] ?? '').toString(),
+        stickerBgColor1: (j['stickerBgColor1'] ?? '#EF4444').toString(),
+        stickerBgColor2: (j['stickerBgColor2'] ?? '#B91C1C').toString(),
+        stickerTextColor: (j['stickerTextColor'] ?? '#FFFFFF').toString(),
+        stickerAccentColor: (j['stickerAccentColor'] ?? '#FACC15').toString(),
+        stickerBorderColor: (j['stickerBorderColor'] ?? '#FFFFFF').toString(),
+        stickerShape: (j['stickerShape'] ?? 'pill').toString(),
+        stickerIconKind: (j['stickerIconKind'] ?? 'none').toString(),
+        stickerIsRtl: j['stickerIsRtl'] == true,
+        spectrumPresetId: (j['spectrumPresetId'] ?? '').toString(),
+        spectrumSourcePath: (j['spectrumSourcePath'] ?? '').toString(),
+        spectrumColor1: (j['spectrumColor1'] ?? '#06B6D4').toString(),
+        spectrumColor2: (j['spectrumColor2'] ?? '#A855F7').toString(),
+        spectrumBarCount: (j['spectrumBarCount'] is num)
+            ? (j['spectrumBarCount'] as num).round().clamp(12, 64)
+            : 32,
+        spectrumSensitivity: (j['spectrumSensitivity'] ?? 1.15).toDouble(),
+        spectrumThickness: (j['spectrumThickness'] ?? 1.0).toDouble(),
+        spectrumGlow: (j['spectrumGlow'] ?? 0.55).toDouble(),
+        spectrumMirror: j['spectrumMirror'] ?? true,
       );
 }
 
@@ -792,6 +902,8 @@ class ProjectSnapshot {
   final double filmGrain;
   final double softGlow;
   final double rgbSplit;
+  final String activeVideoEffect;
+  final double videoEffectIntensity;
   final String selectedColorPreset;
   final String? customLutPath;
   final String? selectedBuiltInLutId;
@@ -828,6 +940,8 @@ class ProjectSnapshot {
     this.filmGrain = 0.0,
     this.softGlow = 0.0,
     this.rgbSplit = 0.0,
+    this.activeVideoEffect = 'none',
+    this.videoEffectIntensity = 0.80,
     this.selectedColorPreset = 'Default (Reset)',
     this.customLutPath,
     this.selectedBuiltInLutId,
@@ -873,6 +987,8 @@ class ProjectSnapshot {
         'fg': filmGrain,
         'sg': softGlow,
         'rgb': rgbSplit,
+        'vfx': activeVideoEffect,
+        'vfxi': videoEffectIntensity,
         'cp': selectedColorPreset,
         'lut': customLutPath,
         'blut': selectedBuiltInLutId,
@@ -979,6 +1095,8 @@ class ProjectFileService {
     double filmGrain = 0.0,
     double softGlow = 0.0,
     double rgbSplit = 0.0,
+    String activeVideoEffect = 'none',
+    double videoEffectIntensity = 0.80,
     String selectedColorPreset = 'Default (Reset)',
     String? customLutPath,
     String? selectedBuiltInLutId,
@@ -1022,6 +1140,8 @@ class ProjectFileService {
         'filmGrain': filmGrain,
         'softGlow': softGlow,
         'rgbSplit': rgbSplit,
+        'activeVideoEffect': activeVideoEffect,
+        'videoEffectIntensity': videoEffectIntensity,
         'selectedColorPreset': selectedColorPreset,
         'customLutPath': customLutPath,
         'selectedBuiltInLutId': selectedBuiltInLutId,
@@ -1160,6 +1280,10 @@ class ProjectFileService {
       'filmGrain': (colorMap['filmGrain'] ?? 0.0).toDouble(),
       'softGlow': (colorMap['softGlow'] ?? 0.0).toDouble(),
       'rgbSplit': (colorMap['rgbSplit'] ?? 0.0).toDouble(),
+      'activeVideoEffect':
+          (colorMap['activeVideoEffect'] ?? 'none').toString(),
+      'videoEffectIntensity':
+          (colorMap['videoEffectIntensity'] ?? 0.80).toDouble(),
       'selectedColorPreset':
           (colorMap['selectedColorPreset'] ?? 'Default (Reset)').toString(),
       'customLutPath': colorMap['customLutPath']?.toString(),

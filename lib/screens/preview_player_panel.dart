@@ -561,6 +561,22 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                       ?.maskY ??
                                                                   0.5;
 
+                                                          final activeVfx = !_colorBeforeAfter
+                                                              ? VideoEffectLibrary.byId(_activeVideoEffect)
+                                                              : null;
+                                                          final vfxK = activeVfx != null
+                                                              ? _videoEffectIntensity.clamp(0.0, 1.0)
+                                                              : 0.0;
+                                                          final shakeDx = (activeVfx != null && activeVfx.shake > 0.02)
+                                                              ? (math.sin(liveSec * 13.0) * canvasW * 0.012 * activeVfx.shake * vfxK)
+                                                              : 0.0;
+                                                          final shakeDy = (activeVfx != null && activeVfx.shake > 0.02)
+                                                              ? (math.cos(liveSec * 17.0) * canvasH * 0.012 * activeVfx.shake * vfxK)
+                                                              : 0.0;
+                                                          final shakeScale = (activeVfx != null && activeVfx.shake > 0.02)
+                                                              ? (1.0 + 0.045 * activeVfx.shake * vfxK)
+                                                              : 1.0;
+
                                                           return Stack(
                                                             fit:
                                                                 StackFit.expand,
@@ -571,8 +587,9 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                 child: Transform
                                                                     .translate(
                                                                   offset: Offset(
-                                                                    dx,
+                                                                    dx + shakeDx,
                                                                     dy +
+                                                                        shakeDy +
                                                                         (_cinematicBarsEnabled
                                                                             ? canvasH *
                                                                                 _cinematicBarsRatio.clamp(0.04, 0.22) *
@@ -587,7 +604,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                     child: Transform
                                                                         .scale(
                                                                       scale:
-                                                                          clipScale,
+                                                                          clipScale * shakeScale,
                                                                       child: _applyLiveEffects(
                                                                         fx: activeFx,
                                                                         blurSigma:
@@ -677,72 +694,152 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                   (_colorVignette > 0.01 ||
                                                                       _softGlow > 0.02 ||
                                                                       _rgbSplit > 0.02 ||
-                                                                      _filmGrain > 0.02))
-                                                                Positioned(
-                                                                  left: _colorSplitScreen
-                                                                      ? canvasW * _colorSplitPos.clamp(0.05, 0.95)
-                                                                      : 0,
-                                                                  top: 0,
-                                                                  right: 0,
-                                                                  bottom: 0,
-                                                                  child: IgnorePointer(
-                                                                    child: ClipRect(
-                                                                      child: Stack(
-                                                                        fit: StackFit.expand,
-                                                                        children: [
-                                                                          if (_softGlow > 0.02)
-                                                                            DecoratedBox(
-                                                                              decoration: BoxDecoration(
-                                                                                gradient: RadialGradient(
-                                                                                  radius: 0.95,
-                                                                                  colors: [
-                                                                                    Colors.white.withOpacity((_softGlow * 0.24).clamp(0.0, 0.28)),
-                                                                                    const Color(0xFFFFF7ED).withOpacity((_softGlow * 0.10).clamp(0.0, 0.12)),
-                                                                                    Colors.transparent,
-                                                                                  ],
-                                                                                  stops: const [0.0, 0.55, 1.0],
+                                                                      _filmGrain > 0.02 ||
+                                                                      activeVfx != null))
+                                                                () {
+                                                                  final effGlow = (_softGlow + ((activeVfx?.glow ?? 0.0) * vfxK)).clamp(0.0, 1.0);
+                                                                  final effGlowCol = activeVfx != null && activeVfx.glow > 0.02
+                                                                      ? activeVfx.glowColor
+                                                                      : Colors.white;
+                                                                  final effRgb = (_rgbSplit + ((activeVfx?.rgbSplit ?? 0.0) * vfxK)).clamp(0.0, 1.0);
+                                                                  final effGrain = (_filmGrain + ((activeVfx?.grain ?? 0.0) * vfxK)).clamp(0.0, 1.0);
+                                                                  final effVignette = (_colorVignette + ((activeVfx?.vignette ?? 0.0) * vfxK)).clamp(0.0, 1.0);
+                                                                  final effBlurAll = (activeVfx?.blurAll ?? 0.0) * vfxK;
+                                                                  final effTiltShift = (activeVfx?.tiltShift ?? 0.0) * vfxK;
+                                                                  final effEdgeBlur = (activeVfx?.edgeBlur ?? 0.0) * vfxK;
+                                                                  return Positioned(
+                                                                    left: _colorSplitScreen
+                                                                        ? canvasW * _colorSplitPos.clamp(0.05, 0.95)
+                                                                        : 0,
+                                                                    top: 0,
+                                                                    right: 0,
+                                                                    bottom: 0,
+                                                                    child: IgnorePointer(
+                                                                      child: ClipRect(
+                                                                        child: Stack(
+                                                                          fit: StackFit.expand,
+                                                                          children: [
+                                                                            if (effBlurAll > 0.02)
+                                                                              BackdropFilter(
+                                                                                filter: ui.ImageFilter.blur(
+                                                                                  sigmaX: (effBlurAll * 5.0).clamp(0.4, 7.0),
+                                                                                  sigmaY: (effBlurAll * 5.0).clamp(0.4, 7.0),
+                                                                                ),
+                                                                                child: const SizedBox.expand(),
+                                                                              ),
+                                                                            if (effTiltShift > 0.02) ...[
+                                                                              Positioned(
+                                                                                top: 0,
+                                                                                left: 0,
+                                                                                right: 0,
+                                                                                height: canvasH * 0.25,
+                                                                                child: ClipRect(
+                                                                                  child: BackdropFilter(
+                                                                                    filter: ui.ImageFilter.blur(
+                                                                                      sigmaX: (effTiltShift * 6.5).clamp(0.8, 9.0),
+                                                                                      sigmaY: (effTiltShift * 6.5).clamp(0.8, 9.0),
+                                                                                    ),
+                                                                                    child: const SizedBox.expand(),
+                                                                                  ),
                                                                                 ),
                                                                               ),
-                                                                            ),
-                                                                          if (_rgbSplit > 0.02)
-                                                                            DecoratedBox(
-                                                                              decoration: BoxDecoration(
-                                                                                gradient: LinearGradient(
-                                                                                  colors: [
-                                                                                    Colors.redAccent.withOpacity((_rgbSplit * 0.16).clamp(0.0, 0.20)),
-                                                                                    Colors.transparent,
-                                                                                    Colors.transparent,
-                                                                                    const Color(0xFF06B6D4).withOpacity((_rgbSplit * 0.16).clamp(0.0, 0.20)),
-                                                                                  ],
-                                                                                  stops: const [0.0, 0.12, 0.88, 1.0],
+                                                                              Positioned(
+                                                                                bottom: 0,
+                                                                                left: 0,
+                                                                                right: 0,
+                                                                                height: canvasH * 0.25,
+                                                                                child: ClipRect(
+                                                                                  child: BackdropFilter(
+                                                                                    filter: ui.ImageFilter.blur(
+                                                                                      sigmaX: (effTiltShift * 6.5).clamp(0.8, 9.0),
+                                                                                      sigmaY: (effTiltShift * 6.5).clamp(0.8, 9.0),
+                                                                                    ),
+                                                                                    child: const SizedBox.expand(),
+                                                                                  ),
                                                                                 ),
                                                                               ),
-                                                                            ),
-                                                                          if (_filmGrain > 0.02)
-                                                                            CustomPaint(
-                                                                              painter: _FilmGrainPainter(
-                                                                                intensity: _filmGrain,
-                                                                                seed: (livePos.inMilliseconds ~/ 60),
-                                                                              ),
-                                                                            ),
-                                                                          if (_colorVignette > 0.01)
-                                                                            DecoratedBox(
-                                                                              decoration: BoxDecoration(
-                                                                                gradient: RadialGradient(
-                                                                                  radius: (1.05 - _colorVignette * 0.35).clamp(0.55, 1.05),
-                                                                                  colors: [
-                                                                                    Colors.transparent,
-                                                                                    Colors.black.withOpacity((_colorVignette * 0.85).clamp(0.0, 0.90)),
-                                                                                  ],
-                                                                                  stops: const [0.48, 1.0],
+                                                                            ],
+                                                                            if (effEdgeBlur > 0.02)
+                                                                              BackdropFilter(
+                                                                                filter: ui.ImageFilter.blur(
+                                                                                  sigmaX: (effEdgeBlur * 2.2).clamp(0.3, 3.5),
+                                                                                  sigmaY: (effEdgeBlur * 2.2).clamp(0.3, 3.5),
+                                                                                ),
+                                                                                child: DecoratedBox(
+                                                                                  decoration: BoxDecoration(
+                                                                                    gradient: RadialGradient(
+                                                                                      radius: 0.92,
+                                                                                      colors: [
+                                                                                        Colors.transparent,
+                                                                                        Colors.white.withOpacity((effEdgeBlur * 0.14).clamp(0.0, 0.18)),
+                                                                                      ],
+                                                                                      stops: const [0.55, 1.0],
+                                                                                    ),
+                                                                                  ),
                                                                                 ),
                                                                               ),
-                                                                            ),
-                                                                        ],
+                                                                            if (effGlow > 0.02)
+                                                                              DecoratedBox(
+                                                                                decoration: BoxDecoration(
+                                                                                  gradient: RadialGradient(
+                                                                                    radius: 0.95,
+                                                                                    colors: [
+                                                                                      effGlowCol.withOpacity((effGlow * 0.24).clamp(0.0, 0.30)),
+                                                                                      effGlowCol.withOpacity((effGlow * 0.10).clamp(0.0, 0.14)),
+                                                                                      Colors.transparent,
+                                                                                    ],
+                                                                                    stops: const [0.0, 0.55, 1.0],
+                                                                                  ),
+                                                                                ),
+                                                                              ),
+                                                                            if (effRgb > 0.02)
+                                                                              DecoratedBox(
+                                                                                decoration: BoxDecoration(
+                                                                                  gradient: LinearGradient(
+                                                                                    colors: [
+                                                                                      Colors.redAccent.withOpacity((effRgb * 0.18).clamp(0.0, 0.24)),
+                                                                                      Colors.transparent,
+                                                                                      Colors.transparent,
+                                                                                      const Color(0xFF06B6D4).withOpacity((effRgb * 0.18).clamp(0.0, 0.24)),
+                                                                                    ],
+                                                                                    stops: const [0.0, 0.14, 0.86, 1.0],
+                                                                                  ),
+                                                                                ),
+                                                                              ),
+                                                                            if (activeVfx != null)
+                                                                              CustomPaint(
+                                                                                painter: _VideoEffectOverlayPainter(
+                                                                                  effect: activeVfx,
+                                                                                  intensity: vfxK,
+                                                                                  seed: (livePos.inMilliseconds ~/ 70),
+                                                                                ),
+                                                                              ),
+                                                                            if (effGrain > 0.02)
+                                                                              CustomPaint(
+                                                                                painter: _FilmGrainPainter(
+                                                                                  intensity: effGrain,
+                                                                                  seed: (livePos.inMilliseconds ~/ 60),
+                                                                                ),
+                                                                              ),
+                                                                            if (effVignette > 0.01)
+                                                                              DecoratedBox(
+                                                                                decoration: BoxDecoration(
+                                                                                  gradient: RadialGradient(
+                                                                                    radius: (1.05 - effVignette * 0.35).clamp(0.55, 1.05),
+                                                                                    colors: [
+                                                                                      Colors.transparent,
+                                                                                      Colors.black.withOpacity((effVignette * 0.85).clamp(0.0, 0.90)),
+                                                                                    ],
+                                                                                    stops: const [0.48, 1.0],
+                                                                                  ),
+                                                                                ),
+                                                                              ),
+                                                                          ],
+                                                                        ),
                                                                       ),
                                                                     ),
-                                                                  ),
-                                                                ),
+                                                                  );
+                                                                }(),
                                                               if (_cinematicBarsEnabled &&
                                                                   _cinematicBarsRatio > 0.01) ...[
                                                                 Positioned(
@@ -1241,11 +1338,17 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                         ? SizedBox(
                                                                                             width: canvasW,
                                                                                             height: canvasH,
-                                                                                            child: Image.file(
-                                                                                              File(layer.content),
-                                                                                              fit: BoxFit.contain,
-                                                                                              filterQuality: FilterQuality.medium,
-                                                                                            ),
+                                                                                            child: lStyle.isEditableSticker
+                                                                                                ? CustomPaint(
+                                                                                                    painter: EditableStickerPreviewPainter(
+                                                                                                      style: lStyle,
+                                                                                                    ),
+                                                                                                  )
+                                                                                                : Image.file(
+                                                                                                    File(layer.content),
+                                                                                                    fit: BoxFit.contain,
+                                                                                                    filterQuality: FilterQuality.medium,
+                                                                                                  ),
                                                                                           )
                                                                                         : layer.type == 'video'
                                                                                             ? () {
