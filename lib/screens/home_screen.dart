@@ -23,6 +23,7 @@ import '../services/audio_studio_service.dart';
 import '../services/audio_cue_analyzer_service.dart';
 import '../services/rule_book_service.dart';
 import '../services/agent_router_service.dart';
+import '../services/style_trainer_service.dart';
 import '../services/text_motion_engine.dart';
 import '../services/sticker_renderer.dart';
 import '../services/audio_spectrum_service.dart';
@@ -47,6 +48,8 @@ import '../widgets/pro_studio_panel.dart';
 import '../widgets/audio_studio_panel.dart';
 import '../widgets/transcription_engine_settings_card.dart';
 import '../widgets/rule_book_skills_card.dart';
+import '../widgets/learning_mode_panel.dart';
+import '../widgets/flag_frame_dialog.dart';
 import '../widgets/online_ai_video_card.dart';
 import '../widgets/hyperframes_card.dart';
 import '../widgets/sfx_studio_card.dart';
@@ -3978,6 +3981,7 @@ class _HomeScreenState extends State<HomeScreen>
     AudioStudioService.stopMicRecording();
     AudioCueAnalyzerService.cancelActiveTask();
     AgentRouterService.cancelActiveTask();
+    StyleTrainerService.cancelActiveTask();
     OnlineAiVideoService.cancelActiveGeneration();
     _autosaveTimer?.cancel();
     _statusAutoHideTimer?.cancel();
@@ -14839,6 +14843,7 @@ class _HomeScreenState extends State<HomeScreen>
     AudioStudioService.stopMicRecording();
     AudioCueAnalyzerService.cancelActiveTask();
     AgentRouterService.cancelActiveTask();
+    StyleTrainerService.cancelActiveTask();
     OnlineAiVideoService.cancelActiveGeneration();
     StudioFontManager.cancelFontDownload();
     if (_isCancellingTask) {
@@ -20079,6 +20084,22 @@ class _HomeScreenState extends State<HomeScreen>
                 _showStatusCard = true;
               }),
               onRuleBookChanged: () => setState(() {}),
+            ),
+            const SizedBox(height: 8),
+            LearningModePanel(
+              isProcessing: _isAnyBusy,
+              whisperModel: _whisperModel,
+              whisperLanguage: _whisperLang,
+              onStatusUpdate: (busy, status, prog) {
+                setState(() {
+                  _isProcessing = busy;
+                  _statusMessage = status;
+                  _progress = prog;
+                  _showStatusCard = true;
+                });
+                _syncSpinner();
+              },
+              onRuleBookTrained: () => setState(() {}),
             ),
             const SizedBox(height: 8),
             HyperFramesCard(

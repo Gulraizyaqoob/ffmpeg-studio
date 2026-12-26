@@ -1846,6 +1846,84 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                     ),
                                                   ),
                                                 ),
+                                                const SizedBox(width: 4),
+                                                Tooltip(
+                                                  message:
+                                                      'Flag Frame to AI — Capture current frame PNG & patch this segment',
+                                                  child: InkWell(
+                                                    onTap: (_isAnyBusy ||
+                                                            _activePreviewClip ==
+                                                                null)
+                                                        ? null
+                                                        : _handleFlagFrameToAi,
+                                                    borderRadius:
+                                                        BorderRadius.circular(5),
+                                                    child: Container(
+                                                      padding: const EdgeInsets
+                                                          .symmetric(
+                                                          horizontal: 6,
+                                                          vertical: 3),
+                                                      decoration: BoxDecoration(
+                                                        color: const Color(
+                                                                0xFFEA580C)
+                                                            .withValues(
+                                                                alpha: (_isAnyBusy ||
+                                                                        _activePreviewClip ==
+                                                                            null)
+                                                                    ? 0.12
+                                                                    : 0.25),
+                                                        borderRadius:
+                                                            BorderRadius
+                                                                .circular(5),
+                                                        border: Border.all(
+                                                          color: const Color(
+                                                                  0xFFF97316)
+                                                              .withValues(
+                                                                  alpha: (_isAnyBusy ||
+                                                                          _activePreviewClip ==
+                                                                              null)
+                                                                      ? 0.20
+                                                                      : 0.65),
+                                                        ),
+                                                      ),
+                                                      child: Row(
+                                                        mainAxisSize:
+                                                            MainAxisSize.min,
+                                                        children: [
+                                                          Icon(
+                                                            Icons.flag_rounded,
+                                                            size: 13,
+                                                            color: (_isAnyBusy ||
+                                                                    _activePreviewClip ==
+                                                                        null)
+                                                                ? Colors.white30
+                                                                : const Color(
+                                                                    0xFFFDBA74),
+                                                          ),
+                                                          const SizedBox(
+                                                              width: 3),
+                                                          Text(
+                                                            'Flag AI',
+                                                            style: TextStyle(
+                                                              fontSize: 10,
+                                                              fontWeight:
+                                                                  FontWeight
+                                                                      .w700,
+                                                              color: (_isAnyBusy ||
+                                                                      _activePreviewClip ==
+                                                                          null)
+                                                                  ? Colors
+                                                                      .white30
+                                                                  : const Color(
+                                                                      0xFFFDBA74),
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 2),
                                                 IconButton(
                                                   visualDensity:
                                                       VisualDensity.compact,
@@ -2553,6 +2631,124 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
         ),
       ),
     );
+  }
+
+  /// Human-in-the-loop "Flag Frame to AI":
+  /// Captures exact current preview frame as PNG + timestamp, opens FlagFrameDialog,
+  /// patches ONLY that segment via FFmpeg, and optionally saves a permanent Rule Book rule.
+  Future<void> _handleFlagFrameToAi() async {
+    if (_isAnyBusy) return;
+    final timelineSec = _currentSec;
+    final clip = _clipAtTime(timelineSec) ?? _activePreviewClip;
+    if (clip == null || !File(clip.path).existsSync()) {
+      _setStatus('Load a video clip on the timeline before flagging a frame.');
+      return;
+    }
+
+    if (_isPlaying) {
+      await _togglePlayPause();
+    }
+
+    final sp = clip.speed > 0.05 ? clip.speed : 1.0;
+    final localSec = ((timelineSec - clip.startSec) * sp)
+        .clamp(0.0, math.max<double>(0.1, clip.durationSec))
+        .toDouble();
+
+    setState(() {
+      _isProcessing = true;
+      _progress = 0.12;
+      _statusMessage =
+          'Capturing exact PNG frame at ${timelineSec.toStringAsFixed(2)}s...';
+      _showStatusCard = true;
+    });
+    _syncSpinner();
+
+    String pngPath;
+    try {
+      pngPath = await StyleTrainerService.captureExactFramePng(
+        videoPath: clip.path,
+        localSec: localSec,
+      );
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _isProcessing = false;
+          _statusMessage = 'Frame capture failed: $e';
+        });
+        _syncSpinner();
+      }
+      return;
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _isProcessing = false;
+      _progress = 0.0;
+    });
+    _syncSpinner();
+
+    final feedback = await FlagFrameDialog.show(
+      context,
+      framePngPath: pngPath,
+      timelineSec: timelineSec,
+      localClipSec: localSec,
+      clipName: clip.name,
+    );
+    if (feedback == null || !mounted) return;
+
+    setState(() {
+      _isProcessing = true;
+      _progress = 0.08;
+      _statusMessage = 'Sending flagged frame & reason to AI Agent...';
+      _showStatusCard = true;
+    });
+    _syncSpinner();
+
+    try {
+      final res = await StyleTrainerService.analyzeAndPatchFlaggedFrame(
+        videoPath: clip.path,
+        clipDurationSec: clip.durationSec,
+        localTimestampSec: localSec,
+        framePngPath: pngPath,
+        whatToFix: feedback.whatToFix,
+        whyReason: feedback.whyReason,
+        patchRadiusSec: feedback.patchRadiusSec,
+        saveAsPermanentRule: feedback.saveAsPermanentRule,
+        onProgress: (msg, prog) {
+          if (mounted) {
+            setState(() {
+              _statusMessage = msg;
+              _progress = prog;
+            });
+          }
+        },
+      );
+      if (!mounted) return;
+      _lastOutputPath = res.outputPath;
+      await _replaceClipInTimeline(clip, res.outputPath, autoPlay: false);
+      await _seekToSeconds(timelineSec);
+      if (mounted) {
+        final ruleNote = res.updatedRuleBook != null
+            ? ' + saved permanent rule to "${res.updatedRuleBook!.profileName}"'
+            : '';
+        setState(() {
+          _statusMessage =
+              'Patched segment (${res.patch.segmentStartSec.toStringAsFixed(1)}s–${res.patch.segmentEndSec.toStringAsFixed(1)}s)$ruleNote';
+          _showStatusCard = true;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        _setStatus(
+          'Flag Frame Patch Error: ${e.toString().replaceFirst("Exception: ", "")}',
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isProcessing = false);
+        _syncSpinner();
+      }
+    }
   }
 
 }
