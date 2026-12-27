@@ -2849,7 +2849,7 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
   }
 
   /// Compact Multi-Page PDF Switcher Bar shown directly above the Canvas when a PDF is open.
-  Widget _buildPdfPageSwitcherBar(StudioTheme th) {
+  Widget _buildPdfPageSwitcherBar(StudioThemePalette th) {
     final total = _pdfPages.length;
     final curIdx = _activePdfPageIndex.clamp(0, math.max(0, total - 1)).toInt();
     final curPage = total > 0 ? _pdfPages[curIdx] : null;
