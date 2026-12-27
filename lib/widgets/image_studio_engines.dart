@@ -2256,163 +2256,23 @@ class _PsCircularSealRenderer {
   }
 }
 
-/// Pure-Dart Print-Ready PDF 1.4 Writer & PDF-to-Canvas Importer (Zero External Packages!)
+/// Pure-Dart Print-Ready Multi-Page PDF 1.4 Writer & Native Windows WinRT PDF Importer.
 class _PsPdfCodec {
-  /// Builds a valid, standards-compliant PDF 1.4 document embedding [jpegBytes] at exact page dimensions!
+  /// Builds a valid, standards-compliant PDF 1.4 document embedding one or more JPEG pages.
   static Uint8List buildSinglePagePdfFromJpeg({
     required Uint8List jpegBytes,
     required int imgW,
     required int imgH,
   }) {
-    final bb = BytesBuilder();
-    final offsets = <int>[0]; // obj 0
-
-    void writeStr(String s) => bb.add(latin1.encode(s));
-
-    writeStr('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n');
-
-    // 1: Catalog
-    offsets.add(bb.length);
-    writeStr('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
-
-    // 2: Pages
-    offsets.add(bb.length);
-    writeStr('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n');
-
-    // Scale page points proportionally to 72 DPI preserving exact aspect ratio!
-    double ptW = math.max(1.0, imgW * 0.75);
-    double ptH = math.max(1.0, imgH * 0.75);
-    final maxSide = math.max(ptW, ptH);
-    if (maxSide > 2400.0) {
-      final k = 2400.0 / maxSide;
-      ptW *= k;
-      ptH *= k;
-    } else if (maxSide < 72.0) {
-      final k = 72.0 / maxSide;
-      ptW *= k;
-      ptH *= k;
-    }
-
-    // 3: Page
-    offsets.add(bb.length);
-    writeStr(
-      '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${ptW.toStringAsFixed(2)} ${ptH.toStringAsFixed(2)}] '
-      '/Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n',
-    );
-
-    // 4: Image XObject (DCTDecode = native JPEG)
-    offsets.add(bb.length);
-    writeStr(
-      '4 0 obj\n<< /Type /XObject /Subtype /Image /Width $imgW /Height $imgH '
-      '/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >>\nstream\n',
-    );
-    bb.add(jpegBytes);
-    writeStr('\nendstream\nendobj\n');
-
-    // 5: Page Content Stream
-    final content = 'q\n${ptW.toStringAsFixed(2)} 0 0 ${ptH.toStringAsFixed(2)} 0 0 cm\n/Im0 Do\nQ\n';
-    offsets.add(bb.length);
-    writeStr('5 0 obj\n<< /Length ${content.length} >>\nstream\n$content\nendstream\nendobj\n');
-
-    // XRef Table
-    final xrefOffset = bb.length;
-    writeStr('xref\n0 ${offsets.length}\n');
-    writeStr('0000000000 65535 f \n');
-    for (int i = 1; i < offsets.length; i++) {
-      writeStr('${offsets[i].toString().padLeft(10, '0')} 00000 n \n');
-    }
-    writeStr('trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n$xrefOffset\n%%EOF\n');
-    return bb.toBytes();
+    return WindowsPdfService.buildMultiPagePdfFromJpegs([
+      (jpegBytes: jpegBytes, width: imgW, height: imgH),
+    ]);
   }
 
-  /// Imports a PDF for editing:
-  /// 1) Tries `pdftoppm` (if installed) to render pages cleanly at 200 DPI
-  /// 2) Falls back to pure-Dart embedded JPEG image extraction (works on all PDFs created by Image Studio & scanners!)
-  static Future<List<String>> extractImagesOrRenderPdf(String pdfPath) async {
-    final outPaths = <String>[];
-    final tmpDir = Directory.systemTemp.path;
-    final prefix = p.join(tmpDir, 'ps_pdf_in_${DateTime.now().microsecondsSinceEpoch}');
-
-    // Method 1: Try pdftoppm if present in PATH
-    try {
-      final res = await Process.run('pdftoppm', ['-png', '-r', '200', pdfPath, prefix]);
-      if (res.exitCode == 0) {
-        final dir = Directory(tmpDir);
-        final base = p.basename(prefix);
-        final hits = dir
-            .listSync()
-            .whereType<File>()
-            .where((f) => p.basename(f.path).startsWith(base) && f.path.endsWith('.png'))
-            .toList()
-          ..sort((a, b) => a.path.compareTo(b.path));
-        if (hits.isNotEmpty) {
-          return hits.take(5).map((f) => f.path).toList();
-        }
-      }
-    } catch (_) {}
-
-    // Method 2: Marker-Aware Pure-Dart Embedded JPEG Stream Extractor (Skips EXIF thumbnails safely!)
-    try {
-      final bytes = await File(pdfPath).readAsBytes();
-      int idx = 0;
-      int imgCount = 0;
-      while (idx < bytes.length - 4 && imgCount < 5) {
-        if (bytes[idx] == 0xFF && bytes[idx + 1] == 0xD8 && bytes[idx + 2] == 0xFF) {
-          int pos = idx + 2;
-          int? eoiEnd;
-          while (pos + 1 < bytes.length) {
-            if (bytes[pos] != 0xFF) {
-              pos++;
-              continue;
-            }
-            while (pos < bytes.length && bytes[pos] == 0xFF) {
-              pos++;
-            }
-            if (pos >= bytes.length) break;
-            final marker = bytes[pos++];
-            if (marker == 0xD9) {
-              eoiEnd = pos;
-              break;
-            }
-            if (marker == 0x00 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) {
-              continue;
-            }
-            if (pos + 1 >= bytes.length) break;
-            final segLen = (bytes[pos] << 8) | bytes[pos + 1];
-            if (segLen < 2 || pos + segLen > bytes.length) break;
-            pos += segLen;
-            if (marker == 0xDA) {
-              // Start of Scan: skip entropy-coded data until real unescaped marker (FF followed by non-00 & non-RST)
-              while (pos + 1 < bytes.length) {
-                if (bytes[pos] == 0xFF) {
-                  final nextB = bytes[pos + 1];
-                  if (nextB == 0x00 || (nextB >= 0xD0 && nextB <= 0xD7) || nextB == 0xFF) {
-                    pos += 2;
-                    continue;
-                  }
-                  break;
-                }
-                pos++;
-              }
-            }
-          }
-          final end = eoiEnd ?? pos;
-          if (eoiEnd != null && end - idx > 2048) {
-            final jpgOut = '${prefix}_$imgCount.jpg';
-            await File(jpgOut).writeAsBytes(bytes.sublist(idx, end), flush: true);
-            outPaths.add(jpgOut);
-            imgCount++;
-            idx = end;
-          } else {
-            idx += 3;
-          }
-        } else {
-          idx++;
-        }
-      }
-    } catch (_) {}
-
-    return outPaths;
+  static Uint8List buildMultiPagePdfFromJpegs(
+    List<({Uint8List jpegBytes, int width, int height})> pages,
+  ) {
+    return WindowsPdfService.buildMultiPagePdfFromJpegs(pages);
   }
 }
 

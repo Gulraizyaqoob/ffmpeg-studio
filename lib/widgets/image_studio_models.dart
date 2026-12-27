@@ -23,6 +23,34 @@ const double _rulerThickness = 10.0;
 const int _maxHistorySteps = 120;
 final Map<String, String> _fontPathFamilyCache = {};
 
+/// Holds independent canvas dimensions and layer stack for one page of a Multi-Page PDF.
+class _PsPdfPageDoc {
+  final int pdfPageNumber; // 1-based original PDF page number
+  int width;
+  int height;
+  String basePngPath;
+  List<PsLayer> layers;
+  String? selectedLayerId;
+  String canvasBgMode;
+  Color canvasBgColor1;
+  bool isInitialized;
+
+  _PsPdfPageDoc({
+    required this.pdfPageNumber,
+    required this.width,
+    required this.height,
+    required this.basePngPath,
+    required this.layers,
+    this.selectedLayerId,
+    this.canvasBgMode = 'solid',
+    this.canvasBgColor1 = const Color(0xFFFFFFFF),
+    this.isInitialized = false,
+  });
+
+  /// True when the user has added extra layers (seals, text, shapes, signatures) on this page.
+  bool get hasUserEdits => layers.length > 1;
+}
+
 const List<({String id, String label, int w, int h})> _docPresets = [
   (id: 'yt_thumb', label: 'YouTube Thumbnail (1920×1080)', w: 1920, h: 1080),
   (id: 'reels_916', label: 'Reels / Shorts (1080×1920)', w: 1080, h: 1920),

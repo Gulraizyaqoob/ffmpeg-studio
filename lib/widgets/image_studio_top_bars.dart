@@ -2637,8 +2637,10 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
     nameCtrl.dispose();
   }
 
-  /// 4. PDF Studio Dialog: Export High-Res Print-Ready PDF OR Open & Edit an Existing PDF!
+  /// 4. PDF Studio Dialog: Export Print-Ready Single/Multi-Page PDF OR Open & Edit an Existing PDF!
   Future<void> _openPdfStudioDialog() async {
+    final isMultiPdf = _pdfPages.isNotEmpty;
+    final pageCount = _pdfPages.length;
     final choice = await showDialog<String?>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -2651,19 +2653,22 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
           children: [
             Icon(Icons.picture_as_pdf_rounded, size: 19, color: Color(0xFFF87171)),
             SizedBox(width: 8),
-            Text('PDF Studio (Create & Edit PDF)',
+            Text('PDF Studio (Multi-Page Editor & Exporter)',
                 style: TextStyle(fontSize: 13.5, color: _proText)),
           ],
         ),
         content: SizedBox(
-          width: 400,
+          width: 430,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Text(
-                'Export your current design as a print-ready PDF file, or open an existing PDF file to edit it on the canvas.',
-                style: TextStyle(fontSize: 11.2, color: _proTextMuted, height: 1.4),
+              Text(
+                isMultiPdf
+                    ? 'Active Multi-Page PDF: "${p.basename(_activePdfSourcePath ?? "document.pdf")}" ($pageCount pages loaded at $_activePdfDpi DPI). Export saves ALL $pageCount edited pages in order into one PDF.'
+                    : 'Export your current design as a crisp print-ready PDF file, or open any multi-page PDF document (rendered cleanly onto pure white at 150/200/300 DPI) to annotate with Seals, Text, Signatures & AI tools.',
+                style: const TextStyle(
+                    fontSize: 11.2, color: _proTextMuted, height: 1.4),
               ),
               const SizedBox(height: 12),
               ElevatedButton.icon(
@@ -2674,7 +2679,11 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                   padding: const EdgeInsets.symmetric(vertical: 10),
                 ),
                 icon: const Icon(Icons.save_alt_rounded, size: 16),
-                label: Text('Export Canvas as PDF ($_docWidth×$_docHeight)'),
+                label: Text(
+                  isMultiPdf
+                      ? 'Export Edited Multi-Page PDF ($pageCount Pages)'
+                      : 'Export Canvas as PDF ($_docWidth×$_docHeight)',
+                ),
               ),
               const SizedBox(height: 8),
               OutlinedButton.icon(
@@ -2682,7 +2691,8 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                 style: OutlinedButton.styleFrom(
                   padding: const EdgeInsets.symmetric(vertical: 10),
                 ),
-                icon: const Icon(Icons.file_open_outlined, size: 16, color: _proAccentLight),
+                icon: const Icon(Icons.file_open_outlined,
+                    size: 16, color: _proAccentLight),
                 label: const Text('Open & Edit Existing PDF File (.pdf)'),
               ),
             ],
@@ -2704,62 +2714,442 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
     }
   }
 
-  /// Exports the current Canvas directly to a real, standards-compliant PDF 1.4 file (pure Dart + FFmpeg JPEG!)
+  /// Snapshots the currently displayed canvas state back into `_pdfPages[_activePdfPageIndex]`.
+  void _snapshotActivePdfPage() {
+    if (_pdfPages.isEmpty ||
+        _activePdfPageIndex < 0 ||
+        _activePdfPageIndex >= _pdfPages.length) {
+      return;
+    }
+    final pg = _pdfPages[_activePdfPageIndex];
+    pg.width = _docWidth;
+    pg.height = _docHeight;
+    pg.layers = List<PsLayer>.from(_layers);
+    pg.selectedLayerId = _selectedLayerId;
+    pg.canvasBgMode = _canvasBgMode;
+    pg.canvasBgColor1 = _canvasBgColor1;
+    pg.isInitialized = true;
+  }
+
+  /// Ensures [pg] has its base rendered PNG decoded into a live `PsLayer` before editing or export.
+  Future<void> _ensurePdfPageInitialized(_PsPdfPageDoc pg) async {
+    if (pg.isInitialized && pg.layers.isNotEmpty) {
+      // Ensure the base image layer is still decoded
+      final base = pg.layers.first;
+      if (base.type == 'image' &&
+          base.decodedImage == null &&
+          base.imagePath != null &&
+          File(base.imagePath!).existsSync()) {
+        base.decodedImage = await _decodeFileToUiImage(base.imagePath!);
+      }
+      return;
+    }
+    final decoded = await _decodeFileToUiImage(pg.basePngPath);
+    if (decoded == null) {
+      throw Exception(
+          'Could not decode rendered PDF page ${pg.pdfPageNumber}.');
+    }
+    final w = decoded.width.clamp(128, 4096).toInt();
+    final h = decoded.height.clamp(128, 4096).toInt();
+    pg.width = w;
+    pg.height = h;
+    final baseLayer = PsLayer(
+      id: 'pdf_p${pg.pdfPageNumber}_base_${DateTime.now().microsecondsSinceEpoch}',
+      name: 'PDF Page ${pg.pdfPageNumber}',
+      type: 'image',
+      x: w / 2.0,
+      y: h / 2.0,
+      width: w.toDouble(),
+      height: h.toDouble(),
+      imagePath: pg.basePngPath,
+      originalImagePath: pg.basePngPath,
+      decodedImage: decoded,
+    );
+    pg.layers = [baseLayer];
+    pg.selectedLayerId = baseLayer.id;
+    pg.canvasBgMode = 'solid';
+    pg.canvasBgColor1 = const Color(0xFFFFFFFF);
+    pg.isInitialized = true;
+  }
+
+  /// Switches the active Image Studio canvas to PDF page [targetIndex] (0-based into `_pdfPages`),
+  /// preserving all user edits on every page and exact portrait/landscape aspect ratios.
+  Future<void> _switchToPdfPage(int targetIndex) async {
+    if (_pdfPages.isEmpty ||
+        targetIndex < 0 ||
+        targetIndex >= _pdfPages.length ||
+        _isBusy) {
+      return;
+    }
+    if (targetIndex == _activePdfPageIndex && _layers.isNotEmpty) return;
+
+    // Commit any active transform before switching pages
+    if (_transformSessionActive) {
+      _commitTransformSession(
+        hideHandles: true,
+        updateStatus: false,
+        advancePlaceQueue: false,
+      );
+    }
+
+    _snapshotActivePdfPage();
+
+    final target = _pdfPages[targetIndex];
+    try {
+      await _ensurePdfPageInitialized(target);
+      if (!mounted) return;
+      _set(() {
+        _activePdfPageIndex = targetIndex;
+        _docWidth = target.width;
+        _docHeight = target.height;
+        _origDocWidth = target.width;
+        _origDocHeight = target.height;
+        _prevDocWidth = target.width;
+        _prevDocHeight = target.height;
+        _docPresetId = 'custom';
+        _customWCtrl.text = '$_docWidth';
+        _customHCtrl.text = '$_docHeight';
+        _canvasBgMode = target.canvasBgMode;
+        _canvasBgColor1 = target.canvasBgColor1;
+        _layers
+          ..clear()
+          ..addAll(target.layers);
+        if (target.selectedLayerId != null &&
+            _layers.any((l) => l.id == target.selectedLayerId)) {
+          _setSingleLayerSelection(target.selectedLayerId!);
+        } else if (_layers.isNotEmpty) {
+          _setSingleLayerSelection(_layers.last.id);
+        } else {
+          _selectedLayerId = null;
+          _selectedLayerIds.clear();
+        }
+        _editingMask = false;
+        _autoFitPending = true;
+        _statusText =
+            'PDF Page ${target.pdfPageNumber} (${targetIndex + 1} / ${_pdfPages.length})  •  ${_docWidth}×$_docHeight';
+      });
+      _invalidateArtworkCache(scheduleBake: true);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _fitCanvasToViewport();
+      });
+    } catch (e) {
+      _setStatus('Failed to switch PDF page: $e');
+    }
+  }
+
+  /// Leaves multi-page PDF mode while keeping the current page's layers on canvas.
+  void _closePdfMode() {
+    _snapshotActivePdfPage();
+    _set(() {
+      _pdfPages.clear();
+      _activePdfSourcePath = null;
+      _activePdfPageIndex = 0;
+      _statusText = 'Closed multi-page PDF bar (current page kept on canvas).';
+    });
+  }
+
+  /// Compact Multi-Page PDF Switcher Bar shown directly above the Canvas when a PDF is open.
+  Widget _buildPdfPageSwitcherBar(StudioTheme th) {
+    final total = _pdfPages.length;
+    final curIdx = _activePdfPageIndex.clamp(0, math.max(0, total - 1)).toInt();
+    final curPage = total > 0 ? _pdfPages[curIdx] : null;
+    final pdfTitle = p.basename(_activePdfSourcePath ?? 'Document.pdf');
+
+    return Container(
+      height: 34,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      decoration: const BoxDecoration(
+        color: Color(0xFF141B2D),
+        border: Border(
+          bottom: BorderSide(color: Color(0xFF2B354C), width: 1),
+        ),
+      ),
+      child: Row(
+        children: [
+          const Icon(
+            Icons.picture_as_pdf_rounded,
+            size: 14,
+            color: Color(0xFFF87171),
+          ),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              pdfTitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 10.8,
+                fontWeight: FontWeight.w700,
+                color: Colors.white,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+            decoration: BoxDecoration(
+              color: const Color(0xFF06B6D4).withAlpha(32),
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(
+                color: const Color(0xFF22D3EE).withAlpha(110),
+              ),
+            ),
+            child: Text(
+              '$_activePdfDpi DPI',
+              style: const TextStyle(
+                fontSize: 9.2,
+                fontWeight: FontWeight.bold,
+                color: Color(0xFF67E8F9),
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          OutlinedButton.icon(
+            onPressed: (_isBusy || curIdx <= 0)
+                ? null
+                : () => _switchToPdfPage(curIdx - 1),
+            style: OutlinedButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+              minimumSize: const Size(0, 24),
+              side: const BorderSide(color: Colors.white24),
+            ),
+            icon: const Icon(Icons.chevron_left_rounded, size: 15),
+            label: const Text('Prev', style: TextStyle(fontSize: 10)),
+          ),
+          const SizedBox(width: 6),
+          Container(
+            height: 24,
+            padding: const EdgeInsets.symmetric(horizontal: 7),
+            decoration: BoxDecoration(
+              color: const Color(0xFF0B1120),
+              borderRadius: BorderRadius.circular(5),
+              border: Border.all(color: Colors.white24),
+            ),
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<int>(
+                value: curIdx,
+                isDense: true,
+                dropdownColor: const Color(0xFF0F172A),
+                style: const TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.white,
+                ),
+                items: [
+                  for (int i = 0; i < total; i++)
+                    DropdownMenuItem(
+                      value: i,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            'Page ${_pdfPages[i].pdfPageNumber}  (${i + 1}/$total)',
+                          ),
+                          if (_pdfPages[i].hasUserEdits ||
+                              (i == curIdx && _layers.length > 1)) ...[
+                            const SizedBox(width: 5),
+                            const Icon(
+                              Icons.circle,
+                              size: 6,
+                              color: Color(0xFF22D3EE),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                ],
+                onChanged: _isBusy
+                    ? null
+                    : (v) {
+                        if (v != null) _switchToPdfPage(v);
+                      },
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          OutlinedButton.icon(
+            onPressed: (_isBusy || curIdx >= total - 1)
+                ? null
+                : () => _switchToPdfPage(curIdx + 1),
+            style: OutlinedButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+              minimumSize: const Size(0, 24),
+              side: const BorderSide(color: Colors.white24),
+            ),
+            icon: const Icon(Icons.chevron_right_rounded, size: 15),
+            label: const Text('Next', style: TextStyle(fontSize: 10)),
+          ),
+          const Spacer(),
+          if (curPage != null)
+            Text(
+              '${curPage.width}×${curPage.height}',
+              style: const TextStyle(fontSize: 9.5, color: Colors.white54),
+            ),
+          const SizedBox(width: 8),
+          ElevatedButton.icon(
+            onPressed: _isBusy ? null : _exportDocumentToPdf,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFDC2626),
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+              minimumSize: const Size(0, 24),
+            ),
+            icon: const Icon(Icons.save_alt_rounded, size: 13),
+            label: Text(
+              'Export PDF ($total ${total == 1 ? "Page" : "Pages"})',
+              style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold),
+            ),
+          ),
+          const SizedBox(width: 4),
+          IconButton(
+            tooltip: 'Close PDF Page Bar',
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+            onPressed: _isBusy ? null : _closePdfMode,
+            icon: const Icon(Icons.close_rounded,
+                size: 14, color: Colors.white60),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Exports either ALL pages of the open Multi-Page PDF (with every seal/text/annotation baked)
+  /// OR the current single canvas into a standards-compliant PDF 1.4 file!
   Future<void> _exportDocumentToPdf() async {
     if (_isBusy) return;
+    final bool isMulti = _pdfPages.isNotEmpty;
+    if (isMulti) {
+      _snapshotActivePdfPage();
+    }
+
+    final baseName = isMulti && _activePdfSourcePath != null
+        ? '${p.basenameWithoutExtension(_activePdfSourcePath!)}_edited.pdf'
+        : 'design_${DateTime.now().millisecondsSinceEpoch % 100000}.pdf';
+
     final savePath = await FilePicker.platform.saveFile(
-      dialogTitle: 'Export Print-Ready PDF',
-      fileName: 'design_${DateTime.now().millisecondsSinceEpoch % 100000}.pdf',
+      dialogTitle:
+          isMulti ? 'Export Edited Multi-Page PDF' : 'Export Print-Ready PDF',
+      fileName: baseName,
       type: FileType.custom,
       allowedExtensions: ['pdf'],
     );
     if (savePath == null) return;
-    final outPath = savePath.toLowerCase().endsWith('.pdf') ? savePath : '$savePath.pdf';
+    final outPath =
+        savePath.toLowerCase().endsWith('.pdf') ? savePath : '$savePath.pdf';
 
     _set(() {
       _isBusy = true;
-      _busyProgress = 0.25;
-      _statusText = 'Exporting Print-Ready PDF ($_docWidth×$_docHeight)...';
+      _busyProgress = 0.08;
+      _statusText = isMulti
+          ? 'Exporting ${_pdfPages.length}-page edited PDF...'
+          : 'Exporting Print-Ready PDF ($_docWidth×$_docHeight)...';
     });
 
-    try {
-      final pngBytes = await _renderDocumentToPngBytes(
-        overrideBgMode: _canvasBgMode == 'transparent' ? 'solid' : _canvasBgMode,
-      );
-      final tmpPng = p.join(Directory.systemTemp.path, 'ps_pdf_src_${DateTime.now().microsecondsSinceEpoch}.png');
-      final tmpJpg = p.join(Directory.systemTemp.path, 'ps_pdf_src_${DateTime.now().microsecondsSinceEpoch}.jpg');
-      await File(tmpPng).writeAsBytes(pngBytes, flush: true);
+    final tmpDir = await Directory.systemTemp.createTemp('fsp_pdf_export_');
+    final savedDocW = _docWidth;
+    final savedDocH = _docHeight;
+    final savedBgMode = _canvasBgMode;
+    final savedBgCol1 = _canvasBgColor1;
 
-      final res = await Process.run(
-        FFmpegService.ffmpegPath,
-        ['-y', '-i', tmpPng, '-q:v', '2', tmpJpg],
-      );
-      if (res.exitCode != 0 || !File(tmpJpg).existsSync()) {
-        throw Exception('Could not encode JPEG stream for PDF.');
+    try {
+      final jpegPages = <({Uint8List jpegBytes, int width, int height})>[];
+
+      if (isMulti) {
+        final total = _pdfPages.length;
+        for (int i = 0; i < total; i++) {
+          final pg = _pdfPages[i];
+          _set(() {
+            _busyProgress = (0.10 + (i / math.max(1, total)) * 0.80)
+                .clamp(0.10, 0.92)
+                .toDouble();
+            _statusText =
+                'Flattening & encoding PDF page ${i + 1} / $total (Page #${pg.pdfPageNumber})...';
+          });
+          await _ensurePdfPageInitialized(pg);
+
+          // Temporarily align doc dimensions & white background so mixed portrait/landscape pages never stretch
+          _docWidth = pg.width;
+          _docHeight = pg.height;
+          _canvasBgMode =
+              pg.canvasBgMode == 'transparent' ? 'solid' : pg.canvasBgMode;
+          _canvasBgColor1 = pg.canvasBgColor1;
+
+          final pngBytes = await _renderDocumentToPngBytes(
+            overrideW: pg.width,
+            overrideH: pg.height,
+            overrideLayers: pg.layers,
+            overrideBgMode: _canvasBgMode,
+          );
+          final tmpPng = p.join(tmpDir.path, 'exp_$i.png');
+          final tmpJpg = p.join(tmpDir.path, 'exp_$i.jpg');
+          await File(tmpPng).writeAsBytes(pngBytes, flush: true);
+
+          final encRes = await Process.run(
+            FFmpegService.ffmpegPath,
+            ['-y', '-i', tmpPng, '-q:v', '2', tmpJpg],
+          );
+          if (encRes.exitCode != 0 || !File(tmpJpg).existsSync()) {
+            throw Exception(
+                'FFmpeg could not encode JPEG for PDF page ${pg.pdfPageNumber}.');
+          }
+          final jpgBytes = await File(tmpJpg).readAsBytes();
+          jpegPages.add((
+            jpegBytes: jpgBytes,
+            width: pg.width,
+            height: pg.height,
+          ));
+        }
+      } else {
+        final pngBytes = await _renderDocumentToPngBytes(
+          overrideBgMode:
+              _canvasBgMode == 'transparent' ? 'solid' : _canvasBgMode,
+        );
+        final tmpPng = p.join(tmpDir.path, 'exp_single.png');
+        final tmpJpg = p.join(tmpDir.path, 'exp_single.jpg');
+        await File(tmpPng).writeAsBytes(pngBytes, flush: true);
+        final encRes = await Process.run(
+          FFmpegService.ffmpegPath,
+          ['-y', '-i', tmpPng, '-q:v', '2', tmpJpg],
+        );
+        if (encRes.exitCode != 0 || !File(tmpJpg).existsSync()) {
+          throw Exception('Could not encode JPEG stream for PDF.');
+        }
+        final jpgBytes = await File(tmpJpg).readAsBytes();
+        jpegPages.add((
+          jpegBytes: jpgBytes,
+          width: _docWidth,
+          height: _docHeight,
+        ));
       }
-      final jpgBytes = await File(tmpJpg).readAsBytes();
-      final pdfBytes = _PsPdfCodec.buildSinglePagePdfFromJpeg(
-        jpegBytes: jpgBytes,
-        imgW: _docWidth,
-        imgH: _docHeight,
-      );
+
+      _set(() {
+        _busyProgress = 0.95;
+        _statusText = 'Writing final PDF (${jpegPages.length} pages)...';
+      });
+      final pdfBytes = WindowsPdfService.buildMultiPagePdfFromJpegs(jpegPages);
       await File(outPath).writeAsBytes(pdfBytes, flush: true);
 
-      try {
-        if (File(tmpPng).existsSync()) File(tmpPng).deleteSync();
-        if (File(tmpJpg).existsSync()) File(tmpJpg).deleteSync();
-      } catch (_) {}
-
       widget.onImageExported(outPath);
-      _setStatus('Exported PDF: ${p.basename(outPath)} (${(pdfBytes.length / 1024).toStringAsFixed(0)} KB)');
+      _setStatus(
+        'Exported ${jpegPages.length}-page PDF: ${p.basename(outPath)} (${(pdfBytes.length / 1024).toStringAsFixed(0)} KB)',
+      );
     } catch (e) {
       _setStatus('PDF Export Error: $e');
     } finally {
+      // Always restore active canvas dimensions & background
+      _docWidth = savedDocW;
+      _docHeight = savedDocH;
+      _canvasBgMode = savedBgMode;
+      _canvasBgColor1 = savedBgCol1;
+      try {
+        if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+      } catch (_) {}
       if (mounted) _set(() => _isBusy = false);
     }
   }
 
-  /// Opens an existing PDF file and imports its page(s) directly onto the Canvas as editable layers!
+  /// Opens a file picker for `.pdf` and launches the Multi-Page Import PDF Dialog.
   Future<void> _importPdfForEditing() async {
     if (_isBusy) return;
     final res = await FilePicker.platform.pickFiles(
@@ -2769,26 +3159,122 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
     );
     final pdfPath = res?.files.single.path;
     if (pdfPath == null || !File(pdfPath).existsSync()) return;
+    await _importPdfFromPath(pdfPath);
+  }
+
+  /// Opens [PdfImportDialog] for [pdfPath], rasterizes all chosen pages cleanly onto
+  /// opaque pure white at the selected DPI, and loads Page 1 with the Multi-Page Switcher!
+  Future<void> _importPdfFromPath(String pdfPath) async {
+    if (_isBusy || !File(pdfPath).existsSync()) return;
+
+    final config = await showDialog<PdfImportConfig?>(
+      context: context,
+      builder: (_) => PdfImportDialog(pdfPath: pdfPath),
+    );
+    if (!mounted || config == null || config.selectedZeroBasedPages.isEmpty) {
+      return;
+    }
 
     _set(() {
       _isBusy = true;
-      _busyProgress = 0.25;
-      _statusText = 'Importing PDF "${p.basename(pdfPath)}" for editing...';
+      _busyProgress = 0.08;
+      _statusText =
+          'Rendering ${config.selectedZeroBasedPages.length} PDF page(s) at ${config.dpi} DPI...';
     });
 
     try {
-      final extracted = await _PsPdfCodec.extractImagesOrRenderPdf(pdfPath);
-      if (extracted.isEmpty) {
-        _setStatus('Could not extract raster page from "${p.basename(pdfPath)}". Try installing Poppler (pdftoppm) or export page as PNG.');
-        return;
+      final renderDir = await Directory(
+        p.join(
+          Directory.systemTemp.path,
+          'fsp_pdf_doc_${DateTime.now().microsecondsSinceEpoch}',
+        ),
+      ).create(recursive: true);
+
+      final renderedPages = await WindowsPdfService.renderPages(
+        pdfPath: config.pdfPath,
+        zeroBasedPages: config.selectedZeroBasedPages,
+        dpi: config.dpi,
+        outputDir: renderDir.path,
+        onProgress: (done, total, pageNum) {
+          if (!mounted) return;
+          _set(() {
+            _busyProgress =
+                (0.10 + (done / math.max(1, total)) * 0.78).clamp(0.10, 0.90).toDouble();
+            _statusText =
+                'Rendering PDF page $done / $total (Page #$pageNum @ ${config.dpi} DPI)...';
+          });
+        },
+      );
+
+      if (renderedPages.isEmpty) {
+        throw Exception('No valid pages were rendered from "${p.basename(pdfPath)}".');
       }
-      for (int i = 0; i < extracted.length; i++) {
-        await _importImageFileAsLayer(
-          extracted[i],
-          matchCanvasIfEmpty: i == 0 && _layers.isEmpty,
-        );
+
+      // Clean up any previous PDF temp folder
+      final oldDir = _pdfTempRenderDir;
+      _pdfTempRenderDir = renderDir.path;
+      if (oldDir != null && oldDir != renderDir.path) {
+        try {
+          final d = Directory(oldDir);
+          if (d.existsSync()) d.deleteSync(recursive: true);
+        } catch (_) {}
       }
-      _setStatus('Opened PDF "${p.basename(pdfPath)}" (${extracted.length} page/image layer(s)) — ready to edit!');
+
+      // Build lightweight multi-page containers (lazy-decoded when user switches pages)
+      final nextDocs = <_PsPdfPageDoc>[
+        for (final rp in renderedPages)
+          _PsPdfPageDoc(
+            pdfPageNumber: rp.pageNumber,
+            width: rp.width > 0 ? rp.width : 1654,
+            height: rp.height > 0 ? rp.height : 2339,
+            basePngPath: rp.pngPath,
+            layers: const [],
+            canvasBgMode: 'solid',
+            canvasBgColor1: const Color(0xFFFFFFFF),
+            isInitialized: false,
+          ),
+      ];
+
+      // Decode Page 1 right now so the user sees a razor-crisp page immediately
+      await _ensurePdfPageInitialized(nextDocs.first);
+      if (!mounted) return;
+
+      _pushUndo('Import PDF (${nextDocs.length} pages)');
+      final first = nextDocs.first;
+      _set(() {
+        _pdfPages
+          ..clear()
+          ..addAll(nextDocs);
+        _activePdfSourcePath = config.pdfPath;
+        _activePdfDpi = config.dpi;
+        _activePdfPageIndex = 0;
+
+        _docWidth = first.width;
+        _docHeight = first.height;
+        _origDocWidth = first.width;
+        _origDocHeight = first.height;
+        _prevDocWidth = first.width;
+        _prevDocHeight = first.height;
+        _docPresetId = 'custom';
+        _customWCtrl.text = '$_docWidth';
+        _customHCtrl.text = '$_docHeight';
+        _canvasBgMode = 'solid';
+        _canvasBgColor1 = const Color(0xFFFFFFFF);
+        _layers
+          ..clear()
+          ..addAll(first.layers);
+        if (first.selectedLayerId != null) {
+          _setSingleLayerSelection(first.selectedLayerId!);
+        }
+        _editingMask = false;
+        _autoFitPending = true;
+        _statusText =
+            'Opened PDF "${p.basename(pdfPath)}" (${nextDocs.length} ${nextDocs.length == 1 ? "page" : "pages"} @ ${config.dpi} DPI) — Page ${first.pdfPageNumber} ready to edit!';
+      });
+      _invalidateArtworkCache(scheduleBake: true);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _fitCanvasToViewport();
+      });
     } catch (e) {
       _setStatus('PDF Import Error: $e');
     } finally {

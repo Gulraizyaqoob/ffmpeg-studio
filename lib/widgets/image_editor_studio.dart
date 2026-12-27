@@ -20,10 +20,12 @@ import '../services/ai_tools_service.dart';
 import '../services/ffmpeg_service.dart';
 import '../services/project_recovery_service.dart';
 import '../services/psd_parser_service.dart';
+import '../services/windows_pdf_service.dart';
 import 'color_picker_dialog.dart';
 import 'image_studio_pro_tools.dart';
 import 'image_studio_stock_panel.dart';
 import 'image_studio_extra_tools.dart';
+import 'pdf_import_dialog.dart';
 
 /// Active Photoshop-style tool inside ImageEditorStudio
 
@@ -99,6 +101,13 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   // Layer Stack (index 0 = bottom, last = top — rendered bottom-to-top, displayed top-to-bottom like Photoshop!)
   final List<PsLayer> _layers = [];
+
+  // Multi-Page PDF Document State (non-empty only while editing an imported multi-page PDF)
+  String? _activePdfSourcePath;
+  int _activePdfDpi = 200;
+  final List<_PsPdfPageDoc> _pdfPages = [];
+  int _activePdfPageIndex = 0;
+  String? _pdfTempRenderDir;
   String? _selectedLayerId;
   final Set<String> _selectedLayerIds = <String>{};
   String? _layerSelectionAnchorId;
@@ -830,6 +839,20 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     for (final l in _layers) {
       l.invalidateMaskCache();
       l.invalidatePaintCache();
+    }
+    for (final pg in _pdfPages) {
+      for (final l in pg.layers) {
+        l.invalidateMaskCache();
+        l.invalidatePaintCache();
+      }
+    }
+    _pdfPages.clear();
+    if (_pdfTempRenderDir != null) {
+      try {
+        final d = Directory(_pdfTempRenderDir!);
+        if (d.existsSync()) d.deleteSync(recursive: true);
+      } catch (_) {}
+      _pdfTempRenderDir = null;
     }
     _undoStack.clear();
     _redoStack.clear();
@@ -1943,6 +1966,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     final imagePaths = <String>[];
     String? projectPath;
     String? psdPath;
+    String? pdfPath;
 
     for (final pth in expanded) {
       final ext = p.extension(pth).toLowerCase();
@@ -1952,6 +1976,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         projectPath ??= pth;
       } else if (ext == '.psd' || ext == '.psb') {
         psdPath ??= pth;
+      } else if (ext == '.pdf') {
+        pdfPath ??= pth;
       }
     }
 
@@ -1964,8 +1990,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         await _openPsdFileFromPath(psdPath);
         return;
       }
+      if (pdfPath != null) {
+        await _importPdfFromPath(pdfPath);
+        return;
+      }
       _setStatus(
-          'Unsupported file type dropped — drop PNG, JPG, WEBP, GIF, BMP, PSD, or .fspimg.');
+          'Unsupported file type dropped — drop PNG, JPG, WEBP, GIF, BMP, PDF, PSD, or .fspimg.');
       return;
     }
 
@@ -19117,17 +19147,24 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                     children: [
                       RepaintBoundary(child: _buildLeftPhotoshopToolbar(th)),
                       Expanded(
-                        child: Stack(
-                          fit: StackFit.expand,
+                        child: Column(
                           children: [
-                            _buildCenterCanvas(th),
-                            if (_isOsFileDragging && !_isOsDragOverLayers)
-                              Positioned.fill(
-                                child: IgnorePointer(
-                                  child: Container(
-                                    decoration: BoxDecoration(
-                                      color: _proAccent.withAlpha(34),
-                                      border: Border.all(
+                            if (_pdfPages.isNotEmpty)
+                              RepaintBoundary(
+                                child: _buildPdfPageSwitcherBar(th),
+                              ),
+                            Expanded(
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  _buildCenterCanvas(th),
+                                  if (_isOsFileDragging && !_isOsDragOverLayers)
+                                    Positioned.fill(
+                                      child: IgnorePointer(
+                                        child: Container(
+                                          decoration: BoxDecoration(
+                                            color: _proAccent.withAlpha(34),
+                                            border: Border.all(
                                         color: _proAccentLight,
                                         width: 2.2,
                                       ),
@@ -19186,10 +19223,13 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                                   ),
                                 ),
                               ),
-                          ],
+                            ],
+                          ),
                         ),
-                      ),
-                      RepaintBoundary(child: _buildRightSidebar(th)),
+                      ],
+                    ),
+                  ),
+                  RepaintBoundary(child: _buildRightSidebar(th)),
                     ],
                   ),
 
