@@ -7,6 +7,7 @@ import 'audio_cue_analyzer_service.dart';
 import 'batch_guard_service.dart';
 import 'documentary_studio_service.dart';
 import 'ffmpeg_service.dart';
+import 'free_image_provider_service.dart';
 
 /// 100% Local Offline FFmpeg Engine for Documentary Studio:
 /// - Stage A: 4K UHD Upscaler (3840x2160 Lanczos + Unsharp + optional 5% bottom-right watermark crop)
@@ -50,12 +51,15 @@ class DocumentaryMotionService {
 
     onStatus?.call('Upscaling Scene ${scene.paddedNum} to 4K UHD (3840x2160)...');
 
-    // Preserve exact 16:9 ratio when trimming 5% bottom-right watermark margin:
-    // crop=iw*0.95:ih*0.95:0:0 keeps top-left 95% x 95% (identical 16:9 ratio!)
-    // then force_original_aspect_ratio=increase + center crop guarantees exact 3840x2160.
+    // Only apply 5% bottom-right watermark edge trim when explicitly enabled
+    // AND the source image came from Pollinations Zero-Account Free Classic.
+    // Then apply aspect-ratio-safe center-fill crop + Lanczos 4K upscale so
+    // square (1024x1024) Cloudflare flux-1-schnell or any aspect NEVER stretches!
+    final shouldCropWm = trimBottomRightWatermark &&
+        FreeImageProviderService.isPollinationsFreeImage(src);
     final filters = <String>[
-      if (trimBottomRightWatermark) 'crop=floor(iw*0.95/2)*2:floor(ih*0.95/2)*2:0:0',
-      'scale=3840:2160:flags=lanczos:force_original_aspect_ratio=increase',
+      if (shouldCropWm) 'crop=floor(iw*0.95/2)*2:floor(ih*0.95/2)*2:0:0',
+      'scale=3840:2160:force_original_aspect_ratio=increase:flags=lanczos',
       'crop=3840:2160',
       'unsharp=5:5:0.6:5:5:0.0',
     ];
@@ -88,8 +92,8 @@ class DocumentaryMotionService {
     void Function(String msg, double progress)? onProgress,
   }) async {
     _cancelRequested = false;
-    final trimWatermark = project.autoCropWatermark &&
-        project.pollinationsMode == PollinationsMode.freeClassic;
+    final trimWatermark =
+        FreeImageProviderService.settings.autoCropPollinationsWatermark;
     final targets = project.scenes
         .where((s) => s.rawImagePath != null && File(s.rawImagePath!).existsSync())
         .toList();
@@ -194,8 +198,8 @@ class DocumentaryMotionService {
     // Ensure 4K upscaled input exists first so zoompan has full 3840x2160 headroom (anti-jitter!)
     String? img4k = scene.upscaled4kImagePath;
     if (img4k == null || !File(img4k).existsSync()) {
-      final trimWm = project.autoCropWatermark &&
-          project.pollinationsMode == PollinationsMode.freeClassic;
+      final trimWm =
+          FreeImageProviderService.settings.autoCropPollinationsWatermark;
       img4k = await upscaleSceneTo4k(
         project: project,
         scene: scene,

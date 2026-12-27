@@ -28,6 +28,7 @@ import '../services/self_frame_overlay_service.dart';
 import '../services/asset_library_service.dart';
 import '../services/batch_guard_service.dart';
 import '../services/pollinations_image_service.dart';
+import '../services/free_image_provider_service.dart';
 import '../services/documentary_motion_service.dart';
 import '../services/text_motion_engine.dart';
 import '../services/sticker_renderer.dart';
@@ -3996,6 +3997,7 @@ class _HomeScreenState extends State<HomeScreen>
     SelfFrameOverlayService.cancelActiveTask();
     BatchGuardService.cancelGuardWait();
     PollinationsImageService.cancelActiveTask();
+    FreeImageProviderService.cancelActiveTask();
     DocumentaryMotionService.cancelActiveTask();
     OnlineAiVideoService.cancelActiveGeneration();
     _autosaveTimer?.cancel();
@@ -14917,6 +14919,7 @@ class _HomeScreenState extends State<HomeScreen>
     SelfFrameOverlayService.cancelActiveTask();
     BatchGuardService.cancelGuardWait();
     PollinationsImageService.cancelActiveTask();
+    FreeImageProviderService.cancelActiveTask();
     DocumentaryMotionService.cancelActiveTask();
     OnlineAiVideoService.cancelActiveGeneration();
     StudioFontManager.cancelFontDownload();

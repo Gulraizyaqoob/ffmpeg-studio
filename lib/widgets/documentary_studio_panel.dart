@@ -7,9 +7,11 @@ import 'package:path/path.dart' as p;
 import '../models/documentary_project.dart';
 import '../services/documentary_motion_service.dart';
 import '../services/documentary_studio_service.dart';
+import '../services/free_image_provider_service.dart';
 import '../services/pollinations_image_service.dart';
 import '../services/skill_importer_service.dart';
 import 'color_picker_dialog.dart';
+import 'free_image_provider_settings_card.dart';
 import 'scene_card_tile.dart';
 
 /// Modular 5-Step Documentary Studio & Skill Importer panel for the AI Tab:
@@ -55,23 +57,19 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
   final TextEditingController _scriptCtrl = TextEditingController();
   final TextEditingController _bibleCtrl = TextEditingController();
   final TextEditingController _visualStyleCtrl = TextEditingController();
-  final TextEditingController _pollinationsKeyCtrl = TextEditingController();
 
-  bool _obscurePollinationsKey = true;
   List<WorkflowSkillTemplate> _skills = const [];
 
   @override
   void initState() {
     super.initState();
-    PollinationsImageService.loadSettings();
-    final pSettings = PollinationsImageService.settings;
+    FreeImageProviderService.loadSettings();
+    final fSettings = FreeImageProviderService.settings;
     _project = DocumentaryProject(
       id: 'doc_${DateTime.now().millisecondsSinceEpoch % 1000000}',
-      pollinationsMode: pSettings.mode,
-      autoCropWatermark: pSettings.autoCropWatermark,
+      autoCropWatermark: fSettings.autoCropPollinationsWatermark,
     );
     _visualStyleCtrl.text = _project.lockedVisualStyle;
-    _pollinationsKeyCtrl.text = pSettings.apiKey;
     _skills = SkillImporterService.listSkills();
   }
 
@@ -83,27 +81,7 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
     _scriptCtrl.dispose();
     _bibleCtrl.dispose();
     _visualStyleCtrl.dispose();
-    _pollinationsKeyCtrl.dispose();
     super.dispose();
-  }
-
-  void _syncPollinationsSettings({
-    PollinationsMode? mode,
-    String? apiKey,
-    String? model,
-    bool? autoCrop,
-  }) {
-    final next = PollinationsImageService.settings.copyWith(
-      mode: mode,
-      apiKey: apiKey,
-      model: model,
-      autoCropWatermark: autoCrop,
-    );
-    PollinationsImageService.saveSettings(next);
-    setState(() {
-      _project.pollinationsMode = next.mode;
-      _project.autoCropWatermark = next.autoCropWatermark;
-    });
   }
 
   Future<void> _importSkill() async {
@@ -318,11 +296,11 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
     _syncEditedBibleFromText();
     widget.onStatusUpdate(
       true,
-      'Starting Pollinations.ai sequential image queue...',
+      'Starting 100% Free Multi-Provider Image Queue...',
       0.04,
     );
     try {
-      final count = await PollinationsImageService.generateAllPendingScenes(
+      final count = await FreeImageProviderService.generateAllPendingScenes(
         project: _project,
         onSceneUpdated: (_) {
           if (mounted) setState(() {});
@@ -332,14 +310,14 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
       if (!mounted) return;
       widget.onStatusUpdate(
         false,
-        'Pollinations queue finished: $count scene image(s) generated!',
+        'Free Image Queue finished: $count scene image(s) generated!',
         1.0,
       );
     } catch (e) {
       if (!mounted) return;
       widget.onStatusUpdate(
         false,
-        'Pollinations Error: ${e.toString().replaceFirst("Exception: ", "")}',
+        'Image Generator Error: ${e.toString().replaceFirst("Exception: ", "")}',
         0.0,
       );
     }
@@ -429,7 +407,7 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
       0.20,
     );
     try {
-      await PollinationsImageService.generateSingleSceneImage(
+      final res = await FreeImageProviderService.generateSingleSceneImage(
         project: _project,
         scene: scene,
         onStatus: (m) => widget.onStatusUpdate(true, m, 0.55),
@@ -438,7 +416,7 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
       setState(() {});
       widget.onStatusUpdate(
         false,
-        'Scene ${scene.paddedNum} regenerated successfully!',
+        'Scene ${scene.paddedNum} regenerated via ${res.usedProvider.shortBadge}!',
         1.0,
       );
     } catch (e) {
@@ -752,7 +730,6 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
   Widget build(BuildContext context) {
     final th = StudioTheme.current;
     final busy = widget.isProcessing;
-    final pSettings = PollinationsImageService.settings;
     final activeSkill = SkillImporterService.byId(_project.activeSkillTemplateId);
 
     return Container(
@@ -921,7 +898,7 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
                 _stepPill(1, 'Titles'),
                 _stepPill(2, 'Script & Audio'),
                 _stepPill(3, 'Scenes'),
-                _stepPill(4, 'Pollinations + 4K'),
+                _stepPill(4, 'Free Images + 4K'),
                 _stepPill(5, 'Motion & Sync'),
               ],
             ),
@@ -1249,101 +1226,20 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
               ),
             ],
 
-            // ==================== STEP 4: POLLINATIONS + 4K UPSCALER ====================
+            // ==================== STEP 4: FREE MULTI-PROVIDER + 4K UPSCALER ====================
             if (_project.currentStep == 4) ...[
-              DropdownButtonFormField<PollinationsMode>(
-                value: pSettings.mode,
-                isDense: true,
-                isExpanded: true,
-                dropdownColor: th.bgPanel,
-                style: const TextStyle(fontSize: 10.5, color: Colors.white),
-                decoration: const InputDecoration(
-                  labelText: 'Pollinations.ai Generator Mode',
-                  isDense: true,
-                ),
-                items: PollinationsMode.values
-                    .map((m) => DropdownMenuItem(
-                          value: m,
-                          child: Text(m.label, overflow: TextOverflow.ellipsis),
-                        ))
-                    .toList(),
-                onChanged: busy
-                    ? null
-                    : (m) {
-                        if (m != null) _syncPollinationsSettings(mode: m);
-                      },
+              FreeImageProviderSettingsCard(
+                isBusy: busy,
+                onStatus: (m) => widget.onStatusUpdate(false, m, 0.0),
+                onChanged: () => setState(() {
+                  _project.autoCropWatermark =
+                      FreeImageProviderService.settings.autoCropPollinationsWatermark;
+                }),
               ),
-              const SizedBox(height: 6),
-              if (pSettings.mode == PollinationsMode.freeClassic)
-                StudioCompactToggle(
-                  label: 'Auto-Crop Bottom-Right Watermark (5% edge trim)',
-                  value: pSettings.autoCropWatermark,
-                  activeColor: const Color(0xFF06B6D4),
-                  enabled: !busy,
-                  onChanged: (v) => _syncPollinationsSettings(autoCrop: v),
-                )
-              else ...[
-                Row(
-                  children: [
-                    Expanded(
-                      flex: 2,
-                      child: TextField(
-                        controller: _pollinationsKeyCtrl,
-                        obscureText: _obscurePollinationsKey,
-                        enabled: !busy,
-                        style: const TextStyle(fontSize: 10.5, color: Colors.white),
-                        decoration: InputDecoration(
-                          labelText: 'Pollinations API Key',
-                          isDense: true,
-                          suffixIcon: IconButton(
-                            icon: Icon(
-                              _obscurePollinationsKey
-                                  ? Icons.visibility_rounded
-                                  : Icons.visibility_off_rounded,
-                              size: 14,
-                            ),
-                            onPressed: () => setState(
-                              () => _obscurePollinationsKey =
-                                  !_obscurePollinationsKey,
-                            ),
-                          ),
-                        ),
-                        onChanged: (v) =>
-                            _syncPollinationsSettings(apiKey: v.trim()),
-                      ),
-                    ),
-                    const SizedBox(width: 5),
-                    Expanded(
-                      child: DropdownButtonFormField<String>(
-                        value: PollinationsImageService.availableApiModels
-                                .contains(pSettings.model)
-                            ? pSettings.model
-                            : 'flux',
-                        isDense: true,
-                        dropdownColor: th.bgPanel,
-                        style: const TextStyle(fontSize: 10.5, color: Colors.white),
-                        decoration: const InputDecoration(
-                          labelText: 'Model',
-                          isDense: true,
-                        ),
-                        items: PollinationsImageService.availableApiModels
-                            .map((m) => DropdownMenuItem(value: m, child: Text(m)))
-                            .toList(),
-                        onChanged: busy
-                            ? null
-                            : (m) {
-                                if (m != null) _syncPollinationsSettings(model: m);
-                              },
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-              const SizedBox(height: 6),
 
-              // Live Pollinations Queue Cooldown & Pause/Resume/Cancel controls
-              ValueListenableBuilder<PollinationsQueueState>(
-                valueListenable: PollinationsImageService.queueState,
+              // Live Free Image Queue Cooldown, Active Provider Badge & Pause/Resume/Cancel controls
+              ValueListenableBuilder<FreeImageQueueState>(
+                valueListenable: FreeImageProviderService.queueState,
                 builder: (_, q, __) {
                   if (!q.isRunning) return const SizedBox.shrink();
                   return Container(
@@ -1357,21 +1253,47 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Text(
-                          q.message,
-                          style: const TextStyle(
-                            fontSize: 10,
-                            color: Color(0xFF67E8F9),
-                            fontWeight: FontWeight.w700,
-                          ),
+                        Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 5,
+                                vertical: 1.5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF10B981)
+                                    .withValues(alpha: 0.25),
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(
+                                q.activeProviderBadge,
+                                style: const TextStyle(
+                                  fontSize: 8.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: Color(0xFF34D399),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                q.message,
+                                style: const TextStyle(
+                                  fontSize: 10,
+                                  color: Color(0xFF67E8F9),
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                         const SizedBox(height: 5),
                         Row(
                           children: [
                             OutlinedButton.icon(
                               onPressed: q.isPaused
-                                  ? PollinationsImageService.resumeQueue
-                                  : PollinationsImageService.pauseQueue,
+                                  ? FreeImageProviderService.resumeQueue
+                                  : FreeImageProviderService.pauseQueue,
                               icon: Icon(
                                 q.isPaused
                                     ? Icons.play_arrow_rounded
@@ -1385,7 +1307,7 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
                             ),
                             const SizedBox(width: 6),
                             OutlinedButton.icon(
-                              onPressed: PollinationsImageService.cancelActiveTask,
+                              onPressed: FreeImageProviderService.cancelActiveTask,
                               icon: const Icon(
                                 Icons.stop_rounded,
                                 size: 13,
