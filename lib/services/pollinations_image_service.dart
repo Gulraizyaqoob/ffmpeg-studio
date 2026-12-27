@@ -94,6 +94,25 @@ class PollinationsImageService {
   static bool _paused = false;
   static bool _cancelled = false;
   static HttpClient? _activeClient;
+  static DateTime? _lastFreeClassicRequestAt;
+
+  static String _responseSnippet(List<int> bytes, {int maxLen = 140}) {
+    if (bytes.isEmpty) return '';
+    try {
+      final raw = utf8.decode(bytes.length > 1024 ? bytes.sublist(0, 1024) : bytes,
+          allowMalformed: true);
+      final cleaned = raw
+          .replaceAll(RegExp(r'<script[^>]*>[\s\S]*?</script>', caseSensitive: false), ' ')
+          .replaceAll(RegExp(r'<style[^>]*>[\s\S]*?</style>', caseSensitive: false), ' ')
+          .replaceAll(RegExp(r'<[^>]+>'), ' ')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+      if (cleaned.length <= maxLen) return cleaned;
+      return '${cleaned.substring(0, maxLen)}...';
+    } catch (_) {
+      return '';
+    }
+  }
 
   static final ValueNotifier<PollinationsQueueState> queueState =
       ValueNotifier<PollinationsQueueState>(const PollinationsQueueState());
@@ -219,6 +238,23 @@ class PollinationsImageService {
     const backoffSecs = [12, 26, 48, 65];
     String lastError = 'Unknown error';
 
+    // Honor the 46-second Pollinations Free Classic cooldown across back-to-back single calls too
+    if (!useApi && _lastFreeClassicRequestAt != null) {
+      final elapsedSec =
+          DateTime.now().difference(_lastFreeClassicRequestAt!).inSeconds;
+      final remaining = kFreeClassicCooldownSeconds - elapsedSec;
+      if (remaining > 0) {
+        for (int rem = remaining; rem > 0; rem--) {
+          if (_cancelled) throw Exception('Cancelled by user.');
+          await _waitWhilePaused();
+          onStatus?.call(
+            'Pollinations Free Classic cooldown (${rem}s remaining before Scene ${scene.sceneNumber})...',
+          );
+          await Future<void>.delayed(const Duration(seconds: 1));
+        }
+      }
+    }
+
     for (int attempt = 0; attempt <= backoffSecs.length; attempt++) {
       if (_cancelled) throw Exception('Cancelled by user.');
       await _waitWhilePaused();
@@ -233,6 +269,9 @@ class PollinationsImageService {
           'Generating Scene ${scene.sceneNumber} (${useApi ? "API ${cfg.model}" : "Free Classic"}, seed ${scene.seed})'
           '${attempt > 0 ? " • Retry #$attempt" : ""}...',
         );
+        if (!useApi) {
+          _lastFreeClassicRequestAt = DateTime.now();
+        }
         final req = await client.getUrl(uri);
         req.headers.set(HttpHeaders.userAgentHeader, 'FFmpegStudioPro/5.0');
         req.headers.set(HttpHeaders.acceptHeader, 'image/jpeg,image/png,image/webp,*/*');
@@ -247,6 +286,9 @@ class PollinationsImageService {
         final bytes = await consolidateHttpClientResponseBytes(res);
         client.close(force: true);
         _activeClient = null;
+        if (!useApi) {
+          _lastFreeClassicRequestAt = DateTime.now();
+        }
 
         if (_cancelled) throw Exception('Cancelled by user.');
 
@@ -265,15 +307,21 @@ class PollinationsImageService {
             return outPath;
           }
           lastError =
-              'Downloaded payload was not a valid image (${bytes.length} bytes).';
+              'Pollinations ${useApi ? "API" : "Free Classic"} returned invalid image payload (${bytes.length} bytes).';
         } else if (res.statusCode == 402 ||
             res.statusCode == 429 ||
             res.statusCode == 503 ||
             res.statusCode == 502 ||
             res.statusCode == 504) {
-          lastError = 'Pollinations HTTP ${res.statusCode} (rate-limited/busy)';
+          final snippet = _responseSnippet(bytes);
+          lastError =
+              'Pollinations ${useApi ? "API" : "Free Classic"} HTTP ${res.statusCode} (rate-limited/busy'
+              '${snippet.isNotEmpty ? ": $snippet" : ""})';
         } else {
-          lastError = 'Pollinations HTTP ${res.statusCode}';
+          final snippet = _responseSnippet(bytes);
+          lastError =
+              'Pollinations ${useApi ? "API" : "Free Classic"} HTTP ${res.statusCode}'
+              '${snippet.isNotEmpty ? ": $snippet" : ""}';
           break;
         }
       } catch (e) {

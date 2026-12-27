@@ -488,6 +488,7 @@ class FreeImageProviderService {
     );
 
     String lastError = 'All free image providers failed.';
+    final providerErrors = <String>[];
 
     for (int pIdx = 0; pIdx < chain.length; pIdx++) {
       if (_cancelled) throw Exception('Cancelled by user.');
@@ -546,6 +547,7 @@ class FreeImageProviderService {
       } catch (e) {
         if (_cancelled) throw Exception('Cancelled by user.');
         lastError = e.toString().replaceFirst('Exception: ', '');
+        providerErrors.add('${provider.shortBadge}: $lastError');
         if (pIdx < chain.length - 1) {
           final nextProv = chain[pIdx + 1];
           final switchMsg =
@@ -568,9 +570,12 @@ class FreeImageProviderService {
       }
     }
 
+    final summary = providerErrors.isNotEmpty
+        ? providerErrors.join(' | ')
+        : lastError;
     scene.status = 'error';
-    scene.errorMessage = lastError;
-    throw Exception('Scene ${scene.sceneNumber} failed: $lastError');
+    scene.errorMessage = summary;
+    throw Exception('Scene ${scene.sceneNumber} failed: $summary');
   }
 
   // ===========================================================================

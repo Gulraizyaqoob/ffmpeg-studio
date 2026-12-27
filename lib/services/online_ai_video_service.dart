@@ -1,11 +1,12 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:path/path.dart' as p;
+import '../models/documentary_project.dart';
 import 'ai_image_service.dart';
 import 'ai_tools_service.dart';
 import 'ffmpeg_service.dart';
+import 'free_image_provider_service.dart';
 
 /// Metadata for a live public Hugging Face Gradio Space running an open-source video model.
 class OnlineVideoSpaceInfo {
@@ -48,7 +49,7 @@ class OnlineAiVideoResult {
 ///     * HunyuanVideo (Tencent Open-Source)
 ///     * Any Custom Public Hugging Face Space ID!
 /// - Hugging Face Inference Router (with optional free HF token)
-/// - Instant Online AI Cinema Motion (Free Pollinations FLUX online + lightweight FFmpeg camera motion)
+/// - Instant Online AI Cinema Motion (100% Free Multi-Provider FLUX + lightweight FFmpeg Ken Burns motion)
 class OnlineAiVideoService {
   static const String _userAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
@@ -92,8 +93,9 @@ class OnlineAiVideoService {
     ),
     (
       id: 'online_cinema',
-      label: 'Instant Online AI Cinema (Free Pollinations FLUX + Motion)',
-      subtitle: 'Zero queue, always-online cloud AI scene + smooth camera motion',
+      label: 'Instant Online AI Cinema (Free Multi-Provider FLUX + Motion)',
+      subtitle:
+          'Cloudflare / Hugging Face / Pollinations Free FLUX + smooth FFmpeg Ken Burns motion',
     ),
   ];
 
@@ -108,6 +110,7 @@ class OnlineAiVideoService {
 
   static void cancelActiveGeneration() {
     _cancelRequested = true;
+    FreeImageProviderService.cancelActiveTask();
     try {
       _activeClient?.close(force: true);
     } catch (_) {}
@@ -116,6 +119,34 @@ class OnlineAiVideoService {
       _activeFfmpegProc?.kill(ProcessSignal.sigkill);
     } catch (_) {}
     _activeFfmpegProc = null;
+  }
+
+  static String _responseSnippet(String raw, {int maxLen = 150}) {
+    final cleaned = raw
+        .replaceAll(
+            RegExp(r'<script[^>]*>[\s\S]*?</script>', caseSensitive: false), ' ')
+        .replaceAll(
+            RegExp(r'<style[^>]*>[\s\S]*?</style>', caseSensitive: false), ' ')
+        .replaceAll(RegExp(r'<[^>]+>'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (cleaned.isEmpty) return '';
+    if (cleaned.length <= maxLen) return cleaned;
+    return '${cleaned.substring(0, maxLen)}...';
+  }
+
+  static Future<void> _cancellableDelay(
+    int seconds, {
+    required String label,
+    void Function(String msg, double progress)? onProgress,
+    double progress = 0.25,
+  }) async {
+    for (int rem = seconds; rem > 0; rem--) {
+      if (_cancelRequested) throw Exception('Video generation cancelled.');
+      onProgress?.call('$label (${rem}s)...', progress);
+      await Future<void>.delayed(const Duration(seconds: 1));
+    }
+    if (_cancelRequested) throw Exception('Video generation cancelled.');
   }
 
   static File get _settingsFile {
@@ -144,10 +175,21 @@ class OnlineAiVideoService {
       customSpaceId = newCustomSpaceId.trim();
     }
     if (newHfToken != null) {
+      final cleanToken = newHfToken.trim();
       final updated = AiImageService.freeGenSettings.copyWith(
-        hfToken: newHfToken.trim(),
+        hfToken: cleanToken,
       );
       AiImageService.saveFreeGenSettings(updated);
+      // Keep FreeImageProviderService's Hugging Face token synced cleanly too
+      FreeImageProviderService.loadSettings();
+      if (FreeImageProviderService.settings.huggingFaceToken.trim() !=
+          cleanToken) {
+        FreeImageProviderService.saveSettings(
+          FreeImageProviderService.settings.copyWith(
+            huggingFaceToken: cleanToken,
+          ),
+        );
+      }
     }
     try {
       _settingsFile.writeAsStringSync(
@@ -421,7 +463,7 @@ class OnlineAiVideoService {
       final baseProg = 0.14 + (i / math.max(1, candidateSpaces.length)) * 0.45;
       onProgress?.call(
         'Connecting to online open-source Space ($spaceId)...',
-        baseProg.clamp(0.14, 0.70),
+        baseProg.clamp(0.14, 0.70).toDouble(),
       );
       try {
         final mp4Path = await _runGradioVideoSpace(
@@ -434,7 +476,10 @@ class OnlineAiVideoService {
           durationSec: durationSec,
           referenceImagePath: referenceImagePath,
           onProgress: (m, pFrac) {
-            onProgress?.call(m, (baseProg + pFrac * 0.40).clamp(0.15, 0.96));
+            onProgress?.call(
+              m,
+              (baseProg + pFrac * 0.40).clamp(0.15, 0.96).toDouble(),
+            );
           },
         );
         onProgress?.call('AI Video generated online via $spaceId!', 1.0);
@@ -444,7 +489,16 @@ class OnlineAiVideoService {
           detailNote: 'Generated online on free open-source Space: $spaceId',
         );
       } catch (e) {
-        errors.add('$spaceId: $e');
+        if (_cancelRequested) rethrow;
+        final errText = e.toString().replaceFirst('Exception: ', '');
+        final entry = errText.startsWith(spaceId) ? errText : '$spaceId: $errText';
+        errors.add(entry);
+        if (i < candidateSpaces.length - 1) {
+          onProgress?.call(
+            'Skipping $spaceId (${_responseSnippet(errText, maxLen: 90)}) — trying next healthy Space...',
+            baseProg.clamp(0.14, 0.72).toDouble(),
+          );
+        }
       }
     }
 
@@ -457,14 +511,15 @@ class OnlineAiVideoService {
           onProgress: onProgress,
         );
       } catch (e) {
-        errors.add('HF Router: $e');
+        if (_cancelRequested) rethrow;
+        errors.add(e.toString().replaceFirst('Exception: ', ''));
       }
     }
 
-    // Graceful Online AI Cinema fallback if public ZeroGPU queues are temporarily full/quota-limited
+    // Graceful Online AI Cinema fallback if public ZeroGPU queues are temporarily unavailable
     if (allowCinemaFallback && !_cancelRequested) {
       onProgress?.call(
-        'Public ZeroGPU queues busy — generating Online AI Cinema HD clip...',
+        'ZeroGPU Spaces unavailable — switching to Free Multi-Provider AI Cinema + FFmpeg Motion...',
         0.55,
       );
       return _generateOnlineCinemaMotionClip(
@@ -474,15 +529,17 @@ class OnlineAiVideoService {
         cameraMotion: cameraMotion,
         referenceImagePath: referenceImagePath,
         usedAsFallback: true,
-        fallbackReason: errors.isNotEmpty ? errors.first : 'Public cloud GPUs busy',
+        fallbackReason: errors.isNotEmpty
+            ? errors.take(2).join(' | ')
+            : 'Public cloud GPUs busy',
         onProgress: onProgress,
       );
     }
 
     throw Exception(
-      'All online free GPU Spaces are currently busy or sleeping.\n'
-      'Tip: Enable "Auto-Fallback to Online AI Cinema" or add a free Hugging Face token for higher ZeroGPU quota.\n'
-      'Details: ${errors.take(3).join(" | ")}',
+      'All online free GPU Spaces failed or are currently paused/busy.\n'
+      'Tip: Enable "Instant Cinema fallback if GPU busy" to fall back automatically to Cloudflare / Hugging Face / Pollinations Free + FFmpeg Motion.\n'
+      'Details: ${errors.take(4).join(" | ")}',
     );
   }
 
@@ -519,36 +576,73 @@ class OnlineAiVideoService {
 
     try {
       // 1. Discover Gradio API schema via /gradio_api/info (Gradio 5) or /info (Gradio 4)
+      // Gracefully retry once on HTTP 503 (cold-start / paused Space) and capture exact diagnostics.
       String apiPrefix = '/gradio_api';
       Map<String, dynamic>? infoJson;
+      String lastProbeError = 'no response';
       for (final candidate in const [
         (prefix: '/gradio_api', path: '/gradio_api/info'),
         (prefix: '', path: '/info'),
       ]) {
         if (_cancelRequested) throw Exception('Cancelled');
-        try {
-          final req = await client.getUrl(Uri.parse('$hostUrl${candidate.path}'));
-          req.headers.set(HttpHeaders.acceptHeader, 'application/json');
-          if (hfToken.isNotEmpty) {
-            req.headers.set('Authorization', 'Bearer $hfToken');
-          }
-          final resp = await req.close().timeout(const Duration(seconds: 10));
-          if (resp.statusCode == 200) {
-            final raw = await resp.transform(utf8.decoder).join();
-            final dec = jsonDecode(raw);
-            if (dec is Map) {
-              infoJson = Map<String, dynamic>.from(dec);
-              apiPrefix = candidate.prefix;
+        bool skipToNextPath = false;
+        for (int attempt = 0; attempt < 2; attempt++) {
+          if (_cancelRequested) throw Exception('Cancelled');
+          try {
+            final req = await client.getUrl(Uri.parse('$hostUrl${candidate.path}'));
+            req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+            if (hfToken.isNotEmpty) {
+              req.headers.set('Authorization', 'Bearer $hfToken');
+            }
+            final resp = await req.close().timeout(const Duration(seconds: 12));
+            final raw = await resp
+                .transform(const Utf8Decoder(allowMalformed: true))
+                .join();
+            if (resp.statusCode == 200) {
+              final dec = jsonDecode(raw);
+              if (dec is Map) {
+                infoJson = Map<String, dynamic>.from(dec);
+                apiPrefix = candidate.prefix;
+                break;
+              }
+              lastProbeError = 'HTTP 200 non-JSON schema at ${candidate.path}';
               break;
             }
-          } else {
-            await resp.drain<void>();
+            final snippet = _responseSnippet(raw);
+            lastProbeError =
+                'HTTP ${resp.statusCode} at ${candidate.path}${snippet.isNotEmpty ? " ($snippet)" : ""}';
+            if (resp.statusCode == 503 && attempt == 0) {
+              await _cancellableDelay(
+                6,
+                label:
+                    '$spaceId returned HTTP 503 (paused/cold-start) — retrying once in',
+                onProgress: onProgress,
+                progress: 0.12,
+              );
+              continue;
+            }
+            if (resp.statusCode == 503) {
+              // Still 503 after retry — Space itself is sleeping/overloaded; abort Space immediately
+              throw Exception('$spaceId returned $lastProbeError');
+            }
+            if (resp.statusCode == 404) {
+              skipToNextPath = true;
+            }
+            break;
+          } catch (e) {
+            if (_cancelRequested) rethrow;
+            if (e.toString().contains('$spaceId returned HTTP 503')) rethrow;
+            lastProbeError =
+                '${candidate.path}: ${e.toString().replaceFirst("Exception: ", "")}';
+            break;
           }
-        } catch (_) {}
+        }
+        if (infoJson != null) break;
+        if (!skipToNextPath && lastProbeError.contains('HTTP 503')) break;
       }
 
       if (infoJson == null) {
-        throw Exception('Space offline or Gradio API unavailable');
+        throw Exception('$spaceId Gradio API unavailable ($lastProbeError)');
       }
 
       // 2. Find the best text-to-video / image-to-video endpoint in named_endpoints
@@ -676,39 +770,91 @@ class OnlineAiVideoService {
         }
       }
 
-      // 4. POST /gradio_api/call/<fn> to queue cloud GPU generation
+      // 4. POST /gradio_api/call/<fn> to queue cloud GPU generation (with 1x HTTP 503 cold-start retry)
       final fnName = chosenEndpoint!.replaceFirst(RegExp(r'^/+'), '');
       final callUrl = '$hostUrl$apiPrefix/call/$fnName';
       onProgress?.call('Submitting job to $spaceId cloud GPU...', 0.25);
 
-      final postReq = await client.postUrl(Uri.parse(callUrl));
-      postReq.headers.contentType = ContentType.json;
-      if (hfToken.isNotEmpty) {
-        postReq.headers.set('Authorization', 'Bearer $hfToken');
+      String postBody = '';
+      int postStatus = 0;
+      for (int attempt = 0; attempt < 2; attempt++) {
+        if (_cancelRequested) throw Exception('Cancelled');
+        final postReq = await client.postUrl(Uri.parse(callUrl));
+        postReq.headers.contentType = ContentType.json;
+        if (hfToken.isNotEmpty) {
+          postReq.headers.set('Authorization', 'Bearer $hfToken');
+        }
+        postReq.write(jsonEncode({'data': dataArgs}));
+        final postResp = await postReq.close().timeout(const Duration(seconds: 25));
+        postStatus = postResp.statusCode;
+        postBody = await postResp
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .join();
+        if (postStatus == 200) break;
+        if (postStatus == 503 && attempt == 0) {
+          final snippet = _responseSnippet(postBody);
+          await _cancellableDelay(
+            6,
+            label:
+                '$spaceId ($fnName) queue returned HTTP 503${snippet.isNotEmpty ? " ($snippet)" : ""} — retrying once in',
+            onProgress: onProgress,
+            progress: 0.28,
+          );
+          continue;
+        }
+        break;
       }
-      postReq.write(jsonEncode({'data': dataArgs}));
-      final postResp = await postReq.close().timeout(const Duration(seconds: 20));
-      final postBody = await postResp.transform(utf8.decoder).join();
-      if (postResp.statusCode != 200) {
-        throw Exception('Queue rejected (HTTP ${postResp.statusCode})');
+      if (postStatus != 200) {
+        final snippet = _responseSnippet(postBody);
+        throw Exception(
+          '$spaceId ($fnName) queue rejected (HTTP $postStatus'
+          '${snippet.isNotEmpty ? ": $snippet" : ""})',
+        );
       }
       final postJson = jsonDecode(postBody);
       final eventId = (postJson is Map ? postJson['event_id'] : null)?.toString();
       if (eventId == null || eventId.isEmpty) {
-        throw Exception('No event_id returned from $spaceId');
+        throw Exception(
+          '$spaceId ($fnName) returned no event_id (${_responseSnippet(postBody)})',
+        );
       }
 
-      // 5. Stream SSE events until `event: complete` (or `event: error`)
+      // 5. Stream SSE events until `event: complete` (or `event: error`), with 1x HTTP 503 retry
       onProgress?.call('Generating AI video on $spaceId cloud GPU...', 0.40);
-      final sseReq = await client.getUrl(Uri.parse('$callUrl/$eventId'));
-      sseReq.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
-      if (hfToken.isNotEmpty) {
-        sseReq.headers.set('Authorization', 'Bearer $hfToken');
+      HttpClientResponse? sseResp;
+      for (int attempt = 0; attempt < 2; attempt++) {
+        if (_cancelRequested) throw Exception('Cancelled');
+        final sseReq = await client.getUrl(Uri.parse('$callUrl/$eventId'));
+        sseReq.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
+        if (hfToken.isNotEmpty) {
+          sseReq.headers.set('Authorization', 'Bearer $hfToken');
+        }
+        final resp = await sseReq.close().timeout(const Duration(seconds: 30));
+        if (resp.statusCode == 200) {
+          sseResp = resp;
+          break;
+        }
+        final errBody = await resp
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .join();
+        final snippet = _responseSnippet(errBody);
+        if (resp.statusCode == 503 && attempt == 0) {
+          await _cancellableDelay(
+            6,
+            label:
+                '$spaceId ($fnName) SSE returned HTTP 503${snippet.isNotEmpty ? " ($snippet)" : ""} — retrying once in',
+            onProgress: onProgress,
+            progress: 0.40,
+          );
+          continue;
+        }
+        throw Exception(
+          '$spaceId ($fnName) SSE stream error (HTTP ${resp.statusCode}'
+          '${snippet.isNotEmpty ? ": $snippet" : ""})',
+        );
       }
-      final sseResp = await sseReq.close().timeout(const Duration(seconds: 30));
-      if (sseResp.statusCode != 200) {
-        await sseResp.drain<void>();
-        throw Exception('SSE stream error (HTTP ${sseResp.statusCode})');
+      if (sseResp == null) {
+        throw Exception('$spaceId ($fnName) SSE stream failed to open');
       }
 
       String currentEvent = '';
@@ -737,17 +883,17 @@ class OnlineAiVideoService {
             ticks++;
             onProgress?.call(
               'Rendering neural video frames on $spaceId (${ticks}s)...',
-              (0.42 + (ticks / 80.0).clamp(0.0, 0.44)),
+              (0.42 + (ticks / 80.0).clamp(0.0, 0.44).toDouble()),
             );
           }
         }
       }
 
       if (errorPayload != null) {
-        throw Exception('Space error: $errorPayload');
+        throw Exception('$spaceId error: ${_responseSnippet(errorPayload)}');
       }
       if (completePayload == null) {
-        throw Exception('No video returned from $spaceId');
+        throw Exception('$spaceId finished without returning a video payload');
       }
 
       // 6. Extract output video URL from Gradio completion payload
@@ -891,41 +1037,82 @@ class OnlineAiVideoService {
     _activeClient = client;
 
     try {
-      String lastErr = '';
+      final modelErrors = <String>[];
       for (int i = 0; i < models.length; i++) {
         if (_cancelRequested) throw Exception('Cancelled');
         final m = models[i];
-        onProgress?.call('Generating online via HF $m...', 0.25 + i * 0.15);
-        try {
-          final uri = Uri.parse('https://router.huggingface.co/hf-inference/models/$m');
-          final req = await client.postUrl(uri);
-          req.headers.set('Authorization', 'Bearer $hfToken');
-          req.headers.contentType = ContentType.json;
-          req.write(jsonEncode({'inputs': prompt}));
-          final resp = await req.close().timeout(const Duration(seconds: 120));
-          final bytes = await resp.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
-          final mime = (resp.headers.contentType?.mimeType ?? '').toLowerCase();
-          if (resp.statusCode == 200 &&
-              bytes.length > 15000 &&
-              !mime.contains('json') &&
-              !mime.contains('html')) {
-            final dir = await _outputDir();
-            final stamp = DateTime.now().millisecondsSinceEpoch % 1000000;
-            final outPath = p.join(dir.path, 'ai_hf_${m.split('/').last}_$stamp.mp4');
-            await File(outPath).writeAsBytes(bytes, flush: true);
-            onProgress?.call('AI Video generated via $m!', 1.0);
-            return OnlineAiVideoResult(
-              filePath: outPath,
-              engineUsed: m,
-              detailNote: 'Generated online via Hugging Face Inference ($m)',
+        final baseProg = (0.25 + i * 0.15).clamp(0.25, 0.85).toDouble();
+        onProgress?.call('Generating online via HF $m...', baseProg);
+        for (int attempt = 0; attempt < 2; attempt++) {
+          if (_cancelRequested) throw Exception('Cancelled');
+          try {
+            final uri = Uri.parse(
+              'https://router.huggingface.co/hf-inference/models/$m',
             );
+            final req = await client.postUrl(uri);
+            req.headers.set('Authorization', 'Bearer $hfToken');
+            req.headers.contentType = ContentType.json;
+            req.write(jsonEncode({'inputs': prompt}));
+            final resp = await req.close().timeout(const Duration(seconds: 120));
+            final bytes = await resp.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
+            final mime = (resp.headers.contentType?.mimeType ?? '').toLowerCase();
+            if (resp.statusCode == 200 &&
+                bytes.length > 15000 &&
+                !mime.contains('json') &&
+                !mime.contains('html')) {
+              final dir = await _outputDir();
+              final stamp = DateTime.now().millisecondsSinceEpoch % 1000000;
+              final outPath =
+                  p.join(dir.path, 'ai_hf_${m.split('/').last}_$stamp.mp4');
+              await File(outPath).writeAsBytes(bytes, flush: true);
+              onProgress?.call('AI Video generated via $m!', 1.0);
+              return OnlineAiVideoResult(
+                filePath: outPath,
+                engineUsed: m,
+                detailNote: 'Generated online via Hugging Face Inference ($m)',
+              );
+            }
+            final bodyStr = utf8.decode(
+              bytes.length > 1024 ? bytes.sublist(0, 1024) : bytes,
+              allowMalformed: true,
+            );
+            final snippet = _responseSnippet(bodyStr);
+            if (resp.statusCode == 503 && attempt == 0) {
+              int waitSec = 8;
+              try {
+                final dec = jsonDecode(bodyStr);
+                if (dec is Map && dec['estimated_time'] is num) {
+                  waitSec = (dec['estimated_time'] as num)
+                      .ceil()
+                      .clamp(6, 20)
+                      .toInt();
+                }
+              } catch (_) {}
+              await _cancellableDelay(
+                waitSec,
+                label: 'HF Router $m returned HTTP 503 (cold-start) — retrying once in',
+                onProgress: onProgress,
+                progress: baseProg,
+              );
+              continue;
+            }
+            modelErrors.add(
+              'HF Router $m HTTP ${resp.statusCode}'
+              '${snippet.isNotEmpty ? ": $snippet" : ""}',
+            );
+            break;
+          } catch (e) {
+            if (_cancelRequested) rethrow;
+            modelErrors.add(
+              'HF Router $m: ${e.toString().replaceFirst("Exception: ", "")}',
+            );
+            break;
           }
-          lastErr = 'HTTP ${resp.statusCode}';
-        } catch (e) {
-          lastErr = '$e';
         }
       }
-      throw Exception('HF Inference models unavailable ($lastErr)');
+      throw Exception(
+        'HF Inference Router models unavailable (${modelErrors.join(" | ")})',
+      );
     } finally {
       if (_activeClient == client) _activeClient = null;
       try {
@@ -935,8 +1122,9 @@ class OnlineAiVideoService {
   }
 
   // ===========================================================================
-  // INSTANT ONLINE AI CINEMA MOTION (Free Cloud Pollinations FLUX + FFmpeg Motion)
-  // Always 100% Free, Zero Queue, Zero Local GPU!
+  // INSTANT ONLINE AI CINEMA MOTION
+  // Powered by FreeImageProviderService (Cloudflare -> Hugging Face -> Pollinations Free
+  // with 46s rate-limit & 503/429 backoff -> Local SD) + Smooth Local FFmpeg Ken Burns Motion
   // ===========================================================================
   static Future<OnlineAiVideoResult> _generateOnlineCinemaMotionClip({
     required String prompt,
@@ -954,66 +1142,94 @@ class OnlineAiVideoService {
     final int outH = isPortrait ? 1920 : (isSquare ? 1080 : 1080);
 
     String sceneImagePath;
+    FreeImageProvider? usedImageProvider;
+
     if (referenceImagePath != null &&
         referenceImagePath.isNotEmpty &&
         File(referenceImagePath).existsSync()) {
       sceneImagePath = referenceImagePath;
-      onProgress?.call('Animating your reference photo with cinematic camera motion...', 0.45);
-    } else {
       onProgress?.call(
-        'Generating high-detail AI scene online (Free Cloud FLUX)...',
+        'Animating your reference photo with smooth FFmpeg Ken Burns motion...',
+        0.45,
+      );
+    } else {
+      FreeImageProviderService.loadSettings();
+      // If user configured an HF token in Online AI Video, share it with FreeImageProviderService too
+      if (hfToken.isNotEmpty &&
+          FreeImageProviderService.settings.huggingFaceToken.trim().isEmpty) {
+        FreeImageProviderService.saveSettings(
+          FreeImageProviderService.settings.copyWith(huggingFaceToken: hfToken),
+        );
+      }
+
+      final activeChain = FreeImageProviderService.resolveFallbackChain(
+        FreeImageProviderService.settings,
+      );
+      final chainSummary = activeChain.map((e) => e.shortBadge).join(' -> ');
+      onProgress?.call(
+        'Generating AI cinema scene via Free Image Engine ($chainSummary)...',
         0.25,
       );
-      final genW = isPortrait ? 768 : (isSquare ? 1024 : 1280);
-      final genH = isPortrait ? 1280 : (isSquare ? 1024 : 768);
-      final seed = DateTime.now().millisecondsSinceEpoch % 999999;
-      final fullPrompt =
-          '$prompt, cinematic film still, ultra detailed, dramatic lighting, photorealistic 8k';
-      final url =
-          'https://image.pollinations.ai/prompt/${Uri.encodeComponent(fullPrompt)}'
-          '?width=$genW&height=$genH&model=flux&nologo=true&seed=$seed';
 
-      final client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 20)
-        ..userAgent = _userAgent;
-      _activeClient = client;
+      final seed = DateTime.now().millisecondsSinceEpoch % 999999;
+      final durDouble = durationSec.clamp(3, 15).toDouble();
+      final tempProject = DocumentaryProject(
+        id: 'online_cinema_clips',
+        topic: prompt,
+        lockedVisualStyle:
+            'Cinematic film still, ultra detailed, dramatic lighting, photorealistic 8k, '
+            'shallow depth of field, no text, no subtitles, no watermarks.',
+      );
+      final tempScene = DocumentaryScene(
+        sceneNumber: 1,
+        timestamp: '00:00 - 00:${durDouble.round().toString().padLeft(2, "0")}',
+        startSec: 0.0,
+        endSec: durDouble,
+        narrationLine: prompt,
+        visualPlan: prompt,
+        imagePrompt: prompt,
+        motionPreset: DocumentaryMotionPreset.slowZoomIn,
+        seed: seed,
+      );
+
       try {
-        final req = await client.getUrl(Uri.parse(url));
-        req.headers.set(HttpHeaders.acceptHeader, 'image/*,*/*;q=0.8');
-        final resp = await req.close().timeout(const Duration(seconds: 45));
-        if (resp.statusCode != 200) {
-          await resp.drain<void>();
-          throw Exception('Online AI scene returned HTTP ${resp.statusCode}');
-        }
-        final bytes = await resp.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
-        if (bytes.length < 4000) {
-          throw Exception('Online AI image too small');
-        }
-        final dir = await _outputDir();
-        sceneImagePath = p.join(dir.path, 'ai_scene_$seed.jpg');
-        await File(sceneImagePath).writeAsBytes(bytes, flush: true);
-      } finally {
-        if (_activeClient == client) _activeClient = null;
-        try {
-          client.close(force: true);
-        } catch (_) {}
+        final generated = await FreeImageProviderService.generateSingleSceneImage(
+          project: tempProject,
+          scene: tempScene,
+          onStatus: (msg) {
+            onProgress?.call(msg, 0.42);
+          },
+        );
+        sceneImagePath = generated.imagePath;
+        usedImageProvider = generated.usedProvider;
+      } catch (e) {
+        if (_cancelRequested) throw Exception('Video generation cancelled.');
+        final cleanErr = e.toString().replaceFirst('Exception: ', '');
+        throw Exception(
+          'Online AI Cinema image generation failed across free providers ($chainSummary): $cleanErr',
+        );
       }
     }
 
     if (_cancelRequested) throw Exception('Cancelled');
 
-    onProgress?.call('Rendering smooth 30fps cinematic camera motion MP4...', 0.72);
+    final providerLabel = usedImageProvider?.shortBadge ?? 'REFERENCE IMAGE';
+    onProgress?.call(
+      'Scene ready ($providerLabel) — rendering smooth 30fps FFmpeg Ken Burns MP4...',
+      0.72,
+    );
     final dir = await _outputDir();
     final safeSlug = prompt
         .toLowerCase()
         .replaceAll(RegExp(r'[^a-z0-9]+'), '_')
         .replaceAll(RegExp(r'^_+|_+$'), '');
-    final shortSlug =
-        safeSlug.isEmpty ? 'scene' : safeSlug.substring(0, safeSlug.length > 26 ? 26 : safeSlug.length);
+    final shortSlug = safeSlug.isEmpty
+        ? 'scene'
+        : safeSlug.substring(0, safeSlug.length > 26 ? 26 : safeSlug.length);
     final stamp = DateTime.now().millisecondsSinceEpoch % 1000000;
     final outPath = p.join(dir.path, 'ai_cinema_${shortSlug}_$stamp.mp4');
 
-    final dur = durationSec.clamp(3, 15);
+    final dur = durationSec.clamp(3, 15).toInt();
     final frames = dur * 30;
     final String zpExpr;
     switch (cameraMotion) {
@@ -1040,8 +1256,16 @@ class OnlineAiVideoService {
         break;
     }
 
+    final bool shouldCropWatermark =
+        usedImageProvider == FreeImageProvider.pollinationsZeroAccount &&
+            FreeImageProviderService.isPollinationsFreeImage(sceneImagePath) &&
+            FreeImageProviderService.settings.autoCropPollinationsWatermark;
+    final cropPrefix = shouldCropWatermark
+        ? 'crop=floor(iw*0.95/2)*2:floor(ih*0.95/2)*2:0:0,'
+        : '';
+
     final vf =
-        'scale=${outW * 2}:${outH * 2}:force_original_aspect_ratio=increase,'
+        '${cropPrefix}scale=${outW * 2}:${outH * 2}:force_original_aspect_ratio=increase:flags=lanczos,'
         'crop=${outW * 2}:${outH * 2},$zpExpr,format=yuv420p';
 
     final proc = await Process.start(FFmpegService.ffmpegPath, [
@@ -1068,22 +1292,24 @@ class OnlineAiVideoService {
     ]);
     _activeFfmpegProc = proc;
     final errBuf = StringBuffer();
-    proc.stderr.transform(utf8.decoder).listen(errBuf.write);
+    proc.stderr.transform(const Utf8Decoder(allowMalformed: true)).listen(errBuf.write);
     final code = await proc.exitCode;
     if (_activeFfmpegProc == proc) _activeFfmpegProc = null;
 
     if (_cancelRequested) throw Exception('Cancelled');
     if (code != 0 || !File(outPath).existsSync()) {
-      throw Exception('FFmpeg Cinema render failed: ${errBuf.toString()}');
+      throw Exception(
+        'FFmpeg Cinema render failed: ${_responseSnippet(errBuf.toString(), maxLen: 220)}',
+      );
     }
 
-    onProgress?.call('Online AI Cinema video ready!', 1.0);
+    onProgress?.call('Online AI Cinema video ready ($providerLabel)!', 1.0);
     return OnlineAiVideoResult(
       filePath: outPath,
-      engineUsed: 'Online AI Cinema (Cloud FLUX + Motion)',
+      engineUsed: 'Online AI Cinema ($providerLabel + FFmpeg Motion)',
       detailNote: usedAsFallback
-          ? 'Cloud GPU queues were busy ($fallbackReason), so generated via Instant Online AI Cinema HD!'
-          : 'Generated via Instant Online AI Cinema (Cloud FLUX + Smooth 30fps Motion)',
+          ? 'ZeroGPU Spaces were unavailable ($fallbackReason) — generated via Free $providerLabel + smooth 30fps FFmpeg Ken Burns motion!'
+          : 'Generated via Free $providerLabel + smooth 30fps FFmpeg Ken Burns motion',
       usedCinemaFallback: usedAsFallback,
     );
   }
@@ -1119,7 +1345,19 @@ class OnlineAiVideoService {
       break;
     }
     if (res == null || res.statusCode != 200) {
-      throw Exception('HTTP ${res?.statusCode ?? 0} downloading AI video');
+      String snippet = '';
+      if (res != null) {
+        try {
+          final errBody = await res
+              .transform(const Utf8Decoder(allowMalformed: true))
+              .join();
+          snippet = _responseSnippet(errBody);
+        } catch (_) {}
+      }
+      throw Exception(
+        '${uri.host} returned HTTP ${res?.statusCode ?? 0} downloading AI video'
+        '${snippet.isNotEmpty ? ": $snippet" : ""}',
+      );
     }
     final bytes = await res.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
     if (bytes.length < 8000) {
