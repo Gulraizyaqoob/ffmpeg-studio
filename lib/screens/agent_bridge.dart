@@ -1390,7 +1390,7 @@ $transcriptLines'''
                   if (wantOutline || bgModeArg.isNotEmpty) {
                     final mode = bgModeArg.isNotEmpty ? bgModeArg : 'black';
                     final outCol = ns(a['outline_color'], '#FFFFFF');
-                    final outPx = nd(a['outline_width'], 8.0).round().clamp(2, 24).toInt();
+                    final outPx = ni(a['outline_width'], 8).clamp(2, 24).toInt();
                     final outStyle = ns(a['outline_style'], 'solid').toLowerCase();
                     _setStatus(
                       wantOutline
