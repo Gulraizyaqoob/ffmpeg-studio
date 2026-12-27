@@ -27,6 +27,8 @@ import '../services/style_trainer_service.dart';
 import '../services/self_frame_overlay_service.dart';
 import '../services/asset_library_service.dart';
 import '../services/batch_guard_service.dart';
+import '../services/pollinations_image_service.dart';
+import '../services/documentary_motion_service.dart';
 import '../services/text_motion_engine.dart';
 import '../services/sticker_renderer.dart';
 import '../services/audio_spectrum_service.dart';
@@ -56,6 +58,7 @@ import '../widgets/flag_frame_dialog.dart';
 import '../widgets/asset_library_panel.dart';
 import '../widgets/self_frame_overlay_card.dart';
 import '../widgets/batch_guard_settings_dialog.dart';
+import '../widgets/documentary_studio_panel.dart';
 import '../widgets/online_ai_video_card.dart';
 import '../widgets/hyperframes_card.dart';
 import '../widgets/sfx_studio_card.dart';
@@ -3992,6 +3995,8 @@ class _HomeScreenState extends State<HomeScreen>
     StyleTrainerService.cancelActiveTask();
     SelfFrameOverlayService.cancelActiveTask();
     BatchGuardService.cancelGuardWait();
+    PollinationsImageService.cancelActiveTask();
+    DocumentaryMotionService.cancelActiveTask();
     OnlineAiVideoService.cancelActiveGeneration();
     _autosaveTimer?.cancel();
     _statusAutoHideTimer?.cancel();
@@ -14911,6 +14916,8 @@ class _HomeScreenState extends State<HomeScreen>
     StyleTrainerService.cancelActiveTask();
     SelfFrameOverlayService.cancelActiveTask();
     BatchGuardService.cancelGuardWait();
+    PollinationsImageService.cancelActiveTask();
+    DocumentaryMotionService.cancelActiveTask();
     OnlineAiVideoService.cancelActiveGeneration();
     StudioFontManager.cancelFontDownload();
     if (_isCancellingTask) {
@@ -20159,6 +20166,99 @@ class _HomeScreenState extends State<HomeScreen>
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            DocumentaryStudioPanel(
+              isProcessing: _isAnyBusy,
+              whisperModel: _whisperModel,
+              protectedSourcePaths: {
+                for (final c in _clips) c.path,
+                for (final l in _layers)
+                  if (l.content.isNotEmpty) l.content,
+                for (final m in _mediaPool) m.path,
+              },
+              onStatusUpdate: (busy, status, prog) {
+                setState(() {
+                  _isProcessing = busy;
+                  _statusMessage = status;
+                  _progress = prog;
+                  _showStatusCard = true;
+                });
+                _syncSpinner();
+              },
+              onAssembleToTimeline: ({
+                required List<String> clipPaths,
+                required bool useCrossfade,
+                String? voiceoverPath,
+                String? duckedMusicPath,
+              }) async {
+                final startClipIdx = _clips.length;
+                final startSec = _clips.isEmpty ? 0.0 : _clips.last.endSec;
+                await _addMultipleMediaToTimeline(clipPaths, autoPlay: false);
+                if (!mounted) return;
+                if (useCrossfade && clipPaths.length >= 2) {
+                  setState(() {
+                    final lastCut = math.min(
+                      _clips.length - 2,
+                      startClipIdx + clipPaths.length - 2,
+                    );
+                    for (int cIdx = startClipIdx; cIdx <= lastCut; cIdx++) {
+                      final leftId = _clips[cIdx].id;
+                      _cutTransitionsByClipId[leftId] = 'dissolve';
+                      _cutDurationsByClipId[leftId] = 0.4;
+                    }
+                  });
+                }
+                if (voiceoverPath != null && File(voiceoverPath).existsSync()) {
+                  _addFileToMediaPool(voiceoverPath);
+                  final voDur = await ClipService.probeDurationSec(voiceoverPath);
+                  if (mounted) {
+                    final voLayer = TimelineLayer(
+                      id: 'doc_vo_${DateTime.now().microsecondsSinceEpoch}',
+                      type: 'audio',
+                      name: p.basename(voiceoverPath),
+                      content: voiceoverPath,
+                      startSec: startSec,
+                      endSec: startSec + voDur,
+                      position: 'a1',
+                      trackLane: 0,
+                    )..sourceDurationSec = voDur;
+                    setState(() {
+                      _layers.add(voLayer);
+                      _layerStyles.putIfAbsent(voLayer.id, () => LayerStyle());
+                    });
+                  }
+                }
+                if (duckedMusicPath != null && File(duckedMusicPath).existsSync()) {
+                  _addFileToMediaPool(duckedMusicPath);
+                  final bgmDur =
+                      await ClipService.probeDurationSec(duckedMusicPath);
+                  if (mounted) {
+                    final bgmLayer = TimelineLayer(
+                      id: 'doc_bgm_${DateTime.now().microsecondsSinceEpoch}',
+                      type: 'audio',
+                      name: p.basename(duckedMusicPath),
+                      content: duckedMusicPath,
+                      startSec: startSec,
+                      endSec: startSec + bgmDur,
+                      position: 'a2',
+                      trackLane: 0,
+                    )..sourceDurationSec = bgmDur;
+                    setState(() {
+                      _layers.add(bgmLayer);
+                      _layerStyles.putIfAbsent(bgmLayer.id, () => LayerStyle());
+                      _autoDucking = true;
+                    });
+                  }
+                }
+                _syncAudioLayerPlayers(_currentSec, forceSeek: true);
+              },
+              onRenderedVideoReady: (path) async =>
+                  await _addMediaToTimeline(path, autoPlay: true),
+              onOutputReady: (path) => setState(() {
+                _lastOutputPath = path;
+                _showStatusCard = true;
+              }),
+            ),
+            const SizedBox(height: 8),
             TranscriptionEngineSettingsCard(
               isBusy: _isAnyBusy,
               onStatus: _setStatus,
