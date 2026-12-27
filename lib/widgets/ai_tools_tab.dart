@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
 import '../services/ai_tools_service.dart';
+import 'color_picker_dialog.dart';
 
 class AiToolsTab extends StatefulWidget {
   final bool hasVideos;
@@ -43,9 +44,27 @@ class _AiToolsTabState extends State<AiToolsTab> {
   double _kokoroSpeed = 1.0; // 0.7x to 1.4x
 
   // Video Background Removal (RVM MobileNetV3) state
-  String _videoBgMode = 'green'; // green, blur, black, blue, image, transparent
+  String _videoBgMode = 'green'; // green, blur, black, blue, image, transparent, original
   String _videoBgQuality = 'fast'; // fast, high
   String? _customBgImagePath;
+  bool _videoOutlineEnabled = false;
+  double _videoOutlineWidth = 8.0; // 2..24 px
+  Color _videoOutlineColor = const Color(0xFFFFFFFF);
+  String _videoOutlineStyle = 'solid'; // 'solid' | 'glow' | 'double'
+
+  static const List<({String label, Color color})> _outlineColorPresets = [
+    (label: 'White', color: Color(0xFFFFFFFF)),
+    (label: 'Yellow', color: Color(0xFFFACC15)),
+    (label: 'Cyan', color: Color(0xFF22D3EE)),
+    (label: 'Red', color: Color(0xFFEF4444)),
+    (label: 'Purple', color: Color(0xFFA855F7)),
+    (label: 'Green', color: Color(0xFF4ADE80)),
+  ];
+
+  static String _colorToHex(Color c) {
+    final v = c.value & 0xFFFFFF;
+    return '#${v.toRadixString(16).padLeft(6, '0').toUpperCase()}';
+  }
 
   @override
   void dispose() {
@@ -131,13 +150,19 @@ class _AiToolsTabState extends State<AiToolsTab> {
         bgMode: _videoBgMode,
         qualityMode: _videoBgQuality,
         customBgImagePath: _customBgImagePath,
+        outlineEnabled: _videoOutlineEnabled,
+        outlineWidth: _videoOutlineWidth.round(),
+        outlineColorHex: _colorToHex(_videoOutlineColor),
+        outlineStyle: _videoOutlineStyle,
         onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
       );
       widget.onOutputReady(outPath);
       await widget.onVideoReady(outPath);
       widget.onStatusUpdate(
         false,
-        'Video BG Removed & Added to Timeline: ${p.basename(outPath)}',
+        _videoOutlineEnabled
+            ? 'Video BG Removed + Subject Outline Added: ${p.basename(outPath)}'
+            : 'Video BG Removed & Added to Timeline: ${p.basename(outPath)}',
         1.0,
       );
     } catch (e) {
@@ -356,10 +381,22 @@ class _AiToolsTabState extends State<AiToolsTab> {
                           value: 'transparent',
                           child: Text('Transparent Video (.WebM)'),
                         ),
+                        DropdownMenuItem(
+                          value: 'original',
+                          child: Text('Keep Original BG + Subject Outline'),
+                        ),
                       ],
                       onChanged: widget.isProcessing
                           ? null
-                          : (v) => setState(() => _videoBgMode = v ?? 'green'),
+                          : (v) {
+                              final nextMode = v ?? 'green';
+                              setState(() {
+                                _videoBgMode = nextMode;
+                                if (nextMode == 'original') {
+                                  _videoOutlineEnabled = true;
+                                }
+                              });
+                            },
                     ),
                   ),
                   const SizedBox(width: 6),
@@ -408,6 +445,163 @@ class _AiToolsTabState extends State<AiToolsTab> {
                 ),
               ],
               const SizedBox(height: 7),
+              // Subject Cutout Outline / Sticker Border (White / Yellow / Glow)
+              StudioCompactToggle(
+                label: 'Subject Cutout Outline (White / Yellow Border)',
+                value: _videoOutlineEnabled,
+                activeColor: const Color(0xFFFACC15),
+                boxed: true,
+                onChanged: widget.isProcessing
+                    ? (_) {}
+                    : (v) => setState(() => _videoOutlineEnabled = v),
+              ),
+              if (_videoOutlineEnabled) ...[
+                const SizedBox(height: 6),
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF111C33),
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(
+                      color: _videoOutlineColor.withAlpha(110),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            flex: 3,
+                            child: DropdownButtonFormField<String>(
+                              value: _videoOutlineStyle,
+                              isDense: true,
+                              isExpanded: true,
+                              dropdownColor: const Color(0xFF0F172A),
+                              style: const TextStyle(
+                                  fontSize: 10.5, color: Colors.white),
+                              decoration: const InputDecoration(
+                                labelText: 'Outline Style',
+                                isDense: true,
+                              ),
+                              items: const [
+                                DropdownMenuItem(
+                                  value: 'solid',
+                                  child: Text('Solid Sticker Border'),
+                                ),
+                                DropdownMenuItem(
+                                  value: 'glow',
+                                  child: Text('Soft Neon Glow'),
+                                ),
+                                DropdownMenuItem(
+                                  value: 'double',
+                                  child: Text('Border + Outer Glow'),
+                                ),
+                              ],
+                              onChanged: widget.isProcessing
+                                  ? null
+                                  : (v) => setState(
+                                        () => _videoOutlineStyle = v ?? 'solid',
+                                      ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            flex: 2,
+                            child: StudioColorSwatchButton(
+                              label: 'Custom',
+                              color: _videoOutlineColor,
+                              onColorPicked: (c) =>
+                                  setState(() => _videoOutlineColor = c),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 5,
+                        runSpacing: 4,
+                        children: [
+                          for (final pCol in _outlineColorPresets)
+                            InkWell(
+                              onTap: widget.isProcessing
+                                  ? null
+                                  : () => setState(
+                                      () => _videoOutlineColor = pCol.color),
+                              borderRadius: BorderRadius.circular(12),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 7, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: _videoOutlineColor.value ==
+                                          pCol.color.value
+                                      ? pCol.color.withAlpha(48)
+                                      : const Color(0xFF0B1120),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                    color: _videoOutlineColor.value ==
+                                            pCol.color.value
+                                        ? pCol.color
+                                        : Colors.white24,
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Container(
+                                      width: 9,
+                                      height: 9,
+                                      decoration: BoxDecoration(
+                                        color: pCol.color,
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color: Colors.black45,
+                                          width: 0.7,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      pCol.label,
+                                      style: const TextStyle(
+                                        fontSize: 9.5,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 5),
+                      Row(
+                        children: [
+                          Text(
+                            'Border Size: ${_videoOutlineWidth.round()}px',
+                            style: const TextStyle(
+                                fontSize: 10, color: Colors.white70),
+                          ),
+                          Expanded(
+                            child: Slider(
+                              value: _videoOutlineWidth,
+                              min: 2.0,
+                              max: 24.0,
+                              divisions: 22,
+                              activeColor: _videoOutlineColor,
+                              onChanged: widget.isProcessing
+                                  ? null
+                                  : (v) =>
+                                      setState(() => _videoOutlineWidth = v),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              const SizedBox(height: 7),
               ElevatedButton.icon(
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xFF22C55E),
@@ -423,9 +617,12 @@ class _AiToolsTabState extends State<AiToolsTab> {
                     ? null
                     : _runVideoBgRemoval,
                 icon: const Icon(Icons.auto_fix_high_rounded, size: 15),
-                label: const Text(
-                  'Remove Video Background (1-Click AI)',
-                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
+                label: Text(
+                  _videoOutlineEnabled
+                      ? 'Remove BG + Add Subject Outline (1-Click AI)'
+                      : 'Remove Video Background (1-Click AI)',
+                  style: const TextStyle(
+                      fontSize: 11, fontWeight: FontWeight.bold),
                 ),
               ),
             ],

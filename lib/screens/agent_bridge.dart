@@ -1370,7 +1370,9 @@ $transcriptLines'''
                 _openImageEditorStudio();
                 _setStatus('Image Editor Studio opened');
               })),
-      AgentTool('remove_background', 'remove background from selected image layer or active video clip (AI cutout / green screen). args {target?: auto|video|image}',
+      AgentTool(
+          'remove_background',
+          'remove background from selected image layer or active talking-head video clip (AI RVM cutout with optional White/Yellow/Custom subject outline sticker border!). args {target?: auto|video|image, bg_mode?: green|blur|black|blue|transparent|original, outline?: bool, outline_color?: "#FFFFFF"|"#FACC15", outline_width?: 8, outline_style?: solid|glow|double}',
           (a) => done(() async {
                 final target = ns(a['target'], 'auto');
                 final selLayer = _selectedLayer;
@@ -1383,7 +1385,36 @@ $transcriptLines'''
                   await _handleRemoveImageBackground(imgLayer.content, targetLayer: imgLayer);
                 } else {
                   final clip = targetClip(a);
-                  await _handleRemoveVideoGreenScreen(clip.path, targetClip: clip);
+                  final wantOutline = nb(a['outline'], false);
+                  final bgModeArg = ns(a['bg_mode'], '').toLowerCase();
+                  if (wantOutline || bgModeArg.isNotEmpty) {
+                    final mode = bgModeArg.isNotEmpty ? bgModeArg : 'black';
+                    final outCol = ns(a['outline_color'], '#FFFFFF');
+                    final outPx = nd(a['outline_width'], 8.0).round().clamp(2, 24).toInt();
+                    final outStyle = ns(a['outline_style'], 'solid').toLowerCase();
+                    _setStatus(
+                      wantOutline
+                          ? 'Removing video background & adding subject outline...'
+                          : 'Removing video background (AI RVM)...',
+                    );
+                    final outPath = await AiToolsService.removeVideoBackground(
+                      clip.path,
+                      bgMode: mode,
+                      outlineEnabled: wantOutline,
+                      outlineWidth: outPx,
+                      outlineColorHex: outCol,
+                      outlineStyle: outStyle,
+                      onProgress: (msg, _) => _setStatus(msg),
+                    );
+                    await _replaceClipInTimeline(clip, outPath, autoPlay: true);
+                    _setStatus(
+                      wantOutline
+                          ? 'Video background removed with subject outline!'
+                          : 'Video background removed!',
+                    );
+                  } else {
+                    await _handleRemoveVideoGreenScreen(clip.path, targetClip: clip);
+                  }
                 }
               })),
 

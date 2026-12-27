@@ -3116,9 +3116,13 @@ cutout.save(out_path, "PNG", compress_level=1)
   /// - Smart dynamic downsample_ratio for fast, flicker-free portrait cutouts
   static Future<String> removeVideoBackground(
     String videoPath, {
-    String bgMode = 'green', // 'green', 'blur', 'black', 'blue', 'image', 'transparent'
+    String bgMode = 'green', // 'green', 'blur', 'black', 'blue', 'image', 'transparent', 'original'
     String qualityMode = 'fast', // 'fast' (auto 480p mask), 'high' (auto 640p mask)
     String? customBgImagePath,
+    bool outlineEnabled = false,
+    int outlineWidth = 8, // 2..24 px sticker border thickness
+    String outlineColorHex = '#FFFFFF', // e.g. '#FFFFFF', '#FACC15'
+    String outlineStyle = 'solid', // 'solid' | 'glow' | 'double'
     void Function(String msg, double progress)? onProgress,
   }) async {
     _cancelRequested = false;
@@ -3302,10 +3306,12 @@ cutout.save(out_path, "PNG", compress_level=1)
 
     final baseName = _sanitizeFileName(p.basenameWithoutExtension(videoPath));
     final outExt = bgMode == 'transparent' ? '.webm' : '.mp4';
-    var outPath = p.join(outDir, '${baseName}_nobg_$bgMode$outExt');
+    final outlineTag = outlineEnabled ? '_outline' : '';
+    var outPath = p.join(outDir, '${baseName}_nobg_$bgMode$outlineTag$outExt');
     int counter = 1;
     while (File(outPath).existsSync()) {
-      outPath = p.join(outDir, '${baseName}_nobg_${bgMode}_$counter$outExt');
+      outPath = p.join(
+          outDir, '${baseName}_nobg_${bgMode}${outlineTag}_$counter$outExt');
       counter++;
     }
 
@@ -3333,6 +3339,62 @@ quality_mode = sys.argv[9]
 # argv[10] = py_libs_dir
 bg_img_path = sys.argv[11] if len(sys.argv) > 11 else ""
 est_frames = max(1, int(sys.argv[12])) if len(sys.argv) > 12 else 1
+outline_enabled = (sys.argv[13] == "1") if len(sys.argv) > 13 else False
+outline_px = max(2, min(32, int(sys.argv[14]))) if len(sys.argv) > 14 else 8
+outline_hex = (sys.argv[15] if len(sys.argv) > 15 else "#FFFFFF").strip().lstrip("#")
+outline_style = (sys.argv[16] if len(sys.argv) > 16 else "solid").strip().lower()
+
+def _parse_hex_rgb(hex_str):
+    try:
+        if len(hex_str) == 8:
+            hex_str = hex_str[2:]
+        if len(hex_str) == 6:
+            return np.array([
+                int(hex_str[0:2], 16) / 255.0,
+                int(hex_str[2:4], 16) / 255.0,
+                int(hex_str[4:6], 16) / 255.0,
+            ], dtype=np.float32).reshape(1, 1, 3)
+    except Exception:
+        pass
+    return np.array([1.0, 1.0, 1.0], dtype=np.float32).reshape(1, 1, 3)
+
+outline_rgb = _parse_hex_rgb(outline_hex)
+# Scale border thickness smoothly with video resolution (calibrated to 720p baseline)
+scaled_outline_px = max(2.0, float(outline_px) * (float(min(w, h)) / 720.0))
+
+def _compute_outline_alpha(pha_hw1):
+    # Clean crisp silhouette mask (works cleanly for 1 person OR multiple people sitting together)
+    pha_2d = pha_hw1[:, :, 0]
+    clean_mask = np.clip((pha_2d - 0.32) / 0.28, 0.0, 1.0)
+    mask_u8 = (clean_mask * 255.0).astype(np.uint8)
+    mask_pil = Image.fromarray(mask_u8, mode="L")
+    # Thresholding a Gaussian-blurred binary silhouette creates an exact circular anti-aliased dilation!
+    solid_r = max(1.5, scaled_outline_px * 0.92)
+    blurred_solid = np.asarray(
+        mask_pil.filter(ImageFilter.GaussianBlur(radius=solid_r)),
+        dtype=np.float32,
+    ) * (1.0 / 255.0)
+    solid_alpha = np.clip((blurred_solid - 0.14) / 0.10, 0.0, 1.0)
+
+    if outline_style == "glow":
+        glow_r = max(3.0, scaled_outline_px * 1.65)
+        blurred_glow = np.asarray(
+            mask_pil.filter(ImageFilter.GaussianBlur(radius=glow_r)),
+            dtype=np.float32,
+        ) * (1.0 / 255.0)
+        out_a = np.clip(blurred_glow * 1.90, 0.0, 1.0)
+    elif outline_style == "double":
+        glow_r = max(3.5, scaled_outline_px * 1.85)
+        blurred_glow = np.asarray(
+            mask_pil.filter(ImageFilter.GaussianBlur(radius=glow_r)),
+            dtype=np.float32,
+        ) * (1.0 / 255.0)
+        glow_a = np.clip(blurred_glow * 1.45, 0.0, 1.0) * 0.60
+        out_a = np.maximum(solid_alpha, glow_a)
+    else:
+        out_a = solid_alpha
+
+    return out_a[:, :, None]
 
 # Universal hardware provider auto-selection (GPU if available, else optimized multi-core CPU)
 avail = ort.get_available_providers()
@@ -3444,22 +3506,40 @@ try:
         pha_hw1 = np.transpose(pha[0], (1, 2, 0))
         # Subtle edge cleanup to eliminate faint background bleed
         pha_hw1 = np.clip((pha_hw1 - 0.04) / 0.94, 0.0, 1.0)
+        outline_a = _compute_outline_alpha(pha_hw1) if outline_enabled else None
 
         if bg_mode == "transparent":
-            rgba = np.concatenate([
-                np.clip(fgr_hwc * 255.0, 0, 255).astype(np.uint8),
-                np.clip(pha_hw1 * 255.0, 0, 255).astype(np.uint8),
-            ], axis=2)
+            if outline_a is not None:
+                # Composite foreground over outline ring with exact straight-alpha output
+                out_a = np.clip(pha_hw1 + outline_a * (1.0 - pha_hw1), 0.0, 1.0)
+                premul_rgb = fgr_hwc * pha_hw1 + outline_rgb * outline_a * (1.0 - pha_hw1)
+                safe_a = np.maximum(out_a, 1e-4)
+                out_rgb = np.where(out_a > 1e-4, premul_rgb / safe_a, 0.0)
+                rgba = np.concatenate([
+                    np.clip(out_rgb * 255.0, 0, 255).astype(np.uint8),
+                    np.clip(out_a * 255.0, 0, 255).astype(np.uint8),
+                ], axis=2)
+            else:
+                rgba = np.concatenate([
+                    np.clip(fgr_hwc * 255.0, 0, 255).astype(np.uint8),
+                    np.clip(pha_hw1 * 255.0, 0, 255).astype(np.uint8),
+                ], axis=2)
             enc.stdin.write(rgba.tobytes())
         else:
             if bg_mode == "blur":
                 small = Image.fromarray(frame_u8, mode="RGB").resize((blur_w, blur_h), Image.BILINEAR)
                 blurred = small.filter(ImageFilter.GaussianBlur(radius=6)).resize((w, h), Image.BILINEAR)
                 cur_bg = np.asarray(blurred, dtype=np.float32) * (1.0 / 255.0)
+            elif bg_mode == "original":
+                cur_bg = frame_f
             else:
                 cur_bg = bg_arr
 
-            comp = fgr_hwc * pha_hw1 + cur_bg * (1.0 - pha_hw1)
+            if outline_a is not None:
+                bg_with_outline = outline_rgb * outline_a + cur_bg * (1.0 - outline_a)
+                comp = fgr_hwc * pha_hw1 + bg_with_outline * (1.0 - pha_hw1)
+            else:
+                comp = fgr_hwc * pha_hw1 + cur_bg * (1.0 - pha_hw1)
             enc.stdin.write(np.clip(comp * 255.0, 0, 255).astype(np.uint8).tobytes())
 
         done += 1
@@ -3500,6 +3580,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
 
     try {
       onProgress?.call('Starting AI Video Background Removal (RVM)...', 0.26);
+      final safeOutlinePx = outlineWidth.clamp(2, 24).toInt();
       final proc = await Process.start(
         pyExe,
         [
@@ -3516,6 +3597,10 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
           pyLibsDir,
           customBgImagePath ?? '',
           '$estFrames',
+          outlineEnabled ? '1' : '0',
+          '$safeOutlinePx',
+          outlineColorHex,
+          outlineStyle,
         ],
         environment: baseEnv,
       );
