@@ -242,7 +242,7 @@ class PollinationsImageService {
     if (!useApi && _lastFreeClassicRequestAt != null) {
       final elapsedSec =
           DateTime.now().difference(_lastFreeClassicRequestAt!).inSeconds;
-      final remaining = kFreeClassicCooldownSeconds - elapsedSec;
+      final remaining = kFreeClassicCooldownSec - elapsedSec;
       if (remaining > 0) {
         for (int rem = remaining; rem > 0; rem--) {
           if (_cancelled) throw Exception('Cancelled by user.');
