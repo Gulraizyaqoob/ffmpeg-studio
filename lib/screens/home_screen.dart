@@ -19353,37 +19353,30 @@ class _HomeScreenState extends State<HomeScreen>
                                           children: [
                                             _buildTabButton(0,
                                                 Icons.tune_rounded, 'Props'),
-                                            const SizedBox(width: 2),
                                             _buildTabButton(
                                                 1,
                                                 Icons.text_fields_rounded,
                                                 'Text'),
-                                            const SizedBox(width: 2),
                                             _buildTabButton(
                                                 2,
                                                 Icons.auto_fix_high_rounded,
                                                 'Edit'),
-                                            const SizedBox(width: 2),
                                             _buildTabButton(
                                                 3,
                                                 Icons.movie_filter_rounded,
                                                 'Video'),
-                                            const SizedBox(width: 2),
                                             _buildTabButton(
                                                 4,
                                                 Icons.audiotrack_rounded,
                                                 'Audio'),
-                                            const SizedBox(width: 2),
                                             _buildTabButton(
                                                 5,
                                                 Icons.photo_library_rounded,
                                                 'Images'),
-                                            const SizedBox(width: 2),
                                             _buildTabButton(
                                                 6,
                                                 Icons.auto_awesome_rounded,
                                                 'Pro'),
-                                            const SizedBox(width: 2),
                                             _buildTabButton(7,
                                                 Icons.smart_toy_rounded, 'AI'),
                                           ],
@@ -19771,48 +19764,59 @@ class _HomeScreenState extends State<HomeScreen>
   Widget _buildTabButton(int index, IconData icon, String label) {
     final isSelected = _selectedTab == index;
     final th = StudioTheme.current;
+    final int tabFlex = label.length >= 6
+        ? 14
+        : (label.length >= 5 ? 12 : (label.length <= 3 ? 8 : 10));
     return Expanded(
-      child: InkWell(
-        onTap: () {
-          if (index == 5) {
-            setState(() => _selectedTab = 5);
-            _openImageEditorStudio();
-            return;
-          }
-          setState(() => _selectedTab = index);
-        },
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(6)),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 140),
-          padding: const EdgeInsets.fromLTRB(2, 5, 2, 5),
-          decoration: BoxDecoration(
-            color: isSelected ? th.accent.withAlpha(16) : Colors.transparent,
-            borderRadius:
-                const BorderRadius.vertical(top: Radius.circular(6)),
-            border: Border(
-              bottom: BorderSide(
-                color: isSelected ? th.accent : Colors.transparent,
-                width: 2.0,
-              ),
-            ),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon,
-                  size: 13, color: isSelected ? th.accentSoft : th.textMuted),
-              const SizedBox(height: 2.5),
-              Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 11.0,
-                  fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
-                  color: isSelected ? th.textPrimary : th.textMuted,
+      flex: tabFlex,
+      child: Tooltip(
+        message: label,
+        child: InkWell(
+          onTap: () {
+            if (index == 5) {
+              setState(() => _selectedTab = 5);
+              _openImageEditorStudio();
+              return;
+            }
+            setState(() => _selectedTab = index);
+          },
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(6)),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            padding: const EdgeInsets.fromLTRB(1, 5, 1, 5),
+            decoration: BoxDecoration(
+              color: isSelected ? th.accent.withAlpha(16) : Colors.transparent,
+              borderRadius:
+                  const BorderRadius.vertical(top: Radius.circular(6)),
+              border: Border(
+                bottom: BorderSide(
+                  color: isSelected ? th.accent : Colors.transparent,
+                  width: 2.0,
                 ),
               ),
-            ],
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon,
+                    size: 13, color: isSelected ? th.accentSoft : th.textMuted),
+                const SizedBox(height: 2.5),
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight:
+                          isSelected ? FontWeight.w700 : FontWeight.w500,
+                      color: isSelected ? th.textPrimary : th.textMuted,
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
