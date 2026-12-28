@@ -6,7 +6,9 @@ import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
 import '../services/ffmpeg_service.dart';
 import '../services/pro_studio_service.dart';
+import '../services/tool_command_registry.dart';
 import 'color_picker_dialog.dart';
+import 'collapsible_tool_card.dart';
 import 'pro_thumbnail_dialog.dart';
 
 /// Complete 12-Feature Pro Studio Panel for the Pro Tab!
@@ -38,6 +40,7 @@ class ProStudioPanel extends StatefulWidget {
     required List<String> ratios,
     required int targetHeight,
   }) onBatchMultiRatioExport;
+  final VoidCallback? onAutoDynamicEdit;
 
   const ProStudioPanel({
     super.key,
@@ -62,6 +65,7 @@ class ProStudioPanel extends StatefulWidget {
     required this.onToggleProxyMode,
     required this.onClearProxyCache,
     required this.onBatchMultiRatioExport,
+    this.onAutoDynamicEdit,
   });
 
   @override
@@ -71,6 +75,27 @@ class ProStudioPanel extends StatefulWidget {
 class _ProStudioPanelState extends State<ProStudioPanel> {
   // Quick category filter for the 12 Pro Tools: 'all' | 'motion' | 'enhance' | 'audio' | 'workflow'
   String _cat = 'all';
+
+  @override
+  void initState() {
+    super.initState();
+    ToolCommandRegistry.requestedFocusId.addListener(_openCategoryForCommand);
+  }
+
+  @override
+  void dispose() {
+    ToolCommandRegistry.requestedFocusId.removeListener(_openCategoryForCommand);
+    super.dispose();
+  }
+
+  void _openCategoryForCommand() {
+    final id = ToolCommandRegistry.requestedFocusId.value;
+    if (id == null || _cat == 'all') return;
+    if (ToolCommandRegistry.commands.any(
+        (command) => command.id == id && command.tabIndex == 6)) {
+      setState(() => _cat = 'all');
+    }
+  }
 
   // #1 Speed Ramp
   String _rampPreset = 'hero';
@@ -185,56 +210,14 @@ class _ProStudioPanelState extends State<ProStudioPanel> {
     required Color accent,
     required Widget child,
   }) {
-    final th = StudioTheme.current;
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.all(9),
-      decoration: BoxDecoration(
-        color: th.bgPanel,
-        borderRadius: BorderRadius.circular(9),
-        border: Border.all(color: accent.withAlpha(80)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
-                decoration: BoxDecoration(
-                  color: accent.withAlpha(38),
-                  borderRadius: BorderRadius.circular(4),
-                ),
-                child: Text(
-                  badge,
-                  style: TextStyle(
-                    fontSize: 9,
-                    fontWeight: FontWeight.bold,
-                    color: accent,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 6),
-              Icon(icon, size: 14, color: accent),
-              const SizedBox(width: 5),
-              Expanded(
-                child: Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 11.2,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.white,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          child,
-        ],
-      ),
+    return CollapsibleToolCard(
+      commandId: ToolCommandRegistry.idFromTitle(title),
+      title: title,
+      category: _cat,
+      badge: badge,
+      icon: icon,
+      accent: accent,
+      child: child,
     );
   }
 
@@ -251,6 +234,22 @@ class _ProStudioPanelState extends State<ProStudioPanel> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        const PinnedFavoritesSection(tabIndex: 6),
+        if (widget.onAutoDynamicEdit != null)
+          _card(
+            badge: 'AUTO',
+            title: 'Auto Dynamic Edit',
+            icon: Icons.auto_awesome_rounded,
+            accent: const Color(0xFFF59E0B),
+            child: SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: widget.isProcessing ? null : widget.onAutoDynamicEdit,
+                icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                label: const Text('Analyze Highlights & Build Edit'),
+              ),
+            ),
+          ),
         // Top Pro Studio Category Bar
         Container(
           margin: const EdgeInsets.only(bottom: 8),

@@ -3,6 +3,113 @@ part of 'home_screen.dart';
 /// Modular Preview Player, Live Transitions & Live Animated Captions Panel
 /// Edit ONLY this file whenever updating the Preview Player, Transport Bar, or Live Overlays.
 extension _PreviewPlayerPanelExt on _HomeScreenState {
+  List<AudioVuSource> _audioVuSourcesAt(double atSec) {
+    final sources = <AudioVuSource>[];
+    final masterGain = (_volume / 100.0).clamp(0.0, 1.0);
+    for (final clip in _clips) {
+      if (!clip.hasAudio ||
+          clip.isAudioMuted ||
+          atSec < clip.startSec ||
+          atSec > clip.endSec) {
+        continue;
+      }
+      final sourceSec = clip.trimStartSec +
+          (atSec - clip.startSec) * clip.speed.clamp(0.05, 16.0);
+      sources.add(AudioVuSource(
+        path: clip.path,
+        sourceFraction: sourceSec /
+            clip.sourceDurationSec.clamp(0.1, 99999.0),
+        gain: masterGain * clip.volume,
+      ));
+    }
+    for (final layer in _layers) {
+      if (layer.type != 'audio' ||
+          !layer.isVisible ||
+          atSec < layer.startSec ||
+          atSec > layer.endSec) {
+        continue;
+      }
+      final style = _layerStyles[layer.id];
+      sources.add(AudioVuSource(
+        path: layer.content,
+        sourceFraction:
+            (layer.sourceOffsetSec + atSec - layer.startSec) /
+                layer.sourceDurationSec,
+        gain: masterGain * (style?.scale ?? 1.0),
+      ));
+    }
+    return sources;
+  }
+
+  Widget _applyPreviewQuality(
+    Widget media,
+    BoxFit fitMode,
+    double canvasW,
+    double canvasH,
+  ) {
+    final scale = _previewQuality == '1/4'
+        ? 0.25
+        : _previewQuality == '1/2'
+            ? 0.5
+            : 1.0;
+    if (scale >= 1.0) return media;
+    return FittedBox(
+      fit: fitMode,
+      child: SizedBox(
+        width: (canvasW * scale).clamp(1.0, canvasW).toDouble(),
+        height: (canvasH * scale).clamp(1.0, canvasH).toDouble(),
+        child: media,
+      ),
+    );
+  }
+
+  List<TimelineLayer> _adjustmentLayersForPreview(TimelineLayer? target) =>
+      TimelineLayer.flattenVisible(_layers)
+          .where((layer) =>
+              layer.type == 'adjustment' &&
+              _currentSec >= layer.startSec &&
+              _currentSec <= layer.endSec &&
+              (target == null || layer.trackLane > target.trackLane))
+          .toList()
+        ..sort((a, b) => a.trackLane.compareTo(b.trackLane));
+
+  Widget _applyAdjustmentPreviewBlur({
+    required Widget child,
+    TimelineLayer? target,
+  }) {
+    var result = child;
+    for (final layer in _adjustmentLayersForPreview(target)) {
+      final sigma = layer.adjustmentBlur.clamp(0.0, 20.0) *
+          layer.adjustmentOpacity.clamp(0.0, 1.0);
+      if (sigma > 0.05) {
+        result = ImageFiltered(
+          imageFilter: ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+          child: result,
+        );
+      }
+    }
+    return result;
+  }
+
+  Widget _applyAdjustmentPreviewEffects(TimelineLayer target, Widget child) {
+    var result = child;
+    for (final layer in _adjustmentLayersForPreview(target)) {
+      result = ColorFiltered(
+        colorFilter: ColorFilter.matrix(_adjustmentLayerColorMatrix(layer)),
+        child: result,
+      );
+      final sigma = layer.adjustmentBlur.clamp(0.0, 20.0) *
+          layer.adjustmentOpacity.clamp(0.0, 1.0);
+      if (sigma > 0.05) {
+        result = ImageFiltered(
+          imageFilter: ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+          child: result,
+        );
+      }
+    }
+    return result;
+  }
+
   /// Modular Center Video Preview & Transport Panel (isolated with RepaintBoundary)
   Widget _buildCenterPreviewPanel(BuildContext context) {
     final th = StudioTheme.current;
@@ -643,12 +750,14 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                 !File(v1MediaPath).existsSync()) {
                                                                               return const ColoredBox(color: Colors.black);
                                                                             }
-                                                                            baseMedia = _isImagePath(v1MediaPath)
+                                                                            final media = _isImagePath(v1MediaPath)
                                                                                 ? Image.file(
                                                                                     File(v1MediaPath),
                                                                                     fit: fitMode,
                                                                                     gaplessPlayback: true,
-                                                                                    filterQuality: FilterQuality.medium,
+                                                                                    filterQuality: _previewQuality == 'Full'
+                                                                                        ? FilterQuality.medium
+                                                                                        : FilterQuality.low,
                                                                                   )
                                                                                 : Video(
                                                                                     controller: _videoController,
@@ -656,13 +765,23 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                     controls: (state) =>
                                                                                         const SizedBox.shrink(),
                                                                                   );
+                                                                            baseMedia = _applyPreviewQuality(
+                                                                              media,
+                                                                              fitMode,
+                                                                              canvasW,
+                                                                              canvasH,
+                                                                            );
                                                                           }
+                                                                          final baseWithAdjustmentBlur =
+                                                                              _colorSplitScreen
+                                                                                  ? baseMedia
+                                                                                  : _applyAdjustmentPreviewBlur(child: baseMedia);
                                                                           final renderedMedia = _colorSplitScreen
-                                                                              ? baseMedia
+                                                                              ? baseWithAdjustmentBlur
                                                                               : ColorFiltered(
                                                                                   colorFilter: ColorFilter.matrix(
                                                                                       _buildColorMatrix()),
-                                                                                  child: baseMedia,
+                                                                                  child: baseWithAdjustmentBlur,
                                                                                 );
                                                                           return GestureDetector(
                                                                             behavior: HitTestBehavior.opaque,
@@ -1189,8 +1308,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                           }
                                                                           final kfIdx = lFx.keyframes.indexWhere((k) => (k.timeSec - _currentSec).abs() < 0.08);
                                                                           if (kfIdx != -1) {
-                                                                            lFx.keyframes[kfIdx] = KeyframePoint(
-                                                                              timeSec: lFx.keyframes[kfIdx].timeSec,
+                                                                            lFx.keyframes[kfIdx] = lFx.keyframes[kfIdx].copyWith(
                                                                               scale: lStyle.scale,
                                                                               rotation: lStyle.rotation,
                                                                               xPos: layer.xPos,
@@ -1310,8 +1428,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                       // If parked on an active keyframe, update it live; otherwise shift all keyframes (e.g. Pop/Pulse/Slide stickers!)
                                                                                       final kfIdx = lFx.keyframes.indexWhere((k) => (k.timeSec - _currentSec).abs() < 0.08);
                                                                                       if (kfIdx != -1) {
-                                                                                        lFx.keyframes[kfIdx] = KeyframePoint(
-                                                                                          timeSec: lFx.keyframes[kfIdx].timeSec,
+                                                                                        lFx.keyframes[kfIdx] = lFx.keyframes[kfIdx].copyWith(
                                                                                           scale: lStyle.scale,
                                                                                           rotation: lStyle.rotation,
                                                                                           xPos: layer.xPos,
@@ -1326,18 +1443,9 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                       } else if (lFx.keyframes.isNotEmpty) {
                                                                                         for (int ki = 0; ki < lFx.keyframes.length; ki++) {
                                                                                           final kk = lFx.keyframes[ki];
-                                                                                          lFx.keyframes[ki] = KeyframePoint(
-                                                                                            timeSec: kk.timeSec,
-                                                                                            scale: kk.scale,
-                                                                                            rotation: kk.rotation,
+                                                                                          lFx.keyframes[ki] = kk.copyWith(
                                                                                             xPos: kk.xPos + dX,
                                                                                             yPos: kk.yPos + dY,
-                                                                                            opacity: kk.opacity,
-                                                                                            blur: kk.blur,
-                                                                                            maskSize: kk.maskSize,
-                                                                                            maskX: kk.maskX,
-                                                                                            maskY: kk.maskY,
-                                                                                            maskRadius: kk.maskRadius,
                                                                                           );
                                                                                         }
                                                                                       }
@@ -1357,7 +1465,9 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                           )
                                                                                         : null,
                                                                                     child: layer.type == 'image'
-                                                                                        ? SizedBox(
+                                                                                        ? _applyAdjustmentPreviewEffects(
+                                                                                            layer,
+                                                                                            SizedBox(
                                                                                             width: canvasW,
                                                                                             height: canvasH,
                                                                                             child: lStyle.isEditableSticker
@@ -1372,6 +1482,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                                     filterQuality: FilterQuality.medium,
                                                                                                   ),
                                                                                           )
+                                                                                          )
                                                                                         : layer.type == 'video'
                                                                                             ? () {
                                                                                                 final needsAlpha = _needsAlphaPngPreview(layer, lFx);
@@ -1383,14 +1494,17 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                                     final fIdx = (localT * prevCache.fps)
                                                                                                         .floor()
                                                                                                         .clamp(0, prevCache.frames.length - 1);
-                                                                                                    return SizedBox(
-                                                                                                      width: canvasW,
-                                                                                                      height: canvasH,
-                                                                                                      child: Image.file(
-                                                                                                        File(prevCache.frames[fIdx]),
-                                                                                                        fit: BoxFit.contain,
-                                                                                                        gaplessPlayback: true,
-                                                                                                        filterQuality: FilterQuality.medium,
+                                                                                                    return _applyAdjustmentPreviewEffects(
+                                                                                                      layer,
+                                                                                                      SizedBox(
+                                                                                                        width: canvasW,
+                                                                                                        height: canvasH,
+                                                                                                        child: Image.file(
+                                                                                                          File(prevCache.frames[fIdx]),
+                                                                                                          fit: BoxFit.contain,
+                                                                                                          gaplessPlayback: true,
+                                                                                                          filterQuality: FilterQuality.medium,
+                                                                                                        ),
                                                                                                       ),
                                                                                                     );
                                                                                                   }
@@ -1398,13 +1512,17 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                                 // Native 30/60 FPS live video player for V2+ clips (instant playback, zero lag!)
                                                                                                 final liveCtrl = _v2VideoControllerFor(layer);
                                                                                                 if (liveCtrl != null) {
-                                                                                                  return SizedBox(
-                                                                                                    width: canvasW,
-                                                                                                    height: canvasH,
-                                                                                                    child: Video(
-                                                                                                      controller: liveCtrl,
-                                                                                                      fit: BoxFit.contain,
-                                                                                                      controls: (state) => const SizedBox.shrink(),
+                                                                                                  return _applyAdjustmentPreviewEffects(
+                                                                                                    layer,
+                                                                                                    SizedBox(
+                                                                                                      width: canvasW,
+                                                                                                      height: canvasH,
+                                                                                                      child: Video(
+                                                                                                        controller: liveCtrl,
+                                                                                                        fit: BoxFit.contain,
+                                                                                                        controls: (state) =>
+                                                                                                            const SizedBox.shrink(),
+                                                                                                      ),
                                                                                                     ),
                                                                                                   );
                                                                                                 }
@@ -1414,42 +1532,48 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                                 final sigKey =
                                                                                                     '${layer.id}|${layer.content}|${layer.sourceOffsetSec.toStringAsFixed(2)}|$durKey|${lFx.chromaKeyEnabled}|${lFx.chromaKeyColor}|${lFx.chromaSimilarity.toStringAsFixed(2)}|${lFx.chromaBlend.toStringAsFixed(2)}|${lFx.chromaDespill}';
                                                                                                 final previewFailed = _v2OverlayPreviewFailed.contains(sigKey);
-                                                                                                return Container(
-                                                                                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                                                                                                  decoration: BoxDecoration(
-                                                                                                    color: StudioTheme.current.bgPanel.withAlpha(205),
-                                                                                                    borderRadius: BorderRadius.circular(8),
-                                                                                                    border: Border.all(
-                                                                                                      color: previewFailed
-                                                                                                          ? const Color(0xFFF59E0B)
-                                                                                                          : const Color(0xFF4ADE80),
-                                                                                                      width: 1.4,
-                                                                                                    ),
-                                                                                                  ),
-                                                                                                  child: Row(
-                                                                                                    mainAxisSize: MainAxisSize.min,
-                                                                                                    children: [
-                                                                                                      Icon(
-                                                                                                        previewFailed
-                                                                                                            ? Icons.videocam_rounded
-                                                                                                            : Icons.auto_awesome_motion_rounded,
-                                                                                                        size: 14,
+                                                                                                return _applyAdjustmentPreviewEffects(
+                                                                                                  layer,
+                                                                                                  Container(
+                                                                                                    padding: const EdgeInsets.symmetric(
+                                                                                                        horizontal: 10, vertical: 6),
+                                                                                                    decoration: BoxDecoration(
+                                                                                                      color: StudioTheme.current.bgPanel
+                                                                                                          .withAlpha(205),
+                                                                                                      borderRadius: BorderRadius.circular(8),
+                                                                                                      border: Border.all(
                                                                                                         color: previewFailed
                                                                                                             ? const Color(0xFFF59E0B)
                                                                                                             : const Color(0xFF4ADE80),
+                                                                                                        width: 1.4,
                                                                                                       ),
-                                                                                                      const SizedBox(width: 6),
-                                                                                                      Text(
-                                                                                                        previewFailed
-                                                                                                            ? 'V2 Video Overlay: ${layer.name}'
-                                                                                                            : 'Loading Live Preview: ${layer.name}...',
-                                                                                                        style: const TextStyle(
-                                                                                                          fontSize: 11.5,
-                                                                                                          fontWeight: FontWeight.bold,
-                                                                                                          color: Colors.white,
+                                                                                                    ),
+                                                                                                    child: Row(
+                                                                                                      mainAxisSize: MainAxisSize.min,
+                                                                                                      children: [
+                                                                                                        Icon(
+                                                                                                          previewFailed
+                                                                                                              ? Icons.videocam_rounded
+                                                                                                              : Icons
+                                                                                                                  .auto_awesome_motion_rounded,
+                                                                                                          size: 14,
+                                                                                                          color: previewFailed
+                                                                                                              ? const Color(0xFFF59E0B)
+                                                                                                              : const Color(0xFF4ADE80),
                                                                                                         ),
-                                                                                                      ),
-                                                                                                    ],
+                                                                                                        const SizedBox(width: 6),
+                                                                                                        Text(
+                                                                                                          previewFailed
+                                                                                                              ? 'V2 Video Overlay: ${layer.name}'
+                                                                                                              : 'Loading Live Preview: ${layer.name}...',
+                                                                                                          style: const TextStyle(
+                                                                                                            fontSize: 11.5,
+                                                                                                            fontWeight: FontWeight.bold,
+                                                                                                            color: Colors.white,
+                                                                                                          ),
+                                                                                                        ),
+                                                                                                      ],
+                                                                                                    ),
                                                                                                   ),
                                                                                                 );
                                                                                               }()
@@ -1640,6 +1764,34 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                     ),
                                                                   ),
                                                                 ),
+                                                              Positioned(
+                                                                top: 8,
+                                                                right: 8,
+                                                                child: PlayerProControls(
+                                                                  playbackRate: _previewPlaybackRate,
+                                                                  onPlaybackRateChanged: (rate) async {
+                                                                    setState(() => _previewPlaybackRate = rate);
+                                                                    try {
+                                                                      await _player.setRate(rate);
+                                                                    } catch (error) {
+                                                                      _setStatus('Unable to change preview playback speed: $error');
+                                                                    }
+                                                                  },
+                                                                  quality: _previewQuality,
+                                                                  onQualityChanged: (quality) => setState(() => _previewQuality = quality),
+                                                                  splitEnabled: _colorSplitScreen,
+                                                                  onSplitChanged: (enabled) => setState(() {
+                                                                    _colorSplitScreen = enabled;
+                                                                    if (enabled) _colorBeforeAfter = false;
+                                                                  }),
+                                                                  splitPosition: _colorSplitPos,
+                                                                  onSplitPositionChanged: (position) => setState(() => _colorSplitPos = position),
+                                                                  audioSources: _audioVuSourcesAt(
+                                                                    _playheadPosNotifier.value.inMilliseconds / 1000.0,
+                                                                  ),
+                                                                  isPlaying: _isPlaying,
+                                                                ),
+                                                              ),
                                                             ],
                                                           );
                                                             },

@@ -16,6 +16,7 @@ import '../models/text_motion_presets.dart';
 import '../models/sticker_presets.dart';
 import '../models/audio_spectrum_presets.dart';
 import '../models/video_effect_presets.dart';
+import '../models/keyframe_easing.dart';
 import '../services/ffmpeg_service.dart';
 import '../services/stock_video_service.dart';
 import '../services/pro_studio_service.dart';
@@ -31,6 +32,8 @@ import '../services/pollinations_image_service.dart';
 import '../services/free_image_provider_service.dart';
 import '../services/documentary_motion_service.dart';
 import '../services/auto_documentary_orchestrator.dart';
+import '../services/auto_doc_workspace.dart';
+import '../services/multi_source_stock_router.dart';
 import '../services/post_export_cleanup_service.dart';
 import '../services/text_motion_engine.dart';
 import '../services/sticker_renderer.dart';
@@ -41,6 +44,8 @@ import '../services/hyperframes_service.dart';
 import '../services/sfx_service.dart';
 import '../services/offline_ai_service.dart';
 import '../services/project_recovery_service.dart';
+import '../services/retention_editor_service.dart';
+import '../services/tool_command_registry.dart';
 import '../widgets/welcome_quick_start.dart';
 import '../widgets/color_picker_dialog.dart';
 import '../widgets/properties_panel.dart';
@@ -76,6 +81,9 @@ import '../services/broll_stock_service.dart';
 import '../services/quran_html.dart';
 import '../services/reel_html.dart';
 import '../widgets/agent_panel.dart';
+import '../widgets/command_palette_dialog.dart';
+import '../widgets/collapsible_tool_card.dart';
+import '../widgets/in_app_help_viewer.dart';
 
 part 'agent_bridge.dart';
 part 'agent_podcast.dart';
@@ -819,6 +827,8 @@ class _HomeScreenState extends State<HomeScreen>
   int _sequenceCounter = 1;
   String _videoResolutionBadge = '';
   bool _isPlaying = false;
+  double _previewPlaybackRate = 1.0;
+  String _previewQuality = 'Full';
   DateTime _seekLockUntil = DateTime.fromMillisecondsSinceEpoch(0);
   int _lastPosUiMs = 0;
   Timer? _virtualPlayTimer;
@@ -3978,11 +3988,31 @@ class _HomeScreenState extends State<HomeScreen>
     final isCtrl = HardwareKeyboard.instance.isControlPressed ||
         HardwareKeyboard.instance.isMetaPressed;
     final isShift = HardwareKeyboard.instance.isShiftPressed;
-    if (isCtrl && isShift && event.logicalKey == LogicalKeyboardKey.keyP) {
+    if (isCtrl &&
+        (isShift && event.logicalKey == LogicalKeyboardKey.keyP ||
+            !isShift &&
+                (event.logicalKey == LogicalKeyboardKey.keyK ||
+                    event.logicalKey == LogicalKeyboardKey.keyP)) &&
+        !_isTextInputFocused()) {
       _showCommandPaletteDialog();
       return true;
     }
     return false;
+  }
+
+  bool _isTextInputFocused() {
+    final context = FocusManager.instance.primaryFocus?.context;
+    if (context == null) return false;
+    if (context.widget is EditableText) return true;
+    var foundTextInput = false;
+    context.visitAncestorElements((element) {
+      if (element.widget is EditableText) {
+        foundTextInput = true;
+        return false;
+      }
+      return true;
+    });
+    return foundTextInput;
   }
 
   @override
@@ -6736,6 +6766,7 @@ class _HomeScreenState extends State<HomeScreen>
       clips: _clips.map((c) => c.copy()).toList(),
       layersData: _layers.map(ProjectFileService.layerToJson).toList(),
       layerStyles: _layerStyles.map((k, v) => MapEntry(k, v.copy())),
+      advancedEffectsData: EffectsStore.toJson(),
       captions: _captions.map((c) => c.copy()).toList(),
       rawCaptions: _rawCaptions.map((c) => c.copy()).toList(),
       captionStyle: _captionStyle.copy(),
@@ -6853,6 +6884,7 @@ class _HomeScreenState extends State<HomeScreen>
     _isRestoringHistory = true;
     _historyCoalesceTimer?.cancel();
     try {
+      EffectsStore.restoreJson(snap.advancedEffectsData);
       setState(() {
         _clips
           ..clear()
@@ -7034,6 +7066,7 @@ class _HomeScreenState extends State<HomeScreen>
           .where((m) => m.kind != 'sequence')
           .map((m) => m.toJson())
           .toList(),
+      advancedEffects: EffectsStore.toJson(),
     );
   }
 
@@ -7098,6 +7131,7 @@ class _HomeScreenState extends State<HomeScreen>
         resetHistory: true,
       );
       if (!mounted) return;
+      EffectsStore.restoreJson(loaded['advancedEffects']);
 
       final loadedClips = loaded['clips'] as List<VideoClipItem>;
       final allRawClips =
@@ -7818,10 +7852,6 @@ class _HomeScreenState extends State<HomeScreen>
 
   /// Phase 2 Feature 5: Command Palette (Ctrl+Shift+P) for instant tool & action search
   Future<void> _showCommandPaletteDialog() async {
-    final th = StudioTheme.current;
-    final searchCtrl = TextEditingController();
-    String query = '';
-
     final commands = <({
       String title,
       String subtitle,
@@ -7925,7 +7955,7 @@ class _HomeScreenState extends State<HomeScreen>
       (
         title: 'Split / Razor at Playhead',
         subtitle: 'Non-destructive instant split on V1/V2/C1',
-        shortcut: 'Ctrl+K',
+        shortcut: 'Ctrl+B',
         icon: Icons.content_cut_rounded,
         action: _runBladeSplit,
       ),
@@ -8017,142 +8047,107 @@ class _HomeScreenState extends State<HomeScreen>
       ),
     ];
 
-    final chosenAction = await showDialog<VoidCallback?>(
+    final legacyCommands = commands.map((command) => ToolCommand(
+          id: 'action-${ToolCommandRegistry.idFromTitle(command.title)}',
+          title: command.title,
+          description: command.subtitle,
+          keywords: [command.title, command.subtitle],
+          tabIndex: _selectedTab,
+          icon: command.icon,
+          shortcut: command.shortcut.isEmpty ? null : command.shortcut,
+          action: command.action,
+        ));
+    final allCommands = [
+      ...ToolCommandRegistry.commands,
+      ...legacyCommands,
+    ];
+    final chosenCommand = await showDialog<ToolCommand>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDlg) {
-          final q = query.trim().toLowerCase();
-          final filtered = q.isEmpty
-              ? commands
-              : commands
-                  .where((c) =>
-                      c.title.toLowerCase().contains(q) ||
-                      c.subtitle.toLowerCase().contains(q))
-                  .toList();
-          return AlertDialog(
-            backgroundColor: th.bgPanel,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-              side: BorderSide(color: th.borderStrong),
-            ),
-            titlePadding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
-            contentPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-            title: TextField(
-              controller: searchCtrl,
-              autofocus: true,
-              style: const TextStyle(fontSize: 13, color: Colors.white),
-              decoration: InputDecoration(
-                isDense: true,
-                filled: true,
-                fillColor: th.bgInput,
-                prefixIcon: const Icon(Icons.search_rounded,
-                    size: 17, color: Color(0xFF22D3EE)),
-                hintText: 'Type a command (e.g. Export, Queue, Reframe, Relink, Safe Zone)...',
-                hintStyle: const TextStyle(fontSize: 11.5, color: Colors.white38),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8),
-                  borderSide: BorderSide(color: th.border),
-                ),
-              ),
-              onChanged: (v) => setDlg(() => query = v),
-              onSubmitted: (_) {
-                if (filtered.isNotEmpty) {
-                  Navigator.pop(ctx, filtered.first.action);
-                }
-              },
-            ),
-            content: SizedBox(
-              width: 470,
-              height: 360,
-              child: filtered.isEmpty
-                  ? const Center(
-                      child: Text(
-                        'No matching studio command found.',
-                        style: TextStyle(fontSize: 12, color: Colors.white54),
-                      ),
-                    )
-                  : ListView.builder(
-                      itemCount: filtered.length,
-                      itemBuilder: (_, i) {
-                        final item = filtered[i];
-                        return InkWell(
-                          onTap: () => Navigator.pop(ctx, item.action),
-                          borderRadius: BorderRadius.circular(7),
-                          child: Container(
-                            margin: const EdgeInsets.only(bottom: 4),
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 10, vertical: 7),
-                            decoration: BoxDecoration(
-                              color: i == 0
-                                  ? th.accent.withAlpha(24)
-                                  : th.bgInput,
-                              borderRadius: BorderRadius.circular(7),
-                              border: Border.all(
-                                color: i == 0
-                                    ? th.accent.withAlpha(110)
-                                    : th.border,
-                              ),
-                            ),
-                            child: Row(
-                              children: [
-                                Icon(item.icon,
-                                    size: 16, color: const Color(0xFF22D3EE)),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        item.title,
-                                        style: const TextStyle(
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w600,
-                                          color: Colors.white,
-                                        ),
-                                      ),
-                                      Text(
-                                        item.subtitle,
-                                        style: const TextStyle(
-                                          fontSize: 11.0,
-                                          color: Colors.white54,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                if (item.shortcut.isNotEmpty)
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 6, vertical: 2),
-                                    decoration: BoxDecoration(
-                                      color: Colors.white.withAlpha(14),
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    child: Text(
-                                      item.shortcut,
-                                      style: const TextStyle(
-                                        fontSize: 11.0,
-                                        fontFamily: 'Consolas',
-                                        color: Colors.white70,
-                                      ),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-            ),
-          );
-        },
-      ),
+      builder: (_) => CommandPaletteDialog(commands: allCommands),
     );
-    searchCtrl.dispose();
-    if (chosenAction != null && mounted) {
-      chosenAction();
+    if (chosenCommand != null && mounted) {
+      if (chosenCommand.action != null) {
+        await chosenCommand.action!();
+      } else {
+        await _activateToolCommand(chosenCommand);
+      }
     }
+  }
+
+  Future<void> _activateToolCommand(ToolCommand command) async {
+    if (command.id == 'auto-dynamic-edit') {
+      setState(() => _selectedTab = command.tabIndex);
+      await _runAutoDynamicEdit();
+      return;
+    }
+    if (command.id == 'keyframe-graph-editor' ||
+        command.id == 'chroma-key') {
+      setState(() {
+        _selectedTab = 0;
+        if (command.id == 'keyframe-graph-editor') {
+          final selectedClipHasKeys = _selectedClip != null &&
+              EffectsStore.of(_selectedClip!.id).keyframes.length >= 2;
+          final selectedLayerHasKeys = _selectedLayer != null &&
+              EffectsStore.of(_selectedLayer!.id).keyframes.length >= 2;
+          if (!selectedClipHasKeys && !selectedLayerHasKeys) {
+            final keyedClips = _clips
+                .where((clip) => EffectsStore.of(clip.id).keyframes.length >= 2)
+                .toList();
+            final keyedLayers = _layers
+                .where((layer) =>
+                    EffectsStore.of(layer.id).keyframes.length >= 2)
+                .toList();
+            if (keyedClips.isNotEmpty) {
+              _selectedClipId = keyedClips.first.id;
+              _selectedClipTarget = 'video';
+              _selectedLayerId = null;
+            } else if (keyedLayers.isNotEmpty) {
+              _selectedLayerId = keyedLayers.first.id;
+              _selectedClipId = null;
+            } else if (_activePreviewClip != null) {
+              _selectedClipId = _activePreviewClip!.id;
+              _selectedClipTarget = 'video';
+              _selectedLayerId = null;
+            }
+          }
+        } else {
+          final selectedLayer = _selectedLayer;
+          if (selectedLayer == null ||
+              (selectedLayer.type != 'video' &&
+                  selectedLayer.type != 'image')) {
+            final effectLayers = _layers
+                .where((layer) =>
+                    (layer.type == 'video' || layer.type == 'image') &&
+                    layer.isVisible)
+                .toList();
+            if (effectLayers.isNotEmpty) {
+              _selectedLayerId = effectLayers.last.id;
+              _selectedClipId = null;
+            } else if (_activePreviewClip != null) {
+              _selectedClipId = _activePreviewClip!.id;
+              _selectedClipTarget = 'video';
+              _selectedLayerId = null;
+            }
+          }
+        }
+      });
+      ToolCommandRegistry.requestFocus(command.id);
+      return;
+    }
+    if (command.id == 'adjustment-layer-track') {
+      setState(() => _selectedTab = command.tabIndex);
+      _handleAddLayerAction('adjustment_layer');
+      return;
+    }
+    if (command.opensImageStudio) {
+      setState(() {
+        _selectedTab = 5;
+        _showImageStudio = true;
+      });
+      return;
+    }
+    setState(() => _selectedTab = command.tabIndex);
+    ToolCommandRegistry.requestFocus(command.id);
   }
 
   /// Determines the cleanest Smart Auto-Folder for any imported, generated, or reloaded file
@@ -9666,6 +9661,37 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   void _handleAddLayerAction(String type) {
+    if (type == 'adjustment_layer') {
+      final usedLanes = _layers
+          .where((layer) => layer.type != 'audio' && layer.type != 'empty_audio')
+          .map((layer) => layer.trackLane)
+          .toList();
+      final lane = usedLanes.isEmpty
+          ? 0
+          : (usedLanes.reduce((a, b) => a > b ? a : b) + 1)
+              .clamp(0, 12)
+              .toInt();
+      final start = _currentSec.clamp(0.0, 359999.0).toDouble();
+      final end = math.max(start + 5.0, _playableTimelineEndSec).toDouble();
+      final layer = AdjustmentLayer(
+        id: 'adjustment_${DateTime.now().microsecondsSinceEpoch}',
+        name: 'Adjustment Layer',
+        startSec: start,
+        endSec: end,
+        trackLane: lane,
+      );
+      _pushHistory();
+      setState(() {
+        _layers.add(layer);
+        _layerStyles[layer.id] = LayerStyle();
+        _selectedLayerId = layer.id;
+        _selectedClipId = null;
+        _selectedCaptionId = null;
+        _statusMessage =
+            'Added Adjustment Layer on V${lane + 2}. Adjust its grade in Properties.';
+      });
+      return;
+    }
     if (type == 'video_track') {
       final usedLanes = _layers
           .where((l) => l.type != 'audio' && l.type != 'empty_audio')
@@ -10227,18 +10253,8 @@ class _HomeScreenState extends State<HomeScreen>
     final dstFx = EffectsStore.of(dstId);
     dstFx.keyframes
       ..clear()
-      ..addAll(srcFx.keyframes.map((k) => KeyframePoint(
+      ..addAll(srcFx.keyframes.map((k) => k.copyWith(
             timeSec: (k.timeSec + shiftSec).clamp(0.0, 99999.0).toDouble(),
-            scale: k.scale,
-            rotation: k.rotation,
-            xPos: k.xPos,
-            yPos: k.yPos,
-            opacity: k.opacity,
-            blur: k.blur,
-            maskSize: k.maskSize,
-            maskX: k.maskX,
-            maskY: k.maskY,
-            maskRadius: k.maskRadius,
           )));
   }
 
@@ -10257,29 +10273,50 @@ class _HomeScreenState extends State<HomeScreen>
       );
       return childCopy;
     }).toList();
-    final cloned = TimelineLayer(
-      id: newId,
-      type: src.type,
-      name: src.name,
-      content: src.content,
-      startSec: newStartSec,
-      endSec: newStartSec + dur,
-      position: src.position,
-      xPos: src.xPos,
-      yPos: src.yPos,
-      size: src.size,
-      color: src.color,
-      fontPath: src.fontPath,
-      isVisible: src.isVisible,
-      align: src.align,
-      textCase: src.textCase,
-      letterSpacing: src.letterSpacing,
-      lineSpacing: src.lineSpacing,
-      bgOpacity: src.bgOpacity,
-      isBold: src.isBold,
-      trackLane: src.trackLane,
-      nestedChildren: clonedChildren,
-    );
+    final cloned = src.type == 'adjustment'
+        ? AdjustmentLayer(
+            id: newId,
+            name: src.name,
+            startSec: newStartSec,
+            endSec: newStartSec + dur,
+            isVisible: src.isVisible,
+            trackLane: src.trackLane,
+            adjustmentBrightness: src.adjustmentBrightness,
+            adjustmentContrast: src.adjustmentContrast,
+            adjustmentSaturation: src.adjustmentSaturation,
+            adjustmentBlur: src.adjustmentBlur,
+            adjustmentGrain: src.adjustmentGrain,
+            adjustmentOpacity: src.adjustmentOpacity,
+          )
+        : TimelineLayer(
+            id: newId,
+            type: src.type,
+            name: src.name,
+            content: src.content,
+            startSec: newStartSec,
+            endSec: newStartSec + dur,
+            position: src.position,
+            xPos: src.xPos,
+            yPos: src.yPos,
+            size: src.size,
+            color: src.color,
+            fontPath: src.fontPath,
+            isVisible: src.isVisible,
+            align: src.align,
+            textCase: src.textCase,
+            letterSpacing: src.letterSpacing,
+            lineSpacing: src.lineSpacing,
+            bgOpacity: src.bgOpacity,
+            isBold: src.isBold,
+            trackLane: src.trackLane,
+            nestedChildren: clonedChildren,
+            adjustmentBrightness: src.adjustmentBrightness,
+            adjustmentContrast: src.adjustmentContrast,
+            adjustmentSaturation: src.adjustmentSaturation,
+            adjustmentBlur: src.adjustmentBlur,
+            adjustmentGrain: src.adjustmentGrain,
+            adjustmentOpacity: src.adjustmentOpacity,
+          );
     cloned.sourceOffsetSec = src.sourceOffsetSec;
     cloned.sourceDurationSec = src.sourceDurationSec;
     return cloned;
@@ -11021,21 +11058,17 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   /// Applies Premiere/CapCut-style easing curve (linear, ease_in, ease_out, ease_in_out)
-  double _applyEasing(double p, String easing) {
-    final u = p.clamp(0.0, 1.0);
-    switch (easing) {
-      case 'ease_in':
-        return u * u * u;
-      case 'ease_out':
-        final inv = 1.0 - u;
-        return 1.0 - (inv * inv * inv);
-      case 'ease_in_out':
-        return u * u * (3.0 - 2.0 * u);
-      case 'linear':
-      default:
-        return u;
-    }
-  }
+  double _applyEasing(double p, String easing, {KeyframePoint? keyframe}) =>
+      KeyframeEasing.evaluate(
+        p,
+        type: keyframe == null || keyframe.easingType == 'inherit'
+            ? easing
+            : keyframe.easingType,
+        x1: keyframe?.bezierX1 ?? 0.25,
+        y1: keyframe?.bezierY1 ?? 0.1,
+        x2: keyframe?.bezierX2 ?? 0.25,
+        y2: keyframe?.bezierY2 ?? 1.0,
+      );
 
   /// Interpolates Keyframes smoothly between two points using the selected Easing Curve
   KeyframePoint? _evalKeyframes(AdvancedEffectsData fx, double t) {
@@ -11052,7 +11085,7 @@ class _HomeScreenState extends State<HomeScreen>
       if (t >= a.timeSec && t <= b.timeSec) {
         final span = (b.timeSec - a.timeSec).clamp(0.001, 99999.0);
         final rawP = ((t - a.timeSec) / span).clamp(0.0, 1.0);
-        final e = _applyEasing(rawP, fx.easing);
+        final e = _applyEasing(rawP, fx.easing, keyframe: a);
         double lerp(double v1, double v2) => v1 + (v2 - v1) * e;
         return KeyframePoint(
           timeSec: t,
@@ -11179,6 +11212,50 @@ class _HomeScreenState extends State<HomeScreen>
     return out;
   }
 
+  List<double> _adjustmentLayerColorMatrix(TimelineLayer layer) {
+    final intensity = layer.adjustmentOpacity.clamp(0.0, 1.0).toDouble();
+    final saturation =
+        1.0 + (layer.adjustmentSaturation.clamp(0.0, 2.0).toDouble() - 1.0) * intensity;
+    final contrast =
+        1.0 + (layer.adjustmentContrast.clamp(0.0, 2.0).toDouble() - 1.0) * intensity;
+    final brightness =
+        layer.adjustmentBrightness.clamp(-1.0, 1.0).toDouble() *
+            intensity *
+            255.0;
+    final sr = (1.0 - saturation) * 0.2126;
+    final sg = (1.0 - saturation) * 0.7152;
+    final sb = (1.0 - saturation) * 0.0722;
+    final offset = 128.0 * (1.0 - contrast) + brightness;
+    return [
+      (sr + saturation) * contrast, sg * contrast, sb * contrast, 0, offset,
+      sr * contrast, (sg + saturation) * contrast, sb * contrast, 0, offset,
+      sr * contrast, sg * contrast, (sb + saturation) * contrast, 0, offset,
+      0, 0, 0, 1, 0,
+    ];
+  }
+
+  List<double> _withActiveAdjustmentLayers(
+    List<double> input, {
+    TimelineLayer? targetLayer,
+  }) {
+    var result = List<double>.from(input);
+    final active = TimelineLayer.flattenVisible(_layers)
+        .where((layer) =>
+            layer.type == 'adjustment' &&
+            _currentSec >= layer.startSec &&
+            _currentSec <= layer.endSec &&
+            (targetLayer == null || layer.trackLane > targetLayer.trackLane))
+        .toList()
+      ..sort((a, b) => a.trackLane.compareTo(b.trackLane));
+    for (final layer in active) {
+      result = _multiplyColorMatrices(
+        _adjustmentLayerColorMatrix(layer),
+        result,
+      );
+    }
+    return result;
+  }
+
   List<double> _buildColorMatrix() {
     const identity = <double>[
       1, 0, 0, 0, 0,
@@ -11220,7 +11297,7 @@ class _HomeScreenState extends State<HomeScreen>
       );
       resultMat = _multiplyColorMatrices(vfxMat, resultMat);
     }
-    return resultMat;
+    return _withActiveAdjustmentLayers(resultMat);
   }
 
 
@@ -13784,28 +13861,49 @@ class _HomeScreenState extends State<HomeScreen>
 
           final tmpId = 'exp_rng_${stamp}_$i';
           tempExportIds.add(tmpId);
-          final shifted = TimelineLayer(
-            id: tmpId,
-            type: l.type,
-            name: l.name,
-            content: l.content,
-            startSec: outStart,
-            endSec: outEnd,
-            position: l.position,
-            xPos: l.xPos,
-            yPos: l.yPos,
-            size: l.size,
-            color: l.color,
-            fontPath: l.fontPath,
-            isVisible: l.isVisible,
-            align: l.align,
-            textCase: l.textCase,
-            letterSpacing: l.letterSpacing,
-            lineSpacing: l.lineSpacing,
-            bgOpacity: l.bgOpacity,
-            isBold: l.isBold,
-            trackLane: l.trackLane,
-          );
+          final shifted = l.type == 'adjustment'
+              ? AdjustmentLayer(
+                  id: tmpId,
+                  name: l.name,
+                  startSec: outStart,
+                  endSec: outEnd,
+                  isVisible: l.isVisible,
+                  trackLane: l.trackLane,
+                  adjustmentBrightness: l.adjustmentBrightness,
+                  adjustmentContrast: l.adjustmentContrast,
+                  adjustmentSaturation: l.adjustmentSaturation,
+                  adjustmentBlur: l.adjustmentBlur,
+                  adjustmentGrain: l.adjustmentGrain,
+                  adjustmentOpacity: l.adjustmentOpacity,
+                )
+              : TimelineLayer(
+                  id: tmpId,
+                  type: l.type,
+                  name: l.name,
+                  content: l.content,
+                  startSec: outStart,
+                  endSec: outEnd,
+                  position: l.position,
+                  xPos: l.xPos,
+                  yPos: l.yPos,
+                  size: l.size,
+                  color: l.color,
+                  fontPath: l.fontPath,
+                  isVisible: l.isVisible,
+                  align: l.align,
+                  textCase: l.textCase,
+                  letterSpacing: l.letterSpacing,
+                  lineSpacing: l.lineSpacing,
+                  bgOpacity: l.bgOpacity,
+                  isBold: l.isBold,
+                  trackLane: l.trackLane,
+                  adjustmentBrightness: l.adjustmentBrightness,
+                  adjustmentContrast: l.adjustmentContrast,
+                  adjustmentSaturation: l.adjustmentSaturation,
+                  adjustmentBlur: l.adjustmentBlur,
+                  adjustmentGrain: l.adjustmentGrain,
+                  adjustmentOpacity: l.adjustmentOpacity,
+                );
           if (l.type == 'audio' || l.type == 'video') {
             shifted.sourceOffsetSec =
                 (l.sourceOffsetSec + (clippedStart - l.startSec))
@@ -14597,6 +14695,235 @@ class _HomeScreenState extends State<HomeScreen>
       await _replaceClipInTimeline(activeClip, out, autoPlay: true);
     } catch (e) {
       if (mounted) _setStatus('Retention Punch-In Error: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _isProcessing = false);
+        _syncSpinner();
+      }
+    }
+  }
+
+  Future<void> _runAutoDynamicEdit() async {
+    if (_isAnyBusy) return;
+    var transcript = List<CaptionItem>.from(_captions);
+    if (transcript.isEmpty) {
+      transcript = await _ensureTranscriptForAutoBRoll();
+    }
+    final highlights = RetentionEditorService.analyze(transcript);
+    if (!mounted) return;
+    if (highlights.isEmpty) {
+      _setStatus('Auto Dynamic Edit needs captions with strong phrases or key facts.');
+      return;
+    }
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF111827),
+        title: const Text('Auto Dynamic Edit'),
+        content: Text(
+          'Found ${highlights.length} high-impact moments. '
+          'Add smooth punch-in zooms, synthesized transition SFX, and up to '
+          '${math.min(4, highlights.length)} relevant stock B-roll overlays?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.pop(ctx, true),
+            icon: const Icon(Icons.auto_awesome_rounded),
+            label: const Text('Build Dynamic Edit'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() {
+      _isProcessing = true;
+      _progress = 0.02;
+      _showStatusCard = true;
+      _statusMessage = 'Adding highlight zooms and SFX...';
+    });
+    _syncSpinner();
+
+    final addedBrolls = <({TimelineLayer layer, String title})>[];
+    final addedSfx = <TimelineLayer>[];
+    AutoDocWorkspace? workspace;
+    try {
+      _pushHistory();
+      for (final highlight in highlights) {
+        final matchingClips = _clips
+            .where((clip) =>
+                highlight.startSec < clip.endSec &&
+                highlight.endSec > clip.startSec)
+            .toList();
+        if (matchingClips.isEmpty) continue;
+        final targetClip = matchingClips.first;
+        final effects = EffectsStore.of(targetClip.id);
+        final start =
+            math.max(highlight.startSec, targetClip.startSec).toDouble();
+        final zoomAt =
+            math.min(start + 0.22, targetClip.endSec - 0.05).toDouble();
+        final releaseAt =
+            math.min(start + 1.55, targetClip.endSec - 0.01).toDouble();
+        final restoreAt =
+            math.min(releaseAt + 0.24, targetClip.endSec).toDouble();
+        if (restoreAt <= zoomAt ||
+            effects.keyframes.any((point) =>
+                (point.timeSec - start).abs() < 0.08 ||
+                (point.timeSec - zoomAt).abs() < 0.08)) {
+          continue;
+        }
+        for (final point in [
+          KeyframePoint(
+            timeSec: start,
+            scale: targetClip.scale,
+            rotation: targetClip.rotation,
+            xPos: targetClip.xPos,
+            yPos: targetClip.yPos,
+            opacity: targetClip.opacity,
+            blur: effects.blurStrength,
+            easingType: 'ease_out',
+          ),
+          KeyframePoint(
+            timeSec: zoomAt,
+            scale: targetClip.scale * 1.16,
+            rotation: targetClip.rotation,
+            xPos: targetClip.xPos,
+            yPos: targetClip.yPos,
+            opacity: targetClip.opacity,
+            blur: effects.blurStrength,
+            easingType: 'ease_out',
+          ),
+          KeyframePoint(
+            timeSec: releaseAt,
+            scale: targetClip.scale * 1.16,
+            rotation: targetClip.rotation,
+            xPos: targetClip.xPos,
+            yPos: targetClip.yPos,
+            opacity: targetClip.opacity,
+            blur: effects.blurStrength,
+            easingType: 'ease_in',
+          ),
+          KeyframePoint(
+            timeSec: restoreAt,
+            scale: targetClip.scale,
+            rotation: targetClip.rotation,
+            xPos: targetClip.xPos,
+            yPos: targetClip.yPos,
+            opacity: targetClip.opacity,
+            blur: effects.blurStrength,
+          ),
+        ]) {
+          effects.keyframes.removeWhere(
+              (existing) => (existing.timeSec - point.timeSec).abs() < 0.04);
+          effects.keyframes.add(point);
+        }
+        effects.keyframes.sort((a, b) => a.timeSec.compareTo(b.timeSec));
+      }
+
+      final jobWorkspace = await AutoDocWorkspace.create();
+      workspace = jobWorkspace;
+      final router = MultiSourceStockRouter(workspace: jobWorkspace);
+      final brollCount = math.min(4, highlights.length).toInt();
+      for (int i = 0; i < brollCount; i++) {
+        final highlight = highlights[i];
+        if (mounted) {
+          setState(() {
+            _progress = 0.08 + (i / brollCount) * 0.52;
+            _statusMessage =
+                'Finding B-roll ${i + 1} of $brollCount: ${highlight.keywords}...';
+          });
+        }
+        try {
+          final duration =
+              (highlight.endSec - highlight.startSec).clamp(2.0, 8.0).toDouble();
+          final asset = await router.findSceneMedia(
+            sceneNumber: i + 1,
+            keywords: highlight.keywords,
+            durationSec: duration,
+          );
+          if (asset == null || !File(asset.path).existsSync()) continue;
+          final layer = TimelineLayer(
+            id: 'retention_broll_${DateTime.now().microsecondsSinceEpoch}_$i',
+            type: 'video',
+            name: 'Auto B-Roll: ${highlight.keywords}',
+            content: asset.path,
+            startSec: highlight.startSec,
+            endSec: highlight.startSec + duration,
+            trackLane: 12,
+            size: 500,
+          );
+          _layers.add(layer);
+          _layerStyles[layer.id] = LayerStyle();
+          _addFileToMediaPool(asset.path);
+          addedBrolls.add((layer: layer, title: highlight.keywords));
+        } catch (_) {
+          // A failed stock lookup should not prevent local zoom and SFX edits.
+        }
+      }
+
+      for (int i = 0; i < highlights.length; i++) {
+        final highlight = highlights[i];
+        try {
+          final isWhoosh = i.isEven;
+          final sfx = await SfxService.generateInstantSynthSfx(
+            presetId: isWhoosh ? 'whoosh' : 'pop',
+            durationSec: isWhoosh ? 0.7 : 0.25,
+          );
+          final targetPath = p.join(
+            jobWorkspace.voiceoverPath,
+            'highlight_${(i + 1).toString().padLeft(3, '0')}_${p.basename(sfx)}',
+          );
+          await File(sfx).copy(targetPath);
+          final layer = TimelineLayer(
+            id: 'retention_sfx_${DateTime.now().microsecondsSinceEpoch}_$i',
+            type: 'audio',
+            name: 'Auto ${isWhoosh ? 'Whoosh' : 'Pop'} SFX',
+            content: targetPath,
+            startSec: highlight.startSec,
+            endSec: highlight.startSec + (isWhoosh ? 0.7 : 0.25),
+            position: 'a2',
+            trackLane: 12,
+          );
+          _layers.add(layer);
+          addedSfx.add(layer);
+        } catch (_) {
+          // Synthesized SFX are optional; retain zooms and any B-roll already added.
+        }
+      }
+
+      if (addedBrolls.isNotEmpty || addedSfx.isNotEmpty) {
+        _autoDocWorkspacePaths.add(jobWorkspace.root.path);
+      } else {
+        await jobWorkspace.root.delete(recursive: true);
+      }
+      if (!mounted) return;
+      setState(() {
+        if (addedBrolls.isNotEmpty) {
+          _selectedLayerId = addedBrolls.first.layer.id;
+          _selectedClipId = null;
+          _selectedCaptionId = null;
+        }
+        _progress = 1.0;
+        _statusMessage =
+            'Auto Dynamic Edit added ${highlights.length} highlight zooms, '
+            '${addedSfx.length} SFX clips, and ${addedBrolls.length} B-roll overlays.';
+      });
+      _syncPreviewAfterTimelineEdit();
+    } catch (e) {
+      if (workspace != null &&
+          addedBrolls.isEmpty &&
+          addedSfx.isEmpty &&
+          workspace.root.existsSync()) {
+        try {
+          await workspace.root.delete(recursive: true);
+        } catch (_) {}
+      }
+      if (mounted) _setStatus('Auto Dynamic Edit failed: $e');
     } finally {
       if (mounted) {
         setState(() => _isProcessing = false);
@@ -18596,7 +18923,7 @@ class _HomeScreenState extends State<HomeScreen>
                               ),
                               const SizedBox(width: 6),
                               Tooltip(
-                                message: 'Command Palette — Search Any Tool or Action (Ctrl+Shift+P)',
+                                message: 'Command Palette — Search Any Tool or Action (Ctrl+K / Ctrl+P)',
                                 child: InkWell(
                                   onTap: _showCommandPaletteDialog,
                                   borderRadius: BorderRadius.circular(6),
@@ -18624,6 +18951,28 @@ class _HomeScreenState extends State<HomeScreen>
                                         ),
                                       ],
                                     ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Tooltip(
+                                message: 'Searchable Help Guide',
+                                child: InkWell(
+                                  onTap: () => showDialog<void>(
+                                    context: context,
+                                    builder: (_) => const InAppHelpViewer(),
+                                  ),
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Container(
+                                    height: 28,
+                                    padding: const EdgeInsets.symmetric(horizontal: 7),
+                                    decoration: BoxDecoration(
+                                      color: th.bgSurface,
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: Border.all(color: th.border),
+                                    ),
+                                    child: Icon(Icons.help_outline_rounded,
+                                        size: 15, color: th.accentSoft),
                                   ),
                                 ),
                               ),
@@ -25051,6 +25400,7 @@ class _HomeScreenState extends State<HomeScreen>
           onToggleProxyMode: _toggleProxyMode,
           onClearProxyCache: _clearProxyCache,
           onBatchMultiRatioExport: _runBatchMultiRatioExport,
+          onAutoDynamicEdit: _runAutoDynamicEdit,
         ),
         const SizedBox(height: 6),
         _buildToolCard(

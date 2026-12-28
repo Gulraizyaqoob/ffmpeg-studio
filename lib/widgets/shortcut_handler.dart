@@ -42,15 +42,6 @@ class ShortcutBinding {
                 pressedKey == LogicalKeyboardKey.backspace))) {
       return true;
     }
-    // Allow Premiere Pro Ctrl+K alias alongside default Ctrl+B for Split at Playhead
-    if (id == 'blade_split' &&
-        ctrl &&
-        !shift &&
-        !alt &&
-        keyId == LogicalKeyboardKey.keyB.keyId &&
-        pressedKey == LogicalKeyboardKey.keyK) {
-      return true;
-    }
     // Also allow Numpad Add/Subtract for Zoom In/Out
     if (id == 'zoom_in' &&
         keyId == LogicalKeyboardKey.equal.keyId &&
@@ -142,7 +133,7 @@ class ShortcutRegistry {
         ),
         ShortcutBinding(
           id: 'blade_split',
-          label: 'Split Clip at Playhead (Also Ctrl+K)',
+          label: 'Split Clip at Playhead',
           category: 'Editing & Transitions',
           keyId: LogicalKeyboardKey.keyB.keyId,
           ctrl: true,

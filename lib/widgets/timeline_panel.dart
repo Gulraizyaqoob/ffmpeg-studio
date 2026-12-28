@@ -2319,7 +2319,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
           child: Row(children: [
             Icon(Icons.content_cut_rounded, size: 15, color: Color(0xFF06B6D4)),
             SizedBox(width: 8),
-            Text('Split at Playhead (Ctrl+K)', style: TextStyle(fontSize: 12)),
+            Text('Split at Playhead (Ctrl+B)', style: TextStyle(fontSize: 12)),
           ]),
         ),
         if (target == 'video' &&
@@ -3225,6 +3225,15 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                       size: 15, color: Colors.greenAccent),
                                   SizedBox(width: 8),
                                   Text('Add Audio Layer (A2+)'),
+                                ]),
+                              ),
+                              PopupMenuItem(
+                                value: 'adjustment_layer',
+                                child: Row(children: [
+                                  Icon(Icons.tune_rounded,
+                                      size: 15, color: Color(0xFFF59E0B)),
+                                  SizedBox(width: 8),
+                                  Text('Add Adjustment Layer'),
                                 ]),
                               ),
                             ],
@@ -9538,6 +9547,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
                         fallback: Colors.amberAccent)
                     : layer.type == 'image'
                         ? const Color(0xFF06B6D4)
+                                    : layer.type == 'adjustment'
+                                        ? const Color(0xFFF59E0B)
                         : Colors.greenAccent;
     final vDragOff = _vDragOffsetFor(layer.id);
 

@@ -6,7 +6,9 @@ import '../models/text_motion_presets.dart';
 import '../models/sticker_presets.dart';
 import '../models/audio_spectrum_presets.dart';
 import '../services/ffmpeg_service.dart';
+import '../services/tool_command_registry.dart';
 import 'color_picker_dialog.dart';
+import 'keyframe_graph_editor.dart';
 
 /// Single Keyframe snapshot for animating properties (including Mask) over time
 class KeyframePoint {
@@ -21,6 +23,11 @@ class KeyframePoint {
   final double maskX;
   final double maskY;
   final double maskRadius;
+  final String easingType;
+  final double bezierX1;
+  final double bezierY1;
+  final double bezierX2;
+  final double bezierY2;
 
   KeyframePoint({
     required this.timeSec,
@@ -34,7 +41,91 @@ class KeyframePoint {
     this.maskX = 0.5,
     this.maskY = 0.5,
     this.maskRadius = 0.20,
+    this.easingType = 'inherit',
+    this.bezierX1 = 0.25,
+    this.bezierY1 = 0.1,
+    this.bezierX2 = 0.25,
+    this.bezierY2 = 1.0,
   });
+
+  KeyframePoint copyWith({
+    double? timeSec,
+    double? scale,
+    double? rotation,
+    double? xPos,
+    double? yPos,
+    double? opacity,
+    double? blur,
+    double? maskSize,
+    double? maskX,
+    double? maskY,
+    double? maskRadius,
+    String? easingType,
+    double? bezierX1,
+    double? bezierY1,
+    double? bezierX2,
+    double? bezierY2,
+  }) =>
+      KeyframePoint(
+        timeSec: timeSec ?? this.timeSec,
+        scale: scale ?? this.scale,
+        rotation: rotation ?? this.rotation,
+        xPos: xPos ?? this.xPos,
+        yPos: yPos ?? this.yPos,
+        opacity: opacity ?? this.opacity,
+        blur: blur ?? this.blur,
+        maskSize: maskSize ?? this.maskSize,
+        maskX: maskX ?? this.maskX,
+        maskY: maskY ?? this.maskY,
+        maskRadius: maskRadius ?? this.maskRadius,
+        easingType: easingType ?? this.easingType,
+        bezierX1: bezierX1 ?? this.bezierX1,
+        bezierY1: bezierY1 ?? this.bezierY1,
+        bezierX2: bezierX2 ?? this.bezierX2,
+        bezierY2: bezierY2 ?? this.bezierY2,
+      );
+
+  JsonMap toJson() => {
+        'timeSec': timeSec,
+        'scale': scale,
+        'rotation': rotation,
+        'xPos': xPos,
+        'yPos': yPos,
+        'opacity': opacity,
+        'blur': blur,
+        'maskSize': maskSize,
+        'maskX': maskX,
+        'maskY': maskY,
+        'maskRadius': maskRadius,
+        'easingType': easingType,
+        'bezierX1': bezierX1,
+        'bezierY1': bezierY1,
+        'bezierX2': bezierX2,
+        'bezierY2': bezierY2,
+      };
+
+  factory KeyframePoint.fromJson(JsonMap json) {
+    double number(String key, double fallback) =>
+        json[key] is num ? (json[key] as num).toDouble() : fallback;
+    return KeyframePoint(
+      timeSec: number('timeSec', 0),
+      scale: number('scale', 1),
+      rotation: number('rotation', 0),
+      xPos: number('xPos', 0.5),
+      yPos: number('yPos', 0.5),
+      opacity: number('opacity', 1),
+      blur: number('blur', 0),
+      maskSize: number('maskSize', 0.65),
+      maskX: number('maskX', 0.5),
+      maskY: number('maskY', 0.5),
+      maskRadius: number('maskRadius', 0.20),
+      easingType: (json['easingType'] ?? 'inherit').toString(),
+      bezierX1: number('bezierX1', 0.25),
+      bezierY1: number('bezierY1', 0.1),
+      bezierX2: number('bezierX2', 0.25),
+      bezierY2: number('bezierY2', 1.0),
+    );
+  }
 }
 
 /// Advanced Effects Data (Keyframes, Chroma Key, Blending Modes, Masks, Blur) per Clip/Layer
@@ -118,6 +209,67 @@ class AdvancedEffectsData {
       blendMode != 'normal' ||
       keyframes.isNotEmpty;
 
+  JsonMap toJson() => {
+        'blendMode': blendMode,
+        'maskType': maskType,
+        'maskSize': maskSize,
+        'maskX': maskX,
+        'maskY': maskY,
+        'maskRadius': maskRadius,
+        'maskFeather': maskFeather,
+        'maskInvert': maskInvert,
+        'blurType': blurType,
+        'blurStrength': blurStrength,
+        'cropLeft': cropLeft,
+        'cropRight': cropRight,
+        'cropTop': cropTop,
+        'cropBottom': cropBottom,
+        'cropZoomFill': cropZoomFill,
+        'clippingMaskLayerId': clippingMaskLayerId,
+        'clippingMaskInvert': clippingMaskInvert,
+        'chromaKeyEnabled': chromaKeyEnabled,
+        'chromaKeyColor': chromaKeyColor,
+        'chromaSimilarity': chromaSimilarity,
+        'chromaBlend': chromaBlend,
+        'chromaDespill': chromaDespill,
+        'easing': easing,
+        'keyframes': keyframes.map((keyframe) => keyframe.toJson()).toList(),
+      };
+
+  factory AdvancedEffectsData.fromJson(JsonMap json) {
+    double number(String key, double fallback) =>
+        json[key] is num ? (json[key] as num).toDouble() : fallback;
+    return AdvancedEffectsData(
+      blendMode: (json['blendMode'] ?? 'normal').toString(),
+      maskType: (json['maskType'] ?? 'none').toString(),
+      maskSize: number('maskSize', 0.65),
+      maskX: number('maskX', 0.5),
+      maskY: number('maskY', 0.5),
+      maskRadius: number('maskRadius', 0.20),
+      maskFeather: number('maskFeather', 5.0),
+      maskInvert: json['maskInvert'] == true,
+      blurType: (json['blurType'] ?? 'gaussian').toString(),
+      blurStrength: number('blurStrength', 0),
+      cropLeft: number('cropLeft', 0),
+      cropRight: number('cropRight', 0),
+      cropTop: number('cropTop', 0),
+      cropBottom: number('cropBottom', 0),
+      cropZoomFill: json['cropZoomFill'] == true,
+      clippingMaskLayerId: json['clippingMaskLayerId']?.toString(),
+      clippingMaskInvert: json['clippingMaskInvert'] == true,
+      chromaKeyEnabled: json['chromaKeyEnabled'] == true,
+      chromaKeyColor: (json['chromaKeyColor'] ?? 'green').toString(),
+      chromaSimilarity: number('chromaSimilarity', 0.25),
+      chromaBlend: number('chromaBlend', 0.10),
+      chromaDespill: json['chromaDespill'] != false,
+      easing: (json['easing'] ?? 'ease_in_out').toString(),
+      keyframes: (json['keyframes'] as List<dynamic>? ?? const [])
+          .whereType<Map>()
+          .map((item) => KeyframePoint.fromJson(JsonMap.from(item)))
+          .toList(),
+    );
+  }
+
   void reset() {
     blendMode = 'normal';
     maskType = 'none';
@@ -155,6 +307,22 @@ class EffectsStore {
   }
 
   static void remove(String id) => _items.remove(id);
+
+  static Map<String, JsonMap> toJson() => {
+        for (final entry in _items.entries)
+          entry.key: entry.value.toJson(),
+      };
+
+  static void restoreJson(dynamic raw) {
+    _items.clear();
+    if (raw is! Map) return;
+    raw.forEach((key, value) {
+      if (key != null && value is Map) {
+        _items[key.toString()] =
+            AdvancedEffectsData.fromJson(JsonMap.from(value));
+      }
+    });
+  }
 
   /// Finds the video clip/layer ID currently clipped by [maskLayerId], if any.
   static String? findTargetIdUsingMaskLayer(String maskLayerId) {
@@ -293,6 +461,33 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     if (widget.selectedClipTarget == 'audio') {
       _clipSubTab = 2;
     }
+    ToolCommandRegistry.requestedFocusId.addListener(_openRequestedProperty);
+    _openRequestedProperty();
+  }
+
+  @override
+  void dispose() {
+    ToolCommandRegistry.requestedFocusId.removeListener(_openRequestedProperty);
+    super.dispose();
+  }
+
+  void _openRequestedProperty() {
+    final id = ToolCommandRegistry.requestedFocusId.value;
+    if (id == 'chroma-key') {
+      setState(() {
+        _clipSubTab = 1;
+        _layerSubTab = 1;
+        _expandedCards['chroma_key'] = true;
+      });
+      ToolCommandRegistry.clearFocus(id!);
+    } else if (id == 'keyframe-graph-editor') {
+      setState(() {
+        _clipSubTab = 0;
+        _layerSubTab = 0;
+        _expandedCards['keyframes'] = true;
+      });
+      ToolCommandRegistry.clearFocus(id!);
+    }
   }
 
   @override
@@ -338,8 +533,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
     final t = double.parse(widget.currentSec.toStringAsFixed(2));
     final idx = fx.keyframes.indexWhere((k) => (k.timeSec - t).abs() < 0.08);
     if (idx == -1) return;
-    fx.keyframes[idx] = KeyframePoint(
-      timeSec: fx.keyframes[idx].timeSec,
+    fx.keyframes[idx] = fx.keyframes[idx].copyWith(
       scale: scale,
       rotation: rotation,
       xPos: xPos,
@@ -935,6 +1129,10 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                                   ? null
                                   : () {
                                       fx.easing = opt.key;
+                                      for (int i = 0; i < fx.keyframes.length; i++) {
+                                        fx.keyframes[i] = fx.keyframes[i]
+                                            .copyWith(easingType: 'inherit');
+                                      }
                                       widget.onChanged();
                                     },
                               borderRadius: BorderRadius.circular(4),
@@ -987,6 +1185,17 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
               ),
             )
           else ...[
+            if (fx.keyframes.length >= 2)
+              KeyframeGraphEditor(
+                keyframes: fx.keyframes,
+                globalEasing: fx.easing,
+                onChanged: (updated) {
+                  fx.keyframes
+                    ..clear()
+                    ..addAll(updated);
+                  widget.onChanged();
+                },
+              ),
             const SizedBox(height: 6),
             Wrap(
               spacing: 4,
@@ -1746,6 +1955,112 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildAdjustmentLayerControls(TimelineLayer layer) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: const Color(0xFF171A21),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: const Color(0xFFF59E0B).withAlpha(90)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text(
+            'Shared effects apply to visible video and image clips beneath this layer.',
+            style: TextStyle(color: Colors.white60, fontSize: 9.5),
+          ),
+          const SizedBox(height: 5),
+          _sliderRow(
+            label: 'Brightness',
+            valueText: layer.adjustmentBrightness.toStringAsFixed(2),
+            value: layer.adjustmentBrightness,
+            defaultValue: 0.0,
+            min: -1.0,
+            max: 1.0,
+            divisions: 40,
+            activeColor: const Color(0xFFF59E0B),
+            onChangedVal: (value) {
+              layer.adjustmentBrightness = value;
+              widget.onChanged();
+            },
+          ),
+          _sliderRow(
+            label: 'Contrast',
+            valueText: layer.adjustmentContrast.toStringAsFixed(2),
+            value: layer.adjustmentContrast,
+            defaultValue: 1.0,
+            min: 0.0,
+            max: 2.0,
+            divisions: 40,
+            activeColor: const Color(0xFFF59E0B),
+            onChangedVal: (value) {
+              layer.adjustmentContrast = value;
+              widget.onChanged();
+            },
+          ),
+          _sliderRow(
+            label: 'Saturation',
+            valueText: layer.adjustmentSaturation.toStringAsFixed(2),
+            value: layer.adjustmentSaturation,
+            defaultValue: 1.0,
+            min: 0.0,
+            max: 2.0,
+            divisions: 40,
+            activeColor: const Color(0xFFF59E0B),
+            onChangedVal: (value) {
+              layer.adjustmentSaturation = value;
+              widget.onChanged();
+            },
+          ),
+          _sliderRow(
+            label: 'Blur',
+            valueText: '${layer.adjustmentBlur.toStringAsFixed(1)} px',
+            value: layer.adjustmentBlur,
+            defaultValue: 0.0,
+            min: 0.0,
+            max: 20.0,
+            divisions: 40,
+            activeColor: const Color(0xFFF59E0B),
+            onChangedVal: (value) {
+              layer.adjustmentBlur = value;
+              widget.onChanged();
+            },
+          ),
+          _sliderRow(
+            label: 'Film Grain',
+            valueText: '${layer.adjustmentGrain.round()}%',
+            value: layer.adjustmentGrain,
+            defaultValue: 0.0,
+            min: 0.0,
+            max: 100.0,
+            divisions: 50,
+            activeColor: const Color(0xFFF59E0B),
+            onChangedVal: (value) {
+              layer.adjustmentGrain = value;
+              widget.onChanged();
+            },
+          ),
+          _sliderRow(
+            label: 'Effect Opacity',
+            valueText: '${(layer.adjustmentOpacity * 100).round()}%',
+            value: layer.adjustmentOpacity,
+            defaultValue: 1.0,
+            min: 0.0,
+            max: 1.0,
+            divisions: 20,
+            activeColor: const Color(0xFFF59E0B),
+            onChangedVal: (value) {
+              layer.adjustmentOpacity = value;
+              widget.onChanged();
+            },
+          ),
+        ],
+      ),
     );
   }
 
@@ -3371,8 +3686,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
         final idx =
             fx.keyframes.indexWhere((k) => (k.timeSec - t).abs() < 0.08);
         if (idx != -1 && !isReset) {
-          fx.keyframes[idx] = KeyframePoint(
-            timeSec: fx.keyframes[idx].timeSec,
+          fx.keyframes[idx] = fx.keyframes[idx].copyWith(
             scale: style.scale,
             rotation: style.rotation,
             xPos: layer.xPos,
@@ -3412,8 +3726,7 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                 nextOp = isEdgeFade ? 0.0 : newOpacity.clamp(0.0, 1.0).toDouble();
               }
             }
-            fx.keyframes[i] = KeyframePoint(
-              timeSec: k.timeSec,
+            fx.keyframes[i] = k.copyWith(
               scale: isReset
                   ? (k.scale / safeOldScale).clamp(0.05, 10.0).toDouble()
                   : (k.scale * scaleMult).clamp(0.05, 10.0).toDouble(),
@@ -3513,6 +3826,9 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
             ],
           ),
         ),
+
+        if (layer.type == 'adjustment')
+          _buildAdjustmentLayerControls(layer),
 
         if ((isShape || isText || layer.type == 'image') &&
             (widget.onUseLayerAsClippingMask != null ||

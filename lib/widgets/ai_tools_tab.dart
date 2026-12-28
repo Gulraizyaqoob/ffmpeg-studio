@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
 import '../services/ai_tools_service.dart';
+import '../services/tool_command_registry.dart';
 import 'color_picker_dialog.dart';
+import 'collapsible_tool_card.dart';
 
 class AiToolsTab extends StatefulWidget {
   final bool hasVideos;
@@ -298,29 +300,13 @@ class _AiToolsTabState extends State<AiToolsTab> {
 
   Widget _card(String title, Widget child,
       {Color accent = const Color(0xFF06B6D4)}) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.all(9),
-      decoration: BoxDecoration(
-        color: const Color(0xFF0F172A),
-        borderRadius: BorderRadius.circular(9),
-        border: Border.all(color: Colors.white.withAlpha(14)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            title,
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.bold,
-              color: accent,
-            ),
-          ),
-          const SizedBox(height: 7),
-          child,
-        ],
-      ),
+    return CollapsibleToolCard(
+      commandId: ToolCommandRegistry.idFromTitle(title),
+      title: title,
+      category: 'AI',
+      accent: accent,
+      icon: Icons.auto_awesome_rounded,
+      child: child,
     );
   }
 
@@ -331,6 +317,8 @@ class _AiToolsTabState extends State<AiToolsTab> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (!widget.audioToolsOnly && !widget.hideAudioTools)
+          const PinnedFavoritesSection(tabIndex: 7),
         // 0. AI VIDEO BACKGROUND REMOVAL (Robust Video Matting — Universal Fast Offline AI)
         if (!widget.audioToolsOnly)
           _card(

@@ -885,6 +885,7 @@ class ProjectSnapshot {
   final List<VideoClipItem> clips;
   final List<JsonMap> layersData;
   final Map<String, LayerStyle> layerStyles;
+  final Map<String, JsonMap> advancedEffectsData;
   final List<CaptionItem> captions;
   final List<CaptionItem> rawCaptions;
   final CaptionTrackStyle captionStyle;
@@ -923,6 +924,7 @@ class ProjectSnapshot {
     required this.clips,
     required this.layersData,
     required this.layerStyles,
+    Map<String, JsonMap>? advancedEffectsData,
     List<CaptionItem>? captions,
     List<CaptionItem>? rawCaptions,
     CaptionTrackStyle? captionStyle,
@@ -956,7 +958,9 @@ class ProjectSnapshot {
     this.aspectFitMode = 'fit',
     this.autoDucking = true,
     this.maxWordsPerCaption = 4,
-  })  : captions = captions ?? const [],
+  })  : advancedEffectsData = Map<String, JsonMap>.from(
+            advancedEffectsData ?? const {}),
+        captions = captions ?? const [],
         rawCaptions = rawCaptions ?? const [],
         captionStyle = captionStyle ?? CaptionTrackStyle(),
         extraCaptionTracks = extraCaptionTracks ?? const [],
@@ -970,6 +974,7 @@ class ProjectSnapshot {
         'clips': clips.map((c) => c.toJson()).toList(),
         'layers': layersData,
         'styles': layerStyles.map((k, v) => MapEntry(k, v.toJson())),
+        'advancedEffects': advancedEffectsData,
         'captions': captions.map((c) => c.toJson()).toList(),
         'rawCaptions': rawCaptions.map((c) => c.toJson()).toList(),
         'captionStyle': captionStyle.toJson(),
@@ -1028,6 +1033,12 @@ class ProjectFileService {
         'lineSpacing': l.lineSpacing,
         'bgOpacity': l.bgOpacity,
         'isBold': l.isBold,
+        'adjustmentBrightness': l.adjustmentBrightness,
+        'adjustmentContrast': l.adjustmentContrast,
+        'adjustmentSaturation': l.adjustmentSaturation,
+        'adjustmentBlur': l.adjustmentBlur,
+        'adjustmentGrain': l.adjustmentGrain,
+        'adjustmentOpacity': l.adjustmentOpacity,
         'trackLane': l.trackLane,
         'sourceOffsetSec': l.sourceOffsetSec,
         'sourceDurationSec': l.sourceDurationSec,
@@ -1039,26 +1050,60 @@ class ProjectFileService {
     final nestedRaw = j['nestedChildren'] as List<dynamic>? ?? const [];
     final nestedList =
         nestedRaw.map((e) => layerFromJson(JsonMap.from(e))).toList();
-    final l = TimelineLayer(
-      id: j['id'] ?? DateTime.now().microsecondsSinceEpoch.toString(),
-      type: j['type'] ?? 'text',
-      name: j['name'] ?? 'Layer',
-      content: j['content'] ?? '',
-      startSec: (j['startSec'] ?? 0.0).toDouble(),
-      endSec: (j['endSec'] ?? 5.0).toDouble(),
-      position: j['position'] ?? 'center',
-      size: (j['size'] ?? 48) is int ? j['size'] : (j['size'] as num).round(),
-      color: j['color'] ?? 'white',
-      fontPath: j['fontPath'] ?? FFmpegService.defaultFontPath,
-      align: j['align'] ?? 'center',
-      textCase: j['textCase'] ?? 'normal',
-      letterSpacing: (j['letterSpacing'] ?? 0.0).toDouble(),
-      lineSpacing: (j['lineSpacing'] ?? 1.2).toDouble(),
-      bgOpacity: (j['bgOpacity'] ?? 0.55).toDouble(),
-      isBold: j['isBold'] ?? true,
-      trackLane: j['trackLane'] is num ? (j['trackLane'] as num).round() : null,
-      nestedChildren: nestedList,
-    );
+    final id =
+        (j['id'] ?? DateTime.now().microsecondsSinceEpoch.toString()).toString();
+    final type = (j['type'] ?? 'text').toString();
+    final startSec = (j['startSec'] ?? 0.0).toDouble();
+    final endSec = (j['endSec'] ?? 5.0).toDouble();
+    final lane =
+        j['trackLane'] is num ? (j['trackLane'] as num).round() : null;
+    final l = type == 'adjustment'
+        ? AdjustmentLayer(
+            id: id,
+            name: (j['name'] ?? 'Adjustment Layer').toString(),
+            startSec: startSec,
+            endSec: endSec,
+            trackLane: lane,
+            isVisible: j['isVisible'] != false,
+            adjustmentBrightness:
+                (j['adjustmentBrightness'] ?? 0.0).toDouble(),
+            adjustmentContrast: (j['adjustmentContrast'] ?? 1.0).toDouble(),
+            adjustmentSaturation:
+                (j['adjustmentSaturation'] ?? 1.0).toDouble(),
+            adjustmentBlur: (j['adjustmentBlur'] ?? 0.0).toDouble(),
+            adjustmentGrain: (j['adjustmentGrain'] ?? 0.0).toDouble(),
+            adjustmentOpacity: (j['adjustmentOpacity'] ?? 1.0).toDouble(),
+          )
+        : TimelineLayer(
+            id: id,
+            type: type,
+            name: j['name'] ?? 'Layer',
+            content: j['content'] ?? '',
+            startSec: startSec,
+            endSec: endSec,
+            position: j['position'] ?? 'center',
+            size: (j['size'] ?? 48) is int
+                ? j['size']
+                : (j['size'] as num).round(),
+            color: j['color'] ?? 'white',
+            fontPath: j['fontPath'] ?? FFmpegService.defaultFontPath,
+            align: j['align'] ?? 'center',
+            textCase: j['textCase'] ?? 'normal',
+            letterSpacing: (j['letterSpacing'] ?? 0.0).toDouble(),
+            lineSpacing: (j['lineSpacing'] ?? 1.2).toDouble(),
+            bgOpacity: (j['bgOpacity'] ?? 0.55).toDouble(),
+            isBold: j['isBold'] ?? true,
+            trackLane: lane,
+            nestedChildren: nestedList,
+            adjustmentBrightness:
+                (j['adjustmentBrightness'] ?? 0.0).toDouble(),
+            adjustmentContrast: (j['adjustmentContrast'] ?? 1.0).toDouble(),
+            adjustmentSaturation:
+                (j['adjustmentSaturation'] ?? 1.0).toDouble(),
+            adjustmentBlur: (j['adjustmentBlur'] ?? 0.0).toDouble(),
+            adjustmentGrain: (j['adjustmentGrain'] ?? 0.0).toDouble(),
+            adjustmentOpacity: (j['adjustmentOpacity'] ?? 1.0).toDouble(),
+          );
     l.xPos = (j['xPos'] ?? 0.5).toDouble();
     l.yPos = (j['yPos'] ?? 0.5).toDouble();
     l.isVisible = j['isVisible'] ?? true;
@@ -1113,6 +1158,7 @@ class ProjectFileService {
     List<JsonMap> sequencesData = const [],
     int activeSequenceIndex = 0,
     List<JsonMap> mediaPoolData = const [],
+    Map<String, JsonMap>? advancedEffects,
   }) async {
     final data = {
       'version': 4,
@@ -1120,6 +1166,7 @@ class ProjectFileService {
       'clips': clips.map((c) => c.toJson()).toList(),
       'layers': layers.map(layerToJson).toList(),
       'layerStyles': layerStyles.map((k, v) => MapEntry(k, v.toJson())),
+      'advancedEffects': advancedEffects ?? const <String, JsonMap>{},
       'captions': captions.map((c) => c.toJson()).toList(),
       'rawCaptions': rawCaptions.map((c) => c.toJson()).toList(),
       'captionStyle': (captionStyle ?? CaptionTrackStyle()).toJson(),
@@ -1260,6 +1307,9 @@ class ProjectFileService {
       'allClips': rawClips,
       'layers': layersList,
       'layerStyles': stylesMap,
+      'advancedEffects': decoded['advancedEffects'] is Map
+          ? JsonMap.from(decoded['advancedEffects'] as Map)
+          : <String, dynamic>{},
       'captions': captionsList,
       'rawCaptions': rawCaptionsList,
       'captionStyle': captionStyle,

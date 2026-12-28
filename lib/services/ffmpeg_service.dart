@@ -8,6 +8,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
+import '../models/keyframe_easing.dart';
 import '../models/video_effect_presets.dart';
 import '../widgets/color_picker_dialog.dart';
 import 'text_motion_engine.dart';
@@ -36,6 +37,12 @@ class TimelineLayer {
   double lineSpacing;
   double bgOpacity;
   bool isBold;
+  double adjustmentBrightness;
+  double adjustmentContrast;
+  double adjustmentSaturation;
+  double adjustmentBlur;
+  double adjustmentGrain;
+  double adjustmentOpacity;
 
   // Child layers when type == 'nest' (Premiere Pro-style Nested Sequence Layer)
   final List<TimelineLayer> nestedChildren;
@@ -81,6 +88,12 @@ class TimelineLayer {
     this.lineSpacing = 1.2,
     this.bgOpacity = 0.55,
     this.isBold = true,
+    this.adjustmentBrightness = 0.0,
+    this.adjustmentContrast = 1.0,
+    this.adjustmentSaturation = 1.0,
+    this.adjustmentBlur = 0.0,
+    this.adjustmentGrain = 0.0,
+    this.adjustmentOpacity = 1.0,
     int? trackLane,
     List<TimelineLayer>? nestedChildren,
   })  : xPos = xPos ?? presetToXY(position).$1,
@@ -102,6 +115,7 @@ class TimelineLayer {
         result.add(l);
       }
     }
+
     return result;
   }
 
@@ -114,17 +128,8 @@ class TimelineLayer {
     if (fx.keyframes.isNotEmpty) {
       for (int i = 0; i < fx.keyframes.length; i++) {
         final k = fx.keyframes[i];
-        fx.keyframes[i] = KeyframePoint(
+        fx.keyframes[i] = k.copyWith(
           timeSec: (k.timeSec + deltaSec).clamp(0.0, 99999.0).toDouble(),
-          scale: k.scale,
-          rotation: k.rotation,
-          xPos: k.xPos,
-          yPos: k.yPos,
-          opacity: k.opacity,
-          blur: k.blur,
-          maskSize: k.maskSize,
-          maskX: k.maskX,
-          maskY: k.maskY,
         );
       }
     }
@@ -179,6 +184,39 @@ class TimelineLayer {
         return (0.50, 0.50);
     }
   }
+}
+
+class AdjustmentLayer extends TimelineLayer {
+  AdjustmentLayer({
+    required String id,
+    required double startSec,
+    required double endSec,
+    String name = 'Adjustment Layer',
+    int? trackLane,
+    bool isVisible = true,
+    double adjustmentBrightness = 0.0,
+    double adjustmentContrast = 1.0,
+    double adjustmentSaturation = 1.0,
+    double adjustmentBlur = 0.0,
+    double adjustmentGrain = 0.0,
+    double adjustmentOpacity = 1.0,
+  }) : super(
+          id: id,
+          type: 'adjustment',
+          name: name,
+          content: '',
+          startSec: startSec,
+          endSec: endSec,
+          position: 'center',
+          trackLane: trackLane,
+          isVisible: isVisible,
+          adjustmentBrightness: adjustmentBrightness,
+          adjustmentContrast: adjustmentContrast,
+          adjustmentSaturation: adjustmentSaturation,
+          adjustmentBlur: adjustmentBlur,
+          adjustmentGrain: adjustmentGrain,
+          adjustmentOpacity: adjustmentOpacity,
+        );
 }
 
 class FFmpegService {
@@ -422,6 +460,7 @@ class FFmpegService {
     List<({double t, double v})> pts, {
     String timeVar = 'T',
     String easing = 'linear',
+    List<KeyframePoint>? keyframes,
   }) {
     if (pts.isEmpty) return '0.500';
     if (pts.length == 1) return pts.first.v.toStringAsFixed(3);
@@ -437,22 +476,19 @@ class FFmpegService {
       final dtStr = dt.toStringAsFixed(3);
       final u = '(($timeVar-$t0)/$dtStr)';
 
-      String easedU;
-      switch (easing) {
-        case 'ease_in':
-          easedU = 'pow($u,3)';
-          break;
-        case 'ease_out':
-          easedU = '(1-pow(1-$u,3))';
-          break;
-        case 'ease_in_out':
-          easedU = '(3*pow($u,2)-2*pow($u,3))';
-          break;
-        case 'linear':
-        default:
-          easedU = u;
-          break;
-      }
+      final keyframe =
+          keyframes != null && i < keyframes.length ? keyframes[i] : null;
+      final easingType = keyframe == null || keyframe.easingType == 'inherit'
+          ? easing
+          : keyframe.easingType;
+      final easedU = KeyframeEasing.ffmpegProgressExpression(
+        u,
+        type: easingType,
+        x1: keyframe?.bezierX1 ?? 0.25,
+        y1: keyframe?.bezierY1 ?? 0.1,
+        x2: keyframe?.bezierX2 ?? 0.25,
+        y2: keyframe?.bezierY2 ?? 1.0,
+      );
 
       final seg = (b.v - a.v).abs() < 0.001
           ? v0
@@ -2938,6 +2974,10 @@ class FFmpegService {
     final motionTextLayers = allTextLayers
         .where((l) => layerStyles?[l.id]?.hasMotionPreset ?? false)
         .toList();
+    final adjustmentLayers = visibleLayers
+        .where((layer) => layer.type == 'adjustment')
+        .toList()
+      ..sort((a, b) => a.trackLane.compareTo(b.trackLane));
     final rawAudioLayers = visibleLayers
         .where((l) =>
             l.type == 'audio' &&
@@ -3425,19 +3465,19 @@ class FFmpegService {
               sExpr = _buildKeyframeExpr([
                 for (final k in clipEffects.keyframes)
                   (t: k.timeSec, v: k.maskSize.clamp(0.05, 1.0)),
-              ], easing: clipEffects.easing);
+              ], easing: clipEffects.easing, keyframes: clipEffects.keyframes);
               xExpr = _buildKeyframeExpr([
                 for (final k in clipEffects.keyframes)
                   (t: k.timeSec, v: k.maskX.clamp(0.0, 1.0)),
-              ], easing: clipEffects.easing);
+              ], easing: clipEffects.easing, keyframes: clipEffects.keyframes);
               yExpr = _buildKeyframeExpr([
                 for (final k in clipEffects.keyframes)
                   (t: k.timeSec, v: k.maskY.clamp(0.0, 1.0)),
-              ], easing: clipEffects.easing);
+              ], easing: clipEffects.easing, keyframes: clipEffects.keyframes);
               rExpr = _buildKeyframeExpr([
                 for (final k in clipEffects.keyframes)
                   (t: k.timeSec, v: k.maskRadius.clamp(0.0, 0.50)),
-              ], easing: clipEffects.easing);
+              ], easing: clipEffects.easing, keyframes: clipEffects.keyframes);
             } else {
               final s = (clipEffects.keyframes.isNotEmpty
                       ? clipEffects.keyframes.last.maskSize
@@ -3741,12 +3781,12 @@ class FFmpegService {
             final xPosExpr = imgFx.keyframes.isNotEmpty
                 ? 'W*(${_buildKeyframeExpr([
                     for (final k in imgFx.keyframes) (t: k.timeSec, v: k.xPos)
-                  ], timeVar: 't', easing: imgFx.easing)})-w/2$cxShiftPart'
+                  ], timeVar: 't', easing: imgFx.easing, keyframes: imgFx.keyframes)})-w/2$cxShiftPart'
                 : 'W*${img.xPos.toStringAsFixed(3)}-w/2$cxShiftPart';
             final yPosExpr = imgFx.keyframes.isNotEmpty
                 ? 'H*(${_buildKeyframeExpr([
                     for (final k in imgFx.keyframes) (t: k.timeSec, v: k.yPos)
-                  ], timeVar: 't', easing: imgFx.easing)})-h/2$cyShiftPart'
+                  ], timeVar: 't', easing: imgFx.easing, keyframes: imgFx.keyframes)})-h/2$cyShiftPart'
                 : 'H*${img.yPos.toStringAsFixed(3)}-h/2$cyShiftPart';
             final eofAction =
                 img.type == 'video' ? ':eof_action=pass:shortest=0' : '';
@@ -3981,18 +4021,18 @@ class FFmpegService {
             final xExpr = txtFx.keyframes.isNotEmpty
                 ? 'w*(${_buildKeyframeExpr([
                     for (final k in txtFx.keyframes) (t: k.timeSec, v: k.xPos)
-                  ], timeVar: 't', easing: txtFx.easing)})-text_w/2'
+                  ], timeVar: 't', easing: txtFx.easing, keyframes: txtFx.keyframes)})-text_w/2'
                 : 'w*${txt.xPos.toStringAsFixed(3)}-text_w/2';
             final yExpr = txtFx.keyframes.isNotEmpty
                 ? 'h*(${_buildKeyframeExpr([
                     for (final k in txtFx.keyframes) (t: k.timeSec, v: k.yPos)
-                  ], timeVar: 't', easing: txtFx.easing)})-text_h/2'
+                  ], timeVar: 't', easing: txtFx.easing, keyframes: txtFx.keyframes)})-text_h/2'
                 : 'h*${txt.yPos.toStringAsFixed(3)}-text_h/2';
             final alphaPart = txtFx.keyframes.isNotEmpty
                 ? "alpha='${_buildKeyframeExpr([
                     for (final k in txtFx.keyframes)
                       (t: k.timeSec, v: k.opacity.clamp(0.0, 1.0))
-                  ], timeVar: 't', easing: txtFx.easing)}'"
+                  ], timeVar: 't', easing: txtFx.easing, keyframes: txtFx.keyframes)}'"
                 : "alpha='${st.opacity.clamp(0.0, 1.0).toStringAsFixed(2)}'";
 
             filters.add(
@@ -4093,6 +4133,43 @@ class FFmpegService {
               '[$vLabel][emo_s]overlay=0:$dstBandTop:eof_action=pass:shortest=0:format=auto[v_emo]',
             );
             vLabel = 'v_emo';
+          }
+
+          for (int i = 0; i < adjustmentLayers.length; i++) {
+            final layer = adjustmentLayers[i];
+            final intensity = layer.adjustmentOpacity.clamp(0.0, 1.0);
+            final enable =
+                "enable='between(t,${layer.startSec.toStringAsFixed(3)},${layer.endSec.toStringAsFixed(3)})'";
+            final parts = <String>[];
+            final brightness =
+                layer.adjustmentBrightness.clamp(-1.0, 1.0) * intensity;
+            final contrast =
+                1.0 + (layer.adjustmentContrast.clamp(0.0, 2.0) - 1.0) * intensity;
+            final saturation =
+                1.0 + (layer.adjustmentSaturation.clamp(0.0, 2.0) - 1.0) * intensity;
+            if (brightness.abs() > 0.001 ||
+                (contrast - 1.0).abs() > 0.001 ||
+                (saturation - 1.0).abs() > 0.001) {
+              parts.add(
+                'eq=brightness=${brightness.toStringAsFixed(4)}:'
+                'contrast=${contrast.toStringAsFixed(4)}:'
+                'saturation=${saturation.toStringAsFixed(4)}:$enable',
+              );
+            }
+            final blur = layer.adjustmentBlur.clamp(0.0, 20.0) * intensity;
+            if (blur > 0.05) {
+              parts.add('gblur=sigma=${blur.toStringAsFixed(2)}:$enable');
+            }
+            final grain =
+                layer.adjustmentGrain.clamp(0.0, 100.0) * intensity;
+            if (grain > 0.1) {
+              parts.add(
+                  'noise=alls=${grain.toStringAsFixed(1)}:allf=t+u:$enable');
+            }
+            if (parts.isEmpty) continue;
+            final nextV = 'v_adj_layer$i';
+            filters.add('[$vLabel]${parts.join(',')}[$nextV]');
+            vLabel = nextV;
           }
 
           // 5. Audio Mixing + Base Clip Speed, Volume, Fades, Leading Gap + Optional Auto-Ducking
@@ -7090,10 +7167,69 @@ class FFmpegService {
   // Real FFmpeg Audio Waveform Cache (path -> normalized 0.0..1.0 peaks)
   static final Map<String, List<double>> _waveformCache = {};
   static final Map<String, Future<List<double>>> _waveformInFlight = {};
+  static final Map<String, List<double>> _peakEnvelopeCache = {};
+  static final Map<String, Future<List<double>>> _peakEnvelopeInFlight = {};
 
   /// Synchronous lookup for cached real audio waveform peaks
   static List<double>? getCachedWaveformPeaks(String mediaPath) =>
       _waveformCache[mediaPath];
+
+  /// Extracts unnormalized peak amplitudes per time bin for an accurate dBFS meter.
+  static Future<List<double>> extractAudioPeakEnvelope(
+    String mediaPath, {
+    int barCount = 360,
+  }) async {
+    final cached = _peakEnvelopeCache[mediaPath];
+    if (cached != null) return cached;
+    final inFlight = _peakEnvelopeInFlight[mediaPath];
+    if (inFlight != null) return inFlight;
+
+    final future = () async {
+      try {
+        if (mediaPath.isEmpty ||
+            isImageFile(mediaPath) ||
+            !File(mediaPath).existsSync()) {
+          _peakEnvelopeCache[mediaPath] = const <double>[];
+          return const <double>[];
+        }
+        final pcm = await _extractMonoPcmSamples(
+          mediaPath,
+          sampleRate: 2000,
+          maxSec: 600.0,
+        );
+        if (pcm.length < 40) {
+          _peakEnvelopeCache[mediaPath] = const <double>[];
+          return const <double>[];
+        }
+        final count = barCount.clamp(60, 720).toInt();
+        final result = List<double>.filled(count, 0.0);
+        final samplesPerBin = pcm.length / count;
+        for (int bin = 0; bin < count; bin++) {
+          final start =
+              (bin * samplesPerBin).floor().clamp(0, pcm.length - 1).toInt();
+          final end = ((bin + 1) * samplesPerBin)
+              .ceil()
+              .clamp(start + 1, pcm.length)
+              .toInt();
+          var peak = 0.0;
+          for (int i = start; i < end; i++) {
+            peak = math.max(peak, pcm[i].abs());
+          }
+          result[bin] = peak;
+        }
+        _peakEnvelopeCache[mediaPath] = result;
+        return result;
+      } catch (error) {
+        debugPrint('Audio peak envelope extraction failed for "$mediaPath": $error');
+        _peakEnvelopeCache[mediaPath] = const <double>[];
+        return const <double>[];
+      } finally {
+        _peakEnvelopeInFlight.remove(mediaPath);
+      }
+    }();
+    _peakEnvelopeInFlight[mediaPath] = future;
+    return future;
+  }
 
   /// Extracts real audio waveform peaks asynchronously via FFmpeg (cached in memory per file).
   static Future<List<double>> extractAudioWaveformPeaks(
