@@ -84,6 +84,7 @@ import '../widgets/agent_panel.dart';
 import '../widgets/command_palette_dialog.dart';
 import '../widgets/collapsible_tool_card.dart';
 import '../widgets/in_app_help_viewer.dart';
+import '../widgets/player_pro_controls.dart';
 
 part 'agent_bridge.dart';
 part 'agent_podcast.dart';
