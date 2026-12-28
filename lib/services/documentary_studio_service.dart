@@ -23,6 +23,7 @@ class DocumentaryStudioService {
     required String systemPrompt,
     required String userPrompt,
     int maxTokens = 1600,
+    bool jsonOutput = true,
     void Function(String msg, double progress)? onProgress,
   }) async {
     // 1. Prefer Gemini Cloud when API key is configured (larger context for full scripts/scenes)
@@ -44,7 +45,7 @@ class DocumentaryStudioService {
             }
           ],
           'generationConfig': {
-            'responseMimeType': 'application/json',
+            if (jsonOutput) 'responseMimeType': 'application/json',
             'temperature': 0.55,
           },
         });
@@ -60,6 +61,7 @@ class DocumentaryStudioService {
         systemPrompt: systemPrompt,
         userPrompt: userPrompt,
         maxTokens: maxTokens,
+        jsonOutput: false,
         onProgress: onProgress,
       );
       if (localOut != null && localOut.trim().isNotEmpty) {
@@ -68,6 +70,28 @@ class DocumentaryStudioService {
     }
 
     return (text: null, backend: 'offline_template');
+  }
+
+  static Future<({String text, String backend})> generateText({
+    required String systemPrompt,
+    required String userPrompt,
+    int maxTokens = 1800,
+    void Function(String msg, double progress)? onProgress,
+  }) async {
+    AiToolsService.loadGeminiSettings();
+    final result = await _queryLlm(
+      systemPrompt: systemPrompt,
+      userPrompt: userPrompt,
+      maxTokens: maxTokens,
+      onProgress: onProgress,
+    );
+    final text = result.text?.trim() ?? '';
+    if (text.isEmpty) {
+      throw StateError(
+        'No documentary LLM is available. Configure Gemini or install the local Qwen model.',
+      );
+    }
+    return (text: text, backend: result.backend);
   }
 
   // ===========================================================================

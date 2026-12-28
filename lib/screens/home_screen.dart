@@ -30,6 +30,8 @@ import '../services/batch_guard_service.dart';
 import '../services/pollinations_image_service.dart';
 import '../services/free_image_provider_service.dart';
 import '../services/documentary_motion_service.dart';
+import '../services/auto_documentary_orchestrator.dart';
+import '../services/post_export_cleanup_service.dart';
 import '../services/text_motion_engine.dart';
 import '../services/sticker_renderer.dart';
 import '../services/audio_spectrum_service.dart';
@@ -60,6 +62,7 @@ import '../widgets/asset_library_panel.dart';
 import '../widgets/self_frame_overlay_card.dart';
 import '../widgets/batch_guard_settings_dialog.dart';
 import '../widgets/documentary_studio_panel.dart';
+import '../widgets/auto_documentary_from_url_panel.dart';
 import '../widgets/online_ai_video_card.dart';
 import '../widgets/hyperframes_card.dart';
 import '../widgets/sfx_studio_card.dart';
@@ -631,6 +634,7 @@ class _ExportQueueJob {
   final String fitMode;
   final int? targetHeight;
   final bool exportInOutOnly;
+  final bool cleanupAutoDocAssets;
   final double estimatedMb;
   String status; // 'pending', 'running', 'done', 'error', 'cancelled'
   double progress;
@@ -645,6 +649,7 @@ class _ExportQueueJob {
     required this.targetHeight,
     required this.exportInOutOnly,
     required this.estimatedMb,
+    this.cleanupAutoDocAssets = false,
     this.status = 'pending',
     this.progress = 0.0,
     this.outputPath,
@@ -721,6 +726,7 @@ class _HomeScreenState extends State<HomeScreen>
   // Non-Destructive C1 Captions Track & Timeline Markers
   final List<CaptionItem> _captions = [];
   final List<CaptionItem> _rawCaptions = [];
+  final Set<String> _autoDocWorkspacePaths = {};
   bool _isDownloadingFonts = false;
   String? _selectedCaptionId;
   int _captionListRev = 0;
@@ -12775,7 +12781,9 @@ class _HomeScreenState extends State<HomeScreen>
     return m > 0 ? ' • ETA ${m}m ${s}s' : ' • ETA ${s}s';
   }
 
-  void _queueDualYoutubeAndReels() {
+  void _queueDualYoutubeAndReels({
+    bool cleanupAutoDocAssets = false,
+  }) {
     if (_activePreviewClip == null) {
       _setStatus('Add a video clip to Timeline first.');
       return;
@@ -12791,6 +12799,7 @@ class _HomeScreenState extends State<HomeScreen>
         targetHeight: 1080,
         exportInOutOnly: false,
         estimatedMb: _estimateExportSizeMb(dur, 1080),
+        cleanupAutoDocAssets: cleanupAutoDocAssets,
       ));
       _exportQueue.add(_ExportQueueJob(
         id: 'q_${stamp}_916',
@@ -12800,6 +12809,7 @@ class _HomeScreenState extends State<HomeScreen>
         targetHeight: 1080,
         exportInOutOnly: false,
         estimatedMb: _estimateExportSizeMb(dur, 1080),
+        cleanupAutoDocAssets: cleanupAutoDocAssets,
       ));
       _statusMessage = 'Queued 16:9 (YouTube) + 9:16 (Reels/Shorts) — Ready to render!';
       _showStatusCard = true;
@@ -13073,6 +13083,9 @@ class _HomeScreenState extends State<HomeScreen>
     BatchGuardService.resetSessionFlags();
     int completedCount = 0;
     final completedOutputs = <String>{};
+    String? lastSuccessfulOutput;
+    final cleanupRequested =
+        pending.any((job) => job.cleanupAutoDocAssets);
     final protectedSources = <String>{
       for (final c in _clips) c.path,
       for (final l in _layers)
@@ -13122,6 +13135,7 @@ class _HomeScreenState extends State<HomeScreen>
         if (!mounted) break;
         if (out != null) {
           completedOutputs.add(out);
+          lastSuccessfulOutput = out;
           setState(() {
             job.status = 'done';
             job.progress = 1.0;
@@ -13141,6 +13155,12 @@ class _HomeScreenState extends State<HomeScreen>
       if (mounted && completedCount > 0) {
         _setStatus('Export Queue finished: $completedCount/${pending.length} video(s) saved!');
       }
+      if (mounted &&
+          cleanupRequested &&
+          completedCount == pending.length &&
+          lastSuccessfulOutput != null) {
+        await _cleanupAutoDocAfterExport(lastSuccessfulOutput);
+      }
     } finally {
       if (mounted) setState(() => _isRunningExportQueue = false);
     }
@@ -13153,6 +13173,7 @@ class _HomeScreenState extends State<HomeScreen>
         String ratioMode,
         String fitMode,
         bool exportInOutOnly,
+        bool cleanupAutoDocAssets,
         bool addToQueue,
         bool queueDualPair,
       })?> _showExportResolutionDialog() async {
@@ -13161,6 +13182,7 @@ class _HomeScreenState extends State<HomeScreen>
     String chosenFit = _aspectFitMode;
     final ioRange = _resolvedInOutRange();
     bool exportInOutOnly = ioRange != null;
+    bool cleanupAutoDocAssets = _autoDocWorkspacePaths.isNotEmpty;
 
     String dimHint(int h, String ratio) {
       if (ratio == '9:16') {
@@ -13180,6 +13202,7 @@ class _HomeScreenState extends State<HomeScreen>
           String ratioMode,
           String fitMode,
           bool exportInOutOnly,
+          bool cleanupAutoDocAssets,
           bool addToQueue,
           bool queueDualPair,
         })?>(
@@ -13202,6 +13225,27 @@ class _HomeScreenState extends State<HomeScreen>
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  value: cleanupAutoDocAssets,
+                  onChanged: _autoDocWorkspacePaths.isEmpty
+                      ? null
+                      : (value) => setDialogState(
+                            () => cleanupAutoDocAssets = value ?? false,
+                          ),
+                  title: const Text(
+                    'Auto-delete temporary documentary assets after export',
+                    style: TextStyle(fontSize: 11.5),
+                  ),
+                  subtitle: Text(
+                    _autoDocWorkspacePaths.isEmpty
+                        ? 'Available for active Auto Documentary jobs.'
+                        : 'Only after a successful export larger than 500 KB.',
+                    style: const TextStyle(fontSize: 10.5, color: Colors.white54),
+                  ),
+                  controlAffinity: ListTileControlAffinity.leading,
+                ),
                 if (ioRange != null) ...[
                   DropdownButtonFormField<bool>(
                     value: exportInOutOnly,
@@ -13435,6 +13479,7 @@ class _HomeScreenState extends State<HomeScreen>
                     ratioMode: chosenRatio,
                     fitMode: chosenFit,
                     exportInOutOnly: exportInOutOnly,
+                    cleanupAutoDocAssets: cleanupAutoDocAssets,
                     addToQueue: true,
                     queueDualPair: true,
                   ),
@@ -13453,6 +13498,7 @@ class _HomeScreenState extends State<HomeScreen>
                   ratioMode: chosenRatio,
                   fitMode: chosenFit,
                   exportInOutOnly: exportInOutOnly,
+                  cleanupAutoDocAssets: cleanupAutoDocAssets,
                   addToQueue: true,
                   queueDualPair: false,
                 ),
@@ -13470,6 +13516,7 @@ class _HomeScreenState extends State<HomeScreen>
                   ratioMode: chosenRatio,
                   fitMode: chosenFit,
                   exportInOutOnly: exportInOutOnly,
+                  cleanupAutoDocAssets: cleanupAutoDocAssets,
                   addToQueue: false,
                   queueDualPair: false,
                 ),
@@ -13498,7 +13545,9 @@ class _HomeScreenState extends State<HomeScreen>
 
     if (picked.addToQueue) {
       if (picked.queueDualPair) {
-        _queueDualYoutubeAndReels();
+        _queueDualYoutubeAndReels(
+          cleanupAutoDocAssets: picked.cleanupAutoDocAssets,
+        );
         return;
       }
       final ioRange = picked.exportInOutOnly ? _resolvedInOutRange() : null;
@@ -13517,6 +13566,7 @@ class _HomeScreenState extends State<HomeScreen>
           targetHeight: picked.height,
           exportInOutOnly: picked.exportInOutOnly,
           estimatedMb: _estimateExportSizeMb(dur, picked.height),
+          cleanupAutoDocAssets: picked.cleanupAutoDocAssets,
         ));
         _statusMessage = 'Added "$ratioTxt • $resTxt" to Export Queue (${_exportQueue.length} total)';
         _showStatusCard = true;
@@ -13530,6 +13580,7 @@ class _HomeScreenState extends State<HomeScreen>
       chosenRatio: picked.ratioMode,
       chosenFit: picked.fitMode,
       exportInOutOnly: picked.exportInOutOnly,
+      cleanupAutoDocAssets: picked.cleanupAutoDocAssets,
     );
   }
 
@@ -13538,6 +13589,7 @@ class _HomeScreenState extends State<HomeScreen>
     required String chosenRatio,
     required String chosenFit,
     required bool exportInOutOnly,
+    bool cleanupAutoDocAssets = false,
     String queuePrefix = '',
     void Function(double)? onJobProgress,
   }) async {
@@ -13902,6 +13954,9 @@ class _HomeScreenState extends State<HomeScreen>
         _statusMessage = '${queuePrefix}Exported ($resLabel): ${p.basename(out)}';
         _showStatusCard = true;
       });
+      if (cleanupAutoDocAssets && _autoDocWorkspacePaths.isNotEmpty) {
+        await _cleanupAutoDocAfterExport(out);
+      }
       return out;
     } catch (e) {
       if (FFmpegService.isCancelRequested) {
@@ -20173,6 +20228,22 @@ class _HomeScreenState extends State<HomeScreen>
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            AutoDocumentaryFromUrlPanel(
+              isProcessing: _isAnyBusy,
+              whisperModel: _whisperModel,
+              onStatusUpdate: (busy, status, prog) {
+                if (!mounted) return;
+                setState(() {
+                  _isProcessing = busy;
+                  _statusMessage = status;
+                  _progress = prog;
+                  _showStatusCard = true;
+                });
+                _syncSpinner();
+              },
+              onComplete: _addAutoDocumentaryToTimeline,
+            ),
+            const SizedBox(height: 8),
             DocumentaryStudioPanel(
               isProcessing: _isAnyBusy,
               whisperModel: _whisperModel,
@@ -24733,6 +24804,202 @@ class _HomeScreenState extends State<HomeScreen>
         _showStatusCard = true;
       });
     }
+  }
+
+  Future<void> _addAutoDocumentaryToTimeline(
+    AutoDocumentaryResult result,
+  ) async {
+    if (!mounted || result.scenes.isEmpty) {
+      throw StateError('The Auto Documentary result contains no scenes.');
+    }
+
+    final clips = <VideoClipItem>[];
+    for (final scene in result.scenes) {
+      final path = scene.media.path;
+      if (!File(path).existsSync()) {
+        throw FileSystemException('Auto Documentary media is missing', path);
+      }
+      final duration =
+          (scene.endSec - scene.startSec).clamp(0.1, 99999.0).toDouble();
+      clips.add(VideoClipItem(
+        id: 'autodoc_${result.workspace.jobId}_${scene.sceneNumber}',
+        path: path,
+        name: 'Scene ${scene.sceneNumber} • ${scene.media.provider}',
+        startSec: scene.startSec,
+        durationSec: duration,
+        sourceDurationSec: duration,
+        hasAudio: false,
+        isAudioLinked: false,
+        isAudioMuted: true,
+      ));
+    }
+    if (clips.isEmpty) {
+      throw StateError('No usable Auto Documentary scenes were produced.');
+    }
+    if (!File(result.voiceoverPath).existsSync()) {
+      throw FileSystemException(
+        'Auto Documentary voiceover is missing',
+        result.voiceoverPath,
+      );
+    }
+
+    _pushHistory();
+    _isPlaying = false;
+    _pauseAllAudioLayerPlayers();
+    _disposeAllAudioLayerPlayers();
+    _disposeAllV2VideoPlayers();
+    await _player.pause();
+    await _player.stop();
+
+    final voiceoverDuration =
+        await ClipService.probeDurationSec(result.voiceoverPath);
+    final voiceoverLayer = TimelineLayer(
+      id: 'autodoc_vo_${result.workspace.jobId}',
+      type: 'audio',
+      name: 'Auto Documentary Voiceover',
+      content: result.voiceoverPath,
+      startSec: 0,
+      endSec: math.max(voiceoverDuration, result.durationSec).toDouble(),
+      position: 'a1',
+      trackLane: 0,
+    )..sourceDurationSec = voiceoverDuration;
+
+    setState(() {
+      _clips
+        ..clear()
+        ..addAll(clips);
+      _layers
+        ..clear()
+        ..add(voiceoverLayer);
+      _layerStyles
+        ..clear()
+        ..[voiceoverLayer.id] = LayerStyle();
+      _captions
+        ..clear()
+        ..addAll(result.captions.map((caption) => caption.copy()));
+      _rawCaptions
+        ..clear()
+        ..addAll(result.captions.map((caption) => caption.copy()));
+      _autoDocWorkspacePaths
+        ..clear()
+        ..add(result.workspace.root.path);
+      _selectedClipId = clips.first.id;
+      _playingClipId = clips.first.id;
+      _selectedClipTarget = 'video';
+      _selectedLayerId = null;
+      _selectedCaptionId = null;
+      _currentPos = Duration.zero;
+      _selectedTab = 0;
+      _isProcessing = false;
+      _captionListRev++;
+      _statusMessage =
+          'Auto Documentary timeline populated with ${clips.length} scenes.';
+      _showStatusCard = true;
+    });
+
+    for (final clip in clips) {
+      _addFileToMediaPool(clip.path, silent: true);
+    }
+    _addFileToMediaPool(result.voiceoverPath, silent: true);
+    await _applyViralCaptionPreset(
+      const [
+        'hormozi',
+        'capcut_neon',
+        'urdu_nastaleeq',
+        'cinematic_dual',
+        'mrbeast_pop',
+        'podcast_pill',
+        'glitch_tech',
+        'minimal_clean',
+      ][math.Random().nextInt(8)],
+    );
+    if (!mounted) return;
+    await _loadPreview(clips.first.path, autoPlay: false, clipId: clips.first.id);
+  }
+
+  Future<bool> _replaceAutoDocTimelineWithExport(String outputPath) async {
+    final duration = await ClipService.probeDurationSec(outputPath);
+    if (!mounted || duration <= 0) return false;
+
+    _isPlaying = false;
+    _pauseAllAudioLayerPlayers();
+    _disposeAllAudioLayerPlayers();
+    _disposeAllV2VideoPlayers();
+    await _player.pause();
+    await _player.stop();
+    final clip = VideoClipItem(
+      id: 'autodoc_export_${DateTime.now().microsecondsSinceEpoch}',
+      path: outputPath,
+      name: p.basename(outputPath),
+      durationSec: duration,
+      sourceDurationSec: duration,
+      hasAudio: true,
+      isAudioLinked: true,
+    );
+    setState(() {
+      _clips
+        ..clear()
+        ..add(clip);
+      _layers.clear();
+      _layerStyles.clear();
+      _captions.clear();
+      _rawCaptions.clear();
+      _mediaPool.removeWhere(
+        (item) => _autoDocWorkspacePaths.any(
+          (root) => p.isWithin(root, item.path),
+        ),
+      );
+      _captionListRev++;
+      _selectedClipId = clip.id;
+      _playingClipId = clip.id;
+      _selectedClipTarget = 'video';
+      _selectedLayerId = null;
+      _selectedCaptionId = null;
+      _currentPos = Duration.zero;
+    });
+    await _loadPreview(outputPath, autoPlay: false, clipId: clip.id);
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    return true;
+  }
+
+  Future<void> _cleanupAutoDocAfterExport(String outputPath) async {
+    if (_autoDocWorkspacePaths.isEmpty) return;
+    if (!PostExportCleanupService.isValidExport(outputPath)) {
+      _setStatus(
+        'Export is complete, but AutoDoc assets were kept because the MP4 is missing or smaller than 500 KB.',
+      );
+      return;
+    }
+    if (!await _replaceAutoDocTimelineWithExport(outputPath)) {
+      _setStatus(
+        'AutoDoc assets were kept because the exported MP4 could not be loaded into the timeline.',
+      );
+      return;
+    }
+    final paths = _autoDocWorkspacePaths.toList();
+    var allDeleted = true;
+    for (int i = 0; i < paths.length; i++) {
+      final deleted = await PostExportCleanupService.cleanupJobDirectory(
+        paths[i],
+        outputPath: outputPath,
+        ffmpegExitCode: 0,
+        beforeDelete: i == 0
+            ? () async {
+                await _player.pause();
+                await _player.stop();
+                _disposeAllAudioLayerPlayers();
+                _disposeAllV2VideoPlayers();
+              }
+            : null,
+      );
+      allDeleted = allDeleted && deleted;
+    }
+    _autoDocWorkspacePaths.clear();
+    _setStatus(
+      allDeleted
+          ? 'AutoDoc temporary assets cleaned after successful export.'
+          : 'Export succeeded; locked AutoDoc assets will be retried on next startup.',
+    );
   }
 
   Widget _buildProTab(bool hasVideos) {

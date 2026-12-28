@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 import 'screens/home_screen.dart';
+import 'services/post_export_cleanup_service.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
+  await PostExportCleanupService.sweepPendingCleanup();
   runApp(const FFmpegStudioApp());
 }
 
