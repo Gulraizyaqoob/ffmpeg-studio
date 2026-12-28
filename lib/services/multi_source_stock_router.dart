@@ -30,6 +30,13 @@ class AutoDocMediaAsset {
 
 class MultiSourceStockRouter {
   static const Duration providerCooldown = Duration(seconds: 60);
+  static const int maxVideoBytes = 50 * 1024 * 1024; // 50 MB max per stock video
+  static const int maxImageBytes = 15 * 1024 * 1024; // 15 MB max per stock image
+  static const Duration searchTimeout = Duration(seconds: 25);
+  static const Duration videoDownloadTimeout = Duration(seconds: 35);
+  static const Duration imageDownloadTimeout = Duration(seconds: 25);
+  static const Duration streamIdleTimeout = Duration(seconds: 15);
+
   static const List<({String id, String label, bool requiresKey})> videoProviders = [
     (id: 'mixkit', label: 'Mixkit', requiresKey: false),
     (id: 'pexels', label: 'Pexels', requiresKey: true),
@@ -201,7 +208,8 @@ class MultiSourceStockRouter {
           source: provider.id,
           orientation: 'landscape',
           limitPerSource: 12,
-        );
+        ).timeout(searchTimeout);
+        var skippedOversized = 0;
         for (final item in matches) {
           if ((item.width > 0 && item.height > item.width) ||
               _alreadyUsed(item.id, item.downloadUrl)) {
@@ -213,7 +221,13 @@ class MultiSourceStockRouter {
             provider: provider.id,
             extension: 'mp4',
           );
-          await _downloadVideo(item, outputPath, provider.id);
+          try {
+            await _downloadVideo(item, outputPath, provider.id);
+          } on _OversizedMediaException {
+            await _deleteIfPresent(outputPath);
+            if (++skippedOversized >= 3) break;
+            continue;
+          }
           if (!await _isUsableVideo(outputPath)) {
             await _deleteIfPresent(outputPath);
             continue;
@@ -267,7 +281,7 @@ class MultiSourceStockRouter {
           category: 'photos',
           sourceFilter: provider.id,
           page: 1,
-        );
+        ).timeout(searchTimeout);
         for (final item in matches) {
           if (item.isTransparentPng ||
               _isBingCutout(item.downloadUrl) ||
@@ -375,9 +389,12 @@ class MultiSourceStockRouter {
         final request = await client.getUrl(Uri.parse(url));
         request.headers.set(HttpHeaders.acceptHeader, 'video/*,*/*;q=0.8');
         final response =
-            await request.close().timeout(const Duration(seconds: 30));
+            await request.close().timeout(const Duration(seconds: 20));
         if (response.statusCode == 429 || response.statusCode >= 500) {
-          await response.drain<void>();
+          await response.drain<void>().timeout(
+            const Duration(seconds: 3),
+            onTimeout: () {},
+          );
           throw _ProviderRequestFailure(
             providerId,
             response.statusCode,
@@ -385,9 +402,17 @@ class MultiSourceStockRouter {
           );
         }
         if (response.statusCode < 200 || response.statusCode >= 300) {
-          await response.drain<void>();
+          await response.drain<void>().timeout(
+            const Duration(seconds: 3),
+            onTimeout: () {},
+          );
           throw HttpException(
             'HTTP ${response.statusCode} while downloading from $providerId.',
+          );
+        }
+        if (response.contentLength > maxVideoBytes) {
+          throw _OversizedMediaException(
+            'Skipping $providerId clip exceeding 50 MB (${response.contentLength} bytes).',
           );
         }
         final uriExt = p.extension(Uri.parse(url).path).toLowerCase();
@@ -402,11 +427,32 @@ class MultiSourceStockRouter {
               );
         final file = File(rawPath);
         final sink = file.openWrite();
+        var downloadedBytes = 0;
+        final deadline = DateTime.now().add(videoDownloadTimeout);
         try {
-          await response.pipe(sink);
-        } finally {
-          await sink.close();
+          await for (final chunk in response.timeout(streamIdleTimeout)) {
+            downloadedBytes += chunk.length;
+            if (downloadedBytes > maxVideoBytes) {
+              throw _OversizedMediaException(
+                'Aborted $providerId download exceeding 50 MB.',
+              );
+            }
+            if (DateTime.now().isAfter(deadline)) {
+              throw TimeoutException(
+                'Video download from $providerId exceeded ${videoDownloadTimeout.inSeconds}s.',
+              );
+            }
+            sink.add(chunk);
+          }
+          await sink.flush();
+        } catch (_) {
+          try {
+            await sink.close();
+          } catch (_) {}
+          await _deleteIfPresent(rawPath);
+          rethrow;
         }
+        await sink.close();
         if (!file.existsSync() || file.lengthSync() < 16000) {
           await _deleteIfPresent(rawPath);
           throw HttpException('Downloaded stock video was empty or invalid.');
@@ -434,11 +480,19 @@ class MultiSourceStockRouter {
         return;
       } on _ProviderRequestFailure {
         rethrow;
+      } on _OversizedMediaException catch (e) {
+        lastError = e;
       } catch (e) {
         lastError = e;
       } finally {
         client.close(force: true);
       }
+    }
+    if (lastError is _OversizedMediaException) {
+      throw lastError;
+    }
+    if (lastError is TimeoutException) {
+      throw lastError;
     }
     throw HttpException('Unable to download ${item.source} stock video: $lastError');
   }
@@ -455,15 +509,18 @@ class MultiSourceStockRouter {
       if (url.trim().isEmpty) continue;
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 18)
-        ..userAgent = StockMediaService.browserUserAgent;
+        ..userAgent = StockVideoService.browserUserAgent;
       String? partialPath;
       try {
         final request = await client.getUrl(Uri.parse(url));
         request.headers.set(HttpHeaders.acceptHeader, 'image/*,*/*;q=0.8');
         final response =
-            await request.close().timeout(const Duration(seconds: 30));
+            await request.close().timeout(const Duration(seconds: 20));
         if (response.statusCode == 429 || response.statusCode >= 500) {
-          await response.drain<void>();
+          await response.drain<void>().timeout(
+            const Duration(seconds: 3),
+            onTimeout: () {},
+          );
           throw _ProviderRequestFailure(
             providerId,
             response.statusCode,
@@ -471,13 +528,31 @@ class MultiSourceStockRouter {
           );
         }
         if (response.statusCode < 200 || response.statusCode >= 300) {
-          await response.drain<void>();
+          await response.drain<void>().timeout(
+            const Duration(seconds: 3),
+            onTimeout: () {},
+          );
           continue;
         }
-        final bytes = await response.fold<List<int>>(
-          <int>[],
-          (buffer, chunk) => buffer..addAll(chunk),
-        );
+        if (response.contentLength > maxImageBytes) {
+          continue;
+        }
+        final bytes = <int>[];
+        final deadline = DateTime.now().add(imageDownloadTimeout);
+        var oversized = false;
+        await for (final chunk in response.timeout(streamIdleTimeout)) {
+          if (bytes.length + chunk.length > maxImageBytes) {
+            oversized = true;
+            break;
+          }
+          if (DateTime.now().isAfter(deadline)) {
+            throw TimeoutException(
+              'Image download from $providerId exceeded ${imageDownloadTimeout.inSeconds}s.',
+            );
+          }
+          bytes.addAll(chunk);
+        }
+        if (oversized) continue;
         final extension = _imageExtension(bytes);
         if (extension == null) continue;
         partialPath = workspace.mediaPath(
@@ -631,4 +706,13 @@ class _ProviderRequestFailure implements Exception {
     this.statusCode, {
     required this.cooldown,
   });
+}
+
+class _OversizedMediaException implements Exception {
+  final String message;
+
+  const _OversizedMediaException(this.message);
+
+  @override
+  String toString() => message;
 }
