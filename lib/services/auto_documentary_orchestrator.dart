@@ -49,10 +49,22 @@ class AutoDocumentaryResult {
 
 class AutoDocumentaryOrchestrator {
   final String whisperModel;
+
+  /// Target spoken narration rate (~150 words/minute keeps runtime matched
+  /// to the source video without shrinking or padding).
+  final int targetWordsPerMinute;
+
+  /// Hard lower bound for retained script length (0.85 = at least 85% of the
+  /// source word count, so an 8-minute video stays ~7-8 minutes and is never
+  /// summarized down to 2-3 minutes).
+  final double minLengthRetentionRatio;
+
   final void Function(String message, double progress)? onProgress;
 
   const AutoDocumentaryOrchestrator({
     required this.whisperModel,
+    this.targetWordsPerMinute = 150,
+    this.minLengthRetentionRatio = 0.85,
     this.onProgress,
   });
 
@@ -68,6 +80,7 @@ class AutoDocumentaryOrchestrator {
     final workspace = await AutoDocWorkspace.create();
     _report('Downloading English captions only...', 0.03);
     final transcript = await _extractTranscript(url, workspace);
+    final sourceWords = _wordCount(transcript);
     final chunks = _splitIntoWordChunks(transcript, minWords: 350, maxWords: 400);
 
     _report('Rewriting ${chunks.length} full-length script chunks...', 0.16);
@@ -76,11 +89,16 @@ class AutoDocumentaryOrchestrator {
       final continuity = rewrittenChunks.isEmpty
           ? ''
           : _lastSentences(rewrittenChunks.last, 2);
+      final chunkBaseProgress = 0.16 + (i / chunks.length) * 0.22;
+      final chunkSpanProgress = (1 / chunks.length) * 0.22;
       final rewritten = await _rewriteChunk(
         chunks[i],
         previousContext: continuity,
         chunkIndex: i + 1,
         totalChunks: chunks.length,
+        totalSourceWords: sourceWords,
+        progressStart: chunkBaseProgress,
+        progressSpan: chunkSpanProgress,
       );
       rewrittenChunks.add(rewritten);
       _report(
@@ -89,11 +107,11 @@ class AutoDocumentaryOrchestrator {
       );
     }
     final rewrittenScript = rewrittenChunks.join('\n\n').trim();
-    final sourceWords = _wordCount(transcript);
     final rewrittenWords = _wordCount(rewrittenScript);
-    if (rewrittenWords < (sourceWords * 0.95).floor()) {
+    final minTotalWords = (sourceWords * minLengthRetentionRatio).floor();
+    if (rewrittenWords < minTotalWords) {
       throw StateError(
-        'The rewritten script is too short ($rewrittenWords words from $sourceWords source words). No summary was substituted.',
+        'The rewritten script is too short ($rewrittenWords words from $sourceWords source words; minimum required is $minTotalWords words to preserve full video duration). No summary was substituted.',
       );
     }
     final scriptFile = File(p.join(workspace.scriptsPath, 'rewritten_script.txt'));
@@ -408,42 +426,106 @@ class AutoDocumentaryOrchestrator {
     required String previousContext,
     required int chunkIndex,
     required int totalChunks,
+    required int totalSourceWords,
+    required double progressStart,
+    required double progressSpan,
   }) async {
     final inputWords = _wordCount(input);
-    final prior = previousContext.isEmpty
-        ? 'This is the opening chunk.'
-        : 'For continuity, the previous chunk ended with: "$previousContext"';
-    final basePrompt = '''
-Rewrite the following English transcript passage as original, copyright-safe documentary narration.
-Preserve every factual point, explanation, example, and chronological detail. Do not summarize, omit, shorten, or add unsupported facts. Keep approximately the same length: $inputWords words, ideally between ${(inputWords * 0.95).round()} and ${(inputWords * 1.12).round()} words. Use fresh sentence structures and vocabulary; do not reproduce distinctive source phrasing.
-$prior
-This is chunk $chunkIndex of $totalChunks. Return only the rewritten narration prose, with no heading or commentary.
+    final wpm = targetWordsPerMinute.clamp(100, 220);
+    final totalEstMinutes = (totalSourceWords / wpm).toStringAsFixed(1);
+    final chunkEstSeconds = ((inputWords / wpm) * 60).round();
 
-SOURCE PASSAGE:
+    final idealMinWords = (inputWords * 0.95).round();
+    final idealMaxWords = (inputWords * 1.12).round();
+    final minAcceptableWords =
+        (inputWords * minLengthRetentionRatio).floor().clamp(1, inputWords);
+    final maxAcceptableWords =
+        mathMax((inputWords * 1.25).ceil(), inputWords + 15);
+
+    final prior = previousContext.isEmpty
+        ? 'This is the opening chunk of the documentary.'
+        : 'For seamless continuity, the previous chunk ended with: "$previousContext"';
+
+    final String pacingGuidance;
+    if (chunkIndex == 1 && totalChunks == 1) {
+      pacingGuidance =
+          'Open with an irresistible, high-curiosity hook drawn straight from the opening facts, build momentum through every detail, and land a resonant, memorable closing thought.';
+    } else if (chunkIndex == 1) {
+      pacingGuidance =
+          'Open immediately with a gripping, curiosity-driven hook grounded in the source facts so viewers lock in within the first seconds, and end with natural forward momentum that pulls them into the next section.';
+    } else if (chunkIndex == totalChunks) {
+      pacingGuidance =
+          'Flow seamlessly from the previous chunk, keep the narrative tension and clarity high through every final point, and close with a strong, satisfying takeaway grounded in the source material.';
+    } else {
+      pacingGuidance =
+          'Continue seamlessly from the previous chunk with zero abrupt reset. Maintain curiosity and narrative momentum with smooth bridges between ideas so viewers stay hooked and want to see what comes next.';
+    }
+
+    final basePrompt = '''
+TASK: Perform a FULL-LENGTH, 1-to-1 rewrite of the English transcript passage below into original, copyright-safe, HIGHLY ENGAGING documentary narration that keeps viewers glued to the screen.
+
+STRICT ANTI-SUMMARIZATION & DURATION RULES:
+1. DO NOT SUMMARIZE, CONDENSE, OR SHORTEN. Never compress multiple sentences or explanations into a brief overview.
+2. PRESERVE FULL VIDEO LENGTH (~$wpm WORDS PER MINUTE): The full source video is roughly $totalEstMinutes minutes ($totalSourceWords words at ~$wpm words/minute). If the original video is 8 minutes, the rewritten narration must stay roughly 7 to 8 minutes — NEVER cut it down to 2 or 3 minutes.
+3. EXACT CHUNK LENGTH TARGET: This chunk has $inputWords source words (~$chunkEstSeconds seconds at ~$wpm words/minute). Write between $idealMinWords and $idealMaxWords words (strictly no fewer than $minAcceptableWords words and no more than $maxAcceptableWords words).
+4. REWRITE EVERY BEAT IN FULL DETAIL: Keep every factual point, story beat, explanation, example, and chronological step in the same order and depth. Do not invent unsupported facts or drop real details.
+
+HIGH-RETENTION STORYTELLING & ENGAGEMENT RULES:
+5. WRITE FOR VIEWER RETENTION: Turn flat or dry phrasing into captivating, cinematic documentary storytelling that feels impossible to click away from. $pacingGuidance
+6. SPEAK FOR THE EAR: Use vivid active verbs, natural conversational authority, and crisp phrasing built for voiceover delivery. Vary sentence length — pair punchy short lines for emphasis with smooth, immersive explanations so the pacing stays alive and never feels monotone.
+7. CREATE NATURAL MOMENTUM: Use subtle tension, clear cause-and-effect framing, and occasional natural rhetorical questions or direct viewer cues ("Picture this...", "Here is where things took a turn...") where they fit the source facts naturally.
+8. ZERO GENERIC AI CLICHES: Never use cheesy filler like "In today's video", "Let's dive in", "delve into", "buckle up", "tapestry", or "game-changer". Keep every line sharp, authentic, and grounded.
+9. CLEAN NARRATION OUTPUT ONLY: Return only the spoken narration paragraphs — no titles, no headings, no bullet points, no stage directions, no timestamps, and no commentary.
+
+$prior
+Chunk $chunkIndex of $totalChunks.
+
+SOURCE PASSAGE ($inputWords words):
 $input''';
 
     String? last;
-    for (int attempt = 0; attempt < 2; attempt++) {
-      final prompt = attempt == 0
-          ? basePrompt
-          : '$basePrompt\n\nThe previous rewrite was too short. Rewrite all details at full length, targeting at least ${(inputWords * 0.95).round()} words.';
+    int lastWords = 0;
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+      final String prompt;
+      if (attempt == 0) {
+        prompt = basePrompt;
+      } else if (lastWords < minAcceptableWords) {
+        prompt = '''
+$basePrompt
+
+CORRECTION REQUIRED (ATTEMPT ${attempt + 1}):
+Your previous rewrite was ONLY $lastWords words — that is too short and reads like a summary.
+Do NOT summarize or skip any sentences. Rewrite EVERY sentence and detail from the SOURCE PASSAGE in full, highly engaging documentary narration so the output is between $idealMinWords and $idealMaxWords words (and strictly at least $minAcceptableWords words) to keep the full ~$wpm words/minute video duration intact.''';
+      } else {
+        prompt = '''
+$basePrompt
+
+CORRECTION REQUIRED (ATTEMPT ${attempt + 1}):
+Your previous rewrite was $lastWords words, which is slightly too long.
+Keep every single detail and the high-retention storytelling energy, but tighten the phrasing slightly so it lands cleanly between $idealMinWords and $idealMaxWords words (maximum $maxAcceptableWords words).''';
+      }
+
       final response = await DocumentaryStudioService.generateText(
         systemPrompt:
-            'You are a careful documentary editor. Preserve all information and detail while expressing it in substantially fresh, original wording. Never summarize.',
+            'You are an elite, high-retention YouTube documentary scriptwriter and strict full-length rewriter. You have two non-negotiable rules: (1) NEVER summarize or shorten — preserve the full spoken runtime (~$wpm words per minute) and match the source word count closely by rewriting every sentence, detail, and beat in original wording; (2) make the narration gripping, vivid, rhythmic, and deeply engaging so viewers keep watching from start to finish without inventing fake facts. Output spoken narration prose only.',
         userPrompt: prompt,
-        maxTokens: (inputWords * 4).clamp(1400, 2400).toInt(),
-        onProgress: (message, progress) =>
-            _report('Rewriting chunk $chunkIndex: $message', 0.17),
+        maxTokens: (inputWords * 4).clamp(1600, 3200).toInt(),
+        onProgress: (message, progress) => _report(
+          'Rewriting chunk $chunkIndex/$totalChunks: $message',
+          progressStart + (progress.clamp(0.0, 1.0) * progressSpan * 0.9),
+        ),
       );
+
       last = response.text.trim();
-      final words = _wordCount(last);
-      if (words >= (inputWords * 0.95).floor() &&
-          words <= (inputWords * 1.30).ceil()) {
+      lastWords = _wordCount(last);
+      if (lastWords >= minAcceptableWords && lastWords <= maxAcceptableWords) {
         return last;
       }
     }
+
     throw StateError(
-      'LLM rewrite for chunk $chunkIndex did not preserve its length (${_wordCount(last ?? '')} words from $inputWords).',
+      'LLM rewrite for chunk $chunkIndex did not preserve full video length ($lastWords words from $inputWords source words; expected $minAcceptableWords-$maxAcceptableWords words).',
     );
   }
 
