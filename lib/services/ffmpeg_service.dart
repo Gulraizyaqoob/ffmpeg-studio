@@ -230,6 +230,31 @@ class FFmpegService {
   static bool get isCancelRequested => _cancelRequested;
   static bool get isTaskRunning => _activeProcess != null;
 
+  static List<String> buildChromaKeyFilterParts(AdvancedEffectsData fx) {
+    final keyHex = fx.chromaKeyColor == 'blue' ? '0x0000FF' : '0x00FF00';
+    final spillType = fx.chromaKeyColor == 'blue' ? 'blue' : 'green';
+    final parts = <String>[
+      'format=rgba',
+      'colorkey=$keyHex:'
+          '${fx.chromaSimilarity.clamp(0.05, 0.80).toStringAsFixed(2)}:'
+          '${fx.chromaBlend.clamp(0.0, 0.60).toStringAsFixed(2)}',
+    ];
+    final spillMix = fx.chromaSpillSuppression.clamp(0.0, 1.0).toDouble();
+    if (fx.chromaDespill && spillMix > 0.0) {
+      parts.add(
+        'despill=type=$spillType:mix=${spillMix.toStringAsFixed(2)}:expand=0',
+      );
+    }
+    final feather = fx.chromaEdgeFeather.clamp(0.0, 20.0).toDouble();
+    if (feather > 0.0) {
+      parts.add(
+        'boxblur=lr=0:lp=1:cr=0:cp=1:ar=${feather.toStringAsFixed(1)}:ap=1',
+      );
+    }
+    parts.add('format=rgba');
+    return parts;
+  }
+
   static String get defaultFontPath {
     if (Platform.isWindows) return r'C:\Windows\Fonts\arial.ttf';
     if (Platform.isMacOS) return '/System/Library/Fonts/Supplemental/Arial.ttf';
@@ -3427,19 +3452,8 @@ class FFmpegService {
 
           // 0b. Chroma Key (Exact RGB Green / Blue Screen Removal + Optional Despill)
           if (clipEffects != null && clipEffects.chromaKeyEnabled) {
-            final ckHex =
-                clipEffects.chromaKeyColor == 'blue' ? '0x0000FF' : '0x00FF00';
-            final despillType =
-                clipEffects.chromaKeyColor == 'blue' ? 'blue' : 'green';
-            final sim =
-                clipEffects.chromaSimilarity.clamp(0.05, 0.80).toStringAsFixed(2);
-            final blend =
-                clipEffects.chromaBlend.clamp(0.0, 0.60).toStringAsFixed(2);
-            final despillPart = clipEffects.chromaDespill
-                ? ',despill=type=$despillType:mix=0.45:expand=0,format=rgba'
-                : ',format=rgba';
             filters.add(
-                '[$vLabel]format=rgba,colorkey=$ckHex:$sim:$blend$despillPart[v_ck_alpha]');
+                '[$vLabel]${buildChromaKeyFilterParts(clipEffects).join(',')}[v_ck_alpha]');
             filters.add('color=c=black:s=16x16[ck_bg_raw]');
             filters.add('[ck_bg_raw][v_ck_alpha]scale2ref[ck_bg_s][v_ck_ref]');
             filters.add(
@@ -3749,19 +3763,7 @@ class FFmpegService {
               }
             }
             if (imgFx.chromaKeyEnabled) {
-              final ckHex =
-                  imgFx.chromaKeyColor == 'blue' ? '0x0000FF' : '0x00FF00';
-              final despillType =
-                  imgFx.chromaKeyColor == 'blue' ? 'blue' : 'green';
-              final sim =
-                  imgFx.chromaSimilarity.clamp(0.05, 0.80).toStringAsFixed(2);
-              final blend =
-                  imgFx.chromaBlend.clamp(0.0, 0.60).toStringAsFixed(2);
-              imgChain.add('colorkey=$ckHex:$sim:$blend');
-              if (imgFx.chromaDespill) {
-                imgChain.add('despill=type=$despillType:mix=0.45:expand=0');
-              }
-              imgChain.add('format=rgba');
+              imgChain.addAll(buildChromaKeyFilterParts(imgFx));
             }
             if (st.rotation.abs() > 0.1) {
               final rad = (st.rotation * math.pi / 180.0).toStringAsFixed(4);
@@ -5026,19 +5028,7 @@ class FFmpegService {
             if (clipFx != null) {
               vParts.addAll(buildAdvancedExportFilters(fx: clipFx));
               if (clipFx.chromaKeyEnabled) {
-                final ckHex =
-                    clipFx.chromaKeyColor == 'blue' ? '0x0000FF' : '0x00FF00';
-                final sim = clipFx.chromaSimilarity
-                    .clamp(0.05, 0.80)
-                    .toStringAsFixed(2);
-                final blend =
-                    clipFx.chromaBlend.clamp(0.0, 0.60).toStringAsFixed(2);
-                vParts.add('format=rgba,colorkey=$ckHex:$sim:$blend');
-                if (clipFx.chromaDespill) {
-                  final dType =
-                      clipFx.chromaKeyColor == 'blue' ? 'blue' : 'green';
-                  vParts.add('despill=type=$dType:mix=0.45:expand=0');
-                }
+                vParts.addAll(buildChromaKeyFilterParts(clipFx));
               }
             }
             final cScale = (clipScales != null && i < clipScales.length)

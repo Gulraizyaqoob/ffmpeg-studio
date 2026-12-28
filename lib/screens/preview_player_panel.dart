@@ -1530,7 +1530,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                                     .clamp(0.5, 60.0)
                                                                                                     .toStringAsFixed(1);
                                                                                                 final sigKey =
-                                                                                                    '${layer.id}|${layer.content}|${layer.sourceOffsetSec.toStringAsFixed(2)}|$durKey|${lFx.chromaKeyEnabled}|${lFx.chromaKeyColor}|${lFx.chromaSimilarity.toStringAsFixed(2)}|${lFx.chromaBlend.toStringAsFixed(2)}|${lFx.chromaDespill}';
+                                                                                                    '${layer.id}|${layer.content}|${layer.sourceOffsetSec.toStringAsFixed(2)}|$durKey|${lFx.chromaKeyEnabled}|${lFx.chromaKeyColor}|${lFx.chromaSimilarity.toStringAsFixed(2)}|${lFx.chromaBlend.toStringAsFixed(2)}|${lFx.chromaDespill}|${lFx.chromaSpillSuppression.toStringAsFixed(2)}|${lFx.chromaEdgeFeather.toStringAsFixed(1)}';
                                                                                                 final previewFailed = _v2OverlayPreviewFailed.contains(sigKey);
                                                                                                 return _applyAdjustmentPreviewEffects(
                                                                                                   layer,

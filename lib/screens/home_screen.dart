@@ -17,6 +17,7 @@ import '../models/sticker_presets.dart';
 import '../models/audio_spectrum_presets.dart';
 import '../models/video_effect_presets.dart';
 import '../models/keyframe_easing.dart';
+import '../models/project_template.dart';
 import '../services/ffmpeg_service.dart';
 import '../services/stock_video_service.dart';
 import '../services/pro_studio_service.dart';
@@ -40,11 +41,13 @@ import '../services/sticker_renderer.dart';
 import '../services/audio_spectrum_service.dart';
 import '../services/online_ai_video_service.dart';
 import '../services/ai_tools_service.dart';
+import '../services/auto_dubbing_service.dart';
 import '../services/hyperframes_service.dart';
 import '../services/sfx_service.dart';
 import '../services/offline_ai_service.dart';
 import '../services/project_recovery_service.dart';
 import '../services/retention_editor_service.dart';
+import '../services/retention_auditor_service.dart';
 import '../services/tool_command_registry.dart';
 import '../widgets/welcome_quick_start.dart';
 import '../widgets/color_picker_dialog.dart';
@@ -83,6 +86,9 @@ import '../services/reel_html.dart';
 import '../widgets/agent_panel.dart';
 import '../widgets/command_palette_dialog.dart';
 import '../widgets/collapsible_tool_card.dart';
+import '../widgets/project_templates_dialog.dart';
+import '../widgets/auto_dubbing_dialog.dart';
+import '../widgets/retention_auditor_dialog.dart';
 import '../widgets/in_app_help_viewer.dart';
 
 part 'agent_bridge.dart';
@@ -9074,7 +9080,7 @@ class _HomeScreenState extends State<HomeScreen>
   }) {
     if (layer.type != 'video' || !File(layer.content).existsSync()) return;
     final sig =
-        '${layer.content}|${layer.sourceOffsetSec.toStringAsFixed(2)}|${fx.chromaKeyEnabled}|${fx.chromaKeyColor}|${fx.chromaSimilarity.toStringAsFixed(2)}|${fx.chromaBlend.toStringAsFixed(2)}|${fx.chromaDespill}';
+        '${layer.content}|${layer.sourceOffsetSec.toStringAsFixed(2)}|${fx.chromaKeyEnabled}|${fx.chromaKeyColor}|${fx.chromaSimilarity.toStringAsFixed(2)}|${fx.chromaBlend.toStringAsFixed(2)}|${fx.chromaDespill}|${fx.chromaSpillSuppression.toStringAsFixed(2)}|${fx.chromaEdgeFeather.toStringAsFixed(1)}';
     final existing = _v2OverlayPreviewCache[layer.id];
     if (existing != null && existing.sig == sig) return;
     final loadKey = '${layer.id}|$sig';
@@ -9150,18 +9156,7 @@ class _HomeScreenState extends State<HomeScreen>
           'format=rgba',
         ];
         if (fx.chromaKeyEnabled) {
-          final ckHex =
-              fx.chromaKeyColor == 'blue' ? '0x0000FF' : '0x00FF00';
-          final sim =
-              fx.chromaSimilarity.clamp(0.05, 0.80).toStringAsFixed(2);
-          final blend =
-              fx.chromaBlend.clamp(0.0, 0.60).toStringAsFixed(2);
-          vfParts.add('colorkey=$ckHex:$sim:$blend');
-          if (fx.chromaDespill) {
-            final dType = fx.chromaKeyColor == 'blue' ? 'blue' : 'green';
-            vfParts.add('despill=type=$dType:mix=0.45:expand=0');
-          }
-          vfParts.add('format=rgba');
+          vfParts.addAll(FFmpegService.buildChromaKeyFilterParts(fx));
         }
 
         final outPattern = p.join(cacheRoot.path, 'f_%04d.png');
@@ -9194,9 +9189,13 @@ class _HomeScreenState extends State<HomeScreen>
         ]).timeout(const Duration(seconds: 30));
 
         // Fallback without despill if needed
-        if (res.exitCode != 0 && fx.chromaKeyEnabled && fx.chromaDespill) {
-          final simpleVf =
-              vfParts.where((s) => !s.startsWith('despill=')).join(',');
+        if (res.exitCode != 0 &&
+            fx.chromaKeyEnabled &&
+            (fx.chromaDespill || fx.chromaEdgeFeather > 0.0)) {
+          final simpleVf = vfParts
+              .where((s) =>
+                  !s.startsWith('despill=') && !s.startsWith('boxblur='))
+              .join(',');
           await Process.run(FFmpegService.ffmpegPath, [
             '-y',
             ...webmDecoderArgs,
@@ -9226,7 +9225,7 @@ class _HomeScreenState extends State<HomeScreen>
           .clamp(0.5, 60.0)
           .toStringAsFixed(1);
       final failKey =
-          '${layer.id}|${layer.content}|${layer.sourceOffsetSec.toStringAsFixed(2)}|$durKey|${fx.chromaKeyEnabled}|${fx.chromaKeyColor}|${fx.chromaSimilarity.toStringAsFixed(2)}|${fx.chromaBlend.toStringAsFixed(2)}|${fx.chromaDespill}';
+          '${layer.id}|${layer.content}|${layer.sourceOffsetSec.toStringAsFixed(2)}|$durKey|${fx.chromaKeyEnabled}|${fx.chromaKeyColor}|${fx.chromaSimilarity.toStringAsFixed(2)}|${fx.chromaBlend.toStringAsFixed(2)}|${fx.chromaDespill}|${fx.chromaSpillSuppression.toStringAsFixed(2)}|${fx.chromaEdgeFeather.toStringAsFixed(1)}';
 
       if (existingPngs.isNotEmpty && mounted) {
         setState(() {
@@ -9245,7 +9244,7 @@ class _HomeScreenState extends State<HomeScreen>
           .clamp(0.5, 60.0)
           .toStringAsFixed(1);
       final failKey =
-          '${layer.id}|${layer.content}|${layer.sourceOffsetSec.toStringAsFixed(2)}|$durKey|${fx.chromaKeyEnabled}|${fx.chromaKeyColor}|${fx.chromaSimilarity.toStringAsFixed(2)}|${fx.chromaBlend.toStringAsFixed(2)}|${fx.chromaDespill}';
+          '${layer.id}|${layer.content}|${layer.sourceOffsetSec.toStringAsFixed(2)}|$durKey|${fx.chromaKeyEnabled}|${fx.chromaKeyColor}|${fx.chromaSimilarity.toStringAsFixed(2)}|${fx.chromaBlend.toStringAsFixed(2)}|${fx.chromaDespill}|${fx.chromaSpillSuppression.toStringAsFixed(2)}|${fx.chromaEdgeFeather.toStringAsFixed(1)}';
       if (mounted) {
         setState(() => _v2OverlayPreviewFailed.add(failKey));
       }
@@ -10245,6 +10244,8 @@ class _HomeScreenState extends State<HomeScreen>
     dstFx.chromaSimilarity = srcFx.chromaSimilarity;
     dstFx.chromaBlend = srcFx.chromaBlend;
     dstFx.chromaDespill = srcFx.chromaDespill;
+    dstFx.chromaSpillSuppression = srcFx.chromaSpillSuppression;
+    dstFx.chromaEdgeFeather = srcFx.chromaEdgeFeather;
   }
 
   void _copyEffectsShifted(String srcId, String dstId, double shiftSec) {
@@ -18614,6 +18615,327 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+  Future<void> _openProjectTemplates() async {
+    if (_isProcessing) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => ProjectTemplatesDialog(
+        clips: List<VideoClipItem>.of(_clips),
+        layers: List<TimelineLayer>.of(_layers),
+        layerStyles: _layerStyles,
+        onApply: _applyProjectTemplate,
+      ),
+    );
+  }
+
+  Future<void> _applyProjectTemplate(ProjectTemplate template) async {
+    if (_isProcessing) throw StateError('Wait for the current operation to finish.');
+
+    final missingPaths = template.missingFiles;
+    VideoClipItem? makeClip(
+      Map<String, dynamic>? raw,
+      String role,
+      double startSec,
+    ) {
+      if (raw == null || raw['path'] is! String) return null;
+      final path = raw['path'] as String;
+      if (path.isEmpty || !File(path).existsSync()) return null;
+      final source = VideoClipItem.fromJson(raw);
+      return source.copy(
+        newId: 'template_${role}_${DateTime.now().microsecondsSinceEpoch}',
+        newStartSec: startSec,
+      );
+    }
+
+    final intro = makeClip(template.introClip, 'intro', 0.0);
+    final introDuration = intro?.durationSec ?? 0.0;
+    final outro = makeClip(template.outroClip, 'outro', 0.0);
+    final watermarkJson = template.watermarkLayer;
+    final watermarkPath = watermarkJson?['content'];
+    final watermarkIsValid = watermarkJson?['type'] != 'image' ||
+        (watermarkPath is String &&
+            watermarkPath.isNotEmpty &&
+            File(watermarkPath).existsSync());
+    final watermark = watermarkJson != null && watermarkIsValid
+        ? Map<String, dynamic>.from(watermarkJson)
+        : null;
+    final lowerThird = template.lowerThirdLayer == null
+        ? null
+        : Map<String, dynamic>.from(template.lowerThirdLayer!);
+
+    _pushHistory();
+    double timelineEnd = 0.0;
+    VideoClipItem? appliedOutro;
+    String? watermarkImagePathToImport;
+    setState(() {
+      if (introDuration > 0.0) {
+        for (final clip in _clips) {
+          clip.startSec += introDuration;
+        }
+        for (final layer in _layers) {
+          layer.shiftTiming(introDuration);
+        }
+        for (final caption in [..._captions, ..._rawCaptions]) {
+          caption
+            ..startSec += introDuration
+            ..endSec += introDuration;
+        }
+        for (final track in _extraCaptionTracks) {
+          for (final caption in [...track.captions, ...track.rawCaptions]) {
+            caption
+              ..startSec += introDuration
+              ..endSec += introDuration;
+          }
+        }
+        for (final marker in _markers) {
+          marker.timeSec += introDuration;
+        }
+        _clips.insert(0, intro!);
+      }
+
+      for (final clip in _clips) {
+        timelineEnd = math.max(timelineEnd, clip.endSec).toDouble();
+      }
+      for (final layer in _layers) {
+        timelineEnd = math.max(timelineEnd, layer.endSec).toDouble();
+      }
+      if (outro != null) {
+        appliedOutro = outro.copy(
+          newStartSec: timelineEnd,
+          newId: 'template_outro_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        _clips.add(appliedOutro!);
+        timelineEnd = appliedOutro!.endSec;
+      }
+
+      if (watermark != null) {
+        watermark
+          ..['id'] = 'template_watermark_${DateTime.now().microsecondsSinceEpoch}'
+          ..['name'] = 'Template Watermark'
+          ..['startSec'] = 0.0
+          ..['endSec'] = math.max(0.5, timelineEnd);
+        final layer = ProjectFileService.layerFromJson(watermark);
+        _layers.add(layer);
+        _layerStyles[layer.id] = template.watermarkStyle == null
+            ? LayerStyle()
+            : LayerStyle.fromJson(template.watermarkStyle!);
+        if (layer.type == 'image') watermarkImagePathToImport = layer.content;
+      }
+
+      if (lowerThird != null) {
+        final originalStart = (lowerThird['startSec'] as num?)?.toDouble() ?? 0.0;
+        final originalEnd = (lowerThird['endSec'] as num?)?.toDouble() ?? 5.0;
+        final duration = (originalEnd - originalStart).clamp(0.5, 99999.0);
+        lowerThird
+          ..['id'] = 'template_lower_third_${DateTime.now().microsecondsSinceEpoch}'
+          ..['name'] = 'Template Lower Third'
+          ..['startSec'] = introDuration
+          ..['endSec'] = introDuration + duration;
+        final layer = ProjectFileService.layerFromJson(lowerThird);
+        _layers.add(layer);
+        _layerStyles[layer.id] = template.lowerThirdStyle == null
+            ? LayerStyle()
+            : LayerStyle.fromJson(template.lowerThirdStyle!);
+      }
+
+      _selectedClipId = intro?.id ?? appliedOutro?.id ?? _selectedClipId;
+      _selectedLayerId = watermark != null
+          ? _layers.last.id
+          : (lowerThird != null ? _layers.last.id : _selectedLayerId);
+      _hasUnsavedChanges = true;
+      _statusMessage = missingPaths.isEmpty
+          ? 'Applied template "${template.name}" (Ctrl+Z to undo).'
+          : 'Applied "${template.name}" with missing assets skipped: ${missingPaths.map(p.basename).join(', ')}';
+      _showStatusCard = true;
+    });
+    if (watermarkImagePathToImport != null) {
+      _addFileToMediaPool(watermarkImagePathToImport!, silent: true);
+    }
+    _syncPreviewAfterTimelineEdit();
+  }
+
+  Future<void> _openAutoDubbing() async {
+    if (_isProcessing) return;
+    final videoClips = _clips.where((clip) => !_isImageClip(clip)).toList();
+    if (videoClips.isEmpty) {
+      _setStatus('Add a video clip before starting auto-dubbing.');
+      return;
+    }
+    final selectedClip = _selectedClip;
+    final clip = selectedClip != null &&
+            videoClips.any((candidate) => candidate.id == selectedClip.id)
+        ? selectedClip
+        : videoClips.first;
+    final timedCaptions = _captions
+        .where((caption) =>
+            caption.startSec < clip.endSec && caption.endSec > clip.startSec)
+        .map((caption) => CaptionItem(
+              id: caption.id,
+              startSec: (caption.startSec - clip.startSec)
+                  .clamp(0.0, clip.durationSec)
+                  .toDouble(),
+              endSec: (caption.endSec - clip.startSec)
+                  .clamp(0.0, clip.durationSec)
+                  .toDouble(),
+              text: caption.text,
+            ))
+        .where((caption) => caption.endSec > caption.startSec)
+        .toList();
+    final result = await showDialog<AutoDubbingResult>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AutoDubbingDialog(
+        videoPath: clip.path,
+        durationSec: clip.durationSec,
+        sourceOffsetSec: clip.trimStartSec,
+        currentCaptions: timedCaptions,
+        initialSourceLanguage: _whisperLang,
+      ),
+    );
+    if (result == null || !mounted) return;
+
+    var trackNumber = 2;
+    while (_extraCaptionTracks.any((track) => track.id == 'C$trackNumber')) {
+      trackNumber++;
+    }
+    final trackId = 'C$trackNumber';
+    final captions = result.captions
+        .map((caption) => CaptionItem(
+              id: 'dub_${DateTime.now().microsecondsSinceEpoch}_${caption.id}',
+              startSec: caption.startSec + clip.startSec,
+              endSec: caption.endSec + clip.startSec,
+              text: caption.text,
+            ))
+        .toList();
+    final captionTrack = CaptionTrackData.createExtra(
+      trackId,
+      languageCode: result.targetLanguageCode,
+    )
+      ..label = 'Dubbed ${result.targetLanguageCode.toUpperCase()}'
+      ..captions = captions
+      ..rawCaptions = captions.map((caption) => caption.copy()).toList();
+    captionTrack.style
+      ..isRtl = result.targetLanguageCode == 'ur'
+      ..fontPresetName = result.targetLanguageCode == 'ur'
+          ? 'Tahoma (Urdu/Arabic)'
+          : 'Arial Bold';
+
+    final audioLayer = TimelineLayer(
+      id: 'dub_audio_${DateTime.now().microsecondsSinceEpoch}',
+      type: 'audio',
+      name: 'Dubbed ${result.targetLanguageCode.toUpperCase()}',
+      content: result.audioPath,
+      startSec: clip.startSec,
+      endSec: clip.startSec + clip.durationSec,
+      position: 'a1',
+      trackLane: 0,
+    )
+      ..sourceOffsetSec = 0.0
+      ..sourceDurationSec = result.durationSec;
+
+    _pushHistory();
+    setState(() {
+      _layers.add(audioLayer);
+      _extraCaptionTracks.add(captionTrack);
+      if (result.originalAudioMode == 'mute') {
+        clip.isAudioMuted = true;
+      } else if (result.originalAudioMode == 'duck') {
+        clip.volume = math.min(clip.volume, 0.22).toDouble();
+      }
+      _activeCaptionTrackId = trackId;
+      _hasUnsavedChanges = true;
+      _selectedTab = 1;
+      _statusMessage =
+          'Added dubbed audio and synced captions on $trackId (Ctrl+Z to undo).';
+      _showStatusCard = true;
+    });
+    _addFileToMediaPool(result.audioPath);
+    _syncAudioLayerPlayers(_currentSec);
+    _syncPreviewAfterTimelineEdit();
+  }
+
+  Future<void> _openRetentionAuditor() async {
+    if (_isProcessing) return;
+    if (!_clips.any((clip) => !_isImageClip(clip))) {
+      _setStatus('Add a video clip before running the retention audit.');
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => RetentionAuditorDialog(
+        getClips: () => _clips.where((clip) => !_isImageClip(clip)).toList(),
+        getCaptions: () => [
+          ..._captions,
+          ..._extraCaptionTracks.expand((track) => track.captions),
+        ],
+        onRunFix: _runRetentionAuditFix,
+      ),
+    );
+  }
+
+  Future<void> _runRetentionAuditFix(String fixId) async {
+    if (fixId == 'split_long_captions') {
+      List<CaptionItem> split(List<CaptionItem> source) => [
+            for (final caption in source)
+              ...RetentionAuditorService.splitLongCaption(caption),
+          ];
+      final nextCaptions = split(_captions);
+      final nextRawCaptions = split(_rawCaptions);
+      final nextExtraCaptions = <String, List<CaptionItem>>{
+        for (final track in _extraCaptionTracks) track.id: split(track.captions),
+      };
+      final changed =
+          nextCaptions.length != _captions.length ||
+          _extraCaptionTracks.any((track) =>
+              nextExtraCaptions[track.id]!.length != track.captions.length);
+      if (!changed) {
+        _setStatus('No long caption blocks need splitting.');
+        return;
+      }
+      _pushHistory();
+      setState(() {
+        _captions
+          ..clear()
+          ..addAll(nextCaptions);
+        _rawCaptions
+          ..clear()
+          ..addAll(nextRawCaptions);
+        for (final track in _extraCaptionTracks) {
+          track
+            ..captions = nextExtraCaptions[track.id]!
+            ..rawCaptions = split(track.rawCaptions);
+        }
+        _captionListRev++;
+        _hasUnsavedChanges = true;
+        _statusMessage = 'Split long caption blocks (Ctrl+Z to undo).';
+        _showStatusCard = true;
+      });
+      if (_activeSrtPath != null) {
+        await AiToolsService.saveCaptionsToSrt(_activeSrtPath!, _captions);
+      }
+      return;
+    }
+
+    final toolId = fixId == 'add_hook_zoom' ? 'punch_zoom' : fixId;
+    final tools = this._agentTools();
+    AgentTool? selectedTool;
+    for (final tool in tools) {
+      if (tool.name == toolId) {
+        selectedTool = tool;
+        break;
+      }
+    }
+    if (selectedTool == null) {
+      throw StateError('The existing "$toolId" tool is unavailable.');
+    }
+    final arguments = toolId == 'punch_zoom'
+        ? const <String, dynamic>{'interval_sec': 8, 'percent': 12}
+        : const <String, dynamic>{};
+    final result = await selectedTool.run(arguments);
+    _setStatus(result.isEmpty ? 'Applied $toolId.' : result);
+  }
+
   @override
   Widget build(BuildContext context) {
     final hasVideos = _clips.isNotEmpty;
@@ -19956,6 +20278,7 @@ class _HomeScreenState extends State<HomeScreen>
                             },
                             onDeleteExtraCaptionTrack: _deleteExtraCaptionTrack,
                             onExportTimeline: _exportTimeline,
+                            onRetentionAudit: _openRetentionAuditor,
                             onZoomChanged: (v) =>
                                 setState(() => _pixelsPerSecond = v),
                             onZoomIn: () => setState(() => _pixelsPerSecond =
@@ -20036,6 +20359,8 @@ class _HomeScreenState extends State<HomeScreen>
                             onRedo: _redo,
                             onSaveProject: _saveProject,
                             onLoadProject: _loadProject,
+                            onProjectTemplates: _openProjectTemplates,
+                            onAutoDubbing: _openAutoDubbing,
                             onToggleAutoDucking: (v) {
                               _pushHistory();
                               setState(() {

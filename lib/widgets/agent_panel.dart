@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
+import '../models/ai_action_plan.dart';
 import '../services/agent_service.dart';
 import '../services/voice_command.dart';
+import 'ai_action_preview_dialog.dart';
 
 class AgentPanel extends StatefulWidget {
   final List<AgentTool> tools;
@@ -33,6 +35,7 @@ Size _size = const Size(415, 550);
 bool _minimized = false;
 String _agentLang = 'ur'; // 'ur' | 'en'
 bool _langLoaded = false;
+bool _bypassQuickActionPreview = true;
 
 File _prefsFile() {
   final base = Platform.environment['LOCALAPPDATA'] ??
@@ -542,8 +545,9 @@ class _AgentPanelState extends State<AgentPanel> {
         lang: _agentLang,
       );
       _pending = plan.actions;
-      final runNow = plan.actions.isNotEmpty &&
-          plan.actions.every((a) => _kQuickTools.contains(a.tool));
+      final runNow = plan.actions.length == 1 &&
+          _kQuickTools.contains(plan.actions.single.tool) &&
+          _bypassQuickActionPreview;
       if (plan.reply.isNotEmpty) {
         _add('model', plan.reply);
       }
@@ -562,37 +566,48 @@ class _AgentPanelState extends State<AgentPanel> {
   Future<void> _approve() async {
     final actions = List<AgentAction>.of(_pending);
     if (actions.isEmpty) return;
+    final plan = AiActionPlan.fromActions(
+      actions,
+      (tool) => _toolLabels[tool] ?? tool,
+      _estimateActionImpact,
+    );
+    final needsPreview = plan.requiresPreview ||
+        (actions.length == 1 &&
+            _kQuickTools.contains(actions.single.tool) &&
+            !_bypassQuickActionPreview);
     setState(() {
       _pending = [];
       _busy = true;
       _runningTool = true;
     });
-    _startStatusPolling(
-        _isUr ? 'کام شروع کیا جا رہا ہے...' : 'Starting task...');
+    _startStatusPolling(_isUr
+        ? 'منصوبہ تیار کیا جا رہا ہے...'
+        : (needsPreview ? 'Reviewing planned actions...' : 'Starting task...'));
     try {
-      for (var i = 0; i < actions.length; i++) {
-        final a = actions[i];
-        final label = _toolLabels[a.tool] ?? a.tool;
-        if (mounted) {
-          setState(() => _liveStatus = '${i + 1}/${actions.length}: $label...');
-        }
-        try {
-          final tool = widget.tools.firstWhere((t) => t.name == a.tool);
-          final result = await tool.run(a.args);
-          if (result.trim().isNotEmpty) {
-            _add('model', '✓ $label\n$result');
-          } else {
-            _add(
-              'model',
-              _isUr ? '✓ $label مکمل ہو گیا' : '✓ $label completed',
-            );
+      if (needsPreview) {
+        await showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (context) => AiActionPreviewDialog(
+            plan: plan,
+            onExecute: (step) => _executeAction(
+              step.action,
+              plan.steps
+                      .where((selectedStep) => selectedStep.selected)
+                      .toList()
+                      .indexOf(step) +
+                  1,
+              plan.steps.where((selectedStep) => selectedStep.selected).length,
+            ),
+          ),
+        );
+      } else {
+        for (var i = 0; i < actions.length; i++) {
+          try {
+            await _executeAction(actions[i], i + 1, actions.length);
+          } catch (_) {
+            break;
           }
-        } catch (e) {
-          _add(
-            'model',
-            _isUr ? '✕ $label ناکام ہوا:\n$e' : '✕ $label failed:\n$e',
-          );
-          break;
         }
       }
     } finally {
@@ -604,6 +619,64 @@ class _AgentPanelState extends State<AgentPanel> {
         });
       }
     }
+  }
+
+  Future<void> _executeAction(
+    AgentAction action,
+    int index,
+    int total,
+  ) async {
+    final label = _toolLabels[action.tool] ?? action.tool;
+    if (mounted) {
+      setState(() => _liveStatus = '$index/$total: $label...');
+    }
+    try {
+      final tool = widget.tools.firstWhere((t) => t.name == action.tool);
+      final result = await tool.run(action.args);
+      if (result.trim().isNotEmpty) {
+        _add('model', '✓ $label\n$result');
+      } else {
+        _add(
+          'model',
+          _isUr ? '✓ $label مکمل ہو گیا' : '✓ $label completed',
+        );
+      }
+    } catch (error) {
+      _add(
+        'model',
+        _isUr ? '✕ $label ناکام ہوا:\n$error' : '✕ $label failed:\n$error',
+      );
+      rethrow;
+    }
+  }
+
+  String _estimateActionImpact(AgentAction action) {
+    if (action.args.isEmpty) {
+      final estimate = switch (action.tool) {
+        'add_captions' => 'generate timed captions for the active clip',
+        'auto_broll' => 'add relevant B-roll overlays to the active sequence',
+        'clean_audio_noise' => 'denoise audio on the active clip',
+        'punch_zoom' => 'add retention punch-ins about every 8 seconds',
+        'remove_silence' => 'cut detected pauses of about 0.6 seconds or longer',
+        'split' => 'split the active clip at the requested playhead position',
+        _ => 'depends on project content',
+      };
+      return 'Estimated impact: $estimate';
+    }
+    final details = action.args.entries.map((entry) {
+      final value = entry.value;
+      if (value is List) return '${entry.key}: ${value.length} item(s)';
+      final key = entry.key.toLowerCase();
+      if (value is num &&
+          (key.contains('count') ||
+              key.contains('sec') ||
+              key.contains('duration'))) {
+        return 'est. ${entry.key}: $value';
+      }
+      final text = '$value';
+      return '${entry.key}: ${text.length > 36 ? '${text.substring(0, 36)}…' : text}';
+    }).take(2).join(' • ');
+    return 'Estimated impact: $details';
   }
 
   String _formatActionPreview(AgentAction a) {
@@ -744,6 +817,43 @@ class _AgentPanelState extends State<AgentPanel> {
                             _buildLangBtn('EN', 'en', accent),
                           ],
                         ),
+                      ),
+                      PopupMenuButton<bool>(
+                        tooltip: _isUr
+                            ? 'ایک مرحلے کے فوری کام کا پیش منظر چھوڑیں'
+                            : 'Skip preview for one-step quick actions',
+                        padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints(minWidth: 28, minHeight: 28),
+                        icon: const Icon(
+                          Icons.fact_check_outlined,
+                          size: 16,
+                          color: Color(0xFF94A3B8),
+                        ),
+                        onSelected: (value) => setState(
+                          () => _bypassQuickActionPreview = value,
+                        ),
+                        itemBuilder: (context) => [
+                          PopupMenuItem<bool>(
+                            value: !_bypassQuickActionPreview,
+                            child: Row(
+                              children: [
+                                Icon(
+                                  _bypassQuickActionPreview
+                                      ? Icons.check_box
+                                      : Icons.check_box_outline_blank,
+                                  size: 18,
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  _isUr
+                                      ? 'ایک مرحلے کے فوری کام کا پیش منظر چھوڑیں'
+                                      : 'Skip preview for one-step quick actions',
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
                       ),
                       const SizedBox(width: 4),
                       if (_history.isNotEmpty && !_minimized)

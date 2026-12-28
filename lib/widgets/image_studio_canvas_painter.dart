@@ -77,6 +77,7 @@ class _PsDocumentPainter extends CustomPainter {
       removeToolStrokes;
   final List<double> smartSnapX;
   final List<double> smartSnapY;
+  final List<Offset> smartSnapMarkers;
   final List<Offset> lassoPoints;
   final bool lassoClosed;
   final Offset patchDragOffsetDoc;
@@ -172,6 +173,7 @@ class _PsDocumentPainter extends CustomPainter {
     this.removeToolStrokes = const [],
     this.smartSnapX = const [],
     this.smartSnapY = const [],
+    this.smartSnapMarkers = const [],
     this.lassoPoints = const [],
     this.lassoClosed = false,
     this.patchDragOffsetDoc = Offset.zero,
@@ -3000,13 +3002,26 @@ class _PsDocumentPainter extends CustomPainter {
     // 7D. Photoshop Smart Magenta Snap Lines (active while dragging layers!)
     if (smartSnapX.isNotEmpty || smartSnapY.isNotEmpty) {
       final sp = Paint()
-        ..color = const Color(0xFFFF2D95)
-        ..strokeWidth = (1.4 / math.max(0.10, viewZoom)).clamp(1.0, 4.0);
+        ..color = CanvasSmartGuides.guideColor
+        ..strokeWidth =
+            (1.4 / math.max(0.10, viewZoom)).clamp(1.0, 4.0).toDouble();
       for (final gx in smartSnapX) {
         canvas.drawLine(Offset(gx, 0), Offset(gx, docRect.height), sp);
       }
       for (final gy in smartSnapY) {
         canvas.drawLine(Offset(0, gy), Offset(docRect.width, gy), sp);
+      }
+    }
+    if (smartSnapMarkers.isNotEmpty) {
+      final radius =
+          (5.0 / math.max(0.10, viewZoom)).clamp(3.0, 12.0).toDouble();
+      for (final marker in smartSnapMarkers) {
+        canvas.drawCircle(marker, radius, Paint()..color = CanvasSmartGuides.guideColor);
+        canvas.drawCircle(
+          marker,
+          radius * 0.42,
+          Paint()..color = const Color(0xFFFFFFFF),
+        );
       }
     }
 

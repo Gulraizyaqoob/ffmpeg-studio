@@ -158,6 +158,8 @@ class AdvancedEffectsData {
   double chromaSimilarity; // 0.05 to 0.60
   double chromaBlend; // 0.00 to 0.40
   bool chromaDespill;
+  double chromaSpillSuppression; // 0.0 .. 1.0
+  double chromaEdgeFeather; // 0.0 .. 20.0 pixels
 
   // Keyframe Easing Curve: 'linear', 'ease_in', 'ease_out', 'ease_in_out'
   String easing;
@@ -187,6 +189,8 @@ class AdvancedEffectsData {
     this.chromaSimilarity = 0.25,
     this.chromaBlend = 0.10,
     this.chromaDespill = true,
+    this.chromaSpillSuppression = 0.45,
+    this.chromaEdgeFeather = 0.0,
     this.easing = 'ease_in_out',
     List<KeyframePoint>? keyframes,
   }) : keyframes = keyframes ?? [];
@@ -232,6 +236,8 @@ class AdvancedEffectsData {
         'chromaSimilarity': chromaSimilarity,
         'chromaBlend': chromaBlend,
         'chromaDespill': chromaDespill,
+        'chromaSpillSuppression': chromaSpillSuppression,
+        'chromaEdgeFeather': chromaEdgeFeather,
         'easing': easing,
         'keyframes': keyframes.map((keyframe) => keyframe.toJson()).toList(),
       };
@@ -262,6 +268,8 @@ class AdvancedEffectsData {
       chromaSimilarity: number('chromaSimilarity', 0.25),
       chromaBlend: number('chromaBlend', 0.10),
       chromaDespill: json['chromaDespill'] != false,
+      chromaSpillSuppression: number('chromaSpillSuppression', 0.45),
+      chromaEdgeFeather: number('chromaEdgeFeather', 0.0),
       easing: (json['easing'] ?? 'ease_in_out').toString(),
       keyframes: (json['keyframes'] as List<dynamic>? ?? const [])
           .whereType<Map>()
@@ -293,6 +301,8 @@ class AdvancedEffectsData {
     chromaSimilarity = 0.25;
     chromaBlend = 0.10;
     chromaDespill = true;
+    chromaSpillSuppression = 0.45;
+    chromaEdgeFeather = 0.0;
     easing = 'ease_in_out';
     keyframes.clear();
   }
@@ -1466,6 +1476,8 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
             fx.chromaSimilarity = 0.25;
             fx.chromaBlend = 0.10;
             fx.chromaDespill = true;
+            fx.chromaSpillSuppression = 0.45;
+            fx.chromaEdgeFeather = 0.0;
             widget.onChanged();
           },
           child: Column(
@@ -1542,8 +1554,38 @@ class _PropertiesPanelState extends State<PropertiesPanel> {
                     widget.onChanged();
                   },
                 ),
+                _sliderRow(
+                  label: 'Spill Suppression',
+                  valueText:
+                      '${(fx.chromaSpillSuppression * 100).round()}%',
+                  value: fx.chromaSpillSuppression,
+                  defaultValue: 0.45,
+                  min: 0.0,
+                  max: 1.0,
+                  divisions: 100,
+                  activeColor: const Color(0xFF06B6D4),
+                  onChangedVal: (v) {
+                    fx.chromaSpillSuppression = v;
+                    widget.onChanged();
+                  },
+                ),
+                _sliderRow(
+                  label: 'Edge Feather',
+                  valueText: '${fx.chromaEdgeFeather.toStringAsFixed(1)} px',
+                  value: fx.chromaEdgeFeather,
+                  defaultValue: 0.0,
+                  min: 0.0,
+                  max: 20.0,
+                  divisions: 40,
+                  activeColor: const Color(0xFF06B6D4),
+                  onChangedVal: (v) {
+                    fx.chromaEdgeFeather = v;
+                    widget.onChanged();
+                  },
+                ),
                 StudioCompactToggle(
-                  label: 'Spill Suppression (Clean Color Edges)',
+                  label: 'Enable Spill Suppression',
+                  subtitle: 'Remove green/blue fringe from keyed edges',
                   value: fx.chromaDespill,
                   activeColor: const Color(0xFF06B6D4),
                   enabled: !widget.isProcessing,

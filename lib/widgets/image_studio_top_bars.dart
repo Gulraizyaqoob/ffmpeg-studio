@@ -3,6 +3,67 @@
 part of 'image_editor_studio.dart';
 
 extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
+  Future<void> _openBatchThumbnailDialog() async {
+    final targets = _layers
+        .where((layer) => layer.type == 'text' && layer.visible && !layer.locked)
+        .map((layer) => BatchThumbnailTarget(id: layer.id, name: layer.name))
+        .toList();
+    if (targets.isEmpty) {
+      _setStatus('Add a visible, unlocked text layer before batch PNG export.');
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => BatchThumbnailDialog(
+        targets: targets,
+        renderRow: (targetId, values, index) async {
+          final fields = Map<String, String>.from(values)
+            ..putIfAbsent('index', () => '${index + 1}');
+          final clonedLayers = _layers.map((layer) => layer.copy()).toList();
+          for (final layer in clonedLayers) {
+            if (layer.type != 'text') continue;
+            final originalText = layer.text;
+            final expandedText =
+                BatchThumbnailService.replacePlaceholders(originalText, fields);
+            if (layer.id != targetId) {
+              layer.text = expandedText;
+              continue;
+            }
+            if (expandedText != originalText) {
+              layer.text = expandedText;
+            } else {
+              final primaryValue = fields.entries
+                  .where((entry) => entry.key.toLowerCase() != 'index')
+                  .map((entry) => entry.value)
+                  .firstWhere((value) => value.isNotEmpty,
+                      orElse: () => originalText);
+              layer.text = fields['text'] ?? fields['title'] ?? primaryValue;
+            }
+          }
+          return _renderDocumentToPngBytes(overrideLayers: clonedLayers);
+        },
+      ),
+    );
+  }
+
+  Future<void> _openMockupStudioDialog() async {
+    if (_layers.isEmpty && _canvasBgMode == 'transparent') {
+      _setStatus('Add content to the canvas before creating a mockup.');
+      return;
+    }
+    try {
+      final canvasPng = await _renderDocumentToPngBytes();
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (_) => MockupStudioDialog(artworkPng: canvasPng),
+      );
+    } catch (error) {
+      _setStatus('Could not prepare canvas mockup: $error');
+    }
+  }
+
   /// Photoshop-Exact 9-Point Reference / Anchor Point Proxy Grid (Top-Left .. Center .. Bottom-Right) + Show ⊕ Toggle!
   Widget _buildAnchorPoint9GridWidget(PsLayer? sel, {bool compact = true}) {
     final double curAx = sel?.anchorX ?? 0.0;
@@ -212,6 +273,10 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                     _openCircularSealMakerDialog, iconColor: const Color(0xFFF472B6)),
                 toolPill(Icons.emoji_emotions_outlined, 'Icons', '186 Offline Vector Icons & Stickers',
                     _openIconStickerLibraryDialog, iconColor: const Color(0xFF38BDF8)),
+                toolPill(Icons.view_carousel_rounded, 'Batch', 'Batch PNG export from the active canvas',
+                    _openBatchThumbnailDialog, iconColor: const Color(0xFF60A5FA)),
+                toolPill(Icons.devices_rounded, 'Mockup', 'Create an iPhone, laptop, feed, or card mockup',
+                    _openMockupStudioDialog, iconColor: const Color(0xFFA78BFA)),
               ],
             ),
           ),
@@ -272,6 +337,61 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                       ),
                     ),
                     const SizedBox(width: 5),
+                    Tooltip(
+                      message: _snapToGuides
+                          ? 'Smart Snap: ON — canvas, safe margins, guides, and visible layer bounds'
+                          : 'Smart Snap: OFF',
+                      child: InkWell(
+                        onTap: () {
+                          _set(() {
+                            _snapToGuides = !_snapToGuides;
+                            _smartSnapX.clear();
+                            _smartSnapY.clear();
+                            _smartSnapMarkers.clear();
+                            _statusText = _snapToGuides
+                                ? 'Smart Snapping Enabled'
+                                : 'Smart Snapping Disabled';
+                          });
+                          _scheduleCanvasTick(invalidateArtwork: false);
+                        },
+                        borderRadius: BorderRadius.circular(4),
+                        child: Container(
+                          height: 22,
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                          decoration: BoxDecoration(
+                            color: _snapToGuides
+                                ? const Color(0xFFFF2D95).withAlpha(35)
+                                : _proBgControl,
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(
+                              color: _snapToGuides
+                                  ? const Color(0xFFFF2D95)
+                                  : _proBorderSubtle,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.ads_click_rounded,
+                                  size: 12.5,
+                                  color: _snapToGuides
+                                      ? const Color(0xFFFF2D95)
+                                      : _proTextMuted),
+                              const SizedBox(width: 4),
+                              Text(
+                                'Snap',
+                                style: TextStyle(
+                                  fontSize: 9.2,
+                                  fontWeight: FontWeight.w600,
+                                  color: _snapToGuides ? _proText : _proTextMuted,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
                     alignIconBtn(Icons.align_horizontal_left_rounded, 'Align Left Edges', 'left'),
                     alignIconBtn(Icons.align_horizontal_center_rounded, 'Align Horizontal Centers', 'center_h'),
                     alignIconBtn(Icons.align_horizontal_right_rounded, 'Align Right Edges', 'right'),
@@ -2407,7 +2527,6 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                                   ),
                                 ),
                               );
-                            },
                           ),
                   ),
                 ],
@@ -6428,6 +6547,7 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                                                   _removeToolStrokes,
                                               smartSnapX: _smartSnapX,
                                               smartSnapY: _smartSnapY,
+                                              smartSnapMarkers: _smartSnapMarkers,
                                               lassoPoints:
                                                   _patchPolyPoints.isNotEmpty
                                                       ? _patchPolyPoints

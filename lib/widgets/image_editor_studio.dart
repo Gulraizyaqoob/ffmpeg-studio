@@ -17,6 +17,8 @@ import '../models/editor_models.dart';
 import '../models/text_style_presets.dart';
 import '../services/ai_image_service.dart';
 import '../services/ai_tools_service.dart';
+import '../services/batch_thumbnail_service.dart';
+import '../services/canvas_smart_guides.dart';
 import '../services/ffmpeg_service.dart';
 import '../services/pdf_export_service.dart';
 import '../services/pdf_text_import_service.dart';
@@ -25,9 +27,11 @@ import '../services/project_recovery_service.dart';
 import '../services/psd_parser_service.dart';
 import '../services/windows_pdf_service.dart';
 import 'color_picker_dialog.dart';
+import 'batch_thumbnail_dialog.dart';
 import 'image_studio_pro_tools.dart';
 import 'image_studio_stock_panel.dart';
 import 'image_studio_extra_tools.dart';
+import 'mockup_studio_dialog.dart';
 import 'pdf_import_dialog.dart';
 
 /// Active Photoshop-style tool inside ImageEditorStudio
@@ -487,6 +491,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   bool _perspectiveEditMode = false;
   final List<double> _smartSnapX = [];
   final List<double> _smartSnapY = [];
+  final List<Offset> _smartSnapMarkers = [];
 
   // Interactive Free-Transform Bounding Box Handle State (Corners, Edges & Rotate!)
   /// null | 'tl' | 'tr' | 'bl' | 'br' | 'mt' | 'mb' | 'ml' | 'mr' | 'rot' | 'p0'..'p3'
@@ -5479,26 +5484,12 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   Offset _snapLayerPositionToGuides(PsLayer layer, double targetX, double targetY) {
     _smartSnapX.clear();
     _smartSnapY.clear();
+    _smartSnapMarkers.clear();
     if (!_snapToGuides) return Offset(targetX, targetY);
 
-    final thresh = (10.0 / _zoom).clamp(4.0, 26.0);
+    final thresh = (10.0 / _zoom).clamp(4.0, 26.0).toDouble();
     final effSz = _getEffectiveLayerBoxSize(layer);
-    final halfW = effSz.width * 0.5;
-    final halfH = effSz.height * 0.5;
-
-    // Collect vertical & horizontal targets: Canvas edges/center + User Guides + Other Visible Layers!
-    final xTargets = <double>[
-      0.0,
-      _docWidth / 2.0,
-      _docWidth.toDouble(),
-      if (_showGuides) ..._vGuides,
-    ];
-    final yTargets = <double>[
-      0.0,
-      _docHeight / 2.0,
-      _docHeight.toDouble(),
-      if (_showGuides) ..._hGuides,
-    ];
+    final otherBounds = <Rect>[];
     for (final other in _layers) {
       if (other.id == layer.id ||
           !other.visible ||
@@ -5509,61 +5500,25 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         continue;
       }
       final osz = _getEffectiveLayerBoxSize(other);
-      xTargets.addAll([other.x - osz.width * 0.5, other.x, other.x + osz.width * 0.5]);
-      yTargets.addAll([other.y - osz.height * 0.5, other.y, other.y + osz.height * 0.5]);
+      otherBounds.add(Rect.fromCenter(
+        center: Offset(other.x, other.y),
+        width: osz.width,
+        height: osz.height,
+      ));
     }
-
-    double sx = targetX;
-    double bestDx = thresh;
-    double? hitX;
-    for (final gx in xTargets) {
-      final dCenter = (targetX - gx).abs();
-      if (dCenter < bestDx) {
-        bestDx = dCenter;
-        sx = gx;
-        hitX = gx;
-      }
-      final dLeft = ((targetX - halfW) - gx).abs();
-      if (dLeft < bestDx) {
-        bestDx = dLeft;
-        sx = gx + halfW;
-        hitX = gx;
-      }
-      final dRight = ((targetX + halfW) - gx).abs();
-      if (dRight < bestDx) {
-        bestDx = dRight;
-        sx = gx - halfW;
-        hitX = gx;
-      }
-    }
-    if (hitX != null) _smartSnapX.add(hitX);
-
-    double sy = targetY;
-    double bestDy = thresh;
-    double? hitY;
-    for (final gy in yTargets) {
-      final dCenter = (targetY - gy).abs();
-      if (dCenter < bestDy) {
-        bestDy = dCenter;
-        sy = gy;
-        hitY = gy;
-      }
-      final dTop = ((targetY - halfH) - gy).abs();
-      if (dTop < bestDy) {
-        bestDy = dTop;
-        sy = gy + halfH;
-        hitY = gy;
-      }
-      final dBottom = ((targetY + halfH) - gy).abs();
-      if (dBottom < bestDy) {
-        bestDy = dBottom;
-        sy = gy - halfH;
-        hitY = gy;
-      }
-    }
-    if (hitY != null) _smartSnapY.add(hitY);
-
-    return Offset(sx, sy);
+    final result = CanvasSmartGuides.snap(
+      targetCenter: Offset(targetX, targetY),
+      movingSize: effSz,
+      canvasSize: Size(_docWidth.toDouble(), _docHeight.toDouble()),
+      threshold: thresh,
+      verticalGuides: _showGuides ? _vGuides : const [],
+      horizontalGuides: _showGuides ? _hGuides : const [],
+      otherLayerBounds: otherBounds,
+    );
+    _smartSnapX.addAll(result.verticalGuides);
+    _smartSnapY.addAll(result.horizontalGuides);
+    _smartSnapMarkers.addAll(result.markers);
+    return result.position;
   }
 
   // ===========================================================================
@@ -14634,6 +14589,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     if (_smartSnapX.isNotEmpty || _smartSnapY.isNotEmpty) {
       _smartSnapX.clear();
       _smartSnapY.clear();
+      _smartSnapMarkers.clear();
       _scheduleCanvasTick();
     }
     if (_activeTool == PsTool.removeTool && _retouchLivePoints.isNotEmpty) {

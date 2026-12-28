@@ -179,6 +179,9 @@ class TimelinePanel extends StatefulWidget {
   final VoidCallback onRedo;
   final VoidCallback onSaveProject;
   final VoidCallback onLoadProject;
+  final VoidCallback? onProjectTemplates;
+  final VoidCallback? onAutoDubbing;
+  final VoidCallback? onRetentionAudit;
   final void Function(bool val) onToggleAutoDucking;
   final void Function(double timeSec)? onAddMarker;
   final void Function(TimelineMarker marker)? onEditMarker;
@@ -309,6 +312,9 @@ class TimelinePanel extends StatefulWidget {
     required this.onRedo,
     required this.onSaveProject,
     required this.onLoadProject,
+    this.onProjectTemplates,
+    this.onAutoDubbing,
+    this.onRetentionAudit,
     required this.onToggleAutoDucking,
     this.onAddMarker,
     this.onEditMarker,
@@ -4134,6 +4140,33 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                 ? null
                                 : widget.onLoadProject,
                           ),
+                          if (widget.onProjectTemplates != null)
+                            _tinyIconBtn(
+                              icon: Icons.video_library_outlined,
+                              color: const Color(0xFFF472B6),
+                              tooltip: 'Project Templates',
+                              onTap: widget.isProcessing
+                                  ? null
+                                  : widget.onProjectTemplates,
+                            ),
+                          if (widget.onAutoDubbing != null)
+                            _tinyIconBtn(
+                              icon: Icons.record_voice_over_rounded,
+                              color: const Color(0xFF22D3EE),
+                              tooltip: 'AI Auto-Dubbing',
+                              onTap: widget.isProcessing || !hasVideos
+                                  ? null
+                                  : widget.onAutoDubbing,
+                            ),
+                          if (widget.onRetentionAudit != null)
+                            _tinyIconBtn(
+                              icon: Icons.insights_rounded,
+                              color: const Color(0xFFFACC15),
+                              tooltip: 'Retention Auditor',
+                              onTap: widget.isProcessing || !hasVideos
+                                  ? null
+                                  : widget.onRetentionAudit,
+                            ),
                           _divider(),
                           const Tooltip(
                             message: 'Horizontal Zoom (Ctrl + Scroll)',
