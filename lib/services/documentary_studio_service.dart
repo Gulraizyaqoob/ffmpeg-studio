@@ -61,11 +61,10 @@ class DocumentaryStudioService {
         systemPrompt: systemPrompt,
         userPrompt: userPrompt,
         maxTokens: maxTokens,
-        jsonOutput: false,
         onProgress: onProgress,
       );
       if (localOut != null && localOut.trim().isNotEmpty) {
-        return (text: localOut.trim(), backend: 'qwen25_local');
+        return (text: localOut.toString().trim(), backend: 'qwen25_local');
       }
     }
 
@@ -83,6 +82,7 @@ class DocumentaryStudioService {
       systemPrompt: systemPrompt,
       userPrompt: userPrompt,
       maxTokens: maxTokens,
+      jsonOutput: false,
       onProgress: onProgress,
     );
     final text = result.text?.trim() ?? '';
