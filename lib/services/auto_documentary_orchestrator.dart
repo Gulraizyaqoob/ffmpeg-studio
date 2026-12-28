@@ -526,66 +526,242 @@ $input''';
     const batchSize = 10;
     for (int offset = 0; offset < scenes.length; offset += batchSize) {
       final batch = scenes.skip(offset).take(batchSize).toList();
-      final prompt = StringBuffer()
-        ..writeln('For each documentary scene, return exactly 2 or 3 concise, concrete English stock-photo/video search keywords.')
-        ..writeln('Prefer objects, locations, people, and actions; never include abstract mood, camera directions, or the word "documentary".')
-        ..writeln('Return only JSON: {"scenes":[{"scene":1,"keywords":["keyword one","keyword two"]}]}')
-        ..writeln('Scene narration:');
-      for (int i = 0; i < batch.length; i++) {
-        prompt.writeln(
-          '${offset + i + 1}: ${batch[i].narration.isEmpty ? 'Narration scene' : batch[i].narration}',
-        );
-      }
-      final response = await DocumentaryStudioService.generateText(
-        systemPrompt:
-            'You are a visual researcher. Generate useful, concise English search phrases for real landscape stock footage and photographs.',
-        userPrompt: prompt.toString(),
-        maxTokens: mathMax(500, batch.length * 90),
-        onProgress: (message, _) =>
-            _report('Building scene search terms: $message', 0.81),
-      );
-      final decoded = _decodeJsonResponse(response.text);
-      final rawScenes = decoded['scenes'];
-      if (rawScenes is! List || rawScenes.length != batch.length) {
-        throw FormatException(
-          'The LLM returned invalid keywords for scenes ${offset + 1}-${offset + batch.length}.',
-        );
-      }
-      for (int i = 0; i < rawScenes.length; i++) {
-        final entry = rawScenes[i];
-        if (entry is! Map || entry['keywords'] is! List) {
-          throw const FormatException('Scene keyword output was malformed.');
+      try {
+        await _assignSceneKeywords(batch, offset);
+      } on FormatException {
+        final retryBatchSize = (batch.length / 2).ceil();
+        for (int retryOffset = 0;
+            retryOffset < batch.length;
+            retryOffset += retryBatchSize) {
+          final retryBatch = batch.skip(retryOffset).take(retryBatchSize).toList();
+          try {
+            await _assignSceneKeywords(retryBatch, offset + retryOffset);
+          } on FormatException {
+            for (final scene in retryBatch) {
+              scene.keywords = _fallbackSceneKeywords(scene.narration);
+            }
+          }
         }
-        final keywords = (entry['keywords'] as List)
-            .map((value) => '$value'.trim())
-            .where((value) => value.isNotEmpty)
-            .take(3)
-            .toList();
-        if (keywords.length < 2) {
-          throw FormatException(
-            'The LLM returned fewer than two keywords for scene ${offset + i + 1}.',
-          );
-        }
-        batch[i].keywords = keywords.join(' ');
       }
     }
   }
 
-  Map<String, dynamic> _decodeJsonResponse(String raw) {
+  Future<void> _assignSceneKeywords(
+    List<_SceneDraft> batch,
+    int offset,
+  ) async {
+    final prompt = StringBuffer()
+      ..writeln('For each documentary scene, return exactly 2 or 3 concise, concrete English stock-photo/video search keywords.')
+      ..writeln('Prefer objects, locations, people, and actions; never include abstract mood, camera directions, or the word "documentary".')
+      ..writeln('Return only JSON: {"scenes":[{"scene":1,"keywords":["keyword one","keyword two"]}]}')
+      ..writeln('Scene narration:');
+    for (int i = 0; i < batch.length; i++) {
+      prompt.writeln(
+        '${offset + i + 1}: ${batch[i].narration.isEmpty ? 'Narration scene' : batch[i].narration}',
+      );
+    }
+    final response = await DocumentaryStudioService.generateText(
+      systemPrompt:
+          'You are a visual researcher. Generate useful, concise English search phrases for real landscape stock footage and photographs.',
+      userPrompt: prompt.toString(),
+      maxTokens: mathMax(500, batch.length * 90),
+      onProgress: (message, _) =>
+          _report('Building scene search terms: $message', 0.81),
+    );
+    final decoded = _decodeLlmJson(response.text);
+    if (decoded is! Map) {
+      throw const FormatException('The LLM did not return a JSON object.');
+    }
+    final rawScenes = decoded['scenes'];
+    if (rawScenes is! List || rawScenes.length != batch.length) {
+      throw FormatException(
+        'The LLM returned invalid keywords for scenes ${offset + 1}-${offset + batch.length}.',
+      );
+    }
+    final keywordsByScene = <String>[];
+    for (int i = 0; i < rawScenes.length; i++) {
+      final entry = rawScenes[i];
+      if (entry is! Map || entry['keywords'] is! List) {
+        throw const FormatException('Scene keyword output was malformed.');
+      }
+      final keywords = (entry['keywords'] as List)
+          .map((value) => '$value'.trim())
+          .where((value) => value.isNotEmpty)
+          .take(3)
+          .toList();
+      if (keywords.length < 2) {
+        throw FormatException(
+          'The LLM returned fewer than two keywords for scene ${offset + i + 1}.',
+        );
+      }
+      keywordsByScene.add(keywords.join(' '));
+    }
+    for (int i = 0; i < batch.length; i++) {
+      batch[i].keywords = keywordsByScene[i];
+    }
+  }
+
+  String _fallbackSceneKeywords(String narration) {
+    const stopWords = {
+      'about', 'after', 'again', 'also', 'among', 'because', 'been', 'before',
+      'being', 'between', 'could', 'does', 'during', 'each', 'from', 'have',
+      'into', 'just', 'more', 'most', 'much', 'over', 'same', 'some', 'such',
+      'than', 'that', 'their', 'them', 'then', 'there', 'these', 'they',
+      'this', 'those', 'through', 'under', 'very', 'were', 'what', 'when',
+      'where', 'which', 'while', 'with', 'would', 'your', 'and', 'are',
+      'but', 'for', 'not', 'the', 'you', 'was', 'will', 'its', 'has', 'had',
+      'his', 'her', 'our', 'out', 'all', 'any', 'can', 'did', 'how', 'one',
+      'she', 'who', 'why', 'him', 'too', 'use', 'way',
+    };
+    final counts = <String, int>{};
+    final firstSeen = <String, int>{};
+    final words = narration.toLowerCase().split(RegExp(r'[^a-z0-9]+'));
+    for (final word in words) {
+      if (word.length < 3 || stopWords.contains(word)) continue;
+      firstSeen.putIfAbsent(word, () => firstSeen.length);
+      counts.update(word, (count) => count + 1, ifAbsent: () => 1);
+    }
+    final ranked = counts.keys.toList()
+      ..sort((a, b) {
+        final frequencyOrder = counts[b]!.compareTo(counts[a]!);
+        return frequencyOrder != 0
+            ? frequencyOrder
+            : firstSeen[a]!.compareTo(firstSeen[b]!);
+      });
+    final keywords = ranked.take(3).toList();
+    if (keywords.length < 2) {
+      for (final fallback in ['visual', 'scene']) {
+        if (!keywords.contains(fallback)) keywords.add(fallback);
+        if (keywords.length == 2) break;
+      }
+    }
+    return keywords.join(' ');
+  }
+
+  Object? _decodeLlmJson(String raw) {
     final clean = raw
         .replaceFirst(RegExp(r'^```(?:json)?\s*', caseSensitive: false), '')
         .replaceFirst(RegExp(r'\s*```$'), '')
         .trim();
-    final start = clean.indexOf('{');
-    final end = clean.lastIndexOf('}');
-    if (start < 0 || end <= start) {
-      throw const FormatException('The LLM did not return JSON.');
+    final block = _extractJsonBlock(clean);
+    try {
+      return jsonDecode(block);
+    } on FormatException {
+      final sanitized = _sanitizeLlmJson(block);
+      if (sanitized == block) rethrow;
+      return jsonDecode(sanitized);
     }
-    final decoded = jsonDecode(clean.substring(start, end + 1));
-    if (decoded is! Map<String, dynamic>) {
-      throw const FormatException('The LLM JSON response was not an object.');
+  }
+
+  String _extractJsonBlock(String raw) {
+    var start = -1;
+    for (int i = 0; i < raw.length; i++) {
+      if (raw[i] == '{' || raw[i] == '[') {
+        start = i;
+        break;
+      }
     }
-    return decoded;
+    if (start == -1) {
+      throw const FormatException('The LLM did not return a JSON block.');
+    }
+
+    final stack = <String>[];
+    var inString = false;
+    var escaped = false;
+    for (int i = start; i < raw.length; i++) {
+      final char = raw[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (char == r'\') {
+          escaped = true;
+        } else if (char == '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (char == '"') {
+        inString = true;
+      } else if (char == '{' || char == '[') {
+        stack.add(char);
+      } else if (char == '}' || char == ']') {
+        if (stack.isEmpty ||
+            (char == '}' && stack.last != '{') ||
+            (char == ']' && stack.last != '[')) {
+          throw const FormatException('The LLM returned mismatched JSON brackets.');
+        }
+        stack.removeLast();
+        if (stack.isEmpty) return raw.substring(start, i + 1);
+      }
+    }
+    throw const FormatException('The LLM returned an incomplete JSON block.');
+  }
+
+  String _sanitizeLlmJson(String json) {
+    final output = StringBuffer();
+    var inString = false;
+    var escaped = false;
+    var afterClosingQuote = false;
+    for (int i = 0; i < json.length; i++) {
+      final char = json[i];
+      if (inString) {
+        output.write(char);
+        if (escaped) {
+          escaped = false;
+        } else if (char == r'\') {
+          escaped = true;
+        } else if (char == '"') {
+          inString = false;
+          afterClosingQuote = true;
+        }
+        continue;
+      }
+
+      if (afterClosingQuote) {
+        if (RegExp(r'\s').hasMatch(char)) {
+          output.write(char);
+          continue;
+        }
+        if (char == ']' || char == '}' || char == ',' || char == ':') {
+          afterClosingQuote = false;
+        } else {
+          final garbageEnd = _strayGarbageDelimiter(json, i);
+          if (garbageEnd != -1) {
+            i = garbageEnd - 1;
+            afterClosingQuote = false;
+            continue;
+          }
+          afterClosingQuote = false;
+        }
+      }
+
+      if (char == '"') {
+        inString = true;
+        output.write(char);
+        continue;
+      }
+      if (char == ',') {
+        var next = i + 1;
+        while (next < json.length && RegExp(r'\s').hasMatch(json[next])) {
+          next++;
+        }
+        if (next < json.length &&
+            (json[next] == ']' || json[next] == '}')) {
+          continue;
+        }
+      }
+      output.write(char);
+    }
+    return output.toString();
+  }
+
+  int _strayGarbageDelimiter(String json, int start) {
+    for (int i = start; i < json.length; i++) {
+      final char = json[i];
+      if (char == ',' || char == ']' || char == '}') return i;
+      if (char == '"' || char == ':' || char == '[' || char == '{') return -1;
+    }
+    return -1;
   }
 
   Future<double> _probeDuration(
