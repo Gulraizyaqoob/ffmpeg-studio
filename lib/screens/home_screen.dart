@@ -90,6 +90,7 @@ import '../widgets/project_templates_dialog.dart';
 import '../widgets/auto_dubbing_dialog.dart';
 import '../widgets/retention_auditor_dialog.dart';
 import '../widgets/in_app_help_viewer.dart';
+import '../widgets/player_pro_controls.dart';
 
 part 'agent_bridge.dart';
 part 'agent_podcast.dart';

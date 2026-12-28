@@ -82,12 +82,6 @@ class _ProStudioPanelState extends State<ProStudioPanel> {
     ToolCommandRegistry.requestedFocusId.addListener(_openCategoryForCommand);
   }
 
-  @override
-  void dispose() {
-    ToolCommandRegistry.requestedFocusId.removeListener(_openCategoryForCommand);
-    super.dispose();
-  }
-
   void _openCategoryForCommand() {
     final id = ToolCommandRegistry.requestedFocusId.value;
     if (id == null || _cat == 'all') return;
@@ -166,6 +160,7 @@ class _ProStudioPanelState extends State<ProStudioPanel> {
 
   @override
   void dispose() {
+    ToolCommandRegistry.requestedFocusId.removeListener(_openCategoryForCommand);
     _censorStartCtrl.dispose();
     _censorEndCtrl.dispose();
     _chaptersCtrl.dispose();

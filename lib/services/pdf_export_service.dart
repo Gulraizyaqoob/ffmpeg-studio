@@ -172,25 +172,25 @@ class PdfExportService {
     } finally {
       graphics.restore(state);
     }
+  }
 
-    static String _applyTextCase(String text, String mode) {
-      switch (mode) {
-        case 'upper':
-        case 'small_caps':
-          return text.toUpperCase();
-        case 'lower':
-          return text.toLowerCase();
-        case 'title':
-          return text.splitMapJoin(
-            RegExp(r'\S+'),
-            onMatch: (match) {
-              final word = match.group(0)!;
-              return '${word[0].toUpperCase()}${word.substring(1).toLowerCase()}';
-            },
-          );
-        default:
-          return text;
-      }
+  static String _applyTextCase(String text, String mode) {
+    switch (mode) {
+      case 'upper':
+      case 'small_caps':
+        return text.toUpperCase();
+      case 'lower':
+        return text.toLowerCase();
+      case 'title':
+        return text.splitMapJoin(
+          RegExp(r'\S+'),
+          onMatch: (match) {
+            final word = match.group(0)!;
+            return '${word[0].toUpperCase()}${word.substring(1).toLowerCase()}';
+          },
+        );
+      default:
+        return text;
     }
   }
 }
