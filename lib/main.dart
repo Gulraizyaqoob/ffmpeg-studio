@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
+import 'services/color_eyedropper_service.dart';
 import 'screens/home_screen.dart';
 import 'services/post_export_cleanup_service.dart';
 
@@ -18,6 +19,10 @@ class FFmpegStudioApp extends StatelessWidget {
     return MaterialApp(
       title: 'FFmpeg Studio',
       debugShowCheckedModeBanner: false,
+      builder: (context, child) => RepaintBoundary(
+        key: ColorEyedropperService.repaintBoundaryKey,
+        child: child ?? const SizedBox.shrink(),
+      ),
       theme: ThemeData(
         useMaterial3: true,
         brightness: Brightness.dark,

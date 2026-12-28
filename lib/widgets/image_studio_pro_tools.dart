@@ -679,13 +679,14 @@ class PsRetouchEngine {
 // 5. PRO EXPORT DIALOG (PNG / JPG / WEBP / GIF / MPG / BMP + Quality + Size + Layer Scope!)
 // =============================================================================
 class PsExportConfig {
-  final String format; // 'png' | 'jpg' | 'webp' | 'gif' | 'mpg' | 'bmp'
+  final String format;
   final String qualityPreset; // 'maximum' | 'high' | 'medium' | 'low'
   final int qualityValue; // 10..100
   final int width;
   final int height;
   final bool selectedLayerOnly;
   final bool sendToTimeline;
+  final bool pdfExportAllPages;
 
   const PsExportConfig({
     required this.format,
@@ -695,6 +696,7 @@ class PsExportConfig {
     required this.height,
     required this.selectedLayerOnly,
     this.sendToTimeline = false,
+    this.pdfExportAllPages = false,
   });
 }
 
@@ -707,9 +709,13 @@ Future<PsExportConfig?> showPsProExportDialog(
   required bool hasSelectedLayer,
   String? selectedLayerName,
   bool defaultSelectedLayerOnly = false,
+  bool pdfHasMultiplePages = false,
+  int currentPdfPage = 1,
+  int pdfPageCount = 0,
 }) async {
   String format = initialFormat;
-  if (!const ['png', 'jpg', 'webp', 'gif', 'mpg', 'bmp'].contains(format)) {
+  if (!const ['png', 'jpg', 'webp', 'gif', 'mpg', 'bmp', 'pdf', 'psd']
+      .contains(format)) {
     format = 'png';
   }
   int qualityVal = initialQuality.clamp(10, 100);
@@ -717,6 +723,7 @@ Future<PsExportConfig?> showPsProExportDialog(
       ? 'maximum'
       : (qualityVal >= 85 ? 'high' : (qualityVal >= 65 ? 'medium' : 'low'));
   bool selectedOnly = defaultSelectedLayerOnly && hasSelectedLayer;
+  bool pdfExportAllPages = false;
   bool lockAspect = true;
   int outW = docWidth;
   int outH = docHeight;
@@ -731,6 +738,8 @@ Future<PsExportConfig?> showPsProExportDialog(
     (id: 'gif', label: 'GIF', desc: 'Indexed 256-Color Graphic'),
     (id: 'mpg', label: 'MPG', desc: 'MPEG Video Still (3s Clip)'),
     (id: 'bmp', label: 'BMP', desc: 'Uncompressed Bitmap'),
+    (id: 'pdf', label: 'PDF', desc: 'Selectable Vector Text'),
+    (id: 'psd', label: 'PSD', desc: 'Editable Raster Layers'),
   ];
 
   const bgPanel = Color(0xFF1E1F23);
@@ -779,7 +788,7 @@ Future<PsExportConfig?> showPsProExportDialog(
               const SizedBox(width: 8),
               const Expanded(
                 child: Text(
-                  'Export Image / Layer',
+                  'Export Image / Layer / PDF / PSD',
                   style: TextStyle(
                       fontSize: 13.5, fontWeight: FontWeight.w700, color: textCol),
                 ),
@@ -839,7 +848,10 @@ Future<PsExportConfig?> showPsProExportDialog(
                         const SizedBox(width: 6),
                         Expanded(
                           child: InkWell(
-                            onTap: () => setDlg(() => selectedOnly = true),
+                            onTap: () => setDlg(() {
+                              selectedOnly = true;
+                              pdfExportAllPages = false;
+                            }),
                             borderRadius: BorderRadius.circular(5),
                             child: Container(
                               height: 30,
@@ -870,7 +882,7 @@ Future<PsExportConfig?> showPsProExportDialog(
                     const SizedBox(height: 12),
                   ],
 
-                  // 2. File Format Grid (PNG, JPG, WEBP, GIF, MPG, BMP)
+                  // 2. File Format Grid
                   const Text(
                     'FILE FORMAT',
                     style: TextStyle(
@@ -930,6 +942,102 @@ Future<PsExportConfig?> showPsProExportDialog(
                   ),
                   const SizedBox(height: 12),
 
+                  if (format == 'pdf' && pdfHasMultiplePages) ...[
+                    const Text(
+                      'PDF PAGES',
+                      style: TextStyle(
+                        fontSize: 9.4,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.6,
+                        color: mutedCol,
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: InkWell(
+                            onTap: () =>
+                                setDlg(() => pdfExportAllPages = false),
+                            borderRadius: BorderRadius.circular(5),
+                            child: Container(
+                              height: 30,
+                              decoration: BoxDecoration(
+                                color: !pdfExportAllPages ? accent : bgCard,
+                                borderRadius: BorderRadius.circular(5),
+                                border: Border.all(
+                                  color:
+                                      !pdfExportAllPages ? accent : borderCol,
+                                ),
+                              ),
+                              child: Center(
+                                child: Text(
+                                  'Current Page ($currentPdfPage)',
+                                  style: TextStyle(
+                                    fontSize: 10.2,
+                                    fontWeight: FontWeight.w600,
+                                    color: !pdfExportAllPages
+                                        ? Colors.white
+                                        : textCol,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: InkWell(
+                            onTap: () => setDlg(() {
+                              pdfExportAllPages = true;
+                              selectedOnly = false;
+                            }),
+                            borderRadius: BorderRadius.circular(5),
+                            child: Container(
+                              height: 30,
+                              decoration: BoxDecoration(
+                                color: pdfExportAllPages ? accent : bgCard,
+                                borderRadius: BorderRadius.circular(5),
+                                border: Border.all(
+                                  color:
+                                      pdfExportAllPages ? accent : borderCol,
+                                ),
+                              ),
+                              child: Center(
+                                child: Text(
+                                  'All Pages ($pdfPageCount)',
+                                  style: TextStyle(
+                                    fontSize: 10.2,
+                                    fontWeight: FontWeight.w600,
+                                    color: pdfExportAllPages
+                                        ? Colors.white
+                                        : textCol,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                  ],
+
+                  if (format == 'pdf' || format == 'psd')
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Text(
+                        format == 'pdf'
+                            ? 'PDF pages retain their canvas dimensions.'
+                            : 'PSD exports the current page at canvas dimensions.',
+                        style: const TextStyle(
+                          fontSize: 9.2,
+                          color: mutedCol,
+                        ),
+                      ),
+                    ),
+
+                  if (format != 'pdf' && format != 'psd') ...[
                   // 3. Quality Presets (Maximum / High / Medium / Low) + Slider
                   Row(
                     children: [
@@ -1139,6 +1247,7 @@ Future<PsExportConfig?> showPsProExportDialog(
                         ),
                     ],
                   ),
+                  ],
                 ],
               ),
             ),
@@ -1158,6 +1267,7 @@ Future<PsExportConfig?> showPsProExportDialog(
                   width: outW.clamp(32, 7680),
                   height: outH.clamp(32, 7680),
                   selectedLayerOnly: selectedOnly,
+                  pdfExportAllPages: pdfExportAllPages,
                 ),
               ),
               style: ElevatedButton.styleFrom(
@@ -1167,7 +1277,9 @@ Future<PsExportConfig?> showPsProExportDialog(
               ),
               icon: const Icon(Icons.save_alt_rounded, size: 14),
               label: Text(
-                'Export ${format.toUpperCase()} ($outW×$outH)',
+                format == 'pdf' && pdfHasMultiplePages && pdfExportAllPages
+                    ? 'Export PDF ($pdfPageCount Pages)'
+                    : 'Export ${format.toUpperCase()} ($outW×$outH)',
                 style: const TextStyle(
                     fontSize: 10.8, fontWeight: FontWeight.w600),
               ),

@@ -18,6 +18,9 @@ import '../models/text_style_presets.dart';
 import '../services/ai_image_service.dart';
 import '../services/ai_tools_service.dart';
 import '../services/ffmpeg_service.dart';
+import '../services/pdf_export_service.dart';
+import '../services/pdf_text_import_service.dart';
+import '../services/psd_export_service.dart';
 import '../services/project_recovery_service.dart';
 import '../services/psd_parser_service.dart';
 import '../services/windows_pdf_service.dart';
@@ -6150,7 +6153,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     return byteData!.buffer.asUint8List();
   }
 
-  /// Opens the Full Pro Export Dialog (PNG/JPG/WEBP/GIF/MPG/BMP + Quality + Dimensions + Layer Scope!)
+  /// Opens the Image Studio export dialog for raster, PDF, and layered PSD formats.
   Future<String?> _openProExportDialogAndSave({
     bool defaultSelectedLayerOnly = false,
   }) async {
@@ -6170,6 +6173,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       hasSelectedLayer: hasSel,
       selectedLayerName: sel?.name,
       defaultSelectedLayerOnly: defaultSelectedLayerOnly,
+      pdfHasMultiplePages: _pdfPages.length > 1,
+      currentPdfPage: _pdfPages.isEmpty
+          ? _activePdfPageIndex + 1
+          : _pdfPages[_activePdfPageIndex].pdfPageNumber,
+      pdfPageCount: _pdfPages.length,
     );
     if (cfg == null || !mounted) return null;
     setState(() {
@@ -6214,7 +6222,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         dialogTitle: 'Export ${fmt.toUpperCase()} ($outW×$outH)',
         fileName: '$baseName.$fmt',
         type: FileType.custom,
-        allowedExtensions: [fmt, if (fmt == 'jpg') 'jpeg', if (fmt == 'mpg') 'mpeg'],
+        allowedExtensions: [
+          fmt,
+          if (fmt == 'jpg') 'jpeg',
+          if (fmt == 'mpg') 'mpeg',
+        ],
       );
       if (chosen == null) return null;
       outPath = chosen.toLowerCase().endsWith('.$fmt') ? chosen : '$chosen.$fmt';
@@ -6257,6 +6269,30 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           }
         }
         targetLayers = list;
+      }
+
+      if (fmt == 'pdf') {
+        final pdfBytes = await _exportLayeredPdf(
+          config: configOverride,
+          selectedLayers: targetLayers,
+        );
+        await File(outPath).writeAsBytes(pdfBytes, flush: true);
+        widget.onImageExported(outPath);
+        _setStatus('Exported editable PDF: ${p.basename(outPath)}');
+        return outPath;
+      }
+
+      if (fmt == 'psd') {
+        final psdBytes = await _exportLayeredPsd(
+          width: outW,
+          height: outH,
+          selectedLayers: targetLayers,
+          selectedOnly: layerOnly,
+        );
+        await File(outPath).writeAsBytes(psdBytes, flush: true);
+        widget.onImageExported(outPath);
+        _setStatus('Exported layered PSD: ${p.basename(outPath)}');
+        return outPath;
       }
 
       final pngBytes = await _renderDocumentToPngBytes(
@@ -6357,6 +6393,230 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       return null;
     } finally {
       if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  Future<Uint8List> _exportLayeredPdf({
+    required PsExportConfig? config,
+    required List<PsLayer>? selectedLayers,
+  }) async {
+    final savedWidth = _docWidth;
+    final savedHeight = _docHeight;
+    final savedBgMode = _canvasBgMode;
+    final savedBgColor = _canvasBgColor1;
+    final exportPages = <PdfExportPage>[];
+    try {
+      final allPages = config?.pdfExportAllPages == true &&
+          !config!.selectedLayerOnly &&
+          _pdfPages.isNotEmpty;
+      if (_pdfPages.isNotEmpty) _snapshotActivePdfPage();
+      final pageIndices = allPages
+          ? List<int>.generate(_pdfPages.length, (index) => index)
+          : <int>[
+              _activePdfPageIndex
+                  .clamp(0, math.max(0, _pdfPages.length - 1))
+                  .toInt()
+            ];
+
+      for (var pagePosition = 0; pagePosition < pageIndices.length; pagePosition++) {
+        final pageIndex = pageIndices[pagePosition];
+        late final int width;
+        late final int height;
+        late final String bgMode;
+        late final Color bgColor;
+        late final List<PsLayer> pageLayers;
+        if (_pdfPages.isNotEmpty) {
+          final pdfPage = _pdfPages[pageIndex];
+          await _ensurePdfPageInitialized(pdfPage);
+          width = pdfPage.width;
+          height = pdfPage.height;
+          bgMode = pdfPage.canvasBgMode;
+          bgColor = pdfPage.canvasBgColor1;
+          pageLayers = (!allPages && config?.selectedLayerOnly == true)
+              ? (selectedLayers ?? pdfPage.layers)
+              : pdfPage.layers;
+        } else {
+          width = _docWidth;
+          height = _docHeight;
+          bgMode = _canvasBgMode;
+          bgColor = _canvasBgColor1;
+          pageLayers = selectedLayers ?? _layers;
+        }
+        _docWidth = width;
+        _docHeight = height;
+        _canvasBgMode = bgMode;
+        _canvasBgColor1 = bgColor;
+
+        final pdfLayers = <Object>[];
+        final pdfFontPaths = pageLayers.any((layer) => layer.type == 'text')
+            ? <String, String>{
+                for (final font in _getAvailableSystemAndAppFonts())
+                  font.name.toLowerCase(): font.path,
+              }
+            : const <String, String>{};
+        final backgroundBytes = await _renderDocumentToPngBytes(
+          overrideW: width,
+          overrideH: height,
+          overrideLayers: const [],
+          overrideBgMode: bgMode,
+          includeGlobalColorGrade: false,
+        );
+        pdfLayers.add(PdfExportRasterLayer(backgroundBytes));
+
+        for (final layer in pageLayers) {
+          if (!layer.visible || layer.opacity <= 0 || layer.type == 'group') {
+            continue;
+          }
+          if (layer.type == 'text') {
+            pdfLayers.add(
+              PdfExportTextLayer(
+                text: layer.text,
+                fontPath: layer.fontPath ??
+                    pdfFontPaths[layer.fontDisplayName.toLowerCase()] ??
+                    pdfFontPaths[layer.fontFamily.toLowerCase()],
+                fontSize: layer.fontSize * layer.scale.abs(),
+                centerX: layer.x,
+                centerY: layer.y,
+                width: layer.width * layer.scale.abs(),
+                height: layer.height * layer.scale.abs(),
+                rotationDeg: layer.rotationDeg,
+                opacity: layer.opacity,
+                color: layer.textColor,
+                bold: layer.isBold || layer.fontWeightVal >= 600,
+                italic: layer.isItalic,
+                underline: layer.isUnderline,
+                strikeThrough: layer.isStrikethrough,
+                alignment: layer.textAlign,
+                textCase: layer.textCase,
+                isRtl: layer.isRtl,
+              ),
+            );
+          } else {
+            final raster = await _renderDocumentToPngBytes(
+              overrideW: width,
+              overrideH: height,
+              overrideLayers: [layer],
+              overrideBgMode: 'transparent',
+              includeGlobalColorGrade: false,
+            );
+            pdfLayers.add(PdfExportRasterLayer(raster));
+          }
+        }
+        exportPages.add(
+          PdfExportPage(width: width, height: height, layers: pdfLayers),
+        );
+        if (mounted) {
+          setState(() {
+            _busyProgress = 0.35 +
+                0.55 * ((pagePosition + 1) / pageIndices.length);
+            _statusText =
+                'Preparing editable PDF page ${pagePosition + 1} / ${pageIndices.length}...';
+          });
+        }
+      }
+      return await PdfExportService.buildDocument(exportPages);
+    } finally {
+      _docWidth = savedWidth;
+      _docHeight = savedHeight;
+      _canvasBgMode = savedBgMode;
+      _canvasBgColor1 = savedBgColor;
+    }
+  }
+
+  Future<Uint8List> _exportLayeredPsd({
+    required int width,
+    required int height,
+    required List<PsLayer>? selectedLayers,
+    required bool selectedOnly,
+  }) async {
+    final layersToExport = selectedLayers ?? _layers;
+    final psdLayers = <PsdRasterLayer>[];
+    final background = await _renderDocumentToPngBytes(
+      overrideW: width,
+      overrideH: height,
+      overrideLayers: const [],
+      overrideBgMode: selectedOnly ? 'transparent' : _canvasBgMode,
+      includeGlobalColorGrade: false,
+    );
+    final backgroundPixels = await _rgbaFromPng(background);
+    final backgroundLayer = PsdRasterLayer.cropCanvas(
+      name: 'Background',
+      rgba: backgroundPixels,
+      canvasWidth: width,
+      canvasHeight: height,
+      visible: true,
+      opacity: 1,
+    );
+    if (backgroundLayer != null) psdLayers.add(backgroundLayer);
+
+    for (var index = 0; index < layersToExport.length; index++) {
+      final sourceLayer = layersToExport[index];
+      if (sourceLayer.type == 'group') continue;
+      final renderLayer = sourceLayer.copy()
+        ..visible = true
+        ..opacity = 1.0
+        ..blendModeId = 'normal'
+        ..clippedToBelow = false;
+      final layerPng = await _renderDocumentToPngBytes(
+        overrideW: width,
+        overrideH: height,
+        overrideLayers: [renderLayer],
+        overrideBgMode: 'transparent',
+        includeGlobalColorGrade: false,
+      );
+      final layerPixels = await _rgbaFromPng(layerPng);
+      final rasterLayer = PsdRasterLayer.cropCanvas(
+        name: sourceLayer.name,
+        rgba: layerPixels,
+        canvasWidth: width,
+        canvasHeight: height,
+        visible: sourceLayer.visible,
+        opacity: sourceLayer.opacity,
+        blendMode: sourceLayer.blendModeId,
+      );
+      if (rasterLayer != null) psdLayers.add(rasterLayer);
+      if (mounted) {
+        setState(() {
+          _busyProgress = 0.35 +
+              0.45 * ((index + 1) / math.max(1, layersToExport.length));
+          _statusText =
+              'Rasterizing PSD layer ${index + 1} / ${layersToExport.length}...';
+        });
+      }
+    }
+
+    final compositePng = await _renderDocumentToPngBytes(
+      overrideW: width,
+      overrideH: height,
+      overrideLayers: layersToExport,
+      overrideBgMode: selectedOnly ? 'transparent' : _canvasBgMode,
+      includeGlobalColorGrade: !selectedOnly,
+    );
+    final compositePixels = await _rgbaFromPng(compositePng);
+    return PsdExportService.encode(
+      width: width,
+      height: height,
+      layers: psdLayers.reversed.toList(growable: false),
+      compositeRgba: compositePixels,
+    );
+  }
+
+  Future<Uint8List> _rgbaFromPng(Uint8List pngBytes) async {
+    final codec = await ui.instantiateImageCodec(pngBytes);
+    try {
+      final frame = await codec.getNextFrame();
+      final image = frame.image;
+      try {
+        final data = await image.toByteData(
+          format: ui.ImageByteFormat.rawStraightRgba,
+        );
+        if (data == null) throw Exception('Could not decode exported PNG pixels.');
+        return data.buffer.asUint8List();
+      } finally {
+        image.dispose();
+      }
+    } finally {
+      codec.dispose();
     }
   }
 
@@ -14682,396 +14942,22 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     );
   }
 
-  /// Photoshop-style Foreground / Background Color Picker Dialog with 2D Spectrum Rectangle,
-  /// Hue bar, Hex (#RRGGBB) input, RGB sliders, and Quick Swatches!
+  /// Uses the shared color picker so Image Studio controls get the same eyedropper and window behavior.
   Future<void> _showPsColorPickerDialog({
     required String title,
     required Color initialColor,
     required ValueChanged<Color> onPicked,
   }) async {
-    HSVColor hsv = HSVColor.fromColor(initialColor);
-    Color current = initialColor;
-    final hexCtrl = TextEditingController(
-      text: ColorUtils.toHex(initialColor).toUpperCase(),
+    final chosen = await showStudioColorPickerDialog(
+      context,
+      initialColor: initialColor,
+      title: title,
     );
-    final rCtrl = TextEditingController(text: '${initialColor.red}');
-    final gCtrl = TextEditingController(text: '${initialColor.green}');
-    final bCtrl = TextEditingController(text: '${initialColor.blue}');
-
-    void syncFields(Color c) {
-      hexCtrl.text = ColorUtils.toHex(c).toUpperCase();
-      rCtrl.text = '${c.red}';
-      gCtrl.text = '${c.green}';
-      bCtrl.text = '${c.blue}';
-    }
-
-    const swatches = <Color>[
-      Color(0xFF000000),
-      Color(0xFFFFFFFF),
-      Color(0xFFEF4444),
-      Color(0xFFF97316),
-      Color(0xFFFACC15),
-      Color(0xFF22C55E),
-      Color(0xFF06B6D4),
-      Color(0xFF3B82F6),
-      Color(0xFF8B5CF6),
-      Color(0xFFEC4899),
-      Color(0xFF64748B),
-      Color(0xFF1E293B),
-    ];
-
-    final chosen = await showDialog<Color?>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDlg) {
-          final th = StudioTheme.current;
-          void updateFromHsv(HSVColor next) {
-            setDlg(() {
-              hsv = next;
-              current = hsv.toColor();
-              syncFields(current);
-            });
-          }
-
-          void updateFromRgbFields() {
-            final r = (int.tryParse(rCtrl.text.trim()) ?? current.red).clamp(0, 255);
-            final g = (int.tryParse(gCtrl.text.trim()) ?? current.green).clamp(0, 255);
-            final b = (int.tryParse(bCtrl.text.trim()) ?? current.blue).clamp(0, 255);
-            final c = Color.fromARGB(255, r, g, b);
-            setDlg(() {
-              current = c;
-              hsv = HSVColor.fromColor(c);
-              hexCtrl.text = ColorUtils.toHex(c).toUpperCase();
-            });
-          }
-
-          return AlertDialog(
-            backgroundColor: th.bgPanel,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-              side: BorderSide(color: th.borderStrong),
-            ),
-            title: Row(
-              children: [
-                const Icon(Icons.palette_rounded,
-                    size: 18, color: Color(0xFF22D3EE)),
-                const SizedBox(width: 8),
-                Text('Color Picker — $title',
-                    style: const TextStyle(fontSize: 13.5)),
-              ],
-            ),
-            content: SizedBox(
-              width: 340,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  // 2D Saturation / Brightness Spectrum Rectangle
-                  SizedBox(
-                    height: 175,
-                    child: LayoutBuilder(
-                      builder: (_, box) {
-                        void pickAt(Offset local) {
-                          final sat = (local.dx / box.maxWidth).clamp(0.0, 1.0);
-                          final val =
-                              (1.0 - (local.dy / box.maxHeight)).clamp(0.0, 1.0);
-                          updateFromHsv(
-                              hsv.withSaturation(sat).withValue(val));
-                        }
-
-                        final handleX = hsv.saturation * box.maxWidth;
-                        final handleY = (1.0 - hsv.value) * box.maxHeight;
-                        return GestureDetector(
-                          onPanStart: (d) => pickAt(d.localPosition),
-                          onPanUpdate: (d) => pickAt(d.localPosition),
-                          onTapDown: (d) => pickAt(d.localPosition),
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(8),
-                            child: Stack(
-                              children: [
-                                Positioned.fill(
-                                  child: Container(
-                                    color: HSVColor.fromAHSV(1, hsv.hue, 1, 1)
-                                        .toColor(),
-                                  ),
-                                ),
-                                Positioned.fill(
-                                  child: Container(
-                                    decoration: const BoxDecoration(
-                                      gradient: LinearGradient(
-                                        begin: Alignment.centerLeft,
-                                        end: Alignment.centerRight,
-                                        colors: [
-                                          Colors.white,
-                                          Colors.transparent,
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                                Positioned.fill(
-                                  child: Container(
-                                    decoration: const BoxDecoration(
-                                      gradient: LinearGradient(
-                                        begin: Alignment.topCenter,
-                                        end: Alignment.bottomCenter,
-                                        colors: [
-                                          Colors.transparent,
-                                          Colors.black,
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                                Positioned(
-                                  left: handleX - 8,
-                                  top: handleY - 8,
-                                  child: Container(
-                                    width: 16,
-                                    height: 16,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: current,
-                                      border: Border.all(
-                                          color: Colors.white, width: 2.2),
-                                      boxShadow: const [
-                                        BoxShadow(
-                                          color: Colors.black87,
-                                          blurRadius: 3,
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-
-                  // Hue Rainbow Bar
-                  SizedBox(
-                    height: 20,
-                    child: LayoutBuilder(
-                      builder: (_, box) {
-                        void pickHue(double dx) {
-                          final h = (dx / box.maxWidth).clamp(0.0, 1.0) * 360.0;
-                          updateFromHsv(hsv.withHue(h == 360.0 ? 359.9 : h));
-                        }
-
-                        final hx = (hsv.hue / 360.0) * box.maxWidth;
-                        return GestureDetector(
-                          onPanStart: (d) => pickHue(d.localPosition.dx),
-                          onPanUpdate: (d) => pickHue(d.localPosition.dx),
-                          onTapDown: (d) => pickHue(d.localPosition.dx),
-                          child: Stack(
-                            alignment: Alignment.centerLeft,
-                            children: [
-                              Container(
-                                height: 14,
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(7),
-                                  gradient: const LinearGradient(
-                                    colors: [
-                                      Color(0xFFFF0000),
-                                      Color(0xFFFFFF00),
-                                      Color(0xFF00FF00),
-                                      Color(0xFF00FFFF),
-                                      Color(0xFF0000FF),
-                                      Color(0xFFFF00FF),
-                                      Color(0xFFFF0000),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                              Positioned(
-                                left: (hx - 6.0)
-                                    .clamp(0.0,
-                                        math.max<double>(0.0, box.maxWidth - 12.0))
-                                    .toDouble(),
-                                child: Container(
-                                  width: 12,
-                                  height: 18,
-                                  decoration: BoxDecoration(
-                                    color: Colors.white,
-                                    borderRadius: BorderRadius.circular(4),
-                                    border: Border.all(
-                                        color: Colors.black, width: 1.5),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-
-                  // Old vs New Preview + Hex Code Input + RGB Inputs
-                  Row(
-                    children: [
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(6),
-                        child: Column(
-                          children: [
-                            Container(width: 44, height: 22, color: current),
-                            Container(
-                                width: 44, height: 18, color: initialColor),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        flex: 3,
-                        child: TextField(
-                          controller: hexCtrl,
-                          style: const TextStyle(
-                            fontSize: 11.5,
-                            fontFamily: 'Consolas',
-                            color: Colors.white,
-                          ),
-                          decoration: const InputDecoration(
-                            labelText: 'Hex Code',
-                            hintText: '#000000',
-                            isDense: true,
-                          ),
-                          onChanged: (raw) {
-                            final clean = raw.replaceAll('#', '').trim();
-                            if (clean.length == 6) {
-                              final parsed = int.tryParse('FF$clean', radix: 16);
-                              if (parsed != null) {
-                                final c = Color(parsed);
-                                setDlg(() {
-                                  current = c;
-                                  hsv = HSVColor.fromColor(c);
-                                  rCtrl.text = '${c.red}';
-                                  gCtrl.text = '${c.green}';
-                                  bCtrl.text = '${c.blue}';
-                                });
-                              }
-                            }
-                          },
-                          onSubmitted: (_) => Navigator.pop(ctx, current),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        flex: 1,
-                        child: TextField(
-                          controller: rCtrl,
-                          keyboardType: TextInputType.number,
-                          style: const TextStyle(
-                              fontSize: 10.5, fontFamily: 'Consolas'),
-                          decoration: const InputDecoration(
-                              labelText: 'R', isDense: true),
-                          onChanged: (_) => updateFromRgbFields(),
-                          onSubmitted: (_) {
-                            updateFromRgbFields();
-                            Navigator.pop(ctx, current);
-                          },
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                      Expanded(
-                        flex: 1,
-                        child: TextField(
-                          controller: gCtrl,
-                          keyboardType: TextInputType.number,
-                          style: const TextStyle(
-                              fontSize: 10.5, fontFamily: 'Consolas'),
-                          decoration: const InputDecoration(
-                              labelText: 'G', isDense: true),
-                          onChanged: (_) => updateFromRgbFields(),
-                          onSubmitted: (_) {
-                            updateFromRgbFields();
-                            Navigator.pop(ctx, current);
-                          },
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                      Expanded(
-                        flex: 1,
-                        child: TextField(
-                          controller: bCtrl,
-                          keyboardType: TextInputType.number,
-                          style: const TextStyle(
-                              fontSize: 10.5, fontFamily: 'Consolas'),
-                          decoration: const InputDecoration(
-                              labelText: 'B', isDense: true),
-                          onChanged: (_) => updateFromRgbFields(),
-                          onSubmitted: (_) {
-                            updateFromRgbFields();
-                            Navigator.pop(ctx, current);
-                          },
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-
-                  // Quick Color Swatches
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [
-                      for (final sw in swatches)
-                        InkWell(
-                          onTap: () => updateFromHsv(HSVColor.fromColor(sw)),
-                          borderRadius: BorderRadius.circular(5),
-                          child: Container(
-                            width: 22,
-                            height: 22,
-                            decoration: BoxDecoration(
-                              color: sw,
-                              borderRadius: BorderRadius.circular(5),
-                              border: Border.all(
-                                color: current.value == sw.value
-                                    ? const Color(0xFF22D3EE)
-                                    : Colors.white38,
-                                width: current.value == sw.value ? 2.0 : 1.0,
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, null),
-                child: const Text('Cancel'),
-              ),
-              ElevatedButton(
-                onPressed: () => Navigator.pop(ctx, current),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: _proAccent,
-                  foregroundColor: Colors.white,
-                ),
-                child: const Text('Apply Color',
-                    style: TextStyle(fontWeight: FontWeight.bold)),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-
-    hexCtrl.dispose();
-    rCtrl.dispose();
-    gCtrl.dispose();
-    bCtrl.dispose();
     if (chosen != null && mounted) {
       onPicked(chosen);
       _studioFocusNode.requestFocus();
     }
   }
-
   void _onCanvasTapUp(TapUpDetails d) {
     if (_layersPanelFocused) setState(() => _layersPanelFocused = false);
     final docPt = _screenToDoc(d.localPosition);

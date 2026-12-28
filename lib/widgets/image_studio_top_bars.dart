@@ -2749,8 +2749,12 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
       throw Exception(
           'Could not decode rendered PDF page ${pg.pdfPageNumber}.');
     }
-    final w = decoded.width.clamp(128, 4096).toInt();
-    final h = decoded.height.clamp(128, 4096).toInt();
+    final scale = math.min(
+      1.0,
+      4096 / math.max(decoded.width, decoded.height),
+    );
+    final w = math.max(1, (decoded.width * scale).round());
+    final h = math.max(1, (decoded.height * scale).round());
     pg.width = w;
     pg.height = h;
     final baseLayer = PsLayer(
@@ -2765,8 +2769,62 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
       originalImagePath: pg.basePngPath,
       decodedImage: decoded,
     );
-    pg.layers = [baseLayer];
-    pg.selectedLayerId = baseLayer.id;
+    final editableTextLayers = <PsLayer>[];
+    final content = pg.extractedTextContent;
+    if (content != null && content.lines.isNotEmpty) {
+      final scaleX = w / math.max(1.0, content.pageSize.width);
+      final scaleY = h / math.max(1.0, content.pageSize.height);
+      final fontPaths = <String, String>{
+        for (final font in _getAvailableSystemAndAppFonts())
+          font.name.toLowerCase(): font.path,
+      };
+      for (var i = 0; i < content.lines.length; i++) {
+        final line = content.lines[i];
+        final fontName = line.fontName.isEmpty ? 'Segoe UI' : line.fontName;
+        final normalizedFontName =
+            fontName.replaceFirst(RegExp(r'^[A-Z]{6}\+'), '').toLowerCase();
+        final fontPath = fontPaths[normalizedFontName];
+        final loadedFontFamily = fontPath == null
+            ? null
+            : await _loadFontFamilyFromFile(fontPath);
+        final bounds = PdfTextImportService.scaleBoundsToRaster(
+          content: PdfPageTextContent(
+            pageIndex: content.pageIndex,
+            pageSize: content.pageSize,
+            lines: [line],
+          ),
+          rasterWidth: w,
+          rasterHeight: h,
+        ).firstOrNull;
+        if (bounds == null || bounds.isEmpty) continue;
+        editableTextLayers.add(
+          PsLayer(
+            id: 'pdf_text_p${pg.pdfPageNumber}_${i}_${DateTime.now().microsecondsSinceEpoch}',
+            name: 'PDF Text ${i + 1}',
+            type: 'text',
+            x: bounds.center.dx,
+            y: bounds.center.dy,
+            width: bounds.width,
+            height: bounds.height,
+            text: line.text,
+            fontSize: (line.fontSize * (scaleX + scaleY) / 2)
+                .clamp(4.0, 512.0)
+                .toDouble(),
+            fontFamily: loadedFontFamily ?? fontName,
+            fontDisplayName: fontName,
+            fontPath: fontPath,
+            fontWeightVal: line.isBold ? 700 : 400,
+            isBold: line.isBold,
+            isItalic: line.isItalic,
+            textAlign: TextAlign.left,
+            textColor: const Color(0xFF000000),
+          ),
+        );
+      }
+    }
+    pg.layers = [baseLayer, ...editableTextLayers];
+    pg.selectedLayerId =
+        editableTextLayers.isNotEmpty ? editableTextLayers.last.id : baseLayer.id;
     pg.canvasBgMode = 'solid';
     pg.canvasBgColor1 = const Color(0xFFFFFFFF);
     pg.isInitialized = true;
@@ -3014,14 +3072,10 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
     );
   }
 
-  /// Exports either ALL pages of the open Multi-Page PDF (with every seal/text/annotation baked)
-  /// OR the current single canvas into a standards-compliant PDF 1.4 file!
+  /// Exports all open PDF pages, preserving editable text as vector content.
   Future<void> _exportDocumentToPdf() async {
     if (_isBusy) return;
     final bool isMulti = _pdfPages.isNotEmpty;
-    if (isMulti) {
-      _snapshotActivePdfPage();
-    }
 
     final baseName = isMulti && _activePdfSourcePath != null
         ? '${p.basenameWithoutExtension(_activePdfSourcePath!)}_edited.pdf'
@@ -3042,109 +3096,32 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
       _isBusy = true;
       _busyProgress = 0.08;
       _statusText = isMulti
-          ? 'Exporting ${_pdfPages.length}-page edited PDF...'
-          : 'Exporting Print-Ready PDF ($_docWidth×$_docHeight)...';
+          ? 'Exporting ${_pdfPages.length}-page editable PDF...'
+          : 'Exporting editable PDF ($_docWidth×$_docHeight)...';
     });
 
-    final tmpDir = await Directory.systemTemp.createTemp('fsp_pdf_export_');
-    final savedDocW = _docWidth;
-    final savedDocH = _docHeight;
-    final savedBgMode = _canvasBgMode;
-    final savedBgCol1 = _canvasBgColor1;
-
     try {
-      final jpegPages = <({Uint8List jpegBytes, int width, int height})>[];
-
-      if (isMulti) {
-        final total = _pdfPages.length;
-        for (int i = 0; i < total; i++) {
-          final pg = _pdfPages[i];
-          _set(() {
-            _busyProgress = (0.10 + (i / math.max(1, total)) * 0.80)
-                .clamp(0.10, 0.92)
-                .toDouble();
-            _statusText =
-                'Flattening & encoding PDF page ${i + 1} / $total (Page #${pg.pdfPageNumber})...';
-          });
-          await _ensurePdfPageInitialized(pg);
-
-          // Temporarily align doc dimensions & white background so mixed portrait/landscape pages never stretch
-          _docWidth = pg.width;
-          _docHeight = pg.height;
-          _canvasBgMode =
-              pg.canvasBgMode == 'transparent' ? 'solid' : pg.canvasBgMode;
-          _canvasBgColor1 = pg.canvasBgColor1;
-
-          final pngBytes = await _renderDocumentToPngBytes(
-            overrideW: pg.width,
-            overrideH: pg.height,
-            overrideLayers: pg.layers,
-            overrideBgMode: _canvasBgMode,
-          );
-          final tmpPng = p.join(tmpDir.path, 'exp_$i.png');
-          final tmpJpg = p.join(tmpDir.path, 'exp_$i.jpg');
-          await File(tmpPng).writeAsBytes(pngBytes, flush: true);
-
-          final encRes = await Process.run(
-            FFmpegService.ffmpegPath,
-            ['-y', '-i', tmpPng, '-q:v', '2', tmpJpg],
-          );
-          if (encRes.exitCode != 0 || !File(tmpJpg).existsSync()) {
-            throw Exception(
-                'FFmpeg could not encode JPEG for PDF page ${pg.pdfPageNumber}.');
-          }
-          final jpgBytes = await File(tmpJpg).readAsBytes();
-          jpegPages.add((
-            jpegBytes: jpgBytes,
-            width: pg.width,
-            height: pg.height,
-          ));
-        }
-      } else {
-        final pngBytes = await _renderDocumentToPngBytes(
-          overrideBgMode:
-              _canvasBgMode == 'transparent' ? 'solid' : _canvasBgMode,
-        );
-        final tmpPng = p.join(tmpDir.path, 'exp_single.png');
-        final tmpJpg = p.join(tmpDir.path, 'exp_single.jpg');
-        await File(tmpPng).writeAsBytes(pngBytes, flush: true);
-        final encRes = await Process.run(
-          FFmpegService.ffmpegPath,
-          ['-y', '-i', tmpPng, '-q:v', '2', tmpJpg],
-        );
-        if (encRes.exitCode != 0 || !File(tmpJpg).existsSync()) {
-          throw Exception('Could not encode JPEG stream for PDF.');
-        }
-        final jpgBytes = await File(tmpJpg).readAsBytes();
-        jpegPages.add((
-          jpegBytes: jpgBytes,
+      final pdfBytes = await _exportLayeredPdf(
+        config: PsExportConfig(
+          format: 'pdf',
+          qualityPreset: 'maximum',
+          qualityValue: 100,
           width: _docWidth,
           height: _docHeight,
-        ));
-      }
-
-      _set(() {
-        _busyProgress = 0.95;
-        _statusText = 'Writing final PDF (${jpegPages.length} pages)...';
-      });
-      final pdfBytes = WindowsPdfService.buildMultiPagePdfFromJpegs(jpegPages);
+          selectedLayerOnly: false,
+          pdfExportAllPages: isMulti,
+        ),
+        selectedLayers: null,
+      );
       await File(outPath).writeAsBytes(pdfBytes, flush: true);
 
       widget.onImageExported(outPath);
       _setStatus(
-        'Exported ${jpegPages.length}-page PDF: ${p.basename(outPath)} (${(pdfBytes.length / 1024).toStringAsFixed(0)} KB)',
+        'Exported ${isMulti ? _pdfPages.length : 1}-page editable PDF: ${p.basename(outPath)} (${(pdfBytes.length / 1024).toStringAsFixed(0)} KB)',
       );
     } catch (e) {
       _setStatus('PDF Export Error: $e');
     } finally {
-      // Always restore active canvas dimensions & background
-      _docWidth = savedDocW;
-      _docHeight = savedDocH;
-      _canvasBgMode = savedBgMode;
-      _canvasBgColor1 = savedBgCol1;
-      try {
-        if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
-      } catch (_) {}
       if (mounted) _set(() => _isBusy = false);
     }
   }
@@ -3210,6 +3187,43 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
         throw Exception('No valid pages were rendered from "${p.basename(pdfPath)}".');
       }
 
+      Map<int, PdfPageTextContent> extractedText = const {};
+      String? extractionWarning;
+      try {
+        extractedText = await PdfTextImportService.extractPages(
+          pdfPath: pdfPath,
+          pageIndices: config.selectedZeroBasedPages,
+        );
+      } catch (error) {
+        extractionWarning = error.toString();
+      }
+      for (final page in renderedPages) {
+        final textContent = extractedText[page.zeroBasedIndex];
+        if (textContent == null || textContent.lines.isEmpty) continue;
+        try {
+          final sourceBytes = await File(page.pngPath).readAsBytes();
+          final textBounds = PdfTextImportService.scaleBoundsToRaster(
+            content: textContent,
+            rasterWidth: page.width,
+            rasterHeight: page.height,
+          );
+          final cleanedBytes = await PdfTextImportService.maskTextFromRaster(
+            pngBytes: sourceBytes,
+            width: page.width,
+            height: page.height,
+            textBounds: textBounds,
+          );
+          final cleanedPath = p.join(
+            renderDir.path,
+            'page_${page.pageNumber}_background.png',
+          );
+          await File(cleanedPath).writeAsBytes(cleanedBytes, flush: true);
+        } catch (error) {
+          extractedText.remove(page.zeroBasedIndex);
+          extractionWarning = error.toString();
+        }
+      }
+
       // Clean up any previous PDF temp folder
       final oldDir = _pdfTempRenderDir;
       _pdfTempRenderDir = renderDir.path;
@@ -3227,11 +3241,18 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
             pdfPageNumber: rp.pageNumber,
             width: rp.width > 0 ? rp.width : 1654,
             height: rp.height > 0 ? rp.height : 2339,
-            basePngPath: rp.pngPath,
+            basePngPath: extractedText[rp.zeroBasedIndex]?.lines.isNotEmpty ==
+                    true
+                ? p.join(
+                    renderDir.path,
+                    'page_${rp.pageNumber}_background.png',
+                  )
+                : rp.pngPath,
             layers: const [],
             canvasBgMode: 'solid',
             canvasBgColor1: const Color(0xFFFFFFFF),
             isInitialized: false,
+            extractedTextContent: extractedText[rp.zeroBasedIndex],
           ),
       ];
 
@@ -3270,6 +3291,17 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
         _autoFitPending = true;
         _statusText =
             'Opened PDF "${p.basename(pdfPath)}" (${nextDocs.length} ${nextDocs.length == 1 ? "page" : "pages"} @ ${config.dpi} DPI) — Page ${first.pdfPageNumber} ready to edit!';
+        if (extractionWarning != null) {
+          _statusText =
+              'Some PDF text could not be separated; affected pages were imported as raster layers.';
+        } else if (nextDocs.any(
+          (page) =>
+              page.extractedTextContent != null &&
+              page.extractedTextContent!.lines.isEmpty,
+        )) {
+          _statusText =
+              'Opened PDF. Scanned/image-only pages were imported as raster layers.';
+        }
       });
       _invalidateArtworkCache(scheduleBake: true);
       WidgetsBinding.instance.addPostFrameCallback((_) {

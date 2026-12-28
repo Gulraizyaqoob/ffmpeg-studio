@@ -34,6 +34,7 @@ class _PsPdfPageDoc {
   String canvasBgMode;
   Color canvasBgColor1;
   bool isInitialized;
+  PdfPageTextContent? extractedTextContent;
 
   _PsPdfPageDoc({
     required this.pdfPageNumber,
@@ -45,6 +46,7 @@ class _PsPdfPageDoc {
     this.canvasBgMode = 'solid',
     this.canvasBgColor1 = const Color(0xFFFFFFFF),
     this.isInitialized = false,
+    this.extractedTextContent,
   });
 
   /// True when the user has added extra layers (seals, text, shapes, signatures) on this page.
