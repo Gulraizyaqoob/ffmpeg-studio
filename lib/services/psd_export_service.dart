@@ -100,26 +100,29 @@ class PsdExportService {
       }
     }
 
-    final layerInfo = BytesBuilder(copy: false);
-    _writeInt16(layerInfo, -layers.length);
-    for (final layer in layers) {
-      _writeLayerRecord(layerInfo, layer);
-    }
-    for (final layer in layers) {
-      for (final channel in const [3, 0, 1, 2]) {
-        final pixels = _channelBytes(layer.rgba, channel);
-        _writeUint16(layerInfo, 0);
-        layerInfo.add(pixels);
+    final layerAndMask = BytesBuilder(copy: false);
+    if (layers.isNotEmpty) {
+      final layerInfo = BytesBuilder(copy: false);
+      _writeInt16(layerInfo, -layers.length);
+      for (final layer in layers) {
+        _writeLayerRecord(layerInfo, layer);
       }
-    }
-    if (layerInfo.length.isOdd) layerInfo.addByte(0);
-    final layerInfoBytes = layerInfo.takeBytes();
+      for (final layer in layers) {
+        for (final channel in const [3, 0, 1, 2]) {
+          final pixels = _channelBytes(layer.rgba, channel);
+          _writeUint16(layerInfo, 0);
+          layerInfo.add(pixels);
+        }
+      }
+      if (layerInfo.length.isOdd) layerInfo.addByte(0);
+      final layerInfoBytes = layerInfo.takeBytes();
 
-    final layerAndMask = BytesBuilder(copy: false)
-      ..add(_uint32Bytes(layerInfoBytes.length + 8))
-      ..add(_uint32Bytes(layerInfoBytes.length))
-      ..add(layerInfoBytes)
-      ..add(_uint32Bytes(0));
+      layerAndMask
+        ..add(_uint32Bytes(layerInfoBytes.length))
+        ..add(layerInfoBytes)
+        ..add(_uint32Bytes(0)); // Global layer mask info
+    }
+    final layerAndMaskBytes = layerAndMask.takeBytes();
 
     final output = BytesBuilder(copy: false)
       ..add(const [0x38, 0x42, 0x50, 0x53]) // 8BPS
@@ -132,8 +135,8 @@ class PsdExportService {
       ..add(_uint16Bytes(3))
       ..add(_uint32Bytes(0)) // Color mode data
       ..add(_uint32Bytes(0)) // Image resources
-      ..add(_uint32Bytes(layerAndMask.length))
-      ..add(layerAndMask.takeBytes())
+      ..add(_uint32Bytes(layerAndMaskBytes.length))
+      ..add(layerAndMaskBytes)
       ..add(_uint16Bytes(0)); // Composite image data uses raw compression.
     for (final channel in const [0, 1, 2, 3]) {
       output.add(_channelBytes(compositeRgba, channel));
@@ -170,12 +173,16 @@ class PsdExportService {
       extra.addByte(0);
     }
     final unicodeName = _utf16BigEndian(layer.name);
+    final unicodePadding = unicodeName.length % 4 == 0 ? 0 : 2;
     final unicodeBlock = BytesBuilder(copy: false)
       ..add(const [0x38, 0x42, 0x49, 0x4D]) // 8BIM
       ..add(const [0x6C, 0x75, 0x6E, 0x69]) // luni
-      ..add(_uint32Bytes(unicodeName.length + 4))
+      ..add(_uint32Bytes(unicodeName.length + 4 + unicodePadding))
       ..add(_uint32Bytes(layer.name.codeUnits.length))
       ..add(unicodeName);
+    if (unicodePadding > 0) {
+      unicodeBlock.add(const [0, 0]);
+    }
     extra.add(unicodeBlock.takeBytes());
     final extraBytes = extra.takeBytes();
     _writeUint32(output, extraBytes.length);
