@@ -509,7 +509,6 @@ class _AutoDocumentaryFromUrlPanelState
               min: min,
               max: max,
               onChanged: _running || widget.isProcessing ? null : onChanged,
-              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
             ),
           ),
         ],
