@@ -10,6 +10,29 @@ import 'auto_doc_workspace.dart';
 import 'documentary_studio_service.dart';
 import 'ffmpeg_service.dart';
 import 'multi_source_stock_router.dart';
+import 'piper_tts_service.dart';
+
+enum AutoDocumentaryInputMode {
+  url,
+  script,
+  voiceover,
+}
+
+class AutoDocumentaryLanguageOption {
+  final String name;
+  final String group;
+  final String whisperCode;
+  final String edgeVoiceId;
+  final String subtitleLangs;
+
+  const AutoDocumentaryLanguageOption({
+    required this.name,
+    required this.group,
+    required this.whisperCode,
+    required this.edgeVoiceId,
+    required this.subtitleLangs,
+  });
+}
 
 class AutoDocumentaryScene {
   final int sceneNumber;
@@ -48,15 +71,373 @@ class AutoDocumentaryResult {
 }
 
 class AutoDocumentaryOrchestrator {
+  static const List<AutoDocumentaryLanguageOption> languageOptions = [
+    // Featured
+    AutoDocumentaryLanguageOption(
+      name: 'English',
+      group: 'Featured',
+      whisperCode: 'en',
+      edgeVoiceId: 'en-US-AndrewNeural',
+      subtitleLangs: 'en,en-US,en-GB',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Urdu',
+      group: 'Featured',
+      whisperCode: 'ur',
+      edgeVoiceId: 'ur-PK-AsadNeural',
+      subtitleLangs: 'ur,ur-PK',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Hindi',
+      group: 'Featured',
+      whisperCode: 'hi',
+      edgeVoiceId: 'hi-IN-MadhurNeural',
+      subtitleLangs: 'hi,hi-IN',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Italian',
+      group: 'Featured',
+      whisperCode: 'it',
+      edgeVoiceId: 'it-IT-DiegoNeural',
+      subtitleLangs: 'it,it-IT',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'German',
+      group: 'Featured',
+      whisperCode: 'de',
+      edgeVoiceId: 'de-DE-ConradNeural',
+      subtitleLangs: 'de,de-DE',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Polish',
+      group: 'Featured',
+      whisperCode: 'pl',
+      edgeVoiceId: 'pl-PL-MarekNeural',
+      subtitleLangs: 'pl,pl-PL',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Turkish',
+      group: 'Featured',
+      whisperCode: 'tr',
+      edgeVoiceId: 'tr-TR-AhmetNeural',
+      subtitleLangs: 'tr,tr-TR',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Persian',
+      group: 'Featured',
+      whisperCode: 'fa',
+      edgeVoiceId: 'fa-IR-FaridNeural',
+      subtitleLangs: 'fa,fa-IR',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Arabic',
+      group: 'Featured',
+      whisperCode: 'ar',
+      edgeVoiceId: 'ar-SA-HamedNeural',
+      subtitleLangs: 'ar,ar-SA,ar-EG',
+    ),
+    // European
+    AutoDocumentaryLanguageOption(
+      name: 'Spanish',
+      group: 'European',
+      whisperCode: 'es',
+      edgeVoiceId: 'es-ES-AlvaroNeural',
+      subtitleLangs: 'es,es-ES,es-MX',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'French',
+      group: 'European',
+      whisperCode: 'fr',
+      edgeVoiceId: 'fr-FR-HenriNeural',
+      subtitleLangs: 'fr,fr-FR',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Portuguese (Brazil)',
+      group: 'European',
+      whisperCode: 'pt',
+      edgeVoiceId: 'pt-BR-AntonioNeural',
+      subtitleLangs: 'pt,pt-BR,pt-PT',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Portuguese (Portugal)',
+      group: 'European',
+      whisperCode: 'pt',
+      edgeVoiceId: 'pt-PT-DuarteNeural',
+      subtitleLangs: 'pt-PT,pt',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Russian',
+      group: 'European',
+      whisperCode: 'ru',
+      edgeVoiceId: 'ru-RU-DmitryNeural',
+      subtitleLangs: 'ru,ru-RU',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Dutch',
+      group: 'European',
+      whisperCode: 'nl',
+      edgeVoiceId: 'nl-NL-MaartenNeural',
+      subtitleLangs: 'nl,nl-NL',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Swedish',
+      group: 'European',
+      whisperCode: 'sv',
+      edgeVoiceId: 'sv-SE-MattiasNeural',
+      subtitleLangs: 'sv,sv-SE',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Norwegian',
+      group: 'European',
+      whisperCode: 'no',
+      edgeVoiceId: 'nb-NO-FinnNeural',
+      subtitleLangs: 'no,nb,nb-NO',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Danish',
+      group: 'European',
+      whisperCode: 'da',
+      edgeVoiceId: 'da-DK-JeppeNeural',
+      subtitleLangs: 'da,da-DK',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Finnish',
+      group: 'European',
+      whisperCode: 'fi',
+      edgeVoiceId: 'fi-FI-HarriNeural',
+      subtitleLangs: 'fi,fi-FI',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Greek',
+      group: 'European',
+      whisperCode: 'el',
+      edgeVoiceId: 'el-GR-NestorasNeural',
+      subtitleLangs: 'el,el-GR',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Czech',
+      group: 'European',
+      whisperCode: 'cs',
+      edgeVoiceId: 'cs-CZ-AntoninNeural',
+      subtitleLangs: 'cs,cs-CZ',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Romanian',
+      group: 'European',
+      whisperCode: 'ro',
+      edgeVoiceId: 'ro-RO-EmilNeural',
+      subtitleLangs: 'ro,ro-RO',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Hungarian',
+      group: 'European',
+      whisperCode: 'hu',
+      edgeVoiceId: 'hu-HU-TamasNeural',
+      subtitleLangs: 'hu,hu-HU',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Ukrainian',
+      group: 'European',
+      whisperCode: 'uk',
+      edgeVoiceId: 'uk-UA-OstapNeural',
+      subtitleLangs: 'uk,uk-UA',
+    ),
+    // South & West Asia
+    AutoDocumentaryLanguageOption(
+      name: 'Bengali',
+      group: 'South & West Asia',
+      whisperCode: 'bn',
+      edgeVoiceId: 'bn-IN-BashkarNeural',
+      subtitleLangs: 'bn,bn-IN,bn-BD',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Tamil',
+      group: 'South & West Asia',
+      whisperCode: 'ta',
+      edgeVoiceId: 'ta-IN-ValluvarNeural',
+      subtitleLangs: 'ta,ta-IN',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Telugu',
+      group: 'South & West Asia',
+      whisperCode: 'te',
+      edgeVoiceId: 'te-IN-MohanNeural',
+      subtitleLangs: 'te,te-IN',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Pashto',
+      group: 'South & West Asia',
+      whisperCode: 'ps',
+      edgeVoiceId: 'ps-AF-GulNawazNeural',
+      subtitleLangs: 'ps,ps-AF',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Hebrew',
+      group: 'South & West Asia',
+      whisperCode: 'he',
+      edgeVoiceId: 'he-IL-AvriNeural',
+      subtitleLangs: 'he,he-IL',
+    ),
+    // East & Southeast Asia
+    AutoDocumentaryLanguageOption(
+      name: 'Chinese (Mandarin)',
+      group: 'East & Southeast Asia',
+      whisperCode: 'zh',
+      edgeVoiceId: 'zh-CN-YunxiNeural',
+      subtitleLangs: 'zh,zh-CN,zh-Hans',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Japanese',
+      group: 'East & Southeast Asia',
+      whisperCode: 'ja',
+      edgeVoiceId: 'ja-JP-KeitaNeural',
+      subtitleLangs: 'ja,ja-JP',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Korean',
+      group: 'East & Southeast Asia',
+      whisperCode: 'ko',
+      edgeVoiceId: 'ko-KR-InJoonNeural',
+      subtitleLangs: 'ko,ko-KR',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Indonesian',
+      group: 'East & Southeast Asia',
+      whisperCode: 'id',
+      edgeVoiceId: 'id-ID-ArdiNeural',
+      subtitleLangs: 'id,id-ID',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Malay',
+      group: 'East & Southeast Asia',
+      whisperCode: 'ms',
+      edgeVoiceId: 'ms-MY-OsmanNeural',
+      subtitleLangs: 'ms,ms-MY',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Vietnamese',
+      group: 'East & Southeast Asia',
+      whisperCode: 'vi',
+      edgeVoiceId: 'vi-VN-NamMinhNeural',
+      subtitleLangs: 'vi,vi-VN',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Thai',
+      group: 'East & Southeast Asia',
+      whisperCode: 'th',
+      edgeVoiceId: 'th-TH-NiwatNeural',
+      subtitleLangs: 'th,th-TH',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Filipino',
+      group: 'East & Southeast Asia',
+      whisperCode: 'tl',
+      edgeVoiceId: 'fil-PH-AngeloNeural',
+      subtitleLangs: 'fil,tl,fil-PH',
+    ),
+    // Africa
+    AutoDocumentaryLanguageOption(
+      name: 'Swahili',
+      group: 'Africa',
+      whisperCode: 'sw',
+      edgeVoiceId: 'sw-KE-RafikiNeural',
+      subtitleLangs: 'sw,sw-KE',
+    ),
+    AutoDocumentaryLanguageOption(
+      name: 'Afrikaans',
+      group: 'Africa',
+      whisperCode: 'af',
+      edgeVoiceId: 'af-ZA-WillemNeural',
+      subtitleLangs: 'af,af-ZA',
+    ),
+  ];
+
+  static List<String> get supportedLanguages =>
+      languageOptions.map((option) => option.name).toList(growable: false);
+
+  static AutoDocumentaryLanguageOption languageOptionFor(String language) {
+    final normalized = language.trim().toLowerCase();
+    for (final option in languageOptions) {
+      if (option.name.toLowerCase() == normalized ||
+          option.whisperCode.toLowerCase() == normalized) {
+        return option;
+      }
+    }
+    return languageOptions.first;
+  }
+
+  static bool isKokoroAllowedForLanguage(String language) =>
+      languageOptionFor(language).whisperCode == 'en';
+
+  static bool isEdgeDefaultLanguage(String language) =>
+      !isKokoroAllowedForLanguage(language);
+
+  static String defaultVoiceEngineForLanguage(String language) => 'edge';
+
+  static String whisperLanguageCode(String language) =>
+      languageOptionFor(language).whisperCode;
+
+  static String edgeVoiceForLanguage(String language) =>
+      languageOptionFor(language).edgeVoiceId;
+
+  static String subtitleLangsForLanguage(String language) =>
+      languageOptionFor(language).subtitleLangs;
+
+  static String resolveEffectiveVoiceEngine({
+    required String requestedEngine,
+    required String language,
+  }) {
+    final normalized = requestedEngine.trim().toLowerCase();
+    if (normalized == 'kokoro') {
+      if (!isKokoroAllowedForLanguage(language)) {
+        throw UnsupportedError(
+          'Kokoro TTS is strictly for English. Use Edge TTS, Piper TTS, or upload a voiceover for $language.',
+        );
+      }
+      return 'kokoro';
+    }
+    if (normalized == 'piper') return 'piper';
+    return 'edge';
+  }
+
   final String whisperModel;
+  final String language;
+  final String voiceEngine;
+  final String piperVoiceId;
+  final double piperLengthScale;
+  final double piperNoiseScale;
+  final double piperSentenceSilence;
+  final Future<String> Function(
+    String text,
+    String outputDir,
+    void Function(String message, double progress) onProgress,
+  )? kokoroSynthesizer;
   final void Function(String message, double progress)? onProgress;
 
   const AutoDocumentaryOrchestrator({
     required this.whisperModel,
+    this.language = 'English',
+    this.voiceEngine = 'edge',
+    this.piperVoiceId = 'en_US-lessac-medium',
+    this.piperLengthScale = 1.0,
+    this.piperNoiseScale = 0.667,
+    this.piperSentenceSilence = 0.2,
+    this.kokoroSynthesizer,
     this.onProgress,
   });
 
-  Future<AutoDocumentaryResult> generate(String rawUrl) async {
+  Future<AutoDocumentaryResult> generate(
+    String input, {
+    AutoDocumentaryInputMode mode = AutoDocumentaryInputMode.url,
+  }) async {
+    return switch (mode) {
+      AutoDocumentaryInputMode.url => _generateFromUrl(input),
+      AutoDocumentaryInputMode.script => _generateFromScript(input),
+      AutoDocumentaryInputMode.voiceover => _generateFromVoiceover(input),
+    };
+  }
+
+  Future<AutoDocumentaryResult> _generateFromUrl(String rawUrl) async {
     final url = rawUrl.trim();
     final uri = Uri.tryParse(url);
     if (uri == null ||
@@ -66,7 +447,7 @@ class AutoDocumentaryOrchestrator {
     }
 
     final workspace = await AutoDocWorkspace.create();
-    _report('Downloading English captions only...', 0.03);
+    _report('Downloading $language captions only...', 0.03);
     final transcript = await _extractTranscript(url, workspace);
     final chunks = _splitIntoWordChunks(transcript, minWords: 350, maxWords: 400);
 
@@ -99,22 +480,148 @@ class AutoDocumentaryOrchestrator {
     final scriptFile = File(p.join(workspace.scriptsPath, 'rewritten_script.txt'));
     await scriptFile.writeAsString(rewrittenScript, encoding: utf8, flush: true);
 
-    _report('Generating voiceover chunks...', 0.40);
-    final chunkPaths = <String>[];
-    for (int i = 0; i < rewrittenChunks.length; i++) {
-      final generatedPath = await AiToolsService.generateEdgeVoiceover(
-        text: rewrittenChunks[i],
-        voiceId: 'en-US-AndrewNeural',
-        outputDir: workspace.voiceoverPath,
-        onProgress: (message, progress) => _report(
-          'Chunk ${i + 1}/${rewrittenChunks.length}: $message',
-          0.40 +
-              ((i + (progress.clamp(0.0, 1.0))) / rewrittenChunks.length) * 0.22,
-        ),
+    final voiceoverPath = await _synthesizeVoiceover(
+      rewrittenChunks,
+      workspace,
+    );
+    return _alignAndBuild(
+      workspace: workspace,
+      voiceoverPath: voiceoverPath,
+      scriptFilePath: scriptFile.path,
+    );
+  }
+
+  Future<AutoDocumentaryResult> _generateFromScript(String rawScript) async {
+    final script = rawScript.trim();
+    if (script.isEmpty) {
+      throw ArgumentError('Paste a full narration script to begin.');
+    }
+
+    final workspace = await AutoDocWorkspace.create();
+    final scriptFile = File(p.join(workspace.scriptsPath, 'rewritten_script.txt'));
+    await scriptFile.writeAsString(script, encoding: utf8, flush: true);
+
+    final chunks = _splitIntoWordChunks(script, minWords: 200, maxWords: 380);
+    final voiceoverPath = await _synthesizeVoiceover(
+      chunks,
+      workspace,
+      progressStart: 0.05,
+      progressSpan: 0.55,
+    );
+    return _alignAndBuild(
+      workspace: workspace,
+      voiceoverPath: voiceoverPath,
+      scriptFilePath: scriptFile.path,
+    );
+  }
+
+  Future<AutoDocumentaryResult> _generateFromVoiceover(
+    String rawVoiceoverPath,
+  ) async {
+    final sourcePath = rawVoiceoverPath.trim();
+    if (sourcePath.isEmpty) {
+      throw ArgumentError('Select a voiceover audio file to begin.');
+    }
+    final sourceFile = File(sourcePath);
+    if (!await sourceFile.exists()) {
+      throw FileSystemException('Selected voiceover audio file was not found.', sourcePath);
+    }
+
+    final workspace = await AutoDocWorkspace.create();
+    _report('Preparing uploaded voiceover (skipping TTS)...', 0.08);
+    final voiceoverPath =
+        p.join(workspace.voiceoverPath, 'final_voiceover.wav');
+    await _runProcess(FFmpegService.ffmpegPath, [
+      '-y',
+      '-i',
+      sourceFile.path,
+      '-ar',
+      '48000',
+      '-ac',
+      '2',
+      '-c:a',
+      'pcm_s16le',
+      voiceoverPath,
+    ]);
+    final prepared = File(voiceoverPath);
+    if (!await prepared.exists() || await prepared.length() < 1000) {
+      throw FileSystemException(
+        'Could not prepare the uploaded voiceover audio.',
+        voiceoverPath,
       );
+    }
+
+    return _alignAndBuild(
+      workspace: workspace,
+      voiceoverPath: voiceoverPath,
+      scriptFilePath: null,
+    );
+  }
+
+  Future<String> _synthesizeVoiceover(
+    List<String> chunks,
+    AutoDocWorkspace workspace, {
+    double progressStart = 0.40,
+    double progressSpan = 0.22,
+  }) async {
+    final effectiveEngine = resolveEffectiveVoiceEngine(
+      requestedEngine: voiceEngine,
+      language: language,
+    );
+    final edgeVoiceId = edgeVoiceForLanguage(language);
+    _report('Generating voiceover chunks ($effectiveEngine, $language)...', progressStart);
+
+    final chunkPaths = <String>[];
+    for (int i = 0; i < chunks.length; i++) {
+      final progress = (String message, double progress) => _report(
+            'Chunk ${i + 1}/${chunks.length}: $message',
+            progressStart +
+                ((i + progress.clamp(0.0, 1.0)) / chunks.length) * progressSpan,
+          );
+      final String generatedPath;
+      final String extension;
+      if (effectiveEngine == 'kokoro') {
+        if (!isKokoroAllowedForLanguage(language)) {
+          throw UnsupportedError(
+            'Kokoro TTS is blocked for $language. Use Edge TTS or upload a voiceover.',
+          );
+        }
+        if (kokoroSynthesizer == null) {
+          throw UnsupportedError(
+            'Kokoro TTS is not configured in this build. Use Edge TTS or Piper Offline TTS.',
+          );
+        }
+        generatedPath = await kokoroSynthesizer!(
+          chunks[i],
+          workspace.voiceoverPath,
+          progress,
+        );
+        extension = p.extension(generatedPath).replaceFirst('.', '').isEmpty
+            ? 'wav'
+            : p.extension(generatedPath).replaceFirst('.', '');
+      } else if (effectiveEngine == 'piper') {
+        generatedPath = await PiperTtsService.synthesize(
+          text: chunks[i],
+          voiceId: piperVoiceId,
+          outputDir: workspace.voiceoverPath,
+          lengthScale: piperLengthScale,
+          noiseScale: piperNoiseScale,
+          sentenceSilence: piperSentenceSilence,
+          onProgress: progress,
+        );
+        extension = 'wav';
+      } else {
+        generatedPath = await AiToolsService.generateEdgeVoiceover(
+          text: chunks[i],
+          voiceId: edgeVoiceId,
+          outputDir: workspace.voiceoverPath,
+          onProgress: progress,
+        );
+        extension = 'mp3';
+      }
       final chunkPath = p.join(
         workspace.voiceoverPath,
-        'tts_chunk_${(i + 1).toString().padLeft(3, '0')}.mp3',
+        'tts_chunk_${(i + 1).toString().padLeft(3, '0')}.$extension',
       );
       final generated = File(generatedPath);
       if (!await generated.exists() || await generated.length() < 100) {
@@ -132,11 +639,18 @@ class AutoDocumentaryOrchestrator {
     final voiceoverPath =
         p.join(workspace.voiceoverPath, 'final_voiceover.wav');
     await _mergeVoiceoverChunks(chunkPaths, voiceoverPath);
+    return voiceoverPath;
+  }
 
-    _report('Transcribing the new voiceover for exact caption timing...', 0.65);
+  Future<AutoDocumentaryResult> _alignAndBuild({
+    required AutoDocWorkspace workspace,
+    required String voiceoverPath,
+    required String? scriptFilePath,
+  }) async {
+    _report('Transcribing voiceover for exact caption timing ($language)...', 0.65);
     final voiceoverSrt = await AiToolsService.generateAutoCaptions(
       voiceoverPath,
-      language: 'en',
+      language: whisperLanguageCode(language),
       modelSize: whisperModel,
       maxWordsPerCaption: 4,
       onProgress: (message, progress) => _report(
@@ -156,6 +670,20 @@ class AutoDocumentaryOrchestrator {
       encoding: utf8,
       flush: true,
     );
+
+    final resolvedScriptPath = scriptFilePath ??
+        p.join(workspace.scriptsPath, 'rewritten_script.txt');
+    if (scriptFilePath == null) {
+      final transcribedText = captions
+          .map((caption) => caption.text.trim())
+          .where((text) => text.isNotEmpty)
+          .join(' ');
+      await File(resolvedScriptPath).writeAsString(
+        transcribedText,
+        encoding: utf8,
+        flush: true,
+      );
+    }
 
     _report('Extracting scene keywords...', 0.80);
     final duration = await _probeDuration(voiceoverPath, captions);
@@ -195,7 +723,7 @@ class AutoDocumentaryOrchestrator {
     return AutoDocumentaryResult(
       workspace: workspace,
       voiceoverPath: voiceoverPath,
-      rewrittenScriptPath: scriptFile.path,
+      rewrittenScriptPath: resolvedScriptPath,
       captions: captions,
       scenes: scenes,
       durationSec: duration,
@@ -213,7 +741,7 @@ class AutoDocumentaryOrchestrator {
       '--write-auto-subs',
       '--write-subs',
       '--sub-langs',
-      'en,en-US,en-GB',
+      subtitleLangsForLanguage(language),
       '--sub-format',
       'srt/best',
       '--convert-subs',
@@ -269,7 +797,7 @@ class AutoDocumentaryOrchestrator {
     }
     final whisperSrt = await AiToolsService.generateAutoCaptions(
       audio.path,
-      language: 'en',
+      language: whisperLanguageCode(language),
       modelSize: whisperModel,
       maxWordsPerCaption: 8,
       onProgress: (message, progress) =>
@@ -414,7 +942,7 @@ class AutoDocumentaryOrchestrator {
         ? 'This is the opening chunk.'
         : 'For continuity, the previous chunk ended with: "$previousContext"';
     final basePrompt = '''
-Rewrite the following English transcript passage as original, copyright-safe documentary narration.
+Rewrite the following $language transcript passage as original, copyright-safe documentary narration in $language.
 Preserve every factual point, explanation, example, and chronological detail. Do not summarize, omit, shorten, or add unsupported facts. Keep approximately the same length: $inputWords words, ideally between ${(inputWords * 0.95).round()} and ${(inputWords * 1.12).round()} words. Use fresh sentence structures and vocabulary; do not reproduce distinctive source phrasing.
 $prior
 This is chunk $chunkIndex of $totalChunks. Return only the rewritten narration prose, with no heading or commentary.
