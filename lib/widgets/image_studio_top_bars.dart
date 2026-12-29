@@ -2497,7 +2497,7 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                                       sz: iconSize,
                                     ),
                                   ),
-                                  borderRadius: BorderRadius.circular(6),
+                         borderRadius: BorderRadius.circular(6),
                                   child: Container(
                                     decoration: BoxDecoration(
                                       color: _proBgCard,
@@ -2527,6 +2527,7 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                                   ),
                                 ),
                               );
+                            },
                           ),
                   ),
                 ],

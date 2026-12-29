@@ -39,6 +39,7 @@ class PostExportCleanupService {
       );
     }
     final path = p.normalize(jobDirectory);
+    final protectedOutput = p.normalize(outputPath);
     if (!_isManagedAutoDocPath(path)) {
       throw ArgumentError.value(
         jobDirectory,
@@ -49,6 +50,34 @@ class PostExportCleanupService {
     if (beforeDelete != null) await beforeDelete();
     final directory = Directory(path);
     if (!await directory.exists()) return true;
+
+    final outputInsideJob =
+        p.equals(protectedOutput, path) || p.isWithin(path, protectedOutput);
+
+    if (outputInsideJob) {
+      for (int attempt = 0; attempt < _maxAttempts; attempt++) {
+        await Future<void>.delayed(Duration(milliseconds: 200 * (attempt + 1)));
+        await _deletePreservingOutput(directory, protectedOutput);
+        final remaining = await _remainingUnprotectedPaths(
+          directory,
+          protectedOutput,
+        );
+        if (remaining.isEmpty) return true;
+      }
+
+      final remaining = await _remainingUnprotectedPaths(
+        directory,
+        protectedOutput,
+      );
+      if (remaining.isNotEmpty) {
+        await _recordPending(remaining);
+        stderr.writeln(
+          'AutoDoc cleanup deferred to next startup; locked assets remain under $path (exported MP4 preserved).',
+        );
+        return false;
+      }
+      return true;
+    }
 
     for (int attempt = 0; attempt < _maxAttempts; attempt++) {
       await Future<void>.delayed(Duration(milliseconds: 200 * (attempt + 1)));
@@ -118,6 +147,65 @@ class PostExportCleanupService {
     }
   }
 
+  static bool _isProtectedPath(String candidatePath, String protectedOutput) {
+    final normalizedCandidate = p.normalize(candidatePath);
+    return p.equals(normalizedCandidate, protectedOutput) ||
+        p.isWithin(normalizedCandidate, protectedOutput);
+  }
+
+  static Future<void> _deletePreservingOutput(
+    Directory root,
+    String protectedOutput,
+  ) async {
+    if (!await root.exists()) return;
+    try {
+      await for (final entity
+          in root.list(recursive: false, followLinks: false)) {
+        final entityPath = p.normalize(entity.path);
+        if (p.equals(entityPath, protectedOutput)) {
+          continue;
+        }
+        if (entity is Directory &&
+            p.isWithin(entityPath, protectedOutput)) {
+          await _deletePreservingOutput(entity, protectedOutput);
+          continue;
+        }
+        try {
+          if (entity is Directory) {
+            await entity.delete(recursive: true);
+          } else {
+            await entity.delete();
+          }
+        } on FileSystemException catch (error) {
+          stderr.writeln('Could not delete AutoDoc asset $entityPath: $error');
+        }
+      }
+    } on FileSystemException catch (error) {
+      stderr.writeln('Could not scan AutoDoc directory ${root.path}: $error');
+    }
+  }
+
+  static Future<Set<String>> _remainingUnprotectedPaths(
+    Directory root,
+    String protectedOutput,
+  ) async {
+    final paths = <String>{};
+    if (!await root.exists()) return paths;
+    try {
+      await for (final entity
+          in root.list(recursive: true, followLinks: false)) {
+        final entityPath = p.normalize(entity.path);
+        if (_isProtectedPath(entityPath, protectedOutput)) {
+          continue;
+        }
+        paths.add(entityPath);
+      }
+    } on FileSystemException catch (error) {
+      stderr.writeln('Could not enumerate locked AutoDoc assets: $error');
+    }
+    return paths;
+  }
+
   static Future<Set<String>?> _readPendingPaths(File file) async {
     try {
       final decoded = jsonDecode(await file.readAsString(encoding: utf8));
@@ -136,7 +224,6 @@ class PostExportCleanupService {
       stderr.writeln('Could not read pending cleanup manifest: $error');
       return null;
     }
-    return null;
   }
 
   static Future<void> _recordPending(Set<String> paths) async {
