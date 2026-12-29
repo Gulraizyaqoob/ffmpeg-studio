@@ -565,13 +565,14 @@ class PiperTtsService {
         process.kill();
         throw TimeoutException('Piper synthesis exceeded ${timeout.inMinutes} minutes.');
       });
-      final results = await Future.wait([stderrFuture, stdoutFuture]);
+      final stderrText = await stderrFuture;
+      await stdoutFuture;
       _checkCancelled();
       if (exitCode != 0) {
         throw ProcessException(
           executable,
           const [],
-          'Piper failed to synthesize a script chunk: ${results.first}',
+          'Piper failed to synthesize a script chunk: $stderrText',
           exitCode,
         );
       }
@@ -627,13 +628,14 @@ class PiperTtsService {
           throw TimeoutException('FFmpeg took too long to join Piper audio.');
         },
       );
-      final results = await Future.wait([stderrFuture, stdoutFuture]);
+      final stderrText = await stderrFuture;
+      await stdoutFuture;
       _checkCancelled();
       if (exitCode != 0) {
         throw ProcessException(
           FFmpegService.ffmpegPath,
           const ['-f', 'concat'],
-          'Could not concatenate Piper WAV chunks: ${results.first}',
+          'Could not concatenate Piper WAV chunks: $stderrText',
           exitCode,
         );
       }
