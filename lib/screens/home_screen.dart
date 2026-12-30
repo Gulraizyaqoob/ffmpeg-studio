@@ -825,6 +825,7 @@ class _HomeScreenState extends State<HomeScreen>
   bool _isSwitchingClip = false;
   int _clipSwitchGen = 0;
   DateTime _ignorePlayerPauseUntil = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _audioDriftGraceUntil = DateTime.fromMillisecondsSinceEpoch(0);
 
   Duration _currentPos = Duration.zero;
   final ValueNotifier<Duration> _playheadPosNotifier = ValueNotifier<Duration>(Duration.zero);
@@ -9003,13 +9004,15 @@ class _HomeScreenState extends State<HomeScreen>
             entry.player.setVolume(effVol);
             if (forceSeek ||
                 entry.player.state.completed ||
-                driftMs > 120 ||
-                (targetMs <= 60 && playerPosMs > 80)) {
+                driftMs > 220 ||
+                (targetMs <= 60 && playerPosMs > 120)) {
               entry.player.seek(Duration(milliseconds: targetMs));
             }
             entry.player.play();
           }
-        } else if (driftMs > 380 && (nowMs - lastSyncMs) >= 350) {
+        } else if (DateTime.now().isAfter(_audioDriftGraceUntil) &&
+            driftMs > 650 &&
+            (nowMs - lastSyncMs) >= 800) {
           _audioLayerLastSyncMs[layer.id] = nowMs;
           entry.player.seek(Duration(milliseconds: targetMs));
         }
@@ -11508,19 +11511,19 @@ class _HomeScreenState extends State<HomeScreen>
       // Seamless handoff if next clip sits immediately after finishedClip (or overlaps slightly at a transition!)
       if (nextClip.startSec <= finishedClip.endSec + 0.25) {
         _ignorePlayerPauseUntil =
-            DateTime.now().add(const Duration(milliseconds: 1100));
+            DateTime.now().add(const Duration(milliseconds: 1400));
+        _audioDriftGraceUntil =
+            DateTime.now().add(const Duration(milliseconds: 1500));
         final nextDur =
             Duration(milliseconds: (nextClip.startSec * 1000).round());
         _playheadPosNotifier.value = nextDur;
-        setState(() {
-          _currentPos = nextDur;
-          _isPlaying = true;
-        });
+        _currentPos = nextDur;
         await _loadPreview(
           nextClip.path,
           autoPlay: true,
           clipId: nextClip.id,
           seekLocalSec: nextClip.trimStartSec,
+          isSeamlessAdvance: true,
         );
         return;
       }
@@ -11568,11 +11571,13 @@ class _HomeScreenState extends State<HomeScreen>
     bool autoPlay = false,
     String? clipId,
     double seekLocalSec = 0.0,
+    bool isSeamlessAdvance = false,
   }) async {
     if (!File(path).existsSync()) {
       _setStatus('Media file missing on disk: ${p.basename(path)}');
       return;
     }
+    final switchStartedAt = DateTime.now();
     final wasEmpty = _previewPath == null;
     final myGen = ++_clipSwitchGen;
     _isSwitchingClip = true;
@@ -11581,7 +11586,12 @@ class _HomeScreenState extends State<HomeScreen>
     );
     if (autoPlay) {
       _ignorePlayerPauseUntil =
-          DateTime.now().add(const Duration(milliseconds: 1100));
+          DateTime.now().add(const Duration(milliseconds: 1400));
+      if (isSeamlessAdvance) {
+        // Prevent running A2/A3 voiceover players from being rewound during V1 clip handoff.
+        _audioDriftGraceUntil =
+            DateTime.now().add(const Duration(milliseconds: 1500));
+      }
     }
     setState(() {
       _previewPath = path;
@@ -11626,7 +11636,10 @@ class _HomeScreenState extends State<HomeScreen>
     }
 
     try {
-      await WidgetsBinding.instance.endOfFrame;
+      // Skip endOfFrame delay on seamless clip-to-clip handoffs to eliminate stutter.
+      if (!isSeamlessAdvance) {
+        await WidgetsBinding.instance.endOfFrame;
+      }
       if (wasEmpty) {
         await Future.delayed(const Duration(milliseconds: 120));
       }
@@ -11643,15 +11656,34 @@ class _HomeScreenState extends State<HomeScreen>
       await _player.setVolume(effVol);
       await _player.setRate(activeClip?.speed ?? 1.0);
       if (seekLocalSec > 0.05) {
-        await Future.delayed(const Duration(milliseconds: 55));
+        await Future.delayed(const Duration(milliseconds: 35));
         if (!mounted || _clipSwitchGen != myGen) return;
         await _player.seek(Duration(milliseconds: (seekLocalSec * 1000).round()));
       }
       if (autoPlay && mounted && _clipSwitchGen == myGen) {
         // Explicit play() ensures mpv on Windows always unpauses after a prior clip's EOF
         await _player.play();
-        setState(() => _isPlaying = true);
-        _syncAudioLayerPlayers(_currentSec, forceSeek: true);
+        if (!_isPlaying) {
+          setState(() => _isPlaying = true);
+        }
+        if (isSeamlessAdvance) {
+          // Keep active A2/A3 voiceover playing smoothly WITHOUT rewinding it!
+          // Advance the playhead clock to account for the brief file-open latency.
+          final elapsedMs =
+              DateTime.now().difference(switchStartedAt).inMilliseconds;
+          if (elapsedMs > 40 && activeClip != null) {
+            final compensatedSec = (activeClip.startSec + elapsedMs / 1000.0)
+                .clamp(activeClip.startSec, activeClip.endSec)
+                .toDouble();
+            final compDur =
+                Duration(milliseconds: (compensatedSec * 1000).round());
+            _currentPos = compDur;
+            _playheadPosNotifier.value = compDur;
+          }
+          _syncAudioLayerPlayers(_currentSec, forceSeek: false);
+        } else {
+          _syncAudioLayerPlayers(_currentSec, forceSeek: true);
+        }
         // Safety kick if Windows mpv decoder buffered briefly and stayed paused
         Future.delayed(const Duration(milliseconds: 200), () {
           if (!mounted || _clipSwitchGen != myGen || !_isPlaying) return;
@@ -11754,6 +11786,7 @@ class _HomeScreenState extends State<HomeScreen>
                 autoPlay: true,
                 clipId: enteredClip.id,
                 seekLocalSec: localSec,
+                isSeamlessAdvance: true,
               );
               return;
             }
