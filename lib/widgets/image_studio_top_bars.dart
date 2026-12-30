@@ -4152,6 +4152,13 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
       ),
       child: Row(
         children: [
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              physics: const ClampingScrollPhysics(),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
           // Clean Subtle Brand Mark (No loud neon gradient)
           Container(
             height: 26,
@@ -4349,23 +4356,31 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                         : _proTextMuted,
                   ),
                   const SizedBox(width: 4),
-                  Text(
-                    _isAutosaving ? 'Saving...' : 'Project',
-                    style: const TextStyle(fontSize: 10.2, color: _proText),
-                  ),
-                  if (_hasUnsavedChanges &&
-                      _hasEditableCanvasContent &&
-                      !_isAutosaving) ...[
-                    const SizedBox(width: 4),
-                    Container(
-                      width: 6,
-                      height: 6,
-                      decoration: const BoxDecoration(
-                        color: Color(0xFFFBBF24),
-                        shape: BoxShape.circle,
-                      ),
+                  SizedBox(
+                    width: 44,
+                    child: Text(
+                      _isAutosaving ? 'Saving...' : 'Project',
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.fade,
+                      style: const TextStyle(fontSize: 10.2, color: _proText),
                     ),
-                  ],
+                  ),
+                  const SizedBox(width: 4),
+                  SizedBox(
+                    width: 6,
+                    height: 6,
+                    child: (_hasUnsavedChanges &&
+                            _hasEditableCanvasContent &&
+                            !_isAutosaving)
+                        ? const DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: Color(0xFFFBBF24),
+                              shape: BoxShape.circle,
+                            ),
+                          )
+                        : null,
+                  ),
                   const Icon(Icons.arrow_drop_down_rounded,
                       size: 14, color: _proTextMuted),
                 ],
@@ -4521,10 +4536,16 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                 const Icon(Icons.history_rounded,
                     size: 13, color: _proTextMuted),
                 const SizedBox(width: 4),
-                Text(
-                  '${_undoStack.length}',
-                  style: const TextStyle(
-                      fontSize: 10, fontFamily: 'Consolas', color: _proText),
+                SizedBox(
+                  width: 22,
+                  child: Text(
+                    '${_undoStack.length}',
+                    textAlign: TextAlign.center,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: const TextStyle(
+                        fontSize: 10, fontFamily: 'Consolas', color: _proText),
+                  ),
                 ),
               ],
             ),
@@ -4546,13 +4567,19 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
             onTap: _fitCanvasToViewport,
             borderRadius: BorderRadius.circular(4),
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
-              child: Text(
-                '${(_zoom * 100).round()}%',
-                style: const TextStyle(
-                  fontSize: 10.5,
-                  fontFamily: 'Consolas',
-                  color: _proText,
+              padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 3),
+              child: SizedBox(
+                width: 36,
+                child: Text(
+                  '${(_zoom * 100).round()}%',
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontFamily: 'Consolas',
+                    color: _proText,
+                  ),
                 ),
               ),
             ),
@@ -4644,8 +4671,12 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
               ],
             ),
           ),
+                ],
+              ),
+            ),
+          ),
 
-          const Spacer(),
+          const SizedBox(width: 8),
 
           // Live Editable .fspimg Timeline Sync Indicator (if linked to a Timeline PNG!)
           if (_linkedTimelinePngPath != null) ...[
