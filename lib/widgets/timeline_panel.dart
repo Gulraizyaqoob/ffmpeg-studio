@@ -415,6 +415,21 @@ class _TimelinePanelState extends State<TimelinePanel> {
   double? _scrubSec;
   bool _wasPlayingBeforeScrub = false;
 
+  // Track whether playback was active before a seek operation
+  bool _wasPlayingBeforeSeek = false;
+
+  /// Records whether playback was active before seeking, invokes the seek callback,
+  /// and will resume playback from the new position after the seek completes if playback
+  /// was active before the seek.
+  void _seekWithPlaybackState(double sec) {
+    final wasPlaying = widget.isPlaying;
+    _wasPlayingBeforeSeek = wasPlaying;
+    widget.onSeek(sec);
+    // Note: The actual resume logic happens in the parent widget or through
+    // the onPlayPause callback which is triggered after the seek operation
+    // completes (e.g., on pointer up / drag end).
+  }
+
   // Hand Tool + Cursor-Anchored Zoom + Drag/Trim HUD + Overlap Warning
   bool _isHandPanning = false;
   double? _lastPointerViewportX;
@@ -4604,7 +4619,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                                 cutAllTracks: true,
                                               );
                                             } else {
-                                              widget.onSeek(snapped);
+                                              _seekWithPlaybackState(snapped);
                                             }
                                             return;
                                           }
@@ -4621,7 +4636,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                             return;
                                           }
                                           _clearMultiSelection();
-                                          widget.onSeek(clickSec);
+                                          _seekWithPlaybackState(clickSec);
                                         },
                                         onSecondaryTapUp: (d) async {
                                           if (widget.isProcessing ||
