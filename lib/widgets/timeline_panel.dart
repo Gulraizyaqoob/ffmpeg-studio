@@ -937,7 +937,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
       final viewW = _horizontalCtrl.position.viewportDimension;
       if (playheadX > offset + viewW - 36.0 || playheadX < offset) {
         final target = (playheadX - viewW * 0.15)
-            .clamp(0.0, _horizontalCtrl.position.maxScrollExtent)
+            .clamp(0.0, _horizontalCtrl.position.maxScrollExtent > 0
+                ? _horizontalCtrl.position.maxScrollExtent
+                : viewW * 0.5)
             .toDouble();
         _horizontalCtrl.jumpTo(target);
       }
@@ -1997,6 +1999,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
     }
     if (earliest.isInfinite) return;
     if (earliest + deltaSec < 0.0) deltaSec = -earliest;
+    if (earliest + deltaSec > 99999.0) deltaSec = 99999.0 - earliest;
     if (deltaSec.abs() < 0.0001) return;
 
     for (final c in widget.clips) {
