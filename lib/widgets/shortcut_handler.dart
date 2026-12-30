@@ -222,6 +222,18 @@ class ShortcutRegistry {
           shift: true,
         ),
         ShortcutBinding(
+          id: 'jump_to_start',
+          label: 'Jump to Timeline Start (0s)',
+          category: 'Playback',
+          keyId: LogicalKeyboardKey.home.keyId,
+        ),
+        ShortcutBinding(
+          id: 'jump_to_end',
+          label: 'Jump to Timeline End',
+          category: 'Playback',
+          keyId: LogicalKeyboardKey.end.keyId,
+        ),
+        ShortcutBinding(
           id: 'toggle_mute',
           label: 'Mute / Unmute Preview',
           category: 'Playback',
@@ -543,6 +555,8 @@ class ShortcutHandler extends StatefulWidget {
   final VoidCallback? onAddMarker;
   final VoidCallback? onPrevMarker;
   final VoidCallback? onNextMarker;
+  final VoidCallback? onJumpToStart;
+  final VoidCallback? onJumpToEnd;
   final VoidCallback? onNestLayers;
 
   // New Tool, Transition, Clipboard, Sync, Green Screen & Project Callbacks
@@ -584,6 +598,8 @@ class ShortcutHandler extends StatefulWidget {
     this.onAddMarker,
     this.onPrevMarker,
     this.onNextMarker,
+    this.onJumpToStart,
+    this.onJumpToEnd,
     this.onNestLayers,
     this.onSelectTimelineTool,
     this.onApplyDefaultTransition,
@@ -755,6 +771,12 @@ class _ShortcutHandlerState extends State<ShortcutHandler> {
             return true;
           case 'next_marker':
             widget.onNextMarker?.call();
+            return true;
+          case 'jump_to_start':
+            widget.onJumpToStart?.call();
+            return true;
+          case 'jump_to_end':
+            widget.onJumpToEnd?.call();
             return true;
           case 'nest_layers':
             widget.onNestLayers?.call();

@@ -11951,7 +11951,9 @@ class _HomeScreenState extends State<HomeScreen>
         (_totalDur.inMilliseconds / 1000.0).clamp(0.1, 359999.0);
     final clamped = sec.clamp(0.0, 359999.0).toDouble();
     final wasPlaying = _isPlaying;
-    _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 350));
+    // Cancel any active virtual playback timer so stale ticks cannot pull the playhead back.
+    _stopVirtualPlayback();
+    _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 500));
     final seekDur = Duration(milliseconds: (clamped * 1000).round());
     _playheadPosNotifier.value = seekDur;
     if (mounted) {
@@ -11976,6 +11978,8 @@ class _HomeScreenState extends State<HomeScreen>
               _previewPath = clip.path;
             });
           }
+          _seekLockUntil =
+              DateTime.now().add(const Duration(milliseconds: 200));
           return;
         }
         final sp = clip.speed > 0.05 ? clip.speed : 1.0;
@@ -11998,9 +12002,12 @@ class _HomeScreenState extends State<HomeScreen>
         } else {
           await _player.seek(Duration(milliseconds: (localSec * 1000).round()));
         }
+        // Extend lock briefly after seek completes to ignore stale Windows mpv position events.
+        _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 250));
         return;
       } else {
         await _player.pause();
+        _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 200));
         return;
       }
     }
@@ -12011,6 +12018,7 @@ class _HomeScreenState extends State<HomeScreen>
           : (playerMaxSec > 0.2 ? (clamped % playerMaxSec) : 0.0);
       await _player
           .seek(Duration(milliseconds: (playerTargetSec * 1000).round()));
+      _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 250));
     }
   }
 
@@ -19010,6 +19018,8 @@ class _HomeScreenState extends State<HomeScreen>
       },
       onPrevMarker: _jumpToPrevMarker,
       onNextMarker: _jumpToNextMarker,
+      onJumpToStart: () => _seekToSeconds(0.0),
+      onJumpToEnd: () => _seekToSeconds(_totalSec),
       onNestLayers: () {
         if (!_isProcessing) {
           final pre = _timelineController.selectedLayerIds;
