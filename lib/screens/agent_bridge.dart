@@ -1419,19 +1419,36 @@ $transcriptLines'''
               })),
 
       // ==================== AUDIO, VOICEOVER & SFX ====================
-      AgentTool('voiceover', 'AI TTS narration (NEVER use for Quran ayat). args {text, lang?: ur|en|ar, gender?: male|female}',
+      AgentTool('voiceover', 'AI TTS narration (NEVER use for Quran ayat). args {text, lang?: ur|en|ar, gender?: male|female, engine?: edge|piper, piper_voice_id?}',
           (a) => done(() async {
+                final text = ns(a['text']);
+                if (text.isEmpty) throw Exception('Voiceover text is required.');
+                final engine = ns(a['engine'], 'edge').toLowerCase();
                 final lang = ns(a['lang'], 'ur').toLowerCase();
                 final female = ns(a['gender'], 'male').toLowerCase() == 'female';
-                final voice = switch (lang) {
-                  'en' => female ? 'en-US-JennyNeural' : 'en-US-GuyNeural',
-                  'ar' => female ? 'ar-SA-ZariyahNeural' : 'ar-SA-HamedNeural',
-                  _ => female ? 'ur-PK-UzmaNeural' : 'ur-PK-AsadNeural',
-                };
-                final path = await AiToolsService.generateEdgeVoiceover(
-                  text: ns(a['text']),
-                  voiceId: voice,
-                );
+                final String path;
+                if (engine == 'piper') {
+                  final voiceId = ns(a['piper_voice_id'], 'en_US-lessac-medium');
+                  path = await PiperTtsService.synthesize(
+                    text: text,
+                    voiceId: voiceId,
+                    outputDir: p.join(
+                      Directory.systemTemp.path,
+                      'ffmpeg_studio_piper_tts',
+                    ),
+                    onProgress: (msg, _) => _setStatus(msg),
+                  );
+                } else {
+                  final voice = switch (lang) {
+                    'en' => female ? 'en-US-JennyNeural' : 'en-US-GuyNeural',
+                    'ar' => female ? 'ar-SA-ZariyahNeural' : 'ar-SA-HamedNeural',
+                    _ => female ? 'ur-PK-UzmaNeural' : 'ur-PK-AsadNeural',
+                  };
+                  path = await AiToolsService.generateEdgeVoiceover(
+                    text: text,
+                    voiceId: voice,
+                  );
+                }
                 await _addMediaToTimeline(path, autoPlay: false, switchToPropertiesTab: false);
               })),
       AgentTool('clean_audio_noise', 'remove background noise from active video clip audio. args {clip_index?}',

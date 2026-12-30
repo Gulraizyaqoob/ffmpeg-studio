@@ -43,6 +43,7 @@ import '../services/audio_spectrum_service.dart';
 import '../services/online_ai_video_service.dart';
 import '../services/news_article_highlight_service.dart';
 import '../services/ai_tools_service.dart';
+import '../services/piper_tts_service.dart';
 import '../services/auto_dubbing_service.dart';
 import '../services/hyperframes_service.dart';
 import '../services/sfx_service.dart';
