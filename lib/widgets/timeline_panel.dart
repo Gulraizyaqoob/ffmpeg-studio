@@ -155,6 +155,7 @@ class TimelinePanel extends StatefulWidget {
   final VoidCallback onZoomIn;
   final VoidCallback onZoomOut;
   final void Function(double sec) onSeek;
+  final void Function(double sec, bool wasPlaying) onSeekEnd;
   final void Function(VideoClipItem clip, String target) onSelectClip;
   final void Function(VideoClipItem clip) onToggleClipLink;
   final void Function(int layerIdx)? onLinkAudioLayerToClip;
@@ -425,9 +426,10 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final wasPlaying = widget.isPlaying;
     _wasPlayingBeforeSeek = wasPlaying;
     widget.onSeek(sec);
-    // Note: The actual resume logic happens in the parent widget or through
-    // the onPlayPause callback which is triggered after the seek operation
-    // completes (e.g., on pointer up / drag end).
+  }
+
+  void _onSeekEnd(double sec) {
+    widget.onSeekEnd(sec, _wasPlayingBeforeSeek);
   }
 
   // Hand Tool + Cursor-Anchored Zoom + Drag/Trim HUD + Overlap Warning
@@ -4620,6 +4622,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                               );
                                             } else {
                                               _seekWithPlaybackState(snapped);
+                                              _onSeekEnd(snapped);
                                             }
                                             return;
                                           }
@@ -4637,6 +4640,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                           }
                                           _clearMultiSelection();
                                           _seekWithPlaybackState(clickSec);
+                                          _onSeekEnd(clickSec);
                                         },
                                         onSecondaryTapUp: (d) async {
                                           if (widget.isProcessing ||

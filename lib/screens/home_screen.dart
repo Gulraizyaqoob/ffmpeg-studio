@@ -20335,6 +20335,11 @@ class _HomeScreenState extends State<HomeScreen>
                             onZoomOut: () => setState(() => _pixelsPerSecond =
                                 (_pixelsPerSecond * 0.80).clamp(0.5, 150.0)),
                             onSeek: _seekToSeconds,
+                            onSeekEnd: (sec, wasPlaying) {
+                              if (wasPlaying && !_isPlaying) {
+                                _togglePlayPause();
+                              }
+                            },
                             onSelectClip: _selectClip,
                             onToggleClipLink: (clip) {
                               _pushHistory();
