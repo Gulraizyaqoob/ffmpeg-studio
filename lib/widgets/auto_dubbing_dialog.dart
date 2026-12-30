@@ -426,7 +426,6 @@ class _AutoDubbingDialogState extends State<AutoDubbingDialog> {
               min: min,
               max: max,
               onChanged: _running ? null : onChanged,
-              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
             ),
           ),
         ],

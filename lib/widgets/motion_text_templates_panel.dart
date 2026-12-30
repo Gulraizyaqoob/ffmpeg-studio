@@ -735,7 +735,6 @@ class _MotionTextTemplatesPanelState extends State<MotionTextTemplatesPanel>
             max: max,
             onChanged: widget.isProcessing ? null : onChanged,
             activeColor: const Color(0xFFA78BFA),
-            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
           ),
         ),
       ],

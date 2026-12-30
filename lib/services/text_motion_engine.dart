@@ -1750,7 +1750,7 @@ class TextMotionExportHelper {
     );
 
     final style = resolvedSpec.style;
-    final preset = _presetFor(resolvedSpec);
+    final preset = TextMotionRenderer._presetFor(resolvedSpec);
     final motion = preset?.motion ?? 'pop';
     final isContinuous = preset?.isContinuous ?? false;
     final isProgressive = motion == 'typewriter' || motion == 'word_reveal' || motion == 'decode';

@@ -172,7 +172,6 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
               min: min,
               max: max,
               onChanged: widget.isProcessing ? null : onChanged,
-              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
             ),
           ),
         ],
