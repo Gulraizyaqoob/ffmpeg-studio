@@ -18974,13 +18974,6 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           children: [
             RepaintBoundary(child: _buildTopBar(th)),
             RepaintBoundary(child: _buildTopAlignmentOptionsBar(th)),
-            if (_isBusy)
-              LinearProgressIndicator(
-                minHeight: 2.5,
-                value: _busyProgress > 0 ? _busyProgress : null,
-                backgroundColor: th.bgSurface,
-                color: const Color(0xFF22D3EE),
-              ),
             Expanded(
               child: Stack(
                 key: _workspaceStackKey,
@@ -19923,6 +19916,22 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
                               ],
                             ),
                           ),
+                        ),
+                      ),
+                    ),
+
+                  // Overlay progress bar so toggling _isBusy never shifts the workspace vertically.
+                  if (_isBusy)
+                    Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      child: IgnorePointer(
+                        child: LinearProgressIndicator(
+                          minHeight: 2.5,
+                          value: _busyProgress > 0 ? _busyProgress : null,
+                          backgroundColor: th.bgSurface,
+                          color: const Color(0xFF22D3EE),
                         ),
                       ),
                     ),
