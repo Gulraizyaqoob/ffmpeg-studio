@@ -643,10 +643,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     });
 
     // Smooth Photoshop Animated Marching Ants (0% CPU when no selection is active!)
-    _marchingAntsTimer = Timer.periodic(const Duration(milliseconds: 140), (_) {
+    _marchingAntsTimer = Timer.periodic(const Duration(milliseconds: 65), (_) {
       if (!mounted) return;
       if (_hasActiveSelection || _wandResult != null) {
-        _marchingAntsPhase = (_marchingAntsPhase + 2.5) % 22.0;
+        _marchingAntsPhase = (_marchingAntsPhase + 1.2) % 1100.0;
         _scheduleCanvasTick(invalidateArtwork: false);
       }
     });

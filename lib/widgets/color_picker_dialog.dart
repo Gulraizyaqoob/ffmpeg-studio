@@ -519,10 +519,12 @@ class _StudioColorPickerDialogState extends State<_StudioColorPickerDialog> {
   late final TextEditingController _greenCtrl;
   late final TextEditingController _blueCtrl;
   Offset _dialogOffset = Offset.zero;
-  Offset _pickOverlayPosition = const Offset(16, 60);
+  final ValueNotifier<Offset> _pickOverlayPosNotifier =
+      ValueNotifier<Offset>(const Offset(16, 60));
   Size _dialogSize = const Size(320, 400);
   Size _windowSize = Size.zero;
-  Color _pickPreviewColor = Colors.black;
+  final ValueNotifier<Color> _pickPreviewColorNotifier =
+      ValueNotifier<Color>(Colors.black);
   ColorEyedropperSession? _eyedropper;
   bool _geometryInitialized = false;
   bool _isPicking = false;
@@ -542,6 +544,8 @@ class _StudioColorPickerDialogState extends State<_StudioColorPickerDialog> {
   @override
   void dispose() {
     _eyedropper?.cancel();
+    _pickOverlayPosNotifier.dispose();
+    _pickPreviewColorNotifier.dispose();
     _hexCtrl.dispose();
     _redCtrl.dispose();
     _greenCtrl.dispose();
@@ -594,30 +598,43 @@ class _StudioColorPickerDialogState extends State<_StudioColorPickerDialog> {
     value.dy.clamp(0.0, math.max(0.0, window.height - dialog.height)).toDouble(),
   );
 
-  Offset _clampPickPosition(Offset value) {
+  Offset _clampPickPosition(Offset cursorLocal) {
     final size = MediaQuery.sizeOf(context);
+    const double cardW = 270.0;
+    const double cardH = 56.0;
+    const double gap = 20.0;
+    double x = cursorLocal.dx + gap;
+    double y = cursorLocal.dy + gap;
+    if (x + cardW > size.width - 8.0) {
+      x = cursorLocal.dx - cardW - gap;
+    }
+    if (y + cardH > size.height - 8.0) {
+      y = cursorLocal.dy - cardH - gap;
+    }
     return Offset(
-      value.dx.clamp(8.0, math.max(8.0, size.width - 278)).toDouble(),
-      value.dy.clamp(8.0, math.max(8.0, size.height - 64)).toDouble(),
+      x.clamp(8.0, math.max(8.0, size.width - cardW - 8.0)).toDouble(),
+      y.clamp(8.0, math.max(8.0, size.height - cardH - 8.0)).toDouble(),
     );
   }
 
   void _onNativeScreenPosition(Offset position) {
-    final captureContext = ColorEyedropperService.repaintBoundaryKey.currentContext;
-    final renderObject = captureContext?.findRenderObject();
-    if (renderObject is! RenderBox || captureContext == null) return;
-    final dpr = View.of(captureContext).devicePixelRatio;
-    final local = Offset(position.dx / dpr, position.dy / dpr) - renderObject.localToGlobal(Offset.zero);
-    if (mounted) setState(() => _pickOverlayPosition = _clampPickPosition(local + const Offset(18, 18)));
+    // Intentionally do not overwrite Flutter's exact window-local hover
+    // position with un-offset desktop GetCursorPos coordinates (which caused
+    // the eyedropper preview card to jump/shake every 20ms on Windows).
   }
 
   Future<void> _startEyedropper() async {
     if (_isPicking) return;
-    setState(() { _isPicking = true; _pickPreviewColor = _hsv.toColor(); });
+    _pickPreviewColorNotifier.value = _hsv.toColor();
+    setState(() { _isPicking = true; });
     await WidgetsBinding.instance.endOfFrame;
     if (!mounted) return;
     final session = ColorEyedropperService.start(
-      onPreview: (color) { if (mounted && _isPicking) setState(() => _pickPreviewColor = color); },
+      onPreview: (color) {
+        if (mounted && _isPicking && _pickPreviewColorNotifier.value != color) {
+          _pickPreviewColorNotifier.value = color;
+        }
+      },
       onScreenPosition: _onNativeScreenPosition,
     );
     _eyedropper = session;
@@ -630,7 +647,10 @@ class _StudioColorPickerDialogState extends State<_StudioColorPickerDialog> {
 
   void _onPickingHover(PointerHoverEvent event) {
     if (!mounted) return;
-    setState(() => _pickOverlayPosition = _clampPickPosition(event.localPosition + const Offset(18, 18)));
+    final nextPos = _clampPickPosition(event.localPosition);
+    if ((nextPos - _pickOverlayPosNotifier.value).distanceSquared >= 0.5) {
+      _pickOverlayPosNotifier.value = nextPos;
+    }
     final session = _eyedropper;
     if (session == null || session.usesNativePolling || _samplingFallback) return;
     final now = DateTime.now();
@@ -675,31 +695,38 @@ class _StudioColorPickerDialogState extends State<_StudioColorPickerDialog> {
           child: ColoredBox(
             color: Colors.transparent,
             child: Stack(children: [
-              Positioned(
-                left: _pickOverlayPosition.dx,
-                top: _pickOverlayPosition.dy,
+              ValueListenableBuilder<Offset>(
+                valueListenable: _pickOverlayPosNotifier,
+                builder: (_, pos, child) => Positioned(
+                  left: pos.dx,
+                  top: pos.dy,
+                  child: child!,
+                ),
                 child: IgnorePointer(
-                  child: Container(
-                    width: 270,
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                    decoration: BoxDecoration(
-                      color: const Color(0xF0121722),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: const Color(0xFF22D3EE)),
-                      boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 12)],
+                  child: ValueListenableBuilder<Color>(
+                    valueListenable: _pickPreviewColorNotifier,
+                    builder: (_, previewColor, __) => Container(
+                      width: 270,
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                      decoration: BoxDecoration(
+                        color: const Color(0xF0121722),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: const Color(0xFF22D3EE)),
+                        boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 12)],
+                      ),
+                      child: Row(children: [
+                        Container(width: 24, height: 24, decoration: BoxDecoration(color: previewColor, borderRadius: BorderRadius.circular(4), border: Border.all(color: Colors.white70))),
+                        const SizedBox(width: 8),
+                        Expanded(child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(ColorUtils.toHex(previewColor), style: const TextStyle(fontSize: 11, fontFamily: 'Consolas', color: Colors.white, fontWeight: FontWeight.bold)),
+                            const Text('Click to pick • Esc/Right-click to cancel', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 9, color: Colors.white70)),
+                          ],
+                        )),
+                      ]),
                     ),
-                    child: Row(children: [
-                      Container(width: 24, height: 24, decoration: BoxDecoration(color: _pickPreviewColor, borderRadius: BorderRadius.circular(4), border: Border.all(color: Colors.white70))),
-                      const SizedBox(width: 8),
-                      Expanded(child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(ColorUtils.toHex(_pickPreviewColor), style: const TextStyle(fontSize: 11, fontFamily: 'Consolas', color: Colors.white, fontWeight: FontWeight.bold)),
-                          const Text('Click to pick • Esc/Right-click to cancel', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 9, color: Colors.white70)),
-                        ],
-                      )),
-                    ]),
                   ),
                 ),
               ),

@@ -84,6 +84,7 @@ class _PsDocumentPainter extends CustomPainter {
   final Offset? measureStartDoc;
   final Offset? measureEndDoc;
   final double marchingAntsPhase;
+  final double Function()? getMarchingAntsPhase;
   final ui.Image? Function()? getBakedArtworkImage;
   final bool artworkOnlyMode;
   final bool overlayOnlyMode;
@@ -180,6 +181,7 @@ class _PsDocumentPainter extends CustomPainter {
     this.measureStartDoc,
     this.measureEndDoc,
     this.marchingAntsPhase = 0.0,
+    this.getMarchingAntsPhase,
   });
 
   void _drawCheckerboard(Canvas canvas, Rect rect) {
@@ -3682,7 +3684,8 @@ class _PsDocumentPainter extends CustomPainter {
 
     final dashed = Path();
     final double period = dashLen + gapLen;
-    final double phaseOff = (marchingAntsPhase * invZ) % period;
+    final double livePhase = getMarchingAntsPhase?.call() ?? marchingAntsPhase;
+    final double phaseOff = (livePhase * invZ) % period;
     for (final metric in path.computeMetrics()) {
       double dist = -period + phaseOff;
       while (dist < metric.length) {
@@ -3903,42 +3906,55 @@ class _PsToolCursorPainter extends CustomPainter {
       return;
     }
 
-    // 4. SHAPE / FRAME TOOL
+    // 4. SHAPE / FRAME TOOL (Exact shape preview next to precision crosshair!)
     if (tool == PsTool.shape || tool == PsTool.frame) {
       drawCrosshair(c, arm: 8.0, gap: 2.0);
-      final r = Rect.fromLTWH(c.dx + 8.0, c.dy + 8.0, 11.5, 11.5);
-      if (tool == PsTool.frame) {
+      final r = Rect.fromLTWH(c.dx + 8.0, c.dy + 8.0, 12.5, 12.5);
+      if (tool == PsTool.frame && shapeKind.isEmpty) {
         canvas.drawRect(r, pBlk..strokeWidth = 2.2);
         canvas.drawRect(r, pWht);
         canvas.drawLine(r.topLeft, r.bottomRight, pWht);
         canvas.drawLine(r.topRight, r.bottomLeft, pWht);
-      } else if (shapeKind == 'circle') {
-        canvas.drawOval(r, pBlk..strokeWidth = 2.4);
-        canvas.drawOval(r, pWht);
-      } else if (shapeKind == 'star' || shapeKind.contains('star')) {
-        final star = Path();
-        for (int i = 0; i < 10; i++) {
-          final rad = (i.isEven ? 6.0 : 2.6);
-          final ang = -math.pi / 2 + i * math.pi / 5;
-          final pt = Offset(r.center.dx + rad * math.cos(ang),
-              r.center.dy + rad * math.sin(ang));
-          if (i == 0) {
-            star.moveTo(pt.dx, pt.dy);
-          } else {
-            star.lineTo(pt.dx, pt.dy);
-          }
-        }
-        star.close();
-        canvas.drawPath(star, pBlk..strokeWidth = 2.2);
-        canvas.drawPath(star, pWht);
-      } else if (shapeKind == 'arrow' || shapeKind == 'line') {
-        canvas.drawLine(r.bottomLeft, r.topRight, pBlk..strokeWidth = 2.4);
-        canvas.drawLine(r.bottomLeft, r.topRight, pWht);
-      } else {
-        final rr = RRect.fromRectAndRadius(
-            r, Radius.circular(shapeKind == 'rounded' ? 3.2 : 0.0));
+      } else if (shapeKind == 'rect' || shapeKind == 'rectangle') {
+        canvas.drawRect(r, pBlk..strokeWidth = 2.4);
+        canvas.drawRect(r, pWht);
+      } else if (shapeKind == 'rounded') {
+        final rr = RRect.fromRectAndRadius(r, const Radius.circular(3.2));
         canvas.drawRRect(rr, pBlk..strokeWidth = 2.4);
         canvas.drawRRect(rr, pWht);
+      } else if (shapeKind == 'circle' || shapeKind == 'ellipse') {
+        canvas.drawOval(r, pBlk..strokeWidth = 2.4);
+        canvas.drawOval(r, pWht);
+      } else if (shapeKind == 'line') {
+        canvas.drawLine(r.bottomLeft, r.topRight, pBlk..strokeWidth = 2.4);
+        canvas.drawLine(r.bottomLeft, r.topRight, pWht);
+      } else if (shapeKind == 'arrow') {
+        canvas.drawLine(Offset(r.left, r.bottom), Offset(r.right - 2, r.top + 2), pBlk..strokeWidth = 2.4);
+        canvas.drawLine(Offset(r.left, r.bottom), Offset(r.right - 2, r.top + 2), pWht);
+        final head = Path()
+          ..moveTo(r.right, r.top)
+          ..lineTo(r.right - 5.5, r.top + 0.5)
+          ..lineTo(r.right - 0.5, r.top + 5.5)
+          ..close();
+        canvas.drawPath(head, pFillWht);
+        canvas.drawPath(head, pBlk..strokeWidth = 1.2);
+      } else {
+        // Exact vector shape (triangle, star, diamond, pentagon, hexagon, heart, etc.)
+        canvas.save();
+        canvas.translate(r.center.dx, r.center.dy);
+        final shapePath = PsCustomShapesLibrary.buildShapePath(
+          shapeKind,
+          r.width,
+          r.height,
+          cornerRadius: 2.5,
+        );
+        canvas.drawPath(shapePath, pBlk..strokeWidth = 2.4);
+        canvas.drawPath(shapePath, pWht..strokeWidth = 1.3);
+        canvas.restore();
+      }
+      if (tool == PsTool.frame) {
+        canvas.drawLine(r.topLeft, r.bottomRight, pWht..strokeWidth = 0.8);
+        canvas.drawLine(r.topRight, r.bottomLeft, pWht..strokeWidth = 0.8);
       }
       return;
     }

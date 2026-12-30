@@ -5885,7 +5885,28 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
       _activeTool == PsTool.smudge ||
       _activeTool == PsTool.liquify;
 
-  /// Returns a 0ms Native Windows OS Hardware Cursor for Move & all non-ring tools (ZERO rubber-band lag!)
+  bool get _isCustomToolCursorTool =>
+      _isBrushRingCursorTool ||
+      _activeTool == PsTool.marquee ||
+      _activeTool == PsTool.shape ||
+      _activeTool == PsTool.frame ||
+      _activeTool == PsTool.gradient ||
+      _activeTool == PsTool.crop ||
+      _activeTool == PsTool.pen ||
+      _activeTool == PsTool.curvature ||
+      _activeTool == PsTool.lasso ||
+      _activeTool == PsTool.magicWand ||
+      _activeTool == PsTool.eyedropper ||
+      _activeTool == PsTool.paintBucket ||
+      _activeTool == PsTool.measure ||
+      _activeTool == PsTool.patchTool ||
+      _activeTool == PsTool.contentAwareMove ||
+      _activeTool == PsTool.zoom ||
+      _activeTool == PsTool.text ||
+      _activeTool == PsTool.verticalText;
+
+  /// Returns a 0ms Native Windows OS Hardware Cursor for Move/Hand/Handles,
+  /// and hides the OS cursor when the dynamic tool-shaped cursor painter is active.
   MouseCursor _resolveCanvasHardwareCursor(String? hoverHandle) {
     final activeHandle = _activeTransformHandle ?? hoverHandle;
     if (activeHandle != null) return _cursorForTransformHandle(activeHandle);
@@ -5895,7 +5916,7 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
           ? SystemMouseCursors.grabbing
           : SystemMouseCursors.grab;
     }
-    if (_isBrushRingCursorTool) {
+    if (_isCustomToolCursorTool) {
       return SystemMouseCursors.none;
     }
     switch (_activeTool) {
@@ -5904,28 +5925,6 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
       case PsTool.pathSelect:
       case PsTool.directSelect:
         return SystemMouseCursors.basic;
-      case PsTool.text:
-      case PsTool.verticalText:
-        return SystemMouseCursors.text;
-      case PsTool.zoom:
-        return _shiftHeld
-            ? SystemMouseCursors.zoomOut
-            : SystemMouseCursors.zoomIn;
-      case PsTool.marquee:
-      case PsTool.shape:
-      case PsTool.frame:
-      case PsTool.gradient:
-      case PsTool.crop:
-      case PsTool.pen:
-      case PsTool.curvature:
-      case PsTool.lasso:
-      case PsTool.magicWand:
-      case PsTool.eyedropper:
-      case PsTool.paintBucket:
-      case PsTool.measure:
-      case PsTool.patchTool:
-      case PsTool.contentAwareMove:
-        return SystemMouseCursors.precise;
       default:
         return SystemMouseCursors.basic;
     }
@@ -6068,7 +6067,7 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
         _inlineEditingTextLayerId == null &&
         !_spaceHeld &&
         _activeTransformHandle == null &&
-        _isBrushRingCursorTool;
+        _isCustomToolCursorTool;
 
     final viewportWidget = LayoutBuilder(
       builder: (context, constraints) {
@@ -6197,7 +6196,7 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                 onHover: (ev) {
                   // ZERO-REBUILD cursor, ruler & transform-handle hover (0ms native hardware feel!)
                   _hoverCanvasPos = ev.localPosition;
-                  if (_isBrushRingCursorTool) {
+                  if (_isCustomToolCursorTool) {
                     _cursorPosNotifier.value = ev.localPosition;
                   } else if (_showRulers) {
                     final prev = _cursorPosNotifier.value;
@@ -6565,6 +6564,8 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                                               measureEndDoc: _measureEndDoc,
                                               marchingAntsPhase:
                                                   _marchingAntsPhase,
+                                              getMarchingAntsPhase: () =>
+                                                  _marchingAntsPhase,
                                             ),
                                           ),
                                         ),
@@ -6912,7 +6913,9 @@ extension _ImageEditorStudioTopBars on _ImageEditorStudioState {
                                 editingMask: _editingMask,
                                 maskBrushReveal: _maskBrushReveal,
                                 marqueeIsEllipse: _marqueeIsEllipse,
-                                shapeKind: _newShapeKind,
+                                shapeKind: _activeTool == PsTool.frame
+                                    ? _frameShapeKind
+                                    : _newShapeKind,
                                 zoomOutMode: _shiftHeld,
                                 altDuplicateMode: _altHeld,
                                 penCloseHover: _penHoverClosesPath,
