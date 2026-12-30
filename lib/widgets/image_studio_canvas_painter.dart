@@ -498,9 +498,14 @@ class _PsDocumentPainter extends CustomPainter {
     double minTop = double.infinity;
     double maxBot = -double.infinity;
     for (final lm in lines) {
-      final trueAsc = math.max(lm.unscaledAscent, effSize * 0.78);
+      final trueAsc = isRtl
+          ? math.max(lm.ascent, math.max(lm.unscaledAscent, effSize * 1.15))
+          : math.max(lm.unscaledAscent, effSize * 0.78);
       final natDesc = isRtl
-          ? math.max(lm.descent, math.max(effSize * 0.30, lm.unscaledAscent * 0.36))
+          ? math.max(
+              lm.descent,
+              math.max(effSize * 0.62, lm.unscaledAscent * 0.65),
+            )
           : math.max(effSize * 0.18, lm.unscaledAscent * 0.22);
       final lineTop = lm.baseline - trueAsc;
       final lineBot = lm.baseline + natDesc;
@@ -1803,7 +1808,10 @@ class _PsDocumentPainter extends CustomPainter {
         l.strokeWidth * 2.5 +
         (l.textGlowEnabled ? l.textGlowBlur * 2.5 : 0.0) +
         (l.fxStrokeEnabled ? l.fxStrokeWidth * 2.0 : 0.0) +
-        (l.fxBevelEnabled ? l.fxBevelDepth * 2.0 : 0.0);
+        (l.fxBevelEnabled ? (l.fxBevelDepth * 3.0 + 18.0) : 0.0) +
+        ((l.type == 'text' && l.isRtl)
+            ? (l.fontSize * l.scale.abs() * 0.45)
+            : 0.0);
     double rx, ry;
     if (l.rotationDeg.abs() > 0.01) {
       final diag = math.sqrt(hw * hw + hh * hh);
