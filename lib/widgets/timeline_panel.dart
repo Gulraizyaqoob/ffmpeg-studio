@@ -293,6 +293,7 @@ class TimelinePanel extends StatefulWidget {
     required this.onZoomIn,
     required this.onZoomOut,
     required this.onSeek,
+    required this.onSeekEnd,
     required this.onSelectClip,
     required this.onToggleClipLink,
     this.onLinkAudioLayerToClip,

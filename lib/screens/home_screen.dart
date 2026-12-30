@@ -11954,6 +11954,10 @@ class _HomeScreenState extends State<HomeScreen>
     // Cancel any active virtual playback timer so stale ticks cannot pull the playhead back.
     _stopVirtualPlayback();
     _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 500));
+    // If playback was active during seek, mark paused so onSeekEnd can resume.
+    if (wasPlaying && mounted) {
+      setState(() => _isPlaying = false);
+    }
     final seekDur = Duration(milliseconds: (clamped * 1000).round());
     _playheadPosNotifier.value = seekDur;
     if (mounted) {
