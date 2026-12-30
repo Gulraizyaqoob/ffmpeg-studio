@@ -3315,6 +3315,19 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
           accent: const Color(0xFFA855F7),
         ),
         _buildToolCard(
+          'Motion Graphics Templates Studio (40+)',
+          MotionTextTemplatesPanel(
+            isProcessing: _isAnyBusy,
+            onAddToTimeline: (template, {required durationSec}) {
+              _applyOrAddMotionTextTemplate(
+                template,
+                durationSec: durationSec,
+              );
+            },
+          ),
+          accent: const Color(0xFF8B5CF6),
+        ),
+        _buildToolCard(
           isEditingTextLayer
               ? 'Edit Text (${selLayer.name})'
               : 'Add Text Layer',

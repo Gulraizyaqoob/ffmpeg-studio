@@ -4,6 +4,7 @@ import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
 import 'ai_tools_service.dart';
 import 'ffmpeg_service.dart';
+import 'piper_tts_service.dart';
 
 class AutoDubbingResult {
   final String audioPath;
@@ -28,6 +29,7 @@ class AutoDubbingService {
   static void cancel() {
     _cancelRequested = true;
     AiToolsService.cancelActiveTask();
+    PiperTtsService.cancel();
     _mergeProcess?.kill(ProcessSignal.sigterm);
   }
 
@@ -36,6 +38,10 @@ class AutoDubbingService {
     required String sourceLanguageCode,
     required String targetLanguageCode,
     required String voiceId,
+    String ttsEngine = 'edge',
+    double piperLengthScale = 1.0,
+    double piperNoiseScale = 0.667,
+    double piperSentenceSilence = 0.2,
     required double durationSec,
     double sourceOffsetSec = 0.0,
     String originalAudioMode = 'duck',
@@ -128,11 +134,27 @@ class AutoDubbingService {
               .clamp(0.42, 0.82)
               .toDouble(),
         );
-        final path = await AiToolsService.generateEdgeVoiceover(
-          text: text,
-          voiceId: voiceId,
-          outputDir: workDir.path,
-        );
+        final path = ttsEngine == 'piper'
+            ? await PiperTtsService.synthesize(
+                text: text,
+                voiceId: voiceId,
+                outputDir: workDir.path,
+                lengthScale: piperLengthScale,
+                noiseScale: piperNoiseScale,
+                sentenceSilence: piperSentenceSilence,
+                onProgress: (message, progress) => onProgress?.call(
+                  'Piper segment ${i + 1}: $message',
+                  (0.42 + (i / translated.captions.length) * 0.40 + progress *
+                          0.01)
+                      .clamp(0.42, 0.82)
+                      .toDouble(),
+                ),
+              )
+            : await AiToolsService.generateEdgeVoiceover(
+                text: text,
+                voiceId: voiceId,
+                outputDir: workDir.path,
+              );
         _checkCancelled();
         final generatedDuration = await ClipService.probeDurationSec(path);
         if (!generatedDuration.isFinite || generatedDuration <= 0.0) {

@@ -2915,6 +2915,109 @@ $transcriptLines'''
                 );
                 _setStatus('${res.detailNote} -> ${p.basename(res.filePath)}');
               })),
+      AgentTool(
+          'news_article_highlight',
+          'Create an animated documentary News Article / Newspaper Cutout video with a sweeping highlighter marker strip (پٹی ہائی لائٹ) & 3D zoom on any line (English or Urdu RTL) and add to V2 overlay or V1! args {highlight, url?, headline?, body?, source?, badge?, date?, theme?: classic_newspaper|modern_web|dark_breaking|vintage_archive|urdu_akhbar, color?: yellow|red|green|cyan|orange|#HEX, motion?: cinematic_3d_zoom|smooth_zoom_focus|gentle_pan|static_clean, duration?: 5, ratio?: 16:9|9:16|1:1, target?: v1|v2, start_sec?, sfx?: true, dim_unselected?: true}',
+          (a) => done(() async {
+                final url = ns(a['url']);
+                var source = ns(a['source']);
+                var headline = ns(a['headline']);
+                var body = ns(a['body']);
+                var dateText = ns(a['date']);
+                var badge = ns(a['badge'], 'BREAKING NEWS');
+
+                if (url.isNotEmpty) {
+                  _setStatus('Fetching news article from URL...');
+                  final fetched =
+                      await NewsArticleHighlightService.fetchArticleFromUrl(
+                          url);
+                  if (source.isEmpty) source = fetched.sourceName;
+                  if (headline.isEmpty) headline = fetched.headline;
+                  if (body.isEmpty) body = fetched.bodyText;
+                  if (dateText.isEmpty) dateText = fetched.dateText;
+                }
+
+                final rawHighlight = a['highlight'];
+                final phrases = <String>[];
+                if (rawHighlight is List) {
+                  for (final item in rawHighlight) {
+                    final s = '$item'.trim();
+                    if (s.isNotEmpty) phrases.add(s);
+                  }
+                } else {
+                  final s = ns(rawHighlight);
+                  if (s.isNotEmpty) {
+                    phrases.addAll(
+                      s
+                          .split(RegExp(r'[\n|]+'))
+                          .map((e) => e.trim())
+                          .where((e) => e.isNotEmpty),
+                    );
+                  }
+                }
+
+                if (headline.isEmpty && phrases.isNotEmpty) {
+                  headline = phrases.first;
+                }
+                if (headline.isEmpty && body.isEmpty) {
+                  throw Exception(
+                      'Provide a news URL, headline, body, or highlight line.');
+                }
+                if (phrases.isEmpty) {
+                  phrases.add(headline);
+                }
+
+                final isUrduText = RegExp(r'[\u0600-\u06FF]')
+                    .hasMatch('$headline $body ${phrases.join(' ')}');
+                if (source.isEmpty) {
+                  source = isUrduText ? 'روزنامہ خبریں' : 'BREAKING NEWS';
+                }
+                final theme = ns(
+                  a['theme'],
+                  isUrduText ? 'urdu_akhbar' : 'classic_newspaper',
+                );
+
+                final ratio = ns(
+                  a['ratio'],
+                  _aspectRatioMode == '9:16'
+                      ? '9:16'
+                      : (_aspectRatioMode == '1:1' ? '1:1' : '16:9'),
+                );
+
+                final cfg = NewsArticleHighlightConfig(
+                  sourceName: source,
+                  categoryBadge: badge,
+                  dateText: dateText,
+                  headline: headline,
+                  bodyText: body,
+                  highlightPhrases: phrases,
+                  theme: theme,
+                  highlightColorHex: ns(a['color'], 'yellow'),
+                  cameraStyle: ns(a['motion'], 'cinematic_3d_zoom'),
+                  dimUnselected: nb(a['dim_unselected'], true),
+                  includeMarkerSfx: nb(a['sfx'], true),
+                  aspectRatio: ratio,
+                  durationSec: n(a['duration'], 5.0).clamp(3.0, 12.0),
+                  fps: ni(a['fps'], 30).clamp(24, 60),
+                );
+
+                final outPath = await NewsArticleHighlightService.renderVideo(
+                  config: cfg,
+                  onProgress: (msg, _) => _setStatus(msg),
+                );
+
+                final target =
+                    ns(a['target'], _clips.isEmpty ? 'v1' : 'v2').toLowerCase();
+                final startAt =
+                    a['start_sec'] != null ? n(a['start_sec']) : null;
+                await _addVideoToTimelineTarget(
+                  outPath,
+                  asOverlayV2: target == 'v2',
+                  startAtSec: startAt,
+                );
+                _setStatus(
+                    'News Article Highlight added to ${target == "v2" ? "V2 Overlay" : "V1"}: "${phrases.first}"');
+              })),
     ];
   }
 

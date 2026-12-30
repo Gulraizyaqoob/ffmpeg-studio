@@ -9,10 +9,12 @@ import '../services/documentary_motion_service.dart';
 import '../services/documentary_studio_service.dart';
 import '../services/free_image_provider_service.dart';
 import '../services/pollinations_image_service.dart';
+import '../services/piper_tts_service.dart';
 import '../services/skill_importer_service.dart';
 import 'color_picker_dialog.dart';
 import 'free_image_provider_settings_card.dart';
 import 'scene_card_tile.dart';
+import 'piper_voice_manager_dialog.dart';
 
 /// Modular 5-Step Documentary Studio & Skill Importer panel for the AI Tab:
 /// Step 1: Titles & Setup
@@ -59,6 +61,12 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
   final TextEditingController _visualStyleCtrl = TextEditingController();
 
   List<WorkflowSkillTemplate> _skills = const [];
+  String _ttsEngine = 'edge';
+  String _piperVoiceId = 'en_US-lessac-medium';
+  List<PiperVoice> _installedPiperVoices = const [];
+  double _piperLengthScale = 1.0;
+  double _piperNoiseScale = 0.667;
+  double _piperSentenceSilence = 0.2;
 
   @override
   void initState() {
@@ -71,6 +79,7 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
     );
     _visualStyleCtrl.text = _project.lockedVisualStyle;
     _skills = SkillImporterService.listSkills();
+    _loadPiperVoices();
   }
 
   @override
@@ -83,6 +92,91 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
     _visualStyleCtrl.dispose();
     super.dispose();
   }
+
+  Future<void> _loadPiperVoices() async {
+    try {
+      final voices = await PiperTtsService.installedVoices();
+      if (!mounted) return;
+      setState(() {
+        _installedPiperVoices = voices;
+        if (!voices.any((voice) => voice.id == _piperVoiceId) &&
+            voices.isNotEmpty) {
+          _piperVoiceId = voices.first.id;
+        }
+      });
+    } catch (error) {
+      if (mounted) {
+        widget.onStatusUpdate(false, 'Piper voice scan failed: $error', 0.0);
+      }
+    }
+  }
+
+  List<PiperVoice> get _availablePiperVoices {
+    final language = _project.effectiveNarrationLanguage.toLowerCase();
+    final String code;
+    if (language.contains('english')) {
+      code = 'en';
+    } else if (language.contains('urdu')) {
+      code = 'ur';
+    } else if (language.contains('arabic')) {
+      code = 'ar';
+    } else if (language.contains('german')) {
+      code = 'de';
+    } else if (language.contains('french')) {
+      code = 'fr';
+    } else if (language.contains('italian')) {
+      code = 'it';
+    } else if (language.contains('polish')) {
+      code = 'pl';
+    } else if (language.contains('spanish')) {
+      code = 'es';
+    } else {
+      code = '';
+    }
+    final supported = code.isEmpty
+        ? <String>{}
+        : PiperTtsService.voicesForLanguage(code)
+            .map((voice) => voice.id)
+            .toSet();
+    return _installedPiperVoices
+        .where((voice) {
+          if (supported.contains(voice.id)) return true;
+          if (voice.quality != 'Custom') return false;
+          if (code.isEmpty) return true;
+          return voice.id.toLowerCase().startsWith('${code}_') ||
+              voice.id.toLowerCase().startsWith('$code-');
+        })
+        .toList();
+  }
+
+  Widget _piperSlider(
+    String label,
+    double value,
+    double min,
+    double max,
+    ValueChanged<double> onChanged, {
+    String suffix = '',
+  }) =>
+      Row(
+        children: [
+          SizedBox(
+            width: 138,
+            child: Text(
+              '$label: ${value.toStringAsFixed(2)}$suffix',
+              style: const TextStyle(fontSize: 10),
+            ),
+          ),
+          Expanded(
+            child: Slider(
+              value: value,
+              min: min,
+              max: max,
+              onChanged: widget.isProcessing ? null : onChanged,
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+          ),
+        ],
+      );
 
   Future<void> _importSkill() async {
     if (widget.isProcessing) return;
@@ -194,6 +288,15 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
 
   Future<void> _generateVoiceover() async {
     if (widget.isProcessing) return;
+    if (_ttsEngine == 'piper' &&
+        !_availablePiperVoices.any((voice) => voice.id == _piperVoiceId)) {
+      widget.onStatusUpdate(
+        false,
+        'Install a Piper voice compatible with the narration language first.',
+        0.0,
+      );
+      return;
+    }
     _project.ttsScript = DocumentaryStudioService.sanitizeTtsScript(_scriptCtrl.text);
     _scriptCtrl.text = _project.ttsScript;
     if (_project.ttsScript.isEmpty) {
@@ -204,6 +307,11 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
     try {
       final wavPath = await DocumentaryStudioService.generateVoiceoverAudio(
         project: _project,
+        ttsEngine: _ttsEngine,
+        piperVoiceId: _piperVoiceId,
+        piperLengthScale: _piperLengthScale,
+        piperNoiseScale: _piperNoiseScale,
+        piperSentenceSilence: _piperSentenceSilence,
         onProgress: (m, pr) => widget.onStatusUpdate(true, m, pr),
       );
       if (!mounted) return;
@@ -821,12 +929,123 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
                     ],
                     onChanged: busy
                         ? null
-                        : (v) => setState(
-                            () => _project.narrationLanguage = v ?? 'English'),
+                        : (v) => setState(() {
+                            _project.narrationLanguage = v ?? 'English';
+                            if (_ttsEngine == 'piper' &&
+                                _availablePiperVoices.isEmpty) {
+                              _ttsEngine = 'edge';
+                            }
+                          }),
                   ),
                 ),
               ],
             ),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    value: _ttsEngine,
+                    isDense: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Voiceover engine',
+                      isDense: true,
+                      contentPadding:
+                          EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+                    ),
+                    items: const [
+                      DropdownMenuItem(
+                        value: 'edge',
+                        child: Text('Edge TTS (online)'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'piper',
+                        child: Text('Piper TTS (offline)'),
+                      ),
+                    ],
+                    onChanged: busy
+                        ? null
+                        : (value) =>
+                            setState(() => _ttsEngine = value ?? 'edge'),
+                  ),
+                ),
+                if (_ttsEngine == 'piper') ...[
+                  const SizedBox(width: 6),
+                  Expanded(
+                    flex: 2,
+                    child: _availablePiperVoices.isEmpty
+                        ? const Text(
+                            'No compatible Piper voice installed.',
+                            style: TextStyle(
+                                fontSize: 10, color: Colors.orangeAccent),
+                          )
+                        : DropdownButtonFormField<String>(
+                            value: _availablePiperVoices
+                                    .any((voice) => voice.id == _piperVoiceId)
+                                ? _piperVoiceId
+                                : _availablePiperVoices.first.id,
+                            isDense: true,
+                            decoration: const InputDecoration(
+                              labelText: 'Offline voice',
+                              isDense: true,
+                              contentPadding: EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 5),
+                            ),
+                            items: _availablePiperVoices
+                                .map((voice) => DropdownMenuItem(
+                                      value: voice.id,
+                                      child: Text(
+                                        '${voice.name} • ${voice.language}',
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ))
+                                .toList(),
+                            onChanged: busy
+                                ? null
+                                : (value) {
+                                    if (value != null) {
+                                      setState(() => _piperVoiceId = value);
+                                    }
+                                  },
+                          ),
+                  ),
+                  IconButton(
+                    tooltip: 'Install Piper or manage voices',
+                    onPressed: busy
+                        ? null
+                        : () async {
+                            await showPiperVoiceManagerDialog(context);
+                            await _loadPiperVoices();
+                          },
+                    icon: const Icon(Icons.settings_voice_rounded, size: 17),
+                  ),
+                ],
+              ],
+            ),
+            if (_ttsEngine == 'piper') ...[
+              _piperSlider(
+                'Length scale',
+                _piperLengthScale,
+                0.6,
+                1.6,
+                (value) => setState(() => _piperLengthScale = value),
+              ),
+              _piperSlider(
+                'Expressiveness / noise',
+                _piperNoiseScale,
+                0,
+                1.2,
+                (value) => setState(() => _piperNoiseScale = value),
+              ),
+              _piperSlider(
+                'Sentence pause',
+                _piperSentenceSilence,
+                0,
+                1,
+                (value) => setState(() => _piperSentenceSilence = value),
+                suffix: ' s',
+              ),
+            ],
             if (_project.narrationLanguage == 'Custom') ...[
               const SizedBox(height: 5),
               TextField(
@@ -837,7 +1056,9 @@ class _DocumentaryStudioPanelState extends State<DocumentaryStudioPanel> {
                   labelText: 'Custom Narration Language (e.g. Arabic, French, Spanish)',
                   isDense: true,
                 ),
-                onChanged: (v) => _project.customLanguageName = v.trim(),
+                onChanged: (v) => setState(
+                  () => _project.customLanguageName = v.trim(),
+                ),
               ),
             ],
             if (_skills.isNotEmpty) ...[

@@ -1284,12 +1284,19 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                     lineSpacing: layer.lineSpacing,
                                                                     bgOpacity: layer.bgOpacity,
                                                                     isBold: layer.isBold,
-                                                                    fontFamily: layerFontFam,
+                                                                    fontFamily: lStyle.motionFontFamily.isNotEmpty
+                                                                        ? lStyle.motionFontFamily
+                                                                        : layerFontFam,
                                                                     fontPath: layer.fontPath,
                                                                     style: lStyle.copy()
                                                                       ..scale = effScale
                                                                       ..rotation = effRot
                                                                       ..opacity = effOpacity,
+                                                                    isCounter: lStyle.motionCounterEnabled,
+                                                                    counterStart: lStyle.motionCounterStart,
+                                                                    counterEnd: lStyle.motionCounterEnd,
+                                                                    counterPrefix: lStyle.motionCounterPrefix,
+                                                                    counterSuffix: lStyle.motionCounterSuffix,
                                                                   );
                                                                   final localT = (_currentSec - layer.startSec).clamp(0.0, 99999.0);
                                                                   final durT = (layer.endSec - layer.startSec).clamp(0.2, 99999.0);

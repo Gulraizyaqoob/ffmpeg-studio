@@ -5,6 +5,7 @@ import '../models/documentary_project.dart';
 import 'agent_service.dart';
 import 'ai_tools_service.dart';
 import 'offline_ai_service.dart';
+import 'piper_tts_service.dart';
 import 'skill_importer_service.dart';
 
 /// AI Engine for Documentary Studio Steps 1–3:
@@ -335,6 +336,11 @@ Write the complete, engaging, pure spoken TTS narration script now.''';
   /// Generates spoken voiceover MP3 using existing Edge-TTS / Kokoro-TTS service.
   static Future<String> generateVoiceoverAudio({
     required DocumentaryProject project,
+    String ttsEngine = 'edge',
+    String? piperVoiceId,
+    double piperLengthScale = 1.0,
+    double piperNoiseScale = 0.667,
+    double piperSentenceSilence = 0.2,
     void Function(String msg, double progress)? onProgress,
   }) async {
     final cleanScript = sanitizeTtsScript(project.ttsScript);
@@ -348,6 +354,28 @@ Write the complete, engaging, pure spoken TTS narration script now.''';
         : (lang.contains('arabic') ? 'ar-SA-HamedNeural' : 'en-US-AndrewNeural');
 
     onProgress?.call('Synthesizing documentary voiceover ($voiceId)...', 0.15);
+    if (ttsEngine == 'piper') {
+      final selectedPiperVoice = (piperVoiceId ?? '').toLowerCase();
+      if ((lang.contains('urdu') &&
+              !selectedPiperVoice.startsWith('ur_') &&
+              !selectedPiperVoice.startsWith('ur-')) ||
+          (lang.contains('arabic') &&
+              !selectedPiperVoice.startsWith('ar_') &&
+              !selectedPiperVoice.startsWith('ar-'))) {
+        throw UnsupportedError(
+          'The selected Piper voice does not support this narration language. Choose Edge TTS or an installed compatible Piper voice.',
+        );
+      }
+      return PiperTtsService.synthesize(
+        text: cleanScript,
+        voiceId: piperVoiceId ?? 'en_US-lessac-medium',
+        outputDir: dir.path,
+        lengthScale: piperLengthScale,
+        noiseScale: piperNoiseScale,
+        sentenceSilence: piperSentenceSilence,
+        onProgress: onProgress,
+      );
+    }
     return AiToolsService.generateEdgeVoiceover(
       text: cleanScript,
       voiceId: voiceId,

@@ -12,6 +12,7 @@ import '../models/keyframe_easing.dart';
 import '../models/video_effect_presets.dart';
 import '../widgets/color_picker_dialog.dart';
 import 'text_motion_engine.dart';
+import 'motion_text_export_service.dart';
 import 'sticker_renderer.dart';
 import 'audio_spectrum_service.dart';
 
@@ -3144,9 +3145,28 @@ class FFmpegService {
           bgOpacity: mt.bgOpacity,
           isBold: mt.isBold,
           fontPath: mt.fontPath,
+          fontFamily:
+              st.motionFontFamily.isEmpty ? null : st.motionFontFamily,
           style: st,
+          isCounter: st.motionCounterEnabled,
+          counterStart: st.motionCounterStart,
+          counterEnd: st.motionCounterEnd,
+          counterPrefix: st.motionCounterPrefix,
+          counterSuffix: st.motionCounterSuffix,
         );
-        if (st.tickerEnabled) {
+        if (st.motionTemplateId.isNotEmpty) {
+          motionTextConcatAssets.add(
+            await MotionTextExportService.prepareOverlay(
+              spec: spec,
+              tempDirPath: tempMotionTextDir.path,
+              prefix: 'mg_$mIdx',
+              outputWidth: mtW,
+              outputHeight: mtH,
+              startSec: mt.startSec,
+              endSec: mt.endSec,
+            ),
+          );
+        } else if (st.tickerEnabled) {
           tickerExportAssets.add(
             await TextMotionExportHelper.prepareTickerExportAssets(
               spec: spec,
@@ -4057,7 +4077,8 @@ class FFmpegService {
               '[$mtInIdx:v]setpts=PTS-STARTPTS+${mtAsset.startSec.toStringAsFixed(3)}/TB,format=rgba[$mtTag]',
             );
             filters.add(
-              "[$vLabel][$mtTag]overlay=0:0:eof_action=pass:shortest=0:format=auto:"
+              "[$vLabel][$mtTag]overlay=${mtAsset.offsetX}:${mtAsset.offsetY}:"
+              "eof_action=pass:shortest=0:format=auto:"
               "enable='between(t,${mtAsset.startSec.toStringAsFixed(3)},${mtAsset.endSec.toStringAsFixed(3)})'[$nextV]",
             );
             vLabel = nextV;

@@ -2,9 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
 import '../services/ai_tools_service.dart';
+import '../services/piper_tts_service.dart';
 import '../services/tool_command_registry.dart';
 import 'color_picker_dialog.dart';
 import 'collapsible_tool_card.dart';
+import 'piper_voice_manager_dialog.dart';
 
 class AiToolsTab extends StatefulWidget {
   final bool hasVideos;
@@ -38,12 +40,17 @@ class _AiToolsTabState extends State<AiToolsTab> {
   final _ttsController = TextEditingController();
   final _urlController = TextEditingController();
 
-  // Engine: 'edge' (Urdu/Hindi/English Male & Female) or 'kokoro' (Offline English)
+  // Edge is the default; Kokoro and Piper remain opt-in offline engines.
   String _ttsEngine = 'edge';
   String _selectedEdgeVoice = 'ur-PK-AsadNeural';
   String _selectedKokoroVoice = 'am_adam';
+  String _selectedPiperVoice = 'en_US-lessac-medium';
+  List<PiperVoice> _installedPiperVoices = const [];
   double _edgeRatePercent = 0.0; // -30% to +30%
   double _kokoroSpeed = 1.0; // 0.7x to 1.4x
+  double _piperLengthScale = 1.0;
+  double _piperNoiseScale = 0.667;
+  double _piperSentenceSilence = 0.2;
 
   // Video Background Removal (RVM MobileNetV3) state
   String _videoBgMode = 'green'; // green, blur, black, blue, image, transparent, original
@@ -69,6 +76,30 @@ class _AiToolsTabState extends State<AiToolsTab> {
   }
 
   @override
+  void initState() {
+    super.initState();
+    _loadPiperVoices();
+  }
+
+  Future<void> _loadPiperVoices() async {
+    try {
+      final voices = await PiperTtsService.installedVoices();
+      if (!mounted) return;
+      setState(() {
+        _installedPiperVoices = voices;
+        if (!voices.any((voice) => voice.id == _selectedPiperVoice) &&
+            voices.isNotEmpty) {
+          _selectedPiperVoice = voices.first.id;
+        }
+      });
+    } catch (error) {
+      if (mounted) {
+        widget.onStatusUpdate(false, 'Piper voice scan failed: $error', 0.0);
+      }
+    }
+  }
+
+  @override
   void dispose() {
     _ttsController.dispose();
     _urlController.dispose();
@@ -86,24 +117,38 @@ class _AiToolsTabState extends State<AiToolsTab> {
       true,
       _ttsEngine == 'kokoro'
           ? 'Starting Kokoro-TTS ($_selectedKokoroVoice)...'
-          : 'Starting Voiceover ($_selectedEdgeVoice)...',
+          : (_ttsEngine == 'piper'
+              ? 'Starting Piper Offline TTS ($_selectedPiperVoice)...'
+              : 'Starting Voiceover ($_selectedEdgeVoice)...'),
       0.08,
     );
 
     try {
-      final outPath = _ttsEngine == 'kokoro'
-          ? await AiToolsService.generateKokoroVoiceover(
-              text: text,
-              voiceId: _selectedKokoroVoice,
-              speed: _kokoroSpeed,
-              onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
-            )
-          : await AiToolsService.generateEdgeVoiceover(
-              text: text,
-              voiceId: _selectedEdgeVoice,
-              ratePercent: _edgeRatePercent,
-              onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
-            );
+      final String outPath;
+      if (_ttsEngine == 'kokoro') {
+        outPath = await AiToolsService.generateKokoroVoiceover(
+          text: text,
+          voiceId: _selectedKokoroVoice,
+          speed: _kokoroSpeed,
+          onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
+        );
+      } else if (_ttsEngine == 'piper') {
+        outPath = await PiperTtsService.synthesize(
+          text: text,
+          voiceId: _selectedPiperVoice,
+          lengthScale: _piperLengthScale,
+          noiseScale: _piperNoiseScale,
+          sentenceSilence: _piperSentenceSilence,
+          onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
+        );
+      } else {
+        outPath = await AiToolsService.generateEdgeVoiceover(
+          text: text,
+          voiceId: _selectedEdgeVoice,
+          ratePercent: _edgeRatePercent,
+          onProgress: (msg, prog) => widget.onStatusUpdate(true, msg, prog),
+        );
+      }
 
       widget.onOutputReady(outPath);
       await widget.onVideoReady(outPath);
@@ -118,6 +163,37 @@ class _AiToolsTabState extends State<AiToolsTab> {
       }
     }
   }
+
+  Widget _piperSlider(
+    String label,
+    double value,
+    double min,
+    double max,
+    ValueChanged<double> onChanged, {
+    String suffix = '',
+  }) =>
+      Row(
+        children: [
+          SizedBox(
+            width: 138,
+            child: Text(
+              '$label: ${value.toStringAsFixed(2)}$suffix',
+              style: const TextStyle(fontSize: 10),
+            ),
+          ),
+          Expanded(
+            child: Slider(
+              value: value,
+              min: min,
+              max: max,
+              onChanged: widget.isProcessing
+                  ? null
+                  : (next) => onChanged(next),
+              activeColor: const Color(0xFF22C55E),
+            ),
+          ),
+        ],
+      );
 
   Future<void> _pickCustomBgImage() async {
     final res = await FilePicker.platform.pickFiles(
@@ -313,6 +389,8 @@ class _AiToolsTabState extends State<AiToolsTab> {
   @override
   Widget build(BuildContext context) {
     final isKokoro = _ttsEngine == 'kokoro';
+    final isPiper = _ttsEngine == 'piper';
+    final isEdge = _ttsEngine == 'edge';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -618,10 +696,10 @@ class _AiToolsTabState extends State<AiToolsTab> {
           accent: const Color(0xFF22C55E),
         ),
 
-        // 1. AI VOICEOVER STUDIO (Edge-TTS Urdu/Hindi + Kokoro-TTS Offline English)
+        // 1. AI VOICEOVER STUDIO (Edge, Kokoro and Piper)
         if (!widget.hideAudioTools)
           _card(
-          'AI Voiceover Studio (Urdu / Hindi & Kokoro English)',
+          'AI Voiceover Studio (Edge • Kokoro • Piper Offline)',
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -629,13 +707,9 @@ class _AiToolsTabState extends State<AiToolsTab> {
                 children: [
                   Expanded(
                     child: ChoiceChip(
-                      label: const Center(
-                        child: Text(
-                          'Urdu / Edge-TTS',
-                          style: TextStyle(fontSize: 10.5),
-                        ),
-                      ),
-                      selected: !isKokoro,
+                      label: const Text('Edge TTS',
+                          style: TextStyle(fontSize: 10)),
+                      selected: isEdge,
                       selectedColor: const Color(0xFF06B6D4),
                       onSelected: widget.isProcessing
                           ? null
@@ -645,12 +719,8 @@ class _AiToolsTabState extends State<AiToolsTab> {
                   const SizedBox(width: 6),
                   Expanded(
                     child: ChoiceChip(
-                      label: const Center(
-                        child: Text(
-                          'Kokoro (Offline EN)',
-                          style: TextStyle(fontSize: 10.5),
-                        ),
-                      ),
+                      label: const Text('Kokoro',
+                          style: TextStyle(fontSize: 10)),
                       selected: isKokoro,
                       selectedColor: const Color(0xFFA855F7),
                       onSelected: widget.isProcessing
@@ -658,10 +728,22 @@ class _AiToolsTabState extends State<AiToolsTab> {
                           : (_) => setState(() => _ttsEngine = 'kokoro'),
                     ),
                   ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: ChoiceChip(
+                      label: const Text('Piper Offline',
+                          style: TextStyle(fontSize: 10)),
+                      selected: isPiper,
+                      selectedColor: const Color(0xFF22C55E),
+                      onSelected: widget.isProcessing
+                          ? null
+                          : (_) => setState(() => _ttsEngine = 'piper'),
+                    ),
+                  ),
                 ],
               ),
               const SizedBox(height: 7),
-              if (!isKokoro)
+              if (isEdge)
                 DropdownButtonFormField<String>(
                   value: AiToolsService.edgeTtsVoices
                           .containsKey(_selectedEdgeVoice)
@@ -685,7 +767,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
                       : (v) => setState(
                           () => _selectedEdgeVoice = v ?? 'ur-PK-AsadNeural'),
                 )
-              else
+              else if (isKokoro)
                 DropdownButtonFormField<String>(
                   value: AiToolsService.kokoroVoices
                           .containsKey(_selectedKokoroVoice)
@@ -709,23 +791,79 @@ class _AiToolsTabState extends State<AiToolsTab> {
                       : (v) => setState(
                           () => _selectedKokoroVoice = v ?? 'am_adam'),
                 ),
+              if (isPiper) ...[
+                Row(
+                  children: [
+                    Expanded(
+                      child: _installedPiperVoices.isEmpty
+                          ? const Text(
+                              'Download or import a Piper voice to continue.',
+                              style: TextStyle(
+                                  fontSize: 10.5, color: Colors.orangeAccent),
+                            )
+                          : DropdownButtonFormField<String>(
+                              value: _installedPiperVoices.any((voice) =>
+                                      voice.id == _selectedPiperVoice)
+                                  ? _selectedPiperVoice
+                                  : _installedPiperVoices.first.id,
+                              decoration: const InputDecoration(
+                                labelText: 'Installed Piper Voice',
+                              ),
+                              items: _installedPiperVoices
+                                  .map((voice) => DropdownMenuItem(
+                                        value: voice.id,
+                                        child: Text(
+                                          '${voice.name} • ${voice.language}',
+                                          overflow: TextOverflow.ellipsis,
+                                          style:
+                                              const TextStyle(fontSize: 11),
+                                        ),
+                                      ))
+                                  .toList(),
+                              onChanged: widget.isProcessing
+                                  ? null
+                                  : (value) {
+                                      if (value != null) {
+                                        setState(
+                                            () => _selectedPiperVoice = value);
+                                      }
+                                    },
+                            ),
+                    ),
+                    const SizedBox(width: 6),
+                    OutlinedButton.icon(
+                      onPressed: widget.isProcessing
+                          ? null
+                          : () async {
+                              await showPiperVoiceManagerDialog(context);
+                              await _loadPiperVoices();
+                            },
+                      icon: const Icon(Icons.settings_voice_rounded, size: 14),
+                      label: const Text('Manage',
+                          style: TextStyle(fontSize: 10)),
+                    ),
+                  ],
+                ),
+              ],
               const SizedBox(height: 6),
               TextField(
                 controller: _ttsController,
                 maxLines: 3,
-                textDirection: (!isKokoro && _selectedEdgeVoice.startsWith('ur'))
+                textDirection: (isEdge && _selectedEdgeVoice.startsWith('ur'))
                     ? TextDirection.rtl
                     : TextDirection.ltr,
                 style: const TextStyle(fontSize: 12),
                 decoration: InputDecoration(
                   labelText: isKokoro
-                      ? 'English Script (Kokoro-TTS)'
-                      : 'Script (Urdu / Hindi / English)',
+                      ? 'English Script (Kokoro)'
+                      : (isPiper
+                          ? 'Script (Piper Offline)'
+                          : 'Script (Urdu / Hindi / English)'),
                   alignLabelWithHint: true,
                 ),
               ),
               const SizedBox(height: 5),
-              if (!isKokoro) ...[
+              if (isEdge) ...[
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
@@ -750,7 +888,7 @@ class _AiToolsTabState extends State<AiToolsTab> {
                       ? null
                       : (v) => setState(() => _edgeRatePercent = v),
                 ),
-              ] else ...[
+              ] else if (isKokoro) ...[
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
@@ -776,6 +914,29 @@ class _AiToolsTabState extends State<AiToolsTab> {
                       ? null
                       : (v) => setState(() => _kokoroSpeed = v),
                 ),
+              ] else ...[
+                _piperSlider(
+                  'Length scale',
+                  _piperLengthScale,
+                  0.6,
+                  1.6,
+                  (value) => setState(() => _piperLengthScale = value),
+                ),
+                _piperSlider(
+                  'Expressiveness / noise',
+                  _piperNoiseScale,
+                  0.0,
+                  1.2,
+                  (value) => setState(() => _piperNoiseScale = value),
+                ),
+                _piperSlider(
+                  'Sentence pause',
+                  _piperSentenceSilence,
+                  0.0,
+                  1.0,
+                  (value) => setState(() => _piperSentenceSilence = value),
+                  suffix: ' s',
+                ),
               ],
               ElevatedButton.icon(
                 style: ElevatedButton.styleFrom(
@@ -783,12 +944,17 @@ class _AiToolsTabState extends State<AiToolsTab> {
                       const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                   minimumSize: Size.zero,
                 ),
-                onPressed: widget.isProcessing ? null : _generateVoiceover,
+                onPressed: widget.isProcessing ||
+                        (isPiper && _installedPiperVoices.isEmpty)
+                    ? null
+                    : _generateVoiceover,
                 icon: const Icon(Icons.record_voice_over_rounded, size: 15),
                 label: Text(
                   isKokoro
                       ? 'Generate Kokoro Voice & Add to Timeline'
-                      : 'Generate Voiceover & Add to Timeline',
+                      : (isPiper
+                          ? 'Generate Piper Voice & Add to Timeline'
+                          : 'Generate Voiceover & Add to Timeline'),
                   style: const TextStyle(fontSize: 11),
                 ),
               ),

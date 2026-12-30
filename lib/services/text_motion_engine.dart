@@ -3,7 +3,9 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
+import '../data/motion_text_presets.dart' as motion_data;
 import '../models/editor_models.dart';
+import '../models/keyframe_easing.dart';
 import '../models/text_motion_presets.dart';
 import '../widgets/color_picker_dialog.dart';
 
@@ -23,6 +25,11 @@ class MotionTextSpec {
   final String? fontFamily;
   final String? fontPath;
   final LayerStyle style;
+  final bool isCounter;
+  final double counterStart;
+  final double counterEnd;
+  final String counterPrefix;
+  final String counterSuffix;
 
   const MotionTextSpec({
     required this.text,
@@ -38,7 +45,33 @@ class MotionTextSpec {
     required this.style,
     this.fontFamily,
     this.fontPath,
+    this.isCounter = false,
+    this.counterStart = 0.0,
+    this.counterEnd = 100.0,
+    this.counterPrefix = '',
+    this.counterSuffix = '',
   });
+
+  MotionTextSpec withText(String value) => MotionTextSpec(
+        text: value,
+        xPos: xPos,
+        yPos: yPos,
+        fontSize: fontSize,
+        colorHex: colorHex,
+        align: align,
+        letterSpacing: letterSpacing,
+        lineSpacing: lineSpacing,
+        bgOpacity: bgOpacity,
+        isBold: isBold,
+        style: style,
+        fontFamily: fontFamily,
+        fontPath: fontPath,
+        isCounter: isCounter,
+        counterStart: counterStart,
+        counterEnd: counterEnd,
+        counterPrefix: counterPrefix,
+        counterSuffix: counterSuffix,
+      );
 }
 
 /// Prepared FFmpeg export assets for a Scrolling News Ticker Strip (پٹی)
@@ -76,11 +109,15 @@ class MotionTextConcatAsset {
   final String concatFilePath;
   final double startSec;
   final double endSec;
+  final int offsetX;
+  final int offsetY;
 
   const MotionTextConcatAsset({
     required this.concatFilePath,
     required this.startSec,
     required this.endSec,
+    this.offsetX = 0,
+    this.offsetY = 0,
   });
 }
 
@@ -247,14 +284,29 @@ class TextMotionRenderer {
     bool skipExit = false,
   }) {
     final style = spec.style;
-    final preset = TextMotionLibrary.byId(style.textAnimId);
+    var resolvedSpec = spec;
+    if (spec.isCounter) {
+      final eased = KeyframeEasing.evaluate(
+        durationSec <= 0 ? 1.0 : localSec / durationSec,
+        type: style.motionEasing,
+      );
+      final value =
+          spec.counterStart + (spec.counterEnd - spec.counterStart) * eased;
+      final displayValue = value.roundToDouble() == value
+          ? value.round().toString()
+          : value.toStringAsFixed(1);
+      resolvedSpec = spec.withText(
+        '${spec.counterPrefix}$displayValue${spec.counterSuffix}',
+      );
+    }
+    final preset = _presetFor(resolvedSpec);
     final isTicker = style.tickerEnabled || (preset?.isTicker ?? false);
 
     if (isTicker) {
       _paintNewsTicker(
         canvas: canvas,
         size: size,
-        spec: spec,
+        spec: resolvedSpec,
         preset: preset,
         localSec: localSec,
         durationSec: durationSec,
@@ -266,11 +318,50 @@ class TextMotionRenderer {
     _paintMotionTitle(
       canvas: canvas,
       size: size,
-      spec: spec,
+      spec: resolvedSpec,
       preset: preset,
       localSec: localSec,
       durationSec: durationSec,
       skipExit: skipExit,
+    );
+  }
+
+  static TextMotionPreset? _presetFor(MotionTextSpec spec) {
+    final style = spec.style;
+    final legacy = TextMotionLibrary.byId(style.textAnimId);
+    if (legacy != null) return legacy;
+    final templateId = style.motionTemplateId;
+    final builtIn = motion_data.motionTextPresetsById[templateId];
+    if (builtIn != null) return builtIn.toTextMotionPreset();
+    if (templateId.isEmpty) return null;
+    return TextMotionPreset(
+      id: templateId,
+      name: templateId,
+      category: 'custom',
+      layout: style.motionLayout.isEmpty ? 'kinetic' : style.motionLayout,
+      motion: style.motionPrimitive.isEmpty ? 'pop' : style.motionPrimitive,
+      sampleTitle: spec.text,
+      sampleSubtitle: style.textSubtitle,
+      sampleBadge: style.textBadge,
+      textColor: spec.colorHex,
+      accentColor: style.accentColor,
+      accentColor2: style.accentColor2,
+      bgColor: style.bgColor,
+      bgOpacity: spec.bgOpacity,
+      hasBg: style.hasBackground,
+      hasStroke: style.hasStroke,
+      strokeColor: style.strokeColor,
+      strokeWidth: style.strokeWidth,
+      hasShadow: style.hasShadow,
+      isBold: spec.isBold,
+      isItalic: style.isItalic,
+      isRtl: style.isRtl,
+      fontSize: spec.fontSize,
+      xPos: spec.xPos,
+      yPos: spec.yPos,
+      align: spec.align,
+      cornerRadius: style.bgCornerRadius,
+      letterSpacing: spec.letterSpacing,
     );
   }
 
@@ -551,9 +642,12 @@ class TextMotionRenderer {
     final outDur = skipExit ? 0.0 : (style.animOutSec / spd).clamp(0.15, 1.5);
     final rem = (durationSec - localSec).clamp(0.0, 99999.0);
 
-    final double pIn = (localSec / inDur).clamp(0.0, 1.0);
-    final double pOut = (outDur > 0.01 && rem < outDur)
-        ? (rem / outDur).clamp(0.0, 1.0)
+    final double pIn = KeyframeEasing.evaluate(
+      localSec / inDur,
+      type: style.motionEasing,
+    );
+    final double pOut = outDur > 0.01 && rem < outDur
+        ? KeyframeEasing.evaluate(rem / outDur, type: style.motionEasing)
         : 1.0;
 
     // Motion transform state
@@ -1397,6 +1491,11 @@ class TextMotionExportHelper {
       style: spec.style,
       fontFamily: fontFam,
       fontPath: spec.fontPath,
+      isCounter: spec.isCounter,
+      counterStart: spec.counterStart,
+      counterEnd: spec.counterEnd,
+      counterPrefix: spec.counterPrefix,
+      counterSuffix: spec.counterSuffix,
     );
 
     final style = resolvedSpec.style;
@@ -1643,10 +1742,15 @@ class TextMotionExportHelper {
       style: spec.style,
       fontFamily: fontFam,
       fontPath: spec.fontPath,
+      isCounter: spec.isCounter,
+      counterStart: spec.counterStart,
+      counterEnd: spec.counterEnd,
+      counterPrefix: spec.counterPrefix,
+      counterSuffix: spec.counterSuffix,
     );
 
     final style = resolvedSpec.style;
-    final preset = TextMotionLibrary.byId(style.textAnimId);
+    final preset = _presetFor(resolvedSpec);
     final motion = preset?.motion ?? 'pop';
     final isContinuous = preset?.isContinuous ?? false;
     final isProgressive = motion == 'typewriter' || motion == 'word_reveal' || motion == 'decode';

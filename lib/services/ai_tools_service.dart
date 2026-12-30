@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
 import 'audio_cue_analyzer_service.dart';
 import 'ffmpeg_service.dart';
+import 'piper_tts_service.dart';
 
 class AiToolsService {
   static Process? _activeProcess;
@@ -23,6 +24,7 @@ class AiToolsService {
 
   static void cancelActiveTask() {
     _cancelRequested = true;
+    PiperTtsService.cancel();
     try {
       _activeProcess?.kill(ProcessSignal.sigkill);
     } catch (_) {}

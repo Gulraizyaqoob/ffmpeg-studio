@@ -17,6 +17,7 @@ import '../models/sticker_presets.dart';
 import '../models/audio_spectrum_presets.dart';
 import '../models/video_effect_presets.dart';
 import '../models/keyframe_easing.dart';
+import '../models/motion_text_template.dart';
 import '../models/project_template.dart';
 import '../services/ffmpeg_service.dart';
 import '../services/stock_video_service.dart';
@@ -40,6 +41,7 @@ import '../services/text_motion_engine.dart';
 import '../services/sticker_renderer.dart';
 import '../services/audio_spectrum_service.dart';
 import '../services/online_ai_video_service.dart';
+import '../services/news_article_highlight_service.dart';
 import '../services/ai_tools_service.dart';
 import '../services/auto_dubbing_service.dart';
 import '../services/hyperframes_service.dart';
@@ -57,6 +59,7 @@ import '../widgets/multicam_studio_dialog.dart';
 import '../widgets/ai_tools_tab.dart';
 import '../widgets/stock_video_card.dart';
 import '../widgets/text_motion_browser.dart';
+import '../widgets/motion_text_templates_panel.dart';
 import '../widgets/stickers_studio_card.dart';
 import '../widgets/audio_spectrum_card.dart';
 import '../widgets/video_effects_card.dart';
@@ -72,6 +75,7 @@ import '../widgets/batch_guard_settings_dialog.dart';
 import '../widgets/documentary_studio_panel.dart';
 import '../widgets/auto_documentary_from_url_panel.dart';
 import '../widgets/online_ai_video_card.dart';
+import '../widgets/news_article_highlight_card.dart';
 import '../widgets/hyperframes_card.dart';
 import '../widgets/sfx_studio_card.dart';
 import '../widgets/offline_ai_studio_card.dart';
@@ -23888,6 +23892,30 @@ class _HomeScreenState extends State<HomeScreen>
           ),
           accent: const Color(0xFFFB7185),
         ),
+        const SizedBox(height: 10),
+        _buildToolCard(
+          'News Article Highlighter (Newspaper & Web Cutout)',
+          NewsArticleHighlightCard(
+            isProcessing: _isAnyBusy,
+            projectAspectRatio: _aspectRatioMode,
+            onStatusUpdate: (busy, status, prog) {
+              setState(() {
+                _isProcessing = busy;
+                _statusMessage = status;
+                _progress = prog;
+                _showStatusCard = true;
+              });
+              _syncSpinner();
+            },
+            onVideoReady: (path, {required asOverlayV2}) async {
+              await _addVideoToTimelineTarget(
+                path,
+                asOverlayV2: asOverlayV2,
+              );
+            },
+          ),
+          accent: const Color(0xFFFACC15),
+        ),
       ],
     );
   }
@@ -24351,6 +24379,101 @@ class _HomeScreenState extends State<HomeScreen>
       _statusMessage = preset.isTicker
           ? 'Added Scrolling Ticker Strip (پٹی): "${preset.name}"'
           : 'Added Motion Text "${preset.name}" on Timeline!';
+      _showStatusCard = true;
+    });
+  }
+
+  Future<void> _applyOrAddMotionTextTemplate(
+    MotionTextTemplate template, {
+    required double durationSec,
+  }) async {
+    if (_isAnyBusy) return;
+    final effectiveText = template.text.trim();
+    if (effectiveText.isEmpty) {
+      _setStatus('Enter primary text before adding a motion template.');
+      return;
+    }
+    final isRtl = template.isRtl || TextMotionRenderer.hasRtlChars(effectiveText);
+    var fontPath = StudioFontManager.resolvePath(template.fontFamily) ??
+        _activeFontPath;
+    if (isRtl) {
+      fontPath = StudioFontManager.resolvePath('Jameel Noori Nastaleeq') ??
+          StudioFontManager.resolvePath('Noto Nastaliq Urdu') ??
+          StudioFontManager.resolvePath('Tahoma (Urdu/Arabic)') ??
+          fontPath;
+    }
+    final family = template.fontFamily;
+    final loadedFamily = await StudioFontManager.loadFontFamily(fontPath);
+    if (!mounted) return;
+
+    _pushHistory();
+    final startAt = _currentSec.clamp(0.0, 99999.0).toDouble();
+    final duration = durationSec.clamp(0.8, 3600.0).toDouble();
+    final layerId = 'mg_${DateTime.now().microsecondsSinceEpoch}';
+    final shortName = effectiveText.length > 28
+        ? '${effectiveText.substring(0, 28)}…'
+        : effectiveText;
+    final layer = TimelineLayer(
+      id: layerId,
+      type: 'text',
+      name: shortName,
+      content: effectiveText,
+      startSec: startAt,
+      endSec: startAt + duration,
+      position: 'custom',
+      xPos: template.x,
+      yPos: template.y,
+      size: template.fontSize,
+      color: template.primaryColor,
+      fontPath: fontPath,
+      align: template.align,
+      textCase: 'normal',
+      letterSpacing: template.letterSpacing,
+      lineSpacing: isRtl ? 1.45 : 1.2,
+      bgOpacity: template.backgroundOpacity,
+      isBold: template.isBold,
+    );
+    final style = LayerStyle(
+      scale: template.scale,
+      opacity: template.opacity,
+      hasBackground: template.hasBackground,
+      bgColor: template.backgroundColor,
+      bgCornerRadius: template.cornerRadius,
+      hasStroke: template.hasStroke,
+      strokeColor: '#000000',
+      strokeWidth: 2,
+      hasShadow: template.hasShadow,
+      isItalic: template.isItalic,
+      isRtl: isRtl,
+      textAnimId: template.id,
+      motionTemplateId: template.id,
+      motionLayout: template.layout,
+      motionPrimitive: template.motion,
+      motionFontFamily: family,
+      motionEasing: template.easing,
+      motionCounterEnabled: template.isCounter,
+      motionCounterStart: template.counterStart,
+      motionCounterEnd: template.counterEnd,
+      motionCounterPrefix: template.counterPrefix,
+      motionCounterSuffix: template.counterSuffix,
+      textSubtitle: template.subtitle,
+      textBadge: template.badge,
+      accentColor: template.accentColor,
+      accentColor2: template.accentColor,
+      animInSec: template.introDuration,
+      animOutSec: template.outroDuration,
+    );
+    setState(() {
+      _layers.add(layer);
+      _layerStyles[layerId] = style;
+      if (loadedFamily != null) _layerFontFamilies[layerId] = loadedFamily;
+      _selectedLayerId = layerId;
+      _selectedClipId = null;
+      _selectedCaptionId = null;
+      _textController.text = effectiveText;
+      _propTextController.text = effectiveText;
+      _statusMessage =
+          'Added "${template.name}" to the timeline at ${startAt.toStringAsFixed(2)}s.';
       _showStatusCard = true;
     });
   }

@@ -153,6 +153,16 @@ class LayerStyle {
 
   // Motion Text Animation & Scrolling News Ticker (پٹی) Properties
   String textAnimId; // 'none' or preset ID from TextMotionLibrary (270+ presets)
+  String motionTemplateId;
+  String motionLayout;
+  String motionPrimitive;
+  String motionFontFamily;
+  String motionEasing;
+  bool motionCounterEnabled;
+  double motionCounterStart;
+  double motionCounterEnd;
+  String motionCounterPrefix;
+  String motionCounterSuffix;
   String textSubtitle; // Optional 2nd line (Lower Third, Name Card, Chapter, Outro)
   String textBadge; // Optional badge label ('BREAKING', 'تازہ ترین', 'CH 01', 'LIVE')
   String accentColor; // Primary accent color (#RRGGBB)
@@ -219,6 +229,16 @@ class LayerStyle {
     this.shadowOffsetY = 3.0,
     this.shadowOpacity = 0.75,
     this.textAnimId = 'none',
+    this.motionTemplateId = '',
+    this.motionLayout = '',
+    this.motionPrimitive = '',
+    this.motionFontFamily = '',
+    this.motionEasing = 'linear',
+    this.motionCounterEnabled = false,
+    this.motionCounterStart = 0.0,
+    this.motionCounterEnd = 100.0,
+    this.motionCounterPrefix = '',
+    this.motionCounterSuffix = '',
     this.textSubtitle = '',
     this.textBadge = '',
     this.accentColor = '#06B6D4',
@@ -289,6 +309,16 @@ class LayerStyle {
         shadowOffsetY: shadowOffsetY,
         shadowOpacity: shadowOpacity,
         textAnimId: textAnimId,
+        motionTemplateId: motionTemplateId,
+        motionLayout: motionLayout,
+        motionPrimitive: motionPrimitive,
+        motionFontFamily: motionFontFamily,
+        motionEasing: motionEasing,
+        motionCounterEnabled: motionCounterEnabled,
+        motionCounterStart: motionCounterStart,
+        motionCounterEnd: motionCounterEnd,
+        motionCounterPrefix: motionCounterPrefix,
+        motionCounterSuffix: motionCounterSuffix,
         textSubtitle: textSubtitle,
         textBadge: textBadge,
         accentColor: accentColor,
@@ -352,6 +382,16 @@ class LayerStyle {
         'shadowOffsetY': shadowOffsetY,
         'shadowOpacity': shadowOpacity,
         'textAnimId': textAnimId,
+        'motionTemplateId': motionTemplateId,
+        'motionLayout': motionLayout,
+        'motionPrimitive': motionPrimitive,
+        'motionFontFamily': motionFontFamily,
+        'motionEasing': motionEasing,
+        'motionCounterEnabled': motionCounterEnabled,
+        'motionCounterStart': motionCounterStart,
+        'motionCounterEnd': motionCounterEnd,
+        'motionCounterPrefix': motionCounterPrefix,
+        'motionCounterSuffix': motionCounterSuffix,
         'textSubtitle': textSubtitle,
         'textBadge': textBadge,
         'accentColor': accentColor,
@@ -415,6 +455,16 @@ class LayerStyle {
         shadowOffsetY: (j['shadowOffsetY'] ?? 3.0).toDouble(),
         shadowOpacity: (j['shadowOpacity'] ?? 0.75).toDouble(),
         textAnimId: (j['textAnimId'] ?? 'none').toString(),
+        motionTemplateId: (j['motionTemplateId'] ?? '').toString(),
+        motionLayout: (j['motionLayout'] ?? '').toString(),
+        motionPrimitive: (j['motionPrimitive'] ?? '').toString(),
+        motionFontFamily: (j['motionFontFamily'] ?? '').toString(),
+        motionEasing: (j['motionEasing'] ?? 'linear').toString(),
+        motionCounterEnabled: j['motionCounterEnabled'] == true,
+        motionCounterStart: (j['motionCounterStart'] ?? 0.0).toDouble(),
+        motionCounterEnd: (j['motionCounterEnd'] ?? 100.0).toDouble(),
+        motionCounterPrefix: (j['motionCounterPrefix'] ?? '').toString(),
+        motionCounterSuffix: (j['motionCounterSuffix'] ?? '').toString(),
         textSubtitle: (j['textSubtitle'] ?? '').toString(),
         textBadge: (j['textBadge'] ?? '').toString(),
         accentColor: (j['accentColor'] ?? '#06B6D4').toString(),
