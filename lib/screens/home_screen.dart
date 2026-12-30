@@ -20910,6 +20910,11 @@ class _HomeScreenState extends State<HomeScreen>
           onAddLayer: _handleAddLayerAction,
           onAddShape: _addShapeLayer,
           onSeek: _seekToSeconds,
+          onSeekEnd: (sec, wasPlaying) {
+            if (wasPlaying && !_isPlaying) {
+              _togglePlayPause();
+            }
+          },
           onRemoveImageBackground: (layer) =>
               _handleRemoveImageBackground(layer.content, targetLayer: layer),
           onPickLayerCustomFont: (layer) => _pickSingleFile(
