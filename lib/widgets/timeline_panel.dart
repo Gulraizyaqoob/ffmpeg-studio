@@ -6696,7 +6696,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                         child: Text(
                           tag,
                           style: TextStyle(
-                            fontSize: hasCustomLabel ? 8.2 : 9.2,
+                            fontSize: 10,
                             fontWeight: FontWeight.bold,
                             color: badgeFg,
                           ),
