@@ -12029,12 +12029,20 @@ class _HomeScreenState extends State<HomeScreen>
         _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 250));
         return;
       } else {
-        await _player.pause();
+        if (wasPlaying) {
+          _startVirtualPlayback();
+        } else {
+          await _player.pause();
+        }
         _seekLockUntil = DateTime.now().add(const Duration(milliseconds: 200));
         return;
       }
     }
 
+    if (_clips.isEmpty && wasPlaying) {
+      _startVirtualPlayback();
+      return;
+    }
     if (_previewPath != null && _player.state.playlist.medias.isNotEmpty) {
       final playerTargetSec = clamped <= playerMaxSec
           ? clamped
