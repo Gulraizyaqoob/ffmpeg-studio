@@ -4387,6 +4387,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                     onToggleEye:
                                         widget.onToggleCaptionTrackVisibility,
                                     onToggleLock: () => _toggleTrackLock('C1'),
+                                    onDoubleTap: () => _showTrackRenameDialog('C1'),
                                   ),
                                   for (final extraTrack
                                       in widget.extraCaptionTracks)
@@ -4406,6 +4407,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                           ?.call(extraTrack.id),
                                       onToggleLock: () =>
                                           _toggleTrackLock(extraTrack.id),
+                                      onDoubleTap: () => _showTrackRenameDialog(extraTrack.id),
                                     ),
                                   ...visualLaneKeys.map((laneKey) {
                                     final laneEntries = visualLaneMap[laneKey]!;
@@ -4440,6 +4442,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                         }
                                       },
                                       onToggleLock: () => _toggleTrackLock(tag),
+                                      onDoubleTap: () => _showTrackRenameDialog(tag),
                                     );
                                   }),
                                   _buildSlimHeaderCell(
@@ -4453,6 +4456,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                     onToggleEye: widget.onToggleV1Visibility,
                                     onToggleLock: () => _toggleTrackLock('V1'),
                                     showBottomDivider: true,
+                                    onDoubleTap: () => _showTrackRenameDialog('V1'),
                                   ),
                                   _buildSlimHeaderCell(
                                     tag: 'A1',
@@ -4480,6 +4484,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                     onToggleSolo: () =>
                                         _toggleAudioTrackSolo('A1'),
                                     onToggleLock: () => _toggleTrackLock('A1'),
+                                    onDoubleTap: () => _showTrackRenameDialog('A1'),
                                   ),
                                   ...audioLaneKeys.map((laneKey) {
                                     final laneEntries = audioLaneMap[laneKey]!;
@@ -4506,6 +4511,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                       onToggleSolo: () =>
                                           _toggleAudioTrackSolo(tag),
                                       onToggleLock: () => _toggleTrackLock(tag),
+                                      onDoubleTap: () => _showTrackRenameDialog(tag),
                                     );
                                   }),
                                 ],
@@ -6604,6 +6610,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
     VoidCallback? onToggleLock,
     VoidCallback? onToggleMute,
     VoidCallback? onToggleSolo,
+    VoidCallback? onDoubleTap,
+    VoidCallback? onSecondaryTapUp,
   }) {
     final badgeBg = isSelected
         ? const Color(0xFF2563EB)
@@ -6615,6 +6623,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: onTap,
+      onDoubleTap: onDoubleTap,
+      onSecondaryTapUp: onSecondaryTapUp,
       child: Container(
         height: height,
         padding: const EdgeInsets.symmetric(horizontal: 4),
@@ -6676,11 +6686,10 @@ class _TimelinePanelState extends State<TimelinePanel> {
               Padding(
                 padding: const EdgeInsets.only(left: 4),
                 child: Tooltip(
-                  message: 'Tap to rename',
+                  message: 'Double-click track header to rename',
                   child: GestureDetector(
                     onTap: () {
-                      // Open rename dialog or inline editing
-                      // For now, show simple label display
+                      _showTrackRenameDialog(tag);
                     },
                     child: Container(
                       padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
@@ -6778,6 +6787,40 @@ class _TimelinePanelState extends State<TimelinePanel> {
         ),
       ),
     );
+  }
+
+  Future<void> _showTrackRenameDialog(String trackId) async {
+    if (!mounted) return;
+    final currentLabel = widget.trackLabels[trackId] ?? '';
+    final ctrl = TextEditingController(text: currentLabel);
+    final result = await showDialog<String>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: Text('Rename Track $trackId'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(
+            hintText: 'Enter track label',
+            border: OutlineInputBorder(),
+          ),
+          onSubmitted: (v) => Navigator.of(dialogCtx).pop(v.trim()),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(null),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(ctrl.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    if (result != null) {
+      widget.onTrackRenamed?.call(trackId, result);
+    }
   }
 
   Widget _buildExtraCaptionsLane(
