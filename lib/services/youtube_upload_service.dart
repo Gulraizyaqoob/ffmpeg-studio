@@ -85,27 +85,22 @@ class YouTubeUploadService {
         final buffer = StringBuffer();
         socket.listen((chunk) {
           buffer.write(String.fromCharCodes(chunk));
-          // Wait briefly for full request headers.
           final requestStr = buffer.toString();
-          if (requestStr.contains('\r\n\r\n') ||
-              requestStr.isEmpty) {
-            String? code;
-            final match = RegExp(r'GET /\?[^\r\n]*code=([^&\s]+)')
-                .firstMatch(requestStr);
-            code = match?.group(1);
+          final match = RegExp(r'GET /\?[^\r\n]*code=([^&\s]+)')
+              .firstMatch(requestStr);
+          final code = match?.group(1);
 
-            final response = code != null
-                ? 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n'
-                    '<html><body><h3>YouTube authorization successful!</h3>'
-                    '<p>You can close this window and return to FFmpeg Studio.</p>'
-                    '</body></html>'
-                : 'HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\n\r\n'
-                    '<html><body><h3>Authorization failed</h3></body></html>';
-            socket.write(response);
-            socket.close();
-            if (!completer.isCompleted) {
-              completer.complete(code);
-            }
+          final response = code != null
+              ? 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n'
+                  '<html><body><h3>YouTube authorization successful!</h3>'
+                  '<p>You can close this window and return to FFmpeg Studio.</p>'
+                  '</body></html>'
+              : 'HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\n\r\n'
+                  '<html><body><h3>Authorization failed</h3></body></html>';
+          socket.write(response);
+          socket.close();
+          if (!completer.isCompleted) {
+            completer.complete(code);
           }
         });
       });
@@ -172,17 +167,14 @@ class YouTubeUploadService {
   static Future<void> _launchBrowser(String url) async {
     try {
       if (Platform.isWindows) {
-        // Windows: use 'start' command
         await Process.run('cmd', ['/c', 'start', '', url]);
       } else if (Platform.isMacOS) {
-        // macOS: use 'open'
         await Process.run('open', [url]);
       } else {
-        // Linux: try xdg-open
         await Process.run('xdg-open', [url]);
       }
     } catch (_) {
-      // Fallback: just ignore - user can manually copy the URL
+      // Fallback: ignore - user can manually copy the URL.
     }
   }
 
@@ -197,7 +189,8 @@ class YouTubeUploadService {
     client.connectionTimeout = const Duration(seconds: 30);
     try {
       final request = await client.postUrl(Uri.parse(_tokenEndpoint));
-      request.headers.contentType = ContentType.formUrlEncoded;
+      request.headers.contentType =
+          ContentType.parse('application/x-www-form-urlencoded');
       final body = {
         'code': code,
         'client_id': clientId,
@@ -226,7 +219,8 @@ class YouTubeUploadService {
     client.connectionTimeout = const Duration(seconds: 30);
     try {
       final request = await client.postUrl(Uri.parse(_tokenEndpoint));
-      request.headers.contentType = ContentType.formUrlEncoded;
+      request.headers.contentType =
+          ContentType.parse('application/x-www-form-urlencoded');
       final body = {
         'client_id': clientId,
         'client_secret': clientSecret,
@@ -356,13 +350,12 @@ class YouTubeUploadService {
       const chunkSize = 8 * 1024 * 1024; // 8 MB
       int bytesUploaded = 0;
       final totalChunks = (fileSize / chunkSize).ceil();
-      YouTubeUploadResult? finalResult;
 
       for (int chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
         final start = chunkIndex * chunkSize;
         final end = min(start + chunkSize, fileSize);
         final chunkLength = end - start;
-        final chunkData = await videoFile.read(start, end);
+        final chunkData = await _readFileRange(videoFile, start, chunkLength);
 
         final chunkResponse = await _httpRequest(
           method: 'PUT',
@@ -412,12 +405,11 @@ class YouTubeUploadService {
           }
 
           onProgress(1.0, 'Upload complete!');
-          finalResult = YouTubeUploadResult(
+          return YouTubeUploadResult(
             videoId: videoId,
             videoUrl: 'https://www.youtube.com/watch?v=$videoId',
             thumbnailUrl: thumbnailUrl,
           );
-          return finalResult;
         }
 
         if (chunkResponse.statusCode == 401) {
@@ -435,11 +427,21 @@ class YouTubeUploadService {
         return null;
       }
 
-      return finalResult;
+      return null;
     } catch (e) {
       onError('Upload error: $e');
       return null;
     }
+  }
+
+  /// Read a byte range from a file using a stream.
+  static Future<List<int>> _readFileRange(File file, int start, int length) async {
+    final stream = file.openRead(start, length);
+    final result = <int>[];
+    await for (final chunk in stream) {
+      result.addAll(chunk);
+    }
+    return result;
   }
 
   /// Upload a custom thumbnail for the given video.
@@ -450,17 +452,9 @@ class YouTubeUploadService {
   }) async {
     try {
       final bytes = await File(thumbnailPath).readAsBytes();
-      final boundary = '----YouTubeUploadBoundary${DateTime.now().millisecondsSinceEpoch}';
-      
-      final requestBody = [
-        '--$boundary',
-        'Content-Disposition: form-data; name="media"; filename="thumbnail.jpg"',
-        'Content-Type: image/jpeg',
-        '',
-        '',
-      ].join('\r\n');
+      final boundary =
+          '----YouTubeUploadBoundary${DateTime.now().millisecondsSinceEpoch}';
 
-      // We'll use a multipart request via HttpClient
       final client = HttpClient();
       client.connectionTimeout = const Duration(seconds: 60);
       try {
@@ -468,17 +462,26 @@ class YouTubeUploadService {
           Uri.parse('$_thumbnailEndpoint?videoId=$videoId'),
         );
         request.headers.set('Authorization', 'Bearer $accessToken');
-        request.headers.contentType =
-            ContentType('multipart', 'form-data', {'boundary': boundary});
+        request.headers.contentType = ContentType(
+          'multipart',
+          'form-data',
+          {'boundary': boundary},
+        );
 
-        // Write multipart body
-        request.write(requestBody);
+        final preamble =
+            '--$boundary\r\n'
+            'Content-Disposition: form-data; name="media"; filename="thumbnail.jpg"\r\n'
+            'Content-Type: image/jpeg\r\n'
+            '\r\n';
+        final trailer = '\r\n--$boundary--\r\n';
+
+        request.add(utf8.encode(preamble));
         request.add(bytes);
-        request.write('\r\n--$boundary--\r\n');
+        request.add(utf8.encode(trailer));
 
         final response = await request.close();
         final bodyStr = await response.transform(utf8.decoder).join();
-        
+
         if (response.statusCode == 200) {
           final data = jsonDecode(bodyStr) as Map<String, dynamic>;
           final items = data['items'] as List?;
@@ -494,8 +497,11 @@ class YouTubeUploadService {
                 'default'
               ]) {
                 final entry = thumbnails[quality];
-                if (entry != null) {
-                  return entry['url'] as String?;
+                if (entry != null && entry is Map) {
+                  final url = entry['url'];
+                  if (url is String) {
+                    return url;
+                  }
                 }
               }
             }
@@ -556,7 +562,7 @@ class YouTubeUploadService {
     final random = Random.secure();
     return String.fromCharCodes(Iterable.generate(
       length,
-      () => chars.codeUnitAt(random.nextInt(chars.length)),
+      (_) => chars.codeUnitAt(random.nextInt(chars.length)),
     ));
   }
 }
