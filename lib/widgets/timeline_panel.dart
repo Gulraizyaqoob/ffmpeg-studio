@@ -6611,7 +6611,6 @@ class _TimelinePanelState extends State<TimelinePanel> {
     VoidCallback? onToggleMute,
     VoidCallback? onToggleSolo,
     VoidCallback? onDoubleTap,
-    VoidCallback? onSecondaryTapUp,
   }) {
     final badgeBg = isSelected
         ? const Color(0xFF2563EB)
@@ -6624,7 +6623,6 @@ class _TimelinePanelState extends State<TimelinePanel> {
       behavior: HitTestBehavior.opaque,
       onTap: onTap,
       onDoubleTap: onDoubleTap,
-      onSecondaryTapUp: onSecondaryTapUp,
       child: Container(
         height: height,
         padding: const EdgeInsets.symmetric(horizontal: 4),
