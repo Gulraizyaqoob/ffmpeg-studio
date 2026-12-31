@@ -6758,8 +6758,6 @@ class _TimelinePanelState extends State<TimelinePanel> {
                   child: InkWell(
                     onTap: onToggleSolo,
                     borderRadius: BorderRadius.circular(3),
-                    constraints: const BoxConstraints(),
-                    padding: EdgeInsets.zero,
                     child: Container(
                       width: 17,
                       height: 17,
