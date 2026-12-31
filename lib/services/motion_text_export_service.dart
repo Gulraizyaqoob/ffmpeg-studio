@@ -2,7 +2,6 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 
 import '../services/text_motion_engine.dart';
@@ -37,14 +36,21 @@ class MotionTextExportService {
     }
 
     Rect? contentBounds;
+    int frameCount = 0;
+    int maxAlpha = 0;
     for (final framePath in sourceFrames.toSet()) {
-      final frameBounds = await _alphaBounds(framePath);
+      frameCount++;
+      final frameBounds = await _alphaBounds(framePath, frameCount, maxAlpha);
       if (frameBounds == null) continue;
       contentBounds = contentBounds == null
           ? frameBounds
           : contentBounds!.expandToInclude(frameBounds);
     }
     if (contentBounds == null) {
+      if (frameCount > 0) {
+        print(
+            'DEBUG: Motion text export checked $frameCount frames, maxAlpha=$maxAlpha, outputW=$outputWidth outputH=$outputHeight');
+      }
       throw StateError('Motion text export produced fully transparent frames.');
     }
 
@@ -107,14 +113,13 @@ class MotionTextExportService {
   static String _escapePath(String path) =>
       p.absolute(path).replaceAll('\\', '/').replaceAll("'", "'\\''");
 
-  static Future<Rect?> _alphaBounds(String path) async {
+  static Future<Rect?> _alphaBounds(String path, int frameIndex, int maxAlpha) async {
     final codec = await ui.instantiateImageCodec(await File(path).readAsBytes());
     try {
       final frame = await codec.getNextFrame();
       final image = frame.image;
       try {
-        final data =
-            await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+        final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
         if (data == null) throw StateError('Could not read motion overlay pixels.');
         final bytes = data.buffer.asUint8List(
           data.offsetInBytes,
@@ -124,17 +129,31 @@ class MotionTextExportService {
         var minY = image.height;
         var maxX = -1;
         var maxY = -1;
-        for (var y = 0; y < image.height; y += 2) {
-          var offset = (y * image.width + 3);
-          for (var x = 0; x < image.width; x += 2, offset += 8) {
-            if (bytes[offset] > 2) {
+        int frameMaxAlpha = 0;
+
+        // Scan every pixel (not every 2nd) so single-pixel text and anti-aliased
+        // edges (common with RTL/Urdu glyphs) are not missed.
+        final width = image.width;
+        final height = image.height;
+        final stride = width * 4; // 4 bytes per pixel in rawRgba
+        for (var y = 0; y < height; y++) {
+          final rowOffset = y * stride;
+          for (var x = 0; x < width; x++) {
+            final pixelOffset = rowOffset + x * 4;
+            // rawRgba: R=0, G=1, B=2, A=3
+            final alpha = bytes[pixelOffset + 3];
+            if (alpha > 2) {
               minX = math.min(minX, x);
               minY = math.min(minY, y);
               maxX = math.max(maxX, x);
               maxY = math.max(maxY, y);
+              frameMaxAlpha = math.max(frameMaxAlpha, alpha);
             }
           }
         }
+
+        maxAlpha = math.max(maxAlpha, frameMaxAlpha);
+
         return maxX < minX || maxY < minY
             ? null
             : Rect.fromLTRB(
