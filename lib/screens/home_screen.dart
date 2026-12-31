@@ -389,7 +389,6 @@ class _SequenceData {
         markers = markers ?? [],
         cutTransitionsByClipId = cutTransitionsByClipId ?? {},
         cutDurationsByClipId = cutDurationsByClipId ?? {},
-        trackLabels = trackLabels ?? {},
         undoStack = undoStack ?? [],
         redoStack = redoStack ?? [];
 
