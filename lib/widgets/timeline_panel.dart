@@ -6632,7 +6632,6 @@ class _TimelinePanelState extends State<TimelinePanel> {
               onTap: onToggleLock,
               child: Padding(
                 padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(),
                 child: Icon(
                   isLocked ? Icons.lock_rounded : Icons.lock_open_rounded,
                   size: 13,
@@ -6713,7 +6712,6 @@ class _TimelinePanelState extends State<TimelinePanel> {
           onTap: onToggleEye,
           child: Padding(
             padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(),
             child: Icon(
               isVisible
                   ? Icons.visibility_rounded
