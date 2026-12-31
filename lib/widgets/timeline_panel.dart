@@ -6653,7 +6653,6 @@ class _TimelinePanelState extends State<TimelinePanel> {
                 child: InkWell(
                   onTap: onToggleLock,
                   child: Padding(
-                    constraints: const BoxConstraints(),
                     padding: EdgeInsets.zero,
                     child: Icon(
                       isLocked ? Icons.lock_rounded : Icons.lock_open_rounded,
