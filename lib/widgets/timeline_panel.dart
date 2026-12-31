@@ -6629,7 +6629,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
         width: _trackHeaderWidth,
         clipBehavior: Clip.hardEdge,
         height: height,
-        padding: const EdgeInsets.symmetric(horizontal: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 5),
         decoration: BoxDecoration(
           color: isSelected
               ? const Color(0xFF1E293B)
@@ -6645,6 +6645,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
           ),
         ),
         child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
           children: [
             if (onToggleLock != null)
               Tooltip(
@@ -6652,10 +6653,11 @@ class _TimelinePanelState extends State<TimelinePanel> {
                 child: InkWell(
                   onTap: onToggleLock,
                   child: Padding(
-                    padding: const EdgeInsets.only(right: 3),
+                    constraints: const BoxConstraints(),
+                    padding: EdgeInsets.zero,
                     child: Icon(
                       isLocked ? Icons.lock_rounded : Icons.lock_open_rounded,
-                      size: 10.5,
+                      size: 14,
                       color: isLocked ? Colors.amberAccent : Colors.white30,
                     ),
                   ),
@@ -6674,18 +6676,16 @@ class _TimelinePanelState extends State<TimelinePanel> {
                     mainAxisAlignment: MainAxisAlignment.center,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      // Track ID badge (make slightly more compact vertically ONLY when custom label is shown)
+                      // Tiny shrunk badge (wraps tightly to track ID, does NOT stretch)
                       Container(
-                        width: 24,
-                        height: (height - 7).clamp(14.0, 22.0).toDouble(),
-                        alignment: Alignment.center,
-                        padding: hasCustomLabel
-                            ? const EdgeInsets.symmetric(
-                                horizontal: 4, vertical: 1)
-                            : EdgeInsets.zero,
+                        padding: EdgeInsets.symmetric(
+                          horizontal: hasCustomLabel ? 4 : 6,
+                          vertical: hasCustomLabel ? 1 : 2,
+                        ),
                         decoration: BoxDecoration(
                           color: badgeBg,
-                          borderRadius: BorderRadius.circular(3.5),
+                          borderRadius:
+                              BorderRadius.circular(hasCustomLabel ? 3 : 4),
                           border: Border.all(
                             color: isSelected
                                 ? const Color(0xFF60A5FA)
@@ -6696,23 +6696,25 @@ class _TimelinePanelState extends State<TimelinePanel> {
                         child: Text(
                           tag,
                           style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.bold,
+                            fontSize: hasCustomLabel ? 8.5 : 9.5,
+                            fontWeight: FontWeight.w700,
+                            height: 1.0,
                             color: badgeFg,
                           ),
                         ),
                       ),
                       if (hasCustomLabel) ...[
-                        const SizedBox(height: 1),
+                        const SizedBox(height: 2),
                         Text(
                           widget.trackLabels[tag] ?? '',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           softWrap: false,
                           style: const TextStyle(
-                            fontSize: 9,
-                            height: 1.0,
-                            color: Color(0xFF93C5FD),
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            height: 1.1,
+                            color: Color(0xFFF8FAFC),
                           ),
                         ),
                       ],
@@ -6729,9 +6731,11 @@ class _TimelinePanelState extends State<TimelinePanel> {
                   child: InkWell(
                     onTap: onToggleMute,
                     borderRadius: BorderRadius.circular(3),
+                    constraints: const BoxConstraints(),
+                    padding: EdgeInsets.zero,
                     child: Container(
-                      width: 15,
-                      height: 15,
+                      width: 17,
+                      height: 17,
                       alignment: Alignment.center,
                       margin: const EdgeInsets.only(right: 2),
                       decoration: BoxDecoration(
@@ -6743,7 +6747,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                       child: Text(
                         'M',
                         style: TextStyle(
-                          fontSize: 8.5,
+                          fontSize: 9,
                           fontWeight: FontWeight.bold,
                           color: isMuted ? Colors.white : Colors.white60,
                         ),
@@ -6757,9 +6761,11 @@ class _TimelinePanelState extends State<TimelinePanel> {
                   child: InkWell(
                     onTap: onToggleSolo,
                     borderRadius: BorderRadius.circular(3),
+                    constraints: const BoxConstraints(),
+                    padding: EdgeInsets.zero,
                     child: Container(
-                      width: 15,
-                      height: 15,
+                      width: 17,
+                      height: 17,
                       alignment: Alignment.center,
                       decoration: BoxDecoration(
                         color: isSolo
@@ -6770,7 +6776,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                       child: Text(
                         'S',
                         style: TextStyle(
-                          fontSize: 8.5,
+                          fontSize: 9,
                           fontWeight: FontWeight.bold,
                           color: isSolo ? Colors.black : Colors.white60,
                         ),
@@ -6789,7 +6795,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                       isVisible
                           ? Icons.visibility_rounded
                           : Icons.visibility_off_rounded,
-                      size: 12,
+                      size: 15,
                       color: isVisible ? Colors.white70 : Colors.white24,
                     ),
                   ),
