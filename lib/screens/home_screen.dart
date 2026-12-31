@@ -38,6 +38,7 @@ import '../services/auto_doc_workspace.dart';
 import '../services/multi_source_stock_router.dart';
 import '../services/post_export_cleanup_service.dart';
 import '../services/text_motion_engine.dart';
+import '../widgets/youtube_upload_dialog.dart';
 import '../services/sticker_renderer.dart';
 import '../services/audio_spectrum_service.dart';
 import '../services/online_ai_video_service.dart';
@@ -18477,6 +18478,19 @@ class _HomeScreenState extends State<HomeScreen>
                           tooltip: 'Open Output Folder',
                           color: th.accentSoft,
                           onTap: _openOutputFolder,
+                        ),
+                      if (_lastOutputPath != null &&
+                          _lastOutputPath!.toLowerCase().endsWith('.mp4'))
+                        microIconBtn(
+                          icon: Icons.smart_display_rounded,
+                          tooltip: 'Publish to YouTube',
+                          color: const Color(0xFFFF0033),
+                          onTap: () => YouTubeUploadDialog.show(
+                            context,
+                            videoPath: _lastOutputPath!,
+                            initialTitle: _lastOutputPath!.split('/').last.split('\\').last
+                                .replaceAll('.mp4', ''),
+                          ),
                         ),
                       microIconBtn(
                         icon: Icons.close_rounded,
