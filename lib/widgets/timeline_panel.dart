@@ -6211,7 +6211,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                       typeBtn,
                       const SizedBox(height: 3),
                       Divider(height: 1, color: Colors.white.withAlpha(14)),
-                      const SizedBox(height: 4),
+                      const SizedBox(height: 6),
                       rippleDelBtn,
                     ],
                   )
@@ -6230,9 +6230,9 @@ class _TimelinePanelState extends State<TimelinePanel> {
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [handBtn, typeBtn],
                       ),
-                      const SizedBox(height: 4),
+                      const SizedBox(height: 6),
                       Divider(height: 1, color: Colors.white.withAlpha(14)),
-                      const SizedBox(height: 4),
+                      const SizedBox(height: 6),
                       rippleDelBtn,
                     ],
                   ),
@@ -6694,7 +6694,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                 fontSize: 8.5,
                 height: 1.0,
                 fontWeight: FontWeight.w700,
-                color: Colors.black,
+                color: Colors.white,
               ),
             ),
           ),
@@ -6734,7 +6734,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
         width: _trackHeaderWidth,
         clipBehavior: Clip.hardEdge,
         height: height,
-        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
         decoration: BoxDecoration(
           color: isSelected
               ? const Color(0xFF1E293B)
@@ -6799,7 +6799,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                   ),
                   // BOTTOM ROW: Full-width readable custom label
                   if (hasLabel) ...[
-                    const SizedBox(height: 2),
+                    const SizedBox(height: 6),
                     GestureDetector(
                       onDoubleTap: onDoubleTap,
                       behavior: HitTestBehavior.opaque,
@@ -7611,7 +7611,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                 Icons.diamond_rounded,
                 size: 11,
                 color: Color(0xFFFACC15),
-                shadows: [Shadow(color: Colors.black, blurRadius: 3)],
+                shadows: [Shadow(color: Colors.white, blurRadius: 3)],
               ),
             ),
           ),
@@ -8782,7 +8782,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                             ? const Color(0xFF22D3EE)
                             : Colors.white.withAlpha(135),
                         shape: BoxShape.circle,
-                        border: Border.all(color: Colors.black, width: 0.7),
+                        border: Border.all(color: Colors.white, width: 0.7),
                       ),
                     ),
                   ),
@@ -8837,7 +8837,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                             ? const Color(0xFF22D3EE)
                             : Colors.white.withAlpha(135),
                         shape: BoxShape.circle,
-                        border: Border.all(color: Colors.black, width: 0.7),
+                        border: Border.all(color: Colors.white, width: 0.7),
                       ),
                     ),
                   ),
