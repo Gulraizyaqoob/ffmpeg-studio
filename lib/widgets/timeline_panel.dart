@@ -6618,14 +6618,18 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final badgeFg = isSelected
         ? Colors.white
         : (isLocked ? Colors.white38 : color);
+    final hasCustomLabel =
+        widget.trackLabels.isNotEmpty && widget.trackLabels.containsKey(tag);
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: onTap,
       onDoubleTap: onDoubleTap,
       child: Container(
+        width: _trackHeaderWidth,
+        clipBehavior: Clip.hardEdge,
         height: height,
-        padding: const EdgeInsets.symmetric(horizontal: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 6),
         decoration: BoxDecoration(
           color: isSelected
               ? const Color(0xFF1E293B)
@@ -6657,57 +6661,67 @@ class _TimelinePanelState extends State<TimelinePanel> {
                   ),
                 ),
               ),
-            Container(
-              width: 24,
-              height: (height - 7).clamp(14.0, 22.0).toDouble(),
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: badgeBg,
-                borderRadius: BorderRadius.circular(3.5),
-                border: Border.all(
-                  color: isSelected
-                      ? const Color(0xFF60A5FA)
-                      : color.withAlpha(90),
-                  width: 0.7,
-                ),
-              ),
-              child: Text(
-                tag,
-                style: TextStyle(
-                  fontSize: 9.2,
-                  fontWeight: FontWeight.bold,
-                  color: badgeFg,
-                ),
-              ),
-            ),
-            if (widget.trackLabels.isNotEmpty && widget.trackLabels.containsKey(tag))
-              Padding(
-                padding: const EdgeInsets.only(left: 4),
-                child: Tooltip(
-                  message: 'Double-click track header to rename',
-                  child: GestureDetector(
-                    onTap: () {
-                      _showTrackRenameDialog(tag);
-                    },
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                      decoration: BoxDecoration(
-                        color: Colors.blue.withAlpha(92),
-                        borderRadius: BorderRadius.circular(3),
-                      ),
-                      child: Text(
-                        '• ${widget.trackLabels[tag]}',
-                        style: const TextStyle(
-                          fontSize: 8.0,
-                          fontWeight: FontWeight.normal,
-                          color: Colors.white,
+            const SizedBox(width: 4),
+            Expanded(
+              child: Tooltip(
+                message: hasCustomLabel
+                    ? widget.trackLabels[tag] ?? ''
+                    : tag,
+                child: GestureDetector(
+                  onDoubleTap: onDoubleTap,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // Track ID badge (make slightly more compact vertically ONLY when custom label is shown)
+                      Container(
+                        width: 24,
+                        height: (height - 7).clamp(14.0, 22.0).toDouble(),
+                        alignment: Alignment.center,
+                        padding: hasCustomLabel
+                            ? const EdgeInsets.symmetric(
+                                horizontal: 4, vertical: 1)
+                            : EdgeInsets.zero,
+                        decoration: BoxDecoration(
+                          color: badgeBg,
+                          borderRadius: BorderRadius.circular(3.5),
+                          border: Border.all(
+                            color: isSelected
+                                ? const Color(0xFF60A5FA)
+                                : color.withAlpha(90),
+                            width: 0.7,
+                          ),
+                        ),
+                        child: Text(
+                          tag,
+                          style: TextStyle(
+                            fontSize: hasCustomLabel ? 8.2 : 9.2,
+                            fontWeight: FontWeight.bold,
+                            color: badgeFg,
+                          ),
                         ),
                       ),
-                    ),
+                      if (hasCustomLabel) ...[
+                        const SizedBox(height: 1),
+                        Text(
+                          widget.trackLabels[tag] ?? '',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          softWrap: false,
+                          style: const TextStyle(
+                            fontSize: 9,
+                            height: 1.0,
+                            color: Color(0xFF93C5FD),
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
                 ),
               ),
-            const Spacer(),
+            ),
+            const SizedBox(width: 4),
             if (isAudioTrack) ...[
               if (onToggleMute != null)
                 Tooltip(
