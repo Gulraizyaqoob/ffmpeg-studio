@@ -238,6 +238,9 @@ class TimelinePanel extends StatefulWidget {
   final void Function(VideoClipItem clip, double volume)? onClipVolumeChanged;
   final ImageProvider? Function(VideoClipItem clip, double timeSec)?
       onGetClipThumbnail;
+  final Map<String, String> trackLabels;
+  final void Function(String trackId, String newLabel)?
+      onTrackRenamed;
 
   const TimelinePanel({
     super.key,
@@ -353,6 +356,8 @@ class TimelinePanel extends StatefulWidget {
     this.onLayerAudioChanged,
     this.onClipVolumeChanged,
     this.onGetClipThumbnail,
+    this.trackLabels = const {},
+    this.onTrackRenamed,
   });
 
   @override
@@ -6667,6 +6672,34 @@ class _TimelinePanelState extends State<TimelinePanel> {
                 ),
               ),
             ),
+            if (widget.trackLabels.isNotEmpty && widget.trackLabels.containsKey(tag))
+              Padding(
+                padding: const EdgeInsets.only(left: 4),
+                child: Tooltip(
+                  message: 'Tap to rename',
+                  child: GestureDetector(
+                    onTap: () {
+                      // Open rename dialog or inline editing
+                      // For now, show simple label display
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                      decoration: BoxDecoration(
+                        color: Colors.blue.withAlpha(92),
+                        borderRadius: BorderRadius.circular(3),
+                      ),
+                      child: Text(
+                        '• ${widget.trackLabels[tag]}',
+                        style: const TextStyle(
+                          fontSize: 8.0,
+                          fontWeight: FontWeight.normal,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             const Spacer(),
             if (isAudioTrack) ...[
               if (onToggleMute != null)

@@ -319,6 +319,7 @@ class _SequenceData {
   double fadeInSec;
   double fadeOutSec;
   String fadeColor;
+  Map<String, String> trackLabels;
   List<ProjectSnapshot> undoStack;
   List<ProjectSnapshot> redoStack;
 
@@ -353,6 +354,7 @@ class _SequenceData {
     this.previewPath,
     this.currentPos = Duration.zero,
     this.totalDur = const Duration(seconds: 30),
+    this.trackLabels = const {},
     this.brightness = 0.0,
     this.contrast = 1.0,
     this.saturation = 1.0,
@@ -387,6 +389,7 @@ class _SequenceData {
         markers = markers ?? [],
         cutTransitionsByClipId = cutTransitionsByClipId ?? {},
         cutDurationsByClipId = cutDurationsByClipId ?? {},
+        trackLabels = trackLabels ?? {},
         undoStack = undoStack ?? [],
         redoStack = redoStack ?? [];
 
@@ -407,6 +410,7 @@ class _SequenceData {
         'cutTransitionsByClipId': cutTransitionsByClipId,
         'cutDurationsByClipId': cutDurationsByClipId,
         'activeSrtPath': activeSrtPath,
+        'trackLabels': trackLabels,
         'aspectRatioMode': aspectRatioMode,
         'aspectFitMode': aspectFitMode,
         'autoDucking': autoDucking,
@@ -450,6 +454,12 @@ class _SequenceData {
     if (j['cutDurationsByClipId'] is Map) {
       (j['cutDurationsByClipId'] as Map).forEach((k, v) {
         if (k != null && v is num) cutDur[k.toString()] = v.toDouble();
+      });
+    }
+    final trackLabels = <String, String>{};
+    if (j['trackLabels'] is Map) {
+      (j['trackLabels'] as Map).forEach((k, v) {
+        if (k != null && v != null) trackLabels[k.toString()] = v.toString();
       });
     }
     final stylesMap = <String, LayerStyle>{};
@@ -496,6 +506,7 @@ class _SequenceData {
           .toList(),
       cutTransitionsByClipId: cutTr,
       cutDurationsByClipId: cutDur,
+      trackLabels: trackLabels,
       activeSrtPath: j['activeSrtPath']?.toString(),
       aspectRatioMode: (j['aspectRatioMode'] ?? 'auto').toString(),
       aspectFitMode: (j['aspectFitMode'] ?? 'fit').toString(),
@@ -942,6 +953,7 @@ class _HomeScreenState extends State<HomeScreen>
   double _fadeInSec = 0.0;
   double _fadeOutSec = 0.0;
   String _fadeColor = 'black'; // 'black' or 'white'
+  Map<String, String> _trackLabels = {};
   double _punchZoomIntervalSec = 8.0;
   double _punchZoomPercent = 12.0;
   bool _punchZoomSmooth = false;
@@ -4809,6 +4821,7 @@ class _HomeScreenState extends State<HomeScreen>
       ..fadeInSec = _fadeInSec
       ..fadeOutSec = _fadeOutSec
       ..fadeColor = _fadeColor
+      ..trackLabels = Map<String, String>.from(_trackLabels)
       ..undoStack = List<ProjectSnapshot>.from(_undoStack)
       ..redoStack = List<ProjectSnapshot>.from(_redoStack);
   }
@@ -4913,6 +4926,7 @@ class _HomeScreenState extends State<HomeScreen>
       _fadeInSec = next.fadeInSec;
       _fadeOutSec = next.fadeOutSec;
       _fadeColor = next.fadeColor;
+      _trackLabels = Map<String, String>.from(next.trackLabels);
       _undoStack
         ..clear()
         ..addAll(next.undoStack);
@@ -20591,6 +20605,13 @@ class _HomeScreenState extends State<HomeScreen>
                                             .toDouble();
                                 _player.setVolume(effVol);
                               }
+                            },
+                            trackLabels: _trackLabels,
+                            onTrackRenamed: (trackId, newLabel) {
+                              setState(() {
+                                _trackLabels[trackId] = newLabel;
+                                _markHistoryDirty();
+                              });
                             },
                           ),
                               ),
