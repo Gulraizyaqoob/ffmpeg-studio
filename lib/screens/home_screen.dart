@@ -7881,6 +7881,24 @@ class _HomeScreenState extends State<HomeScreen>
         action: _exportTimeline,
       ),
       (
+        title: 'Publish to YouTube...',
+        subtitle: 'Upload the last exported .mp4 to YouTube with metadata & thumbnail',
+        shortcut: '',
+        icon: Icons.smart_display_rounded,
+        action: () {
+          final path = _lastOutputPath;
+          if (path == null || !path.toLowerCase().endsWith('.mp4')) {
+            _setStatus('Export a video first to enable Publish to YouTube.');
+            return;
+          }
+          YouTubeUploadDialog.show(
+            context,
+            videoPath: path,
+            initialTitle: p.basename(path).replaceAll('.mp4', ''),
+          );
+        },
+      ),
+      (
         title: 'Open Export Queue',
         subtitle: 'Batch export 16:9 + 9:16 with live ETA',
         shortcut: '',
@@ -19965,6 +19983,58 @@ class _HomeScreenState extends State<HomeScreen>
                                       fontSize: 12,
                                       fontWeight: FontWeight.bold,
                                       color: Colors.black,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Tooltip(
+                        message: _lastOutputPath != null &&
+                                _lastOutputPath!.toLowerCase().endsWith('.mp4')
+                            ? 'Publish exported video to YouTube'
+                            : 'Export a video first to enable Publish to YouTube',
+                        child: InkWell(
+                          onTap: (_isProcessing ||
+                                  _lastOutputPath == null ||
+                                  !_lastOutputPath!.toLowerCase().endsWith('.mp4'))
+                              ? null
+                              : () => YouTubeUploadDialog.show(
+                                    context,
+                                    videoPath: _lastOutputPath!,
+                                    initialTitle: p
+                                        .basename(_lastOutputPath!)
+                                        .replaceAll('.mp4', ''),
+                                  ),
+                          borderRadius: BorderRadius.circular(6),
+                          child: Opacity(
+                            opacity: (_lastOutputPath != null &&
+                                    _lastOutputPath!.toLowerCase().endsWith('.mp4'))
+                                ? 1.0
+                                : 0.45,
+                            child: Container(
+                              height: 28,
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 10),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFFF0033),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(Icons.smart_display_rounded,
+                                      size: 13.5, color: Colors.white),
+                                  SizedBox(width: 5),
+                                  Text(
+                                    'Publish to YouTube',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.bold,
+                                      color: Colors.white,
                                     ),
                                   ),
                                 ],
