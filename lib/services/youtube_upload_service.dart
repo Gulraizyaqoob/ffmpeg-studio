@@ -295,11 +295,13 @@ class YouTubeUploadService {
       return null;
     }
 
-    var accessToken = await _getValidAccessToken(creds);
-    if (accessToken == null) {
+    final initialAccessToken = await _getValidAccessToken(creds);
+    if (initialAccessToken == null) {
       onError('Failed to obtain valid access token.');
       return null;
     }
+    // Non-nullable from here on (re-assignments inside the upload loop keep it String).
+    var accessToken = initialAccessToken;
 
     try {
       // Step 1: Initiate resumable upload session.
@@ -338,7 +340,10 @@ class YouTubeUploadService {
         return null;
       }
 
-      final uploadUrl = initResponse.headers['location'];
+      final uploadLocations = initResponse.headers['location'];
+      final uploadUrl = (uploadLocations == null || uploadLocations.isEmpty)
+          ? null
+          : uploadLocations.first;
       if (uploadUrl == null) {
         onError('No resumable upload URL received from YouTube.');
         return null;
@@ -393,13 +398,14 @@ class YouTubeUploadService {
 
           // Step 3: Upload custom thumbnail (optional).
           String? thumbnailUrl;
-          if (thumbnailPath != null &&
-              thumbnailPath.isNotEmpty &&
-              await File(thumbnailPath).exists()) {
+          final thumbPath = thumbnailPath;
+          if (thumbPath != null &&
+              thumbPath.isNotEmpty &&
+              await File(thumbPath).exists()) {
             onProgress(0.97, 'Uploading thumbnail...');
             thumbnailUrl = await _uploadThumbnail(
               videoId: videoId,
-              thumbnailPath: thumbnailPath,
+              thumbnailPath: thumbPath,
               accessToken: accessToken,
             );
           }
@@ -462,11 +468,8 @@ class YouTubeUploadService {
           Uri.parse('$_thumbnailEndpoint?videoId=$videoId'),
         );
         request.headers.set('Authorization', 'Bearer $accessToken');
-        request.headers.contentType = ContentType(
-          'multipart',
-          'form-data',
-          {'boundary': boundary},
-        );
+        request.headers.contentType =
+            ContentType.parse('multipart/form-data; boundary=$boundary');
 
         final preamble =
             '--$boundary\r\n'
