@@ -6618,8 +6618,115 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final badgeFg = isSelected
         ? Colors.white
         : (isLocked ? Colors.white38 : color);
-    final hasCustomLabel =
-        widget.trackLabels.isNotEmpty && widget.trackLabels.containsKey(tag);
+
+    // Read custom label using the EXACT track ID key (C1, V2, V1, A1, A2)
+    final String customLabel = widget.trackLabels[tag] ?? '';
+    final String trimmedLabel = customLabel.trim();
+    final bool hasLabel = trimmedLabel.isNotEmpty;
+
+    // Lock icon: size 13, zero padding, BoxConstraints
+    final Widget lockButton = onToggleLock != null
+        ? Tooltip(
+            message: isLocked ? 'Unlock $tag' : 'Lock $tag',
+            child: InkWell(
+              onTap: onToggleLock,
+              child: Padding(
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(),
+                child: Icon(
+                  isLocked ? Icons.lock_rounded : Icons.lock_open_rounded,
+                  size: 13,
+                  color: isLocked ? Colors.amberAccent : Colors.white30,
+                ),
+              ),
+            ),
+          )
+        : const SizedBox.shrink();
+
+    // Right controls: Eye (size 14) for video tracks, M/S buttons for audio tracks
+    final Widget rightControls;
+    if (isAudioTrack) {
+      // M and S buttons: each 15x14, fontSize 8.5, gap 2
+      final Widget mBtn = Tooltip(
+        message: isMuted ? 'Unmute $tag' : 'Mute Track $tag',
+        child: InkWell(
+          onTap: onToggleMute,
+          borderRadius: BorderRadius.circular(3),
+          child: Container(
+            width: 15,
+            height: 14,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: isMuted
+                  ? const Color(0xFFEF4444)
+                  : Colors.white.withAlpha(12),
+              borderRadius: BorderRadius.circular(3),
+            ),
+            child: Text(
+              'M',
+              style: const TextStyle(
+                fontSize: 8.5,
+                height: 1.0,
+                fontWeight: FontWeight.w700,
+                color: Colors.white,
+              ),
+            ),
+          ),
+        ),
+      );
+      final Widget sBtn = Tooltip(
+        message: isSolo ? 'Unsolo $tag' : 'Solo Track $tag',
+        child: InkWell(
+          onTap: onToggleSolo,
+          borderRadius: BorderRadius.circular(3),
+          child: Container(
+            width: 15,
+            height: 14,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: isSolo
+                  ? const Color(0xFFFACC15)
+                  : Colors.white.withAlpha(12),
+              borderRadius: BorderRadius.circular(3),
+            ),
+            child: Text(
+              'S',
+              style: const TextStyle(
+                fontSize: 8.5,
+                height: 1.0,
+                fontWeight: FontWeight.w700,
+                color: Colors.black,
+              ),
+            ),
+          ),
+        ),
+      );
+      rightControls = Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [mBtn, const SizedBox(width: 2), sBtn],
+      );
+    } else if (onToggleEye != null) {
+      // Eye icon: size 14
+      rightControls = Tooltip(
+        message: isVisible ? 'Hide $tag' : 'Show $tag',
+        child: InkWell(
+          onTap: onToggleEye,
+          child: Padding(
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(),
+            child: Icon(
+              isVisible
+                  ? Icons.visibility_rounded
+                  : Icons.visibility_off_rounded,
+              size: 14,
+              color: isVisible ? Colors.white70 : Colors.white24,
+            ),
+          ),
+        ),
+      );
+    } else {
+      rightControls = const SizedBox.shrink();
+    }
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -6629,7 +6736,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
         width: _trackHeaderWidth,
         clipBehavior: Clip.hardEdge,
         height: height,
-        padding: const EdgeInsets.symmetric(horizontal: 5),
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
         decoration: BoxDecoration(
           color: isSelected
               ? const Color(0xFF1E293B)
@@ -6647,155 +6754,80 @@ class _TimelinePanelState extends State<TimelinePanel> {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
-            if (onToggleLock != null)
-              Tooltip(
-                message: isLocked ? 'Unlock $tag' : 'Lock $tag',
-                child: InkWell(
-                  onTap: onToggleLock,
-                  child: Padding(
-                    padding: EdgeInsets.zero,
-                    child: Icon(
-                      isLocked ? Icons.lock_rounded : Icons.lock_open_rounded,
-                      size: 14,
-                      color: isLocked ? Colors.amberAccent : Colors.white30,
-                    ),
-                  ),
-                ),
-              ),
+            lockButton,
             const SizedBox(width: 4),
             Expanded(
-              child: Tooltip(
-                message: hasCustomLabel
-                    ? widget.trackLabels[tag] ?? ''
-                    : tag,
-                child: GestureDetector(
-                  onDoubleTap: onDoubleTap,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.start,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // TOP ROW: Badge on left + Eye or M/S on right
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
-                      // Tiny shrunk badge (wraps tightly to track ID, does NOT stretch)
-                      Container(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: hasCustomLabel ? 4 : 6,
-                          vertical: hasCustomLabel ? 1 : 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: badgeBg,
-                          borderRadius:
-                              BorderRadius.circular(hasCustomLabel ? 3 : 4),
-                          border: Border.all(
-                            color: isSelected
-                                ? const Color(0xFF60A5FA)
-                                : color.withAlpha(90),
-                            width: 0.7,
+                      GestureDetector(
+                        onDoubleTap: onDoubleTap,
+                        behavior: HitTestBehavior.opaque,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                          decoration: BoxDecoration(
+                            color: badgeBg,
+                            borderRadius: BorderRadius.circular(3),
+                            border: Border.all(
+                              color: isSelected
+                                  ? const Color(0xFF60A5FA)
+                                  : color.withAlpha(90),
+                              width: 0.7,
+                            ),
                           ),
-                        ),
-                        child: Text(
-                          tag,
-                          style: TextStyle(
-                            fontSize: hasCustomLabel ? 8.5 : 9.5,
-                            fontWeight: FontWeight.w700,
-                            height: 1.0,
-                            color: badgeFg,
+                          child: Text(
+                            tag,
+                            maxLines: 1,
+                            softWrap: false,
+                            overflow: TextOverflow.clip,
+                            style: TextStyle(
+                              fontSize: 8.5,
+                              fontWeight: FontWeight.w700,
+                              height: 1.0,
+                              color: badgeFg,
+                            ),
                           ),
                         ),
                       ),
-                      if (hasCustomLabel) ...[
-                        const SizedBox(height: 2),
-                        Text(
-                          widget.trackLabels[tag] ?? '',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          softWrap: false,
-                          style: const TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            height: 1.1,
-                            color: Color(0xFFF8FAFC),
-                          ),
-                        ),
-                      ],
+                      const Spacer(),
+                      rightControls,
                     ],
                   ),
-                ),
+                  // BOTTOM ROW: Full-width readable custom label
+                  if (hasLabel) ...[
+                    const SizedBox(height: 2),
+                    GestureDetector(
+                      onDoubleTap: onDoubleTap,
+                      behavior: HitTestBehavior.opaque,
+                      child: Tooltip(
+                        message: trimmedLabel,
+                        child: SizedBox(
+                          width: double.infinity,
+                          child: Text(
+                            trimmedLabel,
+                            maxLines: 1,
+                            softWrap: false,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                              height: 1.05,
+                              color: Color(0xFFF8FAFC),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ),
-            const SizedBox(width: 4),
-            if (isAudioTrack) ...[
-              if (onToggleMute != null)
-                Tooltip(
-                  message: isMuted ? 'Unmute $tag' : 'Mute Track $tag',
-                  child: InkWell(
-                    onTap: onToggleMute,
-                    borderRadius: BorderRadius.circular(3),
-                    child: Container(
-                      width: 17,
-                      height: 17,
-                      alignment: Alignment.center,
-                      margin: const EdgeInsets.only(right: 2),
-                      decoration: BoxDecoration(
-                        color: isMuted
-                            ? const Color(0xFFEF4444)
-                            : Colors.white.withAlpha(12),
-                        borderRadius: BorderRadius.circular(3),
-                      ),
-                      child: Text(
-                        'M',
-                        style: TextStyle(
-                          fontSize: 9,
-                          fontWeight: FontWeight.bold,
-                          color: isMuted ? Colors.white : Colors.white60,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              if (onToggleSolo != null)
-                Tooltip(
-                  message: isSolo ? 'Unsolo $tag' : 'Solo Track $tag',
-                  child: InkWell(
-                    onTap: onToggleSolo,
-                    borderRadius: BorderRadius.circular(3),
-                    child: Container(
-                      width: 17,
-                      height: 17,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: isSolo
-                            ? const Color(0xFFFACC15)
-                            : Colors.white.withAlpha(12),
-                        borderRadius: BorderRadius.circular(3),
-                      ),
-                      child: Text(
-                        'S',
-                        style: TextStyle(
-                          fontSize: 9,
-                          fontWeight: FontWeight.bold,
-                          color: isSolo ? Colors.black : Colors.white60,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-            ] else if (onToggleEye != null)
-              Tooltip(
-                message: isVisible ? 'Hide $tag' : 'Show $tag',
-                child: InkWell(
-                  onTap: onToggleEye,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 2),
-                    child: Icon(
-                      isVisible
-                          ? Icons.visibility_rounded
-                          : Icons.visibility_off_rounded,
-                      size: 15,
-                      color: isVisible ? Colors.white70 : Colors.white24,
-                    ),
-                  ),
-                ),
-              ),
           ],
         ),
       ),
