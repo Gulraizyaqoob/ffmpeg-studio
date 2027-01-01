@@ -87,6 +87,12 @@ jobs:
           Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg_temp" -Force
           $ffmpegExe = Get-ChildItem -Path "ffmpeg_temp" -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1
           Copy-Item -Path $ffmpegExe.FullName -Destination "$releaseDir/ffmpeg.exe" -Force
+          $ffprobeExe = Get-ChildItem -Path "ffmpeg_temp" -Filter "ffprobe.exe" -Recurse | Select-Object -First 1
+          if ($ffprobeExe) {
+            Copy-Item -Path $ffprobeExe.FullName -Destination "$releaseDir/ffprobe.exe" -Force
+          } else {
+            throw "ffprobe.exe not found inside ffmpeg.zip"
+          }
 
           # 2. Bundle yt-dlp
           Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "$releaseDir/yt-dlp.exe" -UseBasicParsing
@@ -164,7 +170,7 @@ jobs:
             $cleanB64 = ($env:WIN_CERT_BASE64 -replace '\s+', '')
             [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($cleanB64))
             $appExes = Get-ChildItem "build/windows/x64/runner/Release" -Filter "*.exe" |
-              Where-Object { $_.Name -notin @("ffmpeg.exe", "yt-dlp.exe", "whisper-cli.exe", "main.exe") }
+              Where-Object { $_.Name -notin @("ffmpeg.exe", "ffprobe.exe", "yt-dlp.exe", "whisper-cli.exe", "main.exe") }
             foreach ($exe in $appExes) {
               Write-Host "Signing $($exe.Name)..."
               $signed = $false
