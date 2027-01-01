@@ -328,6 +328,8 @@ class FFmpegService {
   static String get ffmpegPath {
     final exeDir = p.dirname(Platform.resolvedExecutable);
     final exeName = Platform.isWindows ? 'ffmpeg.exe' : 'ffmpeg';
+    final bundledSubdir = p.join(exeDir, 'ffmpeg', exeName);
+    if (File(bundledSubdir).existsSync()) return bundledSubdir;
     final bundled = p.join(exeDir, exeName);
     if (File(bundled).existsSync()) return bundled;
     return 'ffmpeg';
