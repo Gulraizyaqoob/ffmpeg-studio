@@ -228,6 +228,16 @@ class FFmpegService {
   static int _taskGeneration = 0;
   static Process? _activeProcess;
 
+  /// Optional final audio loudness filter applied by [exportTimeline] (e.g.
+  /// set by REA Video's "Match Audio Loudness" for `loudnorm=I=-14:TP=-1.5:LRA=11`).
+  static String? reaLoudnormFilter;
+
+  /// Sets (or clears when null/empty) the REA loudnorm filter target.
+  static void setReaLoudnormTarget(String? filter) {
+    final clean = filter?.trim();
+    reaLoudnormFilter = (clean == null || clean.isEmpty) ? null : clean;
+  }
+
   static bool get isCancelRequested => _cancelRequested;
   static bool get isTaskRunning => _activeProcess != null;
 
@@ -2893,6 +2903,8 @@ class FFmpegService {
     void Function(String status)? onStatus,
   }) async {
     resetCancelFlag();
+    final reaTarget = reaLoudnormFilter?.trim();
+    final hasReaTarget = reaTarget != null && reaTarget.isNotEmpty;
     final isBaseImage = isImageFile(baseVideo);
     final safeSpeed = baseClipSpeed.clamp(0.25, 4.0).toDouble();
     final hasSpeedChange = !isBaseImage && (safeSpeed - 1.0).abs() > 0.01;
@@ -4354,6 +4366,12 @@ class FFmpegService {
             }
           }
 
+          // 6b. REA Video target loudness (loudnorm) applied on export.
+          if (hasReaTarget && aLabel != null) {
+            filters.add('[$aLabel]$reaTarget[a_rea_loud]');
+            aLabel = 'a_rea_loud';
+          }
+
           if (filters.isNotEmpty) {
             final fcInline = filters.join(';');
             if (fcInline.length > 16000) {
@@ -4404,6 +4422,7 @@ class FFmpegService {
           // Smart Audio Stream Copy when no extra audio layers are mixed and no range trim is active
           if (aLabel != null) {
             final canCopyAudio = aLabel == '0:a' &&
+                !hasReaTarget &&
                 !isStretchedLoop &&
                 !hasSpeedChange &&
                 !hasLeadingGap &&

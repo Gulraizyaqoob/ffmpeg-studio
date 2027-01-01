@@ -47,6 +47,7 @@ import '../services/ai_tools_service.dart';
 import '../services/piper_tts_service.dart';
 import '../services/auto_dubbing_service.dart';
 import '../services/hyperframes_service.dart';
+import '../services/style_blueprint_applier.dart';
 import '../services/sfx_service.dart';
 import '../services/offline_ai_service.dart';
 import '../services/project_recovery_service.dart';
@@ -3711,6 +3712,7 @@ class _HomeScreenState extends State<HomeScreen>
   }) async {
     _stopVirtualPlayback();
     _historyCoalesceTimer?.cancel();
+    FFmpegService.setReaLoudnormTarget(null);
     await _player.stop();
     if (!mounted) return;
     setState(() {
@@ -4850,6 +4852,7 @@ class _HomeScreenState extends State<HomeScreen>
     }
     if (!mounted) return;
 
+    FFmpegService.setReaLoudnormTarget(null);
     setState(() {
       _activeSequenceIndex = targetIndex;
       _activeSequenceName = next.name;
@@ -5218,6 +5221,7 @@ class _HomeScreenState extends State<HomeScreen>
   /// Applies Multi-Cam Studio cuts (V1 Auto-Cut OR V1–V4 Stacked Layers) using ORIGINAL full-res files!
   Future<void> _applyMultiCamResultToTimeline(MultiCamApplyResult res) async {
     if (res.cameras.isEmpty) return;
+    FFmpegService.setReaLoudnormTarget(null);
 
     for (final cam in res.cameras) {
       _addFileToMediaPool(cam.videoPath, silent: true);
@@ -6202,6 +6206,7 @@ class _HomeScreenState extends State<HomeScreen>
       resolutionBadge: '${w}x$h',
     );
 
+    FFmpegService.setReaLoudnormTarget(null);
     setState(() {
       _sequenceCounter++;
       _sequences.add(newSeq);
@@ -6831,6 +6836,7 @@ class _HomeScreenState extends State<HomeScreen>
       autoDucking: _autoDucking,
       maxWordsPerCaption: _maxWordsPerCaption,
       trackLabels: Map<String, String>.from(_trackLabels),
+      reaLoudnormFilter: FFmpegService.reaLoudnormFilter,
     );
   }
 
@@ -6915,6 +6921,7 @@ class _HomeScreenState extends State<HomeScreen>
     _isRestoringHistory = true;
     _historyCoalesceTimer?.cancel();
     try {
+      FFmpegService.setReaLoudnormTarget(snap.reaLoudnormFilter);
       EffectsStore.restoreJson(snap.advancedEffectsData);
       setState(() {
         _clips
@@ -8524,6 +8531,7 @@ class _HomeScreenState extends State<HomeScreen>
       return;
     }
 
+    FFmpegService.setReaLoudnormTarget(null);
     _pushHistory();
     double v1Cursor = 0.0;
     for (final c in _clips) {
@@ -8628,6 +8636,239 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+  /// REA Video: applies a saved Style Blueprint plan to build a styled
+  /// V1/C1/V2/A1 timeline while preserving Undo and all export presets.
+  Future<void> _applyReaStylePlan(
+    StyledTimelinePlan plan,
+    List<String> rawClipPaths,
+  ) async {
+    if (!mounted) return;
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+
+    final newClips = <VideoClipItem>[];
+    for (int i = 0; i < plan.segments.length; i++) {
+      final seg = plan.segments[i];
+      if (!File(seg.sourcePath).existsSync()) continue;
+      final trimStart = seg.trimStartSec
+          .clamp(0.0, math.max(0.0, seg.sourceDurationSec))
+          .toDouble();
+      final dur = seg.durationSec
+          .clamp(0.05, math.max(0.05, seg.sourceDurationSec - trimStart))
+          .toDouble();
+      newClips.add(VideoClipItem(
+        id: 'clip_rea_${stamp}_$i',
+        path: seg.sourcePath,
+        name: p.basename(seg.sourcePath),
+        startSec: seg.timelineStartSec,
+        trimStartSec: trimStart,
+        durationSec: dur,
+        sourceDurationSec: seg.sourceDurationSec,
+        hasAudio: true,
+        isAudioLinked: true,
+      ));
+    }
+    if (newClips.isEmpty) {
+      throw Exception('None of the selected raw clips exist on disk.');
+    }
+
+    // Resolve non-transparent V2 motion template overlay (safe defaults).
+    final overlay = plan.overlay;
+    TimelineLayer? overlayLayer;
+    LayerStyle? overlayStyle;
+    String? loadedFamily;
+    if (overlay != null) {
+      final t = overlay.template;
+      final resolved = StudioFontManager.resolvePath(t.fontFamily) ??
+          StudioFontManager.resolvePath('Arial') ??
+          StudioFontManager.resolvePath('Tahoma (Urdu/Arabic)') ??
+          StudioFontManager.resolvePath('Segoe UI');
+      final fontPath = (resolved != null && resolved.isNotEmpty)
+          ? resolved
+          : _activeFontPath;
+      try {
+        loadedFamily = await StudioFontManager.loadFontFamily(fontPath);
+      } catch (_) {}
+      if (!mounted) return;
+
+      final total = math.max(0.1, plan.totalDurationSec);
+      final start = overlay.startSec.clamp(0.0, total - 0.05).toDouble();
+      final end = (start + overlay.durationSec)
+          .clamp(start + 0.05, total)
+          .toDouble();
+      overlayLayer = TimelineLayer(
+        id: 'rea_mg_${stamp}',
+        type: 'text',
+        name: t.name.trim().isNotEmpty ? t.name : 'REA Template',
+        content: t.text.trim().isEmpty ? 'STYLE' : t.text.trim(),
+        startSec: start,
+        endSec: end,
+        position: 'custom',
+        xPos: overlay.xPos,
+        yPos: overlay.yPos,
+        size: overlay.fontSizePx,
+        color: t.primaryColor,
+        fontPath: fontPath,
+        isVisible: true,
+        align: t.align,
+        textCase: 'normal',
+        letterSpacing: t.letterSpacing,
+        lineSpacing: t.isRtl ? 1.45 : 1.2,
+        bgOpacity: t.backgroundOpacity.clamp(0.0, 1.0).toDouble(),
+        isBold: t.isBold,
+      );
+      overlayStyle = LayerStyle(
+        scale: t.scale <= 0.15 ? 1.0 : t.scale,
+        opacity: overlay.opacity.clamp(0.9, 1.0).toDouble(),
+        hasBackground: t.hasBackground,
+        bgColor: t.backgroundColor,
+        bgCornerRadius: t.cornerRadius,
+        hasStroke: t.hasStroke,
+        strokeColor: '#000000',
+        strokeWidth: 2,
+        hasShadow: t.hasShadow,
+        isItalic: t.isItalic,
+        isRtl: t.isRtl,
+        textAnimId: t.id,
+        motionTemplateId: t.id,
+        motionLayout: t.layout,
+        motionPrimitive: t.motion,
+        motionFontFamily: t.fontFamily,
+        motionEasing: t.easing,
+        motionCounterEnabled: t.isCounter,
+        motionCounterStart: t.counterStart,
+        motionCounterEnd: t.counterEnd,
+        motionCounterPrefix: t.counterPrefix,
+        motionCounterSuffix: t.counterSuffix,
+        textSubtitle: t.subtitle,
+        textBadge: t.badge,
+        accentColor: t.accentColor,
+        accentColor2: t.accentColor,
+        animInSec: t.introDuration,
+        animOutSec: t.outroDuration,
+      );
+    }
+
+    // Optional A2 BGM layer with blueprint-recommended gain.
+    TimelineLayer? bgmLayer;
+    LayerStyle? bgmStyle;
+    final bgmPath = plan.bgmPath;
+    if (bgmPath != null && bgmPath.isNotEmpty && File(bgmPath).existsSync()) {
+      final total = math.max(0.1, plan.totalDurationSec);
+      final bgmStart = plan.bgmStartSec.clamp(0.0, total).toDouble();
+      final bgmEnd = plan.bgmEndSec.clamp(0.0, total).toDouble();
+      if (bgmEnd - bgmStart >= 0.15) {
+        bgmLayer = TimelineLayer(
+          id: 'rea_bgm_${stamp}',
+          type: 'audio',
+          name: p.basename(bgmPath),
+          content: bgmPath,
+          startSec: bgmStart,
+          endSec: bgmEnd,
+          position: 'a2',
+          trackLane: 0,
+        )..sourceDurationSec = bgmEnd - bgmStart;
+        bgmStyle = LayerStyle(
+          scale: plan.bgmLinearGain.clamp(0.0, 3.0).toDouble(),
+          opacity: 1.0,
+        );
+      }
+    }
+
+    final newMarkers = <TimelineMarker>[
+      for (int i = 0; i < plan.markers.length; i++)
+        TimelineMarker(
+          id: 'rea_mk_${stamp}_$i',
+          timeSec: plan.markers[i].timeSec,
+          label: plan.markers[i].label,
+          note: plan.markers[i].note,
+          colorHex: plan.markers[i].colorHex,
+        ),
+    ];
+
+    // Apply suggested C1 caption styling when HyperFrames template is enabled.
+    final nextCaptionStyle = _captionStyle.copy();
+    if (plan.applyHyperFrames) {
+      nextCaptionStyle.animationTemplate = plan.captionAnimationTemplate;
+      nextCaptionStyle.yPosition = plan.captionY;
+      nextCaptionStyle.xPosition = 0.5;
+      nextCaptionStyle.fontSize = plan.captionFontSize;
+      nextCaptionStyle.karaokeHighlightColorHex = plan.captionAccentColor;
+      nextCaptionStyle.isVisible = true;
+    }
+
+    // Keep all source clips & BGM in the Resources Media Pool.
+    for (final path in <String>{...rawClipPaths, ...newClips.map((c) => c.path)}) {
+      _addFileToMediaPool(path, silent: true);
+    }
+    if (bgmPath != null) _addFileToMediaPool(bgmPath, silent: true);
+
+    _pushHistory();
+    _stopVirtualPlayback();
+    _pauseAllAudioLayerPlayers();
+    FFmpegService.setReaLoudnormTarget(plan.loudnormFilter);
+
+    final firstClip = newClips.first;
+    setState(() {
+      _clips
+        ..clear()
+        ..addAll(newClips);
+      _layers.clear();
+      _layerStyles.clear();
+      _layerFontFamilies.clear();
+      _disposeAllAudioLayerPlayers();
+      if (overlayLayer != null && overlayStyle != null) {
+        _layers.add(overlayLayer);
+        _layerStyles[overlayLayer.id] = overlayStyle;
+        if (loadedFamily != null) {
+          _layerFontFamilies[overlayLayer.id] = loadedFamily;
+        }
+      }
+      if (bgmLayer != null && bgmStyle != null) {
+        _layers.add(bgmLayer);
+        _layerStyles[bgmLayer.id] = bgmStyle;
+      }
+      _cutTransitionsByClipId.clear();
+      _cutDurationsByClipId.clear();
+      _selectedCutClipId = null;
+      _captions.clear();
+      _rawCaptions.clear();
+      _extraCaptionTracks.clear();
+      _extraCaptionFontFamilies.clear();
+      _activeCaptionTrackId = 'C1';
+      _activeSrtPath = null;
+      _captionListRev++;
+      _markers.clear();
+      if (plan.addSfxMarkers) {
+        _markers.addAll(newMarkers);
+      }
+      _captionStyle = nextCaptionStyle;
+      _selectedClipId = firstClip.id;
+      _selectedLayerId = null;
+      _selectedCaptionId = null;
+      _selectedClipTarget = 'video';
+      _selectedTab = 0;
+      _playingClipId = null;
+      _previewPath = null;
+      _isPlaying = false;
+      _currentPos = Duration.zero;
+      _playheadPosNotifier.value = Duration.zero;
+      _totalDur =
+          Duration(milliseconds: (plan.totalDurationSec * 1000).round());
+      _timelineInSec = null;
+      _timelineOutSec = null;
+      _timelineController.clearInOut();
+      _statusMessage =
+          'REA style "${plan.blueprint.name}" applied: ${newClips.length} V1 cuts'
+          '${overlayLayer != null ? ' + V2 template (${plan.overlay!.template.name})' : ''}'
+          '${bgmLayer != null ? ' + A2 BGM' : ''}'
+          '${plan.addSfxMarkers && newMarkers.isNotEmpty ? ' + ${newMarkers.length} SFX markers' : ''}.';
+      _showStatusCard = true;
+    });
+
+    _syncPreviewAfterTimelineEdit();
+    _syncAudioLayerPlayers(0.0, forceSeek: true);
+  }
+
   Future<void> _addMediaToTimeline(
     String path, {
     bool autoPlay = false,
@@ -8645,6 +8886,7 @@ class _HomeScreenState extends State<HomeScreen>
     }
 
     if (!File(path).existsSync()) return;
+    FFmpegService.setReaLoudnormTarget(null);
     _addFileToMediaPool(path);
 
     final ext = p.extension(path).toLowerCase();
@@ -21491,6 +21733,7 @@ class _HomeScreenState extends State<HomeScreen>
                 _lastOutputPath = path;
                 _showStatusCard = true;
               }),
+              onApplyReaStyle: _applyReaStylePlan,
             ),
           ],
         );
@@ -25215,6 +25458,7 @@ class _HomeScreenState extends State<HomeScreen>
             _lastOutputPath = path;
             _showStatusCard = true;
           }),
+          onApplyReaStyle: _applyReaStylePlan,
         ),
         const SizedBox(height: 8),
         AudioStudioPanel(
@@ -25820,6 +26064,7 @@ class _HomeScreenState extends State<HomeScreen>
       );
     }
 
+    FFmpegService.setReaLoudnormTarget(null);
     _pushHistory();
     _isPlaying = false;
     _pauseAllAudioLayerPlayers();
@@ -25904,6 +26149,7 @@ class _HomeScreenState extends State<HomeScreen>
     _disposeAllV2VideoPlayers();
     await _player.pause();
     await _player.stop();
+    FFmpegService.setReaLoudnormTarget(null);
     final clip = VideoClipItem(
       id: 'autodoc_export_${DateTime.now().microsecondsSinceEpoch}',
       path: outputPath,

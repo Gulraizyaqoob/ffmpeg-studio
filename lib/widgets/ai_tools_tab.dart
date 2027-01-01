@@ -7,6 +7,7 @@ import '../services/tool_command_registry.dart';
 import 'color_picker_dialog.dart';
 import 'collapsible_tool_card.dart';
 import 'piper_voice_manager_dialog.dart';
+import 'rea_video_panel.dart';
 
 class AiToolsTab extends StatefulWidget {
   final bool hasVideos;
@@ -18,6 +19,7 @@ class AiToolsTab extends StatefulWidget {
   final void Function(String path) onOutputReady;
   final bool audioToolsOnly;
   final bool hideAudioTools;
+  final ReaApplyStyleCallback? onApplyReaStyle;
 
   const AiToolsTab({
     super.key,
@@ -30,6 +32,7 @@ class AiToolsTab extends StatefulWidget {
     required this.onOutputReady,
     this.audioToolsOnly = false,
     this.hideAudioTools = false,
+    this.onApplyReaStyle,
   });
 
   @override
@@ -397,7 +400,25 @@ class _AiToolsTabState extends State<AiToolsTab> {
       children: [
         if (!widget.audioToolsOnly && !widget.hideAudioTools)
           const PinnedFavoritesSection(tabIndex: 7),
-        // 0. AI VIDEO BACKGROUND REMOVAL (Robust Video Matting — Universal Fast Offline AI)
+        // 0. REA VIDEO — Reference Video Reverse-Engineer (Style Blueprints)
+        if (!widget.audioToolsOnly)
+          _card(
+            'REA Video (Reference Video Reverse-Engineer)',
+            ReaVideoPanel(
+              isProcessing: widget.isProcessing,
+              onStatusUpdate: widget.onStatusUpdate,
+              onApplyStyle: widget.onApplyReaStyle ??
+                  (plan, rawClipPaths) async {
+                    widget.onStatusUpdate(
+                      false,
+                      'REA style apply is not available in this tab.',
+                      0.0,
+                    );
+                  },
+            ),
+            accent: const Color(0xFFF97316),
+          ),
+        // 0b. AI VIDEO BACKGROUND REMOVAL (Robust Video Matting — Universal Fast Offline AI)
         if (!widget.audioToolsOnly)
           _card(
           'AI Video Background Removal (RVM • Offline)',

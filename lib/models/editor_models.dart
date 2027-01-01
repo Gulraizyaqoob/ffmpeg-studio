@@ -970,6 +970,7 @@ class ProjectSnapshot {
   final bool autoDucking;
   final int maxWordsPerCaption;
   final Map<String, String> trackLabels;
+  final String? reaLoudnormFilter;
 
   ProjectSnapshot({
     required this.clips,
@@ -1010,6 +1011,7 @@ class ProjectSnapshot {
     this.autoDucking = true,
     this.maxWordsPerCaption = 4,
     Map<String, String>? trackLabels,
+    this.reaLoudnormFilter,
   })  : advancedEffectsData = Map<String, JsonMap>.from(
             advancedEffectsData ?? const {}),
         captions = captions ?? const [],
@@ -1062,6 +1064,7 @@ class ProjectSnapshot {
         'ad': autoDucking,
         'mw': maxWordsPerCaption,
         'tl': trackLabels,
+        'reaLoud': reaLoudnormFilter,
       });
 }
 
