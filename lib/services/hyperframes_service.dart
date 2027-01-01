@@ -1582,13 +1582,20 @@ $afterBody''';
         },
       );
 
-      // Compatibility retry 2: pass index.html path directly
+      // Compatibility retry 2: pass the project folder (never index.html)
       if ((retry.exitCode != 0 || !File(outPath).existsSync()) &&
           !_cancelRequested) {
         onProgress('Retrying HyperFrames render (direct HTML entry)...', 0.30);
+        final targetEntityPath = indexFile.path.trim();
+        final bool looksLikeFile =
+            targetEntityPath.toLowerCase().endsWith('.html') ||
+                FileSystemEntity.isFileSync(targetEntityPath);
+        final String renderDirPath = looksLikeFile
+            ? File(targetEntityPath).parent.path
+            : targetEntityPath;
         retry = await _runStreaming(
           cliBin,
-          ['render', indexFile.path, '-o', outPath],
+          ['render', renderDirPath, '-o', outPath],
           workingDirectory: _cliDir,
           environment: env,
           runInShell: true,
