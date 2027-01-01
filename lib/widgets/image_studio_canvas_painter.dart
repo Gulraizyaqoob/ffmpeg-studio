@@ -1407,12 +1407,12 @@ class _PsDocumentPainter extends CustomPainter {
           canvas,
           Paint()
             ..blendMode = BlendMode.dstOut
-            ..filterQuality = FilterQuality.medium,
+            ..filterQuality = FilterQuality.high,
         );
       } else {
         drawTransformedMaskImg(
           canvas,
-          Paint()..filterQuality = FilterQuality.medium,
+          Paint()..filterQuality = FilterQuality.high,
         );
       }
       return;
@@ -2314,7 +2314,7 @@ class _PsDocumentPainter extends CustomPainter {
           im,
           Rect.fromLTWH(0, 0, im.width.toDouble(), im.height.toDouble()),
           Rect.fromCenter(center: docRect.center, width: dw, height: dh),
-          Paint()..filterQuality = FilterQuality.medium,
+          Paint()..filterQuality = FilterQuality.high,
         );
         activeSceneCanvas.restore();
       } else {

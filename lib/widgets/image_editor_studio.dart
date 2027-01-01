@@ -426,7 +426,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
 
   // Export Settings
   String _exportFormat = 'png'; // 'png', 'jpg', 'webp'
-  int _exportQuality = 92;
+  int _exportQuality = 96;
 
   // Photoshop-Style Independent Right Panels (Properties Side-by-Side + Standalone Layers Panel!)
   int _rightPanelTab = 0;
@@ -1504,8 +1504,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     if (!layer.hasMask || _isBakingMask) return;
     final strokeCount = layer.maskStrokes.length;
     final inverted = layer.maskInverted;
-    final w = _docWidth.clamp(64, 4096);
-    final h = _docHeight.clamp(64, 4096);
+    final w = _docWidth.clamp(64, 16384);
+    final h = _docHeight.clamp(64, 16384);
     if (layer.cachedMaskImage != null &&
         layer.cachedMaskStrokeCount == strokeCount &&
         layer.cachedMaskInverted == inverted &&
@@ -1558,8 +1558,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     final total = layer.paintStrokes.length;
     if (total < 20 || (total - layer.cachedPaintStrokeCount) < 12) return;
 
-    final w = _docWidth.clamp(64, 4096);
-    final h = _docHeight.clamp(64, 4096);
+    final w = _docWidth.clamp(64, 16384);
+    final h = _docHeight.clamp(64, 16384);
     final snapshotStrokes = List<PsStroke>.from(layer.paintStrokes);
     final targetCount = snapshotStrokes.length;
 
@@ -1805,7 +1805,11 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   // ===========================================================================
   // IMAGE DECODING & LAYER CREATION
   // ===========================================================================
-  Future<ui.Image?> _decodeFileToUiImage(String path, {int maxDimension = 4096}) async {
+  Future<ui.Image?> _decodeFileToUiImage(
+    String path, {
+    int maxDimension = 4096,
+    bool preserveOriginal = false,
+  }) async {
     try {
       final safeMax = math.max(64, maxDimension);
       final bytes = await File(path).readAsBytes();
@@ -1813,7 +1817,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       final probeFrame = await probeCodec.getNextFrame();
       probeCodec.dispose();
       final img = probeFrame.image;
-      if (img.width <= safeMax && img.height <= safeMax) {
+      if (preserveOriginal || (img.width <= safeMax && img.height <= safeMax)) {
         return img;
       }
       // Memory Guard: Downscale ultra-large 20MP-50MP images safely to <= 4096px to prevent OOM crashes!
@@ -1857,7 +1861,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     bool matchCanvasIfEmpty = false,
   }) async {
     if (!File(path).existsSync()) return;
-    final img = await _decodeFileToUiImage(path);
+    // Keep the original full-resolution pixels for crisp, true-size exports!
+    final img = await _decodeFileToUiImage(path, preserveOriginal: true);
     if (!mounted) {
       img?.dispose();
       return;
@@ -1869,8 +1874,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _pushUndo();
     setState(() {
       if (matchCanvasIfEmpty && _layers.isEmpty) {
-        final iw = img.width.clamp(128, 4096);
-        final ih = img.height.clamp(128, 4096);
+        final iw = img.width.clamp(32, 16384);
+        final ih = img.height.clamp(32, 16384);
         _docWidth = iw;
         _docHeight = ih;
         _origDocWidth = iw;
@@ -2042,7 +2047,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       _pendingPlaceCurrent++;
       if (!File(nextPath).existsSync()) continue;
 
-      final img = await _decodeFileToUiImage(nextPath);
+      final img = await _decodeFileToUiImage(nextPath, preserveOriginal: true);
       if (!mounted) {
         img?.dispose();
         return;
@@ -2151,7 +2156,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         if (!mounted) break;
         final pth = batch[i];
         if (!File(pth).existsSync()) continue;
-        final img = await _decodeFileToUiImage(pth);
+        final img = await _decodeFileToUiImage(pth, preserveOriginal: true);
         if (img == null || !mounted) continue;
 
         final fitScale = math.min(
@@ -4468,7 +4473,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       );
       final pth = res?.files.single.path;
       if (pth == null || !File(pth).existsSync()) return;
-      final img = await _decodeFileToUiImage(pth);
+      final img = await _decodeFileToUiImage(pth, preserveOriginal: true);
       if (img == null || !mounted) return;
       _pushUndo();
       final targetW = (_docWidth * 0.16).clamp(80.0, 420.0);
@@ -5566,8 +5571,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _pushUndo();
     final offX = _docWidth * l;
     final offY = _docHeight * t;
-    final newW = (_docWidth * (1.0 - l - r)).round().clamp(64, 4096);
-    final newH = (_docHeight * (1.0 - t - b)).round().clamp(64, 4096);
+    final newW = (_docWidth * (1.0 - l - r)).round().clamp(64, 16384);
+    final newH = (_docHeight * (1.0 - t - b)).round().clamp(64, 16384);
 
     PsStroke shiftStroke(PsStroke st, double sx, double sy) => PsStroke(
           points: st.points.map((pt) => Offset(pt.dx + sx, pt.dy + sy)).toList(),
@@ -5610,8 +5615,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   }
 
   void _applyCanvasSize(int newW, int newH, {String? presetId}) {
-    final safeW = newW.clamp(64, 4096);
-    final safeH = newH.clamp(64, 4096);
+    final safeW = newW.clamp(64, 16384);
+    final safeH = newH.clamp(64, 16384);
     if (safeW == _docWidth && safeH == _docHeight) {
       _customWCtrl.text = '$safeW';
       _customHCtrl.text = '$safeH';
@@ -6000,7 +6005,9 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     final picture = recorder.endRecording();
     ui.Image uiImage = await picture.toImage(w, h);
     picture.dispose();
-    if (includeGlobalColorGrade && _hasActiveCurves) {
+    if (includeGlobalColorGrade &&
+        !_showBeforeOriginal &&
+        _PsCurvesEngine.hasAnyCurve(_curveMaster, _curveR, _curveG, _curveB)) {
       final curved = await _PsCurvesEngine.applyExactCurvesLutToImage(
         uiImage,
         master: _curveMaster,
@@ -6035,7 +6042,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       canvas.scale(w / _docWidth, h / _docHeight);
     }
 
-    final useGrade = includeGlobalColorGrade && !forceBeforeOriginal;
+    final useGrade =
+        includeGlobalColorGrade && !forceBeforeOriginal && !_showBeforeOriginal;
     final painter = _PsDocumentPainter(
       docWidth: _docWidth,
       docHeight: _docHeight,
@@ -6090,7 +6098,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     final picture = recorder.endRecording();
     ui.Image uiImage = await picture.toImage(w, h);
     picture.dispose();
-    if (includeGlobalColorGrade && _hasActiveCurves) {
+    if (useGrade &&
+        _PsCurvesEngine.hasAnyCurve(_curveMaster, _curveR, _curveG, _curveB)) {
       final curved = await _PsCurvesEngine.applyExactCurvesLutToImage(
         uiImage,
         master: _curveMaster,
@@ -6105,7 +6114,264 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     }
     final byteData = await uiImage.toByteData(format: ui.ImageByteFormat.png);
     uiImage.dispose();
-    return byteData!.buffer.asUint8List();
+    return Uint8List.fromList(
+      byteData!.buffer.asUint8List(byteData.offsetInBytes, byteData.lengthInBytes),
+    );
+  }
+
+  int _jpegQScale(int qVal) {
+    if (qVal >= 90) return 2;
+    return ((100 - qVal) * 0.28 + 2).round().clamp(2, 31);
+  }
+
+  List<PsLayer>? _resolveExportTargetLayers({required bool layerOnly}) {
+    if (!layerOnly || _selectedLayer == null) return null;
+    final sel = _selectedLayer!;
+    final selIdx = _layers.indexOf(sel);
+    final list = <PsLayer>[sel];
+    // Include any layers clipped directly to this selected base layer!
+    if (selIdx != -1) {
+      for (int k = selIdx + 1; k < _layers.length; k++) {
+        if (_layers[k].type == 'group') continue;
+        if (_layers[k].clippedToBelow) {
+          list.add(_layers[k]);
+        } else {
+          break;
+        }
+      }
+    }
+    return list;
+  }
+
+  /// Encodes the final raster export once at full resolution.
+  /// PNG stays strictly lossless (native PNG encode); JPG/WEBP/GIF/MPG/BMP pipe
+  /// straight RGBA/RGB pixels to FFmpeg with no intermediate PNG re-encode.
+  Future<Uint8List> _encodeRasterExportBytes({
+    required String fmt,
+    required int qVal,
+    required int outW,
+    required int outH,
+    required bool layerOnly,
+    List<PsLayer>? targetLayers,
+    String backgroundMode = 'canvas',
+  }) async {
+    final quality = qVal.clamp(10, 100);
+    final forceWhite = backgroundMode == 'white';
+    final effectiveBgMode = layerOnly ||
+            backgroundMode == 'transparent' ||
+            backgroundMode == 'white'
+        ? 'transparent'
+        : _canvasBgMode;
+    final needsFfmpegPost = fmt != 'png' ||
+        forceWhite ||
+        _sharpen > 0.02 ||
+        (!layerOnly && _noiseReduction > 0.02) ||
+        _layers.any((l) => l.spillClean > 0.02);
+    ui.Image img = await _renderDocumentToUiImage(
+      overrideW: outW,
+      overrideH: outH,
+      overrideLayers: targetLayers,
+      overrideBgMode: effectiveBgMode,
+      includeGlobalColorGrade: !layerOnly,
+    );
+    try {
+      if (!needsFfmpegPost) {
+        final pngBd = await img.toByteData(format: ui.ImageByteFormat.png);
+        if (pngBd == null) throw Exception('Could not encode PNG pixels.');
+        return Uint8List.fromList(
+          pngBd.buffer.asUint8List(pngBd.offsetInBytes, pngBd.lengthInBytes),
+        );
+      }
+
+      // Read straight (un-premultiplied) RGBA so colors & anti-aliased edges stay true.
+      final rawBd = await img.toByteData(format: ui.ImageByteFormat.rawStraightRgba);
+      if (rawBd == null) throw Exception('Could not read exported pixels.');
+      final straightRgba = Uint8List.fromList(
+        rawBd.buffer.asUint8List(rawBd.offsetInBytes, rawBd.lengthInBytes),
+      );
+      final hasAlphaOutput =
+          !forceWhite && (fmt == 'webp' || fmt == 'png' || fmt == 'gif');
+      final Uint8List inputPixels;
+      if (hasAlphaOutput) {
+        inputPixels = straightRgba;
+      } else {
+        // JPEG / MPEG / BMP have no alpha: composite over clean solid white off the UI thread.
+        inputPixels = await Isolate.run(() {
+          final rgb = Uint8List(outW * outH * 3);
+          final total = outW * outH;
+          int s = 0;
+          int d = 0;
+          for (int i = 0; i < total; i++) {
+            final a = straightRgba[s + 3];
+            if (a == 255) {
+              rgb[d] = straightRgba[s];
+              rgb[d + 1] = straightRgba[s + 1];
+              rgb[d + 2] = straightRgba[s + 2];
+            } else if (a == 0) {
+              rgb[d] = 255;
+              rgb[d + 1] = 255;
+              rgb[d + 2] = 255;
+            } else {
+              final inv = 255 - a;
+              rgb[d] = (straightRgba[s] * a + 255 * inv + 127) ~/ 255;
+              rgb[d + 1] = (straightRgba[s + 1] * a + 255 * inv + 127) ~/ 255;
+              rgb[d + 2] = (straightRgba[s + 2] * a + 255 * inv + 127) ~/ 255;
+            }
+            s += 4;
+            d += 3;
+          }
+          return rgb;
+        });
+      }
+
+      final vfParts = <String>[];
+      if (!layerOnly && _noiseReduction > 0.02) {
+        final nrLuma = (_noiseReduction * 7.5).toStringAsFixed(2);
+        final nrChroma = (_noiseReduction * 5.0).toStringAsFixed(2);
+        vfParts.add('hqdn3d=$nrLuma:$nrChroma:0:0');
+      }
+      if (!layerOnly && _sharpen > 0.02) {
+        final amt = (_sharpen * 1.6).toStringAsFixed(2);
+        vfParts.add('unsharp=5:5:$amt:5:5:0.0');
+      }
+      final maxSpill = _layers.fold<double>(
+          0.0, (m, l) => l.spillClean > m ? l.spillClean : m);
+      if (maxSpill > 0.02) {
+        vfParts.add(
+            'despill=type=green:mix=${(maxSpill * 0.85).toStringAsFixed(2)}:expand=0');
+      }
+
+      final inputPixFmt = hasAlphaOutput ? 'rgba' : 'rgb24';
+      final args = <String>[
+        '-y',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-sws_flags',
+        'lanczos+accurate_rnd+full_chroma_int',
+        '-f',
+        'rawvideo',
+        '-pix_fmt',
+        inputPixFmt,
+        '-s',
+        '${outW}x${outH}',
+        '-i',
+        'pipe:0',
+      ];
+      final tmpOut = p.join(
+        Directory.systemTemp.path,
+        'ps_export_${DateTime.now().microsecondsSinceEpoch}_${math.Random().nextInt(1 << 30)}.$fmt',
+      );
+      try {
+        if (fmt == 'mpg') {
+          // Clean 3-second MPEG-2 video still (even dimensions required by MPEG)
+          vfParts.insert(0, 'loop=loop=-1:size=1:start=0');
+          vfParts.add('scale=trunc(iw/2)*2:trunc(ih/2)*2');
+          final qMpg = ((100 - quality) * 0.25 + 2).round().clamp(2, 28);
+          args.addAll([
+            '-vf',
+            vfParts.join(','),
+            '-t',
+            '3',
+            '-r',
+            '30',
+            '-c:v',
+            'mpeg2video',
+            '-q:v',
+            '$qMpg',
+            tmpOut,
+          ]);
+        } else if (fmt == 'gif') {
+          final pre = vfParts.isEmpty ? '' : '${vfParts.join(',')},';
+          args.addAll([
+            '-vf',
+            '${pre}split[s0][s1];[s0]palettegen=reserve_transparent=on[p];[s1][p]paletteuse',
+            '-frames:v',
+            '1',
+            tmpOut,
+          ]);
+        } else {
+          if (vfParts.isNotEmpty) {
+            args.addAll(['-vf', vfParts.join(',')]);
+          }
+          if (fmt == 'png') {
+            // Strictly lossless PNG (reached only when filters or white flattening are active)
+            args.addAll([
+              '-pix_fmt',
+              hasAlphaOutput ? 'rgba' : 'rgb24',
+              '-frames:v',
+              '1',
+            ]);
+          } else if (fmt == 'jpg') {
+            final q = _jpegQScale(quality);
+            args.addAll([
+              '-q:v',
+              '$q',
+              '-pix_fmt',
+              'yuvj444p',
+              '-color_range',
+              'pc',
+              '-frames:v',
+              '1',
+            ]);
+          } else if (fmt == 'webp') {
+            args.addAll(['-quality', '$quality', '-frames:v', '1']);
+          } else {
+            args.addAll(['-frames:v', '1']);
+          }
+          args.add(tmpOut);
+        }
+
+        final proc = await Process.start(FFmpegService.ffmpegPath, args);
+        final stderrFuture =
+            proc.stderr.transform(const Utf8Decoder(allowMalformed: true)).join();
+        final stdoutFuture = proc.stdout.drain<void>();
+        try {
+          proc.stdin.add(inputPixels);
+          await proc.stdin.flush();
+          await proc.stdin.close();
+        } catch (_) {}
+        final exitCode = await proc.exitCode;
+        final errText = await stderrFuture;
+        await stdoutFuture;
+        if (exitCode != 0) {
+          throw Exception('${fmt.toUpperCase()} encoder failed: ${errText.trim()}');
+        }
+        final outFile = File(tmpOut);
+        if (!outFile.existsSync()) {
+          throw Exception('${fmt.toUpperCase()} encoder produced no output.');
+        }
+        return await outFile.readAsBytes();
+      } finally {
+        try {
+          final f = File(tmpOut);
+          if (f.existsSync()) f.deleteSync();
+        } catch (_) {}
+      }
+    } finally {
+      img.dispose();
+    }
+  }
+
+  Future<PsExportEstimate?> _estimateExportBytes(PsExportConfig cfg) async {
+    final fmt = cfg.format;
+    if (fmt == 'pdf' || fmt == 'psd') {
+      // Layout-dependent formats: clearly approximate (~) based on canvas pixels.
+      final approx = math.max(1024, (cfg.width * cfg.height * 4 * 0.45).round());
+      return PsExportEstimate(byteCount: approx, exact: false);
+    }
+    final targetLayers =
+        _resolveExportTargetLayers(layerOnly: cfg.selectedLayerOnly);
+    final bytes = await _encodeRasterExportBytes(
+      fmt: fmt,
+      qVal: cfg.qualityValue,
+      outW: cfg.width,
+      outH: cfg.height,
+      layerOnly: cfg.selectedLayerOnly,
+      targetLayers: targetLayers,
+      backgroundMode: cfg.backgroundMode,
+    );
+    return PsExportEstimate(byteCount: bytes.length, bytes: bytes, exact: true);
   }
 
   /// Opens the Image Studio export dialog for raster, PDF, and layered PSD formats.
@@ -6133,6 +6399,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           ? _activePdfPageIndex + 1
           : _pdfPages[_activePdfPageIndex].pdfPageNumber,
       pdfPageCount: _pdfPages.length,
+      estimateExport: _estimateExportBytes,
     );
     if (cfg == null || !mounted) return null;
     setState(() {
@@ -6207,24 +6474,13 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     });
 
     try {
-      List<PsLayer>? targetLayers;
-      if (layerOnly && _selectedLayer != null) {
-        final sel = _selectedLayer!;
-        final selIdx = _layers.indexOf(sel);
-        final list = <PsLayer>[sel];
-        // Include any layers clipped directly to this selected base layer!
-        if (selIdx != -1) {
-          for (int k = selIdx + 1; k < _layers.length; k++) {
-            if (_layers[k].type == 'group') continue;
-            if (_layers[k].clippedToBelow) {
-              list.add(_layers[k]);
-            } else {
-              break;
-            }
-          }
-        }
-        targetLayers = list;
-      }
+      final targetLayers =
+          _resolveExportTargetLayers(layerOnly: layerOnly);
+      final cachedBytes = !sendToTimeline &&
+              fmt != 'pdf' &&
+              fmt != 'psd'
+          ? configOverride?.precomputedBytes
+          : null;
 
       if (fmt == 'pdf') {
         final pdfBytes = await _exportLayeredPdf(
@@ -6250,81 +6506,20 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
         return outPath;
       }
 
-      final pngBytes = await _renderDocumentToPngBytes(
-        overrideW: outW,
-        overrideH: outH,
-        overrideLayers: targetLayers,
-        overrideBgMode: layerOnly ? 'transparent' : _canvasBgMode,
-        includeGlobalColorGrade: !layerOnly,
-      );
-      final needsFfmpegPost =
-          fmt != 'png' ||
-          _sharpen > 0.02 ||
-          (!layerOnly && _noiseReduction > 0.02) ||
-          _layers.any((l) => l.spillClean > 0.02);
-
-      if (!needsFfmpegPost) {
-        await File(outPath).writeAsBytes(pngBytes, flush: true);
+      if (cachedBytes != null && cachedBytes.isNotEmpty) {
+        // Exact background-encoded bytes for the current export settings — save instantly.
+        await File(outPath).writeAsBytes(cachedBytes, flush: true);
       } else {
-        final tmpPng = p.join(
-          Directory.systemTemp.path,
-          'ps_export_${DateTime.now().microsecondsSinceEpoch}.png',
+        final bytes = await _encodeRasterExportBytes(
+          fmt: fmt,
+          qVal: qVal,
+          outW: outW,
+          outH: outH,
+          layerOnly: layerOnly,
+          targetLayers: targetLayers,
+          backgroundMode: configOverride?.backgroundMode ?? 'canvas',
         );
-        await File(tmpPng).writeAsBytes(pngBytes, flush: true);
-        final vfParts = <String>[];
-        if (!layerOnly && _noiseReduction > 0.02) {
-          final nrLuma = (_noiseReduction * 7.5).toStringAsFixed(2);
-          final nrChroma = (_noiseReduction * 5.0).toStringAsFixed(2);
-          vfParts.add('hqdn3d=$nrLuma:$nrChroma:0:0');
-        }
-        if (!layerOnly && _sharpen > 0.02) {
-          final amt = (_sharpen * 1.6).toStringAsFixed(2);
-          vfParts.add('unsharp=5:5:$amt:5:5:0.0');
-        }
-        final maxSpill = _layers.fold<double>(
-            0.0, (m, l) => l.spillClean > m ? l.spillClean : m);
-        if (maxSpill > 0.02) {
-          vfParts.add(
-              'despill=type=green:mix=${(maxSpill * 0.85).toStringAsFixed(2)}:expand=0');
-        }
-
-        final args = <String>['-y'];
-        if (fmt == 'mpg') {
-          // Export clean 3-second MPEG-2 video still (even dimensions required by MPEG)
-          args.addAll(['-loop', '1', '-i', tmpPng, '-t', '3', '-r', '30']);
-          vfParts.add('scale=trunc(iw/2)*2:trunc(ih/2)*2');
-          args.addAll(['-vf', vfParts.join(',')]);
-          final qMpg = ((100 - qVal) * 0.25 + 2).round().clamp(2, 28);
-          args.addAll(['-c:v', 'mpeg2video', '-q:v', '$qMpg', outPath]);
-        } else if (fmt == 'gif') {
-          args.addAll(['-i', tmpPng]);
-          final pre = vfParts.isEmpty ? '' : '${vfParts.join(',')},';
-          args.addAll([
-            '-vf',
-            '${pre}split[s0][s1];[s0]palettegen=reserve_transparent=on[p];[s1][p]paletteuse',
-            outPath,
-          ]);
-        } else {
-          args.addAll(['-i', tmpPng]);
-          if (vfParts.isNotEmpty) {
-            args.addAll(['-vf', vfParts.join(',')]);
-          }
-          if (fmt == 'jpg') {
-            final q = ((100 - qVal) * 0.28 + 2).round().clamp(2, 31);
-            args.addAll(['-q:v', '$q']);
-          } else if (fmt == 'webp') {
-            args.addAll(['-quality', '$qVal']);
-          }
-          args.add(outPath);
-        }
-
-        final res = await Process.run(FFmpegService.ffmpegPath, args);
-        try {
-          if (File(tmpPng).existsSync()) File(tmpPng).deleteSync();
-        } catch (_) {}
-        if (res.exitCode != 0 || !File(outPath).existsSync()) {
-          await File(outPath).writeAsBytes(pngBytes, flush: true);
-        }
+        await File(outPath).writeAsBytes(bytes, flush: true);
       }
 
       widget.onImageExported(outPath);
@@ -6760,8 +6955,15 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             args.addAll(['-vf', 'unsharp=5:5:${(_sharpen * 1.5).toStringAsFixed(2)}:5:5:0.0']);
           }
           if (_exportFormat == 'jpg') {
-            final q = ((100 - _exportQuality) * 0.28 + 2).round().clamp(2, 31);
-            args.addAll(['-q:v', '$q']);
+            final q = _jpegQScale(_exportQuality);
+            args.addAll([
+              '-q:v',
+              '$q',
+              '-pix_fmt',
+              'yuvj444p',
+              '-color_range',
+              'pc',
+            ]);
           } else if (_exportFormat == 'webp') {
             args.addAll(['-quality', '$_exportQuality']);
           }
@@ -7761,10 +7963,10 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       double docScale = 1.0;
       int canvasW = doc.width;
       int canvasH = doc.height;
-      if (canvasW > 4096 || canvasH > 4096) {
-        docScale = 4096.0 / math.max(canvasW, canvasH);
-        canvasW = (canvasW * docScale).round().clamp(64, 4096);
-        canvasH = (canvasH * docScale).round().clamp(64, 4096);
+      if (canvasW > 16384 || canvasH > 16384) {
+        docScale = 16384.0 / math.max(canvasW, canvasH);
+        canvasW = (canvasW * docScale).round().clamp(64, 16384);
+        canvasH = (canvasH * docScale).round().clamp(64, 16384);
       }
 
       final sessionDir = Directory(p.join(
@@ -8106,8 +8308,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
       }
       _pushUndo(isRecovery ? 'Recover Auto-Save' : 'Load Project');
       setState(() {
-        _docWidth = ((raw['docWidth'] as num?)?.toInt() ?? 1920).clamp(64, 4096);
-        _docHeight = ((raw['docHeight'] as num?)?.toInt() ?? 1080).clamp(64, 4096);
+        _docWidth = ((raw['docWidth'] as num?)?.toInt() ?? 1920).clamp(64, 16384);
+        _docHeight = ((raw['docHeight'] as num?)?.toInt() ?? 1080).clamp(64, 16384);
         _origDocWidth = _docWidth;
         _origDocHeight = _docHeight;
         _prevDocWidth = _docWidth;
@@ -8935,8 +9137,8 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     _pushUndo(keepInside ? 'Magic Wand Keep Inside' : 'Magic Wand Cut Out');
     try {
       // Bake exact pixel-accurate mask bitmap from wand.maskImage directly into layer's baked mask!
-      final w = _docWidth.clamp(64, 4096);
-      final h = _docHeight.clamp(64, 4096);
+      final w = _docWidth.clamp(64, 16384);
+      final h = _docHeight.clamp(64, 16384);
       final rec = ui.PictureRecorder();
       final docRect = Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble());
       final c = Canvas(rec, docRect);
@@ -8947,7 +9149,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           Rect.fromLTWH(0, 0, wand.maskImage.width.toDouble(),
               wand.maskImage.height.toDouble()),
           docRect,
-          Paint()..filterQuality = FilterQuality.medium,
+          Paint()..filterQuality = FilterQuality.high,
         );
       } else {
         // White everywhere EXCEPT erase inside wand selection
@@ -8959,7 +9161,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
           docRect,
           Paint()
             ..blendMode = BlendMode.dstOut
-            ..filterQuality = FilterQuality.medium,
+            ..filterQuality = FilterQuality.high,
         );
       }
       final pic = rec.endRecording();
@@ -9526,7 +9728,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
     );
     final pth = res?.files.single.path;
     if (pth == null || !File(pth).existsSync()) return;
-    final img = await _decodeFileToUiImage(pth);
+    final img = await _decodeFileToUiImage(pth, preserveOriginal: true);
     if (img == null || !mounted) return;
 
     _pushUndo('Place Photo in Frame');
@@ -15602,7 +15804,7 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
               _wandResult!.maskImage.height.toDouble(),
             ),
             docRect,
-            Paint()..filterQuality = FilterQuality.medium,
+            Paint()..filterQuality = FilterQuality.high,
           );
           cropCanvas.restore();
           cropCanvas.restore();

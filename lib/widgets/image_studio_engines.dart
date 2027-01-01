@@ -850,7 +850,8 @@ class _PsCurvesEngine {
   }
 
   /// Exact 256-Level Pixel-Accurate Monotone Cubic Curves LUT Pass for Full-Res Export!
-  /// Preserves transparent PNG & anti-aliased Text edges cleanly (proper premul alpha handling).
+  /// Preserves transparent PNG & anti-aliased Text edges cleanly: reads straight RGBA
+  /// (never premultiplied) so colors stay true, applies LUT, then premultiplies for Skia.
   static Future<ui.Image> applyExactCurvesLutToImage(
     ui.Image src, {
     required List<double> master,
@@ -859,31 +860,44 @@ class _PsCurvesEngine {
     required List<double> b,
   }) async {
     if (!hasAnyCurve(master, r, g, b)) return src;
-    final bd = await src.toByteData(format: ui.ImageByteFormat.rawRgba);
+    final bd = await src.toByteData(format: ui.ImageByteFormat.rawStraightRgba);
     if (bd == null) return src;
 
     final lutR = buildComposedChannelLut(master, r);
     final lutG = buildComposedChannelLut(master, g);
     final lutB = buildComposedChannelLut(master, b);
+    final straight = Uint8List.fromList(
+      bd.buffer.asUint8List(bd.offsetInBytes, bd.lengthInBytes),
+    );
 
-    final bytes = Uint8List.fromList(bd.buffer.asUint8List());
-    final len = bytes.length;
-    for (int i = 0; i < len; i += 4) {
-      final a = bytes[i + 3];
-      if (a == 0) continue;
-      if (a == 255) {
-        bytes[i] = lutR[bytes[i]];
-        bytes[i + 1] = lutG[bytes[i + 1]];
-        bytes[i + 2] = lutB[bytes[i + 2]];
-      } else {
-        final ur = ((bytes[i] * 255) ~/ a).clamp(0, 255);
-        final ug = ((bytes[i + 1] * 255) ~/ a).clamp(0, 255);
-        final ub = ((bytes[i + 2] * 255) ~/ a).clamp(0, 255);
-        bytes[i] = ((lutR[ur] * a + 127) ~/ 255).clamp(0, a);
-        bytes[i + 1] = ((lutG[ug] * a + 127) ~/ 255).clamp(0, a);
-        bytes[i + 2] = ((lutB[ub] * a + 127) ~/ 255).clamp(0, a);
+    // CPU-heavy full-res LUT pass runs off the UI thread.
+    final bytes = await Isolate.run(() {
+      final out = Uint8List.fromList(straight);
+      final len = out.length;
+      for (int i = 0; i < len; i += 4) {
+        final a = out[i + 3];
+        if (a == 0) {
+          out[i] = 0;
+          out[i + 1] = 0;
+          out[i + 2] = 0;
+          continue;
+        }
+        final rr = lutR[out[i]];
+        final gg = lutG[out[i + 1]];
+        final bb = lutB[out[i + 2]];
+        if (a == 255) {
+          out[i] = rr;
+          out[i + 1] = gg;
+          out[i + 2] = bb;
+        } else {
+          // Premultiply for ui.ImageDescriptor.raw (expects premultiplied RGBA).
+          out[i] = (rr * a + 127) ~/ 255;
+          out[i + 1] = (gg * a + 127) ~/ 255;
+          out[i + 2] = (bb * a + 127) ~/ 255;
+        }
       }
-    }
+      return out;
+    });
 
     final buf = await ui.ImmutableBuffer.fromUint8List(bytes);
     final desc = ui.ImageDescriptor.raw(

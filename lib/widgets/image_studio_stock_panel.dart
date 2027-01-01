@@ -61,8 +61,12 @@ class StockMediaItem {
   final String id;
   final String title;
   final String source; // 'Pexels' | 'Pixabay' | 'Openverse' | 'Wikimedia' | 'Iconify'
+  /// Lightweight preview URL — used ONLY for grid/card thumbnails.
   final String thumbUrl;
-  final String downloadUrl;
+  /// Highest-resolution primary URL — used for Download / Add to Canvas.
+  final String fullResUrl;
+  /// Ordered next-highest full-resolution URLs (never preview thumbnails).
+  final List<String> fullResFallbacks;
   final int width;
   final int height;
   final bool isTransparentPng;
@@ -74,13 +78,67 @@ class StockMediaItem {
     required this.title,
     required this.source,
     required this.thumbUrl,
-    required this.downloadUrl,
+    required this.fullResUrl,
+    this.fullResFallbacks = const [],
     this.width = 0,
     this.height = 0,
     this.isTransparentPng = false,
     this.isIconifyIcon = false,
     this.iconifyId,
   });
+
+  /// Backwards-compatible alias: always the full-resolution primary URL,
+  /// never the preview thumbnail.
+  String get downloadUrl => fullResUrl;
+
+  /// Ordered, deduplicated full-resolution download candidates.
+  List<String> get downloadCandidates {
+    final seen = <String>{};
+    final out = <String>[];
+    for (final raw in [fullResUrl, ...fullResFallbacks]) {
+      final u = raw.trim();
+      if (u.isNotEmpty && seen.add(u)) out.add(u);
+    }
+    return out;
+  }
+}
+
+class StockDownloadResult {
+  final String localPath;
+  final String usedUrl;
+  final bool usedFallback;
+  final int width;
+  final int height;
+
+  const StockDownloadResult({
+    required this.localPath,
+    required this.usedUrl,
+    required this.usedFallback,
+    required this.width,
+    required this.height,
+  });
+}
+
+List<String> _dedupeUrls(Iterable<String?> urls) {
+  final seen = <String>{};
+  final out = <String>[];
+  for (final raw in urls) {
+    final u = (raw ?? '').trim();
+    if (u.isNotEmpty && seen.add(u)) out.add(u);
+  }
+  return out;
+}
+
+/// Rewrites a Wikimedia thumbnail URL (e.g. `/800px-Name.svg.png`) to a
+/// high-resolution raster render at [targetWidth] px (used for 2048–4096 px
+/// SVG rasterization / full-resolution fallbacks).
+String? _wikimediaRenderUrl(String thumbUrl, int targetWidth) {
+  final u = thumbUrl.trim();
+  if (u.isEmpty) return null;
+  final re = RegExp(r'/(\d+)px-');
+  if (!re.hasMatch(u)) return null;
+  final rendered = u.replaceFirstMapped(re, (_) => '/${targetWidth}px-');
+  return rendered == u ? null : rendered;
 }
 
 // =============================================================================
@@ -826,6 +884,22 @@ class StockMediaService {
       if (sourceFilter == 'all' || sourceFilter == 'wikimedia') {
         futures.add(_searchWikimedia(q, pngOnly: false, page: page));
       }
+      if (sourceFilter == 'all' || sourceFilter == 'nasa') {
+        futures.add(
+          _searchNasaImages(q, page: page).timeout(
+            const Duration(seconds: 14),
+            onTimeout: () => const <StockMediaItem>[],
+          ),
+        );
+      }
+      if (sourceFilter == 'all' || sourceFilter == 'archive') {
+        futures.add(
+          _searchArchiveImages(q, page: page).timeout(
+            const Duration(seconds: 14),
+            onTimeout: () => const <StockMediaItem>[],
+          ),
+        );
+      }
     }
 
     final batches = await Future.wait(futures);
@@ -946,7 +1020,7 @@ class StockMediaService {
             title: title.isEmpty ? query : title,
             source: sourceLabel,
             thumbUrl: thumb,
-            downloadUrl: murl,
+            fullResUrl: murl,
             isTransparentPng: pngOnly,
           ));
         } catch (_) {}
@@ -990,9 +1064,17 @@ class StockMediaService {
         if (item['premium'] == true || item['plus'] == true) continue;
         final urls = item['urls'];
         if (urls is! Map) continue;
-        final thumb = (urls['small'] ?? urls['thumb'] ?? '').toString().trim();
-        final full = (urls['regular'] ?? urls['full'] ?? thumb).toString().trim();
-        if (thumb.isEmpty || full.isEmpty) continue;
+        final thumb = (urls['small'] ?? urls['thumb'] ?? urls['regular'] ?? '')
+            .toString()
+            .trim();
+        // Highest-res first: raw (original) -> full -> regular. Never small/thumb.
+        final fullCandidates = _dedupeUrls([
+          urls['raw'],
+          urls['full'],
+          urls['regular'],
+        ]);
+        if (thumb.isEmpty || fullCandidates.isEmpty) continue;
+        final full = fullCandidates.first;
         final title = (item['alt_description'] ?? item['description'] ?? query)
             .toString()
             .trim();
@@ -1001,7 +1083,8 @@ class StockMediaService {
           title: title.isEmpty ? query : title,
           source: 'Unsplash',
           thumbUrl: thumb,
-          downloadUrl: full,
+          fullResUrl: full,
+          fullResFallbacks: fullCandidates.skip(1).toList(growable: false),
           width: (item['width'] is num) ? (item['width'] as num).toInt() : 0,
           height: (item['height'] is num) ? (item['height'] as num).toInt() : 0,
         ));
@@ -1044,9 +1127,17 @@ class StockMediaService {
         if (pItem is! Map) continue;
         final src = pItem['src'];
         if (src is! Map) continue;
-        final thumb = (src['medium'] ?? src['small'] ?? '').toString();
-        final full = (src['large2x'] ?? src['original'] ?? thumb).toString();
-        if (thumb.isEmpty || full.isEmpty) continue;
+        final thumb = (src['medium'] ?? src['small'] ?? src['tiny'] ?? '')
+            .toString()
+            .trim();
+        // Pexels full-res priority ONLY: original -> large2x -> large.
+        // Never fall back to tiny/small/medium preview URLs for downloads.
+        final fullCandidates = _dedupeUrls([
+          src['original'],
+          src['large2x'],
+          src['large'],
+        ]);
+        if (thumb.isEmpty || fullCandidates.isEmpty) continue;
         out.add(StockMediaItem(
           id: 'px_${pItem['id']}',
           title: (pItem['alt'] ?? query).toString().trim().isEmpty
@@ -1054,7 +1145,8 @@ class StockMediaService {
               : (pItem['alt'] ?? '').toString().trim(),
           source: 'Pexels',
           thumbUrl: thumb,
-          downloadUrl: full,
+          fullResUrl: fullCandidates.first,
+          fullResFallbacks: fullCandidates.skip(1).toList(growable: false),
           width: (pItem['width'] is num) ? (pItem['width'] as num).toInt() : 0,
           height:
               (pItem['height'] is num) ? (pItem['height'] as num).toInt() : 0,
@@ -1099,15 +1191,29 @@ class StockMediaService {
       final out = <StockMediaItem>[];
       for (final h in hits) {
         if (h is! Map) continue;
-        final thumb = (h['webformatURL'] ?? h['previewURL'] ?? '').toString();
-        final full = (h['largeImageURL'] ?? thumb).toString();
-        if (thumb.isEmpty || full.isEmpty) continue;
+        final preview = (h['previewURL'] ?? h['webformatURL'] ?? '')
+            .toString()
+            .trim();
+        // Pixabay full-res priority: imageURL/fullHDURL, else largeImageURL.
+        // previewURL/webformatURL are grid-only previews and never downloads.
+        final fullCandidates = _dedupeUrls([
+          h['imageURL'],
+          h['fullHDURL'],
+          h['largeImageURL'],
+        ]);
+        if (fullCandidates.isEmpty) continue;
+        final full = fullCandidates.first;
+        var thumb = preview;
+        if (thumb.isEmpty) {
+          thumb = (h['webformatURL'] ?? h['previewURL'] ?? full).toString();
+        }
         out.add(StockMediaItem(
           id: 'pb_${h['id']}',
           title: (h['tags'] ?? query).toString(),
           source: 'Pixabay',
           thumbUrl: thumb,
-          downloadUrl: full,
+          fullResUrl: full,
+          fullResFallbacks: fullCandidates.skip(1).toList(growable: false),
           width: (h['imageWidth'] is num) ? (h['imageWidth'] as num).toInt() : 0,
           height:
               (h['imageHeight'] is num) ? (h['imageHeight'] as num).toInt() : 0,
@@ -1154,7 +1260,8 @@ class StockMediaService {
       for (final it in results) {
         if (it is! Map) continue;
         final full = (it['url'] ?? '').toString().trim();
-        final thumb = (it['thumbnail'] ?? full).toString().trim();
+        final rawThumb = (it['thumbnail'] ?? '').toString().trim();
+        final thumb = rawThumb.isNotEmpty ? rawThumb : full;
         if (full.isEmpty || thumb.isEmpty) continue;
         final lowUrl = full.toLowerCase();
         if (lowUrl.endsWith('.svg') ||
@@ -1176,7 +1283,7 @@ class StockMediaService {
           title: title.isEmpty ? query : title,
           source: 'Openverse',
           thumbUrl: thumb,
-          downloadUrl: full,
+          fullResUrl: full,
           width: iw,
           height: ih,
           isTransparentPng: pngOnly || lowUrl.endsWith('.png'),
@@ -1227,10 +1334,17 @@ class StockMediaService {
         if (iiList is! List || iiList.isEmpty || iiList[0] is! Map) continue;
         final info = iiList[0] as Map;
         final mime = (info['mime'] ?? '').toString().toLowerCase();
+        final rawUrl = (info['url'] ?? '').toString().trim();
+        final isSvg =
+            mime == 'image/svg+xml' || rawUrl.toLowerCase().contains('.svg');
         if (pngOnly) {
-          if (mime != 'image/png') continue;
+          if (mime != 'image/png' && !isSvg) continue;
         } else {
-          if (mime != 'image/jpeg' && mime != 'image/jpg' && mime != 'image/webp' && mime != 'image/png') {
+          if (mime != 'image/jpeg' &&
+              mime != 'image/jpg' &&
+              mime != 'image/webp' &&
+              mime != 'image/png' &&
+              !isSvg) {
             continue;
           }
         }
@@ -1239,9 +1353,26 @@ class StockMediaService {
         if (rawW > 0 && rawW < 300) continue;
         if (rawH > 0 && rawH < 240) continue;
 
-        final thumb = (info['thumburl'] ?? info['url'] ?? '').toString();
-        final full = (info['url'] ?? info['thumburl'] ?? '').toString();
-        if (thumb.isEmpty || full.isEmpty) continue;
+        final thumbRaw = (info['thumburl'] ?? '').toString().trim();
+        final thumb = thumbRaw.isNotEmpty ? thumbRaw : rawUrl;
+        if (thumb.isEmpty) continue;
+
+        final List<String> fullCandidates;
+        if (isSvg) {
+          // SVG cannot be decoded directly by Flutter: request a high-res
+          // raster render (4096px -> 2048px) instead of the 800px grid thumb.
+          final renderSrc = thumbRaw.isNotEmpty ? thumbRaw : thumb;
+          final hi4096 = _wikimediaRenderUrl(renderSrc, 4096);
+          final hi2048 = _wikimediaRenderUrl(renderSrc, 2048);
+          fullCandidates = _dedupeUrls([hi4096 ?? hi2048, hi2048, hi4096]);
+          if (fullCandidates.isEmpty) continue;
+        } else {
+          // Original file is always primary; only add a high-res 2048px
+          // render fallback (never the 800px preview thumbnail).
+          final hi2048 = _wikimediaRenderUrl(thumbRaw, 2048);
+          fullCandidates = _dedupeUrls([rawUrl, hi2048]);
+          if (fullCandidates.isEmpty) continue;
+        }
 
         final rawTitle = (v['title'] ?? query).toString();
         final cleanTitle = rawTitle
@@ -1254,23 +1385,351 @@ class StockMediaService {
           continue;
         }
         out.add(StockMediaItem(
-          id: 'wm_${v['pageid'] ?? full.hashCode}',
+          id: 'wm_${v['pageid'] ?? fullCandidates.first.hashCode}',
           title: cleanTitle.isEmpty ? query : cleanTitle,
           source: 'Wikimedia',
           thumbUrl: thumb,
-          downloadUrl: full,
+          fullResUrl: fullCandidates.first,
+          fullResFallbacks: fullCandidates.skip(1).toList(growable: false),
           width: rawW > 0
               ? rawW
               : ((info['thumbwidth'] is num) ? (info['thumbwidth'] as num).toInt() : 0),
           height: rawH > 0
               ? rawH
               : ((info['thumbheight'] is num) ? (info['thumbheight'] as num).toInt() : 0),
-          isTransparentPng: mime == 'image/png',
+          isTransparentPng: mime == 'image/png' || isSvg,
         ));
       }
       return out;
     } catch (_) {
       return const [];
+    } finally {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // NASA IMAGES API (manifest-based full-res: ~orig.jpg/~orig.png -> ~large -> ~medium)
+  // Never uses search links[0].href (a ~thumb preview) as the download URL.
+  // ---------------------------------------------------------------------------
+  static Future<List<StockMediaItem>> _searchNasaImages(
+    String query, {
+    int page = 1,
+  }) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10)
+      ..userAgent = httpUserAgent;
+    try {
+      final uri = Uri.parse(
+        'https://images-api.nasa.gov/search?q=${Uri.encodeQueryComponent(query)}'
+        '&media_type=image&page=$page&page_size=16',
+      );
+      final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      final resp = await req.close().timeout(const Duration(seconds: 12));
+      if (resp.statusCode != 200) {
+        await resp.drain<void>();
+        return const [];
+      }
+      final body = await resp.transform(utf8.decoder).join();
+      final decoded = jsonDecode(body);
+      final items = decoded['collection']?['items'];
+      if (items is! List || items.isEmpty) return const [];
+
+      final futures = <Future<StockMediaItem?>>[];
+      for (final raw in items.take(10)) {
+        if (raw is! Map) continue;
+        final dataList = raw['data'];
+        if (dataList is! List ||
+            dataList.isEmpty ||
+            dataList.first is! Map) {
+          continue;
+        }
+        final data = dataList.first as Map;
+        final nasaId = (data['nasa_id'] ?? '').toString().trim();
+        if (nasaId.isEmpty) continue;
+        final title = (data['title'] ?? query).toString().trim();
+
+        String thumb = '';
+        final links = raw['links'];
+        if (links is List) {
+          for (final l in links) {
+            if (l is! Map) continue;
+            final href = (l['href'] ?? '').toString().trim();
+            if (href.isEmpty) continue;
+            final isPreview = l['render'] == 'image' || l['rel'] == 'preview';
+            if (isPreview || thumb.isEmpty) {
+              thumb = href;
+              if (isPreview) break;
+            }
+          }
+        }
+        final manifestHref = (raw['href'] ?? '').toString().trim();
+        futures.add(
+          _resolveNasaImage(
+            nasaId,
+            title.isEmpty ? nasaId : title,
+            thumb,
+            manifestHref: manifestHref,
+            data: data,
+          ),
+        );
+      }
+      final resolved = await Future.wait(futures);
+      return resolved.whereType<StockMediaItem>().toList();
+    } catch (_) {
+      return const [];
+    } finally {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+    }
+  }
+
+  static Future<StockMediaItem?> _resolveNasaImage(
+    String nasaId,
+    String title,
+    String thumb, {
+    required String manifestHref,
+    Map? data,
+  }) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 8)
+      ..userAgent = httpUserAgent;
+    try {
+      final manifestUrls = _dedupeUrls([
+        if (manifestHref.startsWith('http') &&
+            (manifestHref.endsWith('.json') ||
+                manifestHref.contains('/asset/')))
+          manifestHref,
+        'https://images-api.nasa.gov/asset/${Uri.encodeComponent(nasaId)}',
+        'https://images-api.nasa.gov/asset/${Uri.encodeComponent(nasaId)}/collection.json',
+      ]);
+      var manifest = <String>[];
+      for (final mUrl in manifestUrls) {
+        try {
+          final req = await client.getUrl(Uri.parse(mUrl));
+          req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+          final resp = await req.close().timeout(const Duration(seconds: 8));
+          if (resp.statusCode != 200) {
+            await resp.drain<void>();
+            continue;
+          }
+          final body = await resp.transform(utf8.decoder).join();
+          final decoded = jsonDecode(body);
+          final collection = decoded is Map
+              ? (decoded['collection'] ?? decoded)
+              : null;
+          final items = collection is Map ? collection['items'] : null;
+          if (items is! List) continue;
+          final found = <String>[];
+          for (final f in items) {
+            final href = f is Map
+                ? (f['href'] ?? '').toString().trim()
+                : f.toString().trim();
+            if (href.isNotEmpty) {
+              found.add(href.replaceFirst('http://', 'https://'));
+            }
+          }
+          if (found.isNotEmpty) {
+            manifest = found;
+            break;
+          }
+        } catch (_) {}
+      }
+      if (manifest.isEmpty) return null;
+
+      final orig = <String>[];
+      final large = <String>[];
+      final medium = <String>[];
+      for (final href in manifest) {
+        final low = href.toLowerCase();
+        final path = Uri.tryParse(href)?.path.toLowerCase() ?? low;
+        final isJpg = path.endsWith('.jpg') || path.endsWith('.jpeg');
+        final isPng = path.endsWith('.png');
+        if (!isJpg && !isPng) continue;
+        if (low.contains('~thumb') || low.contains('~small')) continue;
+        if (low.contains('~orig')) {
+          orig.add(href);
+        } else if (low.contains('~large')) {
+          large.add(href);
+        } else if (low.contains('~medium')) {
+          medium.add(href);
+        }
+      }
+      final candidates = _dedupeUrls([...orig, ...large, ...medium]);
+      if (candidates.isEmpty) return null;
+
+      var safeThumb = thumb.replaceFirst('http://', 'https://').trim();
+      if (safeThumb.isEmpty) {
+        safeThumb = candidates.first.replaceFirst(
+          RegExp(r'~(orig|large|medium)(?=\.)', caseSensitive: false),
+          '~thumb',
+        );
+      }
+      final w = (data?['width'] is num) ? (data!['width'] as num).toInt() : 0;
+      final h = (data?['height'] is num) ? (data!['height'] as num).toInt() : 0;
+      return StockMediaItem(
+        id: 'nasa_$nasaId',
+        title: title,
+        source: 'NASA',
+        thumbUrl: safeThumb,
+        fullResUrl: candidates.first,
+        fullResFallbacks: candidates.skip(1).toList(growable: false),
+        width: w,
+        height: h,
+        isTransparentPng: candidates.first.toLowerCase().endsWith('.png'),
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // ARCHIVE.ORG IMAGES (metadata-picked original JPEG/PNG, never _thumb.jpg)
+  // ---------------------------------------------------------------------------
+  static Future<List<StockMediaItem>> _searchArchiveImages(
+    String query, {
+    int page = 1,
+  }) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 8)
+      ..userAgent = httpUserAgent;
+    try {
+      final safeQ = query.replaceAll('"', '').trim();
+      final qParam = 'mediatype:image AND ($safeQ)';
+      final uri = Uri.parse(
+        'https://archive.org/advancedsearch.php?q=${Uri.encodeQueryComponent(qParam)}'
+        '&fl[]=identifier&fl[]=title&fl[]=downloads'
+        '&sort[]=downloads+desc&rows=6&page=$page&output=json',
+      );
+      final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      final resp = await req.close().timeout(const Duration(seconds: 10));
+      if (resp.statusCode != 200) {
+        await resp.drain<void>();
+        return const [];
+      }
+      final body = await resp.transform(utf8.decoder).join();
+      final decoded = jsonDecode(body);
+      final docs = decoded['response']?['docs'];
+      if (docs is! List || docs.isEmpty) return const [];
+
+      final futures = <Future<StockMediaItem?>>[];
+      for (final d in docs.take(6)) {
+        if (d is! Map) continue;
+        final id = (d['identifier'] ?? '').toString().trim();
+        if (id.isEmpty) continue;
+        final rawTitle = (d['title'] ?? id).toString().trim();
+        futures.add(_resolveArchiveImage(id, rawTitle.isEmpty ? id : rawTitle));
+      }
+      final resolved = await Future.wait(futures);
+      return resolved.whereType<StockMediaItem>().toList();
+    } catch (_) {
+      return const [];
+    } finally {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+    }
+  }
+
+  static Future<StockMediaItem?> _resolveArchiveImage(
+    String identifier,
+    String title,
+  ) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 8)
+      ..userAgent = httpUserAgent;
+    try {
+      final uri = Uri.parse(
+        'https://archive.org/metadata/${Uri.encodeComponent(identifier)}',
+      );
+      final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      final resp = await req.close().timeout(const Duration(seconds: 8));
+      if (resp.statusCode != 200) {
+        await resp.drain<void>();
+        return null;
+      }
+      final body = await resp.transform(utf8.decoder).join();
+      final decoded = jsonDecode(body);
+      final files = decoded is Map ? (decoded['files'] ?? decoded['result']) : null;
+      if (files is! List) return null;
+
+      final scored = <({String url, String name, int w, int h, int score})>[];
+      final seenNames = <String>{};
+      for (final f in files) {
+        if (f is! Map) continue;
+        final name = (f['name'] ?? '').toString().trim();
+        if (name.isEmpty || name.startsWith('.')) continue;
+        final low = name.toLowerCase();
+        if (!(low.endsWith('.jpg') ||
+            low.endsWith('.jpeg') ||
+            low.endsWith('.png'))) {
+          continue;
+        }
+        // Never pick Archive.org-generated thumbnails as full-res downloads.
+        if (low.contains('__ia_thumb') ||
+            low.contains('_thumb') ||
+            low.contains('thumb.') ||
+            low.contains('thumbnail') ||
+            low.contains('/thumb')) {
+          continue;
+        }
+        final format = (f['format'] ?? '').toString().toLowerCase();
+        if (format.contains('thumbnail')) continue;
+        if (!seenNames.add(name)) continue;
+
+        final fw = int.tryParse('${f['width'] ?? ''}') ?? 0;
+        final fh = int.tryParse('${f['height'] ?? ''}') ?? 0;
+        final size = int.tryParse('${f['size'] ?? ''}') ?? 0;
+        final source = (f['source'] ?? '').toString().toLowerCase();
+        final isOriginalName = !low.contains('_small') &&
+            !low.contains('_medium') &&
+            !low.contains('_large') &&
+            !low.contains('_preview') &&
+            !low.contains('_derivative');
+        var score = size;
+        if (fw > 0 && fh > 0) score = fw * fh * 1000 + size;
+        if (isOriginalName) score += 1000000000000;
+        if (source == 'original') score += 2000000000000;
+        if (low.contains('_large')) score += 1000000000;
+
+        scored.add((
+          url:
+              'https://archive.org/download/${Uri.encodeComponent(identifier)}/${Uri.encodeComponent(name)}',
+          name: name,
+          w: fw,
+          h: fh,
+          score: score,
+        ));
+      }
+      if (scored.isEmpty) return null;
+      scored.sort((a, b) => b.score.compareTo(a.score));
+      final candidates = _dedupeUrls(scored.take(5).map((e) => e.url));
+      if (candidates.isEmpty) return null;
+      final best = scored.first;
+      return StockMediaItem(
+        id: 'arc_$identifier',
+        title: title,
+        source: 'Archive',
+        thumbUrl:
+            'https://archive.org/services/img/${Uri.encodeComponent(identifier)}',
+        fullResUrl: candidates.first,
+        fullResFallbacks: candidates.skip(1).toList(growable: false),
+        width: best.w,
+        height: best.h,
+        isTransparentPng: best.name.toLowerCase().endsWith('.png'),
+      );
+    } catch (_) {
+      return null;
     } finally {
       try {
         client.close(force: true);
@@ -1311,7 +1770,7 @@ class StockMediaService {
           title: namePart,
           source: id.split(':').first.toUpperCase(),
           thumbUrl: '',
-          downloadUrl: id,
+          fullResUrl: id,
           width: 512,
           height: 512,
           isTransparentPng: true,
@@ -1353,14 +1812,100 @@ class StockMediaService {
     return null;
   }
 
-  static Future<({List<int> bytes, String ext})?> _fetchValidImageBytes(
+  static const int _minFullResPx = 320;
+
+  static int _stableHash(String input) {
+    var h = 0x811c9dc5;
+    for (final c in input.codeUnits) {
+      h ^= c;
+      h = (h * 0x01000193) & 0x7fffffff;
+    }
+    return h;
+  }
+
+  /// Separate disk cache folders for preview thumbnails (`thumb_`) and
+  /// full-resolution downloads (`full_`) so full-res files can never collide
+  /// with or be replaced by low-res preview cache entries.
+  static Directory stockCacheDir({required bool full}) {
+    final root = Directory(
+      p.join(Directory.systemTemp.path, 'studio_stock_downloads'),
+    );
+    final dir = Directory(p.join(root.path, full ? 'full' : 'thumb'));
+    if (!dir.existsSync()) dir.createSync(recursive: true);
+    return dir;
+  }
+
+  /// Stable, namespaced cache key: `thumb_...` for previews and `full_...`
+  /// for full-resolution downloads.
+  static String cacheKeyFor(
+    StockMediaItem item, {
+    required bool full,
+    String? url,
+    String extra = '',
+  }) {
+    final target = url ?? (full ? item.fullResUrl : item.thumbUrl);
+    final raw =
+        '${full ? 'full_' : 'thumb_'}_${item.source}_${item.id}_${_stableHash('$target|$extra')}';
+    return raw.replaceAll(RegExp(r'[^\w\-.]'), '_');
+  }
+
+  static File? _findCachedFile(Directory dir, String key) {
+    if (!dir.existsSync()) return null;
+    final prefix = '$key.';
+    for (final ent in dir.listSync(followLinks: false)) {
+      if (ent is File && p.basename(ent.path).startsWith(prefix)) return ent;
+    }
+    return null;
+  }
+
+  static Future<({int width, int height})?> _probeImageDimensions(
+    Uint8List bytes,
+  ) async {
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    try {
+      buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      final w = descriptor.width;
+      final h = descriptor.height;
+      if (w <= 0 || h <= 0) return null;
+      return (width: w, height: h);
+    } catch (_) {
+      return null;
+    } finally {
+      try {
+        descriptor?.dispose();
+      } catch (_) {}
+      try {
+        buffer?.dispose();
+      } catch (_) {}
+    }
+  }
+
+  static Future<({int width, int height})?> _validateCachedFile(File file) async {
+    try {
+      final bytes = await file.readAsBytes();
+      if (_detectImageExtFromBytes(bytes) == null) return null;
+      final dims = await _probeImageDimensions(Uint8List.fromList(bytes));
+      if (dims == null) return null;
+      if (math.max(dims.width, dims.height) < _minFullResPx) return null;
+      return dims;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<
+      ({List<int> bytes, String ext, int width, int height})?>
+      _fetchValidImageBytes(
     HttpClient client,
     String urlStr,
   ) async {
     try {
       Uri cur = Uri.parse(urlStr);
       for (int hop = 0; hop < 6; hop++) {
-        final req = await client.getUrl(cur);
+        final req =
+            await client.getUrl(cur).timeout(const Duration(seconds: 15));
         req.followRedirects = false;
         req.headers.set(
           HttpHeaders.acceptHeader,
@@ -1370,7 +1915,7 @@ class StockMediaService {
           HttpHeaders.refererHeader,
           '${cur.scheme}://${cur.host}/',
         );
-        final resp = await req.close();
+        final resp = await req.close().timeout(const Duration(seconds: 20));
         if (resp.isRedirect &&
             resp.headers.value(HttpHeaders.locationHeader) != null) {
           final loc = resp.headers.value(HttpHeaders.locationHeader)!;
@@ -1382,13 +1927,36 @@ class StockMediaService {
           await resp.drain<void>();
           return null;
         }
-        final bytes = <int>[];
-        await for (final chunk in resp) {
-          bytes.addAll(chunk);
+        final contentType =
+            (resp.headers.value(HttpHeaders.contentTypeHeader) ?? '')
+                .toLowerCase();
+        if (contentType.contains('text/html') ||
+            contentType.contains('application/json')) {
+          await resp.drain<void>();
+          return null;
         }
+        final bytes = <int>[];
+        final deadline = DateTime.now().add(const Duration(seconds: 35));
+        await for (final chunk
+            in resp.timeout(const Duration(seconds: 15))) {
+          if (DateTime.now().isAfter(deadline)) return null;
+          bytes.addAll(chunk);
+          if (bytes.length > 45 * 1024 * 1024) return null;
+        }
+        if (bytes.isEmpty) return null;
+        // Reject HTML error pages / non-image payloads by magic bytes.
         final detExt = _detectImageExtFromBytes(bytes);
         if (detExt == null) return null;
-        return (bytes: bytes, ext: detExt);
+        // Decode real dimensions asynchronously to reject corrupt/tiny images.
+        final dims = await _probeImageDimensions(Uint8List.fromList(bytes));
+        if (dims == null) return null;
+        if (math.max(dims.width, dims.height) < _minFullResPx) return null;
+        return (
+          bytes: bytes,
+          ext: detExt,
+          width: dims.width,
+          height: dims.height,
+        );
       }
       return null;
     } catch (_) {
@@ -1396,63 +1964,129 @@ class StockMediaService {
     }
   }
 
-  static Future<String> downloadToTempFile(
+  /// Downloads the highest-resolution original with ordered full-res fallbacks.
+  /// NEVER falls back to [StockMediaItem.thumbUrl]. Returns metadata so the UI
+  /// can show a non-blocking notice when a lower fallback source was used.
+  static Future<StockDownloadResult> downloadFullRes(
     StockMediaItem item, {
     Color? iconTintColor,
   }) async {
-    final dir = Directory(
-      p.join(Directory.systemTemp.path, 'studio_stock_downloads'),
-    );
-    if (!dir.existsSync()) dir.createSync(recursive: true);
-    final safeName = item.title
-        .replaceAll(RegExp(r'[^\w\- ]'), '_')
-        .trim()
-        .replaceAll(RegExp(r'\s+'), '_');
-    final shortName = safeName.isEmpty
-        ? 'stock_item'
-        : (safeName.length > 28 ? safeName.substring(0, 28) : safeName);
+    final fullDir = stockCacheDir(full: true);
 
     if (item.isIconifyIcon && item.iconifyId != null) {
+      final tintKey = iconTintColor?.value.toString() ?? 'orig';
+      final key = cacheKeyFor(
+        item,
+        full: true,
+        url: 'iconify:${item.iconifyId}',
+        extra: '512_$tintKey',
+      );
+      final cached = _findCachedFile(fullDir, key);
+      if (cached != null) {
+        final dims = await _validateCachedFile(cached);
+        if (dims != null) {
+          return StockDownloadResult(
+            localPath: cached.path,
+            usedUrl: 'iconify:${item.iconifyId}',
+            usedFallback: false,
+            width: dims.width,
+            height: dims.height,
+          );
+        }
+        try {
+          cached.deleteSync();
+        } catch (_) {}
+      }
       final pngBytes = await PsSvgIconRenderer.renderIconToPngBytes(
         iconId: item.iconifyId!,
         sizePx: 512,
         tintColor: iconTintColor,
       );
-      if (pngBytes == null) {
+      if (pngBytes == null || pngBytes.isEmpty) {
         throw Exception('Could not render icon "${item.title}".');
       }
-      final outPath = p.join(
-        dir.path,
-        '${shortName}_${DateTime.now().microsecondsSinceEpoch}.png',
+      final dims = await _probeImageDimensions(Uint8List.fromList(pngBytes));
+      final outPath = p.join(fullDir.path, '$key.png');
+      final tmpFile = File('$outPath.tmp');
+      await tmpFile.writeAsBytes(pngBytes, flush: true);
+      final target = File(outPath);
+      try {
+        if (target.existsSync()) target.deleteSync();
+      } catch (_) {}
+      await tmpFile.rename(outPath);
+      return StockDownloadResult(
+        localPath: outPath,
+        usedUrl: 'iconify:${item.iconifyId}',
+        usedFallback: false,
+        width: dims?.width ?? 512,
+        height: dims?.height ?? 512,
       );
-      await File(outPath).writeAsBytes(pngBytes, flush: true);
-      return outPath;
     }
 
+    final candidates = item.downloadCandidates;
+    if (candidates.isEmpty) {
+      throw Exception(
+        'No full-resolution download URL available for "${item.title}".',
+      );
+    }
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 20)
       ..userAgent = browserUserAgent;
     try {
-      var fetched = await _fetchValidImageBytes(client, item.downloadUrl);
-      if (fetched == null &&
-          item.thumbUrl.isNotEmpty &&
-          item.thumbUrl != item.downloadUrl) {
-        fetched = await _fetchValidImageBytes(client, item.thumbUrl);
+      for (var i = 0; i < candidates.length; i++) {
+        final url = candidates[i];
+        final key = cacheKeyFor(item, full: true, url: url);
+        final existing = _findCachedFile(fullDir, key);
+        if (existing != null) {
+          final dims = await _validateCachedFile(existing);
+          if (dims != null) {
+            return StockDownloadResult(
+              localPath: existing.path,
+              usedUrl: url,
+              usedFallback: i > 0,
+              width: dims.width,
+              height: dims.height,
+            );
+          }
+          try {
+            existing.deleteSync();
+          } catch (_) {}
+        }
+        final fetched = await _fetchValidImageBytes(client, url);
+        if (fetched == null) continue;
+        final outPath = p.join(fullDir.path, '$key.${fetched.ext}');
+        final tmpFile = File('$outPath.tmp');
+        await tmpFile.writeAsBytes(fetched.bytes, flush: true);
+        final target = File(outPath);
+        try {
+          if (target.existsSync()) target.deleteSync();
+        } catch (_) {}
+        await tmpFile.rename(outPath);
+        return StockDownloadResult(
+          localPath: outPath,
+          usedUrl: url,
+          usedFallback: i > 0,
+          width: fetched.width,
+          height: fetched.height,
+        );
       }
-      if (fetched == null) {
-        throw Exception('Host blocked download — try another image.');
-      }
-      final outPath = p.join(
-        dir.path,
-        '${shortName}_${DateTime.now().microsecondsSinceEpoch}.${fetched.ext}',
+      throw Exception(
+        'Could not download a valid full-resolution image for "${item.title}" '
+        '(all full-resolution sources failed; preview thumbnails are never inserted).',
       );
-      await File(outPath).writeAsBytes(fetched.bytes, flush: true);
-      return outPath;
     } finally {
       try {
         client.close(force: true);
       } catch (_) {}
     }
+  }
+
+  static Future<String> downloadToTempFile(
+    StockMediaItem item, {
+    Color? iconTintColor,
+  }) async {
+    final result = await downloadFullRes(item, iconTintColor: iconTintColor);
+    return result.localPath;
   }
 }
 
@@ -1723,18 +2357,50 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
     }
   }
 
+  void _showFallbackNotice(String message) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 4),
+        backgroundColor: const Color(0xFF2B2F3A),
+        content: Text(
+          message,
+          style: const TextStyle(fontSize: 11, color: _text),
+        ),
+      ),
+    );
+  }
+
   Future<void> _handleAddToCanvas(StockMediaItem item) async {
     if (_downloadingItemId != null) return;
     setState(() => _downloadingItemId = item.id);
-    widget.onStatus('Downloading "${item.title}" (${item.source})...');
+    widget.onStatus(
+      'Downloading full quality: "${item.title}" (${item.source})...',
+    );
     try {
-      final localPath = await StockMediaService.downloadToTempFile(
+      final result = await StockMediaService.downloadFullRes(
         item,
         iconTintColor: _category == 'icons' ? _iconColor : null,
       );
       if (!mounted) return;
-      await widget.onAddToCanvas(localPath);
-      widget.onStatus('Added "${item.title}" to Canvas as a new layer!');
+      await widget.onAddToCanvas(result.localPath);
+      if (!mounted) return;
+      if (result.usedFallback) {
+        final msg =
+            'Original full-resolution source unavailable — added next-best '
+            '${result.width}×${result.height} image from ${item.source}.';
+        widget.onStatus(msg);
+        _showFallbackNotice(msg);
+      } else {
+        widget.onStatus(
+          'Added "${item.title}" to Canvas at full quality '
+          '(${result.width}×${result.height})!',
+        );
+      }
     } catch (e) {
       widget.onStatus('Stock Download Error: $e');
     } finally {
@@ -1745,13 +2411,23 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
   Future<void> _handleSaveToComputer(StockMediaItem item) async {
     if (_downloadingItemId != null) return;
     setState(() => _downloadingItemId = item.id);
-    widget.onStatus('Downloading "${item.title}" to save...');
+    widget.onStatus(
+      'Downloading full quality: "${item.title}" (${item.source})...',
+    );
     try {
-      final localPath = await StockMediaService.downloadToTempFile(
+      final result = await StockMediaService.downloadFullRes(
         item,
         iconTintColor: _category == 'icons' ? _iconColor : null,
       );
       if (!mounted) return;
+      if (result.usedFallback) {
+        final msg =
+            'Original full-resolution source unavailable — downloaded next-best '
+            '${result.width}×${result.height} image from ${item.source}.';
+        widget.onStatus(msg);
+        _showFallbackNotice(msg);
+      }
+      final localPath = result.localPath;
       final ext = p.extension(localPath).replaceFirst('.', '').toLowerCase();
       final safeBase = item.title
           .replaceAll(RegExp(r'[^\w\- ]'), '_')
@@ -1768,7 +2444,10 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
             ? savePath
             : '$savePath.$ext';
         await File(localPath).copy(finalPath);
-        widget.onStatus('Saved to PC: ${p.basename(finalPath)}');
+        widget.onStatus(
+          'Saved to PC (full quality ${result.width}×${result.height}): '
+          '${p.basename(finalPath)}',
+        );
       }
     } catch (e) {
       widget.onStatus('Save Error: $e');
@@ -2241,6 +2920,12 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
                                     : EdgeInsets.zero,
                                 child: Image.network(
                                   item.thumbUrl,
+                                  key: ValueKey(
+                                    StockMediaService.cacheKeyFor(
+                                      item,
+                                      full: false,
+                                    ),
+                                  ),
                                   headers: StockMediaService.imageHeaders,
                                   fit: item.isTransparentPng
                                       ? BoxFit.contain
@@ -2288,15 +2973,36 @@ class _ImageStudioStockPanelState extends State<ImageStudioStockPanel> {
 
                             if (isBusyItem)
                               Container(
-                                color: Colors.black.withAlpha(155),
+                                color: Colors.black.withAlpha(175),
                                 child: const Center(
-                                  child: SizedBox(
-                                    width: 18,
-                                    height: 18,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                      color: _accentLight,
-                                    ),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      SizedBox(
+                                        width: 18,
+                                        height: 18,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                          color: _accentLight,
+                                        ),
+                                      ),
+                                      SizedBox(height: 4),
+                                      Padding(
+                                        padding:
+                                            EdgeInsets.symmetric(horizontal: 4),
+                                        child: Text(
+                                          'Downloading full quality...',
+                                          textAlign: TextAlign.center,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 7.2,
+                                            fontWeight: FontWeight.w600,
+                                            color: _text,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
                               ),

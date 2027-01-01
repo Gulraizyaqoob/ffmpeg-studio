@@ -1,4 +1,5 @@
 // Image Studio Pro — Perspective, Adjustment Math, Magic Wand, Retouch (Isolate), Export Dialog & Project Codec
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -678,6 +679,21 @@ class PsRetouchEngine {
 // =============================================================================
 // 5. PRO EXPORT DIALOG (PNG / JPG / WEBP / GIF / MPG / BMP + Quality + Size + Layer Scope!)
 // =============================================================================
+/// Result of a background export-size calculation.
+/// [exact] is true when [bytes] holds the fully encoded payload (reused on export
+/// so no second encode is needed); false means [byteCount] is an approximation.
+class PsExportEstimate {
+  final int byteCount;
+  final Uint8List? bytes;
+  final bool exact;
+
+  const PsExportEstimate({
+    required this.byteCount,
+    this.bytes,
+    required this.exact,
+  });
+}
+
 class PsExportConfig {
   final String format;
   final String qualityPreset; // 'maximum' | 'high' | 'medium' | 'low'
@@ -687,6 +703,10 @@ class PsExportConfig {
   final bool selectedLayerOnly;
   final bool sendToTimeline;
   final bool pdfExportAllPages;
+  /// 'canvas' (document background), 'transparent' (force alpha), or 'white'.
+  final String backgroundMode;
+  /// Exact bytes produced by the live size estimator for these exact settings.
+  final Uint8List? precomputedBytes;
 
   const PsExportConfig({
     required this.format,
@@ -697,8 +717,22 @@ class PsExportConfig {
     required this.selectedLayerOnly,
     this.sendToTimeline = false,
     this.pdfExportAllPages = false,
+    this.backgroundMode = 'canvas',
+    this.precomputedBytes,
   });
 }
+
+String _psExportSettingsKey({
+  required String format,
+  required int qualityValue,
+  required int width,
+  required int height,
+  required bool selectedLayerOnly,
+  required bool pdfExportAllPages,
+  required String backgroundMode,
+}) =>
+    '$format|$qualityValue|$width|$height|$selectedLayerOnly|'
+    '$pdfExportAllPages|$backgroundMode';
 
 Future<PsExportConfig?> showPsProExportDialog(
   BuildContext context, {
@@ -712,6 +746,7 @@ Future<PsExportConfig?> showPsProExportDialog(
   bool pdfHasMultiplePages = false,
   int currentPdfPage = 1,
   int pdfPageCount = 0,
+  Future<PsExportEstimate?> Function(PsExportConfig config)? estimateExport,
 }) async {
   String format = initialFormat;
   if (!const ['png', 'jpg', 'webp', 'gif', 'mpg', 'bmp', 'pdf', 'psd']
@@ -724,6 +759,9 @@ Future<PsExportConfig?> showPsProExportDialog(
       : (qualityVal >= 85 ? 'high' : (qualityVal >= 65 ? 'medium' : 'low'));
   bool selectedOnly = defaultSelectedLayerOnly && hasSelectedLayer;
   bool pdfExportAllPages = false;
+  String bgChoice = 'canvas'; // 'canvas' | 'transparent' | 'white'
+  String? cachedKey;
+  Uint8List? cachedBytes;
   bool lockAspect = true;
   int outW = docWidth;
   int outH = docHeight;
@@ -940,6 +978,62 @@ Future<PsExportConfig?> showPsProExportDialog(
                         ),
                     ],
                   ),
+                  if (format == 'png' || format == 'webp' || format == 'gif') ...[
+                    const SizedBox(height: 12),
+                    const Text(
+                      'BACKGROUND / TRANSPARENCY',
+                      style: TextStyle(
+                        fontSize: 9.4,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.6,
+                        color: mutedCol,
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    Row(
+                      children: [
+                        for (final bg in const [
+                          ('canvas', 'Canvas'),
+                          ('transparent', 'Transparent'),
+                          ('white', 'White'),
+                        ])
+                          Expanded(
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 2),
+                              child: InkWell(
+                                onTap: () => setDlg(() => bgChoice = bg.$1),
+                                borderRadius: BorderRadius.circular(5),
+                                child: Container(
+                                  height: 27,
+                                  decoration: BoxDecoration(
+                                    color:
+                                        bgChoice == bg.$1 ? accent : bgControl,
+                                    borderRadius: BorderRadius.circular(5),
+                                    border: Border.all(
+                                      color: bgChoice == bg.$1
+                                          ? accent
+                                          : borderCol,
+                                    ),
+                                  ),
+                                  child: Center(
+                                    child: Text(
+                                      bg.$2,
+                                      style: TextStyle(
+                                        fontSize: 9.8,
+                                        fontWeight: FontWeight.w600,
+                                        color: bgChoice == bg.$1
+                                            ? Colors.white
+                                            : textCol,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
                   const SizedBox(height: 12),
 
                   if (format == 'pdf' && pdfHasMultiplePages) ...[
@@ -1248,6 +1342,26 @@ Future<PsExportConfig?> showPsProExportDialog(
                     ],
                   ),
                   ],
+                  const SizedBox(height: 10),
+                  _PsExportSizeReadout(
+                    format: format,
+                    qualityValue: qualityVal,
+                    width: outW.clamp(32, 7680),
+                    height: outH.clamp(32, 7680),
+                    selectedLayerOnly: selectedOnly,
+                    pdfExportAllPages: pdfExportAllPages,
+                    backgroundMode: bgChoice,
+                    estimateExport: estimateExport,
+                    onExactBytes: (key, bytes) {
+                      if (bytes == null) {
+                        cachedKey = null;
+                        cachedBytes = null;
+                      } else {
+                        cachedKey = key;
+                        cachedBytes = bytes;
+                      }
+                    },
+                  ),
                 ],
               ),
             ),
@@ -1258,18 +1372,34 @@ Future<PsExportConfig?> showPsProExportDialog(
               child: const Text('Cancel', style: TextStyle(color: mutedCol)),
             ),
             ElevatedButton.icon(
-              onPressed: () => Navigator.pop(
-                ctx,
-                PsExportConfig(
+              onPressed: () {
+                final cw = outW.clamp(32, 7680);
+                final ch = outH.clamp(32, 7680);
+                final key = _psExportSettingsKey(
                   format: format,
-                  qualityPreset: qualityPreset,
                   qualityValue: qualityVal,
-                  width: outW.clamp(32, 7680),
-                  height: outH.clamp(32, 7680),
+                  width: cw,
+                  height: ch,
                   selectedLayerOnly: selectedOnly,
                   pdfExportAllPages: pdfExportAllPages,
-                ),
-              ),
+                  backgroundMode: bgChoice,
+                );
+                final exactBytes = cachedKey == key ? cachedBytes : null;
+                Navigator.pop(
+                  ctx,
+                  PsExportConfig(
+                    format: format,
+                    qualityPreset: qualityPreset,
+                    qualityValue: qualityVal,
+                    width: cw,
+                    height: ch,
+                    selectedLayerOnly: selectedOnly,
+                    pdfExportAllPages: pdfExportAllPages,
+                    backgroundMode: bgChoice,
+                    precomputedBytes: exactBytes,
+                  ),
+                );
+              },
               style: ElevatedButton.styleFrom(
                 backgroundColor: accent,
                 foregroundColor: Colors.white,
@@ -1293,6 +1423,221 @@ Future<PsExportConfig?> showPsProExportDialog(
   wCtrl.dispose();
   hCtrl.dispose();
   return res;
+}
+
+/// Live, debounced export-size readout. When the full-resolution raster encode
+/// completes in the background, its exact bytes are reported through
+/// [onExactBytes] so the Export button can save them instantly without a
+/// second encode. Stale results are discarded via a monotonic request id.
+class _PsExportSizeReadout extends StatefulWidget {
+  final String format;
+  final int qualityValue;
+  final int width;
+  final int height;
+  final bool selectedLayerOnly;
+  final bool pdfExportAllPages;
+  final String backgroundMode;
+  final Future<PsExportEstimate?> Function(PsExportConfig config)? estimateExport;
+  final void Function(String key, Uint8List? bytes) onExactBytes;
+
+  const _PsExportSizeReadout({
+    required this.format,
+    required this.qualityValue,
+    required this.width,
+    required this.height,
+    required this.selectedLayerOnly,
+    required this.pdfExportAllPages,
+    required this.backgroundMode,
+    required this.estimateExport,
+    required this.onExactBytes,
+  });
+
+  @override
+  State<_PsExportSizeReadout> createState() => _PsExportSizeReadoutState();
+}
+
+class _PsExportSizeReadoutState extends State<_PsExportSizeReadout> {
+  static const Duration _debounce = Duration(milliseconds: 300);
+
+  Timer? _timer;
+  int _requestId = 0;
+  bool _loading = true;
+  PsExportEstimate? _estimate;
+  bool _failed = false;
+  late String _key;
+
+  String _computeKey() => _psExportSettingsKey(
+        format: widget.format,
+        qualityValue: widget.qualityValue,
+        width: widget.width,
+        height: widget.height,
+        selectedLayerOnly: widget.selectedLayerOnly,
+        pdfExportAllPages: widget.pdfExportAllPages,
+        backgroundMode: widget.backgroundMode,
+      );
+
+  @override
+  void initState() {
+    super.initState();
+    _key = _computeKey();
+    _schedule(notify: false);
+  }
+
+  @override
+  void didUpdateWidget(covariant _PsExportSizeReadout oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final newKey = _computeKey();
+    if (newKey != _key) {
+      _key = newKey;
+      // Invalidate any cached bytes from the previous settings immediately.
+      widget.onExactBytes(_key, null);
+      _schedule();
+    }
+  }
+
+  void _schedule({bool notify = true}) {
+    _timer?.cancel();
+    _requestId++;
+    final reqId = _requestId;
+    if (notify) {
+      setState(() {
+        _loading = true;
+        _estimate = null;
+        _failed = false;
+      });
+    } else {
+      _loading = true;
+      _estimate = null;
+      _failed = false;
+    }
+    _timer = Timer(_debounce, () => _runEstimate(reqId));
+  }
+
+  Future<void> _runEstimate(int reqId) async {
+    final estimator = widget.estimateExport;
+    if (estimator == null) {
+      if (!mounted || reqId != _requestId) return;
+      setState(() {
+        _loading = false;
+        _estimate = null;
+        _failed = false;
+      });
+      return;
+    }
+    final cfg = PsExportConfig(
+      format: widget.format,
+      qualityPreset: 'custom',
+      qualityValue: widget.qualityValue,
+      width: widget.width,
+      height: widget.height,
+      selectedLayerOnly: widget.selectedLayerOnly,
+      pdfExportAllPages: widget.pdfExportAllPages,
+      backgroundMode: widget.backgroundMode,
+    );
+    final key = _key;
+    try {
+      final result = await estimator(cfg);
+      if (!mounted || reqId != _requestId) return;
+      setState(() {
+        _loading = false;
+        _estimate = result;
+        _failed = false;
+      });
+      if (result != null && result.exact && result.bytes != null) {
+        widget.onExactBytes(key, result.bytes);
+      } else {
+        widget.onExactBytes(key, null);
+      }
+    } catch (_) {
+      if (!mounted || reqId != _requestId) return;
+      setState(() {
+        _loading = false;
+        _estimate = null;
+        _failed = true;
+      });
+      widget.onExactBytes(key, null);
+    }
+  }
+
+  void _releaseEstimate() {
+    _estimate = null;
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _requestId++;
+    widget.onExactBytes(_key, null);
+    _releaseEstimate();
+    super.dispose();
+  }
+
+  String _formatBytes(int bytes, {required bool exact}) {
+    final prefix = exact ? '' : '~';
+    const double kb = 1024.0;
+    const double mb = 1024.0 * 1024.0;
+    if (bytes >= mb) {
+      return '$prefix${(bytes / mb).toStringAsFixed(2)} MB';
+    }
+    final kbVal = bytes / kb;
+    final rounded = kbVal.round();
+    return '$prefix${rounded < 1 ? 1 : rounded} KB';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final String valueText;
+    final bool muted;
+    if (_loading) {
+      valueText = 'Calculating...';
+      muted = true;
+    } else if (_failed) {
+      valueText = 'Size unavailable';
+      muted = true;
+    } else if (_estimate == null) {
+      valueText = '—';
+      muted = true;
+    } else {
+      valueText = _formatBytes(_estimate!.byteCount, exact: _estimate!.exact);
+      muted = false;
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFF25272C),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: const Color(0xFF32353D)),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.data_usage_rounded,
+              size: 14, color: Color(0xFF60A5FA)),
+          const SizedBox(width: 7),
+          const Expanded(
+            child: Text(
+              'ESTIMATED FILE SIZE',
+              style: TextStyle(
+                fontSize: 9.4,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.6,
+                color: Color(0xFF9CA3AF),
+              ),
+            ),
+          ),
+          Text(
+            valueText,
+            style: TextStyle(
+              fontSize: 11,
+              fontFamily: 'Consolas',
+              fontWeight: FontWeight.w700,
+              color: muted ? const Color(0xFF9CA3AF) : const Color(0xFF60A5FA),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 // =============================================================================

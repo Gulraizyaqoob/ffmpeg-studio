@@ -502,10 +502,10 @@ class MultiSourceStockRouter {
     int sceneNumber,
     String providerId,
   ) async {
-    for (final url in [
-      item.downloadUrl,
-      if (item.thumbUrl != item.downloadUrl) item.thumbUrl,
-    ]) {
+    // Only full-resolution candidates: NEVER fall back to item.thumbUrl.
+    final candidates = item.downloadCandidates;
+    TimeoutException? lastTimeout;
+    for (final url in candidates) {
       if (url.trim().isEmpty) continue;
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 18)
@@ -528,6 +528,17 @@ class MultiSourceStockRouter {
           );
         }
         if (response.statusCode < 200 || response.statusCode >= 300) {
+          await response.drain<void>().timeout(
+            const Duration(seconds: 3),
+            onTimeout: () {},
+          );
+          continue;
+        }
+        final contentType =
+            (response.headers.value(HttpHeaders.contentTypeHeader) ?? '')
+                .toLowerCase();
+        if (contentType.contains('text/html') ||
+            contentType.contains('application/json')) {
           await response.drain<void>().timeout(
             const Duration(seconds: 3),
             onTimeout: () {},
@@ -569,6 +580,9 @@ class MultiSourceStockRouter {
         rethrow;
       } on HttpException {
         rethrow;
+      } on TimeoutException catch (e) {
+        lastTimeout = e;
+        continue;
       } on FormatException {
         continue;
       } finally {
@@ -578,6 +592,7 @@ class MultiSourceStockRouter {
         client.close(force: true);
       }
     }
+    if (lastTimeout != null) throw lastTimeout;
     return null;
   }
 
