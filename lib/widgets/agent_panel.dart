@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import '../models/ai_action_plan.dart';
 import '../services/agent_service.dart';
+import '../services/ai_tools_service.dart';
+import '../services/gemini_model_router.dart';
 import '../services/voice_command.dart';
 import 'ai_action_preview_dialog.dart';
 
@@ -345,8 +347,10 @@ class _AgentPanelState extends State<AgentPanel> {
   final _voice = VoiceCommand();
   bool _busy = false;
   bool _runningTool = false;
+  bool _refreshingModels = false;
   String _liveStatus = '';
   Timer? _statusTimer;
+  StreamSubscription<String>? _modelSub;
 
   static final _rtlRx =
       RegExp(r'[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]');
@@ -360,17 +364,42 @@ class _AgentPanelState extends State<AgentPanel> {
   void initState() {
     super.initState();
     _loadAgentPrefsOnce();
+    _initModelRouter();
   }
 
   @override
   void dispose() {
     _statusTimer?.cancel();
+    _modelSub?.cancel();
     if (_voice.recording) {
       unawaited(_voice.cancel());
     }
     _input.dispose();
     _scroll.dispose();
     super.dispose();
+  }
+
+  void _initModelRouter() {
+    final router = GeminiModelRouter.shared;
+    unawaited(router.ensureInitialized().then((_) {
+      if (mounted) setState(() {});
+    }));
+    _modelSub = router.activeModelChanges.listen((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  Future<void> _refreshGeminiModels() async {
+    if (_refreshingModels) return;
+    setState(() => _refreshingModels = true);
+    try {
+      final res = await AiToolsService.refreshGeminiModels();
+      if (!mounted) return;
+      final prefix = res.ok ? 'Gemini models refreshed' : 'Refresh models failed';
+      _add('model', '$prefix: ${res.message}');
+    } finally {
+      if (mounted) setState(() => _refreshingModels = false);
+    }
   }
 
   void _setLanguage(String lang) {
@@ -896,6 +925,88 @@ class _AgentPanelState extends State<AgentPanel> {
               ),
 
               if (!_minimized) ...[
+                Builder(builder: (_) {
+                  final active = GeminiModelRouter.shared.activeModel;
+                  final label = active.isEmpty
+                      ? 'Auto (Recommended)'
+                      : 'Auto • $active';
+                  return Container(
+                    height: 26,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    decoration: const BoxDecoration(
+                      color: Color(0xFF0B1526),
+                      border: Border(
+                        bottom: BorderSide(color: borderCol, width: 1),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.memory_rounded,
+                          size: 12,
+                          color: active.isEmpty
+                              ? const Color(0xFF94A3B8)
+                              : accentGreen,
+                        ),
+                        const SizedBox(width: 5),
+                        Expanded(
+                          child: Tooltip(
+                            message: active.isEmpty
+                                ? 'Auto (Recommended): tries the saved working model first, then ranked Gemini fallbacks'
+                                : 'Last working Gemini model: $active (automatic fallback active)',
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Color(0xFFCBD5E1),
+                                fontSize: 10,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                        InkWell(
+                          onTap: _refreshingModels ? null : _refreshGeminiModels,
+                          borderRadius: BorderRadius.circular(4),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 4, vertical: 3),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (_refreshingModels)
+                                  const SizedBox(
+                                    width: 10,
+                                    height: 10,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 1.5,
+                                      color: accentGreen,
+                                    ),
+                                  )
+                                else
+                                  const Icon(
+                                    Icons.refresh_rounded,
+                                    size: 13,
+                                    color: Color(0xFF94A3B8),
+                                  ),
+                                const SizedBox(width: 3),
+                                const Text(
+                                  'Refresh',
+                                  style: TextStyle(
+                                    color: Color(0xFF94A3B8),
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }),
                 // ==================== CHAT MESSAGES OR WELCOME ====================
                 Expanded(
                   child: _history.isEmpty

@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:path/path.dart' as p;
+import '../data/gemini_models.dart';
 import 'ai_tools_service.dart';
 import 'ffmpeg_service.dart';
 
@@ -3090,7 +3091,7 @@ if __name__ == '__main__':
       });
     }
 
-    final models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+    final models = [kGeminiFlashModel, 'gemini-2.5-flash'];
     Exception? lastErr;
     for (final model in models) {
       if (_cancelRequested) throw Exception('Cancelled by user.');

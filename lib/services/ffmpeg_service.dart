@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
+import '../data/gemini_models.dart';
 import '../models/editor_models.dart';
 import '../models/keyframe_easing.dart';
 import '../models/video_effect_presets.dart';
@@ -8415,7 +8416,7 @@ class FFmpegService {
   /// TRUE GEMINI VISION AI PODCAST DIRECTOR:
   /// Extracts lightweight labeled contact-sheet frames from the synced Multi-Cam Grid Proxy
   /// (showing CAM 1..4 side-by-side every ~2s with timestamps) and sends them to Gemini Vision
-  /// (gemini-2.5-flash -> gemini-2.0-flash fallback) via pure dart:io HttpClient (zero extra packages!)
+  /// (gemini-3.8-flash -> gemini-2.5-flash fallback) via pure dart:io HttpClient (zero extra packages!)
   /// to direct smart podcast camera cuts!
   static Future<List<({double startSec, double endSec, int camIndex, String reason})>>
       analyzeMultiCamWithGeminiVision({
@@ -8540,7 +8541,7 @@ RULES:
 
       String? rawResponseText;
       String lastErr = '';
-      for (final model in const ['gemini-2.5-flash', 'gemini-2.0-flash']) {
+      for (final model in const [kGeminiFlashModel, 'gemini-2.5-flash']) {
         final client = HttpClient()
           ..connectionTimeout = const Duration(seconds: 25);
         try {

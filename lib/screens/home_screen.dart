@@ -927,9 +927,12 @@ class _HomeScreenState extends State<HomeScreen>
 
   bool _geminiProofread = false;
   bool _autoEmojis = false;
+  bool _refreshingGeminiModels = false;
   String _autoEmojiDensity = 'every'; // 'low', 'medium', 'every'
   final TextEditingController _geminiKeyController =
       TextEditingController(text: AiToolsService.geminiApiKey);
+  final TextEditingController _geminiModelConfigUrlController =
+      TextEditingController(text: AiToolsService.remoteModelConfigUrl);
 
   String _selectedColorPreset = 'Default (Reset)';
   double _brightness = 0.0;
@@ -3916,6 +3919,7 @@ class _HomeScreenState extends State<HomeScreen>
     _autoEmojis = AiToolsService.enableAutoEmojis;
     _autoEmojiDensity = AiToolsService.autoEmojiDensity;
     _geminiKeyController.text = AiToolsService.geminiApiKey;
+    _geminiModelConfigUrlController.text = AiToolsService.remoteModelConfigUrl;
 
     _posSub = _player.stream.position.listen((pos) {
       if (!mounted) return;
@@ -4087,6 +4091,7 @@ class _HomeScreenState extends State<HomeScreen>
     _frameTimeController.dispose();
     _textController.dispose();
     _geminiKeyController.dispose();
+    _geminiModelConfigUrlController.dispose();
     _capFindController.dispose();
     _capReplaceController.dispose();
     _capShiftController.dispose();

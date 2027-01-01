@@ -6,6 +6,8 @@ import 'package:path/path.dart' as p;
 import '../models/editor_models.dart';
 import 'audio_cue_analyzer_service.dart';
 import 'ffmpeg_service.dart';
+import 'gemini_model_router.dart';
+import 'gemini_tool_payload.dart';
 import 'piper_tts_service.dart';
 
 class AiToolsService {
@@ -49,12 +51,23 @@ class AiToolsService {
   static void loadGeminiSettings() {
     try {
       final file = File(_settingsFilePath);
-      if (!file.existsSync()) return;
+      if (!file.existsSync()) {
+        unawaited(GeminiModelRouter.shared.ensureInitialized());
+        return;
+      }
       final data = jsonDecode(file.readAsStringSync(encoding: utf8));
       if (data is Map) {
         if (data['geminiApiKey'] is String &&
             (data['geminiApiKey'] as String).isNotEmpty) {
           geminiApiKey = data['geminiApiKey'] as String;
+        }
+        if (data['remoteModelConfigUrl'] is String) {
+          final configured = (data['remoteModelConfigUrl'] as String).trim();
+          GeminiModelRouter.remoteModelConfigUrl = configured.isNotEmpty
+              ? configured
+              : (Platform.environment['GEMINI_REMOTE_MODEL_CONFIG_URL']
+                      ?.trim() ??
+                  '');
         }
         if (data['enableGeminiProofread'] is bool) {
           enableGeminiProofread = data['enableGeminiProofread'] as bool;
@@ -77,7 +90,11 @@ class AiToolsService {
               (data['elevenLabsApiKey'] as String).trim();
         }
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      // Loads cached models and auto-migrates any retired saved model preference.
+      unawaited(GeminiModelRouter.shared.ensureInitialized());
+    }
   }
 
   static void saveGeminiSettings() {
@@ -91,6 +108,8 @@ class AiToolsService {
           'autoEmojiDensity': autoEmojiDensity,
           'transcriptionEngine': AudioCueAnalyzerService.activeEngine.id,
           'elevenLabsApiKey': AudioCueAnalyzerService.elevenLabsApiKey.trim(),
+          'remoteModelConfigUrl':
+              GeminiModelRouter.remoteModelConfigUrl.trim(),
         }),
         encoding: utf8,
       );
@@ -838,147 +857,103 @@ class AiToolsService {
     }
   }
 
-  static const List<String> _geminiModelCascade = [
-    'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
-    'gemini-2.0-flash',
-    'gemini-2.0-flash-lite',
-  ];
+  static String? _lastWorkingGeminiModel;
 
-  /// Agent/voice requests: fast Flash cascade with thinking disabled on 2.5 models for instant replies.
+  static void _rememberWorkingModel(String model) {
+    _lastWorkingGeminiModel = model;
+    unawaited(GeminiModelRouter.shared.setActiveModel(model));
+  }
+
+  static String? _extractAgentGeminiText(String body) {
+    try {
+      return _extractGeminiText(jsonDecode(body));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Returns the raw Gemini response Parts (including functionCall parts and
+  /// their thought_signature metadata) so a multi-step tool turn can append
+  /// them unchanged to the next request's `contents`.
+  static List<Map<String, dynamic>> extractGeminiResponseParts(String body) =>
+      GeminiToolPayload.extractResponseParts(body);
+
+  /// Agent/voice requests: dynamic self-healing Gemini model router.
+  /// Saved active model first, then ranked remote/live/emergency fallback queue.
   static Future<String> agentGemini(Map<String, dynamic> payload) async {
     final key = geminiApiKey.trim();
     if (key.isEmpty) throw Exception('Gemini API key is empty.');
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-    var problem = 'no model available';
     try {
-      final models = <String>{
-        if (_lastWorkingGeminiModel != null) _lastWorkingGeminiModel!,
-        ..._geminiModelCascade,
-        if (_cachedLiveGeminiModels != null && _cachedLiveModelsForKey == key)
-          ..._cachedLiveGeminiModels!,
-      };
-      Future<String?> tryModels(Iterable<String> list) async {
-        for (final model in list) {
-          try {
-            // Disable thinking budget on Gemini 2.5 Flash models so Urdu replies arrive in ~1-2s.
-            final reqPayload = Map<String, dynamic>.from(payload);
-            if (model.contains('2.5')) {
-              final gc = Map<String, dynamic>.from(
-                  (reqPayload['generationConfig'] as Map?) ?? const {});
-              gc.putIfAbsent('thinkingConfig', () => {'thinkingBudget': 0});
-              reqPayload['generationConfig'] = gc;
-            }
-            final res = await _postGeminiJson(
-                client: client,
-                model: model,
-                apiKey: key,
-                payload: reqPayload,
-                timeout: const Duration(seconds: 30));
-            if (res.statusCode == 200) {
-              _lastWorkingGeminiModel = model;
-              final decoded = jsonDecode(res.body) as Map<String, dynamic>;
-              final candidates = decoded['candidates'] as List?;
-              if (candidates == null || candidates.isEmpty) {
-                problem = '$model: empty response';
-                continue;
-              }
-              final content = candidates[0]['content'] as Map<String, dynamic>?;
-              final parts = content?['parts'] as List? ?? const [];
-              final text = parts.map((e) => e['text'] ?? '').join().trim();
-              if (text.isNotEmpty) return text;
-              problem = '$model: empty text';
-              continue;
-            }
-            final m = RegExp(r'"message"\s*:\s*"([^"]*)"').firstMatch(res.body)?[1];
-            problem = '$model: ${res.statusCode} ${m ?? ''}';
-          } catch (e) {
-            problem = '$model: $e';
+      final result = await GeminiModelRouter.shared.execute(
+        apiKey: key,
+        payload: payload,
+        post: (model, reqPayload) {
+          // Disable thinking budget on Gemini 2.5 Flash models so Urdu replies arrive in ~1-2s.
+          final routedPayload = Map<String, dynamic>.from(reqPayload);
+          if (model.contains('2.5')) {
+            final gc = Map<String, dynamic>.from(
+                (routedPayload['generationConfig'] as Map?) ?? const {});
+            gc.putIfAbsent('thinkingConfig', () => {'thinkingBudget': 0});
+            routedPayload['generationConfig'] = gc;
           }
-        }
-        return null;
-      }
-
-      final fastRes = await tryModels(models.take(4));
-      if (fastRes != null) return fastRes;
-
-      // Only query live /models endpoint if the fast cascade failed.
-      final live = await _resolveGeminiModels(client, key);
-      final remaining = live.where((m) => !models.contains(m)).take(3);
-      final fallbackRes = await tryModels(remaining);
-      if (fallbackRes != null) return fallbackRes;
-
-      throw Exception(problem);
+          return _postGeminiJson(
+            client: client,
+            model: model,
+            apiKey: key,
+            payload: routedPayload,
+            timeout: const Duration(seconds: 30),
+            maxAttempts: 1,
+          );
+        },
+        extractText: _extractAgentGeminiText,
+      );
+      _lastWorkingGeminiModel = result.model;
+      return result.text;
     } finally {
       client.close(force: true);
     }
   }
 
-  static List<String>? _cachedLiveGeminiModels;
-  static String _cachedLiveModelsForKey = '';
-  static String? _lastWorkingGeminiModel;
+  static String get activeGeminiModel => GeminiModelRouter.shared.activeModel;
 
-  /// Queries Google's /v1beta/models endpoint for the exact active Flash models supported by this API key
+  static String get activeGeminiModelDisplay =>
+      GeminiModelRouter.shared.activeModelDisplay;
+
+  static String get remoteModelConfigUrl =>
+      GeminiModelRouter.remoteModelConfigUrl;
+
+  static set remoteModelConfigUrl(String value) {
+    GeminiModelRouter.remoteModelConfigUrl = value.trim();
+  }
+
+  /// Manual "Refresh Models" trigger from settings; bypasses the 24h cache.
+  static Future<({bool ok, String message, List<String> models})>
+      refreshGeminiModels() async {
+    final key = geminiApiKey.trim();
+    if (key.isEmpty) {
+      return (
+        ok: false,
+        message: 'Gemini API key is empty. Paste an AIza... key first.',
+        models: const <String>[],
+      );
+    }
+    return GeminiModelRouter.shared.refreshModels(apiKey: key);
+  }
+
+  /// Queries the shared router catalog (remote config -> live discovery ->
+  /// rank/filter -> emergency fallback) for non-agent Gemini helper calls.
   static Future<List<String>> _resolveGeminiModels(
     HttpClient client,
     String apiKey,
   ) async {
-    if (_cachedLiveGeminiModels != null &&
-        _cachedLiveGeminiModels!.isNotEmpty &&
-        _cachedLiveModelsForKey == apiKey) {
-      return _cachedLiveGeminiModels!;
+    final router = GeminiModelRouter.shared;
+    await router.ensureInitialized();
+    final models = await router.getRankedModels(apiKey: apiKey);
+    if (router.activeModel.isNotEmpty) {
+      _lastWorkingGeminiModel = router.activeModel;
     }
-    try {
-      final uri = Uri.https(
-        'generativelanguage.googleapis.com',
-        '/v1beta/models',
-        {'key': apiKey},
-      );
-      final req = await client.getUrl(uri).timeout(const Duration(seconds: 10));
-      req.persistentConnection = false;
-      final res = await req.close().timeout(const Duration(seconds: 10));
-      if (res.statusCode == 200) {
-        final body = await res.transform(const Utf8Decoder(allowMalformed: true)).join();
-        final decoded = jsonDecode(body);
-        final modelsList = decoded?['models'];
-        if (modelsList is List) {
-          final flashModels = <String>[];
-          for (final m in modelsList) {
-            if (m is! Map) continue;
-            final nameRaw = (m['name'] ?? '').toString();
-            final methods = m['supportedGenerationMethods'];
-            if (methods is! List || !methods.contains('generateContent')) {
-              continue;
-            }
-            final shortName = nameRaw.startsWith('models/')
-                ? nameRaw.substring(7)
-                : nameRaw;
-            final lower = shortName.toLowerCase();
-            if (lower.contains('flash') &&
-                !lower.contains('tts') &&
-                !lower.contains('image') &&
-                !lower.contains('live') &&
-                !lower.contains('audio-only') &&
-                !lower.contains('thinking')) {
-              flashModels.add(shortName);
-            }
-          }
-          if (flashModels.isNotEmpty) {
-            final ordered = <String>[];
-            for (final pref in _geminiModelCascade) {
-              if (flashModels.contains(pref)) ordered.add(pref);
-            }
-            for (final extra in flashModels) {
-              if (!ordered.contains(extra)) ordered.add(extra);
-            }
-            _cachedLiveGeminiModels = ordered.take(6).toList();
-            _cachedLiveModelsForKey = apiKey;
-            return _cachedLiveGeminiModels!;
-          }
-        }
-      }
-    } catch (_) {}
-    return _geminiModelCascade;
+    return models.take(8).toList(growable: false);
   }
 
   /// Extracts a clean, concise error summary from Gemini API error JSON
@@ -1110,6 +1085,14 @@ class AiToolsService {
     );
   }
 
+  /// Preserves Gemini thought signatures on their original Parts, orders
+  /// parallel functionCall parts before functionResponse parts, and matches
+  /// parallel responses to call order before a REST request is sent.
+  static Map<String, dynamic> hardenGeminiFunctionCallingPayload(
+    Map<String, dynamic> payload,
+  ) =>
+      GeminiToolPayload.hardenPayload(payload);
+
   /// Sends UTF-8 encoded JSON safely to Gemini REST API with automatic exponential-backoff
   /// retry on slow/flaky internet (SocketException, TimeoutException, Handshake, 429/5xx).
   static Future<({int statusCode, String body})> _postGeminiJson({
@@ -1127,10 +1110,13 @@ class AiToolsService {
       {'key': apiKey},
     );
 
+    // Keep tool-call parts API-compatible for Gemini 3 / 4 / Helium.
+    final hardenedPayload = hardenGeminiFunctionCallingPayload(payload);
+
     // Disable hidden Gemini 2.5 "thinking" latency (saves 20-40s per batch so subtitle
     // proofreading/translation/emojis finish in 1-3s instead of hitting HTTP timeouts!)
-    final effectivePayload = Map<String, dynamic>.from(payload);
-    final rawGenCfg = payload['generationConfig'];
+    final effectivePayload = Map<String, dynamic>.from(hardenedPayload);
+    final rawGenCfg = hardenedPayload['generationConfig'];
     bool injectedThinkingZero = false;
     if (model.toLowerCase().contains('2.5') &&
         !model.toLowerCase().contains('pro') &&
@@ -1145,8 +1131,10 @@ class AiToolsService {
 
     List<int> payloadBytes = utf8.encode(jsonEncode(effectivePayload));
     const retryDelaysMs = [1000, 2200, 3500];
+    var attempt = 1;
+    var allowThinkingFallbackRetry = true;
 
-    for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+    while (attempt <= maxAttempts) {
       if (_cancelRequested) throw Exception('Cancelled by user.');
       try {
         final req = await client.postUrl(uri).timeout(const Duration(seconds: 15));
@@ -1165,9 +1153,11 @@ class AiToolsService {
         // Safety net: if a future model rejects thinkingConfig with HTTP 400, strip it & retry immediately
         if (res.statusCode == 400 &&
             injectedThinkingZero &&
+            allowThinkingFallbackRetry &&
             body.toLowerCase().contains('thinking')) {
+          allowThinkingFallbackRetry = false;
           injectedThinkingZero = false;
-          payloadBytes = utf8.encode(jsonEncode(payload));
+          payloadBytes = utf8.encode(jsonEncode(hardenedPayload));
           continue;
         }
 
@@ -1185,6 +1175,7 @@ class AiToolsService {
             res.statusCode == 429 ? 'rate limit' : 'server busy (${res.statusCode})',
           );
           await Future.delayed(Duration(milliseconds: delayMs));
+          attempt++;
           continue;
         }
         return (statusCode: res.statusCode, body: body);
@@ -1199,6 +1190,7 @@ class AiToolsService {
             _isTimeoutError(e) ? 'slow model response' : 'reconnecting',
           );
           await Future.delayed(Duration(milliseconds: delayMs));
+          attempt++;
           continue;
         }
         rethrow;
@@ -1207,7 +1199,7 @@ class AiToolsService {
     throw const SocketException('Failed to connect to Gemini after retries.');
   }
 
-  /// 1-Click Gemini API Key Tester for Settings UI (checks internet first + auto-retries + clear error report)
+  /// 1-Click Gemini API Key Tester for Settings UI (checks internet first + refreshes ranked models + self-healing route)
   static Future<({bool ok, String message})> testGeminiApiKey() async {
     final key = geminiApiKey.trim();
     if (key.isEmpty) {
@@ -1219,58 +1211,50 @@ class AiToolsService {
       return (ok: false, message: offlineErr);
     }
 
-    _cachedLiveGeminiModels = null;
+    final router = GeminiModelRouter.shared;
+    final refreshRes = await router.refreshModels(apiKey: key);
+    await router.ensureInitialized();
+    final models = await router.getRankedModels(apiKey: key);
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
-    final errors = <String>[];
     try {
-      final models = await _resolveGeminiModels(client, key);
-      for (final model in models) {
-        try {
-          final resp = await _postGeminiJson(
-            client: client,
-            model: model,
-            apiKey: key,
-            payload: {
-              'contents': [
-                {
-                  'parts': [
-                    {'text': 'Convert to Pakistani Roman Urdu: میں آج ویڈیو بنا رہا ہوں'}
-                  ]
-                }
-              ],
-              'generationConfig': {
-                'temperature': 0.0,
-                'maxOutputTokens': 64,
-              },
-            },
-            timeout: const Duration(seconds: 20),
-            maxAttempts: 2,
-          );
-          if (resp.statusCode == 200) {
-            _lastWorkingGeminiModel = model;
-            final decoded = jsonDecode(resp.body);
-            final reply = _extractGeminiText(decoded) ?? 'Connected';
-            return (
-              ok: true,
-              message: 'Gemini Working ($model)!\nReply: ${reply.replaceAll('\n', ' ').trim()}\nAvailable Flash models: ${models.join(', ')}',
-            );
-          }
-          final detail = _formatGeminiHttpError(resp.statusCode, resp.body);
-          errors.add('$model -> $detail');
-          if (resp.statusCode == 400 &&
-              detail.toLowerCase().contains('api key')) {
-            break;
-          }
-        } catch (e) {
-          if (_isOfflineNetworkError(e)) {
-            return (ok: false, message: _formatGeminiNetworkError(e));
-          }
-          errors.add('$model -> ${_isTimeoutError(e) ? "Timed out" : "$e"}');
-        }
-      }
+      final result = await router.execute(
+        apiKey: key,
+        payload: {
+          'contents': [
+            {
+              'parts': [
+                {'text': 'Convert to Pakistani Roman Urdu: میں آج ویڈیو بنا رہا ہوں'}
+              ]
+            }
+          ],
+          'generationConfig': {
+            'temperature': 0.0,
+            'maxOutputTokens': 64,
+          },
+        },
+        post: (model, payload) => _postGeminiJson(
+          client: client,
+          model: model,
+          apiKey: key,
+          payload: payload,
+          timeout: const Duration(seconds: 20),
+          maxAttempts: 1,
+        ),
+        extractText: _extractAgentGeminiText,
+      );
+      _lastWorkingGeminiModel = result.model;
+      final reply = result.text.replaceAll('\n', ' ').trim();
+      return (
+        ok: true,
+        message:
+            'Gemini Working (${result.model})!\nReply: $reply\nAvailable models: ${models.take(12).join(', ')}',
+      );
+    } catch (e) {
+      final detail = e.toString().replaceFirst('Exception: ', '');
+      final prefix = refreshRes.ok ? '' : '${refreshRes.message}\n';
       return (
         ok: false,
-        message: 'Gemini Failed:\n${errors.join('\n')}',
+        message: '${prefix}Gemini Failed:\n$detail',
       );
     } finally {
       client.close(force: true);
@@ -1695,7 +1679,7 @@ class AiToolsService {
 
               final map = _parseGeminiIndexedLines(text, rawLines.length);
               if (map.length == rawLines.length) {
-                _lastWorkingGeminiModel = model;
+                _rememberWorkingModel(model);
                 usedModel = model;
                 translated = [
                   for (int k = 0; k < rawLines.length; k++)
@@ -4360,7 +4344,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
           }
 
           if (exactMatch) {
-            _lastWorkingGeminiModel = model;
+            _rememberWorkingModel(model);
             final result = [
               for (int i = 0; i < lines.length; i++) map[i + 1]!.trim()
             ];
@@ -5034,7 +5018,7 @@ print(f"RVMPROG:{done}|{done}|DONE", flush=True)
                 if (text == null || text.isEmpty) continue;
                 final map = _parseGeminiIndexedLines(text, batch.length);
                 if (map.length == batch.length) {
-                  _lastWorkingGeminiModel = model;
+                  _rememberWorkingModel(model);
                   usedModel = model;
                   String? prevBatchEm;
                   for (int k = 0; k < batch.length; k++) {

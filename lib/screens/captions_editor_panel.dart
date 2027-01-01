@@ -3,6 +3,70 @@ part of 'home_screen.dart';
 /// Modular Captions & Text Editor Panel (extracted from home_screen.dart)
 /// Edit ONLY this file whenever updating Captions UI, Find & Replace, Timing Shift, or Style Presets.
 extension _CaptionsEditorPanelExt on _HomeScreenState {
+  Future<void> _handleRefreshGeminiModels() async {
+    if (_refreshingGeminiModels) return;
+    final typedKey = _geminiKeyController.text.trim();
+    if (typedKey.isNotEmpty) {
+      AiToolsService.geminiApiKey = typedKey;
+      AiToolsService.saveGeminiSettings();
+    }
+    // ignore: invalid_use_of_protected_member
+    setState(() => _refreshingGeminiModels = true);
+    _setStatus('Refreshing Gemini models...');
+    try {
+      final res = await AiToolsService.refreshGeminiModels();
+      if (!mounted) return;
+      _setStatus(res.message.replaceAll('\n', ' • '));
+      final modelsText = res.models.isEmpty
+          ? ''
+          : '\n\nRanked models:\n${res.models.take(20).map((m) => '• $m').join('\n')}';
+      showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: StudioTheme.current.bgPanel,
+          title: Row(
+            children: [
+              Icon(
+                res.ok
+                    ? Icons.check_circle_rounded
+                    : Icons.error_outline_rounded,
+                size: 18,
+                color: res.ok ? Colors.greenAccent : Colors.redAccent,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                res.ok ? 'Gemini Models Refreshed' : 'Gemini Model Refresh',
+                style: const TextStyle(fontSize: 13.5),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: 440,
+            child: SelectableText(
+              '${res.message}$modelsText',
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontFamily: 'Consolas',
+                color: Colors.white,
+              ),
+            ),
+          ),
+          actions: [
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      if (mounted) {
+        // ignore: invalid_use_of_protected_member
+        setState(() => _refreshingGeminiModels = false);
+      }
+    }
+  }
+
   Widget _buildCaptionFindReplacePanel({
     required String activeTrackId,
     required CaptionTrackStyle editStyle,
@@ -1833,6 +1897,74 @@ extension _CaptionsEditorPanelExt on _HomeScreenState {
                         ),
                       ),
                     ],
+                  ),
+                  const SizedBox(height: 5),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Tooltip(
+                          message:
+                              'Active Gemini model used by the AI Agent (automatic fallback enabled)',
+                          child: Text(
+                            'Active: ${AiToolsService.activeGeminiModelDisplay}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 10.5,
+                              color: Color(0xFF94A3B8),
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Tooltip(
+                        message:
+                            'Fetch and rank latest Gemini generateContent models (bypasses 24h cache)',
+                        child: OutlinedButton.icon(
+                          onPressed: _isAnyBusy || _refreshingGeminiModels
+                              ? null
+                              : _handleRefreshGeminiModels,
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: const Color(0xFF06B6D4),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 7, vertical: 5),
+                            minimumSize: const Size(0, 27),
+                          ),
+                          icon: _refreshingGeminiModels
+                              ? const SizedBox(
+                                  width: 11,
+                                  height: 11,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 1.5,
+                                    color: Color(0xFF06B6D4),
+                                  ),
+                                )
+                              : const Icon(Icons.refresh_rounded, size: 13),
+                          label: const Text(
+                            'Refresh Models',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 5),
+                  TextField(
+                    controller: _geminiModelConfigUrlController,
+                    style: const TextStyle(fontSize: 11),
+                    decoration: const InputDecoration(
+                      labelText: 'Remote model config URL (optional HTTPS)',
+                      prefixIcon: Icon(Icons.link_rounded,
+                          size: 14, color: Color(0xFF06B6D4)),
+                    ),
+                    onChanged: (v) {
+                      AiToolsService.remoteModelConfigUrl = v;
+                      AiToolsService.saveGeminiSettings();
+                    },
                   ),
                   const SizedBox(height: 4),
                 ],
