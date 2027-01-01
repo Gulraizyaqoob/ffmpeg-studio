@@ -427,8 +427,18 @@ class HyperFramesService {
       pathParts.add(p.dirname(nodeExePath));
     }
     final ffPath = FFmpegService.ffmpegPath;
-    if (ffPath != 'ffmpeg' && File(ffPath).existsSync()) {
-      pathParts.add(p.dirname(ffPath));
+    final ffmpegResolved =
+        ffPath != 'ffmpeg' && File(ffPath).existsSync() ? ffPath : null;
+    if (ffmpegResolved != null) {
+      pathParts.add(p.dirname(ffmpegResolved));
+      env['HYPERFRAMES_FFMPEG_PATH'] = ffmpegResolved;
+      final siblingProbe = p.join(
+        File(ffmpegResolved).parent.path,
+        Platform.isWindows ? 'ffprobe.exe' : 'ffprobe',
+      );
+      if (File(siblingProbe).existsSync()) {
+        env['HYPERFRAMES_FFPROBE_PATH'] = siblingProbe;
+      }
     }
     final cliBinDir = p.join(_cliDir, 'node_modules', '.bin');
     if (Directory(cliBinDir).existsSync()) {
@@ -578,6 +588,7 @@ class HyperFramesService {
       args,
       workingDirectory: workingDirectory,
       environment: environment,
+      includeParentEnvironment: true,
       runInShell: runInShell,
     );
     _activeProcess = proc;
