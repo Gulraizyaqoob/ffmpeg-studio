@@ -369,7 +369,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
   static const double _maxPps = 150.0;
   static const double _minTrackHeight = 22.0;
   static const double _maxTrackHeight = 68.0;
-  static const double _trackHeaderWidth = 86.0;
+  static const double _trackHeaderWidth = 104.0;
   static const double _rulerHeight = 24.0;
 
   final ScrollController _horizontalCtrl = ScrollController();
@@ -6624,7 +6624,21 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final String trimmedLabel = customLabel.trim();
     final bool hasLabel = trimmedLabel.isNotEmpty;
 
-    // Lock icon: size 13, zero padding, BoxConstraints
+    // Two-line layout needs 11px controls + 1px gap + 10px label = 22px,
+    // which is available at the default 26px track height (24px inner) and
+    // the 24px caption height (22px inner). Below that, show the name inline.
+    final bool twoLineLabel = hasLabel && height >= 24.0;
+    final bool inlineLabel = hasLabel && !twoLineLabel;
+
+    const String renameHint = 'Double-click or right-click to rename';
+    const TextStyle nameStyle = TextStyle(
+      fontSize: 10.0,
+      fontWeight: FontWeight.w600,
+      height: 1.0,
+      color: Color(0xFFF8FAFC),
+    );
+
+    // Lock icon: size 12, zero padding
     final Widget lockButton = onToggleLock != null
         ? Tooltip(
             message: isLocked ? 'Unlock $tag' : 'Lock $tag',
@@ -6634,7 +6648,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                 padding: EdgeInsets.zero,
                 child: Icon(
                   isLocked ? Icons.lock_rounded : Icons.lock_open_rounded,
-                  size: 13,
+                  size: 12,
                   color: isLocked ? Colors.amberAccent : Colors.white30,
                 ),
               ),
@@ -6642,18 +6656,18 @@ class _TimelinePanelState extends State<TimelinePanel> {
           )
         : const SizedBox.shrink();
 
-    // Right controls: Eye (size 14) for video tracks, M/S buttons for audio tracks
+    // Right controls: Eye (size 11) for video tracks, M/S buttons for audio tracks
     final Widget rightControls;
     if (isAudioTrack) {
-      // M and S buttons: each 15x14, fontSize 8.5, gap 2
+      // M and S buttons: each 14x11, fontSize 7.5, gap 2
       final Widget mBtn = Tooltip(
         message: isMuted ? 'Unmute $tag' : 'Mute Track $tag',
         child: InkWell(
           onTap: onToggleMute,
           borderRadius: BorderRadius.circular(3),
           child: Container(
-            width: 15,
-            height: 14,
+            width: 14,
+            height: 11,
             alignment: Alignment.center,
             decoration: BoxDecoration(
               color: isMuted
@@ -6664,7 +6678,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
             child: Text(
               'M',
               style: const TextStyle(
-                fontSize: 8.5,
+                fontSize: 7.5,
                 height: 1.0,
                 fontWeight: FontWeight.w700,
                 color: Colors.white,
@@ -6679,8 +6693,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
           onTap: onToggleSolo,
           borderRadius: BorderRadius.circular(3),
           child: Container(
-            width: 15,
-            height: 14,
+            width: 14,
+            height: 11,
             alignment: Alignment.center,
             decoration: BoxDecoration(
               color: isSolo
@@ -6691,7 +6705,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
             child: Text(
               'S',
               style: const TextStyle(
-                fontSize: 8.5,
+                fontSize: 7.5,
                 height: 1.0,
                 fontWeight: FontWeight.w700,
                 color: Colors.white,
@@ -6705,7 +6719,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
         children: [mBtn, const SizedBox(width: 2), sBtn],
       );
     } else if (onToggleEye != null) {
-      // Eye icon: size 14
+      // Eye icon: size 11
       rightControls = Tooltip(
         message: isVisible ? 'Hide $tag' : 'Show $tag',
         child: InkWell(
@@ -6716,7 +6730,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
               isVisible
                   ? Icons.visibility_rounded
                   : Icons.visibility_off_rounded,
-              size: 14,
+              size: 11,
               color: isVisible ? Colors.white70 : Colors.white24,
             ),
           ),
@@ -6726,15 +6740,109 @@ class _TimelinePanelState extends State<TimelinePanel> {
       rightControls = const SizedBox.shrink();
     }
 
+    final Widget badge = Tooltip(
+      message: hasLabel
+          ? '$tag — $trimmedLabel\n$renameHint'
+          : '$tag · $renameHint',
+      waitDuration: const Duration(milliseconds: 600),
+      child: GestureDetector(
+        onDoubleTap: onDoubleTap,
+        behavior: HitTestBehavior.opaque,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+          decoration: BoxDecoration(
+            color: badgeBg,
+            borderRadius: BorderRadius.circular(3),
+            border: Border.all(
+              color: isSelected
+                  ? const Color(0xFF60A5FA)
+                  : color.withAlpha(90),
+              width: 0.7,
+            ),
+          ),
+          child: Text(
+            tag,
+            maxLines: 1,
+            softWrap: false,
+            overflow: TextOverflow.clip,
+            style: TextStyle(
+              fontSize: 8.0,
+              fontWeight: FontWeight.w700,
+              height: 1.0,
+              color: badgeFg,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final Widget labelText = GestureDetector(
+      onDoubleTap: onDoubleTap,
+      behavior: HitTestBehavior.opaque,
+      child: Tooltip(
+        message: '$trimmedLabel\n$renameHint',
+        waitDuration: const Duration(milliseconds: 600),
+        child: SizedBox(
+          width: double.infinity,
+          child: Text(
+            trimmedLabel,
+            maxLines: 1,
+            softWrap: false,
+            overflow: TextOverflow.ellipsis,
+            style: nameStyle,
+          ),
+        ),
+      ),
+    );
+
+    final Widget content;
+    if (twoLineLabel) {
+      content = Column(
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // TOP ROW: Badge on left + Eye or M/S on right
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [badge, const Spacer(), rightControls],
+          ),
+          const SizedBox(height: 1),
+          // BOTTOM ROW: Full-width readable custom label
+          Flexible(child: labelText),
+        ],
+      );
+    } else if (inlineLabel) {
+      // Very short tracks: show the custom name in place of the ID badge.
+      content = Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Expanded(child: labelText),
+          const SizedBox(width: 2),
+          rightControls,
+        ],
+      );
+    } else {
+      content = Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [badge, const Spacer(), rightControls],
+      );
+    }
+
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: onTap,
       onDoubleTap: onDoubleTap,
+      onSecondaryTapUp: (details) => _showTrackHeaderContextMenu(
+        trackId: tag,
+        currentLabel: trimmedLabel,
+        globalPosition: details.globalPosition,
+      ),
       child: Container(
         width: _trackHeaderWidth,
         clipBehavior: Clip.hardEdge,
         height: height,
-        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
         decoration: BoxDecoration(
           color: isSelected
               ? const Color(0xFF1E293B)
@@ -6753,103 +6861,114 @@ class _TimelinePanelState extends State<TimelinePanel> {
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
             lockButton,
-            const SizedBox(width: 4),
-            Expanded(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // TOP ROW: Badge on left + Eye or M/S on right
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      GestureDetector(
-                        onDoubleTap: onDoubleTap,
-                        behavior: HitTestBehavior.opaque,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                          decoration: BoxDecoration(
-                            color: badgeBg,
-                            borderRadius: BorderRadius.circular(3),
-                            border: Border.all(
-                              color: isSelected
-                                  ? const Color(0xFF60A5FA)
-                                  : color.withAlpha(90),
-                              width: 0.7,
-                            ),
-                          ),
-                          child: Text(
-                            tag,
-                            maxLines: 1,
-                            softWrap: false,
-                            overflow: TextOverflow.clip,
-                            style: TextStyle(
-                              fontSize: 8.5,
-                              fontWeight: FontWeight.w700,
-                              height: 1.0,
-                              color: badgeFg,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const Spacer(),
-                      rightControls,
-                    ],
-                  ),
-                  // BOTTOM ROW: Full-width readable custom label
-                  if (hasLabel) ...[
-                    const SizedBox(height: 6),
-                    GestureDetector(
-                      onDoubleTap: onDoubleTap,
-                      behavior: HitTestBehavior.opaque,
-                      child: Tooltip(
-                        message: trimmedLabel,
-                        child: SizedBox(
-                          width: double.infinity,
-                          child: Text(
-                            trimmedLabel,
-                            maxLines: 1,
-                            softWrap: false,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w600,
-                              height: 1.05,
-                              color: Color(0xFFF8FAFC),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
+            const SizedBox(width: 3),
+            Expanded(child: content),
           ],
         ),
       ),
     );
   }
 
+  Future<void> _showTrackHeaderContextMenu({
+    required String trackId,
+    required String currentLabel,
+    required Offset globalPosition,
+  }) async {
+    if (widget.onTrackRenamed == null) return;
+    final hasLabel = currentLabel.trim().isNotEmpty;
+    final choice = await showMenu<String>(
+      context: context,
+      color: const Color(0xFF151E32),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: Colors.white.withAlpha(28)),
+      ),
+      position: RelativeRect.fromLTRB(
+        globalPosition.dx,
+        globalPosition.dy,
+        globalPosition.dx + 1,
+        globalPosition.dy + 1,
+      ),
+      items: [
+        PopupMenuItem<String>(
+          value: 'rename',
+          child: Row(children: [
+            const Icon(
+              Icons.drive_file_rename_outline_rounded,
+              size: 15,
+              color: Color(0xFF60A5FA),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              'Rename Track $trackId…',
+              style: const TextStyle(fontSize: 12),
+            ),
+          ]),
+        ),
+        if (hasLabel)
+          PopupMenuItem<String>(
+            value: 'reset',
+            child: Row(children: [
+              const Icon(
+                Icons.restart_alt_rounded,
+                size: 15,
+                color: Color(0xFFF97316),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                'Reset to $trackId',
+                style: const TextStyle(fontSize: 12),
+              ),
+            ]),
+          ),
+      ],
+    );
+    if (!mounted || choice == null) return;
+    if (choice == 'rename') {
+      await _showTrackRenameDialog(trackId);
+    } else if (choice == 'reset') {
+      widget.onTrackRenamed?.call(trackId, '');
+    }
+  }
+
   Future<void> _showTrackRenameDialog(String trackId) async {
-    if (!mounted) return;
+    if (!mounted || widget.onTrackRenamed == null) return;
     final currentLabel = widget.trackLabels[trackId] ?? '';
     final ctrl = TextEditingController(text: currentLabel);
+    ctrl.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: ctrl.text.length,
+    );
     final result = await showDialog<String>(
       context: context,
       builder: (dialogCtx) => AlertDialog(
         title: Text('Rename Track $trackId'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(
-            hintText: 'Enter track label',
-            border: OutlineInputBorder(),
-          ),
-          onSubmitted: (v) => Navigator.of(dialogCtx).pop(v.trim()),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: ctrl,
+              autofocus: true,
+              maxLength: 32,
+              textInputAction: TextInputAction.done,
+              decoration: InputDecoration(
+                hintText: 'e.g. Main Footage, Voiceover, SFX',
+                helperText:
+                    'Leave empty to restore the default name ($trackId)',
+                counterText: '',
+                border: const OutlineInputBorder(),
+              ),
+              onSubmitted: (v) => Navigator.of(dialogCtx).pop(v.trim()),
+            ),
+          ],
         ),
         actions: [
+          if (currentLabel.trim().isNotEmpty)
+            TextButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(''),
+              child: const Text('Reset'),
+            ),
           TextButton(
             onPressed: () => Navigator.of(dialogCtx).pop(null),
             child: const Text('Cancel'),
@@ -6861,6 +6980,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
         ],
       ),
     );
+    ctrl.dispose();
     if (result != null) {
       widget.onTrackRenamed?.call(trackId, result);
     }

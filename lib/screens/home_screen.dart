@@ -3733,6 +3733,7 @@ class _HomeScreenState extends State<HomeScreen>
       _captionStyle = CaptionTrackStyle();
       _captionListRev++;
       _markers.clear();
+      _trackLabels.clear();
       _activeSrtPath = null;
       _cutTransitionsByClipId.clear();
       _cutDurationsByClipId.clear();
@@ -5716,6 +5717,7 @@ class _HomeScreenState extends State<HomeScreen>
       _activeCaptionTrackId = 'C1';
       _captionStyle = shortStyle;
       _markers.clear();
+      _trackLabels.clear();
       _cutTransitionsByClipId.clear();
       _cutDurationsByClipId.clear();
       _currentPos = Duration.zero;
@@ -6224,6 +6226,7 @@ class _HomeScreenState extends State<HomeScreen>
       _activeCaptionTrackId = 'C1';
       _selectedCaptionId = null;
       _markers.clear();
+      _trackLabels.clear();
       _cutTransitionsByClipId.clear();
       _cutDurationsByClipId.clear();
       _selectedCutClipId = null;
@@ -6827,6 +6830,7 @@ class _HomeScreenState extends State<HomeScreen>
       aspectFitMode: _aspectFitMode,
       autoDucking: _autoDucking,
       maxWordsPerCaption: _maxWordsPerCaption,
+      trackLabels: Map<String, String>.from(_trackLabels),
     );
   }
 
@@ -6973,6 +6977,9 @@ class _HomeScreenState extends State<HomeScreen>
         _aspectFitMode = snap.aspectFitMode;
         _autoDucking = snap.autoDucking;
         _maxWordsPerCaption = snap.maxWordsPerCaption;
+        _trackLabels
+          ..clear()
+          ..addAll(snap.trackLabels);
         _hasUnsavedChanges = true;
         _hasExportedSinceLastEdit = false;
 
@@ -7214,6 +7221,8 @@ class _HomeScreenState extends State<HomeScreen>
             _activeSequenceIndex = rawIdx;
             _activeSequenceName = _sequences[rawIdx].name;
             _sequenceCounter = _sequences.length;
+            _trackLabels =
+                Map<String, String>.from(_sequences[rawIdx].trackLabels);
           }
         }
 
@@ -20607,10 +20616,15 @@ class _HomeScreenState extends State<HomeScreen>
                             },
                             trackLabels: _trackLabels,
                             onTrackRenamed: (trackId, newLabel) {
+                              final trimmed = newLabel.trim();
                               setState(() {
-                                _trackLabels[trackId] = newLabel;
-                                _markHistoryDirty();
+                                if (trimmed.isEmpty) {
+                                  _trackLabels.remove(trackId);
+                                } else {
+                                  _trackLabels[trackId] = trimmed;
+                                }
                               });
+                              _markHistoryDirty(immediate: true);
                             },
                           ),
                               ),

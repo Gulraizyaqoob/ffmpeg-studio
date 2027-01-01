@@ -969,6 +969,7 @@ class ProjectSnapshot {
   final String aspectFitMode;
   final bool autoDucking;
   final int maxWordsPerCaption;
+  final Map<String, String> trackLabels;
 
   ProjectSnapshot({
     required this.clips,
@@ -1008,6 +1009,7 @@ class ProjectSnapshot {
     this.aspectFitMode = 'fit',
     this.autoDucking = true,
     this.maxWordsPerCaption = 4,
+    Map<String, String>? trackLabels,
   })  : advancedEffectsData = Map<String, JsonMap>.from(
             advancedEffectsData ?? const {}),
         captions = captions ?? const [],
@@ -1018,7 +1020,8 @@ class ProjectSnapshot {
         cutTransitionsByClipId =
             Map<String, String>.from(cutTransitionsByClipId ?? const {}),
         cutDurationsByClipId =
-            Map<String, double>.from(cutDurationsByClipId ?? const {});
+            Map<String, double>.from(cutDurationsByClipId ?? const {}),
+        trackLabels = Map<String, String>.from(trackLabels ?? const {});
 
   String signatureJson() => jsonEncode({
         'clips': clips.map((c) => c.toJson()).toList(),
@@ -1058,6 +1061,7 @@ class ProjectSnapshot {
         'af': aspectFitMode,
         'ad': autoDucking,
         'mw': maxWordsPerCaption,
+        'tl': trackLabels,
       });
 }
 
