@@ -1889,12 +1889,189 @@ $transcriptLines'''
                 final stamp = DateTime.now().millisecondsSinceEpoch;
                 final tempDir = await Directory('${Directory.systemTemp.path}/agent_quran_$stamp')
                     .create(recursive: true);
+
+                // Windows Flutter/Dart uses its own BoringSSL root store, which can
+                // reject chains signed by newer roots/intermediates (Actalis 2025,
+                // Let's Encrypt Root YE) used by api.alquran.cloud and
+                // cdn.islamic.network. Prefer Windows' system-trusted curl.exe with
+                // strict TLS verification (never -k/--insecure); fall back to Dart's
+                // default verified HttpClient, which still enforces certificate checks.
+                String findCurl() {
+                  if (!Platform.isWindows) return '';
+                  final root = Platform.environment['SystemRoot'] ?? r'C:\Windows';
+                  final bundled = '$root\\System32\\curl.exe';
+                  return File(bundled).existsSync() ? bundled : 'curl.exe';
+                }
+
+                List<String> collectAudioUrls(dynamic edition) {
+                  final out = <String>[];
+                  if (edition is! Map) return out;
+                  final candidates = <dynamic>[
+                    edition['audio'],
+                    if (edition['audioSecondary'] is List)
+                      ...(edition['audioSecondary'] as List),
+                  ];
+                  for (final item in candidates) {
+                    final u = '${item ?? ''}'.trim();
+                    if (u.startsWith('https://') && !out.contains(u)) out.add(u);
+                  }
+                  return out;
+                }
+
+                Future<({int status, String body})> fetchQuranJson(String url) async {
+                  final uri = Uri.parse(url);
+                  if (uri.scheme.toLowerCase() != 'https') {
+                    throw Exception('Refusing non-HTTPS Quran URL: $url');
+                  }
+                  final curl = findCurl();
+                  String? curlError;
+                  if (curl.isNotEmpty) {
+                    try {
+                      final r = await Process.run(
+                        curl,
+                        [
+                          '--silent',
+                          '--show-error',
+                          '--location',
+                          '--proto',
+                          '=https',
+                          '--proto-redir',
+                          '=https',
+                          '--max-time',
+                          '35',
+                          '--write-out',
+                          '\n%{http_code}',
+                          url,
+                        ],
+                        stdoutEncoding: utf8,
+                        stderrEncoding: utf8,
+                      ).timeout(const Duration(seconds: 45));
+                      final out = '${r.stdout}';
+                      final cut = out.lastIndexOf('\n');
+                      if (r.exitCode == 0 && cut >= 0) {
+                        final status =
+                            int.tryParse(out.substring(cut + 1).trim());
+                        if (status != null) {
+                          return (status: status, body: out.substring(0, cut));
+                        }
+                      }
+                      curlError = 'curl exit ${r.exitCode}: ${'${r.stderr}'.trim()}';
+                    } catch (e) {
+                      curlError = '$e';
+                    }
+                  }
+                  final client = HttpClient()
+                    ..connectionTimeout = const Duration(seconds: 15);
+                  try {
+                    final req = await client.getUrl(uri);
+                    final res = await req
+                        .close()
+                        .timeout(const Duration(seconds: 30));
+                    final body =
+                        await res.transform(utf8.decoder).join();
+                    return (status: res.statusCode, body: body);
+                  } catch (e) {
+                    final cause = e is HandshakeException
+                        ? 'TLS certificate verification failed ($e)'
+                        : '$e';
+                    throw Exception(
+                      'Quran text request failed for ${uri.host} ($url): $cause'
+                      '${curlError != null ? ' | curl: $curlError' : ''}',
+                    );
+                  } finally {
+                    client.close(force: true);
+                  }
+                }
+
+                Future<void> downloadQuranAudio(String url, File dest) async {
+                  final uri = Uri.parse(url);
+                  if (uri.scheme.toLowerCase() != 'https') {
+                    throw Exception('Refusing non-HTTPS Quran audio URL: $url');
+                  }
+                  final part = File('${dest.path}.part');
+                  try {
+                    if (part.existsSync()) part.deleteSync();
+                  } catch (_) {}
+                  final curl = findCurl();
+                  String? curlError;
+                  if (curl.isNotEmpty) {
+                    try {
+                      final r = await Process.run(
+                        curl,
+                        [
+                          '--silent',
+                          '--show-error',
+                          '--fail',
+                          '--location',
+                          '--proto',
+                          '=https',
+                          '--proto-redir',
+                          '=https',
+                          '--max-time',
+                          '35',
+                          '--output',
+                          part.path,
+                          url,
+                        ],
+                        stderrEncoding: utf8,
+                      ).timeout(const Duration(seconds: 45));
+                      if (r.exitCode == 0 &&
+                          part.existsSync() &&
+                          part.lengthSync() > 0) {
+                        if (dest.existsSync()) dest.deleteSync();
+                        part.renameSync(dest.path);
+                        return;
+                      }
+                      curlError = 'curl exit ${r.exitCode}: ${'${r.stderr}'.trim()}';
+                    } catch (e) {
+                      curlError = '$e';
+                    }
+                  }
+                  final client = HttpClient()
+                    ..connectionTimeout = const Duration(seconds: 15);
+                  IOSink? sink;
+                  try {
+                    final req = await client.getUrl(uri);
+                    final res = await req
+                        .close()
+                        .timeout(const Duration(seconds: 30));
+                    if (res.statusCode != 200) {
+                      await res.drain<void>();
+                      throw HttpException('HTTP ${res.statusCode}', uri: uri);
+                    }
+                    sink = part.openWrite();
+                    await sink.addStream(res);
+                    await sink.close();
+                    sink = null;
+                    if (!part.existsSync() || part.lengthSync() == 0) {
+                      throw const HttpException('Empty response body');
+                    }
+                    if (dest.existsSync()) dest.deleteSync();
+                    part.renameSync(dest.path);
+                  } catch (e) {
+                    try {
+                      await sink?.close();
+                    } catch (_) {}
+                    try {
+                      if (part.existsSync()) part.deleteSync();
+                    } catch (_) {}
+                    final cause = e is HandshakeException
+                        ? 'TLS certificate verification failed ($e)'
+                        : '$e';
+                    throw Exception(
+                      'Quran audio download failed for ${uri.host} ($url): $cause'
+                      '${curlError != null ? ' | curl: $curlError' : ''}',
+                    );
+                  } finally {
+                    client.close(force: true);
+                  }
+                }
+
                 final parts = <String>[];
                 final c1Caps = <CaptionItem>[];
                 final c2Caps = <CaptionItem>[];
                 var timelineCursor = 0.0;
 
-                final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
                 try {
                   for (var i = from; i <= to; i++) {
                     final ref = '$surah:$i';
@@ -1902,33 +2079,79 @@ $transcriptLines'''
                         'Quran Video: Ayah $ref (${i - from + 1}/${to - from + 1}) • Theme: ${theme.urduName}');
                     final editions =
                         'quran-uthmani,$transEd,$reciterEd${spoken == 'none' ? '' : ',$voiceEdition'}';
-                    final req = await client.getUrl(
-                        Uri.parse('https://api.alquran.cloud/v1/ayah/$ref/editions/$editions'));
-                    final res = await req.close().timeout(const Duration(seconds: 30));
-                    if (res.statusCode != 200) throw Exception('Ayah $ref not found.');
-                    final d = jsonDecode(await res.transform(utf8.decoder).join())['data'] as List;
+                    final apiUrl =
+                        'https://api.alquran.cloud/v1/ayah/$ref/editions/$editions';
+                    final apiRes = await fetchQuranJson(apiUrl);
+                    if (apiRes.status != 200) {
+                      throw Exception(
+                          'Quran text API failed for ${Uri.parse(apiUrl).host} ($apiUrl): HTTP ${apiRes.status}');
+                    }
+                    final Map<String, dynamic> apiJson;
+                    try {
+                      apiJson =
+                          jsonDecode(apiRes.body) as Map<String, dynamic>;
+                    } catch (e) {
+                      throw Exception(
+                          'Quran text API returned invalid JSON from ${Uri.parse(apiUrl).host} ($apiUrl): $e');
+                    }
+                    final d = apiJson['data'] as List;
 
                     final arText = '${d[0]['text'] ?? ''}'.trim();
                     final trText = '${d[1]['text'] ?? ''}'.trim();
-                    final audioUrl = '${d[2]['audio'] ?? ''}'.trim();
-                    if (audioUrl.isEmpty) {
-                      throw Exception('Audio for reciter ($reciterEd) not available on ayah $ref.');
+                    final audioUrls = collectAudioUrls(d[2]);
+                    if (audioUrls.isEmpty) {
+                      throw Exception(
+                          'Audio for reciter ($reciterEd) not available on ayah $ref from ${Uri.parse(apiUrl).host} ($apiUrl).');
                     }
 
                     final audio = File('${tempDir.path}/ayah_${surah}_$i.mp3');
-                    final soundRes = await (await client.getUrl(Uri.parse(audioUrl)))
-                        .close()
-                        .timeout(const Duration(seconds: 30));
-                    await soundRes.pipe(audio.openWrite());
+                    Object? audioFailure;
+                    for (final audioUrl in audioUrls) {
+                      try {
+                        await downloadQuranAudio(audioUrl, audio);
+                        audioFailure = null;
+                        break;
+                      } catch (e) {
+                        audioFailure = e;
+                        _setStatus(
+                            'Recitation source failed for ${Uri.parse(audioUrl).host}; trying alternate verified HTTPS source...');
+                      }
+                    }
+                    if (audioFailure != null ||
+                        !audio.existsSync() ||
+                        audio.lengthSync() == 0) {
+                      final hosts = audioUrls
+                          .map((u) => Uri.parse(u).host)
+                          .toSet()
+                          .join(', ');
+                      throw Exception(
+                          'Recitation audio download failed for $hosts ($audioUrls): ${audioFailure ?? 'empty file'}');
+                    }
 
                     if (spoken != 'none' && d.length > 3) {
-                      final extraUrl = '${d[3]['audio'] ?? ''}'.trim();
-                      if (extraUrl.isNotEmpty) {
+                      final extraUrls = collectAudioUrls(d[3]);
+                      if (extraUrls.isNotEmpty) {
                         final extra = File('${tempDir.path}/ayah_${surah}_${i}_tr.mp3');
-                        final extraRes = await (await client.getUrl(Uri.parse(extraUrl)))
-                            .close()
-                            .timeout(const Duration(seconds: 30));
-                        await extraRes.pipe(extra.openWrite());
+                        Object? extraFailure;
+                        for (final extraUrl in extraUrls) {
+                          try {
+                            await downloadQuranAudio(extraUrl, extra);
+                            extraFailure = null;
+                            break;
+                          } catch (e) {
+                            extraFailure = e;
+                          }
+                        }
+                        if (extraFailure != null ||
+                            !extra.existsSync() ||
+                            extra.lengthSync() == 0) {
+                          final hosts = extraUrls
+                              .map((u) => Uri.parse(u).host)
+                              .toSet()
+                              .join(', ');
+                          throw Exception(
+                              'Translation audio download failed for $hosts ($extraUrls): ${extraFailure ?? 'empty file'}');
+                        }
                         final both = '${tempDir.path}/ayah_${surah}_${i}_both.mp3';
                         final r = await Process.run(FFmpegService.ffmpegPath, [
                           '-y',
@@ -2047,8 +2270,13 @@ $transcriptLines'''
                     }
                     timelineCursor += len;
                   }
-                } finally {
-                  client.close(force: true);
+                } catch (_) {
+                  try {
+                    if (tempDir.existsSync()) {
+                      tempDir.deleteSync(recursive: true);
+                    }
+                  } catch (_) {}
+                  rethrow;
                 }
 
                 var result = parts.first;
