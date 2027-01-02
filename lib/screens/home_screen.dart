@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart' hide ShortcutRegistry;
+import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
@@ -98,6 +99,7 @@ import '../widgets/auto_dubbing_dialog.dart';
 import '../widgets/retention_auditor_dialog.dart';
 import '../widgets/in_app_help_viewer.dart';
 import '../widgets/player_pro_controls.dart';
+import '../widgets/preview_vibe_feedback.dart';
 
 part 'agent_bridge.dart';
 part 'agent_podcast.dart';

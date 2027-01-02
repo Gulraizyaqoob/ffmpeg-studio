@@ -3266,7 +3266,7 @@ $transcriptLines'''
     ];
   }
 
-  void _openAgent() {
+  void _openAgent({String? initialPrompt}) {
     if (_agentWindow != null) return _closeAgent();
     _agentWindow = OverlayEntry(
       builder: (_) => AgentPanel(
@@ -3275,15 +3275,38 @@ $transcriptLines'''
         readStatus: () => _statusMessage,
         onCancel: _handleCancelActiveAiTask,
         onClose: _closeAgent,
+        initialPrompt: initialPrompt,
+        incomingPrompt: _agentIncomingPrompt,
       ),
     );
     Overlay.of(context).insert(_agentWindow!);
   }
 
+  void _sendFixListToAgent(String prompt) {
+    _vibeFeedback.setAnnotating(false);
+    if (_agentWindow != null) {
+      _agentIncomingPrompt.value = prompt;
+    } else {
+      _openAgent(initialPrompt: prompt);
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(
+          content: Text('Fix list sent to AI Agent — review & press Send'),
+          duration: Duration(seconds: 3),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+  }
+
   void _closeAgent() {
     _agentWindow?.remove();
     _agentWindow = null;
+    _agentIncomingPrompt.value = null;
   }
 }
 
 OverlayEntry? _agentWindow;
+final ValueNotifier<String?> _agentIncomingPrompt = ValueNotifier<String?>(null);

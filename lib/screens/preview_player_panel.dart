@@ -822,7 +822,11 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                 );
                                                                           return GestureDetector(
                                                                             behavior: HitTestBehavior.opaque,
-                                                                            onTap: _togglePlayPause,
+                                                                            onTap: () {
+                                                                              if (!_vibeFeedback.annotating) {
+                                                                                _togglePlayPause();
+                                                                              }
+                                                                            },
                                                                             child: renderedMedia,
                                                                           );
                                                                         }(),
@@ -1857,12 +1861,44 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                           return Stack(
                                                             fit: StackFit.expand,
                                                             children: [
-                                                              FittedBox(
-                                                                fit: BoxFit.contain,
-                                                                child: SizedBox(
-                                                                  width: canvasW,
-                                                                  height: canvasH,
-                                                                  child: composition,
+                                                              _PreviewZoomViewport(
+                                                                vibeController:
+                                                                    _vibeFeedback,
+                                                                child: Stack(
+                                                                  fit: StackFit.expand,
+                                                                  children: [
+                                                                    FittedBox(
+                                                                      fit: BoxFit.contain,
+                                                                      child: SizedBox(
+                                                                        width: canvasW,
+                                                                        height: canvasH,
+                                                                        child: composition,
+                                                                      ),
+                                                                    ),
+                                                                    Positioned.fill(
+                                                                      child: VibeFeedbackOverlay(
+                                                                        controller:
+                                                                            _vibeFeedback,
+                                                                        currentSeconds:
+                                                                            liveSec,
+                                                                        onSave: (item) {
+                                                                          if (!mounted) {
+                                                                            return;
+                                                                          }
+                                                                          _vibeFeedback
+                                                                              .addItem(item);
+                                                                        },
+                                                                        onClose: () =>
+                                                                            _vibeFeedback
+                                                                                .setAnnotating(
+                                                                                    false),
+                                                                        onOpenFixList:
+                                                                            _openVibeFixList,
+                                                                        onSendToAgent:
+                                                                            _sendFixListToAgent,
+                                                                      ),
+                                                                    ),
+                                                                  ],
                                                                 ),
                                                               ),
                                                               Positioned(
@@ -2227,6 +2263,27 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                 );
                                                               }
 
+                                                              Widget buildVibeButtons({
+                                                                required bool compact,
+                                                              }) {
+                                                                return ListenableBuilder(
+                                                                  listenable: _vibeFeedback,
+                                                                  builder: (ctx, _) =>
+                                                                      VibeFeedbackEntryButtons(
+                                                                    count: _vibeFeedback
+                                                                        .items
+                                                                        .length,
+                                                                    active: _vibeFeedback
+                                                                        .annotating,
+                                                                    compact: compact,
+                                                                    onAnnotate:
+                                                                        _toggleVibeAnnotation,
+                                                                    onOpenList:
+                                                                        _openVibeFixList,
+                                                                  ),
+                                                                );
+                                                              }
+
                                                               Widget buildPreviousButton() {
                                                                 return IconButton(
                                                                   visualDensity: VisualDensity.compact,
@@ -2339,6 +2396,8 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                         showLabel: !flagCompact,
                                                                       ),
                                                                       const SizedBox(width: 4),
+                                                                      buildVibeButtons(compact: false),
+                                                                      const SizedBox(width: 4),
                                                                       buildFullscreenButton(),
                                                                     ],
                                                                   ),
@@ -2362,6 +2421,8 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                       buildVolumePopupButton(),
                                                                       const SizedBox(width: 4),
                                                                       buildFlagButton(compact: true, showLabel: false),
+                                                                      const SizedBox(width: 4),
+                                                                      buildVibeButtons(compact: true),
                                                                       const SizedBox(width: 4),
                                                                       buildFullscreenButton(),
                                                                     ],
@@ -2399,6 +2460,8 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                         buildVolumeSlider(50),
                                                                         const SizedBox(width: 4),
                                                                         buildFlagButton(compact: true, showLabel: false),
+                                                                        const SizedBox(width: 4),
+                                                                        buildVibeButtons(compact: true),
                                                                       ],
                                                                     ),
                                                                   ],
@@ -3127,6 +3190,40 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
     );
   }
 
+  VibeFeedbackController get _vibeFeedback => vibeFeedbackControllerFor(this);
+
+  Future<void> _toggleVibeAnnotation() async {
+    final vibes = _vibeFeedback;
+    if (vibes.annotating) {
+      vibes.setAnnotating(false);
+      return;
+    }
+    if (_isPlaying) {
+      await _togglePlayPause();
+    }
+    if (!mounted) return;
+    vibes.setAnnotating(true);
+  }
+
+  void _openVibeFixList() {
+    final vibes = _vibeFeedback;
+    vibes.setAnnotating(false);
+    showVibeFixListDialog(
+      context,
+      items: List<VibeFeedbackItem>.of(vibes.items),
+      onItemsChanged: (updated) {
+        if (!mounted) return;
+        vibes.replaceItems(updated);
+      },
+      onSeekItem: (item) {
+        if (!mounted) return;
+        vibes.showReplay(item.shapes);
+        _seekToSeconds(item.seconds);
+      },
+      onSendToAgent: _sendFixListToAgent,
+    );
+  }
+
   /// Human-in-the-loop "Flag Frame to AI":
   /// Captures exact current preview frame as PNG + timestamp, opens FlagFrameDialog,
   /// patches ONLY that segment via FFmpeg, and optionally saves a permanent Rule Book rule.
@@ -3245,4 +3342,238 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
     }
   }
 
+}
+
+/// Premiere Pro-style zoom/pan viewport for the preview frame.
+/// Keeps the video + all frame-locked overlays (captions, guides, Vibe
+/// Feedback marks) inside one clipped InteractiveViewer.
+class _PreviewZoomViewport extends StatefulWidget {
+  final Widget child;
+  final VibeFeedbackController vibeController;
+
+  const _PreviewZoomViewport({
+    required this.child,
+    required this.vibeController,
+  });
+
+  @override
+  State<_PreviewZoomViewport> createState() => _PreviewZoomViewportState();
+}
+
+class _PreviewZoomViewportState extends State<_PreviewZoomViewport> {
+  static const double _minScale = 0.25;
+  static const double _maxScale = 16.0;
+  static const double _zoomStep = 1.25;
+  static const List<MapEntry<String, double>> _zoomPresets =
+      <MapEntry<String, double>>[
+    MapEntry<String, double>('Fit', 1.0),
+    MapEntry<String, double>('25%', 0.25),
+    MapEntry<String, double>('50%', 0.5),
+    MapEntry<String, double>('100%', 1.0),
+    MapEntry<String, double>('150%', 1.5),
+    MapEntry<String, double>('200%', 2.0),
+    MapEntry<String, double>('400%', 4.0),
+    MapEntry<String, double>('800%', 8.0),
+    MapEntry<String, double>('1600%', 16.0),
+  ];
+
+  final TransformationController _transform = TransformationController();
+
+  @override
+  void dispose() {
+    _transform.dispose();
+    super.dispose();
+  }
+
+  double get _scale => _transform.value.getMaxScaleOnAxis();
+
+  Offset _viewportCenter() {
+    final size = context.size;
+    if (size == null) return Offset.zero;
+    return Offset(size.width / 2, size.height / 2);
+  }
+
+  void _setScale(double next, {required Offset focal}) {
+    final current = _transform.value;
+    final old = current.getMaxScaleOnAxis();
+    if (old <= 0.0001) return;
+    final clamped = next.clamp(_minScale, _maxScale).toDouble();
+    if ((clamped - old).abs() < 0.0001) return;
+    final ratio = clamped / old;
+    _transform.value = Matrix4.translationValues(focal.dx, focal.dy, 0)
+      ..multiply(Matrix4.diagonal3Values(ratio, ratio, 1))
+      ..multiply(Matrix4.translationValues(-focal.dx, -focal.dy, 0))
+      ..multiply(current);
+  }
+
+  void _zoomBy(double factor, {Offset? focal}) {
+    _setScale(
+      _scale * factor,
+      focal: focal ?? _viewportCenter(),
+    );
+  }
+
+  void _resetToFit() {
+    _transform.value = Matrix4.identity();
+  }
+
+  void _applyPreset(double target) {
+    if ((target - 1.0).abs() < 0.0001) {
+      _resetToFit();
+      return;
+    }
+    _setScale(target, focal: _viewportCenter());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: widget.vibeController,
+      builder: (context, _) {
+        final annotating = widget.vibeController.annotating;
+        return ClipRect(
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              Listener(
+                onPointerSignal: (event) {
+                  if (event is! PointerScrollEvent) return;
+                  if (!HardwareKeyboard.instance.isControlPressed) return;
+                  final factor =
+                      math.exp(-event.scrollDelta.dy * 0.0015);
+                  _zoomBy(factor, focal: event.localPosition);
+                },
+                child: InteractiveViewer(
+                  transformationController: _transform,
+                  minScale: _minScale,
+                  maxScale: _maxScale,
+                  panEnabled: !annotating,
+                  scaleEnabled: !annotating,
+                  boundaryMargin: const EdgeInsets.all(80),
+                  clipBehavior: Clip.hardEdge,
+                  child: widget.child,
+                ),
+              ),
+              Positioned(
+                right: 8,
+                bottom: 8,
+                child: ValueListenableBuilder<Matrix4>(
+                  valueListenable: _transform,
+                  builder: (context, matrix, _) {
+                    final scale = matrix.getMaxScaleOnAxis();
+                    final isFit = (scale - 1.0).abs() < 0.005;
+                    final label =
+                        isFit ? 'Fit' : '${(scale * 100).round()}%';
+                    return _buildZoomPill(scale, label, isFit);
+                  },
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildZoomPill(double scale, String label, bool isFit) {
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.62),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.18)),
+      ),
+      child: Material(
+        type: MaterialType.transparency,
+        borderRadius: BorderRadius.circular(18),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            PopupMenuButton<double>(
+              tooltip: 'Zoom presets',
+              padding: EdgeInsets.zero,
+              position: PopupMenuPosition.over,
+              color: const Color(0xFF1B1B20),
+              onSelected: _applyPreset,
+              itemBuilder: (_) => [
+                for (final preset in _zoomPresets)
+                  PopupMenuItem<double>(
+                    value: preset.value,
+                    height: 32,
+                    child: Text(
+                      preset.key,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+              ],
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(8, 5, 2, 5),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      label,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const Icon(
+                      Icons.arrow_drop_down_rounded,
+                      size: 16,
+                      color: Colors.white70,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Zoom out',
+              padding: EdgeInsets.zero,
+              constraints:
+                  const BoxConstraints.tightFor(width: 24, height: 24),
+              visualDensity: VisualDensity.compact,
+              iconSize: 15,
+              color: Colors.white70,
+              disabledColor: Colors.white24,
+              onPressed: scale > _minScale + 0.001
+                  ? () => _zoomBy(1 / _zoomStep)
+                  : null,
+              icon: const Icon(Icons.remove_rounded),
+            ),
+            IconButton(
+              tooltip: 'Zoom in',
+              padding: EdgeInsets.zero,
+              constraints:
+                  const BoxConstraints.tightFor(width: 24, height: 24),
+              visualDensity: VisualDensity.compact,
+              iconSize: 15,
+              color: Colors.white70,
+              disabledColor: Colors.white24,
+              onPressed: scale < _maxScale - 0.001
+                  ? () => _zoomBy(_zoomStep)
+                  : null,
+              icon: const Icon(Icons.add_rounded),
+            ),
+            if (!isFit)
+              IconButton(
+                tooltip: 'Reset zoom (Fit)',
+                padding: EdgeInsets.zero,
+                constraints:
+                    const BoxConstraints.tightFor(width: 24, height: 24),
+                visualDensity: VisualDensity.compact,
+                iconSize: 15,
+                color: Colors.white70,
+                onPressed: _resetToFit,
+                icon: const Icon(Icons.center_focus_strong_rounded),
+              ),
+            const SizedBox(width: 4),
+          ],
+        ),
+      ),
+    );
+  }
 }

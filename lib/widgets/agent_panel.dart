@@ -15,6 +15,8 @@ class AgentPanel extends StatefulWidget {
   final String Function()? readStatus;
   final VoidCallback? onCancel;
   final VoidCallback onClose;
+  final String? initialPrompt;
+  final ValueNotifier<String?>? incomingPrompt;
 
   const AgentPanel({
     super.key,
@@ -23,6 +25,8 @@ class AgentPanel extends StatefulWidget {
     this.readStatus,
     this.onCancel,
     required this.onClose,
+    this.initialPrompt,
+    this.incomingPrompt,
   });
 
   @override
@@ -343,6 +347,7 @@ const List<({String label, String prompt, IconData icon})> _kQuickChipsEn = [
 
 class _AgentPanelState extends State<AgentPanel> {
   final _input = TextEditingController();
+  final _inputFocus = FocusNode();
   final _scroll = ScrollController();
   final _voice = VoiceCommand();
   bool _busy = false;
@@ -365,18 +370,56 @@ class _AgentPanelState extends State<AgentPanel> {
     super.initState();
     _loadAgentPrefsOnce();
     _initModelRouter();
+    widget.incomingPrompt?.addListener(_onIncomingPrompt);
+    final initial = widget.initialPrompt;
+    if (initial != null && initial.trim().isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _applyIncomingPrompt(initial);
+      });
+    }
   }
 
   @override
   void dispose() {
     _statusTimer?.cancel();
     _modelSub?.cancel();
+    widget.incomingPrompt?.removeListener(_onIncomingPrompt);
     if (_voice.recording) {
       unawaited(_voice.cancel());
     }
     _input.dispose();
+    _inputFocus.dispose();
     _scroll.dispose();
     super.dispose();
+  }
+
+  void _onIncomingPrompt() {
+    final notifier = widget.incomingPrompt;
+    if (notifier == null) return;
+    final prompt = notifier.value;
+    if (prompt == null || prompt.trim().isEmpty) return;
+    notifier.value = null; // consume so reopening never duplicates it
+    _applyIncomingPrompt(prompt);
+  }
+
+  void _applyIncomingPrompt(String? prompt) {
+    final text = prompt?.trim() ?? '';
+    if (text.isEmpty) return;
+    if (!mounted) return;
+    final existing = _input.text;
+    final next = existing.isEmpty ? text : '$existing\n\n$text';
+    setState(() {
+      _input.value = TextEditingValue(
+        text: next,
+        selection: TextSelection.collapsed(offset: next.length),
+      );
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _inputFocus.requestFocus();
+      // autoSend = false: call _send() here if auto-send is desired later.
+    });
   }
 
   void _initModelRouter() {
@@ -1277,6 +1320,7 @@ class _AgentPanelState extends State<AgentPanel> {
                       Expanded(
                         child: TextField(
                           controller: _input,
+                          focusNode: _inputFocus,
                           enabled: !_busy,
                           textDirection: _input.text.isEmpty
                               ? (_isUr ? TextDirection.rtl : TextDirection.ltr)
