@@ -17114,7 +17114,10 @@ class _HomeScreenState extends State<HomeScreen>
     double canvasW,
     double canvasH,
   ) {
-    final unit = (canvasH / 1080.0).clamp(0.08, 4.0);
+    // Virtual-canvas units matching export (h / 1080, where canvasH is the
+    // fixed logical composition height, not the raw preview viewport height).
+    final unit =
+        (canvasH / 1080.0).clamp(0.08, 4.0).toDouble();
     if (style.isAudioSpectrum) {
       final boxH = (layer.size * unit)
           .clamp(28.0, math.max(28.0, canvasH * 0.96))
@@ -27031,11 +27034,14 @@ class _SafeZoneGuidePainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final w = size.width;
     final h = size.height;
+    // Painted inside the virtual 1080-short-edge canvas, so guide metrics
+    // scale proportionally with the composition in small / fullscreen preview.
+    final unit = math.min(w, h) / 1080.0;
 
     if (mode == 'thirds') {
       final gridPaint = Paint()
         ..color = Colors.white.withAlpha(110)
-        ..strokeWidth = 1.0;
+        ..strokeWidth = 2.0 * unit;
       canvas.drawLine(Offset(w / 3, 0), Offset(w / 3, h), gridPaint);
       canvas.drawLine(Offset(w * 2 / 3, 0), Offset(w * 2 / 3, h), gridPaint);
       canvas.drawLine(Offset(0, h / 3), Offset(w, h / 3), gridPaint);
@@ -27047,11 +27053,11 @@ class _SafeZoneGuidePainter extends CustomPainter {
       final actionPaint = Paint()
         ..color = const Color(0xFF22D3EE).withAlpha(150)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.0;
+        ..strokeWidth = 2.0 * unit;
       final titlePaint = Paint()
         ..color = const Color(0xFFFACC15).withAlpha(170)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.0;
+        ..strokeWidth = 2.0 * unit;
       canvas.drawRect(
         Rect.fromLTRB(w * 0.035, h * 0.035, w * 0.965, h * 0.965),
         actionPaint,
@@ -27073,7 +27079,7 @@ class _SafeZoneGuidePainter extends CustomPainter {
       final safeBorder = Paint()
         ..color = const Color(0xFF22D3EE).withAlpha(195)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.2;
+        ..strokeWidth = 2.0 * unit;
 
       // Top status / Following-ForYou bar (top 12%)
       canvas.drawRect(Rect.fromLTRB(0, 0, w, h * 0.12), dangerFill);
@@ -27089,13 +27095,13 @@ class _SafeZoneGuidePainter extends CustomPainter {
       );
 
       final tp = TextPainter(
-        text: const TextSpan(
+        text: TextSpan(
           text: 'SAFE ZONE (REELS / SHORTS)',
           style: TextStyle(
-            fontSize: 11.0,
+            fontSize: 18.0 * unit,
             fontWeight: FontWeight.bold,
-            color: Color(0xFF67E8F9),
-            backgroundColor: Color(0xAA000000),
+            color: const Color(0xFF67E8F9),
+            backgroundColor: const Color(0xAA000000),
           ),
         ),
         textDirection: TextDirection.ltr,

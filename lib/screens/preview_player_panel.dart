@@ -588,16 +588,52 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                       child: LayoutBuilder(
                                                         builder: (context,
                                                             constraints) {
-                                                          final canvasW =
+                                                          // The layout box is only the viewport. Everything
+                                                          // inside the composition is laid out on a fixed
+                                                          // 1080-short-edge virtual canvas (matching export
+                                                          // playRes) and uniformly scaled into the viewport.
+                                                          final viewportW =
                                                               constraints
                                                                   .maxWidth
                                                                   .clamp(1.0,
                                                                       9999.0);
-                                                          final canvasH =
+                                                          final viewportH =
                                                               constraints
                                                                   .maxHeight
                                                                   .clamp(1.0,
                                                                       9999.0);
+                                                          final previewRatio =
+                                                              _effectivePreviewRatio
+                                                                          .isFinite &&
+                                                                      _effectivePreviewRatio >
+                                                                          0.01
+                                                                  ? _effectivePreviewRatio
+                                                                  : 16.0 /
+                                                                      9.0;
+                                                          const virtualShortEdge =
+                                                              1080.0;
+                                                          final canvasW =
+                                                              previewRatio >=
+                                                                      1.0
+                                                                  ? virtualShortEdge *
+                                                                      previewRatio
+                                                                  : virtualShortEdge;
+                                                          final canvasH =
+                                                              previewRatio >=
+                                                                      1.0
+                                                                  ? virtualShortEdge
+                                                                  : virtualShortEdge /
+                                                                      previewRatio;
+                                                          final previewScale =
+                                                              math.min(
+                                                                      viewportW /
+                                                                          canvasW,
+                                                                      viewportH /
+                                                                          canvasH)
+                                                                  .clamp(
+                                                                      0.0001,
+                                                                      100.0)
+                                                                  .toDouble();
 
                                                           return ValueListenableBuilder<Duration>(
                                                             valueListenable: _playheadPosNotifier,
@@ -684,7 +720,8 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                               ? (1.0 + 0.045 * activeVfx.shake * vfxK)
                                                               : 1.0;
 
-                                                          return Stack(
+                                                          final Widget composition =
+                                                              Stack(
                                                             fit:
                                                                 StackFit.expand,
                                                             children: [
@@ -996,57 +1033,65 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                               }(),
                                                               if (_colorSplitScreen) ...[
                                                                 Positioned(
-                                                                  top: 8,
-                                                                  left: 8,
+                                                                  top: 8 / previewScale,
+                                                                  left: 8 / previewScale,
                                                                   child: IgnorePointer(
-                                                                    child: Container(
-                                                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
-                                                                      decoration: BoxDecoration(
-                                                                        color: Colors.black.withAlpha(185),
-                                                                        borderRadius: BorderRadius.circular(4),
-                                                                        border: Border.all(color: Colors.white30),
-                                                                      ),
-                                                                      child: const Text(
-                                                                        'BEFORE',
-                                                                        style: TextStyle(
-                                                                          fontSize: 11.0,
-                                                                          fontWeight: FontWeight.bold,
-                                                                          color: Colors.white70,
-                                                                          letterSpacing: 0.6,
+                                                                    child: Transform.scale(
+                                                                      scale: 1 / previewScale,
+                                                                      alignment: Alignment.topLeft,
+                                                                      child: Container(
+                                                                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
+                                                                        decoration: BoxDecoration(
+                                                                          color: Colors.black.withAlpha(185),
+                                                                          borderRadius: BorderRadius.circular(4),
+                                                                          border: Border.all(color: Colors.white30),
+                                                                        ),
+                                                                        child: const Text(
+                                                                          'BEFORE',
+                                                                          style: TextStyle(
+                                                                            fontSize: 11.0,
+                                                                            fontWeight: FontWeight.bold,
+                                                                            color: Colors.white70,
+                                                                            letterSpacing: 0.6,
+                                                                          ),
                                                                         ),
                                                                       ),
                                                                     ),
                                                                   ),
                                                                 ),
                                                                 Positioned(
-                                                                  top: 8,
-                                                                  right: 8,
+                                                                  top: 8 / previewScale,
+                                                                  right: 8 / previewScale,
                                                                   child: IgnorePointer(
-                                                                    child: Container(
-                                                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
-                                                                      decoration: BoxDecoration(
-                                                                        color: const Color(0xFF06B6D4).withAlpha(210),
-                                                                        borderRadius: BorderRadius.circular(4),
-                                                                      ),
-                                                                      child: const Text(
-                                                                        'AFTER',
-                                                                        style: TextStyle(
-                                                                          fontSize: 11.0,
-                                                                          fontWeight: FontWeight.bold,
-                                                                          color: Colors.black,
-                                                                          letterSpacing: 0.6,
+                                                                    child: Transform.scale(
+                                                                      scale: 1 / previewScale,
+                                                                      alignment: Alignment.topRight,
+                                                                      child: Container(
+                                                                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
+                                                                        decoration: BoxDecoration(
+                                                                          color: const Color(0xFF06B6D4).withAlpha(210),
+                                                                          borderRadius: BorderRadius.circular(4),
+                                                                        ),
+                                                                        child: const Text(
+                                                                          'AFTER',
+                                                                          style: TextStyle(
+                                                                            fontSize: 11.0,
+                                                                            fontWeight: FontWeight.bold,
+                                                                            color: Colors.black,
+                                                                            letterSpacing: 0.6,
+                                                                          ),
                                                                         ),
                                                                       ),
                                                                     ),
                                                                   ),
                                                                 ),
                                                                 Positioned(
-                                                                  left: (canvasW * _colorSplitPos.clamp(0.05, 0.95) - 14)
-                                                                      .clamp(0.0, math.max<double>(0.0, canvasW - 28.0))
+                                                                  left: (canvasW * _colorSplitPos.clamp(0.05, 0.95) - (14 / previewScale))
+                                                                      .clamp(0.0, math.max<double>(0.0, canvasW - (28 / previewScale)))
                                                                       .toDouble(),
                                                                   top: 0,
                                                                   bottom: 0,
-                                                                  width: 28,
+                                                                  width: 28 / previewScale,
                                                                   child: MouseRegion(
                                                                     cursor: SystemMouseCursors.resizeLeftRight,
                                                                     child: GestureDetector(
@@ -1062,30 +1107,33 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                         alignment: Alignment.center,
                                                                         children: [
                                                                           Container(
-                                                                            width: 2.2,
+                                                                            width: 2.2 / previewScale,
                                                                             color: const Color(0xFF06B6D4),
                                                                           ),
-                                                                          Container(
-                                                                            width: 22,
-                                                                            height: 22,
-                                                                            decoration: BoxDecoration(
-                                                                              color: const Color(0xFF06B6D4),
-                                                                              shape: BoxShape.circle,
-                                                                              border: Border.all(
-                                                                                color: Colors.white,
-                                                                                width: 1.5,
-                                                                              ),
-                                                                              boxShadow: const [
-                                                                                BoxShadow(
-                                                                                  color: Colors.black54,
-                                                                                  blurRadius: 6,
+                                                                          Transform.scale(
+                                                                            scale: 1 / previewScale,
+                                                                            child: Container(
+                                                                              width: 22,
+                                                                              height: 22,
+                                                                              decoration: BoxDecoration(
+                                                                                color: const Color(0xFF06B6D4),
+                                                                                shape: BoxShape.circle,
+                                                                                border: Border.all(
+                                                                                  color: Colors.white,
+                                                                                  width: 1.5,
                                                                                 ),
-                                                                              ],
-                                                                            ),
-                                                                            child: const Icon(
-                                                                              Icons.code_rounded,
-                                                                              size: 13,
-                                                                              color: Colors.black,
+                                                                                boxShadow: const [
+                                                                                  BoxShadow(
+                                                                                    color: Colors.black54,
+                                                                                    blurRadius: 6,
+                                                                                  ),
+                                                                                ],
+                                                                              ),
+                                                                              child: const Icon(
+                                                                                Icons.code_rounded,
+                                                                                size: 13,
+                                                                                color: Colors.black,
+                                                                              ),
                                                                             ),
                                                                           ),
                                                                         ],
@@ -1268,8 +1316,9 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                         ? (imgSizeFactor * effScale)
                                                                         : effScale;
                                                                 final safeBorderScale =
-                                                                    effectiveLayerScale
-                                                                        .clamp(0.25, 12.0)
+                                                                    (effectiveLayerScale *
+                                                                            previewScale)
+                                                                        .clamp(0.05, 12.0)
                                                                         .toDouble();
 
                                                                 if (layer.type == 'text' && lStyle.hasMotionPreset) {
@@ -1306,6 +1355,9 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                       onTap: () => _selectLayer(layer),
                                                                       onPanStart: (_) => _selectLayer(layer),
                                                                       onPanUpdate: (details) {
+                                                                        // Gesture is inside the FittedBox-scaled virtual canvas, so
+                                                                        // Flutter has already mapped details.delta into virtual canvas
+                                                                        // pixels (screen delta / previewScale). Normalize by canvas size.
                                                                         setState(() {
                                                                           layer.xPos = (layer.xPos + details.delta.dx / canvasW).clamp(-1.5, 2.5).toDouble();
                                                                           layer.yPos = (layer.yPos + details.delta.dy / canvasH).clamp(-1.5, 2.5).toDouble();
@@ -1343,23 +1395,27 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                           ),
                                                                           if (isSel)
                                                                             Positioned(
-                                                                              left: 8,
-                                                                              top: 8,
+                                                                              left: 8 / previewScale,
+                                                                              top: 8 / previewScale,
                                                                               child: IgnorePointer(
-                                                                                child: Container(
-                                                                                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
-                                                                                  decoration: BoxDecoration(
-                                                                                    color: const Color(0xFF06B6D4).withAlpha(210),
-                                                                                    borderRadius: BorderRadius.circular(5),
-                                                                                  ),
-                                                                                  child: Text(
-                                                                                    lStyle.tickerEnabled
-                                                                                        ? 'TICKER (پٹی) • Drag to Move'
-                                                                                        : 'MOTION TEXT • Drag to Move',
-                                                                                    style: const TextStyle(
-                                                                                      fontSize: 9.5,
-                                                                                      fontWeight: FontWeight.bold,
-                                                                                      color: Colors.black,
+                                                                                child: Transform.scale(
+                                                                                  scale: 1 / previewScale,
+                                                                                  alignment: Alignment.topLeft,
+                                                                                  child: Container(
+                                                                                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                                                                                    decoration: BoxDecoration(
+                                                                                      color: const Color(0xFF06B6D4).withAlpha(210),
+                                                                                      borderRadius: BorderRadius.circular(5),
+                                                                                    ),
+                                                                                    child: Text(
+                                                                                      lStyle.tickerEnabled
+                                                                                          ? 'TICKER (پٹی) • Drag to Move'
+                                                                                          : 'MOTION TEXT • Drag to Move',
+                                                                                      style: const TextStyle(
+                                                                                        fontSize: 9.5,
+                                                                                        fontWeight: FontWeight.bold,
+                                                                                        color: Colors.black,
+                                                                                      ),
                                                                                     ),
                                                                                   ),
                                                                                 ),
@@ -1423,6 +1479,10 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                   onTap: () => _selectLayer(layer),
                                                                                   onPanStart: (_) => _selectLayer(layer),
                                                                                   onPanUpdate: (details) {
+                                                                                    // details.delta is local to this GestureDetector, so it
+                                                                                    // already includes the inverse FittedBox previewScale.
+                                                                                    // Multiply by effectiveLayerScale to undo this layer's
+                                                                                    // own Transform.scale, then normalize to virtual canvas.
                                                                                     setState(() {
                                                                                       final oldX = layer.xPos;
                                                                                       final oldY = layer.yPos;
@@ -1466,7 +1526,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                         ? BoxDecoration(
                                                                                             border: Border.all(
                                                                                               color: const Color(0xFF06B6D4),
-                                                                                              width: (1.5 / safeBorderScale).clamp(0.25, 2.5).toDouble(),
+                                                                                              width: (1.5 / safeBorderScale).clamp(0.25, 40.0).toDouble(),
                                                                                             ),
                                                                                             borderRadius: BorderRadius.circular((layer.type == 'shape' || layer.type == 'image') ? 2 : 6),
                                                                                           )
@@ -1592,8 +1652,8 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                                 ),
                                                                                                 child: Container(
                                                                                                   padding: EdgeInsets.symmetric(
-                                                                                                    horizontal: (lStyle.bgPaddingH * 0.65).clamp(0.0, 48.0),
-                                                                                                    vertical: (lStyle.bgPaddingV * 0.65).clamp(0.0, 32.0),
+                                                                                                    horizontal: (lStyle.bgPaddingH * 0.65).clamp(0.0, 60.0),
+                                                                                                    vertical: (lStyle.bgPaddingV * 0.65).clamp(0.0, 60.0),
                                                                                                   ),
                                                                                                   decoration: showBg
                                                                                                       ? BoxDecoration(
@@ -1609,7 +1669,9 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                                                             ? TextAlign.right
                                                                                                             : TextAlign.center,
                                                                                                     textDirection: lStyle.isRtl ? TextDirection.rtl : TextDirection.ltr,
-                                                                                                    fontSize: (layer.size * 0.45).clamp(10.0, 110.0),
+                                                                                                    // Virtual-canvas px; outer Transform.scale applies layer scale,
+                                                                                                    // matching export drawtext fontSize = size * style.scale.
+                                                                                                    fontSize: layer.size.toDouble().clamp(10.0, 420.0),
                                                                                                     fillColor: ColorUtils.parseColor(layer.color),
                                                                                                     isBold: layer.isBold,
                                                                                                     isItalic: lStyle.isItalic,
@@ -1686,45 +1748,49 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                                   activeFx
                                                                       .chromaKeyEnabled)
                                                                 Positioned(
-                                                                  left: 8,
-                                                                  top: 8,
+                                                                  left: 8 / previewScale,
+                                                                  top: 8 / previewScale,
                                                                   child: IgnorePointer(
-                                                                    child: Container(
-                                                                      padding: const EdgeInsets.symmetric(
-                                                                          horizontal: 7,
-                                                                          vertical: 3),
-                                                                      decoration: BoxDecoration(
-                                                                        color: Colors.black.withAlpha(185),
-                                                                        borderRadius: BorderRadius.circular(12),
-                                                                        border: Border.all(
-                                                                          color: activeFx.chromaKeyColor == 'blue'
-                                                                              ? const Color(0xFF3B82F6)
-                                                                              : const Color(0xFF22C55E),
+                                                                    child: Transform.scale(
+                                                                      scale: 1 / previewScale,
+                                                                      alignment: Alignment.topLeft,
+                                                                      child: Container(
+                                                                        padding: const EdgeInsets.symmetric(
+                                                                            horizontal: 7,
+                                                                            vertical: 3),
+                                                                        decoration: BoxDecoration(
+                                                                          color: Colors.black.withAlpha(185),
+                                                                          borderRadius: BorderRadius.circular(12),
+                                                                          border: Border.all(
+                                                                            color: activeFx.chromaKeyColor == 'blue'
+                                                                                ? const Color(0xFF3B82F6)
+                                                                                : const Color(0xFF22C55E),
+                                                                          ),
                                                                         ),
-                                                                      ),
-                                                                      child: Row(
-                                                                        mainAxisSize: MainAxisSize.min,
-                                                                        children: [
-                                                                          Container(
-                                                                            width: 7,
-                                                                            height: 7,
-                                                                            decoration: BoxDecoration(
-                                                                              color: activeFx.chromaKeyColor == 'blue'
-                                                                                  ? const Color(0xFF3B82F6)
-                                                                                  : const Color(0xFF22C55E),
-                                                                              shape: BoxShape.circle,
+                                                                        child: Row(
+                                                                          mainAxisSize: MainAxisSize.min,
+                                                                          children: [
+                                                                            Container(
+                                                                              width: 7,
+                                                                              height: 7,
+                                                                              decoration: BoxDecoration(
+                                                                                color: activeFx.chromaKeyColor == 'blue'
+                                                                                    ? const Color(0xFF3B82F6)
+                                                                                    : const Color(0xFF22C55E),
+                                                                                shape: BoxShape.circle,
+                                                                              ),
                                                                             ),
-                                                                          ),
-                                                                          const SizedBox(width: 5),
-                                                                          Text(
-                                                                            'Chroma Key: ${activeFx.chromaKeyColor == 'blue' ? 'BLUE' : 'GREEN'}',
-                                                                            style: const TextStyle(
-                                                                              fontSize: 11.0,
-                                                                              fontWeight: FontWeight.bold,
-                                                                              color: Colors.white,
+                                                                            const SizedBox(width: 5),
+                                                                            Text(
+                                                                              'Chroma Key: ${activeFx.chromaKeyColor == 'blue' ? 'BLUE' : 'GREEN'}',
+                                                                              style: const TextStyle(
+                                                                                fontSize: 11.0,
+                                                                                fontWeight: FontWeight.bold,
+                                                                                color: Colors.white,
+                                                                              ),
                                                                             ),
-                                                                          ),
-                                                                        ],
+                                                                          ],
+                                                                        ),
                                                                       ),
                                                                     ),
                                                                   ),
@@ -1742,35 +1808,63 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                               if (_isDragging)
                                                                 Positioned.fill(
                                                                   child: IgnorePointer(
-                                                                    child: Container(
-                                                                      color: th.bgBase.withAlpha(190),
-                                                                      alignment: Alignment.center,
-                                                                      child: Container(
-                                                                        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-                                                                        decoration: BoxDecoration(
-                                                                          color: th.bgPanel,
-                                                                          borderRadius: BorderRadius.circular(12),
-                                                                          border: Border.all(color: th.accent, width: 1.6),
-                                                                        ),
-                                                                        child: Column(
-                                                                          mainAxisSize: MainAxisSize.min,
-                                                                          children: [
-                                                                            Icon(Icons.file_upload_rounded, size: 28, color: th.accent),
-                                                                            const SizedBox(height: 8),
-                                                                            Text(
-                                                                              'Drop Video, Audio, Image or SRT Here',
-                                                                              style: TextStyle(
-                                                                                fontSize: 13,
-                                                                                fontWeight: FontWeight.w700,
-                                                                                color: th.textPrimary,
+                                                                    child: Center(
+                                                                      child: Transform.scale(
+                                                                        scale: 1 / previewScale,
+                                                                        child: SizedBox(
+                                                                          width: viewportW,
+                                                                          height: viewportH,
+                                                                          child: Container(
+                                                                            color: th.bgBase.withAlpha(190),
+                                                                            alignment: Alignment.center,
+                                                                            child: Container(
+                                                                              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+                                                                              decoration: BoxDecoration(
+                                                                                color: th.bgPanel,
+                                                                                borderRadius: BorderRadius.circular(12),
+                                                                                border: Border.all(color: th.accent, width: 1.6),
+                                                                              ),
+                                                                              child: Column(
+                                                                                mainAxisSize: MainAxisSize.min,
+                                                                                children: [
+                                                                                  Icon(Icons.file_upload_rounded, size: 28, color: th.accent),
+                                                                                  const SizedBox(height: 8),
+                                                                                  Text(
+                                                                                    'Drop Video, Audio, Image or SRT Here',
+                                                                                    style: TextStyle(
+                                                                                      fontSize: 13,
+                                                                                      fontWeight: FontWeight.w700,
+                                                                                      color: th.textPrimary,
+                                                                                    ),
+                                                                                  ),
+                                                                                ],
                                                                               ),
                                                                             ),
-                                                                          ],
+                                                                          ),
                                                                         ),
                                                                       ),
                                                                     ),
                                                                   ),
                                                                 ),
+                                                            ],
+                                                          );
+
+                                                          // Uniformly scale the fixed virtual-canvas
+                                                          // composition into the current preview viewport.
+                                                          // Viewport-pixel UI chrome stays outside the
+                                                          // scaled canvas so it remains usable in a
+                                                          // small/docked preview.
+                                                          return Stack(
+                                                            fit: StackFit.expand,
+                                                            children: [
+                                                              FittedBox(
+                                                                fit: BoxFit.contain,
+                                                                child: SizedBox(
+                                                                  width: canvasW,
+                                                                  height: canvasH,
+                                                                  child: composition,
+                                                                ),
+                                                              ),
                                                               Positioned(
                                                                 top: 8,
                                                                 right: 8,
@@ -2323,17 +2417,30 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
     final bgColor = ColorUtils.parseColor(style.bgColorHex,
             fallback: Colors.black)
         .withOpacity(style.bgOpacity.clamp(0.0, 1.0));
-    final shadowScale = (canvasH / 540.0).clamp(0.35, 3.0);
+    // All caption metrics below are expressed in VIRTUAL canvas pixels
+    // (short edge = 1080, identical to export playRes). shortRef keeps the
+    // caption math identical to the export canvas-overlay path for any aspect.
+    final shortRef = math.min(canvasW, canvasH) / 1080.0;
+    final maxTextW = (canvasW * 0.86)
+        .clamp(320.0, math.max(320.0, canvasW - 48.0 * shortRef))
+        .toDouble();
+    final captionLineHeight = style.isRtl ? 1.40 : 1.25;
+    final exportStrokeW = style.hasStroke
+        ? (style.strokeWidth * 3.2 * shortRef).clamp(1.2, 40.0).toDouble()
+        : 0.0;
+    // _buildStrokedText applies its own 1.8x outward-stroke compensation.
+    final previewStrokeBase = exportStrokeW / 1.8;
     final List<Shadow> baseDropShadows = style.hasShadow
         ? [
             Shadow(
               color: ColorUtils.parseColor(style.shadowColorHex,
                       fallback: Colors.black)
                   .withOpacity(style.shadowOpacity.clamp(0.0, 1.0)),
-              blurRadius: (style.shadowBlur * shadowScale).clamp(0.0, 36.0),
+              blurRadius:
+                  (style.shadowBlur * 2.0 * shortRef).clamp(0.0, 48.0),
               offset: Offset(
-                (style.shadowDistance * shadowScale).clamp(0.0, 24.0),
-                (style.shadowDistance * shadowScale).clamp(0.0, 24.0),
+                (style.shadowDistance * 2.0 * shortRef).clamp(0.0, 32.0),
+                (style.shadowDistance * 2.0 * shortRef).clamp(0.0, 32.0),
               ),
             ),
           ]
@@ -2342,9 +2449,10 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
     // Exact 2D pixel offset matching FFmpeg ASS \an5\pos(xPx,yPx) — supports edges & off-screen!
     final posDx = (style.xPosition - 0.5) * canvasW;
     final posDy = (style.yPosition - 0.5) * canvasH;
-    // Proportional font size matching FFmpeg (assFontSize = fontSize * 2.4 on 1080p) with NO 48px cap!
+    // Font size matches the export canvas-overlay renderer exactly:
+    // fontSize * 2.15 * shortRef on the 1080-short-edge virtual canvas.
     final previewFontSize =
-        (style.fontSize * 2.15 * (canvasH / 1080.0)).clamp(8.0, 320.0);
+        (style.fontSize * 2.15 * shortRef).clamp(16.0, 420.0).toDouble();
 
     Widget wrapDraggablePosition(Widget inner) {
       return Center(
@@ -2361,6 +2469,8 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                 });
               },
               onPanUpdate: (details) {
+                // Local gesture delta is already in virtual canvas pixels
+                // (FittedBox inverse scale applied by Flutter's hit testing).
                 setState(() {
                   style.xPosition =
                       (style.xPosition + details.delta.dx / canvasW)
@@ -2406,28 +2516,35 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
 
       return wrapDraggablePosition(
         Container(
-            margin: const EdgeInsets.symmetric(horizontal: 18),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            margin: EdgeInsets.symmetric(horizontal: 18 * shortRef),
+            padding: EdgeInsets.symmetric(
+              horizontal: previewFontSize * 0.40,
+              vertical: previewFontSize * 0.18,
+            ),
             decoration: (style.hasBackgroundBox && style.bgOpacity > 0.02)
                 ? BoxDecoration(
                     color: bgColor,
-                    borderRadius: BorderRadius.circular(8),
+                    borderRadius: BorderRadius.circular(18 * shortRef),
                     border: cap.id == _selectedCaptionId
-                        ? Border.all(color: selBorderColor, width: 1.5)
+                        ? Border.all(
+                            color: selBorderColor, width: 1.5 * shortRef)
                         : null,
                   )
                 : (cap.id == _selectedCaptionId
                     ? BoxDecoration(
-                        borderRadius: BorderRadius.circular(8),
+                        borderRadius: BorderRadius.circular(18 * shortRef),
                         border: Border.all(
-                            color: selBorderColor.withAlpha(115), width: 1.1),
+                            color: selBorderColor.withAlpha(115),
+                            width: 1.1 * shortRef),
                       )
                     : null),
-            child: Wrap(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: maxTextW),
+              child: Wrap(
               alignment: WrapAlignment.center,
               crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 6,
-              runSpacing: 4,
+              spacing: previewFontSize * 0.20,
+              runSpacing: 0,
               textDirection:
                   style.isRtl ? TextDirection.rtl : TextDirection.ltr,
               children: [
@@ -2452,7 +2569,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                         if (isActive) {
                           wordBoxDeco = BoxDecoration(
                             color: hiCol,
-                            borderRadius: BorderRadius.circular(6),
+                            borderRadius: BorderRadius.circular(8 * shortRef),
                           );
                         }
                         break;
@@ -2461,8 +2578,10 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                         wScale = isActive ? 1.12 : 1.0;
                         if (isActive) {
                           shadows = [
-                            Shadow(color: hiCol, blurRadius: 14),
-                            Shadow(color: hiCol.withAlpha(200), blurRadius: 24),
+                            Shadow(color: hiCol, blurRadius: 18 * shortRef),
+                            Shadow(
+                                color: hiCol.withAlpha(200),
+                                blurRadius: 34 * shortRef),
                           ];
                         }
                         break;
@@ -2496,10 +2615,10 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                       isBold: style.isBold,
                       isItalic: style.isItalic,
                       isUnderline: underline,
-                      lineHeight: 1.25,
+                      lineHeight: captionLineHeight,
                       hasStroke: style.hasStroke,
                       strokeColor: strokeCol,
-                      strokeWidth: style.strokeWidth,
+                      strokeWidth: previewStrokeBase,
                       shadows: combinedWordShadows.isEmpty
                           ? null
                           : combinedWordShadows,
@@ -2508,8 +2627,10 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
 
                     if (wordBoxDeco != null) {
                       wordWidget = Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 6, vertical: 1.5),
+                        padding: EdgeInsets.symmetric(
+                          horizontal: previewFontSize * 0.16,
+                          vertical: previewFontSize * 0.04,
+                        ),
                         decoration: wordBoxDeco,
                         child: wordWidget,
                       );
@@ -2519,6 +2640,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                   }(),
               ],
             ),
+          ),
           ),
       );
     }
@@ -2620,22 +2742,22 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
         break;
       case 'slide_up':
         final t = (elapsed / 0.18).clamp(0.0, 1.0);
-        dy = 26.0 * (1.0 - t);
+        dy = 26.0 * (1.0 - t) * shortRef;
         opacity = (elapsed / 0.14).clamp(0.0, 1.0);
         break;
       case 'slide_down':
         final t = (elapsed / 0.18).clamp(0.0, 1.0);
-        dy = -26.0 * (1.0 - t);
+        dy = -26.0 * (1.0 - t) * shortRef;
         opacity = (elapsed / 0.14).clamp(0.0, 1.0);
         break;
       case 'slide_left':
         final t = (elapsed / 0.20).clamp(0.0, 1.0);
-        dx = -54.0 * (1.0 - t);
+        dx = -54.0 * (1.0 - t) * shortRef;
         opacity = (elapsed / 0.14).clamp(0.0, 1.0);
         break;
       case 'slide_right':
         final t = (elapsed / 0.20).clamp(0.0, 1.0);
-        dx = 54.0 * (1.0 - t);
+        dx = 54.0 * (1.0 - t) * shortRef;
         opacity = (elapsed / 0.14).clamp(0.0, 1.0);
         break;
       case 'tilt_swing':
@@ -2670,7 +2792,7 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
         break;
       case 'blur_focus':
         final t = (elapsed / 0.26).clamp(0.0, 1.0);
-        blurSigma = 7.0 * (1.0 - t);
+        blurSigma = 7.0 * (1.0 - t) * shortRef;
         scaleX = scaleY = 1.10 - 0.10 * t;
         opacity = (elapsed / 0.14).clamp(0.0, 1.0);
         break;
@@ -2680,35 +2802,38 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
         opacity = math.min((elapsed / 0.12).clamp(0.0, 1.0),
             (remaining / 0.12).clamp(0.0, 1.0));
         textShadows = [
-          Shadow(color: hiCol, blurRadius: 12),
-          Shadow(color: hiCol.withAlpha(210), blurRadius: 24),
+          Shadow(color: hiCol, blurRadius: 18 * shortRef),
+          Shadow(color: hiCol.withAlpha(200), blurRadius: 34 * shortRef),
         ];
         break;
       case 'cinematic_spread':
         final t = (elapsed / 0.28).clamp(0.0, 1.0);
-        letterSpacing = style.isRtl ? 0.0 : (7.5 * (1.0 - t));
+        letterSpacing = style.isRtl ? 0.0 : (7.5 * (1.0 - t) * shortRef);
         opacity = math.min((elapsed / 0.18).clamp(0.0, 1.0),
             (remaining / 0.15).clamp(0.0, 1.0));
         break;
       case 'glitch_flicker':
         if (elapsed < 0.16) {
           final step = (elapsed * 30).floor();
-          dx = step.isEven ? 3.5 : -3.5;
-          dy = step % 3 == 0 ? -1.5 : 1.5;
+          dx = (step.isEven ? 3.5 : -3.5) * shortRef;
+          dy = (step % 3 == 0 ? -1.5 : 1.5) * shortRef;
           opacity = step % 2 == 0 ? 0.65 : 1.0;
           textShadows = [
-            Shadow(color: hiCol, offset: const Offset(3, 0), blurRadius: 2),
-            const Shadow(
+            Shadow(
+                color: hiCol,
+                offset: Offset(3 * shortRef, 0),
+                blurRadius: 2 * shortRef),
+            Shadow(
                 color: Colors.pinkAccent,
-                offset: Offset(-3, 0),
-                blurRadius: 2),
+                offset: Offset(-3 * shortRef, 0),
+                blurRadius: 2 * shortRef),
           ];
         }
         break;
       case 'shake_impact':
         if (elapsed < 0.18) {
           final decay = 1.0 - (elapsed / 0.18);
-          dx = math.sin(elapsed * 55.0) * 6.5 * decay;
+          dx = math.sin(elapsed * 55.0) * 6.5 * decay * shortRef;
           rotDeg = math.sin(elapsed * 55.0) * 3.5 * decay;
           scaleX = scaleY = 1.0 + 0.12 * decay;
         }
@@ -2717,49 +2842,57 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
 
     final showBox = style.hasBackgroundBox && style.bgOpacity > 0.02;
     final isPill = tpl == 'highlight_pill';
+    final boxPadX = previewFontSize * (isPill ? 0.58 : 0.40);
+    final boxPadY = previewFontSize * (isPill ? 0.24 : 0.18);
+    final boxRadius = isPill ? 999.0 : (18.0 * shortRef);
 
     Widget captionBox = Container(
-      margin: const EdgeInsets.symmetric(horizontal: 18),
+      margin: EdgeInsets.symmetric(horizontal: 18 * shortRef),
       padding: EdgeInsets.symmetric(
-        horizontal: isPill ? 16 : 10,
-        vertical: isPill ? 7 : 4,
+        horizontal: boxPadX,
+        vertical: boxPadY,
       ),
       decoration: showBox
           ? BoxDecoration(
               color: bgColor,
-              borderRadius: BorderRadius.circular(isPill ? 24 : 8),
+              borderRadius: BorderRadius.circular(boxRadius),
               border: cap.id == _selectedCaptionId
-                  ? Border.all(color: selBorderColor, width: 1.5)
+                  ? Border.all(
+                      color: selBorderColor, width: 1.5 * shortRef)
                   : null,
             )
           : (cap.id == _selectedCaptionId
               ? BoxDecoration(
-                  borderRadius: BorderRadius.circular(isPill ? 24 : 8),
+                  borderRadius: BorderRadius.circular(boxRadius),
                   border: Border.all(
-                      color: selBorderColor.withAlpha(115), width: 1.1),
+                      color: selBorderColor.withAlpha(115),
+                      width: 1.1 * shortRef),
                 )
               : null),
-      child: _buildStrokedText(
-        text: displayText,
-        textAlign: TextAlign.center,
-        textDirection: style.isRtl ? TextDirection.rtl : TextDirection.ltr,
-        fontSize: previewFontSize,
-        fillColor: baseCol,
-        isBold: style.isBold,
-        isItalic: style.isItalic,
-        letterSpacing: letterSpacing,
-        lineHeight: 1.35,
-        hasStroke: style.hasStroke,
-        strokeColor: strokeCol,
-        strokeWidth: style.strokeWidth,
-        shadows: (baseDropShadows.isEmpty &&
-                (textShadows == null || textShadows.isEmpty))
-            ? null
-            : [
-                ...baseDropShadows,
-                if (textShadows != null) ...textShadows,
-              ],
-        fontFamily: effFontFamily,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: maxTextW),
+        child: _buildStrokedText(
+          text: displayText,
+          textAlign: TextAlign.center,
+          textDirection: style.isRtl ? TextDirection.rtl : TextDirection.ltr,
+          fontSize: previewFontSize,
+          fillColor: baseCol,
+          isBold: style.isBold,
+          isItalic: style.isItalic,
+          letterSpacing: letterSpacing,
+          lineHeight: captionLineHeight,
+          hasStroke: style.hasStroke,
+          strokeColor: strokeCol,
+          strokeWidth: previewStrokeBase,
+          shadows: (baseDropShadows.isEmpty &&
+                  (textShadows == null || textShadows.isEmpty))
+              ? null
+              : [
+                  ...baseDropShadows,
+                  if (textShadows != null) ...textShadows,
+                ],
+          fontFamily: effFontFamily,
+        ),
       ),
     );
 
