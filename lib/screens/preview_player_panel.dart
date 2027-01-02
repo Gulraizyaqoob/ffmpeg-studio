@@ -1947,263 +1947,465 @@ extension _PreviewPlayerPanelExt on _HomeScreenState {
                                                               ),
                                                             ],
                                                           ),
-                                                          child: Row(
-                                              children: [
-                                                IconButton(
-                                                  visualDensity:
-                                                      VisualDensity.compact,
-                                                  padding: EdgeInsets.zero,
-                                                  constraints:
-                                                      const BoxConstraints(
-                                                          minWidth: 26,
-                                                          minHeight: 26),
-                                                  tooltip:
-                                                      'Previous Frame (Left Arrow)',
-                                                  icon: const Icon(
-                                                      Icons
-                                                          .skip_previous_rounded,
-                                                      size: 17,
-                                                      color: Colors.white70),
-                                                  onPressed: () =>
-                                                      _stepFrames(-1),
-                                                ),
-                                                IconButton(
-                                                  visualDensity:
-                                                      VisualDensity.compact,
-                                                  padding: EdgeInsets.zero,
-                                                  constraints:
-                                                      const BoxConstraints(
-                                                          minWidth: 30,
-                                                          minHeight: 28),
-                                                  tooltip:
-                                                      'Play / Pause (Space)',
-                                                  icon: Icon(
-                                                    _isPlaying
-                                                        ? Icons
-                                                            .pause_circle_filled_rounded
-                                                        : Icons
-                                                            .play_circle_filled_rounded,
-                                                    color:
-                                                        const Color(0xFF06B6D4),
-                                                    size: 24,
-                                                  ),
-                                                  onPressed: _togglePlayPause,
-                                                ),
-                                                IconButton(
-                                                  visualDensity:
-                                                      VisualDensity.compact,
-                                                  padding: EdgeInsets.zero,
-                                                  constraints:
-                                                      const BoxConstraints(
-                                                          minWidth: 26,
-                                                          minHeight: 26),
-                                                  tooltip:
-                                                      'Next Frame (Right Arrow)',
-                                                  icon: const Icon(
-                                                      Icons.skip_next_rounded,
-                                                      size: 17,
-                                                      color: Colors.white70),
-                                                  onPressed: () =>
-                                                      _stepFrames(1),
-                                                ),
-                                                Expanded(
-                                                  child: ValueListenableBuilder<Duration>(
-                                                    valueListenable: _playheadPosNotifier,
-                                                    builder: (ctx, livePos, _) {
-                                                      final maxSec = (_hasTimelineContent
-                                                              ? _playableTimelineEndSec
-                                                              : (_totalDur.inMilliseconds / 1000.0))
-                                                          .clamp(0.1, 99999.0)
-                                                          .toDouble();
-                                                      final liveSec =
-                                                          (livePos.inMilliseconds / 1000.0)
-                                                              .clamp(0.0, maxSec)
-                                                              .toDouble();
-                                                      return Row(
-                                                        children: [
-                                                          Text(
-                                                            '${_formatDuration(livePos)} / ${_formatDuration(Duration(milliseconds: (maxSec * 1000).round()))}',
-                                                            style: const TextStyle(
-                                                                fontSize: 11.5,
-                                                                fontFamily: 'Consolas',
-                                                                color: Colors.white70),
+                                                          child: LayoutBuilder(
+                                                            builder: (context, constraints) {
+                                                              final barWidth = constraints.maxWidth.isFinite
+                                                                  ? constraints.maxWidth
+                                                                  : 480.0;
+                                                              final isWide = barWidth >= 480;
+                                                              final isTiny = barWidth < 360;
+                                                              final flagCompact = barWidth < 520;
+                                                              final flagDisabled = _isAnyBusy ||
+                                                                  _activePreviewClip == null;
+
+                                                              double maxSec() {
+                                                                return (_hasTimelineContent
+                                                                        ? _playableTimelineEndSec
+                                                                        : (_totalDur.inMilliseconds / 1000.0))
+                                                                    .clamp(0.1, 99999.0)
+                                                                    .toDouble();
+                                                              }
+
+                                                              double liveSec(Duration pos) {
+                                                                return (pos.inMilliseconds / 1000.0)
+                                                                    .clamp(0.0, maxSec())
+                                                                    .toDouble();
+                                                              }
+
+                                                              Widget buildTimecode(Duration livePos) {
+                                                                final max = maxSec();
+                                                                return Text(
+                                                                  '${_formatDuration(livePos)} / ${_formatDuration(Duration(milliseconds: (max * 1000).round()))}',
+                                                                  maxLines: 1,
+                                                                  softWrap: false,
+                                                                  overflow: TextOverflow.ellipsis,
+                                                                  style: const TextStyle(
+                                                                    fontSize: 11.5,
+                                                                    fontFamily: 'Consolas',
+                                                                    color: Colors.white70,
+                                                                    fontFeatures: [FontFeature.tabularFigures()],
+                                                                  ),
+                                                                );
+                                                              }
+
+                                                              Widget buildTimecodeValue() {
+                                                                return ValueListenableBuilder<Duration>(
+                                                                  valueListenable: _playheadPosNotifier,
+                                                                  builder: (ctx, livePos, _) => buildTimecode(livePos),
+                                                                );
+                                                              }
+
+                                                              Widget buildSeekSlider(Duration livePos) {
+                                                                return ClipRect(
+                                                                  child: SliderTheme(
+                                                                    data: SliderTheme.of(context).copyWith(
+                                                                      trackHeight: 3,
+                                                                      thumbShape: const RoundSliderThumbShape(
+                                                                        enabledThumbRadius: 5,
+                                                                      ),
+                                                                      overlayShape: const RoundSliderOverlayShape(
+                                                                        overlayRadius: 9,
+                                                                      ),
+                                                                    ),
+                                                                    child: Slider(
+                                                                      value: liveSec(livePos),
+                                                                      min: 0.0,
+                                                                      max: maxSec(),
+                                                                      activeColor: const Color(0xFF06B6D4),
+                                                                      inactiveColor: Colors.white12,
+                                                                      onChanged: (v) => _seekToSeconds(v),
+                                                                    ),
+                                                                  ),
+                                                                );
+                                                              }
+
+                                                              Widget buildSeekValue() {
+                                                                return ValueListenableBuilder<Duration>(
+                                                                  valueListenable: _playheadPosNotifier,
+                                                                  builder: (ctx, livePos, _) => buildSeekSlider(livePos),
+                                                                );
+                                                              }
+
+                                                              Widget buildMuteButton() {
+                                                                return IconButton(
+                                                                  visualDensity: VisualDensity.compact,
+                                                                  padding: EdgeInsets.zero,
+                                                                  constraints: const BoxConstraints(
+                                                                    minWidth: 28,
+                                                                    minHeight: 28,
+                                                                    maxWidth: 28,
+                                                                    maxHeight: 28,
+                                                                  ),
+                                                                  tooltip: 'Mute / Unmute (M)',
+                                                                  icon: Icon(
+                                                                    _volume == 0
+                                                                        ? Icons.volume_off_rounded
+                                                                        : Icons.volume_up_rounded,
+                                                                    size: 16,
+                                                                    color: Colors.white54,
+                                                                  ),
+                                                                  onPressed: _toggleMute,
+                                                                );
+                                                              }
+
+                                                              Widget buildVolumeSlider(double width) {
+                                                                return SizedBox(
+                                                                  width: width,
+                                                                  height: 28,
+                                                                  child: ClipRect(
+                                                                    child: SliderTheme(
+                                                                      data: SliderTheme.of(context).copyWith(
+                                                                        trackHeight: 3,
+                                                                        thumbShape: const RoundSliderThumbShape(
+                                                                          enabledThumbRadius: 5.5,
+                                                                        ),
+                                                                        overlayShape: const RoundSliderOverlayShape(
+                                                                          overlayRadius: 9,
+                                                                        ),
+                                                                      ),
+                                                                      child: Slider(
+                                                                        value: _volume,
+                                                                        min: 0,
+                                                                        max: 100,
+                                                                        activeColor: const Color(0xFFA855F7),
+                                                                        inactiveColor: Colors.white12,
+                                                                        onChanged: (v) {
+                                                                          setState(() => _volume = v);
+                                                                          _syncActivePlayerVolume();
+                                                                        },
+                                                                      ),
+                                                                    ),
+                                                                  ),
+                                                                );
+                                                              }
+
+                                                              void openVolumePopup() {
+                                                                showDialog<void>(
+                                                                  context: context,
+                                                                  builder: (dialogContext) {
+                                                                    return StatefulBuilder(
+                                                                      builder: (innerContext, setDialogState) {
+                                                                        return AlertDialog(
+                                                                          backgroundColor: const Color(0xFF17171C),
+                                                                          contentPadding: const EdgeInsets.fromLTRB(16, 18, 16, 10),
+                                                                          content: Row(
+                                                                            mainAxisSize: MainAxisSize.min,
+                                                                            children: [
+                                                                              Icon(
+                                                                                _volume == 0
+                                                                                    ? Icons.volume_off_rounded
+                                                                                    : Icons.volume_up_rounded,
+                                                                                size: 18,
+                                                                                color: Colors.white70,
+                                                                              ),
+                                                                              const SizedBox(width: 8),
+                                                                              SizedBox(
+                                                                                width: 150,
+                                                                                child: SliderTheme(
+                                                                                  data: SliderTheme.of(innerContext).copyWith(
+                                                                                    trackHeight: 3,
+                                                                                    thumbShape: const RoundSliderThumbShape(
+                                                                                      enabledThumbRadius: 5.5,
+                                                                                    ),
+                                                                                    overlayShape: const RoundSliderOverlayShape(
+                                                                                      overlayRadius: 9,
+                                                                                    ),
+                                                                                  ),
+                                                                                  child: Slider(
+                                                                                    value: _volume,
+                                                                                    min: 0,
+                                                                                    max: 100,
+                                                                                    activeColor: const Color(0xFFA855F7),
+                                                                                    inactiveColor: Colors.white12,
+                                                                                    onChanged: (v) {
+                                                                                      // ignore: invalid_use_of_protected_member
+                                                                                      setState(() => _volume = v);
+                                                                                      _syncActivePlayerVolume();
+                                                                                      setDialogState(() {});
+                                                                                    },
+                                                                                  ),
+                                                                                ),
+                                                                              ),
+                                                                              const SizedBox(width: 8),
+                                                                              SizedBox(
+                                                                                width: 30,
+                                                                                child: Text(
+                                                                                  '${_volume.round()}',
+                                                                                  textAlign: TextAlign.right,
+                                                                                  maxLines: 1,
+                                                                                  style: const TextStyle(
+                                                                                    fontSize: 11,
+                                                                                    color: Colors.white70,
+                                                                                    fontFeatures: [FontFeature.tabularFigures()],
+                                                                                  ),
+                                                                                ),
+                                                                              ),
+                                                                            ],
+                                                                          ),
+                                                                        );
+                                                                      },
+                                                                    );
+                                                                  },
+                                                                );
+                                                              }
+
+                                                              Widget buildVolumePopupButton() {
+                                                                return IconButton(
+                                                                  visualDensity: VisualDensity.compact,
+                                                                  padding: EdgeInsets.zero,
+                                                                  constraints: const BoxConstraints(
+                                                                    minWidth: 28,
+                                                                    minHeight: 28,
+                                                                    maxWidth: 28,
+                                                                    maxHeight: 28,
+                                                                  ),
+                                                                  tooltip: 'Volume',
+                                                                  icon: const Icon(
+                                                                    Icons.tune_rounded,
+                                                                    size: 16,
+                                                                    color: Color(0xFFA855F7),
+                                                                  ),
+                                                                  onPressed: openVolumePopup,
+                                                                );
+                                                              }
+
+                                                              Widget buildFlagButton({
+                                                                required bool compact,
+                                                                required bool showLabel,
+                                                              }) {
+                                                                return Tooltip(
+                                                                  message: 'Flag AI',
+                                                                  child: InkWell(
+                                                                    onTap: flagDisabled ? null : _handleFlagFrameToAi,
+                                                                    borderRadius: BorderRadius.circular(5),
+                                                                    child: Container(
+                                                                      width: compact ? 30 : null,
+                                                                      height: compact ? 28 : null,
+                                                                      alignment: compact ? Alignment.center : null,
+                                                                      padding: compact
+                                                                          ? EdgeInsets.zero
+                                                                          : const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                                                                      decoration: BoxDecoration(
+                                                                        color: const Color(0xFFEA580C).withValues(
+                                                                          alpha: flagDisabled ? 0.12 : 0.25,
+                                                                        ),
+                                                                        borderRadius: BorderRadius.circular(5),
+                                                                        border: Border.all(
+                                                                          color: const Color(0xFFF97316).withValues(
+                                                                            alpha: flagDisabled ? 0.20 : 0.65,
+                                                                          ),
+                                                                        ),
+                                                                      ),
+                                                                      child: Row(
+                                                                        mainAxisSize: MainAxisSize.min,
+                                                                        children: [
+                                                                          Icon(
+                                                                            Icons.flag_rounded,
+                                                                            size: compact ? 15 : 13,
+                                                                            color: flagDisabled
+                                                                                ? Colors.white30
+                                                                                : const Color(0xFFFDBA74),
+                                                                          ),
+                                                                          if (showLabel) ...[
+                                                                            const SizedBox(width: 3),
+                                                                            Text(
+                                                                              'AI',
+                                                                              maxLines: 1,
+                                                                              style: TextStyle(
+                                                                                fontSize: 10,
+                                                                                fontWeight: FontWeight.w700,
+                                                                                color: flagDisabled
+                                                                                    ? Colors.white30
+                                                                                    : const Color(0xFFFDBA74),
+                                                                              ),
+                                                                            ),
+                                                                          ],
+                                                                        ],
+                                                                      ),
+                                                                    ),
+                                                                  ),
+                                                                );
+                                                              }
+
+                                                              Widget buildPreviousButton() {
+                                                                return IconButton(
+                                                                  visualDensity: VisualDensity.compact,
+                                                                  padding: EdgeInsets.zero,
+                                                                  constraints: const BoxConstraints(
+                                                                    minWidth: 26,
+                                                                    minHeight: 26,
+                                                                    maxWidth: 26,
+                                                                    maxHeight: 26,
+                                                                  ),
+                                                                  tooltip: 'Previous Frame (Left Arrow)',
+                                                                  icon: const Icon(
+                                                                    Icons.skip_previous_rounded,
+                                                                    size: 17,
+                                                                    color: Colors.white70,
+                                                                  ),
+                                                                  onPressed: () => _stepFrames(-1),
+                                                                );
+                                                              }
+
+                                                              Widget buildPlayButton() {
+                                                                return IconButton(
+                                                                  visualDensity: VisualDensity.compact,
+                                                                  padding: EdgeInsets.zero,
+                                                                  constraints: const BoxConstraints(
+                                                                    minWidth: 30,
+                                                                    minHeight: 28,
+                                                                    maxWidth: 30,
+                                                                    maxHeight: 28,
+                                                                  ),
+                                                                  tooltip: 'Play / Pause (Space)',
+                                                                  icon: Icon(
+                                                                    _isPlaying
+                                                                        ? Icons.pause_circle_filled_rounded
+                                                                        : Icons.play_circle_filled_rounded,
+                                                                    color: const Color(0xFF06B6D4),
+                                                                    size: 24,
+                                                                  ),
+                                                                  onPressed: _togglePlayPause,
+                                                                );
+                                                              }
+
+                                                              Widget buildNextButton() {
+                                                                return IconButton(
+                                                                  visualDensity: VisualDensity.compact,
+                                                                  padding: EdgeInsets.zero,
+                                                                  constraints: const BoxConstraints(
+                                                                    minWidth: 26,
+                                                                    minHeight: 26,
+                                                                    maxWidth: 26,
+                                                                    maxHeight: 26,
+                                                                  ),
+                                                                  tooltip: 'Next Frame (Right Arrow)',
+                                                                  icon: const Icon(
+                                                                    Icons.skip_next_rounded,
+                                                                    size: 17,
+                                                                    color: Colors.white70,
+                                                                  ),
+                                                                  onPressed: () => _stepFrames(1),
+                                                                );
+                                                              }
+
+                                                              Widget buildFullscreenButton() {
+                                                                return IconButton(
+                                                                  visualDensity: VisualDensity.compact,
+                                                                  padding: EdgeInsets.zero,
+                                                                  constraints: const BoxConstraints(
+                                                                    minWidth: 26,
+                                                                    minHeight: 26,
+                                                                    maxWidth: 26,
+                                                                    maxHeight: 26,
+                                                                  ),
+                                                                  tooltip: _isFullScreen
+                                                                      ? 'Exit Full Screen (Esc / F)'
+                                                                      : 'Full Screen Preview (F)',
+                                                                  icon: Icon(
+                                                                    _isFullScreen
+                                                                        ? Icons.fullscreen_exit_rounded
+                                                                        : Icons.fullscreen_rounded,
+                                                                    size: 19,
+                                                                    color: const Color(0xFF06B6D4),
+                                                                  ),
+                                                                  onPressed: () => setState(() => _isFullScreen = !_isFullScreen),
+                                                                );
+                                                              }
+
+                                                              if (isWide) {
+                                                                return ClipRect(
+                                                                  child: Row(
+                                                                    children: [
+                                                                      buildPreviousButton(),
+                                                                      buildPlayButton(),
+                                                                      buildNextButton(),
+                                                                      const SizedBox(width: 6),
+                                                                      buildTimecodeValue(),
+                                                                      const SizedBox(width: 6),
+                                                                      Expanded(child: buildSeekValue()),
+                                                                      const SizedBox(width: 6),
+                                                                      Row(
+                                                                        mainAxisSize: MainAxisSize.min,
+                                                                        children: [
+                                                                          buildMuteButton(),
+                                                                          const SizedBox(width: 4),
+                                                                          buildVolumeSlider(68),
+                                                                        ],
+                                                                      ),
+                                                                      const SizedBox(width: 6),
+                                                                      buildFlagButton(
+                                                                        compact: flagCompact,
+                                                                        showLabel: !flagCompact,
+                                                                      ),
+                                                                      const SizedBox(width: 4),
+                                                                      buildFullscreenButton(),
+                                                                    ],
+                                                                  ),
+                                                                );
+                                                              }
+
+                                                              if (!isTiny) {
+                                                                return ClipRect(
+                                                                  child: Row(
+                                                                    children: [
+                                                                      buildPreviousButton(),
+                                                                      buildPlayButton(),
+                                                                      buildNextButton(),
+                                                                      const SizedBox(width: 4),
+                                                                      buildTimecodeValue(),
+                                                                      const SizedBox(width: 4),
+                                                                      Expanded(child: buildSeekValue()),
+                                                                      const SizedBox(width: 4),
+                                                                      buildMuteButton(),
+                                                                      const SizedBox(width: 4),
+                                                                      buildVolumePopupButton(),
+                                                                      const SizedBox(width: 4),
+                                                                      buildFlagButton(compact: true, showLabel: false),
+                                                                      const SizedBox(width: 4),
+                                                                      buildFullscreenButton(),
+                                                                    ],
+                                                                  ),
+                                                                );
+                                                              }
+
+                                                              return ClipRect(
+                                                                child: Column(
+                                                                  mainAxisSize: MainAxisSize.min,
+                                                                  children: [
+                                                                    Row(
+                                                                      children: [
+                                                                        buildPreviousButton(),
+                                                                        buildPlayButton(),
+                                                                        buildNextButton(),
+                                                                        const SizedBox(width: 4),
+                                                                        Expanded(
+                                                                          child: Align(
+                                                                            alignment: Alignment.centerLeft,
+                                                                            child: buildTimecodeValue(),
+                                                                          ),
+                                                                        ),
+                                                                        const SizedBox(width: 4),
+                                                                        buildFullscreenButton(),
+                                                                      ],
+                                                                    ),
+                                                                    const SizedBox(height: 2),
+                                                                    Row(
+                                                                      children: [
+                                                                        Expanded(child: buildSeekValue()),
+                                                                        const SizedBox(width: 4),
+                                                                        buildMuteButton(),
+                                                                        const SizedBox(width: 4),
+                                                                        buildVolumeSlider(50),
+                                                                        const SizedBox(width: 4),
+                                                                        buildFlagButton(compact: true, showLabel: false),
+                                                                      ],
+                                                                    ),
+                                                                  ],
+                                                                ),
+                                                              );
+                                                            },
                                                           ),
-                                                          Expanded(
-                                                            child: SliderTheme(
-                                                              data: SliderTheme.of(ctx).copyWith(
-                                                                trackHeight: 3,
-                                                                thumbShape:
-                                                                    const RoundSliderThumbShape(
-                                                                        enabledThumbRadius: 5),
-                                                              ),
-                                                              child: Slider(
-                                                                value: liveSec,
-                                                                min: 0.0,
-                                                                max: maxSec,
-                                                                activeColor: const Color(0xFF06B6D4),
-                                                                inactiveColor: Colors.white12,
-                                                                onChanged: (v) => _seekToSeconds(v),
-                                                              ),
-                                                            ),
-                                                          ),
-                                                        ],
-                                                      );
-                                                    },
-                                                  ),
-                                                ),
-                                                IconButton(
-                                                  visualDensity:
-                                                      VisualDensity.compact,
-                                                  padding: EdgeInsets.zero,
-                                                  constraints:
-                                                      const BoxConstraints(
-                                                          minWidth: 24,
-                                                          minHeight: 26),
-                                                  tooltip: 'Mute / Unmute (M)',
-                                                  icon: Icon(
-                                                    _volume == 0
-                                                        ? Icons
-                                                            .volume_off_rounded
-                                                        : Icons
-                                                            .volume_up_rounded,
-                                                    size: 15,
-                                                    color: Colors.white54,
-                                                  ),
-                                                  onPressed: _toggleMute,
-                                                ),
-                                                SizedBox(
-                                                  width: 62,
-                                                  child: SliderTheme(
-                                                    data: SliderTheme.of(
-                                                            context)
-                                                        .copyWith(
-                                                      trackHeight: 2.5,
-                                                      thumbShape:
-                                                          const RoundSliderThumbShape(
-                                                              enabledThumbRadius:
-                                                                  4),
-                                                    ),
-                                                    child: Slider(
-                                                      value: _volume,
-                                                      min: 0,
-                                                      max: 100,
-                                                      activeColor: const Color(
-                                                          0xFFA855F7),
-                                                      inactiveColor:
-                                                          Colors.white12,
-                                                      onChanged: (v) {
-                                                        setState(
-                                                            () => _volume = v);
-                                                        _syncActivePlayerVolume();
-                                                      },
-                                                    ),
-                                                  ),
-                                                ),
-                                                const SizedBox(width: 4),
-                                                Tooltip(
-                                                  message:
-                                                      'Flag Frame to AI — Capture current frame PNG & patch this segment',
-                                                  child: InkWell(
-                                                    onTap: (_isAnyBusy ||
-                                                            _activePreviewClip ==
-                                                                null)
-                                                        ? null
-                                                        : _handleFlagFrameToAi,
-                                                    borderRadius:
-                                                        BorderRadius.circular(5),
-                                                    child: Container(
-                                                      padding: const EdgeInsets
-                                                          .symmetric(
-                                                          horizontal: 6,
-                                                          vertical: 3),
-                                                      decoration: BoxDecoration(
-                                                        color: const Color(
-                                                                0xFFEA580C)
-                                                            .withValues(
-                                                                alpha: (_isAnyBusy ||
-                                                                        _activePreviewClip ==
-                                                                            null)
-                                                                    ? 0.12
-                                                                    : 0.25),
-                                                        borderRadius:
-                                                            BorderRadius
-                                                                .circular(5),
-                                                        border: Border.all(
-                                                          color: const Color(
-                                                                  0xFFF97316)
-                                                              .withValues(
-                                                                  alpha: (_isAnyBusy ||
-                                                                          _activePreviewClip ==
-                                                                              null)
-                                                                      ? 0.20
-                                                                      : 0.65),
-                                                        ),
-                                                      ),
-                                                      child: Row(
-                                                        mainAxisSize:
-                                                            MainAxisSize.min,
-                                                        children: [
-                                                          Icon(
-                                                            Icons.flag_rounded,
-                                                            size: 13,
-                                                            color: (_isAnyBusy ||
-                                                                    _activePreviewClip ==
-                                                                        null)
-                                                                ? Colors.white30
-                                                                : const Color(
-                                                                    0xFFFDBA74),
-                                                          ),
-                                                          const SizedBox(
-                                                              width: 3),
-                                                          Text(
-                                                            'Flag AI',
-                                                            style: TextStyle(
-                                                              fontSize: 10,
-                                                              fontWeight:
-                                                                  FontWeight
-                                                                      .w700,
-                                                              color: (_isAnyBusy ||
-                                                                      _activePreviewClip ==
-                                                                          null)
-                                                                  ? Colors
-                                                                      .white30
-                                                                  : const Color(
-                                                                      0xFFFDBA74),
-                                                            ),
-                                                          ),
-                                                        ],
-                                                      ),
-                                                    ),
-                                                  ),
-                                                ),
-                                                const SizedBox(width: 2),
-                                                IconButton(
-                                                  visualDensity:
-                                                      VisualDensity.compact,
-                                                  padding: EdgeInsets.zero,
-                                                  constraints:
-                                                      const BoxConstraints(
-                                                          minWidth: 26,
-                                                          minHeight: 26),
-                                                  tooltip: _isFullScreen
-                                                      ? 'Exit Full Screen (Esc / F)'
-                                                      : 'Full Screen Preview (F)',
-                                                  icon: Icon(
-                                                    _isFullScreen
-                                                        ? Icons
-                                                            .fullscreen_exit_rounded
-                                                        : Icons
-                                                            .fullscreen_rounded,
-                                                    size: 19,
-                                                    color:
-                                                        const Color(0xFF06B6D4),
-                                                  ),
-                                                  onPressed: () => setState(
-                                                      () => _isFullScreen =
-                                                          !_isFullScreen),
-                                                ),
-                                              ],
-                                            ),
                                                           ),
                                                         ),
                                                       ),
