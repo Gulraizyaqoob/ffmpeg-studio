@@ -33,6 +33,7 @@ import 'image_studio_stock_panel.dart';
 import 'image_studio_extra_tools.dart';
 import 'mockup_studio_dialog.dart';
 import 'pdf_import_dialog.dart';
+import 'image_studio_packaging_preview.dart';
 
 /// Active Photoshop-style tool inside ImageEditorStudio
 
@@ -19119,6 +19120,14 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
   // - image_studio_layers_panel.dart
   // - image_studio_properties_panel.dart
 
+  Future<ui.Image?> _captureCanvasForPackagingPreview() async {
+    try {
+      return await _renderDocumentToUiImage();
+    } catch (_) {
+      return null;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final th = StudioTheme.current;
@@ -19174,7 +19183,16 @@ class _ImageEditorStudioState extends State<ImageEditorStudio> {
             color: th.bgBase,
             child: Column(
           children: [
-            RepaintBoundary(child: _buildTopBar(th)),
+            RepaintBoundary(
+              child: Row(
+                children: [
+                  Expanded(child: _buildTopBar(th)),
+                  ImageStudioPackagingPreviewButton(
+                    captureCanvasImage: _captureCanvasForPackagingPreview,
+                  ),
+                ],
+              ),
+            ),
             RepaintBoundary(child: _buildTopAlignmentOptionsBar(th)),
             Expanded(
               child: Stack(
